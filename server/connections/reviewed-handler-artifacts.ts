@@ -1857,7 +1857,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/__tests__/browser-failure-evidence.test.ts':
     'ef26c2c00f317546828abca53c51492cd55b50c6f9d70a6f3143691065081cc1',
   '../../scripts/__tests__/check-knowledge-enrollment.test.mjs':
-    '46efd58f8a53cb9d1d728af3dd94600cf60b4550b63afb6563a175e529be0b49',
+    'c3c5877ceb70f54f9b342fb91943d222b12340ed9754274a5ad219866deea3a9',
   '../../scripts/__tests__/ci-browser-batches.test.ts':
     'a478253583610123b02e6de95f8b9697bf17d76fd26b9c69320a4f9867c6c56e',
   '../../scripts/__tests__/ci-browser-container.test.ts':
@@ -1935,7 +1935,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/build-zod3-security-backport.mjs':
     '3136d80c7b8d4b3c1a62c04b62d144a0fee2c3363d560e1c7d39432d624aadb8',
   '../../scripts/check-knowledge-enrollment.mjs':
-    '49544a335a1617ea86c7d93cf2c8fed979c4cddd1becddfd28002aa9807698a2',
+    '42c6047138f3ecf3f6c4a06c682dfc122c83e3a142851f9cbc5ccf442220aee7',
   '../../scripts/check-reviewed-handler-artifacts.mjs':
     'aac8740d65571744f34bfb74262c9f257bb1d52fc39214ca7db51a05e0f30755',
   '../../scripts/ci-browser-batch-reporter.mjs':
@@ -3401,7 +3401,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/public-github-read.test.ts':
     'a497453d8ff9b73bfef888a0d92d641f9cd656a6ce0fd9950448223cf65df4a9',
   '../__tests__/published-host-knowledge.test.ts':
-    '9140127c9e6b79954233cbc4540032bbe580507de2b357c95569b833acca423c',
+    '52df2b8b63c67f3762ab35d4f5a987ea968152286c5e711d3dab6f6f1914a154',
   '../__tests__/pushover.test.ts':
     '5624db8d0ded8694c3888ad56703c8df8260d48a43be92f543ffcf8a3ed1a88d',
   '../__tests__/qualified-local-repository-materializer.test.ts':
@@ -3977,7 +3977,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '1fcdffe7e7eacbb2d9d3c8cf5b457c48771d5f0832d93cf8d866cd71cdb0212f',
   '../codex-approved-search.ts': 'eaec7066315ae88f4f72e0af04f2bc1a37f916385e7eecb4abe708097b0f5a01',
   '../codex-borrowed-search.ts': '9614d2109b5ee0d65d641ca6e743d3c22a3cd8d70c48178d1a0bdfefcbcf35e1',
-  '../codex-chat-session.ts': '079f045475c2933afa0cd7e30009e824c946e46b8e2ba918dbe7800055beb518',
+  '../codex-chat-session.ts': 'b5f48c97f7e2620f338b2fdb6463131a824a951e934a359a23e83a321e82e7af',
   '../codex-conversation-store.ts':
     '640aa060c1e44e436983c799abe491d7d2475b2dea3196d855434de98ba2adef',
   '../codex-conversation.ts': '60b362e357e04a980a475d7b0244e92e78401947b19d437ccceb63846418957c',
@@ -4211,7 +4211,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../inbox-reconciliation.ts': '75d1f9af6ae2dc05b6eb49fb9e147325099cbf3936ae889863ed3dbbe575566f',
   '../inbox-scanner.ts': 'ee00e0aa6dce28803d51d14ee85c3807d365a6ff1db6239913f05060fe0af161',
   '../inbox.ts': '06abae2a6e493924b18cfe44a5afd6b6ad9c5a6180b5af429aef05aa5d127ad2',
-  '../index.ts': '32cb54fe9e3bdf2e4942769de697701ce45613745919b5f60b15a3a0bf9eafa2',
+  '../index.ts': '10686368760646795f988bb9dcead994dc431e2db1816aee57594a7f686c71b3',
   '../installed-custom-tools.ts':
     '103aa54c9df80d683bb0a8f58fa296970e5be0bad0a37acb3a7b2b7e32079af3',
   '../integration-tool-discovery.ts':
@@ -4226,7 +4226,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '2fb5dcfc46d720ece0b5fcf25aa892ce9b9d4bca56818ff75a0d87a4754b3802',
   '../keychain-vault.ts': 'ab7815cacdd3e3936bddd862c937f095ce6e27af38ec437b1f47bda84518088c',
   '../knowledge-adapter-cache.ts':
-    'a774235351021801a6dbd0a23d53360d6beb510512176a86140ef7977fbf56e5',
+    '99189d840e39bdf1cb6be78b32544d48740de4de6beee042f06b804b938358fe',
   '../knowledge-draft-store.ts': '1d412689921f7a04a10f7f4842486321bc970d9b9ea6f6a983ff2a948094b639',
   '../knowledge-library-runtime.ts':
     'e0ad96249c276bf5b640197adda676f14121be592abd88f99d5002fc37838c93',
@@ -4234,9 +4234,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'b0192e3ff56deafaff5b506eb55c6c2325c712e825814de6d355b0fe1bbc3087',
   '../knowledge-prewarming.ts': 'd37faec60aa617052fc5db01466aee767e494b3f23ed23529754503d8d33dcdc',
   '../knowledge-publication-bridge.ts':
-    '79543edeacc9f8973130dcab7a80dcc26e0c32677fa5d3e73a3c75ef9a8e5cd7',
+    'c5158d67d2565b307545df9d958134106f8ba6fea53bde99839a88882f970132',
   '../knowledge-store-config.ts':
-    'd9b5b6066a5202b1d3e970dabb314e4ad35558d73ffbb7ba0b9f7bd4a0efc15e',
+    '85137267cee4baafc665eab3c79a40e73cddb6cd77b43c0a11258b7ba5296c37',
   '../knowledge-view.ts': '0582477ca1248067b1c10a97509f0a518343a8aa388f669d8297ef45e87b8559',
   '../lazy-mcp-source.ts': 'bd93f94687b160ad0df2fa761a4287a6d76d1186d6736811408c91b9dcf49dae',
   '../legacy-chat-delivery.ts': '30e041a7b8d1279cefae9198639444fa8e3dd4f76386598ec50ce66741f09f5c',
@@ -4397,7 +4397,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '80de415c99219bfa5f4b371ef3ab6b247f22211610418bce69e2980dae58e431',
   '../openshell-runtime-policy.ts':
     '9733d55cd1cb15dcf68dd844fd85861bf4fece6f3d46e1926ec9c416dd59d7f2',
-  '../openshell-runtime.ts': '4289834fb795911bc8952a141dd592ad695621e3e43fa590de1395094a5a1c95',
+  '../openshell-runtime.ts': '943283d1f69f608c2136c52ff49da6548708937b063158c966f729aa2f460cd0',
   '../openshell-secret-protocol.ts':
     '04f5e24059c96301730d1e9311053d7bf99adc03aa2b4c699b04b7d4028d3c04',
   '../openshell-secret-vault.ts':
@@ -4569,7 +4569,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../public-replay-error.ts': '69465ce7be2747e5e41131bdbf83fddf7f7f43b8147ab51711c90fa5bd2d4b31',
   '../public-web-fetch.ts': 'df8b576dd1ca06be5a038b4a137d88a939cabb48a09528d4d761d669caeb10f4',
   '../published-host-knowledge.ts':
-    '86e2d852fe6904e90d07ffbf2908ab59d82c7f10a1eda92dd6af3be47a78b52f',
+    '90cccb64191717bf931c8677e2d0b543c24bdd140b6110d8e840286109286179',
   '../qualified-local-repository-actor.ts':
     '1ca1f0f907d2f806abdd6a8495868c45bbc2f35fd5fa191dfcce702acedc388c',
   '../qualified-local-repository-task.ts':

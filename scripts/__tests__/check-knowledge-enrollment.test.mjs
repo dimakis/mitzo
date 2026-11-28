@@ -111,12 +111,12 @@ it.each(['dotenv', 'plist'])(
     if (source === 'dotenv')
       writeFileSync(
         join(f.current, '.env'),
-        readFileSync(join(f.current, '.env'), 'utf8') + 'MITZO_LOCAL_KNOWLEDGE_ENABLED=1\n',
+        readFileSync(join(f.current, '.env'), 'utf8') + 'MITZO_LOCAL_KNOWLEDGE_ENABLED=0\n',
       );
     else
       execFileSync('python3', [
         '-c',
-        'import plistlib,sys;p=plistlib.load(open(sys.argv[1],"rb"));p["EnvironmentVariables"]={"MITZO_LOCAL_KNOWLEDGE_ENABLED":"1"};plistlib.dump(p,open(sys.argv[1],"wb"))',
+        'import plistlib,sys;p=plistlib.load(open(sys.argv[1],"rb"));p["EnvironmentVariables"]={"MITZO_LOCAL_KNOWLEDGE_ENABLED":"0"};plistlib.dump(p,open(sys.argv[1],"wb"))',
         f.plist,
       ]);
     const missing = f.run();
@@ -126,7 +126,7 @@ it.each(['dotenv', 'plist'])(
     expect(f.run(['--allow-knowledge-enrollment-change']).status).toBe(0);
     writeFileSync(
       join(f.next, '.env'),
-      readFileSync(join(f.next, '.env'), 'utf8') + 'MITZO_LOCAL_KNOWLEDGE_ENABLED=1\n',
+      readFileSync(join(f.next, '.env'), 'utf8') + 'MITZO_LOCAL_KNOWLEDGE_ENABLED=0\n',
     );
     expect(f.run().status).toBe(0);
     mkdirSync(join(f.next, 'scripts'));
@@ -134,7 +134,7 @@ it.each(['dotenv', 'plist'])(
     const candidatePlist = join(f.next, 'candidate.plist');
     execFileSync('python3', [
       '-c',
-      'import plistlib,sys;plistlib.dump({"WorkingDirectory":sys.argv[2],"ProgramArguments":[sys.argv[2]+"/scripts/start.sh"],"EnvironmentVariables":{"MITZO_LOCAL_KNOWLEDGE_ENABLED":"0"}},open(sys.argv[1],"wb"))',
+      'import plistlib,sys;plistlib.dump({"WorkingDirectory":sys.argv[2],"ProgramArguments":[sys.argv[2]+"/scripts/start.sh"],"EnvironmentVariables":{"MITZO_LOCAL_KNOWLEDGE_ENABLED":"1"}},open(sys.argv[1],"wb"))',
       candidatePlist,
       f.next,
     ]);

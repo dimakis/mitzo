@@ -9,10 +9,15 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
   KnowledgePublicationBridge,
+  KnowledgePublicationUnavailableError,
   type KnowledgeBundleSelection,
   type PublishedKnowledgeSource,
 } from './knowledge-publication-bridge.js';
+import { lastKnownGoodKnowledgeStore } from './knowledge-last-known-good.js';
+import { codexPrivateDirectory } from './codex-private-path.js';
+import { createLogger } from './logger.js';
 const execute = promisify(execFile);
+const log = createLogger('knowledge-store');
 const absolute = z.string().refine(isAbsolute);
 const commit = z.string().regex(/^[a-f0-9]{40}$/);
 const id = z.string().regex(/^[a-zA-Z0-9_-]+$/);
@@ -49,6 +54,9 @@ const MgmtConfig = z.object({
   mitzoRepo: absolute,
   builderCommit: commit,
   portablePolicy: z.boolean().default(false),
+  // When set, the MGMT adapter restores a missing builder itself and reports
+  // `stage=builder`; Mitzo's preflight would otherwise prevent that recovery.
+  builderSourceUrl: z.string().min(1).optional(),
 });
 /** Bounded adapter failure categories. Adapter output, paths and credentials stay private. */
 export type KnowledgeAdapterFailureReason = 'builder_unavailable' | 'conversion_failed';
@@ -111,6 +119,8 @@ export interface KnowledgeStore {
   id: string;
   reconcile(signal: AbortSignal): Promise<KnowledgeBundleSelection>;
   prewarm?(signal: AbortSignal): Promise<unknown>;
+  /** Latest host observation for operators and agents (last-known-good policy). */
+  freshness?(): import('./knowledge-last-known-good.js').KnowledgeFreshness | undefined;
 }
 function json(path: string): unknown {
   return JSON.parse(readFileSync(path, 'utf8'));
@@ -214,25 +224,27 @@ export function mgmtKnowledgeAdapter(
     if (cached) return cached;
     // The MGMT seed builder runs this exact probe before converting. Its host
     // directory lives outside adapter state, so report its loss specifically
-    // instead of as an anonymous conversion failure.
-    try {
-      await execute(
-        'git',
-        [
-          '-c',
-          'core.hooksPath=/dev/null',
-          '-C',
-          adapter.mitzoRepo,
-          'cat-file',
-          '-e',
-          `${adapter.builderCommit}^{commit}`,
-        ],
-        { env, signal, timeout: 30000, maxBuffer: 1024 * 1024 },
-      );
-    } catch {
-      signal.throwIfAborted();
-      throw new KnowledgeAdapterError('builder_unavailable');
-    }
+    // instead of as an anonymous conversion failure. A self-provisioning
+    // adapter owns that recovery and reports its own bounded builder stage.
+    if (!adapter.builderSourceUrl)
+      try {
+        await execute(
+          'git',
+          [
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-C',
+            adapter.mitzoRepo,
+            'cat-file',
+            '-e',
+            `${adapter.builderCommit}^{commit}`,
+          ],
+          { env, signal, timeout: 30000, maxBuffer: 1024 * 1024 },
+        );
+      } catch {
+        signal.throwIfAborted();
+        throw new KnowledgeAdapterError('builder_unavailable');
+      }
     let output: {
       status?: string;
       publishedCommit?: string;
@@ -333,9 +345,43 @@ export function knowledgeStoreFromEnvironment(env: NodeJS.ProcessEnv): Knowledge
     },
     mgmtKnowledgeAdapter(selected.adapter, source.url, Boolean(source.spokePolicy)),
   );
-  return {
-    id: selected.id,
-    reconcile: (signal) => bridge.reconcile(signal),
-    prewarm: (signal) => bridge.prewarm(signal),
-  };
+  const adapterRoot = MgmtConfig.parse(json(selected.adapter.config)).root;
+  return lastKnownGoodKnowledgeStore(
+    {
+      id: selected.id,
+      reconcile: (signal) => bridge.reconcile(signal),
+      prewarm: (signal) => bridge.prewarm(signal),
+    },
+    {
+      recordPath: join(codexPrivateDirectory(), 'knowledge', `${selected.id}-last-verified.json`),
+      bundleRoot: join(adapterRoot, 'publications'),
+      classify: knowledgeFailureReason,
+      log,
+    },
+  );
+}
+
+/** Local Mac routes (Claude SDK, Codex, Symposium seats) use the enrolled host store by
+ * default. `MITZO_LOCAL_KNOWLEDGE_ENABLED=0` opts out; `1` requires a store. */
+export function localKnowledgeStore(
+  env: NodeJS.ProcessEnv,
+  openShellStore?: KnowledgeStore,
+): KnowledgeStore | undefined {
+  const setting = env.MITZO_LOCAL_KNOWLEDGE_ENABLED;
+  if (setting === '0') return undefined;
+  const store = openShellStore ?? knowledgeStoreFromEnvironment(env);
+  if (!store && setting === '1')
+    throw Error('Local knowledge refresh requires an enrolled knowledge store');
+  return store;
+}
+
+/** Bounded category for staleness notices and logs. */
+export function knowledgeFailureReason(error: unknown): string {
+  const adapter = knowledgeAdapterDiagnostic(error).adapterReason;
+  if (adapter) return adapter;
+  for (let depth = 0; depth < 16 && error instanceof Error; depth++) {
+    if (error instanceof KnowledgePublicationUnavailableError) return 'publisher_unavailable';
+    error = error.cause;
+  }
+  return 'publication_unverified';
 }

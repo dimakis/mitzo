@@ -53,6 +53,8 @@ export interface KnowledgeBundleSelection {
   sourceCommit: string;
   /** Exact baseline bytes whose Markdown entries passed publisher policy verification. */
   baselineSha256: string;
+  /** Set by the host's last-known-good policy; absent from direct bridge selections. */
+  freshness?: import('./knowledge-last-known-good.js').KnowledgeFreshness;
 }
 export interface PublishedKnowledgeSource {
   id: string;

@@ -53,7 +53,34 @@ export function cachedKnowledgeConversion(
     !isDeepStrictEqual(receipt, state.receipt)
   )
     throw Error('Cached knowledge bundle provenance changed');
-  const records = baseline.files;
+  const seed = verifyKnowledgeBundleFiles(directory, baseline, signal);
+  return { seed, sourceCommit: identity.revision, baselineSha256: hash(raw) };
+}
+
+/** A previously verified selection, re-verified completely before it is served again. */
+export function reverifiedKnowledgeBundle(
+  selection: KnowledgeBundleSelection,
+  signal: AbortSignal,
+): KnowledgeBundleSelection {
+  signal.throwIfAborted();
+  if (!isAbsolute(selection.seed) || realpathSync(selection.seed) !== selection.seed)
+    throw Error('Retained knowledge bundle moved');
+  const directory = join(selection.seed, '..');
+  const raw = physicalFile(join(directory, 'baseline.json'));
+  const baseline = JSON.parse(raw.toString());
+  if (hash(raw) !== selection.baselineSha256 || baseline.startingCommit !== selection.sourceCommit)
+    throw Error('Retained knowledge bundle provenance changed');
+  verifyKnowledgeBundleFiles(directory, baseline, signal);
+  return { ...selection };
+}
+
+/** Every file under `directory/mgmt` must match its baseline record exactly, with none extra. */
+function verifyKnowledgeBundleFiles(
+  directory: string,
+  baseline: { files?: unknown },
+  signal: AbortSignal,
+): string {
+  const records = baseline.files as Record<string, { sha256: string; mode: string }> | undefined;
   if (!records || typeof records !== 'object' || Array.isArray(records))
     throw Error('Cached knowledge file manifest is invalid');
   const remaining = new Set(Object.keys(records));
@@ -85,5 +112,5 @@ export function cachedKnowledgeConversion(
   };
   walk(seed);
   if (remaining.size) throw Error('Cached knowledge files are missing');
-  return { seed, sourceCommit: identity.revision, baselineSha256: hash(raw) };
+  return seed;
 }

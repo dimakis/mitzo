@@ -33,6 +33,7 @@ import {
 } from './openshell-runtime-policy.js';
 import { load } from 'js-yaml';
 import { knowledgeStoreFromEnvironment, type KnowledgeStore } from './knowledge-store-config.js';
+import type { KnowledgeFreshness } from './knowledge-last-known-good.js';
 import type { KnowledgeBundleSelection } from './knowledge-publication-bridge.js';
 import type { KnowledgeAdoptionSelection } from './codex-conversation-store.js';
 import { verifyPreparedSeed } from '../scripts/verify-openshell-production.mjs';
@@ -136,6 +137,8 @@ export interface OpenShellKnowledgeSelection {
   knowledgeRoot: string;
   manifestSha256: string;
   context: OpenShellBootContext;
+  /** Present when the host served a retained bundle because fresh publication failed. */
+  freshness?: KnowledgeFreshness;
 }
 
 export interface OpenShellRuntime {
@@ -2982,6 +2985,7 @@ export class OpenShellRuntimeManager {
       signal.throwIfAborted();
       const adopted: OpenShellKnowledgeSelection = {
         ...selection,
+        ...(publication?.freshness?.status === 'stale' ? { freshness: publication.freshness } : {}),
         context: BootContext.parse(context),
         adoption: {
           storeId: this.config.knowledgeStore?.id ?? 'mgmt',

@@ -40,7 +40,7 @@ e=p.get('EnvironmentVariables',{})
 if not isinstance(e,dict) or any(not isinstance(k,str) or not isinstance(v,str) for k,v in e.items()): raise ValueError()
 a=p.get('ProgramArguments')
 launcher=a[0] if isinstance(a,list) and len(a)==1 and isinstance(a[0],str) else None
-print(json.dumps({'launcher':launcher,'program':p.get('Program'),'directory':p.get('WorkingDirectory'),'enrollment':e.get('${key}'),'localEnabled':e.get('${localKey}')=='1','presence':{k:bool(v) for k,v in e.items()}}))
+print(json.dumps({'launcher':launcher,'program':p.get('Program'),'directory':p.get('WorkingDirectory'),'enrollment':e.get('${key}'),'localEnabled':e.get('${localKey}')!='0','presence':{k:bool(v) for k,v in e.items()}}))
 `,
         path,
       ],
@@ -121,7 +121,8 @@ function enrollment({ env, present }) {
     path: realpathSync(env[key]),
     config,
     credentialPresent: present(publisher.readTokenEnv),
-    localEnabled: env[localKey] === '1',
+    // Default-on: any enrolled store also serves Local Mac routes unless opted out with '0'.
+    localEnabled: env[localKey] !== '0',
   };
 }
 try {
