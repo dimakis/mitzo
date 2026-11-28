@@ -125,7 +125,11 @@ function failureReason(detail, cause) {
     ? 'filesystem_denied'
     : /\bENOSPC\b/.test(detail)
       ? 'insufficient_space'
-      : /\b(?:EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT)\b/.test(detail)
+      : // node-gyp downloads Node headers with undici, which reports a refused
+        // transport as a cancelled request or fetch failure rather than an errno.
+        /\b(?:EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|UND_ERR_[A-Z_]+)\b|Request was cancelled|fetch failed/.test(
+            detail,
+          )
         ? 'network_unavailable'
         : /package(?:-lock)?\.json.*(?:in sync|synchron)|npm ci.*(?:in sync|lock)/i.test(detail)
           ? 'lockfile_mismatch'

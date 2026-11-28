@@ -212,6 +212,14 @@ it.each([
   ['npm error code EAI_AGAIN token=secret', 'network_unavailable'],
   ['gyp ERR! find Python token=secret', 'native_toolchain'],
   [
+    [
+      'npm error gyp http GET https://nodejs.org/download/release/v24.22.3/node-v24.22.3-headers.tar.gz',
+      'npm error gyp ERR! configure error',
+      'npm error gyp ERR! stack Error: Request was cancelled. token=secret',
+    ].join('\n'),
+    'network_unavailable',
+  ],
+  [
     'npm ci can only install when package.json and package-lock.json are in sync',
     'lockfile_mismatch',
   ],
