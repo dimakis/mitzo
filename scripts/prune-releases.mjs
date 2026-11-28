@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+/**
+ * Release retention: keep the live release and one rollback, prune the rest.
+ *
+ *   node scripts/prune-releases.mjs --root DIR --live DIR [--previous DIR] [--dry-run]
+ *
+ * A release is a directory named `<ref>-<12 hex commit>` directly under the
+ * release root. In-progress `.build.*` directories are never touched. Releases
+ * referenced by a launchd agent or used as a process working directory are kept.
+ * Each decision is printed as one JSON line.
+ */
+import console from 'node:console';
+import process from 'node:process';
+import { execFile } from 'node:child_process';
+import { lstat, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const RELEASE_NAME = /^[A-Za-z0-9._-]+-[0-9a-f]{12}$/;
+
+/** Working directories of running processes (macOS/Linux `lsof`). */
+export function processWorkingDirectories() {
+  return new Promise((done) =>
+    execFile(
+      'lsof',
+      ['-a', '-d', 'cwd', '-F', 'n'],
+      { maxBuffer: 16 * 1024 * 1024, timeout: 30_000 },
+      (error, stdout) => {
+        // lsof exits 1 when some processes are unreadable; its output is still valid.
+        const paths = new Set(
+          stdout
+            .split('\n')
+            .filter((line) => line.startsWith('n/'))
+            .map((line) => line.slice(1)),
+        );
+        if (error && !paths.size) console.error(JSON.stringify({ warning: 'lsof_unavailable' }));
+        done(paths);
+      },
+    ),
+  );
+}
+
+/** Release names mentioned by any launchd agent definition. */
+export async function launchAgentReferences(
+  root,
+  agents = join(homedir(), 'Library', 'LaunchAgents'),
+) {
+  const names = new Set();
+  const entries = await readdir(agents).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.endsWith('.plist')) continue;
+    const text = await readFile(join(agents, entry), 'utf8').catch(() => '');
+    for (const match of text.matchAll(/[^<>"\s]+/g)) {
+      const path = match[0];
+      if (dirname(path) === root || path.startsWith(`${root}/`))
+        names.add(path.slice(root.length + 1).split('/')[0]);
+    }
+  }
+  return names;
+}
+
+export async function pruneReleases({
+  root,
+  live,
+  previous,
+  apply = true,
+  inUse = async () => processWorkingDirectories(),
+  referenced = async () => new Set(),
+  log = () => {},
+}) {
+  const releaseRoot = await realpath(resolve(root));
+  const liveName = basename(resolve(live));
+  if (dirname(resolve(live)) !== releaseRoot && dirname(resolve(live)) !== resolve(root))
+    throw new Error(`The live release must be directly under ${releaseRoot}`);
+  const entries = [];
+  for (const entry of await readdir(releaseRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !RELEASE_NAME.test(entry.name)) continue;
+    const info = await lstat(join(releaseRoot, entry.name));
+    if (!info.isSymbolicLink()) entries.push({ name: entry.name, mtimeMs: info.mtimeMs });
+  }
+  if (!entries.some((entry) => entry.name === liveName))
+    throw new Error(`The live release ${liveName} is not present under ${releaseRoot}`);
+  const previousName =
+    previous && dirname(resolve(previous)) === dirname(resolve(live))
+      ? basename(resolve(previous))
+      : undefined;
+  const rollback =
+    (previousName && previousName !== liveName && entries.some((e) => e.name === previousName)
+      ? previousName
+      : undefined) ??
+    entries.filter((entry) => entry.name !== liveName).sort((a, b) => b.mtimeMs - a.mtimeMs)[0]
+      ?.name;
+  const working = await inUse();
+  const agentReferences = await referenced(releaseRoot);
+  const result = { kept: [], pruned: [], reasons: {} };
+  for (const { name } of entries) {
+    const path = join(releaseRoot, name);
+    const busy = [...working].some((cwd) => cwd === path || cwd.startsWith(`${path}/`));
+    const reason =
+      name === liveName
+        ? 'live'
+        : name === rollback
+          ? 'rollback'
+          : busy
+            ? 'in-use'
+            : agentReferences.has(name)
+              ? 'launch-agent'
+              : undefined;
+    result.reasons[name] = reason ?? 'beyond-retention';
+    if (reason) {
+      result.kept.push(name);
+      log({ release: name, action: 'keep', reason });
+      continue;
+    }
+    result.pruned.push(name);
+    log({ release: name, action: apply ? 'prune' : 'would-prune', reason: 'beyond-retention' });
+    if (apply) await rm(path, { recursive: true, force: true });
+  }
+  return result;
+}
+
+async function main(argv) {
+  const value = (flag) => {
+    const index = argv.indexOf(flag);
+    return index === -1 ? undefined : argv[index + 1];
+  };
+  const root = value('--root');
+  const live = value('--live');
+  if (!root || !live) {
+    console.error('usage: prune-releases.mjs --root DIR --live DIR [--previous DIR] [--dry-run]');
+    process.exit(2);
+  }
+  await pruneReleases({
+    root,
+    live,
+    previous: value('--previous'),
+    apply: !argv.includes('--dry-run'),
+    referenced: (releaseRoot) => launchAgentReferences(releaseRoot),
+    log: (line) => console.log(JSON.stringify({ module: 'release-retention', ...line })),
+  });
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(JSON.stringify({ module: 'release-retention', error: String(error.message) }));
+    process.exit(1);
+  });

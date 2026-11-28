@@ -264,4 +264,43 @@ esac
       expect(compose).toContain(port);
     }
   });
+
+  it('provisions a per-bucket disk gauge and disk alerts on the Loki data source', () => {
+    const dashboard = JSON.parse(
+      readFileSync(
+        resolve(ROOT, 'infra/grafana/provisioning/dashboards/json/mitzo-observability.json'),
+        'utf8',
+      ),
+    ) as { panels: Array<{ title: string; targets?: Array<{ expr?: string }> }> };
+    const panel = (title: string) => dashboard.panels.find((item) => item.title === title);
+    expect(panel('Free disk space')?.targets?.[0].expr).toContain('unwrap freeBytes');
+    expect(panel('Disk usage by bucket')?.targets?.[0].expr).toMatch(/by \(bucket\).*unwrap bytes/);
+    expect(panel('Disk retention decisions')?.targets?.[0].expr).toContain('disk-retention');
+    const ids = new Set(dashboard.panels.map((item) => (item as { id?: number }).id));
+    expect(ids.size).toBe(dashboard.panels.length);
+
+    const alerting = yaml.load(
+      readFileSync(resolve(ROOT, 'infra/grafana/provisioning/alerting/mitzo-disk.yaml'), 'utf8'),
+    ) as {
+      groups: Array<{
+        rules: Array<{
+          uid: string;
+          noDataState: string;
+          data: Array<{ datasourceUid: string; model: { expr?: string } }>;
+        }>;
+      }>;
+    };
+    const rules = Object.fromEntries(
+      alerting.groups.flatMap((group) => group.rules).map((rule) => [rule.uid, rule]),
+    );
+    expect(Object.keys(rules).sort()).toEqual([
+      'mitzo-disk-below-floor',
+      'mitzo-disk-gauge-silent',
+      'mitzo-disk-retention-failed',
+    ]);
+    // A silent gauge means the server or its logger stopped: alert on no data.
+    expect(rules['mitzo-disk-gauge-silent'].noDataState).toBe('Alerting');
+    for (const rule of Object.values(rules))
+      expect(rule.data[0]).toMatchObject({ datasourceUid: 'P8E80F9AEF21F6940' });
+  });
 });

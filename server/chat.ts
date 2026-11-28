@@ -6166,7 +6166,7 @@ export async function interruptChat(
 export function cleanupSessionWorktrees(
   session: import('./session-registry.js').ManagedSession,
 ): void {
-  log.info('retaining session workspaces for owned retirement', {
+  log.info('retaining session workspaces; the disk retention policy reclaims them once idle', {
     sessionId: session.sessionId,
     workspaces: session.worktreePaths.size,
   });

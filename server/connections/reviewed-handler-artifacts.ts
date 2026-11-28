@@ -168,9 +168,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '8f2ad5edefa5173b3bde0000e5508eda9aa06f8042680fc6f3bedcf6a7b89ec8',
   '../__tests__/logger.test.ts': '85d7949fc6644fe3bb65071e258fad21251623bd6e2c791eaa647f14d8703252',
   '../__tests__/observability-config.test.ts':
-    'fa39ed82f927a0900ee382a24612c2c24a911c844d95163fc4dfa43a821a3e2c',
+    '2b3832642d4edb6d8a3e54b73b82409b11b51800ca125e09f326fa14d6e62f26',
   '../../infra/grafana/provisioning/dashboards/json/mitzo-observability.json':
-    '66726c8d132555d62821e320b339584e9f77d1f310b7dd68e7c574492194b353',
+    '77b1218d6b6121931a11f7f1708623e094f13fa44f970805cea88aca9f783088',
   '../../infra/grafana/provisioning/datasources/datasources.yaml':
     '2d8c098f03801d6c41d3ee5e1aeeb2792b87d30b9b7b1a8f2c252875474bcf85',
   '../../infra/jaeger-v2-config.yaml':
@@ -1977,7 +1977,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/ci-unit-shards.mjs':
     '258e043afa0e4bc105387a928982620f4a1c1c66e2e190e3c9430b0702a48720',
   '../../scripts/create-release.sh':
-    '19cfdc6759184886349bc77a503c353ccb221a07b42c3872e93f5d3d03e65f8c',
+    'bcc957a8f6d8ff90687ff7d71d2fa6ca48004917d5d713c5c5d6f87e19b04f1c',
   '../../scripts/deploy.sh': 'da5b4ebae36cc6a35dd6a70a09f522469dc3841195a8e483ffcffda4492c2992',
   '../../scripts/deployment-maintenance-bootstrap.mjs':
     '9f6f6034dd5effc7cddee9f8243d410e54cf6269c87884ee235ffaa09893c869',
@@ -3941,7 +3941,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../chat-event-stream.ts': 'a77fdefdccda2b8bb2c5e3c53d84c161cf145d43e3e014db1083ec40cf891037',
   '../chat-metadata.ts': 'eda5471752209730f7eda3da7f9f91dcee8d4fa7613f58e29b1b5f2cef783a43',
   '../chat-rest-handler.ts': '179119fc3d7019655b0fd7dacc94c4592ab62c24c3beaaf12b2b81f32bc9d957',
-  '../chat.ts': 'd7079f42d2373f1f8158b0fed8a781f7e4f80f067a38cee5978c945267660904',
+  '../chat.ts': '58dcb9afb32c5ea52a37c8ba108add06e563ea8f180afdca3b735042d88ebf35',
   '../claude-turn-attribution.ts':
     'df91ef6cf912d7ba7e3405fce233ccf563bea53740041725b40783ee3b82b64d',
   '../__tests__/claude-turn-attribution.test.ts':
@@ -5081,7 +5081,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'eb377ad70361797cb34de00c1974952b76cd81041da7668631b138cf5d44473f',
   '../workspace-runtime-private-paths.ts':
     '410c17be4af2845dd2f6a8fad8da345d20df29bd4bb981ee588e6e062f81185d',
-  '../worktree.ts': '04fa606e39c778c55dd5e82a1935dc3b2bd4dbc347e7388d1adf6e271485a90f',
+  '../worktree.ts': '28313202338c1e2e68b3bcce2480d6c0392a9b736d0945cfb380e68f3b544dff',
   '../ws-handler-v2.ts': 'aaba841636efed833ce43840180b1bb76bb8d9b47ca62422a6bad61907058769',
   'capabilities/approval.ts': '23f8d2d336c01d4680c322b105f1125bc66cc4ac5c7b2a910afcba5d31f48508',
   'capabilities/github-publish-pr-transport.ts':

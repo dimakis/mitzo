@@ -733,7 +733,8 @@ export async function hasUncommittedWorkAsync(worktreePath: string): Promise<str
   }
 }
 
-/** Legacy inventory only. Age/status never grants retirement authority. */
+/** Legacy inventory only. Age/status never grants retirement authority here;
+ * reclamation is owned by the disk retention policy (disk-retention.ts). */
 export interface WorktreeCleanupSummary {
   policy: WorktreeCleanupPolicy;
   scanned: number;
