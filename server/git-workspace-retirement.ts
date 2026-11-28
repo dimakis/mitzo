@@ -126,7 +126,14 @@ function git(
         );
       },
     );
-    child.stdin?.end(options.input ?? '');
+    // Git may exit before reading stdin; that EPIPE is expected and its exit
+    // status (handled above) decides the outcome. Any other stdin error fails.
+    child.stdin?.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EPIPE')
+        fail(new GitRetirementError('git_stdin_failed', `git ${args[0]} stdin failed`));
+    });
+    if (options.input !== undefined) child.stdin?.end(options.input);
+    else child.stdin?.end();
   });
 }
 
