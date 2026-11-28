@@ -108,7 +108,7 @@ describe('disk gauge', () => {
     root = await mkdtemp(join(tmpdir(), 'mitzo-disk-bucket-'));
     const measured = await measureBucket({ name: 'fixture', path: root });
     expect(measured).toMatchObject({ bucket: 'fixture', available: true });
-    expect(measured.bytes).toBeGreaterThanOrEqual(0);
+    expect(measured.available && measured.bytes).toBeGreaterThanOrEqual(0);
     const missing = await measureBucket({ name: 'missing', path: join(root, 'absent') });
     expect(missing).toMatchObject({
       bucket: 'missing',

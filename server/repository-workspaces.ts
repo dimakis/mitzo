@@ -12,11 +12,15 @@ import {
   type RepositoryWorkspaceRestoration,
 } from './repository-workspace-restoration.js';
 import {
+  retireOwnedGitWorkspace,
   retireOwnedWorkspace,
+  restoreOwnedGitSnapshot,
   restoreWorkspaceArchive,
+  verifyGitSnapshotRestoration,
   verifyWorkspaceArchiveRestoration,
   removePreservedWorkspace,
   WorkspaceRetirementReceiptSchema,
+  type GitWorkspaceRetirementOwner,
   type WorkspaceRetirementReceipt,
   type WorkspaceRetirementOwner,
 } from './workspace-preservation.js';
@@ -1404,12 +1408,19 @@ export class RepositoryWorkspaces {
       const record = JSON.parse(row.record) as RepositoryWorkspace;
       const archives = [
         record.retirement?.receipt.archive,
-        ...(record.restorations ?? []).map((restoration) => restoration.retirement.archive),
+        record.retirement?.receipt.snapshot,
+        ...(record.restorations ?? []).flatMap((restoration) => [
+          restoration.retirement.archive,
+          restoration.retirement.snapshot,
+        ]),
       ];
       for (const archive of archives)
         if (archive && !claims.some((claim) => claim.directory === archive.directory))
           claims.push({
-            id: record.id + ':archive:' + archive.sha256,
+            id:
+              record.id +
+              ':archive:' +
+              ('sha256' in archive ? archive.sha256 : archive.manifestSha256),
             directory: archive.directory,
             ownership: 'owned',
             state: 'resumable',
@@ -1456,7 +1467,6 @@ export class RepositoryWorkspaces {
             record.state !== 'claimed' ||
             record.sandbox ||
             !record.taskIdentity ||
-            record.taskIdentity.linkedGit ||
             !record.conversationId ||
             primaryConversation(record) !== record.conversationId ||
             this.getForConversation(record.conversationId)?.id !== record.id
@@ -1589,6 +1599,43 @@ export class RepositoryWorkspaces {
       await assertCurrent();
       await mkdir(archiveRoot, { recursive: true, mode: 0o700 });
       await assertCurrent();
+      const recordReceipt = async (receipt: WorkspaceRetirementReceipt) => {
+        await assertCurrent();
+        const original = JSON.stringify(record);
+        const checked = WorkspaceRetirementReceiptSchema.parse(receipt);
+        record = {
+          ...record,
+          ...(checked.state === 'retired' && kind === 'unused'
+            ? { state: 'discarded' as const }
+            : {}),
+          retirement: {
+            version: 1,
+            leaseId,
+            expiresAt: Date.now() + 300000,
+            receipt: checked,
+            kind,
+            disposition: checked.state === 'retired' ? 'retired' : 'retiring',
+          },
+        };
+        this.save(record, original);
+      };
+      // Used tasks (independent or linked) keep only a Git bundle/patch snapshot
+      // and are deleted. A retirement begun as a byte archive finishes that way.
+      if (kind === 'task' && !previous?.archive) {
+        await retireOwnedGitWorkspace(
+          Object.freeze<GitWorkspaceRetirementOwner>({
+            operationId: initial.operationId,
+            workspaceId: id,
+            directory: path,
+            rootIdentity: initial.rootIdentity,
+            archiveRoot,
+            previousReceipt: previous,
+            assertCurrent,
+            record: recordReceipt,
+          }),
+        );
+        return;
+      }
       await retireOwnedWorkspace(
         Object.freeze<WorkspaceRetirementOwner>({
           operationId: initial.operationId,
@@ -1598,26 +1645,7 @@ export class RepositoryWorkspaces {
           archiveRoot,
           previousReceipt: previous,
           assertCurrent,
-          record: async (receipt: WorkspaceRetirementReceipt) => {
-            await assertCurrent();
-            const original = JSON.stringify(record);
-            const checked = WorkspaceRetirementReceiptSchema.parse(receipt);
-            record = {
-              ...record,
-              ...(checked.state === 'retired' && kind === 'unused'
-                ? { state: 'discarded' as const }
-                : {}),
-              retirement: {
-                version: 1,
-                leaseId,
-                expiresAt: Date.now() + 300000,
-                receipt: checked,
-                kind,
-                disposition: checked.state === 'retired' ? 'retired' : 'retiring',
-              },
-            };
-            this.save(record, original);
-          },
+          record: recordReceipt,
           remove: async (expected, archive) => {
             await assertCurrent();
             await removePreservedWorkspace(path, expected, archive);
@@ -1656,7 +1684,7 @@ export class RepositoryWorkspaces {
       const previousTaskIdentity = structuredClone(record.taskIdentity);
       const receipt = WorkspaceRetirementReceiptSchema.parse(record.retirement.receipt);
       if (
-        !receipt.archive ||
+        (!receipt.archive && !receipt.snapshot) ||
         receipt.directory !== record.directory ||
         !isDeepStrictEqual(receipt.rootIdentity, previousTaskIdentity.root)
       )
@@ -1676,6 +1704,16 @@ export class RepositoryWorkspaces {
       };
       await externalCurrent();
       const reconciling = record.retirement.disposition === 'restoring';
+      // Git snapshots (bundle/patch) and legacy byte archives restore the same way:
+      // private scratch, journalled identity, exclusive publication.
+      const verifyRestoration = () =>
+        receipt.snapshot
+          ? verifyGitSnapshotRestoration(receipt.snapshot, receipt.directory)
+          : verifyWorkspaceArchiveRestoration(receipt.archive!, receipt.directory);
+      const restoreInto = (attempt: Parameters<typeof restoreOwnedGitSnapshot>[2]) =>
+        receipt.snapshot
+          ? restoreOwnedGitSnapshot(receipt.snapshot, receipt.directory, attempt)
+          : restoreWorkspaceArchive(receipt.archive!, receipt.directory, attempt);
       if (!reconciling && existsSync(receipt.directory))
         throw Error('An existing directory requires its original restoration journal');
       if ((record.retirement.restorationAttempts?.length ?? 0) >= 100)
@@ -1716,9 +1754,9 @@ export class RepositoryWorkspaces {
         if (!publication)
           throw Error('Existing restoration requires its journalled publication identity');
         publicationRoot = publication.rootIdentity;
-        await verifyWorkspaceArchiveRestoration(receipt.archive, receipt.directory);
+        await verifyRestoration();
       } else
-        await restoreWorkspaceArchive(receipt.archive, receipt.directory, {
+        await restoreInto({
           id: leaseId,
           assertCurrent: current,
           recordPrepared: async (rootIdentity) => {
@@ -1747,7 +1785,7 @@ export class RepositoryWorkspaces {
       await current();
       if (!publicationRoot || !isDeepStrictEqual(restored.root, publicationRoot))
         throw Error('Journalled restoration publication identity changed');
-      await verifyWorkspaceArchiveRestoration(receipt.archive, receipt.directory);
+      await verifyRestoration();
       await current();
       const taskIdentity = {
         ...restored,
