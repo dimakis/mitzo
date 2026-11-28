@@ -14,12 +14,23 @@
 import console from 'node:console';
 import process from 'node:process';
 import { execFile } from 'node:child_process';
-import { lstat, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { appendFile, lstat, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const RELEASE_NAME = /^main-[0-9a-f]{12}$/;
+const JOURNAL = '.release-retention.jsonl';
+
+/** Allocated size via `du -sk`; 0 when it cannot be measured (reported as such). */
+function directoryBytes(path) {
+  return new Promise((done) =>
+    execFile('du', ['-skx', path], { timeout: 120_000 }, (error, stdout) => {
+      const kib = Number(String(stdout).trim().split(/\s+/)[0]);
+      done(Number.isFinite(kib) && String(stdout).trim() ? kib * 1024 : 0);
+    }),
+  );
+}
 
 /** Working directories of running processes (macOS/Linux `lsof`). */
 export function processWorkingDirectories() {
@@ -133,8 +144,26 @@ export async function pruneReleases({
       continue;
     }
     result.pruned.push(name);
-    log({ release: name, action: apply ? 'prune' : 'would-prune', reason: 'beyond-retention' });
-    if (apply) await rm(path, { recursive: true, force: true });
+    const entry = {
+      release: name,
+      directory: path,
+      action: apply ? 'prune' : 'would-prune',
+      reason: 'beyond-retention',
+      policy: 'release-retention',
+      live: liveName,
+      rollback: rollback ?? null,
+    };
+    if (!apply) {
+      log(entry);
+      continue;
+    }
+    const freedBytes = await directoryBytes(path);
+    await rm(path, { recursive: true, force: true });
+    const record = { ...entry, freedBytes, at: new Date().toISOString() };
+    log(record);
+    // Durable, append-only evidence of every deletion; the server shows the
+    // latest entries in GET /api/disk.
+    await appendFile(join(releaseRoot, JOURNAL), JSON.stringify(record) + '\n', { mode: 0o600 });
   }
   return result;
 }

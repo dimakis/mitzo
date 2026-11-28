@@ -63,6 +63,7 @@ export function createLocalSessionRemoval(deps: {
       if (preview(id).action === 'retain') return;
       const record = owned(id)!;
       await deps.workspaces().retireTask(record.id, record.binding, {
+        reason: 'chat-removal',
         assertCurrent: async (current) => {
           assertCurrent();
           if (

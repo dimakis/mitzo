@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
 import { statfsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createLogger, type Logger } from './logger.js';
@@ -239,16 +239,50 @@ export async function measureBucket(
 let statusProviders: {
   usage?: () => DiskUsageReport;
   retention?: () => unknown;
+  /** Journal written by scripts/prune-releases.mjs in the release root. */
+  releaseJournal?: string;
 } = {};
 /** The server registers its gauge and retention sweep here for /api/disk. */
 export function setDiskStatusProviders(next: typeof statusProviders): void {
   statusProviders = next;
 }
-export function diskStatus() {
+export async function diskStatus() {
   return {
     usage: statusProviders.usage?.() ?? null,
     retention: statusProviders.retention?.() ?? null,
+    releaseRetention: statusProviders.releaseJournal
+      ? await readRetentionJournal(statusProviders.releaseJournal)
+      : null,
   };
+}
+
+/** Latest release-retention journal entries (every pruned release with its
+ * reason, policy and bytes). A missing journal means nothing was pruned; an
+ * unreadable one is reported rather than shown as empty. */
+export async function readRetentionJournal(
+  path: string,
+  limit = 50,
+): Promise<{ entries: unknown[]; malformedLines?: number; error?: string }> {
+  let text: string;
+  try {
+    text = await readFile(path, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return { entries: [] };
+    log.warn('release retention journal unreadable', { stage: 'read', code });
+    return { entries: [], error: code ?? 'journal_unreadable' };
+  }
+  const entries: unknown[] = [];
+  let malformedLines = 0;
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      entries.push(JSON.parse(line));
+    } catch {
+      malformedLines++;
+    }
+  }
+  return { entries: entries.slice(-limit), ...(malformedLines ? { malformedLines } : {}) };
 }
 
 export interface DiskUsageReport {

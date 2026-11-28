@@ -4,6 +4,10 @@ import { createReadStream } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
+import { measureBucket } from './disk-guard.js';
+import { createLogger, type Logger } from './logger.js';
+
+const log = createLogger('workspace-retirement');
 
 /** Retirement of a Git workspace without byte-copying it.
  *
@@ -788,13 +792,26 @@ function run(command: string, args: string[]): Promise<string> {
 }
 
 /** Delete an inspected workspace only if a fresh inspection still matches. */
-export async function removeInspectedWorkspace(inspection: GitWorkspaceInspection): Promise<void> {
+export interface WorkspaceDeletionRecord {
+  /** Why the owner retired it, for example `chat-removal` or `closed-and-idle`. */
+  reason: string;
+  /** The snapshot that preserves anything not published. */
+  snapshot?: string;
+  log?: Pick<Logger, 'info'>;
+}
+
+/** Every workspace deletion is logged here, whichever owner requested it. */
+export async function removeInspectedWorkspace(
+  inspection: GitWorkspaceInspection,
+  deletion: WorkspaceDeletionRecord,
+): Promise<void> {
   const current = await inspectGitWorkspace(inspection.directory, { path: inspection.path });
   if (current.refusal || current.fingerprint !== inspection.fingerprint)
     throw new GitRetirementError(
       'workspace_changed_during_retirement',
       'Workspace changed after it was inspected; it was retained',
     );
+  const measured = await measureBucket({ name: 'retirement', path: inspection.directory });
   if (inspection.kind === 'linked')
     await git(inspection.commonDirectory, [
       `--git-dir=${inspection.commonDirectory}`,
@@ -809,6 +826,19 @@ export async function removeInspectedWorkspace(inspection: GitWorkspaceInspectio
       'workspace_removal_incomplete',
       'Workspace directory still exists',
     );
+  (deletion.log ?? log).info('workspace deleted', {
+    directory: inspection.directory,
+    kind: inspection.kind,
+    reason: deletion.reason,
+    policy: 'git-workspace-retirement',
+    snapshot: deletion.snapshot,
+    head: inspection.head,
+    branch: inspection.branch,
+    cleanAndPushed: inspection.cleanAndPushed,
+    unpushedCommits: inspection.unpushedCommits,
+    freedBytes: measured.available ? measured.bytes : null,
+    ...(measured.available ? {} : { sizeUnavailable: measured.code }),
+  });
 }
 
 export interface RetireGitWorkspaceOptions {
@@ -816,6 +846,9 @@ export interface RetireGitWorkspaceOptions {
   operationId: string;
   /** Owner fence, called before each effect. Throwing retains the workspace. */
   assertCurrent?(stage: 'inspected' | 'before-remove'): Promise<void>;
+  /** Why the workspace is retired; recorded with the deletion. */
+  reason?: string;
+  log?: Pick<Logger, 'info'>;
 }
 
 /** Inspect, keep only what cannot be regenerated, verify it, then delete. */
@@ -844,7 +877,11 @@ export async function retireGitWorkspace(
     clean: inspection.cleanAndPushed,
   };
   await options.assertCurrent?.('before-remove');
-  await removeInspectedWorkspace(inspection);
+  await removeInspectedWorkspace(inspection, {
+    reason: options.reason ?? 'retirement',
+    snapshot: destination,
+    log: options.log,
+  });
   return { snapshot, inspection };
 }
 

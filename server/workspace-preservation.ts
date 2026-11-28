@@ -402,6 +402,8 @@ export interface GitWorkspaceRetirementOwner {
   readonly rootIdentity: Readonly<{ dev: number; ino: number }>;
   readonly archiveRoot: string;
   readonly previousReceipt?: WorkspaceRetirementReceipt;
+  /** Logged with the deletion, for example `chat-removal`. */
+  readonly reason?: string;
   assertCurrent(): Promise<void>;
   record(receipt: WorkspaceRetirementReceipt): Promise<void>;
 }
@@ -489,7 +491,10 @@ export async function retireOwnedGitWorkspace(
     const inspection = await inspectGitWorkspace(base.directory);
     await current();
     if (!inspection.refusal && inspection.fingerprint === manifest.fingerprint) {
-      await removeInspectedWorkspace(inspection);
+      await removeInspectedWorkspace(inspection, {
+        reason: owner.reason ?? 'task-retirement',
+        snapshot: snapshot.directory,
+      });
       await current();
       const retired = { ...base, state: 'retired' as const, snapshot };
       await retain(retired);
@@ -526,7 +531,10 @@ export async function retireOwnedGitWorkspace(
   await retain({ ...base, state: 'verified', snapshot });
   await sourceIdentity(base.directory, base.rootIdentity);
   await current();
-  await removeInspectedWorkspace(inspection);
+  await removeInspectedWorkspace(inspection, {
+    reason: owner.reason ?? 'task-retirement',
+    snapshot: snapshot.directory,
+  });
   await current();
   const retired = { ...base, state: 'retired' as const, snapshot };
   await retain(retired);

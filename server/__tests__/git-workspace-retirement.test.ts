@@ -107,6 +107,30 @@ describe('git workspace retirement', () => {
     expect(files).toEqual(['manifest.json']);
   });
 
+  it('logs each workspace deletion with its reason, snapshot and bytes freed', async () => {
+    const f = await fixture();
+    const path = await f.clone('logged');
+    await writeFile(join(path, 'README.md'), 'dirty\n');
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const result = await retireGitWorkspace(path, {
+      archiveRoot: f.archives,
+      operationId: 'op-log',
+      reason: 'chat-removal',
+      log,
+    });
+    expect(log.info).toHaveBeenCalledWith(
+      'workspace deleted',
+      expect.objectContaining({
+        directory: path,
+        reason: 'chat-removal',
+        policy: 'git-workspace-retirement',
+        snapshot: result.snapshot.directory,
+        cleanAndPushed: false,
+        freedBytes: expect.any(Number),
+      }),
+    );
+  });
+
   it('deletes a clean, pushed linked worktree and its worktree registration', async () => {
     const f = await fixture();
     const main = await f.clone('main-checkout');

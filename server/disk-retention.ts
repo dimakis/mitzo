@@ -68,6 +68,12 @@ export interface RetentionDecision {
   action: RetentionAction;
   reason: string;
   outcome?: 'applied' | 'reported' | 'failed';
+  /** Which policy and mode acted, for example `disk-retention:apply`. */
+  policy?: string;
+  /** Exactly what was deleted. */
+  deletedPaths?: string[];
+  /** Snapshot keeping anything unpublished from a retired workspace. */
+  snapshot?: string;
   freedBytes?: number;
   error?: { code: string; stage: string };
 }
@@ -191,6 +197,7 @@ export async function runRetentionSweep(input: {
   const now = input.now ?? Date.now;
   const startedAt = new Date(now()).toISOString();
   const apply = input.policy.mode === 'apply';
+  const policyName = `disk-retention:${input.policy.mode}`;
   const decisions: RetentionDecision[] = [];
   const record = (decision: RetentionDecision) => {
     decisions.push(decision);
@@ -241,31 +248,52 @@ export async function runRetentionSweep(input: {
       });
       continue;
     }
+    // Everything actually deleted is recorded, including before a later failure.
+    const deletedPaths: string[] = [];
+    let freed = 0;
+    let snapshot: string | undefined;
+    const effect = { ...base, ...plan, policy: policyName };
     try {
       await input.assertStillEligible(target);
       if (plan.action === 'drop-caches') {
-        let freed = 0;
         for (const cache of await findCaches(target.directory)) {
           await input.assertStillEligible(target);
-          freed += await sizeOf(cache);
+          const bytes = await sizeOf(cache);
           await rm(cache, { recursive: true, force: true });
+          deletedPaths.push(cache);
+          freed += bytes;
         }
-        record({ ...base, ...plan, outcome: 'applied', freedBytes: freed });
       } else {
-        const freed = await sizeOf(target.directory);
+        const bytes = await sizeOf(target.directory);
         if (target.retirement === 'owned') await target.retire!();
         else
-          await retireGitWorkspace(target.directory, {
-            archiveRoot: input.snapshotRoot,
-            operationId: `${target.bucket}-${basename(target.directory)}-${now()}`
-              .replace(/[^A-Za-z0-9_-]/g, '-')
-              .slice(0, 128),
-            assertCurrent: () => input.assertStillEligible(target),
-          });
-        record({ ...base, ...plan, outcome: 'applied', freedBytes: freed });
+          snapshot = (
+            await retireGitWorkspace(target.directory, {
+              archiveRoot: input.snapshotRoot,
+              operationId: `${target.bucket}-${basename(target.directory)}-${now()}`
+                .replace(/[^A-Za-z0-9_-]/g, '-')
+                .slice(0, 128),
+              assertCurrent: () => input.assertStillEligible(target),
+              reason: `disk-retention:${plan.reason}`,
+            })
+          ).snapshot.directory;
+        deletedPaths.push(target.inspectDirectory ?? target.directory);
+        freed = bytes;
       }
+      record({
+        ...effect,
+        outcome: 'applied',
+        freedBytes: freed,
+        deletedPaths,
+        ...(snapshot ? { snapshot } : {}),
+      });
     } catch (error) {
-      record({ ...base, ...plan, outcome: 'failed', error: failure(error, plan.action) });
+      record({
+        ...effect,
+        outcome: 'failed',
+        error: failure(error, plan.action),
+        ...(deletedPaths.length ? { deletedPaths, freedBytes: freed } : {}),
+      });
     }
   }
 
@@ -275,14 +303,14 @@ export async function runRetentionSweep(input: {
     reason: string,
     retentionDays: number,
   ) => {
-    const base = { directory, bucket, action: 'prune' as const, reason };
+    const base = { directory, bucket, action: 'prune' as const, reason, policy: policyName };
     try {
       const ageDays = (now() - (await lstat(directory)).mtimeMs) / DAY_MS;
       if (ageDays < retentionDays) return;
       if (!apply) return record({ ...base, outcome: 'reported' });
       const freed = await sizeOf(directory);
       await rm(directory, { recursive: true });
-      record({ ...base, outcome: 'applied', freedBytes: freed });
+      record({ ...base, outcome: 'applied', freedBytes: freed, deletedPaths: [directory] });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
       record({ ...base, outcome: 'failed', error: failure(error, 'prune') });

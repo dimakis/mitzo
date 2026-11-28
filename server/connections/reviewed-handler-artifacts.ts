@@ -3918,7 +3918,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../api-tool-router.ts': '2b95fa7fa918be7ea1b59e04293d7fbbd80e55ef719d1b0a90e65ffb2e0b3eef',
   '../api-tool-runtime.ts': 'b81ed9f222e6b6aea47425b4fa33511c26235e02e5c548221522bd2cae43ed6c',
   '../api-tool-template.ts': '32908a45ddeacada75dfb4a1d0e8d2370b3fe441fabf8dad3d2fd3edb8eb8c51',
-  '../app.ts': 'a524b002278fefb28c15f8c3a9c312b03a784c7b693e8597f8f9ee22033438d6',
+  '../app.ts': '1a36b57d5783f3af5eecc2cc2ed384a7f4bf001d0222dd9a1bdb407d920d49fb',
   '../approved-url-fetch.ts': '523bbd692e74a9c16b7fd851b6b4b1cdc6be5581e083c04f9549662e11548ee3',
   '../auth-check-tracing.ts': '067dc344d8ee76ffe39739a99076f614711ca3d11f96682c842c596a7bbd112e',
   '../auth-route-boundary.ts': '9b853baf795f6c65a7cf956311787d049c961291cf4817ad53ad9e22ec62dd4c',
@@ -4211,7 +4211,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../inbox-reconciliation.ts': '75d1f9af6ae2dc05b6eb49fb9e147325099cbf3936ae889863ed3dbbe575566f',
   '../inbox-scanner.ts': 'ee00e0aa6dce28803d51d14ee85c3807d365a6ff1db6239913f05060fe0af161',
   '../inbox.ts': '06abae2a6e493924b18cfe44a5afd6b6ad9c5a6180b5af429aef05aa5d127ad2',
-  '../index.ts': 'fb2568e95bf71fc884e6e4819fbb6d80f8bff72581b5c102daa20797664cacd6',
+  '../index.ts': '1042799cc5c683a9beb3c0778e86be0ab43d902af0ecfec7cd032b8c26dfd15d',
   '../installed-custom-tools.ts':
     '103aa54c9df80d683bb0a8f58fa296970e5be0bad0a37acb3a7b2b7e32079af3',
   '../integration-tool-discovery.ts':
@@ -4297,7 +4297,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '494e3fb159976afc6a1face61b02444b571bb86b3bedcc56ec7943639041a727',
   '../local-repository-worktree.ts':
     '71bf9e4865487db36a5980a746a0224030119602197c62c05352aa57a928e24d',
-  '../local-session-removal.ts': '2b7fdd4cc61b0c8cc32c6daf545d30a0b88eac3b3e6b32d1faf97e693ab30842',
+  '../local-session-removal.ts': 'dedbf5ab0f446fd0de03eb644163d75d7e058ec2a7c4b0f59b136b5953a22b93',
   '../logger-transport.ts': 'd3426f25dcea07651adb728b40e1b2f900cb6c2e4138939572386ccb0534a020',
   '../logger.ts': 'ac5221a86dac252f3e69d2d489f4696155975ec6a5f1f4c22786254fd4bae24f',
   '../mcp-config.ts': '6b7edecfee8c64bdd230338dc88f5ddd99e901098673d65bdb8e22ab6978171b',
@@ -4609,7 +4609,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '07274f9b713cc0928a84a5a980e3951be436d58a1e57a1624195eca4ddac7189',
   '../repository-workspace-runtime.ts':
     'd38dda8f3f2b47d585169fa65639247328624d84254432d0aba7db95f470e2a9',
-  '../repository-workspaces.ts': '82bf0a7bcc369a36dd840f366f94a110d51ecf22dc62652637d24dd76541621c',
+  '../repository-workspaces.ts': '5d073e102dad4f7dea85f095ea567a0f7d9b5547c947436810c42c5fba802a5d',
   '../request-performance.ts': '1471c42f5ced30faf6e7390f07041bffedcfc103262844e0ecb16a3523572e8d',
   '../request-web-access.ts': 'fd0def0ad03444c4c273b0c1cfcf3192bd226289258d7ac4d6c09fd2060497be',
   '../research-instructions.ts': '43b6b28df80b4b1e306619c7089c5e3e1326cfc97253f810a1732ce67bf9c082',
@@ -5076,7 +5076,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../workspace-preservation-helper.ts':
     '154b0a924bae1fb182467b3586a93549132f736e5d95c9c74a9299387cb0c0a4',
   '../workspace-preservation.ts':
-    'e33000a6f7dd62953acc19b1b2cac8316e68afaaeb307b72404c13406251dee4',
+    'aa91c1c6397e54b6ae479aa4c45d3484e18a68fc48888be5436d7479c8674f22',
   '../workspace-runtime-client.ts':
     'eb377ad70361797cb34de00c1974952b76cd81041da7668631b138cf5d44473f',
   '../workspace-runtime-private-paths.ts':

@@ -3460,9 +3460,10 @@ mountObservedRouter(
   }),
 );
 
-/** Free space, floor, per-bucket sizes and the latest retention decisions. */
-app.get('/api/disk', (_req, res) => {
-  res.json(diskStatus());
+/** Free space, floor, per-bucket sizes, the latest retention decisions and the
+ * release-retention journal. */
+app.get('/api/disk', async (_req, res) => {
+  res.json(await diskStatus());
 });
 
 app.get('/api/config', (_req, res) => {

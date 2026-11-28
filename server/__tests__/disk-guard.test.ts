@@ -1,9 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DiskSpaceFloorError,
+  readRetentionJournal,
   assertDiskSpaceForAllocation,
   diskFloorBytes,
   measureBucket,
@@ -77,6 +78,22 @@ describe('free-space floor', () => {
         env: { MITZO_DISK_FLOOR_GB: '0' },
       }),
     ).not.toThrow();
+  });
+});
+
+describe('release retention journal', () => {
+  it('returns the latest entries and reports an unreadable journal instead of hiding it', async () => {
+    root = await mkdtemp(join(tmpdir(), 'mitzo-release-journal-'));
+    const journal = join(root, '.release-retention.jsonl');
+    expect(await readRetentionJournal(journal)).toEqual({ entries: [] });
+    const lines = Array.from({ length: 60 }, (_, index) =>
+      JSON.stringify({ release: `main-${String(index).padStart(12, '0')}`, action: 'prune' }),
+    );
+    await writeFile(journal, lines.join('\n') + '\nnot json\n');
+    const read = await readRetentionJournal(journal, 50);
+    expect(read.entries).toHaveLength(50);
+    expect(read.entries.at(-1)).toMatchObject({ release: 'main-000000000059' });
+    expect(read.malformedLines).toBe(1);
   });
 });
 

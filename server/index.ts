@@ -1648,6 +1648,8 @@ checkPort(PORT).then(async (inUse) => {
       ]),
       { path: ordinaryWorkspaceTaskRoot(), bucket: 'ordinary-tasks', retirement: 'none' },
     ];
+    const releaseRoot =
+      process.env.MITZO_RELEASE_ROOT || join(homedir(), 'tools', 'mitzo-releases');
     const diskUsage = startDiskUsageMonitor({
       path: BASE_REPO || process.cwd(),
       buckets: () => [
@@ -1655,7 +1657,7 @@ checkPort(PORT).then(async (inUse) => {
         { name: 'repository-sources', path: repositoryState },
         {
           name: 'releases',
-          path: process.env.MITZO_RELEASE_ROOT || join(homedir(), 'tools', 'mitzo-releases'),
+          path: releaseRoot,
         },
         { name: 'logs', path: join(process.cwd(), 'logs') },
       ],
@@ -1682,6 +1684,7 @@ checkPort(PORT).then(async (inUse) => {
       if (!record) return undefined;
       return () =>
         store.retireTask(record.id, record.binding, {
+          reason: 'disk-retention',
           assertCurrent: async (current) => {
             if (!isDeepStrictEqual(current.binding, record.binding))
               throw Error('Workspace account binding changed');
@@ -1739,7 +1742,11 @@ checkPort(PORT).then(async (inUse) => {
         repositoryStoreAvailable() ? getRepositoryWorkspaces(true).archivePruneCandidates() : [],
       assertStillEligible: async (target) => assertRetentionOwnerIdle(target, retentionFacts),
     });
-    setDiskStatusProviders({ usage: diskUsage.report, retention: retention.report });
+    setDiskStatusProviders({
+      usage: diskUsage.report,
+      retention: retention.report,
+      releaseJournal: join(releaseRoot, '.release-retention.jsonl'),
+    });
 
     const UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 1000;
     setInterval(runUpdateCheck, UPDATE_CHECK_INTERVAL_MS);

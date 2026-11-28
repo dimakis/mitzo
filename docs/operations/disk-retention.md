@@ -121,11 +121,24 @@ linked: `git worktree add` in the source repository after fetching the bundle).
 
 ## Visibility
 
-- `GET /api/disk`: free space, floor, per-bucket sizes and the latest retention
-  report (every decision with its reason and outcome).
+Every deletion Mitzo performs is recorded with what was deleted, why, which
+policy acted, and the bytes freed. This lets an unexplained disappearance be
+ruled in or out.
+
+| Deletion                                                   | Record                                                                                                                                                                                                                                                                        |
+| ---------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Caches, retirements and prunes made by the retention sweep | `disk-retention` log `disk retention decision`, with `deletedPaths`, `reason`, `policy` (`disk-retention:apply`), `freedBytes` and `snapshot`. Also in `GET /api/disk` `retention.decisions`.                                                                                 |
+| Any Git workspace retirement, including chat removal       | `workspace-retirement` log `workspace deleted`, with `directory`, `reason` (`chat-removal`, `disk-retention`, `disk-retention:<reason>`, `task-retirement`), `policy`, `snapshot`, `head`, `cleanAndPushed` and `freedBytes`.                                                 |
+| Release pruning                                            | `<release root>/.release-retention.jsonl`, an append-only journal with `release`, `reason`, `policy` (`release-retention`), `live`, `rollback`, `freedBytes` and `at`. Also printed in the deploy output. The latest 50 entries appear in `GET /api/disk` `releaseRetention`. |
+
+If a directory is gone and none of these records names it, Mitzo did not delete it.
+
+- `GET /api/disk`: free space, floor, per-bucket sizes, the latest retention
+  report (every decision with its reason and outcome) and the release journal.
 - Logs (Loki `{app="mitzo"}`): module `disk-guard` (`disk usage sample` every 5
-  minutes, `disk bucket usage` every 6 hours, floor crossings, refusals) and
-  module `disk-retention` (one line per non-keep decision and a sweep summary).
+  minutes, `disk bucket usage` every 6 hours, floor crossings, refusals), module
+  `disk-retention` (one line per non-keep decision and a sweep summary) and module
+  `workspace-retirement` (one line per deleted workspace).
 - Grafana, "Mitzo Observability": Free disk space, Disk usage by bucket and Disk
   retention decisions panels.
 - Grafana alerts (`infra/grafana/provisioning/alerting/mitzo-disk.yaml`): below

@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -87,6 +87,34 @@ it('only ever selects main-<sha12> releases and never touches siblings such as k
     expect(await exists(join(dir, sibling))).toBe(true);
     expect(result.reasons[sibling]).toBeUndefined();
   }
+});
+
+it('journals every pruned release with reason, policy and bytes freed', async () => {
+  const dir = await releases(['main-0000000000b1', 'main-0000000000b2', 'main-0000000000b3']);
+  await writeFile(join(dir, 'main-0000000000b1', 'payload'), 'x'.repeat(4096));
+  await pruneReleases({
+    root: dir,
+    live: join(dir, 'main-0000000000b3'),
+    previous: join(dir, 'main-0000000000b2'),
+    inUse: async () => new Set(),
+  });
+  const journal = (await readFile(join(dir, '.release-retention.jsonl'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  expect(journal).toEqual([
+    expect.objectContaining({
+      release: 'main-0000000000b1',
+      directory: join(dir, 'main-0000000000b1'),
+      action: 'prune',
+      reason: 'beyond-retention',
+      policy: 'release-retention',
+      live: 'main-0000000000b3',
+      rollback: 'main-0000000000b2',
+      at: expect.any(String),
+    }),
+  ]);
+  expect(journal[0].freedBytes).toBeGreaterThanOrEqual(4096);
 });
 
 it('honours MITZO_RELEASE_RETENTION=off from the process or the runtime .env', async () => {

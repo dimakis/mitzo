@@ -290,6 +290,52 @@ describe('retention sweep', () => {
     expect(await exists(join(plain, 'node_modules', 'file.js'))).toBe(true);
   });
 
+  it('logs every deletion with what was removed, why, the policy and the bytes freed', async () => {
+    const f = await fixture();
+    const idle = await f.workspace('logged-idle', 5);
+    const merged = await f.workspace('logged-merged', 20);
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const target = (directory: string, closed: boolean): RetentionTarget => ({
+      directory,
+      bucket: 'worktrees',
+      owner: 'stopped',
+      ownerReason: 'ended',
+      closed,
+      retirement: 'direct',
+    });
+    await runRetentionSweep({
+      targets: [target(idle, false), target(merged, true)],
+      policy,
+      snapshotRoot: f.snapshots,
+      assertStillEligible: async () => {},
+      log,
+    });
+    const deletions = log.info.mock.calls.filter(([msg]) => msg === 'disk retention decision');
+    expect(deletions).toContainEqual([
+      'disk retention decision',
+      expect.objectContaining({
+        directory: idle,
+        action: 'drop-caches',
+        reason: 'idle',
+        policy: 'disk-retention:apply',
+        outcome: 'applied',
+        deletedPaths: [join(idle, 'node_modules')],
+        freedBytes: expect.any(Number),
+      }),
+    ]);
+    expect(deletions).toContainEqual([
+      'disk retention decision',
+      expect.objectContaining({
+        directory: merged,
+        action: 'retire',
+        reason: 'closed-and-idle',
+        policy: 'disk-retention:apply',
+        deletedPaths: [merged],
+        snapshot: expect.stringContaining(f.snapshots),
+      }),
+    ]);
+  });
+
   it('reports without changing anything in report mode', async () => {
     const f = await fixture();
     const idle = await f.workspace('idle', 30);

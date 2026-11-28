@@ -133,6 +133,8 @@ export interface RepositoryRetirementAuthorization {
   assertCurrent(record: Readonly<RepositoryWorkspace>): Promise<void>;
   assertUnusedNativePreparation?(record: Readonly<RepositoryWorkspace>): void;
   assertTaskStopped?(record: Readonly<RepositoryWorkspace>): void;
+  /** Why the task is retired (for example `chat-removal`); logged with the deletion. */
+  reason?: string;
 }
 export interface RepositoryWorkspace extends GithubRepositoryPreview {
   id: string;
@@ -1691,6 +1693,7 @@ export class RepositoryWorkspaces {
             previousReceipt: previous,
             assertCurrent,
             record: recordReceipt,
+            reason: authority?.reason ?? 'task-retirement',
           }),
         );
         return;
