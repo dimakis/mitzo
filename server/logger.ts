@@ -75,7 +75,9 @@ function buildProductionDestination(level: LogLevel): DestinationStream {
     });
   }
 
-  return resilientLogDestination(pino.transport({ targets }));
+  // A factory lets the destination replace a worker that failed on a write
+  // error such as ENOSPC instead of staying on the stderr fallback forever.
+  return resilientLogDestination(() => pino.transport({ targets }));
 }
 
 /**
