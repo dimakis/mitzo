@@ -2025,9 +2025,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/test-ci-native-candidate.py':
     'c49f05d60b5465df8aa747d21f505cc534341485f62b86297aa16fc7bffe34bb',
   '../../scripts/test-native-notification-boot.py':
-    'aba93b03f0408a51b39c68ec1d9e9fdc008ccadd6aefe6d8c34fbd02125ca72b',
+    '50102f925219fe2951d89c38872304767a15701678f740b17b46ccc5cfb2cee3',
   '../../scripts/test-native-notification-bridge.py':
-    '1ff86ef580b310caa9f7fa0de78a08903b836568cba932a724678187f311223e',
+    '71b09a7d1883ba5ff3840667f5954e881b9f852f8a3549a7558464b51836e713',
   '../../scripts/test-watch-approval-ui.py':
     '855a416c89ef714384d904da2f0f7878d160ec9a01b5043bb73315b8a5bab287',
   '../../scripts/validate-prompt-timing.ts':
