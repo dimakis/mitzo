@@ -1416,7 +1416,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/styles/connections-setup.css':
     '2ce9cd6a7c90d2a181608f9d65ccc1d34cab784f99354d2ab7bd954f51202724',
   '../../frontend/src/styles/global.css':
-    'd35d0431bee294bd3f1c4c238f089a570a457d4846a07388e0b3793e31fe9812',
+    '46f9eb6baccdb38a0766fc3c4617e971c11a8639fd9f3825affc8bd3bcbda79f',
   '../../frontend/src/styles/header-actions.css':
     '3618915180d9a0c549a22e0436119567979ecb44e4413e2f550b7be44def704b',
   '../../frontend/src/styles/home.css':
