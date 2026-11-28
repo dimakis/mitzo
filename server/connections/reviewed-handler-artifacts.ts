@@ -3417,7 +3417,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/repository-chat-tools.test.ts':
     '26c1d61a3dafd72b372881fea037654b45dc3ed2947c7c1d52dd7327cc34f4b0',
   '../__tests__/repository-maintenance.test.ts':
-    '8cdfc5c62a31a9c3c30927fea1f72f6916eafa875ac444408c13d17887593ead',
+    'cdc3c640a6b51b8415bf3e56cee2349fb26cb3600e916bf56eee4b3226b37d7b',
   '../__tests__/repository-materialization.test.ts':
     '130ac86bcbcb9f4b76cf145c7bbd38ca2c4775527e5a2d7c7de89a8fbe44137a',
   '../__tests__/repository-other-route-metadata.test.ts':
@@ -3921,7 +3921,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../chat-event-stream.ts': 'a77fdefdccda2b8bb2c5e3c53d84c161cf145d43e3e014db1083ec40cf891037',
   '../chat-metadata.ts': 'eda5471752209730f7eda3da7f9f91dcee8d4fa7613f58e29b1b5f2cef783a43',
   '../chat-rest-handler.ts': '179119fc3d7019655b0fd7dacc94c4592ab62c24c3beaaf12b2b81f32bc9d957',
-  '../chat.ts': 'ef237c0fe3efbc56b1640c053e5f5a84a38271372761edd9e16bd9d019c0195d',
+  '../chat.ts': '3fd69be046a8ff1caaf7c27ae3bfc2abef48907aa3983ded03e2c45c42705db3',
   '../claude-turn-attribution.ts':
     'df91ef6cf912d7ba7e3405fce233ccf563bea53740041725b40783ee3b82b64d',
   '../__tests__/claude-turn-attribution.test.ts':
@@ -4569,7 +4569,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../repository-git-container-policy.ts':
     'd6ba281d04e29552e89817f1ff899c77584c8b539a38c2bde58d764070a7d18b',
   '../repository-maintenance.ts':
-    '5739164a2c834b4703136f946ab6048e0e6e705b1052ba639eab66bf1ded6e7d',
+    'bf3e05084afd8d54e219911d150938951a36e45d5bbd0138880327a7874282d9',
   '../repository-materialization.ts':
     'ca683b2af791304bd3045f5a83eaeb423a6c3bf44a418cd9f1a91f8b91e70a13',
   '../repository-preparation-capacity.ts':

@@ -20,17 +20,27 @@ function physicalPath(path: string): string {
   }
 }
 
-/** Keep the first label for each physical repository so one directory is scanned once. */
+/** Scan each physical repository once. The first label wins unless a later label for the
+ * same repository is configured by its canonical path: the inventory rejects roots whose
+ * realpath differs, so keeping a symlinked path would drop the repository entirely. */
 export function dedupeRepoEntriesByPath(
   entries: ReadonlyArray<readonly [string, string]>,
   resolvePath: (path: string) => string = physicalPath,
 ): Array<[string, string]> {
-  const seen = new Set<string>();
+  const kept = new Map<string, { index: number; canonical: boolean }>();
   const unique: Array<[string, string]> = [];
   for (const [label, path] of entries) {
     const key = resolvePath(path);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const canonical = key === path;
+    const previous = kept.get(key);
+    if (previous) {
+      if (canonical && !previous.canonical) {
+        unique[previous.index] = [label, path];
+        previous.canonical = true;
+      }
+      continue;
+    }
+    kept.set(key, { index: unique.length, canonical });
     unique.push([label, path]);
   }
   return unique;

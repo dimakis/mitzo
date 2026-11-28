@@ -6869,6 +6869,12 @@ export function reconcileSessionsBackground(): void {
     });
 }
 
+// The first reconcile (startup) always logs at info. Later runs follow every
+// session-list refresh, so they log at info only when they changed something or
+// were slow enough to matter for event-loop stalls.
+let sessionTimestampReconcileLogged = false;
+const SLOW_SESSION_TIMESTAMP_RECONCILE_MS = 1000;
+
 /**
  * Full timestamp sync: scan filesystem and update EventStore timestamps
  * for all sessions to match their actual lastModified time.
@@ -6958,10 +6964,16 @@ export async function syncSessionTimestamps(): Promise<void> {
       });
     }
   }
-  log.info('reconciled session timestamps', {
+  const durationMs = Math.round(performance.now() - started);
+  const notable =
+    !sessionTimestampReconcileLogged ||
+    synced > 0 ||
+    durationMs >= SLOW_SESSION_TIMESTAMP_RECONCILE_MS;
+  sessionTimestampReconcileLogged = true;
+  (notable ? log.info : log.debug)('reconciled session timestamps', {
     synced,
     total: seen.size,
-    durationMs: Math.round(performance.now() - started),
+    durationMs,
     dirs: stats.dirs,
     sessionsListed: stats.sessionsListed,
     transcriptsParsed: stats.transcriptsParsed,

@@ -69,6 +69,24 @@ it('scans a repository configured under two labels only once', () => {
   ]);
 });
 
+it('keeps the canonical path when the first label for a repository is a symlink', () => {
+  const resolvePath = (path: string) => path.replace(/\/$/, '').replace('/link', '/repo');
+  expect(
+    dedupeRepoEntriesByPath(
+      [
+        ['primary', '/link'],
+        ['other', '/other'],
+        ['mgmt', '/repo'],
+        ['again', '/link/'],
+      ],
+      resolvePath,
+    ),
+  ).toEqual([
+    ['mgmt', '/repo'],
+    ['other', '/other'],
+  ]);
+});
+
 it('yields to the event loop while correlating many sessions with worktree records', async () => {
   let lookups = 0;
   let lookupsBeforeImmediate: number | undefined;
