@@ -508,7 +508,7 @@ it('refuses owner replacement on unowned work as a definite unstarted refusal', 
   expect(x.store.forSession(incoming, 'user')).toEqual([]);
 }, 30_000);
 
-it.each(['busy', 'openshell', 'foreign operator', 'busy at approval'] as const)(
+it.each(['busy', 'openshell', 'foreign operator', 'incompatible', 'busy at approval'] as const)(
   'refuses a %s Claude chat with a named reason and no assignment',
   async (scenario) => {
     const x = await adoptionFixture();
@@ -547,11 +547,19 @@ it.each(['busy', 'openshell', 'foreign operator', 'busy at approval'] as const)(
         transport: { isOpen: () => true, send: vi.fn() },
       });
     if (scenario === 'busy') busy();
+    if (scenario === 'incompatible') {
+      // Retained custody, but no consumed admission whose settings it could keep.
+      const latest = x.f.native.events.getLatestOrdinaryCommandAdmission.bind(x.f.native.events);
+      vi.spyOn(x.f.native.events, 'getLatestOrdinaryCommandAdmission').mockImplementation(
+        (id) => (id === target ? null : latest(id)) as ReturnType<typeof latest>,
+      );
+    }
     const expected = {
       busy: /^existing_chat_busy:/,
       'busy at approval': /^existing_chat_busy:/,
       openshell: /^existing_chat_openshell:/,
       'foreign operator': /^existing_chat_foreign_operator:/,
+      incompatible: /^existing_chat_incompatible:/,
     }[scenario];
     if (scenario !== 'busy at approval') {
       const refusal = await x.adopt(orchestrator, target, feature).catch((error) => error);

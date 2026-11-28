@@ -2,6 +2,7 @@ import { SessionLaunchError } from './session-launch-store.js';
 import { TelosAdoptionRefusal } from './telos-existing-chat-adoption.js';
 import { TelosWorkError } from './telos-work-store.js';
 import { createLogger } from './logger.js';
+import { retainTelosDiagnosticFailure } from './telos-operation-failure.js';
 
 const log = createLogger('telos-session-proposal');
 
@@ -72,14 +73,23 @@ export function reportTelosSessionRefusal(
   identity: { requestId: string; sourceSessionId: string },
 ) {
   const payload = telosSessionRefusalPayload(refusal, identity);
-  log.warn('Telos session proposal refused', {
-    stage: payload.stage,
-    code: payload.code,
-    ...(payload.reason ? { reason: payload.reason } : {}),
-    requestId: payload.requestId,
-    sourceSessionId: payload.sourceSessionId,
-    effectStatus: payload.effectStatus,
-    message: payload.message,
-  });
+  try {
+    log.warn('Telos session proposal refused', {
+      stage: payload.stage,
+      code: payload.code,
+      ...(payload.reason ? { reason: payload.reason } : {}),
+      requestId: payload.requestId,
+      sourceSessionId: payload.sourceSessionId,
+      effectStatus: payload.effectStatus,
+      message: payload.message,
+    });
+  } catch (diagnosticCause) {
+    // A failed log must not turn a definite refusal into an uncertain failure.
+    retainTelosDiagnosticFailure(refusal, diagnosticCause, {
+      stage: payload.stage,
+      operation: 'TelosCreateSession',
+      sessionId: payload.sourceSessionId,
+    });
+  }
   return payload;
 }

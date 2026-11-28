@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import express, { type RequestHandler } from 'express';
 import request from 'supertest';
@@ -235,6 +236,31 @@ describe('Telos work-bound session adapter contract', () => {
       message: 'No current owner exists; use reviewed initial role setup',
     });
     expect(telosSessionProposalFailure(input.requestId)).toBeUndefined();
+    // A failed refusal log keeps the definite result model-visible.
+    mocks.warn.mockImplementationOnce(() => {
+      throw new Error('offline log sink unavailable');
+    });
+    mocks.propose.mockRejectedValueOnce(
+      new TelosSessionProposalRefusal('invalid', 'Classify the selected work first', 409),
+    );
+    const write = vi.spyOn(fs, 'write').mockImplementation((() => {}) as never);
+    try {
+      const unlogged = await executeTelosCreateSession(
+        'http://fixture',
+        'claude-client',
+        'claude-lead',
+        'synthetic-token',
+        input,
+      );
+      expect(JSON.parse(unlogged.content)).toMatchObject({
+        code: 'invalid',
+        effectStatus: 'not_started',
+        message: 'Classify the selected work first',
+      });
+      expect(String(write.mock.calls[0]?.[1])).toContain('telos_diagnostic_sink_failed');
+    } finally {
+      write.mockRestore();
+    }
   });
 
   it('exposes the same tool on local Claude and local/OpenShell Codex selection routes', () => {

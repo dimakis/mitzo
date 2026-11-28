@@ -507,19 +507,19 @@ export function createTelosSessionLaunchHost(deps: TelosSessionLaunchDependencie
         if (selected.conversationId !== sourceSessionId)
           deps.adoption?.assertQuiescent(selected.conversationId, input.requestId);
       } catch (error) {
-        throw new SessionLaunchError(
+        // Every refusal names its reason; an unexpected check failure stays
+        // reachable as the named refusal's own cause.
+        const refusal =
           error instanceof TelosAdoptionRefusal
-            ? error.message
-            : new TelosAdoptionRefusal('existing_chat_busy').message,
-          409,
-          { cause: error },
-        );
+            ? error
+            : Object.assign(new TelosAdoptionRefusal('existing_chat_busy'), { cause: error });
+        throw new SessionLaunchError(refusal.message, 409, { cause: refusal });
       }
       const settings = telosAdoptionSettings(deps.events, selected.conversationId);
-      if (!settings)
-        throw new SessionLaunchError(
-          new TelosAdoptionRefusal('existing_chat_incompatible').message,
-        );
+      if (!settings) {
+        const refusal = new TelosAdoptionRefusal('existing_chat_incompatible');
+        throw new SessionLaunchError(refusal.message, 409, { cause: refusal });
+      }
       adoption = {
         ...selected,
         title: deps.events.getSession(selected.conversationId)?.summary || 'Existing chat',

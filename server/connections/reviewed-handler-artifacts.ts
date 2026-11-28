@@ -3683,7 +3683,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/telos-backlog.test.ts':
     'e682d8e975298dd997b05183e6b676cefe9fd9944f229cee1f2f6f235237f32e',
   '../__tests__/telos-claude-chat-adoption.test.ts':
-    'cef605fa2ccaaccef30d6b2cd867c341190dc8911a3132495429103ba97a7112',
+    '3e971e304d1cba8f467e0f37ba089e55c834e93ac2466b87ad23ed1fd2219707',
   '../__tests__/telos-collection.test.ts':
     '9dc01915218ff65320bf027783cdc04fdbc3899f464928ce4f5a59b238583e81',
   '../__tests__/telos-conversation-source.test.ts':
@@ -3743,7 +3743,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/telos-session-coordination.test.ts':
     '7ed5aebeb6ad541a49b35f1f62d6b8a4db881012e894e562fef47b4f5be6a314',
   '../__tests__/telos-session-launch-adapters.test.ts':
-    '0decff815c46f208422b74781211db891591c22ef2d48e3fd6babafca3a20490',
+    '9a861aef3438beed597e81515424393ae92da3dd0072962bacf1c7fc437bcd71',
   '../__tests__/telos-session-launch-service.test.ts':
     '6e2b37e6648919c68bbb0f49e49b3d489f74fd18a9a3fecc06d9274dddffed32',
   '../__tests__/telos-source-current-auth.test.ts':
@@ -4928,13 +4928,13 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../telos-session-launch-adapters.ts':
     '3648e83fe74438eafc53ef9a4759c1e0560f469c99b6220100ea2583d9fe79f2',
   '../telos-session-launch-host.ts':
-    'f110d180531de6fba4fea3cc4dc183e0a6f2fb21a5e86e0f04a1b40cd0921e05',
+    '6b0f1e96c324892cdcfa6a5f6c9d756222b9b0550d491ec4c561e5da6e185967',
   '../telos-session-launch-tool.ts':
     '817b04b95c85e050a75936b6b8cefb529e7520e3cac7fc49d5e81ed6187c558d',
   '../telos-session-proposal-failure.ts':
     'dc06e7747319a35365008030fb31c6258813b39e02d566a873818a16877e3a30',
   '../telos-session-proposal-refusal.ts':
-    'aba5c25b9e85ef7968adf0dc28d16be04fa4e47bb726ffc3635879c751cf14d1',
+    '735be3eab95cf659c7b5d530bcbe0d6c019e2e116708b0064977d3548fd031fc',
   '../telos-snooze.ts': '49b2223c1fd366213314318739255b215f4a8ada9cab1f3a341c7d52947a5ba6',
   '../telos-source-approval-store.ts':
     '04f1fe3d4bb547e83aa08f29331936e111d53cee652cbd7819a2d55c07c39b3b',
