@@ -319,10 +319,32 @@ describe('checkWorktreePolicy', () => {
       ['expansion inside double quotes', 'echo x > "/tm$P/out"', '/tm$P/out'],
       ['parent segments', 'echo x > /nope/../tmp/out', '/nope/../tmp/out'],
       ['privilege escalation', 'echo x | sudo tee /newdir/f', '/newdir/f'],
+      ['command substitution joined to path text', 'echo x > $(dirname /nope)/Users/x/f', '/nope'],
+      [
+        'quoted command substitution joined to path text',
+        'echo x > $(dirname "/nope")/Users/x/f',
+        '/nope',
+      ],
+      ['code punctuation joined to path text', 'echo x > $(echo /nope),/f', '/nope'],
     ])('refuses non-literal or privileged references (%s)', async (_case, command, path) => {
       expect(await checkWorktreePolicy(session, 'Bash', { command }, { pathProbe: rootOnly })).toBe(
         refusal(path),
       );
+    });
+
+    it('refuses when the probe does not answer in time (e.g. an autofs lookup)', async () => {
+      const hanging: PathCreationProbe = {
+        ...rootOnly,
+        exists: () => new Promise<boolean>(() => {}),
+      };
+      expect(
+        await checkWorktreePolicy(
+          session,
+          'Bash',
+          { command: 'curl -s localhost/x -o /net/stats' },
+          { pathProbe: hanging, pathProbeTimeoutMs: 5 },
+        ),
+      ).toBe(refusal('/net/stats'));
     });
 
     it('refuses when the probe fails unexpectedly', async () => {

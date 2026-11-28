@@ -94,6 +94,8 @@ export interface CheckWorktreePolicyOptions {
   outOfRootHint?: string;
   /** Defaults to {@link nodePathCreationProbe}. */
   pathProbe?: PathCreationProbe;
+  /** Defaults to {@link PATH_PROBE_TIMEOUT_MS}; a slower probe keeps the refusal. */
+  pathProbeTimeoutMs?: number;
 }
 
 interface ShellPathReference {
@@ -107,8 +109,14 @@ interface ShellPathReference {
 
 /** Characters that let the shell expand or rewrite the surrounding word. */
 const SHELL_EXPANSION_CHARS = /[$`\\*?[{~]/;
-/** Characters that end the path within its word (shell operators and common code punctuation). */
-const PATH_TERMINATOR = /^(?:$|[\s;|&)<>,\]}])/;
+/**
+ * The rest of the path's word may contain only terminators (shell operators and
+ * common code punctuation). Any further text joins the path or a preceding
+ * substitution into one word: `$(dirname /nope)/target` writes to `//target`.
+ */
+const PATH_TERMINATOR = /^[;|&)<>,\]}]*$/;
+/** Bound on the filesystem probes: autofs roots such as /net can stall lookups. */
+const PATH_PROBE_TIMEOUT_MS = 500;
 /** Commands that write on behalf of another, possibly privileged, user. */
 const DELEGATED_WRITER = /(?:^|[^\w-])(?:sudo|doas|pkexec|su|docker|podman|nerdctl)(?:[^\w-]|$)/;
 
@@ -156,13 +164,30 @@ function extractAbsolutePaths(command: string): ShellPathReference[] {
 /**
  * True only when the path does not exist and its deepest existing ancestor
  * (symlinks resolved) is not writable by this process, so nothing this
- * unprivileged process runs can create it. Any doubt or probe failure
- * returns false so the caller keeps refusing.
+ * unprivileged process runs can create it. Any doubt, probe failure or probe
+ * slower than {@link PATH_PROBE_TIMEOUT_MS} returns false so the caller keeps refusing.
  */
 async function isUncreatableByThisProcess(
   path: string,
   probe: PathCreationProbe,
+  timeoutMs = PATH_PROBE_TIMEOUT_MS,
 ): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<false>((resolveTimeout) => {
+    timer = setTimeout(() => {
+      log.debug('worktree path probe timed out; refusing', { timeoutMs });
+      resolveTimeout(false);
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([probeUncreatable(path, probe), timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeUncreatable(path: string, probe: PathCreationProbe): Promise<boolean> {
   try {
     if (await probe.exists(path)) return false;
     let ancestor = path;
@@ -303,7 +328,7 @@ export async function checkWorktreePolicy(
       if (findAllowedWorktree(p, session.worktreePaths)) continue;
       // Text such as an HTTP API path in a script cannot name a creatable
       // location when its nearest existing ancestor is unwritable to us.
-      if (literal && !delegatesWrites && (await isUncreatableByThisProcess(p, probe))) {
+      if (literal && !delegatesWrites && (await isUncreatableByThisProcess(p, probe, opts?.pathProbeTimeoutMs))) {
         opts?.signal?.throwIfAborted();
         continue;
       }
