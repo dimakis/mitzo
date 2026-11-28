@@ -1318,7 +1318,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/BackupsView.tsx':
     '12d153ee61c3c2e7e9fd1771369e49ba799a1530521c3db501f28d4eeee07dc2',
   '../../frontend/src/pages/ChatView.tsx':
-    'd26914c6d226717f0111ee9666de5ddffbccd5d20941b32ea053b7b23bebb355',
+    'e8c0e62ab15c716df039b9cf726bc08516e1f3922720c92de9c1675af1edbc7b',
   '../../frontend/src/pages/ConnectionSetupView.tsx':
     'cbffe9d8e9bd438da3abf3118540310b6acedb635b61b1506b913ae374d18e43',
   '../../frontend/src/pages/ConnectionsRoute.tsx':
@@ -1326,7 +1326,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/ConnectionsView.tsx':
     '9781df7959b8b27362f2bc3928662b595b8298e52f6bc053ffd54975a1ff65e5',
   '../../frontend/src/pages/DesktopChatView.tsx':
-    '6e1617c85dc27dce66c635b4447838bdc8032f113480b05a5a6cba7448606506',
+    '8a51ac963d1717d34aa5b5d96feac5a295028145c528f57af83669be418e4e6a',
   '../../frontend/src/pages/FileViewer.tsx':
     '0e00272198278445e891fcb707deabf5c1ce1dc5303262088e6ce1d695dd6a2c',
   '../../frontend/src/pages/MockupsView.css':
@@ -1358,7 +1358,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/__tests__/ChatViewRepositoryAdoption.test.tsx':
     '991fbd003e6939d7069e03c1fe05fe6ededa7592099db64ebbe3c9d83dd865ff',
   '../../frontend/src/pages/__tests__/ChatViewSavedDrafts.test.tsx':
-    'abc09ab2c8b111c05634549751e458daea8a6a11f8bcd443406599c8b3b803e0',
+    '7d7f11231d98f6e8a101b842072c185dfdc3a7502d1f5b1a8578d6a772d21ebf',
   '../../frontend/src/pages/__tests__/ConnectionsRoute.claude.test.tsx':
     '28d23b2e9da80244c23b9b5d4325b9fc50a66a007d521c63bea7048b04487440',
   '../../frontend/src/pages/__tests__/DesktopChatView.test.tsx':
@@ -1438,7 +1438,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/styles/tool-result.css':
     'c232bf0777c08438666ae4fc154f2387b2cc8517a71ab004c808f71ad06a82ea',
   '../../frontend/src/styles/workspace-chat.css':
-    '69957d1c5fff52e0d070938263433e911207fccb57cfb0cacb72300a600680d6',
+    'e32e2c401abbd947bb052635c6de8da32fd85fde269b8ad16b4e946121c84bd6',
   '../../frontend/src/styles/workspace.css':
     'b771e9b97b5c006092d67d592f765e0d5ac7659f13669ee0d109bfe8ac477d8f',
   '../../frontend/src/test-utils/multi-runtime-inventory-fixture.ts':
