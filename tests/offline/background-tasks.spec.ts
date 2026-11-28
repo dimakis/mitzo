@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundled = build({
   entryPoints: [resolve('tests/fixtures/background-tasks.tsx')],
@@ -64,7 +65,7 @@ for (const theme of ['dark', 'light']) {
     await page.getByLabel('Task evidence').selectOption('running');
     await page.getByLabel('Use fixture Stop adapter').check();
     const stop = page.getByRole('button', { name: 'Stop task', exact: true });
-    expect((await stop.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(stop);
     await stop.click();
     await expect(page.getByText('Stop outcome unconfirmed')).toBeVisible();
     await page.getByRole('button', { name: 'Toggle task view' }).click();

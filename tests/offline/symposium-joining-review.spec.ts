@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/symposium-joining-review.tsx')],
@@ -128,7 +129,7 @@ for (const theme of ['dark', 'light'])
       await page.getByRole('button', { name: 'Add repository' }).click();
       await page.getByLabel('Local repository').selectOption('local:local/project');
       const prepare = page.getByRole('button', { name: 'Use repository' });
-      if (isMobile) expect((await prepare.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (isMobile) await expectTapTargetHeight(prepare);
       await prepare.click();
       await expect(page.getByText('Participant repository prepared')).toBeVisible();
       await expect(page.getByText(/worktree starts from latest upstream main/)).toBeVisible();

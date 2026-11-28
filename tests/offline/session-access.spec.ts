@@ -4,6 +4,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
 import type { SessionCapabilityGrant } from '../../server/session-capability-grants';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 
 const sessionId = 'access-chat';
 const inventory = {
@@ -216,7 +217,7 @@ test('Access: empty ordinary composer survives Connections and return', async ({
   });
   const access = page.getByRole('button', { name: 'Links & access', exact: true });
   await expect(access).toBeVisible();
-  expect((await access.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(access);
   await access.click();
   const dialog = page.locator('.chat-access-dialog');
   await expect(dialog).toHaveAccessibleName('Links & access');
@@ -392,7 +393,7 @@ test('Access: capability support stays separate from verification and retains st
       document.documentElement.style.fontSize = theme === 'light' ? '20px' : '';
     }, theme);
     await group.getByText('ListConnections', { exact: true }).scrollIntoViewIfNeeded();
-    expect((await summary.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(summary);
     expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(
       true,
     );
@@ -562,7 +563,7 @@ test('Access: selected sessions, expiry, revocation and human-review availabilit
     });
     await expect(revoke).toBeVisible();
     await revoke.scrollIntoViewIfNeeded();
-    expect((await revoke.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(revoke);
     expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(
       true,
     );
@@ -599,7 +600,7 @@ test('Access: selected sessions, expiry, revocation and human-review availabilit
           ),
       ).toHaveCount(1);
       await scopedRevoke.scrollIntoViewIfNeeded();
-      expect((await scopedRevoke.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(scopedRevoke);
       expect(
         await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
       ).toBe(true);
@@ -694,6 +695,7 @@ test('Ordinary Agent settings keeps Model and Thinking together in the approved 
   const send = page.getByRole('button', { name: 'Start session', exact: true });
   await expect(send).toBeDisabled();
   async function assertFields() {
+    await expectMotionSettled(panel);
     const modelBox = (await model.boundingBox())!;
     const thinkingBox = (await thinking.boundingBox())!;
     const accountBox = (await account.boundingBox())!;
