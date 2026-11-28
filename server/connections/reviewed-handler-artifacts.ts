@@ -3457,7 +3457,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/repository-workspace-restoration.test.ts':
     'e0c2efc31f91ea963437d81831cab403defc5a1da4a24ad58767519f6becaccc',
   '../__tests__/repository-workspace-retirement.test.ts':
-    '11d2b0122eb126f29ad38ea228d67a51bf0e42b7137fc203f7c42140bbf63ddd',
+    'c7eac75a8269e0260c3d49a2732e8f36d2f2f394e2a6997cf4fbef5534575368',
   '../__tests__/repository-workspace-router.test.ts':
     '99d45a5e6c27ea04089adf3ab0e4d03eb0a31637b362641986291aafb52a2a3c',
   '../__tests__/request-performance.test.ts':

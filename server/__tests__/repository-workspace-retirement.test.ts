@@ -169,8 +169,10 @@ it('explicitly retires and restores a previously used independent task with appe
   expect(restored.conversationId).toBe('conversation');
   expect(restored.restorations).toHaveLength(1);
   expect(restored.restorations![0].previousTaskIdentity).toEqual(originalTask);
-  expect(restored.taskIdentity!.root).not.toEqual(originalTask!.root);
+  // Retirement deletes the checkout, so the filesystem may reuse its inode for the
+  // restored root. Continuity is the appended restoration chain, not a new inode.
   expect(restored.restorations![0].taskIdentity).toEqual(restored.taskIdentity);
+  expect(restored.restorations![0].retirement).toEqual(archived.retirement!.receipt);
   expect(await readFile(join(path, 'work.txt'), 'utf8')).toBe('later task edits');
   expect(await readFile(join(path, 'ignored.bin'), 'utf8')).toBe('meaningful ignored data');
   await expect(lstat(join(path, 'node_modules'))).rejects.toMatchObject({ code: 'ENOENT' });
