@@ -1,4 +1,4 @@
-import { isDeepStrictEqual } from 'node:util';
+import { specialistApprovalQuestions, specialistApprovalResult } from './specialist-approval.js';
 import {
   checkSkillPolicy,
   effectivePermissionMode,
@@ -21,6 +21,7 @@ import { getSpecialistConsultations } from './specialist-consultation-runtime.js
 import { createLogger } from './logger.js';
 import { specialistDiagnostic } from './specialist-consultation-diagnostics.js';
 import type { ProfileToolCall } from './session-profile-tools.js';
+import { SpecialistContextLimitError } from './specialist-context-envelope.js';
 
 const log = createLogger('specialist-tool');
 export function sessionSpecialistTools(
@@ -92,39 +93,49 @@ export function sessionSpecialistTools(
           assertCurrent: current,
         };
         stage = input.operation;
+        const approve = async (display: Record<string, unknown>) => {
+          const decision = await buildPermissionHandler(source.clientId, registry)(
+            prefix + 'SymposiumConsult',
+            display,
+            {
+              signal,
+              toolUseID: call!.callId,
+              forcePrompt: true,
+              allowSessionGrant: false,
+              rememberSessionGrant: false,
+              approvalScope: 'request',
+              title:
+                display.kind === 'specialist_admission'
+                  ? 'Approve specialist admission'
+                  : 'Authorize specialist consultation',
+              questions: specialistApprovalQuestions(display),
+            },
+          );
+          current();
+          return decision.behavior === 'allow'
+            ? specialistApprovalResult(display, decision.updatedInput ?? display)
+            : false;
+        };
         let value: unknown;
         if (input.operation === 'catalog') value = await service.catalog(authority);
         else if (input.operation === 'authorize')
-          value = await service.authorize(authority, input, async (display) => {
-            const decision = await buildPermissionHandler(source.clientId, registry)(
-              prefix + 'SymposiumConsult',
-              display,
-              {
-                signal,
-                toolUseID: call!.callId,
-                forcePrompt: true,
-                allowSessionGrant: false,
-                rememberSessionGrant: false,
-                approvalScope: 'request',
-                title: 'Authorize bounded specialist consultation for this conversation?',
-              },
-            );
-            current();
-            return (
-              decision.behavior === 'allow' && isDeepStrictEqual(decision.updatedInput, display)
-            );
-          });
+          value = await service.authorize(authority, input, approve);
         else if (input.operation === 'consult') {
           if (!input.policyId || !input.requestId || !input.role || !input.assignment)
             throw Error('Consult requires policyId, requestId, role and assignment');
-          value = await service.consult(authority, input.policyId, {
-            requestId: input.requestId,
-            role: input.role,
-            assignment: input.assignment,
-            ...(input.messageIds !== undefined ? { messageIds: input.messageIds } : {}),
-            ...(input.artifacts !== undefined ? { artifacts: input.artifacts } : {}),
-            ...(input.reviewOf !== undefined ? { reviewOf: input.reviewOf } : {}),
-          });
+          value = await service.consult(
+            authority,
+            input.policyId,
+            {
+              requestId: input.requestId,
+              role: input.role,
+              assignment: input.assignment,
+              ...(input.messageIds !== undefined ? { messageIds: input.messageIds } : {}),
+              ...(input.artifacts !== undefined ? { artifacts: input.artifacts } : {}),
+              ...(input.reviewOf !== undefined ? { reviewOf: input.reviewOf } : {}),
+            },
+            approve,
+          );
         } else if (input.operation === 'revoke') {
           if (!input.policyId) throw Error('Revoke requires policyId');
           value = service.revoke(authority, input.policyId);
@@ -134,7 +145,7 @@ export function sessionSpecialistTools(
             input.operation === 'stop'
               ? await service.stop(authority, input.requestId)
               : input.operation === 'recover'
-                ? await service.recover(authority, input.requestId)
+                ? await service.recover(authority, input.requestId, approve)
                 : service.read(authority, input.requestId);
         }
         current();
@@ -145,6 +156,41 @@ export function sessionSpecialistTools(
           ['uncertain', 'failed'].includes(String(value.status));
         return { content: JSON.stringify(value), isError: !!failed };
       } catch (cause) {
+        if (
+          cause instanceof SpecialistContextLimitError &&
+          !externalSignal.aborted &&
+          !session.abortController.signal.aborted &&
+          !operation?.signal.aborted
+        ) {
+          log.info('Specialist context preflight refused', {
+            sessionId,
+            requestId,
+            callId: call?.callId,
+            stage: 'context_preflight',
+            code: cause.code,
+            outcome: cause.outcome,
+            context: cause.report,
+          });
+          const result = {
+            content: JSON.stringify({
+              error: cause.code,
+              outcome: cause.outcome,
+              stage: 'context_preflight',
+              sessionId,
+              requestId,
+              context: cause.report,
+              message:
+                cause.message +
+                (cause.outcome === 'not_started'
+                  ? ' No consultation, workspace or dispatch was started.'
+                  : ' The existing request is retained; inspect it before recovery. Earlier effects are not cleared.'),
+            }),
+            isError: true,
+          };
+          return cause.outcome === 'not_started'
+            ? retainCallbackOutcome(result, 'settled')
+            : result;
+        }
         if (
           cause instanceof SpecialistInputError &&
           !externalSignal.aborted &&
