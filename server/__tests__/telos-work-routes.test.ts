@@ -84,6 +84,38 @@ async function setup(overrides: Partial<Parameters<typeof createTelosWorkRouter>
   return { app: server, read, command, dbPath, api };
 }
 describe('authorized Telos work API', () => {
+  it('lists existing-chat candidates only for the authenticated operator through the actual client', async () => {
+    const candidates = {
+      candidates: [
+        {
+          conversationId: 'chat',
+          title: 'Busy chat',
+          updatedAt: 1,
+          engine: 'claude',
+          accountLabel: 'Personal Claude',
+          model: 'opus',
+          location: 'local',
+          reason: 'existing_chat_busy',
+          message: 'Wait until it is idle.',
+        },
+      ],
+      truncated: false,
+    };
+    const adoptionCandidates = vi.fn((store: TelosWorkStore, operatorId: string) => {
+      expect(store).toBeInstanceOf(TelosWorkStore);
+      expect(operatorId).toBe('verified-operator');
+      return candidates;
+    });
+    const f = await setup({ adoptionCandidates });
+    expect((await request(f.app).get('/api/telos/work/adoption-candidates')).status).toBe(403);
+    expect(adoptionCandidates).not.toHaveBeenCalled();
+    expect(await f.api.adoptionCandidates()).toEqual(candidates);
+    const unavailable = await setup();
+    await expect(unavailable.api.adoptionCandidates()).rejects.toMatchObject({
+      status: 503,
+      code: 'unavailable',
+    });
+  });
   it('delivers explicit membership through the actual client/router and replays an exact lost reply', async () => {
     const f = await setup();
     const { api } = f;
