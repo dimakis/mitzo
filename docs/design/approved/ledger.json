@@ -1310,6 +1310,53 @@
           "reason": "Operator design decision for narrow Symposium composers. Source implementation and offline verification do not constitute deployment or merge approval."
         }
       ]
+    },
+    {
+      "id": "telos-role-owner",
+      "activeRevision": "existing-chat-v003-2026-11-28",
+      "revisions": [
+        {
+          "id": "existing-chat-v003-2026-11-28",
+          "approvedBy": "Dimitri (explicit approval of mock revision 3)",
+          "approvedOn": "2026-11-28",
+          "approval": {
+            "thread": "1b23fea9-10c5-8b01-b9f3-10fc7299edf6",
+            "quote": "Yea. Unreal. I approve",
+            "scope": "Telos role setup for a lead or worker: New chat | Existing chat choice; existing chats listed as rows with search, an eligible-only filter and named ineligibility reasons; review dialog with first-owner or replacement wording; the adopted chat opens with its own history. Mock chrome, toasts and the simulated assigned transcript entry do not replace product components."
+          },
+          "references": [
+            {
+              "path": "docs/design/approved/telos-role-owner/existing-chat-v003.html",
+              "sha256": "7426a31db469dc33c95c37f2727b6eec3c5158c5f02f995690105f7f9289e1bd"
+            }
+          ],
+          "invariants": [
+            "New chat keeps today's flow; Existing chat is an explicit alternative in the same role setup above the composer.",
+            "List the operator's chats as rows; ineligible chats stay visible with their named reason and cannot be selected.",
+            "Selection grants nothing. Only the explicit review dialog approval submits, through the reviewed operator role setup; no command starts.",
+            "The adopted chat keeps its engine, account, settings, workspace, drafts and history; the new-chat draft is never moved into it.",
+            "Reuse the role-setup picker container, HomeDialog, UiIcon, semantic tokens and shared touch targets."
+          ],
+          "sources": [
+            "frontend/src/components/TelosRoleSetup.tsx",
+            "frontend/src/components/TelosExistingChatPicker.tsx",
+            "frontend/src/components/TelosExistingChatPicker.css",
+            "frontend/src/hooks/useTelosRoleSetup.ts",
+            "server/telos-adoption-candidates.ts"
+          ],
+          "checks": [
+            "frontend/src/components/__tests__/TelosRoleSetup.existing.test.tsx",
+            "server/__tests__/telos-claude-chat-adoption.test.ts"
+          ],
+          "validation": "docs/features/telos-reviewed-chat-adoption.md",
+          "protectedChecks": [
+            {
+              "path": "frontend/src/components/__tests__/TelosRoleSetup.existing.test.tsx",
+              "sha256": "8935961ff1aac8a39d124e7d45d6b8e2b9e282d8081aa37b2fe10a58cc1b30e4"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

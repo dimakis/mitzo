@@ -676,6 +676,8 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'b3f4e2244c77eabd2cca8b055b93a9d43e83aebac73a87931e565c5efba3db4a',
   '../../frontend/src/components/TelosCreatedItemCard.tsx':
     '7b6bc5b73f1729a8258e03d2a21bf3fd610b668b575de47bf84af4433a9a20e3',
+  '../../frontend/src/components/TelosExistingChatPicker.tsx':
+    '697aa2035db42e107101af8df24fe751b4cfeb64e62416f54320f083f1b1d2ea',
   '../../frontend/src/components/TelosItemLifecycle.tsx':
     '74cbe49b6b9e66b73de2f7b7492bc23de40f6e31f03b0068bdb5858e79f8e10e',
   '../../frontend/src/components/TelosItemRoleEntries.tsx':
@@ -691,7 +693,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/TelosOutcomesTree.tsx':
     'a53d3f313a05582d7c31e2e74b49f955a526af647f7c794402f1faab02710542',
   '../../frontend/src/components/TelosRoleSetup.tsx':
-    'dd88d2194a07070ddfc6ca385acea2332bff2f928f9bc7f254ffad80412f82aa',
+    'b3fb13e6e0bf4c2deba9e49a7dbf9de766ce8c2e9dcca5ee21deff57b8a107bb',
   '../../frontend/src/components/TelosSection.tsx':
     'ba26f750498945857151134bc7ea1c2caa7f6c3424f132e4792af57479c7a015',
   '../../frontend/src/components/TelosSourceReview.tsx':
@@ -1063,7 +1065,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/hooks/useTelosRecords.ts':
     '7ecf2317cbecc721e351047dc4c2ab30991f83a30bd3d2896b04e3f1594186f9',
   '../../frontend/src/hooks/useTelosRoleSetup.ts':
-    'cbded6cb6136a45627de2b563b433cfc4b9f80c248035dcdbbfb05c79d9810d8',
+    '51e7d6eaa051e708e148c185c8b9ec9e711570656306107c6934184ef899c6bf',
   '../../frontend/src/hooks/useTelosSourceNavigation.ts':
     'b2a461e208923889e0286efdd3faa41705af58693de41446aa6021eaa4b73fd8',
   '../../frontend/src/hooks/useTelosWorkControls.ts':
@@ -1316,7 +1318,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/BackupsView.tsx':
     '12d153ee61c3c2e7e9fd1771369e49ba799a1530521c3db501f28d4eeee07dc2',
   '../../frontend/src/pages/ChatView.tsx':
-    '5394e4cded4fdc08490cde5b9e7b634fc661e1527b49a59d3a4c0322356118f4',
+    'd26914c6d226717f0111ee9666de5ddffbccd5d20941b32ea053b7b23bebb355',
   '../../frontend/src/pages/ConnectionSetupView.tsx':
     'cbffe9d8e9bd438da3abf3118540310b6acedb635b61b1506b913ae374d18e43',
   '../../frontend/src/pages/ConnectionsRoute.tsx':
@@ -1324,7 +1326,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/ConnectionsView.tsx':
     '9781df7959b8b27362f2bc3928662b595b8298e52f6bc053ffd54975a1ff65e5',
   '../../frontend/src/pages/DesktopChatView.tsx':
-    '0a05d40cae145a32100eaface20ebb8befbdbabeadfaf0cf887fcb45df4fff79',
+    '6e1617c85dc27dce66c635b4447838bdc8032f113480b05a5a6cba7448606506',
   '../../frontend/src/pages/FileViewer.tsx':
     '0e00272198278445e891fcb707deabf5c1ce1dc5303262088e6ce1d695dd6a2c',
   '../../frontend/src/pages/MockupsView.css':
@@ -1526,7 +1528,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/client/src/store.ts':
     '5c713d81f0fe51f257815d26ac55f64ef4c223074d214c4730a09416f1d622a8',
   '../../packages/client/src/telos-work-api.ts':
-    '9ed6a275becdc3084307d01b6c5ee65084ec7989e4ccb9bca2fc18668f2bb1d8',
+    '5424b9e9f0099c4855555788978b7848e2750b0287669c752f7b189f7508ae2c',
   '../../packages/harness/__tests__/approval-expiry.test.ts':
     '1115153e3c755d91bc7f3b2a391b0fc0c1979f57710d6749910e2c8cf93dbbc6',
   '../../packages/harness/__tests__/deliberation.test.ts':
@@ -1804,7 +1806,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/telos-backlog.ts':
     'a084915d72ffae9a10f6c39c26fed2137b836c66c8cf49c083cbd2887de5b169',
   '../../packages/protocol/src/telos-ordinary-work.ts':
-    '2f65b81b886ed75a31d16559dcb81fbb6818c63617e1a4fdab3d1389c62b8be2',
+    'a25915aadc5bd1eccfef38aee07ca265e0e07800288134997c8d7a379e9160d1',
   '../../packages/protocol/src/telos-outcome.ts':
     '83bee1e714dfd9a1d5d24d9827ceb84964a4d212614afef8c7e6a96c1b4e9910',
   '../../packages/protocol/src/telos-source.ts':
@@ -3716,7 +3718,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/telos-backlog.test.ts':
     'e682d8e975298dd997b05183e6b676cefe9fd9944f229cee1f2f6f235237f32e',
   '../__tests__/telos-claude-chat-adoption.test.ts':
-    '0600227e7c0ff3416321bdd242571985f379bb2af14c4bd1f3fca4639b92111a',
+    '0a1a45de42f6c54f56395a58320579267a0aaad73ba3413a8cd62f7306443e2a',
   '../__tests__/telos-collection.test.ts':
     '9dc01915218ff65320bf027783cdc04fdbc3899f464928ce4f5a59b238583e81',
   '../__tests__/telos-conversation-source.test.ts':
@@ -3804,7 +3806,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/telos-work-role-setup.test.ts':
     '344eee6cc2e51b3fbd243dcaaf2625e5c3915112e0eb0b10fb05dca760158b79',
   '../__tests__/telos-work-routes.test.ts':
-    '458b1bce89b0f452d7d4da680e8870daa889e7b58c00edd4ad54c39af03fde9f',
+    '83f25fa1315689e51097c014e6c7343a6010b9dbef10ccfe6fa041cf42505131',
   '../__tests__/telos-work-store.test.ts':
     '9aa30a23f1c9d8a7f711c9423598307c155aea4f2c32449abfaab5e4a320b728',
   '../__tests__/telos-work-team.test.ts':
@@ -3918,7 +3920,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../api-tool-router.ts': '2b95fa7fa918be7ea1b59e04293d7fbbd80e55ef719d1b0a90e65ffb2e0b3eef',
   '../api-tool-runtime.ts': 'b81ed9f222e6b6aea47425b4fa33511c26235e02e5c548221522bd2cae43ed6c',
   '../api-tool-template.ts': '32908a45ddeacada75dfb4a1d0e8d2370b3fe441fabf8dad3d2fd3edb8eb8c51',
-  '../app.ts': 'a823299dc56658b55e363a6ad8205fe1319ca38fab251af1906dd7bfba8e440e',
+  '../app.ts': '7298c8c329229ba1cb5a3e16559914f422becad268715f009952de52eb2fe039',
   '../approved-url-fetch.ts': '523bbd692e74a9c16b7fd851b6b4b1cdc6be5581e083c04f9549662e11548ee3',
   '../auth-check-tracing.ts': '067dc344d8ee76ffe39739a99076f614711ca3d11f96682c842c596a7bbd112e',
   '../auth-route-boundary.ts': '9b853baf795f6c65a7cf956311787d049c961291cf4817ad53ad9e22ec62dd4c',
@@ -4901,6 +4903,8 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../task-tools.ts': '1455bbc8ed189d1609e49af0bb053d935e715c38af4db025c7910e8cb6673db4',
   '../task-worker-authority.ts': 'c0342d7dc8e00a9e87ec13413790cc66e7ef7ea0ef466c152e999a94a4830585',
   '../telemetry-relay.ts': '302bf6cec2b988ae71a123a5dd04d0f2266a82c3ee51873ec64d8be452c25427',
+  '../telos-adoption-candidates.ts':
+    'fa058fb9506c2fb8e85691a1df16bcdaf33761e1afcd00b23c0e13be6ab1e985',
   '../telos-adoption-runtime.ts':
     'd07f70c6711be8c9679beee9b28b9df30804d01122f25c235f0602e713af04bd',
   '../telos-approval-policy.ts': '954d256e8c383c797bf09e471b787b0fae91cce0ccf2327825d2cd3ab7b79b52',
@@ -5004,7 +5008,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../telos-work-role-review.ts':
     '0d89c99e52522cdb93f24c98add3517362705b00d7e31cffb29f13471e3e4961',
   '../telos-work-role-setup.ts': '8f0990272d82af46f0ade034954f23aff88cf6b04459603bac473e79d06b157f',
-  '../telos-work-routes.ts': 'dc5fdb00bb67543ab503036e3fce4ee6a1f24c993dba0ce5f09b83dedbf4f76d',
+  '../telos-work-routes.ts': '087a645884e554868390d3232a22dce1df4f2a8497524551374fab87c239f2a0',
   '../telos-work-schema.ts': '6c9406ceec10bee8bf13f57c7b7f6e003805ee58071bdda8f5cc4c0738cd62e4',
   '../telos-work-store.ts': '8d2d46d8ee8f91ced19cfd31b9b83244c1a4fe3b72e30d5082ea75fe5cc9888f',
   '../telos-work-team.ts': '0b37f5c66959fa4065222727fbcb33aa5c71efcb17bbeae77361292957222c2b',

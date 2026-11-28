@@ -333,6 +333,7 @@ function ChatViewContent() {
   const roleSetupRequested = !sessionId && searchParams.has('telosRoleItem');
   const invalidRoleSetup = roleSetupRequested && !roleIntent;
   const [roleSetupLocked, setRoleSetupLocked] = useState(false);
+  const [roleExistingChat, setRoleExistingChat] = useState(false);
   const [roleDraftError, setRoleDraftError] = useState<string | null>(null);
   const flushRoleDraft = useCallback(() => {
     if (repositoryDraftControl.current?.flush?.() !== true) {
@@ -2103,10 +2104,13 @@ function ChatViewContent() {
                   mode={mode}
                   draftId={newChatDraft.draft.id}
                   onLocked={setRoleSetupLocked}
+                  onExistingChange={setRoleExistingChat}
                   beforeConfirm={flushRoleDraft}
-                  onBound={(id) => {
+                  onBound={(id, adopted) => {
                     if (!flushRoleDraft()) return;
-                    if (getSessionChatDraft(id)) {
+                    // An adopted chat keeps its own drafts and settings; this
+                    // new-chat draft is never moved into it.
+                    if (adopted || getSessionChatDraft(id)) {
                       newChatDraft.releaseUrlOwnership();
                       navigate(`/chat/${encodeURIComponent(id)}`);
                       return;
@@ -2124,7 +2128,7 @@ function ChatViewContent() {
                   }}
                 />
               )}
-              {newChatDraft.defaultsHydrating ? (
+              {roleIntent && roleExistingChat ? null : newChatDraft.defaultsHydrating ? (
                 <ChatStatusMessage status="Loading saved agent configuration…" busy />
               ) : (
                 <ChatInput
