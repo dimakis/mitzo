@@ -19,6 +19,7 @@ vi.mock('node:fs/promises', async (original) => {
 import {
   KnowledgePublicationBridge,
   KnowledgePublicationUnavailableError,
+  knowledgePublicationFailure,
 } from '../knowledge-publication-bridge.js';
 import { findSessionRuntimeError } from '../session-runtime-error.js';
 import {
@@ -544,4 +545,45 @@ it('prewarms the published snapshot without replacing command-time freshness rec
     expect.objectContaining({ method: 'POST' }),
   );
   expect(s.adapt).toHaveBeenCalledOnce();
+});
+
+it('classifies every publication failure stage with a bounded, credential-free code', async () => {
+  const s = await setup();
+  const signal = new AbortController().signal;
+  const failure = (run: () => Promise<unknown>) =>
+    run().then(
+      () => Error('expected failure'),
+      (error: unknown) => knowledgePublicationFailure(error),
+    );
+  s.fetcher.mockResolvedValueOnce(new Response('Bearer secret', { status: 404 }));
+  expect(await failure(() => s.bridge.prewarm(signal))).toEqual({
+    reason: 'publisher_status',
+    status: 404,
+  });
+  s.fetcher.mockRejectedValueOnce(Error('connect ECONNREFUSED 127.0.0.1:8643 Bearer secret'));
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'publisher_unreachable',
+  });
+  s.fetcher.mockResolvedValueOnce(
+    new Response(new ReadableStream({ pull: (controller) => controller.error(Error('reset')) })),
+  );
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'publisher_stream_failed',
+  });
+  s.fetcher.mockResolvedValueOnce(new Response(JSON.stringify({ current: { revision: 'x' } })));
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'publication_format_invalid',
+  });
+  s.fetcher.mockImplementation(async () => Response.json({ current: s.selection }));
+  s.adapt.mockRejectedValueOnce(Error('private-path secret-token'));
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({ reason: 'adapter_failed' });
+  await writeFile(join(s.directory, 'source/AGENTS.md'), 'tampered');
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'publication_rejected',
+  });
+  await rm(join(s.directory, 'manifest.json'));
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'publication_file_unavailable',
+  });
+  expect(knowledgePublicationFailure('not an error')).toEqual({ reason: 'unexpected_failure' });
 });

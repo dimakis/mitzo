@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { SessionRuntimeError } from './session-runtime-error.js';
+import { SessionRuntimeError, findSessionRuntimeError } from './session-runtime-error.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
   parsePortableSpokePolicy,
@@ -98,12 +98,35 @@ const Manifest = z
   })
   .strict();
 
+type TransportFailure = 'publisher_unreachable' | 'publisher_status' | 'publisher_stream_failed';
 /** A bounded admission failure; never retain transport bodies, URLs, or credentials. */
 export class KnowledgePublicationUnavailableError extends Error {
-  constructor() {
+  constructor(
+    readonly reason: TransportFailure = 'publisher_unreachable',
+    readonly status?: number,
+  ) {
     super('Fresh knowledge publication unavailable');
     this.name = 'KnowledgePublicationUnavailableError';
   }
+}
+
+/** Stable failure category for logs: the stage that failed, never bodies, paths
+ * or credentials. Bridge checks throw fixed messages; they are all rejections. */
+export function knowledgePublicationFailure(error: unknown): { reason: string; status?: number } {
+  if (error instanceof KnowledgePublicationUnavailableError)
+    return error.status === undefined
+      ? { reason: error.reason }
+      : { reason: error.reason, status: error.status };
+  if (findSessionRuntimeError(error)?.code === 'knowledge_unavailable')
+    return { reason: 'adapter_failed' };
+  if (error instanceof z.ZodError || error instanceof SyntaxError)
+    return { reason: 'publication_format_invalid' };
+  if (error instanceof Error && 'code' in error && typeof error.code === 'string')
+    return { reason: 'publication_file_unavailable' };
+  if (error instanceof Error && error.name === 'AbortError') return { reason: 'aborted' };
+  return error instanceof Error
+    ? { reason: 'publication_rejected' }
+    : { reason: 'unexpected_failure' };
 }
 
 export class KnowledgePublicationBridge {
@@ -169,9 +192,10 @@ export class KnowledgePublicationBridge {
       );
     } catch {
       signal.throwIfAborted();
-      throw new KnowledgePublicationUnavailableError();
+      throw new KnowledgePublicationUnavailableError('publisher_unreachable');
     }
-    if (!response.ok) throw new KnowledgePublicationUnavailableError();
+    if (!response.ok)
+      throw new KnowledgePublicationUnavailableError('publisher_status', response.status);
     const reader = response.body?.getReader();
     if (!reader) throw new Error('Publication response missing');
     const chunks: Uint8Array[] = [];
@@ -181,7 +205,7 @@ export class KnowledgePublicationBridge {
         signal.throwIfAborted();
         const { done, value } = await reader.read().catch(() => {
           signal.throwIfAborted();
-          throw new KnowledgePublicationUnavailableError();
+          throw new KnowledgePublicationUnavailableError('publisher_stream_failed');
         });
         if (done) break;
         bytes += value.byteLength;
