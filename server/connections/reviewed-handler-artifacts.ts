@@ -1418,7 +1418,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/styles/connections-setup.css':
     '2ce9cd6a7c90d2a181608f9d65ccc1d34cab784f99354d2ab7bd954f51202724',
   '../../frontend/src/styles/global.css':
-    'd35d0431bee294bd3f1c4c238f089a570a457d4846a07388e0b3793e31fe9812',
+    '46f9eb6baccdb38a0766fc3c4617e971c11a8639fd9f3825affc8bd3bcbda79f',
   '../../frontend/src/styles/header-actions.css':
     '3618915180d9a0c549a22e0436119567979ecb44e4413e2f550b7be44def704b',
   '../../frontend/src/styles/home.css':
@@ -1674,9 +1674,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/codex-steering.ts':
     '622e7213a88e373097ca102aaec342ff8ea773fb4aa3b1fd85003ae12f1366bb',
   '../../packages/protocol/src/collaboration-conversation-store.ts':
-    'bb70592c394b304209f89828671661e91fa2f89ad40debdb823c685c57e60847',
+    '2415d232a7ded5aa3780c7db5ffbd91323e23ebb97b7ab2b269bc3da7dc28c34',
   '../../packages/protocol/src/collaboration-conversation.ts':
-    'e52099eccc0f32f06a34bb336f432896d5b234c1c11b448a6e7530b106a8a3b1',
+    'f51e97316a654bde139d6ef6022616115a56b944a44d29ce41e8e2924fc7ec87',
   '../../packages/protocol/src/collaboration-forward-custody.ts':
     '63368fb15184ad9424eb91ef60a6bf8d37fd9ae67a6305eea46cef8e34d56d95',
   '../../packages/protocol/src/collaboration-forward.ts':
@@ -2027,9 +2027,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/test-ci-native-candidate.py':
     'c49f05d60b5465df8aa747d21f505cc534341485f62b86297aa16fc7bffe34bb',
   '../../scripts/test-native-notification-boot.py':
-    'aba93b03f0408a51b39c68ec1d9e9fdc008ccadd6aefe6d8c34fbd02125ca72b',
+    '50102f925219fe2951d89c38872304767a15701678f740b17b46ccc5cfb2cee3',
   '../../scripts/test-native-notification-bridge.py':
-    '1ff86ef580b310caa9f7fa0de78a08903b836568cba932a724678187f311223e',
+    '71b09a7d1883ba5ff3840667f5954e881b9f852f8a3549a7558464b51836e713',
   '../../scripts/test-watch-approval-ui.py':
     '855a416c89ef714384d904da2f0f7878d160ec9a01b5043bb73315b8a5bab287',
   '../../scripts/validate-prompt-timing.ts':
@@ -2417,11 +2417,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/integration/telos-s9/worker-first-completion/vitest.config.ts':
     '006a4943ce2ace645b0121b661c1418a8c30e8ce817cd29cc9dc4be54fb449b7',
   '../../tests/offline/agent-library-builder.spec.ts':
-    'b5a46591f942885edc5f96d2a557b0cb2896aff50a38b4adce541a275a448b3a',
+    'a473126e1e704cef155efd2ec48fd809ea11549ba4940b9ffd236af589b72b3a',
   '../../tests/offline/agent-library.spec.ts':
-    '978b292de04ee6d69a34d6e4a134b22c67abeed8246f95a8690b7b4f0caf2c99',
+    '85a10ab74b2bf2dbe743f077ccfa67d6b4733da0a7bc7283ef4d6eb5c102455f',
   '../../tests/offline/anthropic-account-enrollment.spec.ts':
-    '6f0e6c4807a5c475f48b30f78773c9c265bb2f49ce80deacb777d4c5d76067a7',
+    'ec4081892806b3432cacae45098d1ba0fd34b499905c4127a10683cb3781d67b',
   '../../tests/offline/api-account-enrollment.spec.ts':
     '9a7ba17821fd533d6bcaddda712a9a85725da651c966f66f61d947910b19594f',
   '../../tests/offline/approved-chat.spec.ts':
@@ -2433,7 +2433,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/chat-claude-retractions.spec.ts':
     '9d9e400a3046f1494e12f2d21d9528ec316f650279dbd090cd8c275dcb100537',
   '../../tests/offline/chat-drafts-updates.spec.ts':
-    'b84581fd56b6d77eb29589c68e7d82c7778714b8116ee34f2153c3be9895bd09',
+    'e4f9a52f48e70c531e971044ceb7dc58cfe2fa3aad5e903e04a876946f24f1d5',
   '../../tests/offline/chat-model-settings.spec.ts':
     'd1a199def861983d7917fb348117ee7fbc5cf0cb84667f972b912c34b1446209',
   '../../tests/offline/chat-queue-steering.spec.ts':
@@ -2445,7 +2445,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/chat-status-freshness.spec.ts':
     '7a5572da530b785993e34d4d3ac2dd7903277006f865d588d98d6165869acf3a',
   '../../tests/offline/claude-account-connect.spec.ts':
-    '1304c8b72af386e38ed303ce589d85fb78a7e17afdf8ff53f0f3987869d5035c',
+    '9df4eff1a83102920a5d1b06dc90d8df84f941c5a5d96fb27eff87d401e33b3b',
   '../../tests/offline/composer-receipt.spec.ts':
     'ead7e8106a8b7ff0a9bcec66f222e055dc1546cd467f4b95dd0b62d266a3e56b',
   '../../tests/offline/device-continuity.spec.ts':
@@ -2459,15 +2459,15 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/large-chat-storage.spec.ts':
     '0a50a606fd7f427cf77284a8b52966733743d643752ca27248f6c7d73649dcb4',
   '../../tests/offline/legacy-native-continuation.spec.ts':
-    'bf52f7bf29d1888649ddeabc0a536581f0ed7b8d772f4e63ddb638723d6db391',
+    '080c2383c23382a4319962cf4c8a1e0e62ea15d5f90fd218e1e4aec3f8acf4aa',
   '../../tests/offline/local-first-command.spec.ts':
-    'c7995e899075bfc1d6d36d5c61860a43be2c4bcbb7937bbe6da80761f5c0bebe',
+    'a8bd1205f9d784f51af8c11dd9417f57faeba2826873256c4a178b43d1c336ff',
   '../../tests/offline/message-text-selection.spec.ts':
-    '58dedea9c8a0946cacfd06a76fe269155dccae8f46864d305ed70cd17d582c9d',
+    'a89fa3d0a19a9dbbb1b01c2b60647cd868ec8afee815bb4f6da54ca1f7cbe8a5',
   '../../tests/offline/multi-runtime-picker.spec.ts':
-    '39bea15bf865bac295d20167f9e351d7dae0f1fc93fe63be276d0885364be2b4',
+    '7c7bb8b955bbc8e3075f93b89ef6abc5edd39159855fced26ec82a2a2ab0066a',
   '../../tests/offline/native-subagent-visibility.spec.ts':
-    '0a8234f07428ccd6e4787d3426b1c1ed78507f28706f121d9ed10dcfe4976ef7',
+    '2799dcc59128faf458bff10913d1b6f4f0b77392b2b652565ed6e473a1d79e33',
   '../../tests/offline/native-subagents.spec.ts':
     '32359e1c7a446c2792ca45331d3bc488cf270378ad95ca269e12901e89ad256f',
   '../../tests/offline/ordinary-collaboration-status.spec.ts':
@@ -2479,19 +2479,19 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/queue-status.spec.ts':
     '50af7d298bfceb45d3e9260f2ba65c7de88a285ff57d5045efc864afd63df6ff',
   '../../tests/offline/repository-preparation-recovery.spec.ts':
-    '971e477cbefc2d3a3ce30e42140c157123ae1d7912a8a864e9daee4519843c2a',
+    '59c24dccbe3e69849ad9819f1af7ca255cad2c869f236a174c9381e1376590b9',
   '../../tests/offline/sandbox-removal.spec.ts':
     'c49a2e50c885dd0fd1407cf4cd3378a9628a940df6b56241c9c18987d978bd8b',
   '../../tests/offline/secret-relay.spec.ts':
-    'acb398b3dce1dd0f8b3768cfd446ed9c28cbcb0420e14f01b97198717cdaf785',
+    '21c387448d570bb0eaabf13d83d91384d2f6f7d5e64d3aefbf1034e5696b3c83',
   '../../tests/offline/session-access.spec.ts':
-    '91658f17adf49ddb0c5114f5f07ad59200c6a1e72137139a2c812637dad4c175',
+    '9c6d477bc97ff074bf8efbdad95ef4dd616f0e51890646cadf5f82a14eaee299',
   '../../tests/offline/session-launch-defaults.spec.ts':
     'ae3c090d73c638be6fbac36b79e6587416a2cd96837af2daf67dcb59b6434b35',
   '../../tests/offline/session-launch-recovery.spec.ts':
     '75d2a9a3a13eeb2d2fd0a5504ce1cdd7c29b2fc70fa8bbe1eb70bb041ab7025e',
   '../../tests/offline/session-launch.spec.ts':
-    'a34f34dd777c1aecaf590c18bd96c44312c0d1c2270e1a3d5f23a947afa83bd4',
+    '7c177f34c677c09c9c2b8e6327687dbff8e9ab6f1663024ed15d54a6ceb55d06',
   '../../tests/offline/session-library.spec.ts':
     '4ecdc4ffa1e62dd21d7ef4f061e21c2776709ccb770e0fbd48b6cb9168856ff5',
   '../../tests/offline/session-timers.spec.ts':
@@ -2499,23 +2499,23 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/steering-failure-reference.spec.ts':
     'fe164bcb7ec8411090af9048df5e3432c077c446668e97c38e1ae4c7c065e09f',
   '../../tests/offline/symposium-composer.spec.ts':
-    'da4b074011dbf73c072179e61d0dcc55cbca54961922015b148b815dd9c3ce09',
+    'a8d75442c253acbc34be8daa686d48472ff7119fecaac78724353acb19713495',
   '../../tests/offline/symposium-dialog-controls.spec.ts':
     '1ad7cd58015a0428eb8ef012102bfe9c672d65029212417ea17a2b3a04679283',
   '../../tests/offline/symposium-footer.spec.ts':
     '773e8d0a2c20132a2acd46e30345614f057bdf07b242cedc4eb8b14d79d89983',
   '../../tests/offline/symposium-joining-review.spec.ts':
-    'a358613009c080cd19182eebae43bb62ebf79739ac4e8e0efee5598a1279f61d',
+    'eac6ec48dc67956e2888298fd1322779737aa560a6de26af770034b4fd7ed625',
   '../../tests/offline/symposium-ordinary-surface.spec.ts':
-    '06590565fc4ecd922f9018b8df8c419f77e672afe1b79ec2d2ced1b7f70a834f',
+    'c9f1e66352014aca66f65075d3eb7fb4d3f545ca96f58422663e50c814e837b8',
   '../../tests/offline/symposium-search-navigation.spec.ts':
     '5a206dc73514ad3fee0006045ab5da1c96abbf2b105969e439474c52fafd5be9',
   '../../tests/offline/symposium-shared-conversation.spec.ts':
-    '5f1a57ddac8c3e3214f9b5428d8007e343549cc8ea4a09107d74ba06c7264cca',
+    'e4c80db3a085657f935967feb553d9ea88bb1703f8eacdaeff73f49df8bf1faf',
   '../../tests/offline/telos-chat-routes.spec.ts':
     'f93d3200b8903e36b8a8e867df5b3d97aa3ed93ec763076fe87246d46c3d08c8',
   '../../tests/offline/telos-chat-selection.spec.ts':
-    '6756007ee12434b7b8fc29daee14cbb980f9a940bc7695c86040a3016cd98c72',
+    '14269f6bbfac0376835da214b060acc7fc86656e086354bfdf0cc5ee8b94e82e',
   '../../tests/offline/telos-chooser-hydration.spec.ts':
     '96c19b79da556cb4265757da1bcfed162e48bf350b72e8e994429f74c5256caa',
   '../../tests/offline/telos-coordinator-controls.spec.ts':
@@ -2523,37 +2523,37 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/telos-first-use.spec.ts':
     'd549b279c3752f850ec02a8d47d451bb9c2980cc0f4fe84a09824a4a16863f45',
   '../../tests/offline/telos-ordinary-chat.spec.ts':
-    '9cdca9db1ec09ec7b4aa872d85d23a6b5ab2825aeeb6ebf19bd6c7fd543aa57d',
+    '10caa7e190bac70799275617a5a43a1e96be9a110976c1a198b3a615faac30fb',
   '../../tests/offline/telos-ordinary-files.spec.ts':
     'c510776ef7d525873580cc2d6b001d8068392fa29daa8b5e49e51475101fa8ab',
   '../../tests/offline/telos-ordinary-role.spec.ts':
-    '787578bb699e39e4c3ebe68725aa0401324039c6599ca407ed095bb358a3308e',
+    '469929ba3d0c67e90131833660a4e8bf6832fedac1b3cb4e5c387d84de8ae806',
   '../../tests/offline/telos-outcome-create.spec.ts':
-    '1c5825fe7f2e18923c9b97e3de7e0c0d078edb1dbf5d880a969a34b825fb9d14',
+    '4948cd9f0598dbfc91717bee67a4e194b583fdf9a42f9771889c8626b2171881',
   '../../tests/offline/telos-outcomes-workspace.spec.ts':
-    'c01a12965a4e4679fee8b053959e717614c35899649ff1996eaff8d80746db0b',
+    '46d17fa7f6540ff2d89332cf1e898a9154766cbf38a037e09932aca69a46a830',
   '../../tests/offline/telos-readable-context.spec.ts':
-    '95f33ad98e06e0516c217a14d17c15b299a7f9a651b71b1f22140ea8b28c6bfb',
+    'e7bbf614af40c6e07e14957193ab0a08492908914fa3a8bf2fb516e4160d98b1',
   '../../tests/offline/telos-reviewed-context.spec.ts':
-    'fd3fffb41d80f776cf57a4ac7c031f96366c000a26e3f71ee2df11166d017339',
+    '58ea75408cdf069fdd5b30d9032f89f8ec97a5e37bec941ef3397d992d021962',
   '../../tests/offline/telos-role-recovery.spec.ts':
-    '1e417e0e14337ced024f12fd10572115c6fa4843f9bebb5bf85a2b5f279594a7',
+    'cbbf87830bab72019d1b312cf44ea974e4ab4806120a0ef6063c1af18c9d8429',
   '../../tests/offline/telos-role-setup.spec.ts':
-    '59af9a6924da322463936e065f4807157eb3310cac58af4f613f190e941fb3c7',
+    '6333c7bd987364f87851d46d1d27b74d4994833e07d90c35f065ab8d82f1476a',
   '../../tests/offline/telos-source-approval.spec.ts':
-    '42bfde2bb5a3a16f60a3eb239df25be384e813e6ccfb110047916c9a6eed9a80',
+    '43d15acf1f25aa35964ec2c8dde62a96dfda408645112806ae0a5411d2b61c90',
   '../../tests/offline/telos-source-navigation.spec.ts':
     'f30b0593aaf02e30ecac251d6951999727a367e3ef9cf461e1e9732602313441',
   '../../tests/offline/terminal.spec.ts':
-    '590ba50ee71956b48162e8a5822db43dd498f2c9c4e6ce62a4e96155ff6b340e',
+    'fba2f1b0dc639423617f94b88b01943eabe380b897ddd88a827a24c1cb333c8a',
   '../../tests/offline/tool-interrupted-display.spec.ts':
     '5daacac8ec4cd074a1f59393ff65683fdbe2a8920e462cf1765b688427f68d12',
   '../../tests/offline/tool-results.spec.ts':
-    '1e09136cbb4b31787a9cdfb9fa0d1f0cc51d8020b1bfa1d1841e96b23fe0fcf6',
+    '7931a4a89d07ba1fd20c3540eb0c0163553aeece95748eefb59b1ae2fef29704',
   '../../tests/offline/ui-response-stability.spec.ts':
     '544027d3c03ca45032b8b4202800c3663bba2670baca31da5f43bfaf5b3733fb',
   '../../tests/offline/unified-mobile.spec.ts':
-    'bc89f667f6161c0277f82df3338aadcfb351b10a369821870b9402625bd15970',
+    '2062daf9e9c37b32a5f7b514198f51b72c93bba33035dc85303332701852bfff',
   '../../tests/support/__tests__/persisted-chat-storage.test.ts':
     'f57fe593916993335995224a47a8eed92e45548a3bf16745c54920c66e60d2d9',
   '../../tests/support/__tests__/service-health-navigation.test.ts':
@@ -2563,7 +2563,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/support/composer-status.ts':
     'ea1aa5a425afcf4ea883dd94ac29c606dc1eae9940b8b9339b1e8184b9a2756c',
   '../../tests/support/motion-settled.ts':
-    '049393df9799c9d1221b74587d7e4fbbfae3648df5626857722cdac431c21ad0',
+    '3f2376ae27838af4923f4832b28d5c18476b6ac65e0519cb4fc0e92a5a492a1b',
   '../../tests/support/node-compatible-dom.ts':
     '9632c4df897b9c0aa0056c173a58b803e78812615e1db96d2384658139bd2e3d',
   '../../tests/support/persisted-chat-storage.ts':
@@ -2709,7 +2709,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/codex-chat-selected-tools.test.ts':
     '84fb2d8174e2ac7c69554c66a03cee713a360edd2eddf23b54ebc4d1cb839c29',
   '../__tests__/codex-chat-session.test.ts':
-    'dbda0d11b8e1592a73b589c32b222e5db3ef55991eea34a32ffb6e1bae2b4f00',
+    'aa94d2247a3d13c48b5199d7c23f6639cb9c0acfe8ddf400d4ec058d98ca8c38',
   '../__tests__/codex-conversation-rpc-cleanup.integration.test.ts':
     '25267beedb7c3a0e08eaa7c78b68e2c8adb595fd9cabe1c1b0691115283da6e9',
   '../__tests__/codex-conversation-store-statements.test.ts':
@@ -2791,7 +2791,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/collaboration-application-joining.test.ts':
     'be1743f10345640210afd63893f6a33f0dce081bc328333ab6ed9cd36aba8587',
   '../__tests__/collaboration-application-messaging-recovery.test.ts':
-    '3e32414a39bb0cab3cf364ea9a219641b2af41e53a830d4b9770802a5f3338d8',
+    '301d190e8720b421211cc0dfca4b4093d6edec919892afcef706fa34f3a0f162',
   '../__tests__/collaboration-application-messaging.test.ts':
     '42f6f20d284afcec19b47b62ae4ada7caa5a29bf90fac92756185f57a5d6a801',
   '../__tests__/collaboration-application-observer-ui.test.tsx':
@@ -2845,7 +2845,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/credential-sdk-runtime-authority.test.ts':
     '3979d8c1a16fe58b5e2ad0bbd2bdbb55eaadef46f75ec3671ccbcb46285a8dca',
   '../__tests__/credential-sdk-tools.test.ts':
-    '9bb4d732efb91622a91759587db653e92056054d120f2ed72120692c4edc43cd',
+    'cb6f5ca23b2780e2dfd7ba1e03372d1a2b7416a97ef02932807ea9f941fbac5e',
   '../__tests__/credential-setup-application.test.ts':
     '39683a04282c3149a17886b424218dc93bfa48bf208340f2f0a5736ad609f372',
   '../__tests__/credential-setup-continuation.test.ts':
@@ -3718,7 +3718,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/telos-backlog.test.ts':
     'e682d8e975298dd997b05183e6b676cefe9fd9944f229cee1f2f6f235237f32e',
   '../__tests__/telos-claude-chat-adoption.test.ts':
-    'fe0e37b19adfaa7de5f9917791654753e1d7c001d5b2a8a2c3a8d5898d683d96',
+    '983e6cad064bb2f103573d2ac2dc25ad31da3954b51d49d3812a587991565a95',
   '../__tests__/telos-collection.test.ts':
     '9dc01915218ff65320bf027783cdc04fdbc3899f464928ce4f5a59b238583e81',
   '../__tests__/telos-conversation-source.test.ts':
@@ -3778,7 +3778,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/telos-session-coordination.test.ts':
     '7ed5aebeb6ad541a49b35f1f62d6b8a4db881012e894e562fef47b4f5be6a314',
   '../__tests__/telos-session-launch-adapters.test.ts':
-    'a648ceefd1219beda835110ad11cf5eb29441e2cfe7343de26d0d52aeff83513',
+    '9a861aef3438beed597e81515424393ae92da3dd0072962bacf1c7fc437bcd71',
   '../__tests__/telos-session-launch-service.test.ts':
     '6e2b37e6648919c68bbb0f49e49b3d489f74fd18a9a3fecc06d9274dddffed32',
   '../__tests__/telos-source-current-auth.test.ts':
@@ -3979,7 +3979,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '1fcdffe7e7eacbb2d9d3c8cf5b457c48771d5f0832d93cf8d866cd71cdb0212f',
   '../codex-approved-search.ts': 'eaec7066315ae88f4f72e0af04f2bc1a37f916385e7eecb4abe708097b0f5a01',
   '../codex-borrowed-search.ts': '9614d2109b5ee0d65d641ca6e743d3c22a3cd8d70c48178d1a0bdfefcbcf35e1',
-  '../codex-chat-session.ts': '4a92186e2f63d57cd5ef1e271073aec6999a4bcecd34e3bd0c29bb12d7753770',
+  '../codex-chat-session.ts': '079f045475c2933afa0cd7e30009e824c946e46b8e2ba918dbe7800055beb518',
   '../codex-conversation-store.ts':
     '640aa060c1e44e436983c799abe491d7d2475b2dea3196d855434de98ba2adef',
   '../codex-conversation.ts': '60b362e357e04a980a475d7b0244e92e78401947b19d437ccceb63846418957c',
@@ -4035,7 +4035,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../collaboration-application-joining.ts':
     '1eaadb4f764fda27629db1d72650a540d5f37d6e127c9d7a49cf620ec9b1ac28',
   '../collaboration-application-messaging.ts':
-    '0762705ebbbd4bbd108ad10bd73524e0d0747ebf46cb92b733f4f3bf601c6aed',
+    'bcae0acd22324854ece501794781d51ba90545e241147d456230df8b3f3099f8',
   '../collaboration-application-review.ts':
     'efd2fa5b50aae38ec825f9bbe19f18b2338d766a3182d92e643ef0930ab86bde',
   '../collaboration-context-compiler.ts':
@@ -4104,7 +4104,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../credential-redaction.ts': '817dda948c419deb064bc4c5298e034e5a0343972b4bf724fb6aaa869cf34403',
   '../credential-sdk-boundary.ts':
     'a91fda3e868e020304722e2a78488ef41de421cc9635790a19a8e0a75c75edda',
-  '../credential-sdk-tools.ts': '83bbca535c43e1364da18462d2fb34ffde6e0698541dc070224f95d70c725f8b',
+  '../credential-sdk-tools.ts': 'f842064436da8f8238013d33bc2225d77866834c22881c511451b57a099a5b0b',
   '../credential-setup-application.ts':
     '6882cdc7036ec0c019392a5bf398aca9f196579d013c15f209815d0430cebd41',
   '../credential-setup-continuation.ts':
@@ -4963,13 +4963,15 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../telos-session-coordination.ts':
     '56cbcec02dd9f084b90f0a88e4fd0ccbb8b08a162f002907392f61ed4ad90fbc',
   '../telos-session-launch-adapters.ts':
-    '930c5b1be8585501e576ecb848b9005b075a2359c8b9e570ba721f63d6ab9a00',
+    '3648e83fe74438eafc53ef9a4759c1e0560f469c99b6220100ea2583d9fe79f2',
   '../telos-session-launch-host.ts':
-    '12d946525b93995104065a9811cfb3c48d4a9c9001b2a33a671f68e44e5b987a',
+    '6b0f1e96c324892cdcfa6a5f6c9d756222b9b0550d491ec4c561e5da6e185967',
   '../telos-session-launch-tool.ts':
-    'da155af86c7a0db890436eb5f15b58a77c384484454e3eed17e6311c42acfd02',
+    '817b04b95c85e050a75936b6b8cefb529e7520e3cac7fc49d5e81ed6187c558d',
   '../telos-session-proposal-failure.ts':
     'dc06e7747319a35365008030fb31c6258813b39e02d566a873818a16877e3a30',
+  '../telos-session-proposal-refusal.ts':
+    '735be3eab95cf659c7b5d530bcbe0d6c019e2e116708b0064977d3548fd031fc',
   '../telos-snooze.ts': '49b2223c1fd366213314318739255b215f4a8ada9cab1f3a341c7d52947a5ba6',
   '../telos-source-approval-store.ts':
     '04f1fe3d4bb547e83aa08f29331936e111d53cee652cbd7819a2d55c07c39b3b',

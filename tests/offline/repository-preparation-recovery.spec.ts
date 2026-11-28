@@ -20,6 +20,7 @@ import { readFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 const output = build({
   entryPoints: [resolve('tests/fixtures/repository-preparation-recovery.tsx')],
   plugins: [chatStorageBootstrap()],
@@ -207,7 +208,7 @@ for (const theme of ['dark', 'light']) {
     );
     const refresh = page.getByRole('button', { name: 'Refresh preparation status' });
     await expect(refresh).toBeVisible();
-    expect((await refresh.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(refresh);
     await expect(page.getByRole('alert')).toBeInViewport();
     await expect(refresh).toBeInViewport();
     await expect(
@@ -525,7 +526,7 @@ for (const workspaceChoice of ['select', 'default'] as const) {
             page.getByRole('region', { name: 'Agent settings', exact: true }),
           ).toBeHidden();
           await recover.scrollIntoViewIfNeeded();
-          expect((await recover.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+          await expectTapTargetHeight(recover);
           await expect(recover).toBeInViewport();
           await expect(composer).toBeInViewport();
           expect(

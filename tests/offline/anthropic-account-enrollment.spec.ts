@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { deployedSecurityHeaders } from '../support/response-security';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/anthropic-account-enrollment.tsx')],
@@ -61,7 +62,7 @@ for (const theme of ['light', 'dark'] as const) {
       true,
     );
     await submit.scrollIntoViewIfNeeded();
-    expect((await submit.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(submit);
     await page.screenshot({
       path: info.outputPath('connections-anthropic-account-enrollment.png'),
       fullPage: true,

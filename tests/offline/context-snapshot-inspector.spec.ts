@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { contextSnapshotFixture } from '../support/context-snapshot-fixture';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/context-snapshot-inspector.tsx')],
@@ -102,7 +103,7 @@ for (const theme of ['dark', 'light']) {
       dialog.getByRole('button', { name: 'Refresh summary' }),
       dialog.getByRole('button', { name: 'Close', exact: true }),
     ]) {
-      expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(control);
     }
     await full.scrollIntoViewIfNeeded();
     await page.screenshot({ path: info.outputPath(`context-consent-${theme}.png`) });

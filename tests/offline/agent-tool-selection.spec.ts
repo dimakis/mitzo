@@ -9,6 +9,7 @@ const catalogFixture: AgentToolCatalogEntry[] = JSON.parse(
 );
 import { deployedSecurityHeaders } from '../support/response-security';
 import type { AgentLibraryCatalog, AgentLibraryDraft, AgentLibraryVersion } from '@mitzo/protocol';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/agent-tool-selection.tsx')],
@@ -143,7 +144,7 @@ for (const theme of ['dark', 'light'])
     await search.press('Escape');
     const removeTask = page.getByRole('button', { name: 'Remove TaskStatus', exact: true });
     await expect(removeTask).toBeVisible();
-    if (isMobile) expect((await removeTask.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    if (isMobile) await expectTapTargetHeight(removeTask);
     await removeTask.scrollIntoViewIfNeeded();
     await page.screenshot({
       path: info.outputPath(`task-tool-selection-${theme}.png`),
@@ -159,7 +160,7 @@ for (const theme of ['dark', 'light'])
       await search.press('Escape');
       const removeNative = page.getByRole('button', { name: `Remove ${name}`, exact: true });
       await expect(removeNative).toBeVisible();
-      if (isMobile) expect((await removeNative.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (isMobile) await expectTapTargetHeight(removeNative);
       await removeNative.scrollIntoViewIfNeeded();
       await page.screenshot({
         path: info.outputPath(`native-${name}-${theme}.png`),
@@ -176,7 +177,7 @@ for (const theme of ['dark', 'light'])
       true,
     );
     const remove = page.getByRole('button', { name: 'Remove Read', exact: true });
-    if (isMobile) expect((await remove.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    if (isMobile) await expectTapTargetHeight(remove);
     await remove.click();
     await page.getByRole('button', { name: 'Add tools', exact: true }).click();
     await search.fill('Read');

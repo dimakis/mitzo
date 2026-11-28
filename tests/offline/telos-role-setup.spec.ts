@@ -20,6 +20,7 @@ import type {
 } from '../../packages/protocol/src/telos-work-api';
 import { TelosWorkRoleSetupInputSchema } from '../../packages/protocol/src/telos-work-api';
 import { TelosWorkControlCommandSchema } from '../../packages/protocol/src/telos-work-controls';
+import { expectMotionSettled } from '../support/motion-settled';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 // Each lead case also covers rejection/reload and explicit fresh confirmation.
@@ -739,6 +740,7 @@ for (const journey of ['lead', 'refine', 'child', 'leaf', 'coordinator'] as cons
         await expect(composer).toHaveValue('Keep this unsent plan through reviewed-work recovery.');
         await review.focus();
         await expect(review).toBeFocused();
+        await expectMotionSettled(review);
         const box = await review.boundingBox();
         expect(box!.height).toBeGreaterThanOrEqual(44);
         await page.screenshot({ path: info.outputPath(`role-rejected-${theme}.png`) });

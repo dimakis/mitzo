@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/permission-once-only.tsx')],
@@ -99,6 +100,7 @@ for (const theme of ['dark', 'light'] as const) {
             }),
           ).toBeVisible();
         }
+        await expectMotionSettled(panel);
         const geometry = await panel
           .getByRole('button')
           .evaluateAll((nodes) => nodes.map((node) => node.getBoundingClientRect().toJSON()));

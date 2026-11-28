@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 for (const theme of ['dark', 'light'] as const) {
   test(`Claude phone sign-in recovers private code delivery: ${theme}`, async ({
@@ -19,8 +20,7 @@ for (const theme of ['dark', 'light'] as const) {
       for (const control of await page
         .locator('.connections-setup :is(button, input, select)')
         .all())
-        if (await control.isVisible())
-          expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        if (await control.isVisible()) await expectTapTargetHeight(control);
     };
     let state = 'idle',
       requestId = '',
