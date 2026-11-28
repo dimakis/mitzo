@@ -98,15 +98,31 @@ const Manifest = z
   })
   .strict();
 
+/** The original cause's system code (ECONNREFUSED, ENOENT, UND_ERR_*), or TIMEOUT.
+ * Only an allowlisted code shape is kept: never messages, paths or addresses. */
+function systemErrorCode(error: unknown): string | undefined {
+  for (let depth = 0; depth < 4 && error instanceof Error; depth++) {
+    if (error.name === 'TimeoutError') return 'TIMEOUT';
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && /^(E[A-Z0-9]{2,20}|UND_ERR_[A-Z_]{1,30})$/.test(code))
+      return code;
+    error = error.cause;
+  }
+  return undefined;
+}
+
 type TransportFailure = 'publisher_unreachable' | 'publisher_status' | 'publisher_stream_failed';
 /** A bounded admission failure; never retain transport bodies, URLs, or credentials. */
 export class KnowledgePublicationUnavailableError extends Error {
+  readonly errorCode?: string;
   constructor(
     readonly reason: TransportFailure = 'publisher_unreachable',
     readonly status?: number,
+    cause?: unknown,
   ) {
     super('Fresh knowledge publication unavailable');
     this.name = 'KnowledgePublicationUnavailableError';
+    this.errorCode = systemErrorCode(cause);
   }
 }
 
@@ -127,24 +143,27 @@ async function stage<T>(reason: StageFailure, signal: AbortSignal, work: () => P
 /** Stable failure category for logs: the stage that failed, never bodies, paths
  * or credentials. Errors the bridge did not raise at a known stage stay
  * `unexpected_failure`, so a defect is never reported as a verification result. */
-export function knowledgePublicationFailure(error: unknown): { reason: string; status?: number } {
+export function knowledgePublicationFailure(error: unknown): {
+  reason: string;
+  status?: number;
+  errorCode?: string;
+} {
+  const result = (reason: string, status?: number, errorCode = systemErrorCode(error)) => ({
+    reason,
+    ...(status === undefined ? {} : { status }),
+    ...(errorCode === undefined ? {} : { errorCode }),
+  });
   if (error instanceof KnowledgePublicationUnavailableError)
-    return error.status === undefined
-      ? { reason: error.reason }
-      : { reason: error.reason, status: error.status };
-  if (findSessionRuntimeError(error)?.code === 'knowledge_unavailable')
-    return { reason: 'adapter_failed' };
+    return result(error.reason, error.status, error.errorCode);
+  const runtime = findSessionRuntimeError(error);
+  if (runtime?.code === 'knowledge_unavailable')
+    return result('adapter_failed', undefined, systemErrorCode(runtime.cause));
   const failed = typeof error === 'object' && error ? failedStages.get(error) : undefined;
-  if (
-    failed === 'publication_rejected' &&
-    error instanceof Error &&
-    'code' in error &&
-    typeof error.code === 'string'
-  )
-    return { reason: 'publication_file_unavailable' };
-  if (failed) return { reason: failed };
+  if (failed === 'publication_rejected' && systemErrorCode(error))
+    return result('publication_file_unavailable');
+  if (failed) return result(failed);
   if (error instanceof Error && error.name === 'AbortError') return { reason: 'aborted' };
-  return { reason: 'unexpected_failure' };
+  return result('unexpected_failure');
 }
 
 export class KnowledgePublicationBridge {
@@ -208,9 +227,9 @@ export class KnowledgePublicationBridge {
           signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
         },
       );
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
-      throw new KnowledgePublicationUnavailableError('publisher_unreachable');
+      throw new KnowledgePublicationUnavailableError('publisher_unreachable', undefined, error);
     }
     if (!response.ok)
       throw new KnowledgePublicationUnavailableError('publisher_status', response.status);
@@ -243,9 +262,13 @@ export class KnowledgePublicationBridge {
     try {
       while (true) {
         signal.throwIfAborted();
-        const { done, value } = await reader.read().catch(() => {
+        const { done, value } = await reader.read().catch((error: unknown) => {
           signal.throwIfAborted();
-          throw new KnowledgePublicationUnavailableError('publisher_stream_failed');
+          throw new KnowledgePublicationUnavailableError(
+            'publisher_stream_failed',
+            undefined,
+            error,
+          );
         });
         if (done) break;
         bytes += value.byteLength;

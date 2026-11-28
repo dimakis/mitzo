@@ -564,6 +564,24 @@ it('classifies every publication failure stage with a bounded, credential-free c
   expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
     reason: 'publisher_unreachable',
   });
+  // The system code of the original cause survives; its message and address do not.
+  const refused = Object.assign(Error('connect ECONNREFUSED 127.0.0.1:8643'), {
+    code: 'ECONNREFUSED',
+  });
+  s.fetcher.mockRejectedValueOnce(TypeError('fetch failed', { cause: refused }));
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'publisher_unreachable',
+    errorCode: 'ECONNREFUSED',
+  });
+  s.fetcher.mockRejectedValueOnce(new DOMException('timed out', 'TimeoutError'));
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'publisher_unreachable',
+    errorCode: 'TIMEOUT',
+  });
+  s.fetcher.mockRejectedValueOnce(Object.assign(Error('x'), { code: 'Bearer secret value' }));
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'publisher_unreachable',
+  });
   s.fetcher.mockResolvedValueOnce(
     new Response(new ReadableStream({ pull: (controller) => controller.error(Error('reset')) })),
   );
@@ -589,7 +607,10 @@ it('classifies every publication failure stage with a bounded, credential-free c
     seed: join(s.root, 'missing/mgmt'),
     sourceCommit: s.selection.revision,
   });
-  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({ reason: 'adapter_failed' });
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+    reason: 'adapter_failed',
+    errorCode: 'ENOENT',
+  });
   s.adapt.mockResolvedValueOnce({ seed: '/private/bundle/mgmt', sourceCommit: 'b'.repeat(40) });
   expect(await failure(() => s.bridge.reconcile(signal))).toEqual({ reason: 'adapter_failed' });
   await writeFile(join(s.directory, 'source/AGENTS.md'), 'tampered');
@@ -599,6 +620,7 @@ it('classifies every publication failure stage with a bounded, credential-free c
   await rm(join(s.directory, 'manifest.json'));
   expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
     reason: 'publication_file_unavailable',
+    errorCode: 'ENOENT',
   });
   // Errors the bridge did not raise at a known stage are not called rejections.
   expect(knowledgePublicationFailure(TypeError('bug'))).toEqual({ reason: 'unexpected_failure' });

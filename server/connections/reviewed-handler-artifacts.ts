@@ -4214,7 +4214,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'b0192e3ff56deafaff5b506eb55c6c2325c712e825814de6d355b0fe1bbc3087',
   '../knowledge-prewarming.ts': 'd37faec60aa617052fc5db01466aee767e494b3f23ed23529754503d8d33dcdc',
   '../knowledge-publication-bridge.ts':
-    'c5cb1d5c6e2c758a7ae7756517c1c8e3a9d14a5fa7b7717f4831ce70c1f060d0',
+    '7b1df7e15ebcef5c2b7b684893440f6ae080c980b16e9ac57e3f2b0c8e05b77f',
   '../knowledge-store-config.ts':
     '4b58a667a3abe0e573f022dbc98364530da73f9f7513f4b420ee0ac53220781c',
   '../knowledge-view.ts': '0582477ca1248067b1c10a97509f0a518343a8aa388f669d8297ef45e87b8559',

@@ -435,6 +435,11 @@ publisher is distinguishable from a transient one:
 | `aborted`                      | The caller cancelled                                          |
 | `unexpected_failure`           | Any error not raised at a known stage                         |
 
+When the original cause carries a system code, the warning also logs it as
+`errorCode` (for example `ECONNREFUSED`, `ENOENT`, an undici `UND_ERR_*` code or
+`TIMEOUT`). Only that allowlisted code shape is kept; messages, paths and
+addresses never are.
+
 Diagnose that reason before enabling Local Mac enrollment; an enrolled route
 blocks its turns while the publication fails.
 
