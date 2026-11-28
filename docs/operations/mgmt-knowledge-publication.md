@@ -404,28 +404,39 @@ Knowledge reaches a chat through the host publication, never through its
 workspace being an MGMT checkout. Ordinary-tasks chats and Symposium specialists
 use the route of their selected engine.
 
-| Route                                        | Published root per turn                    | `ReadKnowledge` published | Capture path                                                                |
-| -------------------------------------------- | ------------------------------------------ | ------------------------- | --------------------------------------------------------------------------- |
-| Local Mac Claude SDK (Personal, Vertex, API) | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`; native auto-memory disabled |
-| Local Mac Codex (including enMaaS)           | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                              |
-| OpenShell Codex                              | Enrolled store, sandbox knowledge root     | Reads files in that root  | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                              |
-| Gemini (Responses)                           | None                                       | Reports unavailable       | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                              |
-| OpenShell Claude                             | Unsupported route                          | —                         | —                                                                           |
-| Terminal adviser features                    | Excluded by design (reviewed context only) | —                         | —                                                                           |
+| Route                                        | Published root per turn                    | `ReadKnowledge` published | Capture path                                                                                             |
+| -------------------------------------------- | ------------------------------------------ | ------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Local Mac Claude SDK (Personal, Vertex, API) | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`; native auto-memory disabled for every Mitzo Claude query |
+| Local Mac Codex (including enMaaS)           | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| OpenShell Codex                              | Enrolled store, sandbox knowledge root     | Reads files in that root  | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| Gemini (Responses)                           | None                                       | Reports unavailable       | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| OpenShell Claude                             | Unsupported route                          | —                         | —                                                                                                        |
+| Terminal adviser features                    | Excluded by design (reviewed context only) | —                         | —                                                                                                        |
 
-Owned Claude SDK chats disable the CLI's native auto-memory and auto-dream. That
+Every Claude SDK query Mitzo starts (owned chats, legacy chats, Symposium seats
+and adviser runs) disables the CLI's native auto-memory and auto-dream. That
 store is keyed by account and checkout, so learning written there could not reach
 other accounts, engines or Symposium seats.
 
 Enrolled routes fail closed when the selected publication cannot be verified.
-`knowledgePublicationFailure` classifies a failure into a bounded `reason`, which
-the prewarm warning logs
-(`publisher_unreachable`, `publisher_status` with the HTTP status,
-`publisher_stream_failed`, `publication_format_invalid`, `adapter_failed`,
-`publication_rejected`, `publication_file_unavailable`) so a permanently failing
-publisher is distinguishable from a transient one. Diagnose that reason before
-enabling Local Mac enrollment; an enrolled route blocks its turns while the
-publication fails.
+`knowledgePublicationFailure` classifies a failure by the stage it escaped, and
+the prewarm warning logs that bounded `reason`, so a permanently failing
+publisher is distinguishable from a transient one:
+
+| Reason                         | Stage                                                         |
+| ------------------------------ | ------------------------------------------------------------- |
+| `publisher_unreachable`        | The publisher request did not complete                        |
+| `publisher_status`             | The publisher answered with a non-success HTTP `status`       |
+| `publisher_stream_failed`      | The response body failed while streaming                      |
+| `publisher_response_invalid`   | Missing, oversized or malformed selection response            |
+| `publication_rejected`         | The published files failed verification                       |
+| `publication_file_unavailable` | A published file could not be read during verification        |
+| `adapter_failed`               | Conversion failed, or its bundle differs from the publication |
+| `aborted`                      | The caller cancelled                                          |
+| `unexpected_failure`           | Any error not raised at a known stage                         |
+
+Diagnose that reason before enabling Local Mac enrollment; an enrolled route
+blocks its turns while the publication fails.
 
 ## Preparing conversions before chat sends
 

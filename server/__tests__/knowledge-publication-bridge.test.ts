@@ -570,12 +570,27 @@ it('classifies every publication failure stage with a bounded, credential-free c
   expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
     reason: 'publisher_stream_failed',
   });
-  s.fetcher.mockResolvedValueOnce(new Response(JSON.stringify({ current: { revision: 'x' } })));
+  for (const body of [JSON.stringify({ current: { revision: 'x' } }), 'null', 'not json']) {
+    s.fetcher.mockResolvedValueOnce(new Response(body));
+    expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
+      reason: 'publisher_response_invalid',
+    });
+  }
+  s.fetcher.mockResolvedValueOnce(new Response(new Uint8Array(1024 * 1024 + 1)));
   expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
-    reason: 'publication_format_invalid',
+    reason: 'publisher_response_invalid',
   });
   s.fetcher.mockImplementation(async () => Response.json({ current: s.selection }));
   s.adapt.mockRejectedValueOnce(Error('private-path secret-token'));
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({ reason: 'adapter_failed' });
+  // A bundle whose baseline is missing or mismatched is the adapter's failure,
+  // not an unavailable publication file.
+  s.adapt.mockResolvedValueOnce({
+    seed: join(s.root, 'missing/mgmt'),
+    sourceCommit: s.selection.revision,
+  });
+  expect(await failure(() => s.bridge.reconcile(signal))).toEqual({ reason: 'adapter_failed' });
+  s.adapt.mockResolvedValueOnce({ seed: '/private/bundle/mgmt', sourceCommit: 'b'.repeat(40) });
   expect(await failure(() => s.bridge.reconcile(signal))).toEqual({ reason: 'adapter_failed' });
   await writeFile(join(s.directory, 'source/AGENTS.md'), 'tampered');
   expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
@@ -585,5 +600,7 @@ it('classifies every publication failure stage with a bounded, credential-free c
   expect(await failure(() => s.bridge.reconcile(signal))).toEqual({
     reason: 'publication_file_unavailable',
   });
+  // Errors the bridge did not raise at a known stage are not called rejections.
+  expect(knowledgePublicationFailure(TypeError('bug'))).toEqual({ reason: 'unexpected_failure' });
   expect(knowledgePublicationFailure('not an error')).toEqual({ reason: 'unexpected_failure' });
 });

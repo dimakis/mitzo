@@ -1131,6 +1131,8 @@ it('retains project hooks, settings, configured MCPs and legacy boot context und
     expect(options!.spawnClaudeCodeProcess!(launch)).toBe(child);
     expect(outerSpawn).toHaveBeenCalledWith(launch);
     expect(options?.settingSources).toEqual(['project']);
+    // Legacy and Symposium-seat chats share one capture path with owned chats.
+    expect(options?.settings).toEqual({ autoMemoryEnabled: false, autoDreamEnabled: false });
     expect(options?.strictMcpConfig).toBeUndefined();
     expect(options?.mcpServers).toHaveProperty('project');
     expect(options?.allowedTools).toContain('mcp__project__*');
