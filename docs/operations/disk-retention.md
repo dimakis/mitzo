@@ -111,8 +111,13 @@ linked: `git worktree add` in the source repository after fetching the bundle).
   the only copy of that work.
 - `scripts/create-release.sh` keeps the new live release and the release it
   replaced (rollback) and prunes older ones with `scripts/prune-releases.mjs`.
-  Releases referenced by a launchd agent or used as a process working directory
-  are kept. `MITZO_RELEASE_RETENTION=off` disables pruning.
+  Only directories named exactly `main-<12 hex>` are ever selected; everything
+  else in the release root (for example the pinned `knowledge-builder-*`
+  repository used by knowledge publication, and `.build.*` directories) is never
+  touched. Releases referenced by a launchd agent or used as a process working
+  directory are kept. `MITZO_RELEASE_RETENTION=off` (shell or runtime `.env`)
+  disables pruning. The retention sweep never touches the release root; it only
+  measures its size.
 
 ## Visibility
 

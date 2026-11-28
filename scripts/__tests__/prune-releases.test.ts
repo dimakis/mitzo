@@ -61,6 +61,34 @@ it('picks the newest other release as rollback when none is named and never prun
   expect(result.pruned).toEqual([]);
 });
 
+it('only ever selects main-<sha12> releases and never touches siblings such as knowledge-builder', async () => {
+  const dir = await releases([
+    'main-0000000000a1',
+    'main-0000000000a2',
+    'main-0000000000a3',
+    'knowledge-builder-82de82916016',
+    'feature-0000000000a4',
+    'main-0000000000a5-extra',
+  ]);
+  await writeFile(join(dir, 'main-0000000000a6'), 'a file, not a release');
+  const result = await pruneReleases({
+    root: dir,
+    live: join(dir, 'main-0000000000a3'),
+    previous: join(dir, 'main-0000000000a2'),
+    inUse: async () => new Set(),
+  });
+  expect(result.pruned).toEqual(['main-0000000000a1']);
+  for (const sibling of [
+    'knowledge-builder-82de82916016',
+    'feature-0000000000a4',
+    'main-0000000000a5-extra',
+    'main-0000000000a6',
+  ]) {
+    expect(await exists(join(dir, sibling))).toBe(true);
+    expect(result.reasons[sibling]).toBeUndefined();
+  }
+});
+
 it('honours MITZO_RELEASE_RETENTION=off from the process or the runtime .env', async () => {
   const dir = await releases(['main-000000000021']);
   const envFile = join(dir, 'runtime.env');

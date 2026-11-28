@@ -4,10 +4,12 @@
  *
  *   node scripts/prune-releases.mjs --root DIR --live DIR [--previous DIR] [--dry-run]
  *
- * A release is a directory named `<ref>-<12 hex commit>` directly under the
- * release root. In-progress `.build.*` directories are never touched. Releases
- * referenced by a launchd agent or used as a process working directory are kept.
- * Each decision is printed as one JSON line.
+ * A release is exactly a `main-<12 hex commit>` directory (what create-release.sh
+ * writes) directly under the release root. Nothing else in that root is ever
+ * selected: the root also holds non-release state such as the pinned
+ * `knowledge-builder-*` repository used by knowledge publication, and in-progress
+ * `.build.*` directories. Releases referenced by a launchd agent or used as a
+ * process working directory are kept. Each decision is printed as one JSON line.
  */
 import console from 'node:console';
 import process from 'node:process';
@@ -17,7 +19,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const RELEASE_NAME = /^[A-Za-z0-9._-]+-[0-9a-f]{12}$/;
+const RELEASE_NAME = /^main-[0-9a-f]{12}$/;
 
 /** Working directories of running processes (macOS/Linux `lsof`). */
 export function processWorkingDirectories() {
