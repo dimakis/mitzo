@@ -15,7 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   dependencyIdentity,
+  defaultConsumerContainers,
   lifecycleInputs,
+  managedDependencyConsumers,
   publishDependencySet,
   publishSharedCache,
   restoreSharedCache,
@@ -332,6 +334,75 @@ it('retains the recently read entry and expires old entries without touching oth
   await pruneDependencyStore({ store: f.store, now: Date.now() + 31 * 86400_000 });
   assert.deepEqual(await readdir(join(f.store, 'entries')), []);
 });
+it('never prunes entries that live workspaces still use, even beyond the entry bound', async () => {
+  const f = await fixture();
+  const first = await f.publish();
+  await writeFile(join(f.cwd, 'package-lock.json'), '{"packages":{}}');
+  const second = await f.publish();
+  const tasks = [];
+  for (const [name, key] of [
+    ['live-first', first.key],
+    ['live-second', second.key],
+  ]) {
+    const task = join(f.root, name);
+    await mkdir(join(task, '.mitzo-devtools'), { recursive: true });
+    await writeFile(
+      join(task, '.mitzo-devtools/dependency-store-use.json'),
+      JSON.stringify({ key }),
+    );
+    tasks.push(task);
+  }
+  assert.deepEqual(
+    await pruneDependencyStore({ store: f.store, maxEntries: 1, usageRoots: tasks }),
+    [],
+  );
+  // Once no task has used an entry within the age bound, the entry bound applies.
+  const later = Date.now() + 31 * 86400_000;
+  assert.equal(
+    (await pruneDependencyStore({ store: f.store, maxEntries: 1, usageRoots: tasks, now: later }))
+      .length,
+    2,
+  );
+});
+
+it('discovers task checkouts in every workspace layout without walking dependencies', async () => {
+  const f = await fixture();
+  const container = join(f.root, 'workspaces');
+  const consumer = async (...parts) => {
+    await mkdir(join(container, ...parts, '.mitzo-devtools'), { recursive: true });
+    return join(container, ...parts);
+  };
+  const expected = [
+    await consumer('ordinary-1'), // ordinary or specialist task
+    await consumer('worktree-1', '.repository-tasks', 'mitzo'), // nested clone in a worktree
+    await consumer('worktree-2', '.scratch', 'mitzo'),
+  ];
+  await mkdir(join(container, 'worktree-3', 'checkout'), { recursive: true });
+  await writeFile(join(container, 'worktree-3', 'checkout', 'package-lock.json'), '{}');
+  expected.push(await consumer('worktree-3', 'checkout')); // nested non-hidden checkout
+  await consumer('worktree-4', 'node_modules', 'pkg'); // dependency trees are never walked
+  await mkdir(join(container, 'outside', '.mitzo-devtools'), { recursive: true });
+  await symlink(join(container, 'outside'), join(container, 'worktree-5'));
+  const { roots } = await managedDependencyConsumers({ containers: [container] });
+  assert.deepEqual(roots.sort(), [...expected, join(container, 'outside')].sort());
+  await assert.rejects(managedDependencyConsumers({ containers: [container], limit: 3 }), {
+    code: 'consumer_scan_limit',
+  });
+});
+
+it('derives consumer containers for ordinary, repository and worktree tasks', () => {
+  const containers = defaultConsumerContainers({ REPO_PATH: '/repo' }, '/home/user');
+  assert.deepEqual(containers, [
+    '/home/user/.local/share/mitzo/ordinary-tasks',
+    '/repo/.claude/worktrees',
+    '/repo/.claude/repository-tasks',
+    '/repo/.cursor/worktrees',
+  ]);
+  assert.deepEqual(defaultConsumerContainers({ MITZO_ORDINARY_TASK_ROOT: '/tasks' }, '/h'), [
+    '/tasks',
+  ]);
+});
+
 it('restores the host build modes that the copied toolchain receipt hashes', async () => {
   const f = await fixture();
   // A host installation created under umask 077.

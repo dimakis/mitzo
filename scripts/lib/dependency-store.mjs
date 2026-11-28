@@ -20,7 +20,7 @@ import {
   open,
 } from 'node:fs/promises';
 import { userInfo } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 
 export const dependencyStoreRoot = () =>
@@ -628,14 +628,60 @@ export async function recordDependencyUse({ cwd, key, current }) {
   await lutimes(path, now, now);
 }
 
-export async function managedDependencyConsumers() {
-  const root = join(userInfo().homedir, '.local', 'share', 'mitzo', 'ordinary-tasks');
-  if (!(await exists(root))) return [];
-  const entries = await readdir(root, { withFileTypes: true });
-  if (entries.length > 10000) throw error('consumer_scan_limit');
-  return entries
-    .filter((entry) => entry.isDirectory() && /^(repo|ordinary)-[a-f0-9-]+$/.test(entry.name))
-    .map((entry) => join(root, entry.name));
+/** Directories that hold task workspaces of every kind: ordinary and Symposium
+ * specialist tasks, repository tasks, and Claude/Cursor session worktrees. */
+export function defaultConsumerContainers(env = process.env, home = userInfo().homedir) {
+  const containers = [
+    env.MITZO_ORDINARY_TASK_ROOT || join(home, '.local', 'share', 'mitzo', 'ordinary-tasks'),
+  ];
+  if (env.REPO_PATH && isAbsolute(env.REPO_PATH))
+    for (const path of ['.claude/worktrees', '.claude/repository-tasks', '.cursor/worktrees'])
+      containers.push(join(env.REPO_PATH, path));
+  return containers;
+}
+
+const consumerSkip = new Set(['node_modules', '.git', '.mitzo-devtools']);
+/** Host-only, bounded. Finds task checkouts (directories holding .mitzo-devtools)
+ * up to `maxDepth` below each container: every workspace, then only hidden or
+ * lockfile-bearing children (nested clones such as .repository-tasks/<repo>).
+ * Symlinks and dependency trees are never followed. Results are advisory: they
+ * affect retention only. Unreadable directories are counted, not fatal. */
+export async function managedDependencyConsumers({
+  containers = defaultConsumerContainers(),
+  maxDepth = 4,
+  limit = 200_000,
+} = {}) {
+  const roots = new Set();
+  let visited = 0;
+  let unreadable = 0;
+  async function visit(directory, depth) {
+    if (++visited > limit) throw error('consumer_scan_limit');
+    let children;
+    try {
+      children = await readdir(directory, { withFileTypes: true });
+    } catch (cause) {
+      if (['ENOENT', 'ENOTDIR'].includes(cause.code)) return;
+      if (!['EACCES', 'EPERM'].includes(cause.code)) throw cause;
+      unreadable += 1;
+      return;
+    }
+    if (children.some((child) => child.name === '.mitzo-devtools' && child.isDirectory()))
+      roots.add(directory);
+    if (depth >= maxDepth) return;
+    for (const child of children) {
+      if (!child.isDirectory() || consumerSkip.has(child.name)) continue;
+      const path = join(directory, child.name);
+      if (
+        depth === 0 ||
+        child.name.startsWith('.') ||
+        basename(directory).startsWith('.') ||
+        (await exists(join(path, 'package-lock.json')))
+      )
+        await visit(path, depth + 1);
+    }
+  }
+  for (const container of containers) await visit(resolve(container), 0);
+  return { roots: [...roots], unreadable };
 }
 
 const receiptLimit = 1024;
@@ -716,6 +762,8 @@ export async function pruneDependencyStore({
         key,
         path,
         legacy,
+        // A live task (recent receipt) keeps its entry regardless of the count.
+        live: !legacy && Number.isFinite(usage[key]) && now - usage[key] <= maxAgeMs,
         used: legacy
           ? 0
           : Math.max(
@@ -728,7 +776,8 @@ export async function pruneDependencyStore({
     candidates.sort((a, b) => b.used - a.used || b.key.localeCompare(a.key));
     const removed = [];
     for (const [index, item] of candidates.entries()) {
-      if (!item.legacy && index < maxEntries && now - item.used <= maxAgeMs) continue;
+      if (item.live || (!item.legacy && index < maxEntries && now - item.used <= maxAgeMs))
+        continue;
       await removeOwned(item.path);
       removed.push(item.key);
     }

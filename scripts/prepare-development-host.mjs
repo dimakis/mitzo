@@ -94,7 +94,7 @@ export async function seedDependencyStore({
     }
     const removed = await pruneDependencyStore({
       store,
-      usageRoots: usageRoots ?? (await managedDependencyConsumers()),
+      usageRoots: usageRoots ?? (await managedDependencyConsumers()).roots,
     });
     result = { ...published, shared, removed };
   } catch (cause) {
