@@ -705,6 +705,35 @@ export async function restoreSharedCache({
   }
 }
 
+// One Playwright browser installation per host, staged by the host job and
+// selected only for the exact Playwright version a task has installed.
+export const sharedBrowsersMarker = 'mitzo-browsers.json';
+export async function hostPlaywrightBrowsers({
+  store = dependencyStoreRoot(),
+  cwd = process.cwd(),
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  if (env.PLAYWRIGHT_BROWSERS_PATH)
+    return { status: 'configured', path: env.PLAYWRIGHT_BROWSERS_PATH };
+  if (platform !== 'darwin') return { status: 'unavailable' };
+  const path = join(store, 'shared', 'playwright-browsers');
+  const read = async (file) => {
+    try {
+      return JSON.parse(await readFile(file, 'utf8'));
+    } catch (cause) {
+      if (cause.code === 'ENOENT' || cause instanceof SyntaxError) return null;
+      throw cause;
+    }
+  };
+  const marker = await read(join(path, sharedBrowsersMarker));
+  if (!marker) return { status: 'not_seeded' };
+  const installed = await read(join(cwd, 'node_modules', 'playwright-core', 'package.json'));
+  if (!installed?.version || installed.version !== marker.version)
+    return { status: 'version_mismatch' };
+  return { status: 'shared', path };
+}
+
 /** Task-side. Keep the advisory receipt fresh while the task still uses the
  * entry's dependencies; drop it once a private install replaced them. */
 export async function recordDependencyUse({ cwd, key, current }) {

@@ -23,6 +23,7 @@ import { URL } from 'node:url';
 import {
   dependencyIdentity,
   dependencyStoreRoot,
+  hostPlaywrightBrowsers,
   recordDependencyUse,
   restoreDependencySet,
   restoreSharedCache,
@@ -622,6 +623,10 @@ export async function prepareDevelopment({
       reused,
       dependencyStore: storeResult,
       sharedCaches,
+      // npm run test:browser / test:ui select a shared copy automatically.
+      browsers: sharedStore
+        ? await hostPlaywrightBrowsers({ store: sharedStore, cwd })
+        : { status: 'not_requested' },
     };
   } catch (cause) {
     pendingError = failure(phase, cause, 'Development setup failed.', effectStatus);

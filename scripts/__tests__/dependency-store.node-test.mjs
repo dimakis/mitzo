@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import {
   dependencyIdentity,
   defaultConsumerContainers,
+  hostPlaywrightBrowsers,
   lifecycleInputs,
   managedDependencyConsumers,
   publishDependencySet,
@@ -401,6 +402,32 @@ it('derives consumer containers for ordinary, repository and worktree tasks', ()
   assert.deepEqual(defaultConsumerContainers({ MITZO_ORDINARY_TASK_ROOT: '/tasks' }, '/h'), [
     '/tasks',
   ]);
+});
+
+it('selects the host Playwright browsers only for the installed Playwright version', async () => {
+  const f = await fixture();
+  await mkdir(join(f.target, 'node_modules/playwright-core'), { recursive: true });
+  await writeFile(
+    join(f.target, 'node_modules/playwright-core/package.json'),
+    '{"version":"1.63.0"}',
+  );
+  const select = (env = {}) =>
+    hostPlaywrightBrowsers({ store: f.store, cwd: f.target, env, platform: 'darwin' });
+  assert.deepEqual(await select({ PLAYWRIGHT_BROWSERS_PATH: '/ci' }), {
+    status: 'configured',
+    path: '/ci',
+  });
+  assert.deepEqual(await select(), { status: 'not_seeded' });
+  const shared = join(f.store, 'shared/playwright-browsers');
+  await mkdir(shared, { recursive: true });
+  await writeFile(join(shared, 'mitzo-browsers.json'), '{"version":"1.62.0"}');
+  assert.deepEqual(await select(), { status: 'version_mismatch' });
+  await writeFile(join(shared, 'mitzo-browsers.json'), '{"version":"1.63.0"}');
+  assert.deepEqual(await select(), { status: 'shared', path: shared });
+  assert.deepEqual(
+    await hostPlaywrightBrowsers({ store: f.store, cwd: f.target, env: {}, platform: 'linux' }),
+    { status: 'unavailable' },
+  );
 });
 
 it('restores the host build modes that the copied toolchain receipt hashes', async () => {

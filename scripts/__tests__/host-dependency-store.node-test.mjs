@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scheduledSeed, seedDependencyStore } from '../prepare-development-host.mjs';
+import {
+  installSharedBrowsers,
+  scheduledSeed,
+  seedDependencyStore,
+} from '../prepare-development-host.mjs';
 
 const toolchainKey = 'a'.repeat(64);
 const gypKey = 'b'.repeat(64);
@@ -180,6 +184,41 @@ it('recovers a lock abandoned by a dead job but never a live or unidentified own
   );
   assert.equal((await scheduledSeed(f.options)).status, 'published');
   await assert.rejects(lstat(abandoned), { code: 'ENOENT' });
+});
+
+it('installs Playwright browsers once per version into a staged shared directory', async (t) => {
+  const f = await fixture(t);
+  const build = join(f.store, '.builds', 'browsers');
+  await mkdir(join(build, 'node_modules/playwright-core'), { recursive: true });
+  const shared = join(f.store, 'shared/playwright-browsers');
+  assert.equal(await installSharedBrowsers({ store: f.store, build }), 'not_declared');
+  await writeFile(join(build, 'node_modules/playwright-core/package.json'), '{"version":"1.63.0"}');
+  const installs = [];
+  const run = async (command, args, { env }) => {
+    installs.push(args.slice(1));
+    assert.notEqual(env.PLAYWRIGHT_BROWSERS_PATH, shared, 'installs must be staged');
+    await writeFile(join(env.PLAYWRIGHT_BROWSERS_PATH, 'chromium'), 'browser');
+  };
+  assert.equal(await installSharedBrowsers({ store: f.store, build, run }), 'published');
+  assert.deepEqual(installs, [['install', 'chromium', 'webkit']]);
+  assert.equal(await readFile(join(shared, 'chromium'), 'utf8'), 'browser');
+  assert.equal(await installSharedBrowsers({ store: f.store, build, run }), 'current');
+  assert.equal(installs.length, 1);
+  // A failed download is reported; the previous browsers stay in place.
+  await writeFile(join(build, 'node_modules/playwright-core/package.json'), '{"version":"1.64.0"}');
+  const failed = await installSharedBrowsers({
+    store: f.store,
+    build,
+    run: async () => {
+      throw Object.assign(Error('network'), { code: 'ECONNRESET' });
+    },
+  });
+  assert.equal(failed, 'failed:ECONNRESET');
+  assert.equal(await readFile(join(shared, 'chromium'), 'utf8'), 'browser');
+  assert.deepEqual(
+    (await readdir(join(f.store, 'shared'))).filter((name) => name.startsWith('.browsers-')),
+    [],
+  );
 });
 
 it('installs the scheduled job with the release and runs it in the background', async () => {

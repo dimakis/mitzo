@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv, promisify } from 'node:util';
@@ -18,6 +19,8 @@ import {
   pruneDependencyStore,
   recordDependencySetUse,
   removeAbandonedBuild,
+  restoreDependencySet,
+  sharedBrowsersMarker,
 } from './lib/dependency-store.mjs';
 
 // Only reviewed host code writes the store: an operator's `setup:dev:host` or
@@ -43,6 +46,87 @@ async function snapshotCommit(repository, build, revision = 'HEAD') {
   await rm(archive);
 }
 
+/** The snapshot's locked Playwright differs from the installed shared browsers. */
+async function browsersOutdated(store, build) {
+  const lock = JSON.parse(await readFile(join(build, 'package-lock.json'), 'utf8'));
+  const version = lock.packages?.['node_modules/playwright-core']?.version;
+  if (!version) return false;
+  try {
+    const marker = join(store, 'shared/playwright-browsers', sharedBrowsersMarker);
+    return JSON.parse(await readFile(marker, 'utf8'))?.version !== version;
+  } catch (cause) {
+    if (cause.code === 'ENOENT' || cause instanceof SyntaxError) return true;
+    throw cause;
+  }
+}
+
+// The engines the Playwright configs use (mobile WebKit, Chromium projects).
+const sharedBrowsers = ['chromium', 'webkit'];
+
+/** Host-only, under the setup lock. Installs the build's Playwright browsers
+ * into a staged directory and swaps it in, so a task never sees a partial
+ * install. A failed download is reported and the previous browsers remain. */
+export async function installSharedBrowsers({
+  store,
+  build,
+  run = (command, args, options) => promisify(execFile)(command, args, options),
+}) {
+  let version;
+  try {
+    ({ version } = JSON.parse(
+      await readFile(join(build, 'node_modules/playwright-core/package.json'), 'utf8'),
+    ));
+  } catch (cause) {
+    if (cause.code === 'ENOENT') return 'not_declared';
+    throw cause;
+  }
+  const shared = await ownedDirectory(store, join(store, 'shared'));
+  const current = join(shared, 'playwright-browsers');
+  try {
+    const marker = JSON.parse(await readFile(join(current, sharedBrowsersMarker), 'utf8'));
+    if (marker?.version === version) return 'current';
+  } catch (cause) {
+    if (cause.code !== 'ENOENT' && !(cause instanceof SyntaxError)) throw cause;
+  }
+  const pending = await mkdtemp(join(shared, '.browsers-'));
+  let retired;
+  try {
+    try {
+      const home = await ownedDirectory(pending, join(pending, '.home'));
+      await run(
+        process.execPath,
+        [join(build, 'node_modules/playwright-core/cli.js'), 'install', ...sharedBrowsers],
+        {
+          cwd: build,
+          env: { PATH: process.env.PATH, HOME: home, PLAYWRIGHT_BROWSERS_PATH: pending },
+          timeout: 30 * 60 * 1000,
+          maxBuffer: 8 * 1024 * 1024,
+        },
+      );
+      await rm(home, { recursive: true });
+    } catch (cause) {
+      // Report a stable code only; installer output can be large or sensitive.
+      return `failed:${/^[A-Za-z_]{1,64}$/.test(cause.code ?? '') ? cause.code : 'install_failed'}`;
+    }
+    await writeFile(
+      join(pending, sharedBrowsersMarker),
+      JSON.stringify({ version, browsers: sharedBrowsers, installedAt: Date.now() }),
+    );
+    try {
+      retired = join(shared, `.browsers-retired-${randomUUID()}`);
+      await rename(current, retired);
+    } catch (cause) {
+      if (cause.code !== 'ENOENT') throw cause;
+      retired = undefined;
+    }
+    await rename(pending, current);
+    return 'published';
+  } finally {
+    for (const path of [pending, retired].filter(Boolean))
+      await rm(path, { recursive: true, force: true });
+  }
+}
+
 export async function seedDependencyStore({
   cwd = process.cwd(),
   store = dependencyStoreRoot(),
@@ -52,6 +136,7 @@ export async function seedDependencyStore({
   containers,
   skipCurrent = false,
   inspectConsumers,
+  browsers = installSharedBrowsers,
 } = {}) {
   cwd = await realpath(cwd);
   store = await ownedDirectory(store);
@@ -81,6 +166,9 @@ export async function seedDependencyStore({
       // This reviewed source is already seeded: no rebuild, just keep it recent.
       await recordDependencySetUse({ store, key: current });
       published = { key: current, status: 'current' };
+      // Retry a missing or outdated browser install from a clone of the entry.
+      if (await browsersOutdated(store, build)) await restoreDependencySet({ store, cwd: build });
+      published.browsers = await browsers({ store, build });
     } else {
       // Always install into a fresh protected build, never attest a task's mutable
       // receipt/node_modules. The existing setup owns credential/cache isolation.
@@ -113,6 +201,7 @@ export async function seedDependencyStore({
           published.shared[kind] = `rejected:${cause.code}`;
         }
       }
+      published.browsers = await browsers({ store, build });
     }
     let consumers = usageRoots;
     if (!consumers) {

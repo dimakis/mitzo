@@ -227,6 +227,8 @@ it('a lockfile miss clones the host toolchain, node-gyp headers and npm cache pr
     'npm-cache': 'hit',
   });
   assert.ok(!f.calls.some(({ args }) => args[0] === 'install'), 'toolchain was downloaded');
+  // Browsers are reported, never silently assumed (no shared copy here).
+  assert.ok(['not_seeded', 'unavailable', 'configured'].includes(result.browsers.status));
   assert.deepEqual(f.seen, [{ cachedTarball: 'downloaded', headers: 'node-headers' }]);
   // The task wrote its private clones; the host copies are unchanged.
   const stored = join(f.store, 'shared/npm-cache', keys['npm-cache'], 'payload/tarball');
