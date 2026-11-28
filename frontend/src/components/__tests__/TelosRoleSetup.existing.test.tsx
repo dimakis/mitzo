@@ -83,7 +83,8 @@ const candidates = {
   truncated: false,
 };
 
-function fixture() {
+function fixture({ rejectFirst = false } = {}) {
+  let rejected = false;
   const inventory = localInventoryFixture(),
     account = inventory.accounts[0].account;
   const intent = {
@@ -141,7 +142,24 @@ function fixture() {
         JSON.stringify({ version: 1, selection: context, presentation, presentationRef }),
       );
     if (path === '/api/telos/work/roles/ordinary/setup-reviewed') {
-      submitted.push(JSON.parse(String(init?.body)));
+      const body = JSON.parse(String(init?.body));
+      submitted.push(body);
+      if (rejectFirst && !rejected) {
+        // The brief changed before allocation: a definite, recoverable rejection.
+        rejected = true;
+        return new Response(
+          JSON.stringify({
+            code: 'conflict',
+            error: 'Work revision conflict',
+            recovery: {
+              version: 1,
+              requestId: body.input.requestId,
+              outcome: 'rejected_before_allocation',
+            },
+          }),
+          { status: 409 },
+        );
+      }
       return new Response(
         JSON.stringify({
           commandId: 'confirmed',
@@ -235,6 +253,47 @@ it('assigns an existing Claude chat as first lead after explicit review, without
       .mocked(apiFetch)
       .mock.calls.some(([path]) => /commands|chat\/.*send|sessions\/.*\/start/.test(String(path))),
   ).toBe(false);
+});
+
+it('recovers an existing-chat request rejected before allocation by reviewing again', async () => {
+  const f = fixture({ rejectFirst: true });
+  fireEvent.click(screen.getByRole('radio', { name: 'Existing chat' }));
+  const rows = await screen.findByRole('radiogroup', { name: 'Your chats' });
+  fireEvent.click(within(rows).getByRole('radio', { name: /Deploy 2 planning/ }));
+  const reviewButton = () =>
+    screen.getByRole('button', {
+      name: /Review & assign lead|Review updated brief/,
+    }) as HTMLButtonElement;
+  await waitFor(() => expect(reviewButton().disabled).toBe(false));
+  fireEvent.click(reviewButton());
+  const dialog = await screen.findByRole('dialog', { name: 'Assign existing chat as lead' });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Approve & assign lead' }));
+  // The rejection is recoverable from the main button, not a dead dialog.
+  const updated = (await screen.findByRole('button', {
+    name: 'Review updated brief',
+  })) as HTMLButtonElement;
+  expect(updated.disabled).toBe(false);
+  const reviews = () =>
+    vi
+      .mocked(apiFetch)
+      .mock.calls.filter(([path]) => String(path) === '/api/telos/work/roles/review').length;
+  const before = reviews();
+  fireEvent.click(updated);
+  await waitFor(() => expect(reviews()).toBe(before + 1));
+  await waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Review & assign lead' }) as HTMLButtonElement).disabled,
+    ).toBe(false),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Review & assign lead' }));
+  const again = await screen.findByRole('dialog', { name: 'Assign existing chat as lead' });
+  fireEvent.click(within(again).getByRole('button', { name: 'Approve & assign lead' }));
+  await waitFor(() => expect(f.onBound).toHaveBeenCalledWith('claude-chat', true));
+  // A fresh request ID after the definite rejection; the same adoption.
+  expect(f.submitted).toHaveLength(2);
+  const [first, second] = f.submitted as { input: { requestId: string; adoption: unknown } }[];
+  expect(second.input.requestId).not.toBe(first.input.requestId);
+  expect(second.input.adoption).toEqual(adoption);
 });
 
 it('points a Claude account on New chat to Existing chat instead of a Codex-only dead end', async () => {

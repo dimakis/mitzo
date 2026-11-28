@@ -1,5 +1,7 @@
 import { useOrdinaryWorkspacePreparation } from '../hooks/useOrdinaryWorkspacePreparation';
 import './RepositoryChatPicker.css';
+// The approval dialog reuses the launch review form and its button styles.
+import './SessionLaunchCards.css';
 import { TelosLinkedContext } from './TelosLinkedContext';
 import { TelosExistingChatPicker } from './TelosExistingChatPicker';
 import { HomeDialog } from './HomeDialog';
@@ -160,6 +162,17 @@ export function TelosRoleSetup({
     [onBound],
   );
   useEffect(() => setPreparationLocked(setup.locked), [setup.locked]);
+  // A reloaded draft that retains an existing-chat request keeps describing it
+  // as one; switching away is already disabled while it is locked.
+  const retainedAdoption = setup.adopted && (setup.locked || !!setup.boundConversationId);
+  useEffect(() => {
+    if (retainedAdoption) setSource('existing');
+  }, [retainedAdoption]);
+  const existingRecovery =
+    !!setup.boundConversationId ||
+    setup.uncertain ||
+    setup.rejectedBeforeAllocation ||
+    (!!setup.error && !setup.canConfirm);
   const reopened = useRef<string | null>(null);
   useEffect(() => {
     const key = setup.boundConversationId ? `${draftId}:${setup.boundConversationId}` : null;
@@ -310,14 +323,18 @@ export function TelosRoleSetup({
               !(setup.error && settings))
           }
           onClick={() =>
-            setup.boundConversationId || setup.uncertain ? confirm() : setConfirming(true)
+            // Recovery (bound, uncertain, rejected or failed review) re-runs
+            // the original request or review; only a fresh review opens approval.
+            existingRecovery ? confirm() : setConfirming(true)
           }
         >
           {setup.rejectedBeforeAllocation
             ? 'Review updated brief'
             : setup.uncertain
               ? 'Check assignment'
-              : `Review & assign ${roleName}`}
+              : setup.error && !setup.canConfirm
+                ? 'Retry review'
+                : `Review & assign ${roleName}`}
         </button>
       ) : (
         <button

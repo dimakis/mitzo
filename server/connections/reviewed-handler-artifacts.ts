@@ -693,7 +693,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/TelosOutcomesTree.tsx':
     'a53d3f313a05582d7c31e2e74b49f955a526af647f7c794402f1faab02710542',
   '../../frontend/src/components/TelosRoleSetup.tsx':
-    'b3fb13e6e0bf4c2deba9e49a7dbf9de766ce8c2e9dcca5ee21deff57b8a107bb',
+    '7ddf0cb9aff70ce119690026786d4d8fa899a3815164cf0bece83b7477b6a62d',
   '../../frontend/src/components/TelosSection.tsx':
     'ba26f750498945857151134bc7ea1c2caa7f6c3424f132e4792af57479c7a015',
   '../../frontend/src/components/TelosSourceReview.tsx':
@@ -3718,7 +3718,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/telos-backlog.test.ts':
     'e682d8e975298dd997b05183e6b676cefe9fd9944f229cee1f2f6f235237f32e',
   '../__tests__/telos-claude-chat-adoption.test.ts':
-    '0a1a45de42f6c54f56395a58320579267a0aaad73ba3413a8cd62f7306443e2a',
+    'fe0e37b19adfaa7de5f9917791654753e1d7c001d5b2a8a2c3a8d5898d683d96',
   '../__tests__/telos-collection.test.ts':
     '9dc01915218ff65320bf027783cdc04fdbc3899f464928ce4f5a59b238583e81',
   '../__tests__/telos-conversation-source.test.ts':
@@ -4904,7 +4904,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../task-worker-authority.ts': 'c0342d7dc8e00a9e87ec13413790cc66e7ef7ea0ef466c152e999a94a4830585',
   '../telemetry-relay.ts': '302bf6cec2b988ae71a123a5dd04d0f2266a82c3ee51873ec64d8be452c25427',
   '../telos-adoption-candidates.ts':
-    'fa058fb9506c2fb8e85691a1df16bcdaf33761e1afcd00b23c0e13be6ab1e985',
+    'c078ebd020ffebe3a7505e6deb13a9b9ef4548e4861beab88b10c774d3422bf4',
   '../telos-adoption-runtime.ts':
     'd07f70c6711be8c9679beee9b28b9df30804d01122f25c235f0602e713af04bd',
   '../telos-approval-policy.ts': '954d256e8c383c797bf09e471b787b0fae91cce0ccf2327825d2cd3ab7b79b52',

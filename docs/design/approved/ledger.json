@@ -1352,7 +1352,7 @@
           "protectedChecks": [
             {
               "path": "frontend/src/components/__tests__/TelosRoleSetup.existing.test.tsx",
-              "sha256": "8935961ff1aac8a39d124e7d45d6b8e2b9e282d8081aa37b2fe10a58cc1b30e4"
+              "sha256": "2f978cfe8020ff677172491a5123a5dea91dd011d817c658f400ab6412e64717"
             }
           ]
         }

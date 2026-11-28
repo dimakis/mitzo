@@ -20,6 +20,9 @@ const log = createLogger('telos-adoption-candidates');
 const LIMIT = 100;
 const HAS_ROLE_MESSAGE =
   'This chat already owns other Telos work. A chat can hold one work role at a time.';
+const CONTEXT_EVENTS: readonly string[] = ['contributor_guidance', 'telos_work_role_context'];
+const CONTEXT_MESSAGE =
+  'This chat already carries work context from an earlier role or contribution, which cannot be replaced.';
 
 /** Read-only listing of the operator's recent chats for the existing-chat
  * picker. It applies the same adoption checks as review and approval, but grants
@@ -69,6 +72,10 @@ export function listTelosAdoptionCandidates(deps: {
       reason: refusal.startupBlocker,
       message: refusal.message.slice(refusal.startupBlocker.length + 2).slice(0, 500),
     });
+    // Chats without ordinary or repository custody (older, cwd-only) are
+    // unsupported, not busy; observation would fail them with a plain error.
+    if (meta.repositoryWorkspaceId == null && meta.ordinaryWorkspaceId == null)
+      return refused(new TelosAdoptionRefusal('existing_chat_incompatible'));
     try {
       const adoption = observeTelosAdoptionTarget(
         deps.events,
@@ -85,6 +92,13 @@ export function listTelosAdoptionCandidates(deps: {
         // Expected for chats that already own work; the reason is the result.
         return { ...row, reason: 'existing_chat_has_role', message: HAS_ROLE_MESSAGE };
       }
+      // Approval refuses chats that already carry immutable work context.
+      if (
+        deps.events
+          .getOrdinaryContributorContextEvents(meta.sessionId)
+          .some((event) => CONTEXT_EVENTS.includes(event.type))
+      )
+        return refused(new TelosAdoptionRefusal('existing_chat_incompatible', CONTEXT_MESSAGE));
       deps.runtime.assertQuiescent(meta.sessionId, probe);
       const settings = telosAdoptionSettings(deps.events, meta.sessionId);
       if (!settings) return refused(new TelosAdoptionRefusal('existing_chat_incompatible'));

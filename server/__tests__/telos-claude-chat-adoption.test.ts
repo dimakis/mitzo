@@ -12,7 +12,10 @@ import { createTelosWorkRoleHost } from '../telos-work-role-host.js';
 import { createTelosAdoptionRuntime } from '../telos-adoption-runtime.js';
 import { resolveTelosRepositoryChatSelection } from '../telos-repository-chat-selection.js';
 import { telosWorkContext } from '../telos-work-observation.js';
-import { resolveTelosWorkRoleContext } from '../telos-work-role-context.js';
+import {
+  resolveTelosWorkRoleContext,
+  retainTelosWorkRoleContext,
+} from '../telos-work-role-context.js';
 import { reviewTelosWorkRoleContext } from '../telos-work-role-review.js';
 import { SessionLaunchStore } from '../session-launch-store.js';
 import { SessionLaunchService } from '../session-launch-service.js';
@@ -580,6 +583,15 @@ it('lists the operator’s chats with eligibility and assigns a Claude chat as f
   expect(byId(busy)).toMatchObject({ reason: 'existing_chat_busy' });
   expect(byId(busy)?.adoption).toBeUndefined();
   expect(byId(foreign)).toMatchObject({ reason: 'existing_chat_foreign_operator' });
+  // An older chat without ordinary or repository custody is unsupported, not busy.
+  const cwdOnly = randomUUID();
+  x.f.native.events.upsertSession({
+    sessionId: cwdOnly,
+    summary: 'Older chat',
+    cwd: join(x.f.native.root, 'cwd-only'),
+    accountBinding: claudeAccount,
+  });
+  expect(byId(cwdOnly)).toMatchObject({ reason: 'existing_chat_incompatible' });
 
   // The operator picks the eligible row; the reviewed operator setup commits it
   // as the first lead of unowned work. No parent lead, proposal or allocation.
@@ -593,6 +605,14 @@ it('lists the operator’s chats with eligibility and assigns a Claude chat as f
   const review = await x.roleHost.review(
     request({ itemId: 'studio', role: 'lead', sourceSnapshotIds: [], artifactRefs: [] }),
   );
+  // A chat that already carries immutable role context would be refused at
+  // approval, so the advisory listing refuses it too.
+  const withContext = x.claudeChat({ summary: 'Earlier contributor' });
+  retainTelosWorkRoleContext(x.f.native.events, withContext, claudeAccount, review.selection);
+  expect(byId(withContext)).toMatchObject({
+    reason: 'existing_chat_incompatible',
+    message: expect.stringMatching(/already carries work context/),
+  });
   const receipt = await x.roleHost.setupReviewedOrdinary(
     request({
       version: 2,
