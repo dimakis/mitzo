@@ -265,15 +265,23 @@ window.addEventListener('load', async () => {{
                     boot.stop()
                 except Exception as error:
                     cleanup_errors.append(f'bootstatus: {type(error).__name__}')
+            # Shutdown only prepares deletion. Right after a cold first boot,
+            # CoreSimulator can still be finishing data migration and take longer
+            # than usual (5-16 s; 62 s observed once) while deletion then succeeds.
+            # The owned-fixture contract is that the device is gone, verified below;
+            # a slow or failed shutdown stays visible but is not itself the failure.
             try:
                 with native_stage('shutdown'):
                     shutdown = subprocess.run(
                         ["xcrun", "simctl", "shutdown", device], check=False, timeout=60
                     )
                 if shutdown.returncode:
-                    cleanup_errors.append("shutdown returned nonzero")
+                    print("Native fixture shutdown returned nonzero before deletion", file=sys.stderr)
             except Exception as error:
-                cleanup_errors.append(f"shutdown: {type(error).__name__}")
+                print(
+                    f"Native fixture shutdown incomplete before deletion: {type(error).__name__}",
+                    file=sys.stderr,
+                )
             # Preserve evidence for cleanup-only failures before attempting deletion.
             if cleanup_errors and not failed:
                 try:
@@ -299,6 +307,17 @@ window.addEventListener('load', async () => {{
                             f"Native evidence capture failed: {type(capture_error).__name__}",
                             file=sys.stderr,
                         )
+            if not any(error.startswith("delete:") for error in cleanup_errors):
+                try:
+                    devices = json.loads(simctl("list", "devices", "--json"))["devices"]
+                    if any(
+                        entry.get("udid") == device
+                        for entries in devices.values()
+                        for entry in entries
+                    ):
+                        cleanup_errors.append("delete: device still present")
+                except Exception as error:
+                    cleanup_errors.append(f"delete verification: {type(error).__name__}")
             if cleanup_errors:
                 message = "Native fixture cleanup failed: " + "; ".join(cleanup_errors)
                 if evidence is not None:
