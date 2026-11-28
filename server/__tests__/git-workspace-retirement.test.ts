@@ -236,6 +236,31 @@ describe('git workspace retirement', () => {
     expect(await readFile(join(restored, 'feature.txt'), 'utf8')).toBe('pushed but never merged\n');
   });
 
+  it('fetches the published origin when a local source is older than a clean snapshot head', async () => {
+    const f = await fixture();
+    const oldSource = await f.clone('old-source');
+    const pusher = await f.clone('pusher');
+    await writeFile(join(pusher, 'newer.txt'), 'merged upstream later\n');
+    git(pusher, 'add', '.');
+    git(pusher, 'commit', '-qm', 'newer main');
+    git(pusher, 'push', '-q', f.upstream, 'HEAD:main');
+    const path = await f.clone('clean-newer');
+    const result = await retireGitWorkspace(path, { archiveRoot: f.archives, operationId: 'op-9' });
+    expect(result.snapshot.clean).toBe(true);
+    // Resolve the published origin URL to the local upstream, as a network would.
+    vi.stubEnv('GIT_CONFIG_COUNT', '1');
+    vi.stubEnv('GIT_CONFIG_KEY_0', `url.${f.upstream}.insteadOf`);
+    vi.stubEnv('GIT_CONFIG_VALUE_0', 'https://example.invalid/team/repo.git');
+    try {
+      const restored = join(root!, 'clean-newer-restored');
+      await restoreGitWorkspaceSnapshot(result.snapshot.directory, restored, { source: oldSource });
+      expect(git(restored, 'log', '-1', '--format=%s')).toBe('newer main');
+      expect(await readFile(join(restored, 'newer.txt'), 'utf8')).toBe('merged upstream later\n');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('is not merged while it has uncommitted work, and ignores unrelated ref updates', async () => {
     const f = await fixture();
     const main = await f.clone('main-busy');

@@ -904,17 +904,24 @@ export async function restoreGitWorkspaceSnapshot(
     const source = (origin && options.sources?.[origin]) ?? options.source ?? (origin || undefined);
     if (source) await run('git', ['clone', '-q', '--no-checkout', source, destination]);
     else await run('git', ['init', '-q', destination]);
-    // A local source may predate the bundle's base on the default branch; only
-    // then fetch the published origin.
+    // A local source may be older than the snapshot: fetch the published origin
+    // when the bundle's base or any recorded commit is missing after the bundle.
+    const canFetchOrigin = !!origin && source !== origin && isPublishedRemoteUrl(origin);
+    let fetchedOrigin = false;
+    const fetchOrigin = async () => {
+      fetchedOrigin = true;
+      await git(destination, ['fetch', '-q', origin!, '+refs/heads/*:refs/remotes/origin/*']);
+    };
+    const hasObject = async (oid: string) =>
+      (await git(destination, ['cat-file', '-e', `${oid}^{object}`], { allowExit: [1, 128] }))
+        .code === 0;
     if (
       bundle &&
-      origin &&
-      source !== origin &&
-      isPublishedRemoteUrl(origin) &&
+      canFetchOrigin &&
       (await git(destination, ['bundle', 'verify', '-q', bundle], { allowExit: [1, 128] })).code !==
         0
     )
-      await git(destination, ['fetch', '-q', origin, '+refs/heads/*:refs/remotes/origin/*']);
+      await fetchOrigin();
     if (bundle) {
       const heads = (await git(destination, ['bundle', 'list-heads', bundle])).stdout
         .split('\n')
@@ -926,13 +933,22 @@ export async function restoreGitWorkspaceSnapshot(
       if (specs.length)
         await git(destination, ['fetch', '-q', '--update-head-ok', bundle, ...specs]);
     }
-    for (const [ref, oid] of Object.entries(value.refs)) {
-      if (!/^refs\/(heads|tags)\//.test(ref)) continue;
-      const present =
-        (await git(destination, ['cat-file', '-e', `${oid}^{object}`], { allowExit: [1, 128] }))
-          .code === 0;
-      if (present) await git(destination, ['update-ref', ref, oid]);
-    }
+    const recorded = Object.entries(value.refs).filter(([ref]) =>
+      /^refs\/(heads|tags)\//.test(ref),
+    );
+    if (canFetchOrigin && !fetchedOrigin)
+      for (const oid of [...(value.head ? [value.head] : []), ...recorded.map(([, oid]) => oid)])
+        if (!(await hasObject(oid))) {
+          await fetchOrigin();
+          break;
+        }
+    for (const [ref, oid] of recorded)
+      if (await hasObject(oid)) await git(destination, ['update-ref', ref, oid]);
+    if (value.head && !(await hasObject(value.head)))
+      throw new GitRetirementError(
+        'snapshot_base_unavailable',
+        'The snapshot head is not in the local source, the bundle or the published origin',
+      );
     // Recreate exactly the original remotes; a local clone source is not one.
     const present = (await git(destination, ['remote'])).stdout.split('\n').filter(Boolean);
     for (const name of present)
