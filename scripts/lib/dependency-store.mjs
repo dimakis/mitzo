@@ -7,6 +7,7 @@ import {
   chmod,
   cp,
   lstat,
+  lutimes,
   mkdir,
   mkdtemp,
   readFile,
@@ -363,9 +364,18 @@ export async function publishDependencySet({
 
 /** Read-only store access. Stage and hash the private clone before any install
  * path is replaced. A missing or damaged entry falls back to isolated setup. */
-export async function restoreDependencySet({ store = dependencyStoreRoot(), cwd }) {
+export async function restoreDependencySet({
+  store = dependencyStoreRoot(),
+  cwd,
+  platform = process.platform,
+}) {
   const entries = join(store, 'entries');
-  if (!(await exists(entries))) return { status: 'miss' };
+  if (!(await exists(entries)))
+    // The store is a Mac host namespace. A Linux sandbox (OpenShell) without
+    // it cannot use the store at all; say so rather than report a plain miss.
+    return (await exists(store)) || platform === 'darwin'
+      ? { status: 'miss', reason: 'store_not_seeded' }
+      : { status: 'unavailable', reason: 'host_store_not_visible' };
   if ((await lstat(entries)).isSymbolicLink()) throw error('redirected_directory');
   cwd = await realpath(cwd);
   for (const key of (await readdir(entries)).filter((name) => keyPattern.test(name)).sort()) {
@@ -458,7 +468,23 @@ export async function restoreDependencySet({ store = dependencyStoreRoot(), cwd 
       }
     }
   }
-  return { status: 'miss' };
+  return { status: 'miss', reason: 'identity_not_seeded' };
+}
+
+/** Task-side. Keep the advisory receipt fresh while the task still uses the
+ * entry's dependencies; drop it once a private install replaced them. */
+export async function recordDependencyUse({ cwd, key, current }) {
+  const path = join(cwd, '.mitzo-devtools', 'dependency-store-use.json');
+  let receipt = null;
+  try {
+    if (current) receipt = JSON.parse(await readFile(path, 'utf8'));
+  } catch (cause) {
+    if (cause.code === 'ENOENT') return;
+    if (!(cause instanceof SyntaxError)) throw cause;
+  }
+  if (receipt?.key !== key) return rm(path, { force: true });
+  const now = new Date();
+  await lutimes(path, now, now);
 }
 
 export async function managedDependencyConsumers() {

@@ -11,10 +11,11 @@ import {
   rm,
   writeFile,
   symlink,
+  utimes,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
-import { prepareDevelopment } from '../prepare-development.mjs';
+import { describeDependencyStore, prepareDevelopment } from '../prepare-development.mjs';
 import { publishDependencySet } from '../lib/dependency-store.mjs';
 
 const roots = [];
@@ -154,6 +155,47 @@ it('a verified host miss becomes an offline hit in a fresh task, including its t
   assert.ok(
     JSON.parse(await readFile(join(target, '.mitzo-devtools/readiness.json'), 'utf8'))
       .installationIdentity,
+  );
+});
+
+it('refreshes the live-use receipt while a task keeps its store dependencies', async () => {
+  const f = await fixture();
+  const first = await prepareDevelopment(f.options);
+  await publishDependencySet({
+    store: f.store,
+    cwd: f.cwd,
+    runtime: { platform: first.platform, arch: first.arch, abi: first.abi },
+    toolchain: relative(f.cwd, resolve(first.toolchainPath, '../..')),
+    verify: () => prepareDevelopment({ ...f.options, install: false }),
+  });
+  const target = join(f.root, 'session');
+  await f.source(target);
+  assert.equal(
+    (await prepareDevelopment({ ...f.options, cwd: target })).dependencyStore.status,
+    'hit',
+  );
+  const receipt = join(target, '.mitzo-devtools/dependency-store-use.json');
+  const old = new Date(Date.now() - 20 * 86400_000);
+  await utimes(receipt, old, old);
+  const again = await prepareDevelopment({ ...f.options, cwd: target });
+  assert.equal(again.reused, true);
+  assert.ok((await lstat(receipt)).mtimeMs > old.getTime() + 86400_000);
+  // A private reinstall no longer uses the entry, so it stops claiming retention.
+  f.breakProbe();
+  const reinstalled = await prepareDevelopment({ ...f.options, cwd: target });
+  assert.equal(reinstalled.dependencyStore.status, 'rejected');
+  await assert.rejects(lstat(receipt), { code: 'ENOENT' });
+});
+
+it('describes a store miss or refusal visibly, and stays quiet on a hit', () => {
+  assert.equal(describeDependencyStore({ status: 'hit', key: 'k' }), null);
+  assert.match(
+    describeDependencyStore({ status: 'unavailable', reason: 'host_store_not_visible' }),
+    /^Dependency store unavailable \(host_store_not_visible\): .*OpenShell/,
+  );
+  assert.match(
+    describeDependencyStore({ status: 'miss', reason: 'store_not_seeded' }),
+    /^Dependency store miss \(store_not_seeded\): /,
   );
 });
 

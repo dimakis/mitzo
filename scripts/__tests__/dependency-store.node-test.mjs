@@ -166,6 +166,25 @@ it('resolves every install lifecycle input of this repository precisely', async 
   assert.ok(inputs.files.includes('scripts/prepare-terminal-native.mjs'));
 });
 
+it('names why the store was not used, including sandboxes that cannot see the host', async () => {
+  const f = await fixture();
+  assert.deepEqual(await restoreDependencySet({ store: f.store, cwd: f.target }), {
+    status: 'miss',
+    reason: 'store_not_seeded',
+  });
+  // OpenShell (Linux container) sandboxes never mount the Mac host store.
+  assert.deepEqual(
+    await restoreDependencySet({ store: join(f.root, 'absent'), cwd: f.target, platform: 'linux' }),
+    { status: 'unavailable', reason: 'host_store_not_visible' },
+  );
+  await f.publish();
+  await writeFile(join(f.target, 'package-lock.json'), '{"packages":{"":{}}}');
+  assert.deepEqual(await restoreDependencySet({ store: f.store, cwd: f.target }), {
+    status: 'miss',
+    reason: 'identity_not_seeded',
+  });
+});
+
 it('refuses promotion from session-owned paths and failed verification', async () => {
   const f = await fixture();
   await assert.rejects(

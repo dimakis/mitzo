@@ -23,8 +23,26 @@ import { URL } from 'node:url';
 import {
   dependencyIdentity,
   dependencyStoreRoot,
+  recordDependencyUse,
   restoreDependencySet,
 } from './lib/dependency-store.mjs';
+
+const storeAdvice = {
+  store_not_seeded:
+    'The host store has no entries yet; installing privately. The scheduled host job (com.mitzo.dependency-store) seeds it from reviewed main.',
+  identity_not_seeded:
+    'No verified entry matches this lockfile, install hooks, Node ABI and platform; installing privately. The host job seeds reviewed main, so a branch-only dependency change stays private.',
+  host_store_not_visible:
+    'This sandbox cannot see the Mac host store (OpenShell and other Linux containers), so dependencies install privately inside it.',
+};
+/** One visible line when setup could not use the shared store; null on a hit. */
+export function describeDependencyStore(result) {
+  if (!result || ['hit', 'not_requested'].includes(result.status)) return null;
+  const reason = result.reason ?? 'unknown';
+  const advice =
+    storeAdvice[reason] ?? `A store entry was not usable (${reason}); installing privately.`;
+  return `Dependency store ${result.status} (${reason}): ${advice}`;
+}
 
 const execute = promisify(execFile);
 
@@ -435,6 +453,7 @@ export async function prepareDevelopment({
         temporary,
       );
     }
+    const dependencyKey = await dependencyIdentity(cwd, runtime);
     const installationIdentity = digest(
       JSON.stringify({
         schema: 1,
@@ -448,7 +467,7 @@ export async function prepareDevelopment({
         prerequisites,
         manifest,
         lockfile,
-        dependencyKey: await dependencyIdentity(cwd, runtime),
+        dependencyKey,
       }),
     );
     environment.cache = await directory(tools, 'cache', 'dependencies', installationIdentity);
@@ -551,6 +570,8 @@ export async function prepareDevelopment({
         { installationIdentity, artifacts: installedDependencies },
         temporary,
       );
+      // Host retention keeps entries that live tasks still use.
+      await recordDependencyUse({ cwd, key: dependencyKey, current: reused });
     }
     return {
       ready: true,
@@ -591,9 +612,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.exitCode = 2;
   } else {
     try {
-      console.log(
-        JSON.stringify(await prepareDevelopment({ install: process.argv.includes('--install') })),
-      );
+      const result = await prepareDevelopment({ install: process.argv.includes('--install') });
+      const notice = describeDependencyStore(result.dependencyStore);
+      if (notice) console.error(notice);
+      console.log(JSON.stringify(result));
     } catch (error) {
       console.error(
         JSON.stringify(
