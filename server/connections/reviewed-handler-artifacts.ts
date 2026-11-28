@@ -50,7 +50,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/fixtures/symposium-transcript-presentation.tsx':
     '672d821c8d50ad659ecba50f56c4c6d8bdd0dbc36dfc0929456d22cbdff99a39',
   '../../tests/offline/symposium-transcript-presentation.spec.ts':
-    '8b8f41e5390688dcddb593736d22b7f4fd27d2201eb799ac938707379fe20a0d',
+    '90d7594cb8c1b549de8b19a24c183bddbdc52b02e44350d5f7b4281b49966d6a',
   '../../packages/protocol/src/restart-settlement.ts':
     '19b314d18d130066709fa6e89e825f4a9377aee72d881829c6ab4298792fee71',
   '../__tests__/claude-cli-restart-resume-offline.test.ts':
