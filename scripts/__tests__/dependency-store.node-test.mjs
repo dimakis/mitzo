@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import {
   dependencyIdentity,
   defaultConsumerContainers,
+  findDependencySet,
   hostPlaywrightBrowsers,
   lifecycleInputs,
   managedDependencyConsumers,
@@ -164,6 +165,29 @@ it('keys the whole scripts tree when a lifecycle input cannot be resolved', asyn
   assert.notEqual(await dependencyIdentity(f.cwd, runtime), key);
 });
 
+it('fails closed for hook commands whose inputs it cannot follow', async () => {
+  const f = await fixture();
+  await writeFile(join(f.cwd, 'install.js'), 'one');
+  const inputs = async (postinstall) => {
+    await writeFile(
+      join(f.cwd, 'package.json'),
+      JSON.stringify({ name: 'fixture', scripts: { postinstall } }),
+    );
+    return lifecycleInputs(f.cwd);
+  };
+  assert.deepEqual(await inputs('node install.js'), { complete: true, files: ['install.js'] });
+  assert.deepEqual(await inputs('husky || true'), { complete: true, files: [] });
+  // node-gyp is input-free only for the native package whose source is hashed.
+  for (const command of [
+    'npm run build:native',
+    'npx tsx scripts/x.ts',
+    'bash install.sh',
+    'node-gyp rebuild',
+    'node "install.js"',
+  ])
+    assert.equal((await inputs(command)).complete, false, command);
+});
+
 it('resolves every install lifecycle input of this repository precisely', async () => {
   const repository = join(import.meta.dirname, '..', '..');
   const inputs = await lifecycleInputs(repository);
@@ -238,6 +262,69 @@ it('bounds shared caches, refuses task sources and never uses or overwrites with
     (await readdir(f.root)).filter((name) => name.startsWith('.shared-')),
     [],
   );
+});
+
+it('treats an entry built with another toolchain or platform as not current', async () => {
+  const f = await fixture();
+  const entry = await f.publish();
+  const find = (toolchain) => findDependencySet({ store: f.store, cwd: f.cwd, toolchain });
+  assert.equal(await find(f.toolchain), entry.key);
+  // A Node specification change (new ABI) must rebuild, not stay "current".
+  assert.equal(await find('.mitzo-devtools/toolchains/other'), null);
+});
+
+it('selects the newest shared toolchain for the task toolchain specification', async () => {
+  const f = await fixture();
+  const spec = 'd'.repeat(64);
+  const publish = async (key, selector, version, now) => {
+    const source = join(f.cwd, '.mitzo-devtools', `toolchain-${version}`);
+    await mkdir(source, { recursive: true });
+    await writeFile(join(source, 'node'), version);
+    await publishSharedCache({ store: f.store, kind: 'toolchains', key, selector, source, now });
+  };
+  await publish('1'.repeat(64), spec, '24.1.0', 1);
+  await publish('2'.repeat(64), spec, '24.2.0', 2);
+  await publish('3'.repeat(64), 'e'.repeat(64), '26.0.0', 3);
+  const target = join(f.target, '.mitzo-devtools/toolchains/spec');
+  await mkdir(target, { recursive: true });
+  const restored = await restoreSharedCache({
+    store: f.store,
+    kind: 'toolchains',
+    selector: spec,
+    target,
+    replace: true,
+  });
+  assert.deepEqual(restored, { status: 'hit', key: '2'.repeat(64) });
+  assert.equal(await readFile(join(target, 'node'), 'utf8'), '24.2.0');
+  assert.deepEqual(
+    await restoreSharedCache({
+      store: f.store,
+      kind: 'toolchains',
+      selector: 'f'.repeat(64),
+      target,
+      replace: true,
+    }),
+    { status: 'miss' },
+  );
+});
+
+it('reports an unexpected shared clone failure instead of failing setup', async () => {
+  const f = await fixture();
+  const source = join(f.cwd, '.mitzo-devtools/cache-source');
+  await mkdir(join(source, 'locked'), { recursive: true });
+  await writeFile(join(source, 'locked', 'tarball'), 'host');
+  const key = 'a'.repeat(64);
+  await publishSharedCache({ store: f.store, kind: 'npm-cache', key, source });
+  // An unreadable payload stands in for EXDEV/EPERM clone failures.
+  const locked = join(f.store, 'shared/npm-cache', key, 'payload', 'locked');
+  await chmod(locked, 0o000);
+  const target = join(f.root, 'cache');
+  await mkdir(target);
+  const result = await restoreSharedCache({ store: f.store, kind: 'npm-cache', target });
+  await chmod(locked, 0o555);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /^[A-Za-z_]+$/);
+  assert.deepEqual(await readdir(target), []);
 });
 
 it('refuses promotion from session-owned paths and failed verification', async () => {
@@ -340,10 +427,13 @@ it('never prunes entries that live workspaces still use, even beyond the entry b
   const first = await f.publish();
   await writeFile(join(f.cwd, 'package-lock.json'), '{"packages":{}}');
   const second = await f.publish();
+  await writeFile(join(f.cwd, 'package-lock.json'), '{"packages":{"":{}}}');
+  const third = await f.publish();
   const tasks = [];
   for (const [name, key] of [
     ['live-first', first.key],
     ['live-second', second.key],
+    ['live-third', third.key],
   ]) {
     const task = join(f.root, name);
     await mkdir(join(task, '.mitzo-devtools'), { recursive: true });
@@ -354,8 +444,13 @@ it('never prunes entries that live workspaces still use, even beyond the entry b
     tasks.push(task);
   }
   assert.deepEqual(
-    await pruneDependencyStore({ store: f.store, maxEntries: 1, usageRoots: tasks }),
+    await pruneDependencyStore({ store: f.store, maxEntries: 2, usageRoots: tasks }),
     [],
+  );
+  // Live entries still have a hard ceiling of twice the entry bound.
+  assert.equal(
+    (await pruneDependencyStore({ store: f.store, maxEntries: 1, usageRoots: tasks })).length,
+    1,
   );
   // Once no task has used an entry within the age bound, the entry bound applies.
   const later = Date.now() + 31 * 86400_000;
@@ -402,6 +497,16 @@ it('derives consumer containers for ordinary, repository and worktree tasks', ()
   assert.deepEqual(defaultConsumerContainers({ MITZO_ORDINARY_TASK_ROOT: '/tasks' }, '/h'), [
     '/tasks',
   ]);
+  // Secondary repositories (.mitzo.json repos) get their own session worktrees.
+  assert.deepEqual(
+    defaultConsumerContainers({ MITZO_ORDINARY_TASK_ROOT: '/tasks' }, '/h', ['/mitzo', 'rel']),
+    [
+      '/tasks',
+      '/mitzo/.claude/worktrees',
+      '/mitzo/.claude/repository-tasks',
+      '/mitzo/.cursor/worktrees',
+    ],
+  );
 });
 
 it('selects the host Playwright browsers only for the installed Playwright version', async () => {

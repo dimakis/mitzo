@@ -1,12 +1,16 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { basename, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseEnv, promisify } from 'node:util';
 import process from 'node:process';
 import console from 'node:console';
-import { prepareDevelopment, DevelopmentSetupError } from './prepare-development.mjs';
+import {
+  developmentToolchainKey,
+  prepareDevelopment,
+  DevelopmentSetupError,
+} from './prepare-development.mjs';
 import {
   acquireHostLock,
   defaultConsumerContainers,
@@ -46,16 +50,16 @@ async function snapshotCommit(repository, build, revision = 'HEAD') {
   await rm(archive);
 }
 
-/** The snapshot's locked Playwright differs from the installed shared browsers. */
-async function browsersOutdated(store, build) {
+/** Shared browsers against the snapshot's locked Playwright, from source only. */
+async function browserState(store, build) {
   const lock = JSON.parse(await readFile(join(build, 'package-lock.json'), 'utf8'));
   const version = lock.packages?.['node_modules/playwright-core']?.version;
-  if (!version) return false;
+  if (!version) return 'not_declared';
   try {
     const marker = join(store, 'shared/playwright-browsers', sharedBrowsersMarker);
-    return JSON.parse(await readFile(marker, 'utf8'))?.version !== version;
+    return JSON.parse(await readFile(marker, 'utf8'))?.version === version ? 'current' : 'outdated';
   } catch (cause) {
-    if (cause.code === 'ENOENT' || cause instanceof SyntaxError) return true;
+    if (cause.code === 'ENOENT' || cause instanceof SyntaxError) return 'outdated';
     throw cause;
   }
 }
@@ -140,6 +144,8 @@ export async function seedDependencyStore({
   skipCurrent = false,
   inspectConsumers,
   browsers = installSharedBrowsers,
+  // The toolchain specification this setup implementation builds with.
+  toolchainKey = developmentToolchainKey(),
 } = {}) {
   cwd = await realpath(cwd);
   store = await ownedDirectory(store);
@@ -163,15 +169,27 @@ export async function seedDependencyStore({
     build = await mkdtemp(join(builds, 'setup-'));
     await owner.update({ build });
     await snapshot(cwd, build);
-    const current = skipCurrent ? await findDependencySet({ store, cwd: build }) : null;
+    const current = skipCurrent
+      ? await findDependencySet({
+          store,
+          cwd: build,
+          toolchain: `.mitzo-devtools/toolchains/${toolchainKey}`,
+        })
+      : null;
     let published;
     if (current) {
       // This reviewed source is already seeded: no rebuild, just keep it recent.
       await recordDependencySetUse({ store, key: current });
       published = { key: current, status: 'current' };
-      // Retry a missing or outdated browser install from a clone of the entry.
-      if (await browsersOutdated(store, build)) await restoreDependencySet({ store, cwd: build });
-      published.browsers = await browsers({ store, build });
+      published.browsers = await browserState(store, build);
+      if (published.browsers === 'outdated') {
+        // Retry a missing or outdated browser install from a clone of the entry.
+        const restored = await restoreDependencySet({ store, cwd: build });
+        published.browsers =
+          restored.status === 'hit'
+            ? await browsers({ store, build })
+            : `restore_${restored.status}${restored.reason ? `:${restored.reason}` : ''}`;
+      }
     } else {
       // Always install into a fresh protected build, never attest a task's mutable
       // receipt/node_modules. The existing setup owns credential/cache isolation.
@@ -189,13 +207,21 @@ export async function seedDependencyStore({
         verify: () => prepare({ ...options, install: false }),
       });
       published.shared = {};
-      for (const [kind, source, key] of [
-        ['toolchains', toolchain, basename(toolchain)],
+      // Toolchains are keyed by the resolved Node/npm versions, so each build
+      // publishes its own (newest wins) and the node-gyp headers that match
+      // it stay retained; tasks select by their specification key.
+      const resolvedToolchain = createHash('sha256')
+        .update(JSON.stringify({ spec: basename(toolchain), node: ready.node, npm: ready.npm }))
+        .digest('hex');
+      for (const [kind, source, key, selector] of [
+        ['toolchains', toolchain, resolvedToolchain, basename(toolchain)],
         ['node-gyp', ready.environment.nodeGyp, basename(ready.environment.nodeGyp)],
         ['npm-cache', ready.environment.cache, ready.installationIdentity],
       ]) {
         try {
-          published.shared[kind] = (await publishSharedCache({ store, kind, key, source })).status;
+          published.shared[kind] = (
+            await publishSharedCache({ store, kind, key, selector, source })
+          ).status;
         } catch (cause) {
           // The verified dependency entry stands; an unsupported cache shape
           // (for example hard links) is reported and that cache stays per task.
@@ -233,64 +259,53 @@ export async function seedDependencyStore({
   return result;
 }
 
-/** The release's own consumer locations; no other .env value is read. */
+/** The release's own consumer locations: REPO_PATH and MITZO_ORDINARY_TASK_ROOT
+ * from its .env (no other value is read) and REPO_PATH's .mitzo.json `repos`. */
 async function releaseContainers(release) {
-  let parsed = {};
-  try {
-    parsed = parseEnv(await readFile(join(release, '.env'), 'utf8'));
-  } catch (cause) {
-    if (cause.code !== 'ENOENT') throw cause;
-  }
-  return defaultConsumerContainers({
-    REPO_PATH: parsed.REPO_PATH,
-    MITZO_ORDINARY_TASK_ROOT: parsed.MITZO_ORDINARY_TASK_ROOT,
-  });
+  const read = async (path, parse) => {
+    try {
+      return parse(await readFile(path, 'utf8'));
+    } catch (cause) {
+      if (cause.code === 'ENOENT') return {};
+      throw cause;
+    }
+  };
+  const env = await read(join(release, '.env'), parseEnv);
+  const repos = isAbsolute(env.REPO_PATH ?? '')
+    ? ((await read(join(env.REPO_PATH, '.mitzo.json'), JSON.parse)).repos ?? {})
+    : {};
+  return defaultConsumerContainers(
+    { REPO_PATH: env.REPO_PATH, MITZO_ORDINARY_TASK_ROOT: env.MITZO_ORDINARY_TASK_ROOT },
+    undefined,
+    typeof repos === 'object' && repos ? Object.values(repos) : [],
+  );
 }
 
-/** The launchd job (com.mitzo.dependency-store). Fetches reviewed `main` from
- * the deployed release's origin into a host-owned mirror inside the store,
- * seeds it unless that identity is already published, then applies retention
- * using receipts from every workspace kind. Runs the release's reviewed code. */
+/** The launchd job (com.mitzo.dependency-store). Seeds the deployed release's
+ * own commit, which an explicit deploy already installed on this host, so the
+ * job runs no code that a deploy has not. It skips a release that is already
+ * seeded, then applies retention using receipts from every workspace kind. */
 export async function scheduledSeed({
   release = process.cwd(),
   store = dependencyStoreRoot(),
   prepare = prepareDevelopment,
   inspectConsumers,
+  browsers,
+  toolchainKey,
 } = {}) {
   release = await realpath(release);
-  store = await ownedDirectory(store);
-  const origin = (await git(['-C', release, 'remote', 'get-url', 'origin'], release)).stdout.trim();
-  let commit;
-  const snapshot = async (_, build) => {
-    // Runs under the setup lock, so the mirror has a single writer.
-    const mirror = await ownedDirectory(store, join(store, '.source.git'));
-    await git(['init', '--bare', '--quiet', mirror], mirror);
-    await git(
-      [
-        '-C',
-        mirror,
-        'fetch',
-        '--quiet',
-        '--depth=1',
-        '--no-tags',
-        origin,
-        '+refs/heads/main:refs/heads/main',
-      ],
-      mirror,
-    );
-    commit = (
-      await git(['-C', mirror, 'rev-parse', 'refs/heads/main^{commit}'], mirror)
-    ).stdout.trim();
-    await snapshotCommit(mirror, build, commit);
-  };
+  const commit = (await git(['-C', release, 'rev-parse', 'HEAD^{commit}'], release)).stdout.trim();
   const result = await seedDependencyStore({
     cwd: release,
     store,
-    snapshot,
+    // Exactly the resolved commit, even if the checkout moves meanwhile.
+    snapshot: (repository, build) => snapshotCommit(repository, build, commit),
     prepare,
     containers: await releaseContainers(release),
     skipCurrent: true,
     inspectConsumers,
+    browsers,
+    toolchainKey,
   });
   return { ...result, commit };
 }

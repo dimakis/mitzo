@@ -113,7 +113,24 @@ const installHooks = [
   'prepare',
   'postprepare',
 ];
-const pathReference = /(?:^|[\s'"=;&|(])((?:\.\/)?[\w@-][\w@.-]*(?:\/[\w@.-]+)+)/g;
+// Hook commands this module can follow precisely. Anything else (npm run, npx,
+// shells, quoting, substitution) is incomplete and keys the whole scripts tree.
+const inputFreeCommands = new Set(['husky', 'true']);
+const nodeScript = /^(?:\.\/)?[\w@.-]+(?:\/[\w@.-]+)*\.[cm]?js$/;
+function hookInputs(command, path) {
+  if (/[`$"'\\<>()]/.test(command)) return null;
+  const inputs = [];
+  for (const segment of command.split(/&&|\|\||[;|\n]/)) {
+    const [program, first, ...rest] = segment.trim().split(/\s+/).filter(Boolean);
+    if (!program || (inputFreeCommands.has(program) && first === undefined)) continue;
+    // node-gyp builds from native source the identity already hashes.
+    if (program === 'node-gyp' && path === 'packages/sqlite-file-owner') continue;
+    if (program === 'node' && nodeScript.test(first ?? '') && !rest.some((a) => a.includes('/')))
+      inputs.push(first);
+    else return null;
+  }
+  return inputs;
+}
 const relativeImport =
   /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"](\.\.?\/[^'"]+)['"]/gm;
 const lifecycleFileLimit = 200;
@@ -130,8 +147,9 @@ export async function lifecycleInputs(cwd) {
     const scripts = JSON.parse(await readFile(filename, 'utf8')).scripts ?? {};
     for (const hook of installHooks) {
       if (typeof scripts[hook] !== 'string') continue;
-      for (const [, reference] of scripts[hook].matchAll(pathReference))
-        pending.push(join(cwd, path, reference));
+      const inputs = hookInputs(scripts[hook], path);
+      if (!inputs) return { complete: false, files: [] };
+      for (const reference of inputs) pending.push(join(cwd, path, reference));
     }
   }
   while (pending.length) {
@@ -427,8 +445,12 @@ export async function publishDependencySet({
   });
 }
 
-/** Host-only, read-only lookup: the published entry for this source, if any. */
-export async function findDependencySet({ store = dependencyStoreRoot(), cwd }) {
+/** Host-only, read-only lookup: the published entry for this source, built
+ * with the expected toolchain on this platform, if any. The toolchain part
+ * names the Node/npm specification, so a new Node major (new ABI) rebuilds
+ * rather than reusing an entry that tasks on the new runtime cannot match. */
+export async function findDependencySet({ store = dependencyStoreRoot(), cwd, toolchain }) {
+  if (!toolchainPattern.test(toolchain ?? '')) throw error('invalid_toolchain');
   const entries = join(store, 'entries');
   if (!(await exists(entries))) return null;
   for (const key of (await readdir(entries)).filter((name) => keyPattern.test(name)).sort()) {
@@ -440,6 +462,13 @@ export async function findDependencySet({ store = dependencyStoreRoot(), cwd }) 
       throw cause;
     }
     if (metadata?.schema !== 2 || metadata.key !== key || !metadata.runtime) continue;
+    if (
+      metadata.runtime.platform !== process.platform ||
+      metadata.runtime.arch !== process.arch ||
+      !Array.isArray(metadata.parts) ||
+      !metadata.parts.includes(toolchain)
+    )
+      continue;
     if ((await dependencyIdentity(cwd, metadata.runtime)) === key) return key;
   }
   return null;
@@ -575,10 +604,17 @@ export async function publishSharedCache({
   store = dependencyStoreRoot(),
   kind,
   key,
+  // Optional task-computable lookup key when `key` itself is not (toolchains
+  // are keyed by resolved versions but selected by specification).
+  selector,
   source,
   now = Date.now(),
 }) {
-  if (!sharedCacheKinds.includes(kind) || !keyPattern.test(key ?? ''))
+  if (
+    !sharedCacheKinds.includes(kind) ||
+    !keyPattern.test(key ?? '') ||
+    (selector !== undefined && !keyPattern.test(selector))
+  )
     throw error('invalid_shared_cache');
   store = resolve(store);
   source = await realpath(source);
@@ -594,7 +630,15 @@ export async function publishSharedCache({
         const rows = await inventory(join(pending, 'payload'));
         const modes = await originalModes(source, rows);
         if (!validModes(modes, rows)) throw error('unsupported_mode');
-        const metadata = { schema: 1, kind, key, inventory: rows, modes, createdAt: now };
+        const metadata = {
+          schema: 1,
+          kind,
+          key,
+          ...(selector ? { selector } : {}),
+          inventory: rows,
+          modes,
+          createdAt: now,
+        };
         await writeFile(join(pending, 'entry.json'), JSON.stringify(metadata), { flag: 'wx' });
         await permissions(pending, await inventory(pending), false);
         await chmod(pending, 0o755);
@@ -637,6 +681,7 @@ export async function restoreSharedCache({
   store = dependencyStoreRoot(),
   kind,
   key,
+  selector,
   target,
   replace = false,
 }) {
@@ -651,13 +696,14 @@ export async function restoreSharedCache({
   if (current && !replace && (await readdir(target)).length) return { status: 'present' };
   let selected = key;
   if (selected === undefined) {
-    // Kinds without a task-computable key (npm cache) use the newest copy.
+    // Without a task-computable key, use the newest copy (of this selector).
     let newest = -1;
     for (const name of (await readdir(parent)).filter((name) => keyPattern.test(name))) {
       try {
-        const { createdAt } = JSON.parse(await readFile(join(parent, name, 'entry.json'), 'utf8'));
-        if (Number.isFinite(createdAt) && createdAt > newest)
-          [newest, selected] = [createdAt, name];
+        const metadata = JSON.parse(await readFile(join(parent, name, 'entry.json'), 'utf8'));
+        if (selector !== undefined && metadata?.selector !== selector) continue;
+        if (Number.isFinite(metadata?.createdAt) && metadata.createdAt > newest)
+          [newest, selected] = [metadata.createdAt, name];
       } catch (cause) {
         if (cause.code !== 'ENOENT' && !(cause instanceof SyntaxError)) throw cause;
       }
@@ -698,7 +744,15 @@ export async function restoreSharedCache({
         status: 'invalid',
         reason: cause.code === 'ENOENT' ? 'entry_removed' : (cause.code ?? 'invalid_entry'),
       });
-    throw cause;
+    // Shared caches are an optimisation: any other clone failure (another
+    // volume, a read denial) is reported and the task installs privately.
+    // A redirected task destination remains an explicit refusal.
+    if (['redirected_directory', 'workspace_escape'].includes(cause.code)) throw cause;
+    const code =
+      typeof cause.code === 'string' && /^[A-Za-z_]{1,64}$/.test(cause.code)
+        ? cause.code
+        : 'clone_failed';
+    return (fallback = { status: 'failed', reason: code });
   } finally {
     const cleanupCode = await cleanupAfter(() => removeOwned(temporary), primary);
     if (fallback && cleanupCode) fallback.cleanupReason = 'cleanup_failed';
@@ -709,7 +763,7 @@ export async function restoreSharedCache({
 // selected only for the exact Playwright version a task has installed.
 export const sharedBrowsersMarker = 'mitzo-browsers.json';
 export async function hostPlaywrightBrowsers({
-  store = dependencyStoreRoot(),
+  store,
   cwd = process.cwd(),
   env = process.env,
   platform = process.platform,
@@ -717,7 +771,9 @@ export async function hostPlaywrightBrowsers({
   if (env.PLAYWRIGHT_BROWSERS_PATH)
     return { status: 'configured', path: env.PLAYWRIGHT_BROWSERS_PATH };
   if (platform !== 'darwin') return { status: 'unavailable' };
-  const path = join(store, 'shared', 'playwright-browsers');
+  // Resolved only now: CI containers can run as a uid without a passwd entry,
+  // where os.userInfo() throws, and they always set PLAYWRIGHT_BROWSERS_PATH.
+  const path = join(store ?? dependencyStoreRoot(), 'shared', 'playwright-browsers');
   const read = async (file) => {
     try {
       return JSON.parse(await readFile(file, 'utf8'));
@@ -752,14 +808,20 @@ export async function recordDependencyUse({ cwd, key, current }) {
 
 /** Directories that hold task workspaces of every kind: ordinary and Symposium
  * specialist tasks, repository tasks, and Claude/Cursor session worktrees. */
-export function defaultConsumerContainers(env = process.env, home = userInfo().homedir) {
+export function defaultConsumerContainers(
+  env = process.env,
+  home = userInfo().homedir,
+  // Secondary repositories (.mitzo.json `repos`) get session worktrees too.
+  repositories = [],
+) {
   const containers = [
     env.MITZO_ORDINARY_TASK_ROOT || join(home, '.local', 'share', 'mitzo', 'ordinary-tasks'),
   ];
-  if (env.REPO_PATH && isAbsolute(env.REPO_PATH))
-    for (const path of ['.claude/worktrees', '.claude/repository-tasks', '.cursor/worktrees'])
-      containers.push(join(env.REPO_PATH, path));
-  return containers;
+  for (const repository of [env.REPO_PATH, ...repositories])
+    if (typeof repository === 'string' && isAbsolute(repository))
+      for (const path of ['.claude/worktrees', '.claude/repository-tasks', '.cursor/worktrees'])
+        containers.push(join(repository, path));
+  return [...new Set(containers)];
 }
 
 const consumerSkip = new Set(['node_modules', '.git', '.mitzo-devtools']);
@@ -898,7 +960,12 @@ export async function pruneDependencyStore({
     candidates.sort((a, b) => b.used - a.used || b.key.localeCompare(a.key));
     const removed = [];
     for (const [index, item] of candidates.entries()) {
-      if (item.live || (!item.legacy && index < maxEntries && now - item.used <= maxAgeMs))
+      // Live entries may exceed the entry bound, up to a hard ceiling of twice
+      // it: a pruned entry never breaks a task's existing private clone.
+      if (
+        (item.live && index < 2 * maxEntries) ||
+        (!item.legacy && index < maxEntries && now - item.used <= maxAgeMs)
+      )
         continue;
       await removeOwned(item.path);
       removed.push(item.key);

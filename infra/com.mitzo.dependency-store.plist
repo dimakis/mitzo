@@ -4,8 +4,9 @@
 <dict>
     <key>Label</key>
     <string>com.mitzo.dependency-store</string>
-    <!-- Seeds reviewed origin main into the host dependency store and prunes it.
-         A run that finds main already seeded only applies retention. -->
+    <!-- Seeds the deployed release's own commit into the host dependency store
+         and prunes it. A run that finds the release already seeded only
+         applies retention. It never fetches or runs undeployed code. -->
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>

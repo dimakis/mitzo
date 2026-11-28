@@ -37,25 +37,27 @@ invalid/rejected entry) and includes `dependencyStore`, `sharedCaches` and
 `scripts/prepare-development-host.mjs --scheduled` at load and every 30 minutes,
 at background priority:
 
-1. Fetch `main` from the release's `origin` into a shallow, host-owned mirror
-   (`<store>/.source.git`), with no user or system Git configuration.
-2. Archive that commit into a fresh protected build under `<store>/.builds`.
-3. If an entry for that identity already exists, record a use and skip the
-   build (`status: "current"`). Otherwise run the isolated setup with no store
-   or shared caches, verify again, publish the entry and the shared caches.
-4. Install the locked Playwright browsers if they are missing or outdated.
-5. Apply retention using usage receipts from every workspace kind.
+1. Archive the release's own commit (`HEAD` of the deployed checkout) into a
+   fresh protected build under `<store>/.builds`.
+2. If an entry for that identity, built with this release's toolchain
+   specification on this platform, already exists, record a use and skip the
+   build (`status: "current"`). A new Node major changes the specification, so
+   it rebuilds instead of reusing an entry of the old ABI. Otherwise run the
+   isolated setup with no store or shared caches, verify again, and publish the
+   entry and the shared caches.
+3. Install the locked Playwright browsers if they are missing or outdated.
+4. Apply retention using usage receipts from every workspace kind.
 
-Only reviewed code writes the store: the deployed release's job, or an operator
-running `npm run setup:dev:host` from reviewed, committed sources (it seeds that
-checkout's `HEAD`). It never promotes a task's mutable dependencies or accepts
-its readiness receipt as authority. Each run logs one JSON line to
+**Trust boundary.** The job only seeds code that an explicit deploy already
+installed on this host; it fetches nothing and never runs an undeployed commit.
+Tasks on a newer `main` keep their hit while the lockfile, install hooks and
+toolchain are unchanged since the deployed release; otherwise they install
+privately (with the shared caches) until the next deploy. An operator can seed
+other reviewed, committed sources with `npm run setup:dev:host` (it seeds that
+checkout's `HEAD`). The store never promotes a task's mutable dependencies or
+accepts its readiness receipt as authority. Each run logs one JSON line to
 `logs/dependency-store-{stdout,stderr}.log` in the release; failures carry a
 phase, reason and stable error code.
-
-The job runs the release's own setup implementation. A task whose setup code
-pins a different Node/npm specification keeps its store hit but bootstraps its
-own toolchain until a release with that specification is deployed.
 
 The fixed store is `<OS user home>/.local/share/mitzo-dependency-store/v1`.
 It has no command-line or environment override. The whole namespace is a
@@ -69,8 +71,11 @@ The identity hashes the lockfile, Node ABI, platform and architecture, workspace
 manifests, `sqlite-file-owner` native source, vendored source, and the files that
 install lifecycle hooks execute (`preinstall` through `postprepare` in the root
 and workspace manifests, plus their relative imports). Unrelated scripts are
-excluded, so ordinary repository work keeps the store hit. If a hook input cannot
-be resolved, the identity keys the whole `scripts/` tree instead.
+excluded, so ordinary repository work keeps the store hit. Only hooks made of
+`node <script.js|mjs|cjs>`, `husky`, `true` and the native package's `node-gyp`
+are followed. Any other command (`npm run`, `npx`, shells, quoting or
+substitution) or an unresolvable input fails closed: the identity keys the whole
+`scripts/` tree instead.
 
 Generated native output and dependency directories are excluded from source
 hashing. A full content inventory verifies the cloned payload before installing
@@ -83,14 +88,18 @@ setup then runs only the checkout-local root `prepare` lifecycle (Git hooks).
 
 Each published seed also publishes, under `<store>/shared/`, read-only copies of
 its verified toolchain (two retained), node-gyp headers (two retained) and npm
-cache (one retained). When a task misses the dependency entry (for example a
+cache (one retained). Toolchains are keyed by their resolved Node/npm versions
+and selected by specification, so tasks get the newest build's toolchain and
+the headers matching it stay retained. When a task misses the dependency entry (for example a
 branch that changes the lockfile), setup clones these into its own
 `.mitzo-devtools` instead of downloading Node/npm, fetching headers or starting
 from an empty npm cache. Clones are inventory-verified and never replace a
 populated task directory; the toolchain clone must still pass the existing
 toolchain receipt check, and npm verifies every tarball against the lockfile.
-A missing, removed or damaged copy is reported in `sharedCaches` and the task
-continues with its private install. A git dependency still needs network access.
+A missing, removed or damaged copy, or any clone failure (for example another
+volume or a read denial), is reported in `sharedCaches` and the task continues
+with its private install; only a redirected task destination fails setup. A git
+dependency still needs network access.
 
 ### Playwright browsers
 
@@ -108,22 +117,24 @@ the `browsers.path` that `setup:dev` reports.
 ## Retention and failures
 
 Retention keeps at most **eight entries**, removing entries unused for
-**30 days**, except that an entry with a task usage receipt inside the age bound
-is never removed by the entry-count bound. This is an entry/age bound, not a byte
-quota. Tasks write an advisory receipt in their own `.mitzo-devtools` on a hit
+**30 days**. An entry with a task usage receipt inside the age bound may exceed
+the entry bound, up to a hard ceiling of sixteen; pruning never breaks a task's
+existing private clone. This is an entry/age bound, not a byte quota. Tasks write an advisory receipt in their own `.mitzo-devtools` on a hit
 and refresh it on each `--install` run that keeps the entry's dependencies; a
 private reinstall removes it. Receipts are opened without blocking and without
 following links; they affect retention only and cannot authorize publication or
 select deletion paths. APFS access times are not used.
 
 The job finds receipts under the ordinary-task root (ordinary and Symposium
-specialist tasks) and the release's `REPO_PATH` `.claude/worktrees`,
-`.claude/repository-tasks` and `.cursor/worktrees`. It walks each workspace and,
+specialist tasks) and the `.claude/worktrees`, `.claude/repository-tasks` and
+`.cursor/worktrees` of the release's `REPO_PATH` and of the secondary
+repositories in its `.mitzo.json` `repos`. It walks each workspace and,
 up to four levels deep, only hidden or lockfile-bearing children and the
 children of hidden directories (nested clones such as `.repository-tasks/<repo>`
 or `.scratch/<repo>`). It never follows symlinks, `node_modules` or `.git`, and
 stops at 200,000 directories. Only `REPO_PATH` and `MITZO_ORDINARY_TASK_ROOT` are
-read from the release `.env`. A checkout outside these shapes keeps working but
+read from the release `.env`, and only `repos` from `.mitzo.json`. A checkout
+outside these shapes keeps working but
 does not protect its entry.
 
 A damaged or concurrently removed entry is reported as an invalid cache result
@@ -155,7 +166,11 @@ noise. Writes stayed private, `@mitzo/*` links resolved to each task's own
 packages, and the sandbox denied writes to the store root. See the
 [retained record](../evidence/dependency-store-2026-11-28.json), which also lists
 what this run did not qualify (real browser download, Codex and OpenShell
-runtimes, the canonical host store).
+runtimes, the canonical host store). Review changes made after that run
+(seeding the deployed release instead of `origin/main`, the toolchain check for
+"current", resolved-version toolchain keys, fail-closed hook parsing, the live
+ceiling and clone-failure reporting) have offline contract coverage and were not
+re-measured; the restore path measured above is unchanged.
 
 The earlier [21 November record](../evidence/dependency-store-2026-11-21.json)
 measured the first implementation.

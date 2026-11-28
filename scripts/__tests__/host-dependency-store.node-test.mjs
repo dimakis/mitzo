@@ -62,6 +62,8 @@ async function fixture(t) {
       arch: process.arch,
       abi: process.versions.modules,
       toolchainPath: bin,
+      node: 'v24.22.3',
+      npm: '11.18.0',
       environment,
       installationIdentity: cacheKey,
     };
@@ -80,7 +82,13 @@ it('seeds only from a fresh host-owned snapshot, verifies again, and cleans its 
   assert.deepEqual(await readdir(join(f.store, '.builds')), []);
   assert.deepEqual(await readdir(join(f.store, 'entries')), [result.key]);
   // Toolchain, node-gyp headers and npm cache become one read-only copy per host.
-  assert.deepEqual(await keys(join(f.store, 'shared/toolchains')), [toolchainKey]);
+  // The toolchain is keyed by its resolved versions and selected by its spec.
+  const [toolchainCopy] = await keys(join(f.store, 'shared/toolchains'));
+  const metadata = JSON.parse(
+    await readFile(join(f.store, 'shared/toolchains', toolchainCopy, 'entry.json'), 'utf8'),
+  );
+  assert.equal(metadata.selector, toolchainKey);
+  assert.notEqual(toolchainCopy, toolchainKey);
   assert.deepEqual(await keys(join(f.store, 'shared/node-gyp')), [gypKey]);
   assert.deepEqual(await keys(join(f.store, 'shared/npm-cache')), [cacheKey]);
   assert.deepEqual(result.shared, {
@@ -117,48 +125,75 @@ const git = (cwd, ...args) =>
 
 async function scheduledFixture(t) {
   const f = await fixture(t);
-  // The reviewed origin and the deployed release that the launchd job runs from.
-  const origin = join(f.cwd, '..', 'origin');
+  // The deployed release checkout that the launchd job runs from. Its commit
+  // was already installed on this host by an explicit deploy.
   const release = join(f.cwd, '..', 'release');
-  await mkdir(join(origin, 'scripts'), { recursive: true });
-  await git(origin, 'init', '--quiet', '--initial-branch=main');
+  await mkdir(join(release, 'scripts'), { recursive: true });
+  await git(release, 'init', '--quiet', '--initial-branch=main');
   const commit = async (files) => {
     for (const [name, content] of Object.entries(files))
-      await writeFile(join(origin, name), content);
-    await git(origin, 'add', '-A');
-    await git(origin, 'commit', '--quiet', '-m', 'change');
-    return (await git(origin, 'rev-parse', 'HEAD')).stdout.trim();
+      await writeFile(join(release, name), content);
+    await git(release, 'add', '-A');
+    await git(release, 'commit', '--quiet', '-m', 'deploy');
+    return (await git(release, 'rev-parse', 'HEAD')).stdout.trim();
   };
   const first = await commit({
     'package.json': '{"name":"fixture"}',
     'package-lock.json': '{"packages":{}}',
     'scripts/unrelated.mjs': 'one',
   });
-  await git(join(f.cwd, '..'), 'clone', '--quiet', origin, release);
   const workspaces = join(f.cwd, '..', 'workspaces');
   await mkdir(workspaces);
+  // Untracked, like a release's .env; never part of the seeded snapshot.
   await writeFile(join(release, '.env'), `MITZO_ORDINARY_TASK_ROOT=${workspaces}\nSECRET=x\n`);
-  const options = { release, store: f.store, prepare: f.prepare };
-  return { ...f, origin, release, workspaces, first, commit, options };
+  const options = { release, store: f.store, prepare: f.prepare, toolchainKey };
+  return { ...f, release, workspaces, first, commit, options };
 }
 
-it('seeds reviewed origin main on schedule and skips a main that is already seeded', async (t) => {
+it('seeds the deployed release commit and skips a release that is already seeded', async (t) => {
   const f = await scheduledFixture(t);
   const seeded = await scheduledSeed(f.options);
   assert.equal(seeded.status, 'published');
   assert.equal(seeded.commit, f.first);
   assert.equal(f.calls.length, 2);
-  // Unrelated script changes keep the same identity, so no rebuild.
+  // A deploy with only unrelated script changes keeps the identity: no rebuild.
   await f.commit({ 'scripts/unrelated.mjs': 'two' });
   const current = await scheduledSeed(f.options);
   assert.deepEqual([current.status, current.key], ['current', seeded.key]);
+  assert.equal(current.browsers, 'not_declared');
   assert.equal(f.calls.length, 2);
-  // A dependency change is built once from the new reviewed commit.
+  // A deploy that changes dependencies is built once.
   const changed = await f.commit({ 'package-lock.json': '{"packages":{"":{}}}' });
   const next = await scheduledSeed(f.options);
   assert.deepEqual([next.status, next.commit], ['published', changed]);
   assert.notEqual(next.key, seeded.key);
   assert.deepEqual(await readdir(join(f.store, '.builds')), []);
+});
+
+it('rebuilds when the release toolchain specification changes under the same lockfile', async (t) => {
+  const f = await scheduledFixture(t);
+  await scheduledSeed(f.options);
+  // The entry was built with toolchain `toolchainKey`; a new Node major must
+  // not be reported current with the old ABI.
+  const rebuilt = await scheduledSeed({ ...f.options, toolchainKey: 'e'.repeat(64) });
+  assert.equal(rebuilt.status, 'published');
+  assert.equal(f.calls.length, 4);
+});
+
+it('reports shared browsers current without rebuilding when the release locks that version', async (t) => {
+  const f = await scheduledFixture(t);
+  await f.commit({
+    'package-lock.json': '{"packages":{"node_modules/playwright-core":{"version":"1.63.0"}}}',
+  });
+  await scheduledSeed({ ...f.options, browsers: async () => 'published' });
+  const shared = join(f.store, 'shared/playwright-browsers');
+  await mkdir(shared, { recursive: true });
+  await writeFile(join(shared, 'mitzo-browsers.json'), '{"version":"1.63.0"}');
+  const again = await scheduledSeed({
+    ...f.options,
+    browsers: async () => assert.fail('browsers are already current'),
+  });
+  assert.deepEqual([again.status, again.browsers], ['current', 'current']);
 });
 
 it('reads only consumer containers from the release environment', async (t) => {

@@ -203,7 +203,7 @@ it('a lockfile miss clones the host toolchain, node-gyp headers and npm cache pr
   const host = await prepareDevelopment({ ...f.options, dependencyStore: false });
   const toolchain = resolve(host.toolchainPath, '../..');
   const keys = {
-    toolchains: basename(toolchain),
+    toolchains: '9'.repeat(64),
     'node-gyp': basename(host.environment.nodeGyp),
     'npm-cache': host.installationIdentity,
   };
@@ -213,7 +213,14 @@ it('a lockfile miss clones the host toolchain, node-gyp headers and npm cache pr
     'npm-cache': host.environment.cache,
   };
   for (const kind of Object.keys(keys))
-    await publishSharedCache({ store: f.store, kind, key: keys[kind], source: sources[kind] });
+    await publishSharedCache({
+      store: f.store,
+      kind,
+      key: keys[kind],
+      // The host keys toolchains by resolved versions; tasks select by spec.
+      selector: kind === 'toolchains' ? basename(toolchain) : undefined,
+      source: sources[kind],
+    });
   // No dependency entry was published: this task's lockfile is new.
   const target = join(f.root, 'session');
   await f.source(target);

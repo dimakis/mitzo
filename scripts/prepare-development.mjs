@@ -125,6 +125,11 @@ async function directory(root, ...parts) {
   return current;
 }
 const digest = (value) => createHash('sha256').update(value).digest('hex');
+/** The task toolchain's specification key; its directory name under
+ * .mitzo-devtools/toolchains. A new Node major (new ABI) changes it. */
+export function developmentToolchainKey(platform = process.platform, arch = process.arch) {
+  return digest(JSON.stringify({ schema: 1, platform, arch, node: 'node@24', npm: 'npm@11.18.0' }));
+}
 async function readReceipt(path) {
   try {
     return JSON.parse(await readFile(path, 'utf8'));
@@ -340,15 +345,7 @@ export async function prepareDevelopment({
         );
       }
     }
-    const toolchainKey = digest(
-      JSON.stringify({
-        schema: 1,
-        platform: process.platform,
-        arch: process.arch,
-        node: 'node@24',
-        npm: 'npm@11.18.0',
-      }),
-    );
+    const toolchainKey = developmentToolchainKey();
     const toolchain = await directory(tools, 'toolchains', toolchainKey);
     env.npm_config_cache = await directory(tools, 'cache', 'toolchains', toolchainKey);
     // node-gyp imports Python from npm's verified implementation tree. Keep
@@ -375,7 +372,8 @@ export async function prepareDevelopment({
       const restored = await restoreSharedCache({
         store: sharedStore,
         kind: 'toolchains',
-        key: toolchainKey,
+        // Newest verified copy of this specification (resolved Node/npm vary).
+        selector: toolchainKey,
         target: toolchain,
         replace: true,
       });
