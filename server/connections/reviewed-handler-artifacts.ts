@@ -1672,9 +1672,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/codex-steering.ts':
     '622e7213a88e373097ca102aaec342ff8ea773fb4aa3b1fd85003ae12f1366bb',
   '../../packages/protocol/src/collaboration-conversation-store.ts':
-    'bb70592c394b304209f89828671661e91fa2f89ad40debdb823c685c57e60847',
+    '2415d232a7ded5aa3780c7db5ffbd91323e23ebb97b7ab2b269bc3da7dc28c34',
   '../../packages/protocol/src/collaboration-conversation.ts':
-    'e52099eccc0f32f06a34bb336f432896d5b234c1c11b448a6e7530b106a8a3b1',
+    'f51e97316a654bde139d6ef6022616115a56b944a44d29ce41e8e2924fc7ec87',
   '../../packages/protocol/src/collaboration-forward-custody.ts':
     '63368fb15184ad9424eb91ef60a6bf8d37fd9ae67a6305eea46cef8e34d56d95',
   '../../packages/protocol/src/collaboration-forward.ts':
@@ -2789,7 +2789,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/collaboration-application-joining.test.ts':
     'be1743f10345640210afd63893f6a33f0dce081bc328333ab6ed9cd36aba8587',
   '../__tests__/collaboration-application-messaging-recovery.test.ts':
-    '3e32414a39bb0cab3cf364ea9a219641b2af41e53a830d4b9770802a5f3338d8',
+    '301d190e8720b421211cc0dfca4b4093d6edec919892afcef706fa34f3a0f162',
   '../__tests__/collaboration-application-messaging.test.ts':
     '42f6f20d284afcec19b47b62ae4ada7caa5a29bf90fac92756185f57a5d6a801',
   '../__tests__/collaboration-application-observer-ui.test.tsx':
@@ -4033,7 +4033,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../collaboration-application-joining.ts':
     '1eaadb4f764fda27629db1d72650a540d5f37d6e127c9d7a49cf620ec9b1ac28',
   '../collaboration-application-messaging.ts':
-    '0762705ebbbd4bbd108ad10bd73524e0d0747ebf46cb92b733f4f3bf601c6aed',
+    'bcae0acd22324854ece501794781d51ba90545e241147d456230df8b3f3099f8',
   '../collaboration-application-review.ts':
     'efd2fa5b50aae38ec825f9bbe19f18b2338d766a3182d92e643ef0930ab86bde',
   '../collaboration-context-compiler.ts':
