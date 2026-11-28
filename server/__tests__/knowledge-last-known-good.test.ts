@@ -15,6 +15,7 @@ import { afterEach, expect, it } from 'vitest';
 import {
   knowledgeFreshnessNotice,
   lastKnownGoodKnowledgeStore,
+  withPublicationFreshness,
 } from '../knowledge-last-known-good.js';
 import type { KnowledgeBundleSelection } from '../knowledge-publication-bridge.js';
 import { KnowledgeAdapterError, localKnowledgeStore } from '../knowledge-store-config.js';
@@ -35,11 +36,28 @@ function bundle(root: string, name: string, commit: string, text: string) {
   chmodSync(join(directory, 'mgmt/AGENTS.md'), 0o600);
   const baseline = JSON.stringify({
     startingCommit: commit,
+    payloadSha256: 'f'.repeat(64),
     files: { 'AGENTS.md': { sha256: sha(text), mode: '0600' } },
   });
   writeFileSync(join(directory, 'baseline.json'), baseline);
+  writeFileSync(
+    join(directory, 'publication.json'),
+    JSON.stringify({
+      sourceCommit: commit,
+      builderCommit: BUILDER,
+      baselineSha256: sha(baseline),
+      payloadSha256: 'f'.repeat(64),
+    }),
+  );
   return { seed: join(directory, 'mgmt'), sourceCommit: commit, baselineSha256: sha(baseline) };
 }
+
+const BUILDER = 'c'.repeat(40);
+const enrollment = {
+  builderCommit: BUILDER,
+  sourceUrl: 'https://github.com/dimakis/mgmt.git',
+  portablePolicy: false,
+};
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-knowledge-lkg-')));
@@ -60,10 +78,11 @@ function fixture() {
     },
   };
   const warnings: string[] = [];
-  const wrap = () =>
+  const wrap = (current = enrollment) =>
     lastKnownGoodKnowledgeStore(store, {
       recordPath: join(root, 'private/knowledge/mgmt-last-verified.json'),
       bundleRoot: join(root, 'publications'),
+      enrollment: current,
       classify: knowledgeFailureReason,
       now: () => clock,
       log: { warn: (message) => warnings.push(message) },
@@ -188,10 +207,68 @@ it('reports prewarm failures as stale freshness for operators', async () => {
   const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
   const store = f.wrap();
   f.outcomes.push(a);
-  await store.prewarm!(f.signal);
+  await store.reconcile(f.signal);
+  f.advance(60_000);
   f.outcomes.push(new KnowledgeAdapterError('builder_unavailable'));
   await expect(store.prewarm!(f.signal)).rejects.toThrow();
   expect(store.freshness()).toMatchObject({ status: 'stale', reason: 'builder_unavailable' });
+  // A prewarm success observes an existing snapshot without the freshness
+  // barrier: it must not make a failing publication look current or reset ages.
+  f.advance(10 * 60_000);
+  f.outcomes.push(a);
+  await store.prewarm!(f.signal);
+  expect(store.freshness()).toMatchObject({
+    status: 'stale',
+    verifiedAt: 1_000_000,
+    failingSince: 1_000_000 + 60_000,
+  });
+  f.outcomes.push(new KnowledgeAdapterError('conversion_failed'));
+  expect((await store.reconcile(f.signal)).freshness).toMatchObject({
+    verifiedAt: 1_000_000,
+    failingSince: 1_000_000 + 60_000,
+  });
+});
+
+it('never reuses a bundle recorded under another adapter enrollment', async () => {
+  const f = fixture();
+  f.outcomes.push(bundle(f.root, 'a', 'a'.repeat(40), 'accepted A'));
+  await f.wrap().reconcile(f.signal);
+  const original = new KnowledgeAdapterError('conversion_failed');
+  for (const changed of [
+    { ...enrollment, builderCommit: 'd'.repeat(40) },
+    { ...enrollment, sourceUrl: 'https://example.invalid/other.git' },
+    { ...enrollment, portablePolicy: true },
+  ]) {
+    f.outcomes.push(original);
+    await expect(f.wrap(changed).reconcile(f.signal)).rejects.toBe(original);
+  }
+  // The same enrollment still recovers it.
+  f.outcomes.push(original);
+  expect((await f.wrap().reconcile(f.signal)).freshness?.status).toBe('stale');
+});
+
+it('takes freshness from the current publication, never from a cached view', () => {
+  const stale = {
+    status: 'stale' as const,
+    sourceCommit: 'a'.repeat(40),
+    verifiedAt: 1,
+    failingSince: 2,
+    reason: 'builder_unavailable',
+  };
+  const cached = { sourceCommit: 'a'.repeat(40), freshness: stale };
+  expect(withPublicationFreshness(cached, { freshness: undefined })).toEqual({
+    sourceCommit: 'a'.repeat(40),
+  });
+  expect(
+    withPublicationFreshness(cached, {
+      freshness: { status: 'current', sourceCommit: 'a'.repeat(40), verifiedAt: 3 },
+    }),
+  ).not.toHaveProperty('freshness');
+  const uncached: { sourceCommit: string; freshness?: typeof stale } = { sourceCommit: 'b' };
+  expect(withPublicationFreshness(uncached, { freshness: stale })).toEqual({
+    sourceCommit: 'b',
+    freshness: stale,
+  });
 });
 
 it('enrolls Local Mac routes by default when a host store exists', () => {

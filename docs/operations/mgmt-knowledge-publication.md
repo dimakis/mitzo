@@ -415,7 +415,9 @@ Dimitri approved this policy on 28 November 2026 (option C). It applies to every
 
 How it works:
 
-- After each successful fresh or prewarm selection, Mitzo records `{sourceCommit, seed, baselineSha256, verifiedAt}` in `$MITZO_CODEX_PRIVATE_DIR/knowledge/<store>-last-verified.json`. The file is private (0600), outside every workspace, and survives restarts.
+- After each successful fresh reconciliation, Mitzo records `{sourceCommit, seed, baselineSha256, verifiedAt}` and the adapter enrollment (builder commit, source URL, policy mode) in `$MITZO_CODEX_PRIVATE_DIR/knowledge/<store>-last-verified.json`. The file is private (0600), outside every workspace, and survives restarts.
+- Prewarm skips the freshness barrier. Its failures mark freshness stale, but its successes never clear a failure or advance `verifiedAt`.
+- A record built under a different enrollment is never reused. The bundle's `publication.json` receipt must also match.
 - A retained seed must stay inside the adapter's private `publications/` directory.
 - Before reuse, the bundle's baseline digest, starting commit and every file's hash and mode are re-checked, and no extra files are allowed. OpenShell then applies its usual host and runtime verification.
 - Reasons are bounded categories: `builder_unavailable`, `conversion_failed`, `publisher_unavailable`, `publication_unverified` or `unexpected_failure`. Paths and messages are never included.

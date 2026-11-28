@@ -345,7 +345,7 @@ export function knowledgeStoreFromEnvironment(env: NodeJS.ProcessEnv): Knowledge
     },
     mgmtKnowledgeAdapter(selected.adapter, source.url, Boolean(source.spokePolicy)),
   );
-  const adapterRoot = MgmtConfig.parse(json(selected.adapter.config)).root;
+  const adapter = MgmtConfig.parse(json(selected.adapter.config));
   return lastKnownGoodKnowledgeStore(
     {
       id: selected.id,
@@ -354,7 +354,13 @@ export function knowledgeStoreFromEnvironment(env: NodeJS.ProcessEnv): Knowledge
     },
     {
       recordPath: join(codexPrivateDirectory(), 'knowledge', `${selected.id}-last-verified.json`),
-      bundleRoot: join(adapterRoot, 'publications'),
+      bundleRoot: join(adapter.root, 'publications'),
+      // mgmtKnowledgeAdapter already requires adapter and publisher policy to agree.
+      enrollment: {
+        builderCommit: adapter.builderCommit,
+        sourceUrl: adapter.sourceUrl,
+        portablePolicy: adapter.portablePolicy,
+      },
       classify: knowledgeFailureReason,
       log,
     },

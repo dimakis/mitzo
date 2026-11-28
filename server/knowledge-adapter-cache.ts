@@ -60,6 +60,7 @@ export function cachedKnowledgeConversion(
 /** A previously verified selection, re-verified completely before it is served again. */
 export function reverifiedKnowledgeBundle(
   selection: KnowledgeBundleSelection,
+  enrollment: { builderCommit: string; portablePolicy: boolean },
   signal: AbortSignal,
 ): KnowledgeBundleSelection {
   signal.throwIfAborted();
@@ -68,7 +69,18 @@ export function reverifiedKnowledgeBundle(
   const directory = join(selection.seed, '..');
   const raw = physicalFile(join(directory, 'baseline.json'));
   const baseline = JSON.parse(raw.toString());
-  if (hash(raw) !== selection.baselineSha256 || baseline.startingCommit !== selection.sourceCommit)
+  // The same enrollment identity a cache hit requires: a bundle built under a
+  // previous builder pin or policy mode is never served for the current one.
+  const receipt = JSON.parse(physicalFile(join(directory, 'publication.json')).toString());
+  if (
+    hash(raw) !== selection.baselineSha256 ||
+    baseline.startingCommit !== selection.sourceCommit ||
+    Boolean(baseline.spokePolicy) !== enrollment.portablePolicy ||
+    receipt.sourceCommit !== selection.sourceCommit ||
+    receipt.builderCommit !== enrollment.builderCommit ||
+    receipt.baselineSha256 !== selection.baselineSha256 ||
+    receipt.payloadSha256 !== baseline.payloadSha256
+  )
     throw Error('Retained knowledge bundle provenance changed');
   verifyKnowledgeBundleFiles(directory, baseline, signal);
   return { ...selection };

@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { reverifiedKnowledgeBundle } from './knowledge-adapter-cache.js';
 import type { KnowledgeBundleSelection } from './knowledge-publication-bridge.js';
@@ -30,6 +31,13 @@ const VerifiedRecordSchema = z
   .object({
     schema: z.literal(1),
     storeId: z.string(),
+    enrollment: z
+      .object({
+        builderCommit: z.string().regex(/^[a-f0-9]{40}$/),
+        sourceUrl: z.string().min(1),
+        portablePolicy: z.boolean(),
+      })
+      .strict(),
     sourceCommit: z.string().regex(/^[a-f0-9]{40}$/),
     seed: z.string().refine(isAbsolute),
     baselineSha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -61,11 +69,28 @@ export function knowledgeFreshnessNotice(
   );
 }
 
+/** Freshness belongs to this turn's publication, never to a cached view: a
+ * cached selection reused after recovery must not keep an earlier STALE marker. */
+export function withPublicationFreshness<T extends { freshness?: KnowledgeFreshness }>(
+  selection: T,
+  publication: { freshness?: KnowledgeFreshness } | undefined,
+): T {
+  const rest = { ...selection };
+  delete rest.freshness;
+  return (
+    publication?.freshness?.status === 'stale'
+      ? { ...rest, freshness: publication.freshness }
+      : rest
+  ) as T;
+}
+
 export interface LastKnownGoodOptions {
   /** Private Mitzo state; never inside a workspace. */
   recordPath: string;
   /** Retained bundles must stay inside the adapter's private publications. */
   bundleRoot: string;
+  /** Adapter enrollment the bundle must have been built under to be reused. */
+  enrollment: { builderCommit: string; sourceUrl: string; portablePolicy: boolean };
   /** Bounded failure category; never messages, paths or credentials. */
   classify(error: unknown): string;
   now?: () => number;
@@ -88,10 +113,14 @@ export function lastKnownGoodKnowledgeStore(
     const root = realpathSync(options.bundleRoot);
     return seed.startsWith(root + sep);
   };
+  // Only a fresh reconciliation passes the publisher's freshness barrier, so only
+  // it clears a failure or advances verifiedAt. Prewarm observes an existing
+  // snapshot and must not make a failing publication look current.
   const remember = (selection: KnowledgeBundleSelection) => {
     const record: VerifiedRecord = {
       schema: 1,
       storeId: store.id,
+      enrollment: { ...options.enrollment },
       sourceCommit: selection.sourceCommit,
       seed: selection.seed,
       baselineSha256: selection.baselineSha256,
@@ -143,8 +172,13 @@ export function lastKnownGoodKnowledgeStore(
       throw error;
     }
     const record = VerifiedRecordSchema.parse(JSON.parse(raw));
-    if (record.storeId !== store.id || !contained(record.seed)) return undefined;
-    reverifiedKnowledgeBundle(record, signal);
+    if (
+      record.storeId !== store.id ||
+      !isDeepStrictEqual(record.enrollment, options.enrollment) ||
+      !contained(record.seed)
+    )
+      return undefined;
+    reverifiedKnowledgeBundle(record, options.enrollment, signal);
     return record;
   };
 
@@ -193,8 +227,7 @@ export function lastKnownGoodKnowledgeStore(
       ? {
           async prewarm(signal: AbortSignal) {
             try {
-              const selection = (await store.prewarm!(signal)) as KnowledgeBundleSelection;
-              return remember(selection);
+              return await store.prewarm!(signal);
             } catch (error) {
               if (!signal.aborted) failed(error);
               throw error;
