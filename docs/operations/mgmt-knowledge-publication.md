@@ -280,8 +280,9 @@ image digest. The provider's successful `turn/start` acknowledgement records the
 receipt, which survives a Mitzo restart. Acknowledgement proves delivery through the
 provider interface; it does not prove every fact influenced the model's answer.
 
-Ordinary OpenShell Codex and opt-in Local Mac Codex are implemented enrollment scopes. Responses,
-Claude and Symposium still require their own delivery paths, and compatible
+Ordinary OpenShell Codex, opt-in Local Mac Codex and opt-in Local Mac Claude SDK
+are implemented enrollment scopes; see [Coverage by route](#coverage-by-route).
+Gemini (Responses) and OpenShell Claude still require their own delivery paths, and compatible
 production runtime release plus supervised publisher/adapter configuration remain
 activation prerequisites. Task Git roots, dirty worktrees, old branches and
 checkpoint artifacts are preserved; their age cannot prevent enrolled chats from
@@ -396,6 +397,35 @@ suppresses that guidance and controller capture while accepted-memory reads rema
 available. MGMT raw-collector policy integration and end-to-end Off enforcement
 remain unfinished; see [the foundation contract](../features/session-learning.md).
 This source integration is not enrollment, activation or a recall/adoption test.
+
+## Coverage by route
+
+Knowledge reaches a chat through the host publication, never through its
+workspace being an MGMT checkout. Ordinary-tasks chats and Symposium specialists
+use the route of their selected engine.
+
+| Route                                        | Published root per turn                    | `ReadKnowledge` published | Capture path                                                                |
+| -------------------------------------------- | ------------------------------------------ | ------------------------- | --------------------------------------------------------------------------- |
+| Local Mac Claude SDK (Personal, Vertex, API) | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`; native auto-memory disabled |
+| Local Mac Codex (including enMaaS)           | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                              |
+| OpenShell Codex                              | Enrolled store, sandbox knowledge root     | Reads files in that root  | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                              |
+| Gemini (Responses)                           | None                                       | Reports unavailable       | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                              |
+| OpenShell Claude                             | Unsupported route                          | —                         | —                                                                           |
+| Terminal adviser features                    | Excluded by design (reviewed context only) | —                         | —                                                                           |
+
+Owned Claude SDK chats disable the CLI's native auto-memory and auto-dream. That
+store is keyed by account and checkout, so learning written there could not reach
+other accounts, engines or Symposium seats.
+
+Enrolled routes fail closed when the selected publication cannot be verified.
+`knowledgePublicationFailure` classifies a failure into a bounded `reason`, which
+the prewarm warning logs
+(`publisher_unreachable`, `publisher_status` with the HTTP status,
+`publisher_stream_failed`, `publication_format_invalid`, `adapter_failed`,
+`publication_rejected`, `publication_file_unavailable`) so a permanently failing
+publisher is distinguishable from a transient one. Diagnose that reason before
+enabling Local Mac enrollment; an enrolled route blocks its turns while the
+publication fails.
 
 ## Preparing conversions before chat sends
 
