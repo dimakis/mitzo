@@ -10,6 +10,7 @@ import {
   observeNativeApprovalCheck,
   observeLocalCodexPhase,
   observeLocalCodexSyncPhase,
+  localCodexCauseSite,
 } from '../local-codex-observation.js';
 import { FrozenHostCodexExecutable } from '../frozen-host-codex-executable.js';
 import { mkdtempSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -65,6 +66,38 @@ it.each(['bootstrap', 'host_tool_execution'] as const)(
     ).not.toMatch(/SECRET|private\/account/);
   },
 );
+
+it('names the innermost cause site of an uncoded phase failure without its message or install path', async () => {
+  diagnosticLog.warn.mockClear();
+  const inner = Object.assign(new Error('SECRET /private/account'), {
+    stack: [
+      'Error: SECRET /private/account',
+      '    at helper (/Users/runner/work/mitzo/mitzo/node_modules/dep/index.js:3:9)',
+      '    at check (/Users/runner/work/mitzo/mitzo/server/__tests__/fixture.ts:4:2)',
+      '    at materialize (/Users/runner/work/mitzo/mitzo/server/qualified-local-repository-actor.ts:225:13)',
+    ].join('\n'),
+  });
+  const failure = new Error('Outer wrapper', { cause: inner });
+  await expect(
+    observeLocalCodexPhase('repository_materialization', async () => {
+      throw failure;
+    }),
+  ).rejects.toBe(failure);
+  expect(diagnosticLog.warn).toHaveBeenCalledWith(
+    'Local Codex phase completed',
+    expect.objectContaining({
+      phase: 'repository_materialization',
+      causeType: 'Error',
+      causeSite: 'server/qualified-local-repository-actor.ts:225',
+    }),
+  );
+  expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toMatch(
+    /SECRET|private\/account|\/Users\/runner/,
+  );
+  // Test-only and dependency frames never name a product site.
+  expect(localCodexCauseSite(Error('thrown from a test'))).toBeUndefined();
+  expect(localCodexCauseSite('not an error')).toBeUndefined();
+});
 
 it.each(['span', 'logger'] as const)(
   'preserves successful artifacts and original failures when %s finalization throws',

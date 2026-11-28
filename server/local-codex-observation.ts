@@ -39,6 +39,28 @@ type Phase =
   | 'sdk_startup_context'
   | 'workspace_revalidation';
 const log = createLogger('local-codex-dispatch');
+/** Code location of the innermost cause's throw site, e.g.
+ * `server/qualified-local-repository-actor.ts:225`. A failed phase whose cause
+ * carries no system code or registered authority check would otherwise log only
+ * `causeType: "Error"`. Only the repository-relative frame is kept: never the
+ * message, absolute install path or any data. */
+export function localCodexCauseSite(cause: unknown): string | undefined {
+  const seen = new Set<unknown>();
+  let error = cause;
+  while (error instanceof Error && error.cause instanceof Error && !seen.has(error.cause)) {
+    seen.add(error);
+    error = error.cause;
+  }
+  if (!(error instanceof Error) || typeof error.stack !== 'string') return undefined;
+  for (const line of error.stack.split('\n').slice(1, 32)) {
+    const match = /[/\\]((?:server|packages\/[\w-]+\/src)\/[\w./-]+\.[cm]?[jt]sx?):(\d+)/.exec(
+      line,
+    );
+    if (match && !match[1].includes('node_modules') && !match[1].includes('__tests__'))
+      return `${match[1]}:${match[2]}`;
+  }
+  return undefined;
+}
 function beginPhase(phase: Phase) {
   const observation = beginOperationObservation(`local_codex.${phase}`),
     start = performance.now();
@@ -66,6 +88,10 @@ function beginPhase(phase: Phase) {
               ? {
                   ...runtimeFailureDiagnostics(failure.cause),
                   ...findSessionRuntimeError(failure.cause)?.telemetry(),
+                  ...(() => {
+                    const causeSite = localCodexCauseSite(failure.cause);
+                    return causeSite ? { causeSite } : {};
+                  })(),
                 }
               : {}),
           });
