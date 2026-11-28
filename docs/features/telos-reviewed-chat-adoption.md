@@ -97,6 +97,36 @@ safe release still needs the original owners and durable absence/retirement proo
 An **Owner replaced · execution not started** receipt records assignment only.
 Source merge and runtime activation remain separate from actual operator adoption.
 
+## Operator-chosen existing chat (first owner or replacement)
+
+Delivery candidate, 28 November 2026 (Telos slice `6247c7c78645e235`; approved
+design `telos-role-owner/existing-chat-v003` in the approved-design ledger).
+The agent paths above need a current parent lead or a current owner, so a
+parentless feature could not get its first lead from an existing chat, and the
+role setup only created new Local Mac Codex chats.
+
+The work item's **Choose lead collaborator** / **Choose worker** (and the
+matching **Change …** action) open the existing role setup, which now offers
+**New chat | Existing chat**. Existing chat lists the operator's most recent 100
+chats, Codex or Claude, from the read-only `GET /api/telos/work/adoption-candidates`.
+Each row applies the same observation as review: same operator, Local Mac only,
+idle, compatible retained settings and no other work role. Ineligible chats stay
+listed with a named reason (Busy, OpenShell, Other login, Not supported, Has a
+role) and cannot be selected. A Claude account on **New chat** now points to
+Existing chat instead of a Codex-only dead end.
+
+Selecting a row reviews the linked work context with that chat's retained
+settings. **Review & assign {role}** opens a `HomeDialog` summary, and only
+**Approve & assign {role}** (or **Approve & replace owner**) submits. It goes
+through the unchanged operator route `roles/ordinary/setup-reviewed` with
+`adoption` plus `createOnly` (no current owner) or `replacement` (the current
+owner). No parent lead, agent proposal, allocation or command is involved. The
+reviewed setup owner re-observes custody for the operator, rechecks idleness and
+availability under its adoption hold, retires an idle warm owner and commits
+atomically, exactly as for agent-proposed adoption. Listing eligibility is
+advisory and grants nothing. The new-chat draft is never moved into the adopted
+chat; it opens with its own history, drafts and settings.
+
 ## Canonical transition and recovery
 
 The existing reviewed role intent owns the operation identity and immutable

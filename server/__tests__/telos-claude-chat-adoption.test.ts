@@ -7,12 +7,16 @@ import { eventStore as startupStore } from '../chat.js';
 import { setAuthRevocationStore } from '../auth.js';
 import { TelosItemStore } from '../telos-item-store.js';
 import { createTelosSessionLaunchHost } from '../telos-session-launch-host.js';
+import { listTelosAdoptionCandidates } from '../telos-adoption-candidates.js';
 import { TelosSessionProposalRefusal } from '../telos-session-proposal-refusal.js';
 import { createTelosWorkRoleHost } from '../telos-work-role-host.js';
 import { createTelosAdoptionRuntime } from '../telos-adoption-runtime.js';
 import { resolveTelosRepositoryChatSelection } from '../telos-repository-chat-selection.js';
 import { telosWorkContext } from '../telos-work-observation.js';
-import { resolveTelosWorkRoleContext } from '../telos-work-role-context.js';
+import {
+  resolveTelosWorkRoleContext,
+  retainTelosWorkRoleContext,
+} from '../telos-work-role-context.js';
 import { reviewTelosWorkRoleContext } from '../telos-work-role-review.js';
 import { SessionLaunchStore } from '../session-launch-store.js';
 import { SessionLaunchService } from '../session-launch-service.js';
@@ -327,6 +331,8 @@ async function adoptionFixture() {
     runtime,
     retire,
     host,
+    roleHost,
+    available,
     service,
     store,
     authority,
@@ -591,3 +597,96 @@ it.each(['busy', 'openshell', 'foreign operator', 'incompatible', 'busy at appro
   },
   30_000,
 );
+
+it('lists the operator’s chats with eligibility and assigns a Claude chat as first owner of unowned work', async () => {
+  const x = await adoptionFixture();
+  const lead = x.claudeChat({ summary: 'Opus feature lead' });
+  const busy = x.claudeChat({ summary: 'Busy Claude chat' });
+  const foreign = x.claudeChat({ summary: 'Other login', operator: 'other-login' });
+  x.registry.register(`busy-${busy}`, {
+    sessionId: busy,
+    mode: 'agent',
+    sessionAllowList: new Set(),
+    abortController: new AbortController(),
+    transport: { isOpen: () => true, send: vi.fn() },
+  });
+  const byId = (id: string) =>
+    listTelosAdoptionCandidates({
+      events: x.f.native.events,
+      workspaces: x.f.native.workspaces,
+      work: x.f.work,
+      runtime: x.runtime,
+      ordinaryConversation: x.available,
+      operatorAuthSessionId: x.f.actor.id,
+    }).candidates.find((row) => row.conversationId === id);
+  expect(byId(lead)).toMatchObject({
+    title: 'Opus feature lead',
+    engine: 'claude',
+    accountLabel: 'Personal Claude',
+    location: 'local',
+    adoption: { conversationId: lead, workspaceKind: 'repository' },
+    settings: { workspace: { kind: 'repository' } },
+  });
+  expect(byId(lead)?.reason).toBeUndefined();
+  expect(byId(busy)).toMatchObject({ reason: 'existing_chat_busy' });
+  expect(byId(busy)?.adoption).toBeUndefined();
+  expect(byId(foreign)).toMatchObject({ reason: 'existing_chat_foreign_operator' });
+  // An older chat without ordinary or repository custody is unsupported, not busy.
+  const cwdOnly = randomUUID();
+  x.f.native.events.upsertSession({
+    sessionId: cwdOnly,
+    summary: 'Older chat',
+    cwd: join(x.f.native.root, 'cwd-only'),
+    accountBinding: claudeAccount,
+  });
+  expect(byId(cwdOnly)).toMatchObject({ reason: 'existing_chat_incompatible' });
+
+  // The operator picks the eligible row; the reviewed operator setup commits it
+  // as the first lead of unowned work. No parent lead, proposal or allocation.
+  const picked = byId(lead)!;
+  const request = <T>(raw: T) => ({
+    actor: x.f.actor,
+    raw,
+    signal: x.f.native.signal.signal,
+    assertAuthorized: () => {},
+  });
+  const review = await x.roleHost.review(
+    request({ itemId: 'studio', role: 'lead', sourceSnapshotIds: [], artifactRefs: [] }),
+  );
+  // A chat that already carries immutable role context would be refused at
+  // approval, so the advisory listing refuses it too.
+  const withContext = x.claudeChat({ summary: 'Earlier contributor' });
+  retainTelosWorkRoleContext(x.f.native.events, withContext, claudeAccount, review.selection);
+  expect(byId(withContext)).toMatchObject({
+    reason: 'existing_chat_incompatible',
+    message: expect.stringMatching(/already carries work context/),
+  });
+  const receipt = await x.roleHost.setupReviewedOrdinary(
+    request({
+      version: 2,
+      presentationRef: review.presentationRef,
+      input: {
+        version: 2,
+        requestId: randomUUID(),
+        itemId: 'studio',
+        role: 'lead',
+        expectedRevision: x.f.work.read('studio', x.f.actor).revision,
+        expectedAssignmentRevision: 0,
+        createOnly: true,
+        adoption: picked.adoption,
+        settings: picked.settings,
+        contextSelection: review.selection,
+      },
+    }),
+  );
+  expect(receipt.work.assignments.find((a) => a.role === 'lead')).toMatchObject({
+    revision: 1,
+    conversation: { conversationId: lead },
+  });
+  expect(x.reserve).not.toHaveBeenCalled();
+  expect(x.ordinary.start).not.toHaveBeenCalled();
+  expect(x.retire).toHaveBeenCalledOnce();
+  // Holding a role, it is listed with that reason and no adoption selection.
+  expect(byId(lead)).toMatchObject({ reason: 'existing_chat_has_role' });
+  expect(byId(lead)?.adoption).toBeUndefined();
+}, 30_000);
