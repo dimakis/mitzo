@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { waitForNewFixtureReads } from '../support/fixture-reads';
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 const linkedWork = {
   ...createTelosWorkFixtures().homeStudio.items[0],
   itemId: 'work-one',
@@ -243,6 +244,7 @@ for (const theme of ['dark', 'light'])
       .locator('xpath=ancestor::details[1]');
     await expect(parent.getByRole('button', { name: /^Conversation 3/ })).toBeVisible();
     const treeToggle = parent.locator(':scope > summary > .conversation-tree-toggle');
+    await expectMotionSettled(treeToggle);
     const toggleBounds = await treeToggle.boundingBox();
     expect(toggleBounds!.width).toBeGreaterThanOrEqual(44);
     expect(toggleBounds!.height).toBeGreaterThanOrEqual(44);
@@ -258,8 +260,9 @@ for (const theme of ['dark', 'light'])
     const pinToggle = page.getByRole('button', { name: 'Collapse pinned conversations' });
     const draftToggle = page.locator('.conversation-drafts-section > summary');
     await expect(draftToggle).toBeVisible();
-    const labelGeometry = async (locator: typeof pinToggle) =>
-      locator.evaluate((element) => {
+    const labelGeometry = async (locator: typeof pinToggle) => {
+      await expectMotionSettled(locator);
+      return locator.evaluate((element) => {
         const style = getComputedStyle(element);
         const label = element.querySelector('span')!.getBoundingClientRect();
         const count = element.querySelector('span:last-child')!.getBoundingClientRect();
@@ -276,6 +279,7 @@ for (const theme of ['dark', 'light'])
           ),
         };
       });
+    };
     const pinGeometry = await labelGeometry(pinToggle);
     const draftGeometry = await labelGeometry(draftToggle);
     expect(draftGeometry.font).toBe(pinGeometry.font);
@@ -287,7 +291,7 @@ for (const theme of ['dark', 'light'])
     for (const height of [pinGeometry.height, draftGeometry.height])
       expect(height).toBeGreaterThanOrEqual(44);
     for (const filter of await page.locator('.conversation-filters button').all())
-      expect((await filter.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(filter);
     expect(await newChat.locator('svg').getAttribute('width')).toBe('20');
     await expect(newChat).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
     await expect(newChat).toHaveCSS('border-top-width', '0px');

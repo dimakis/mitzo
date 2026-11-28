@@ -3,6 +3,7 @@ import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { reviewedContextBrowserData } from '../fixtures/telos-reviewed-context-data';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/telos-readable-context.tsx')],
@@ -99,7 +100,7 @@ for (const theme of ['dark', 'light'])
       ...(await details.getByRole('button').all()),
     ]) {
       await control.scrollIntoViewIfNeeded();
-      expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(control);
     }
     await expect(composer).toHaveValue('Keep this reviewed recording draft.');
     await expect(composer).toBeInViewport();

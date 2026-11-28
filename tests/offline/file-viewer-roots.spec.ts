@@ -3,6 +3,7 @@ import { navigateWithServiceHealth } from '../support/service-health-navigation'
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 
 const worktrees = Array.from({ length: 60 }, (_, index) => ({
   path: `/workspace/worktree-${index}`,
@@ -94,7 +95,7 @@ for (const viewport of [
     await last.scrollIntoViewIfNeeded();
     await last.click();
     await expect(last).toHaveAttribute('aria-pressed', 'true');
-    expect((await last.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(last);
     await expect(file).toBeInViewport();
     await file.click();
     await expect(page.getByRole('heading', { name: 'Report', exact: true })).toBeVisible();
@@ -156,6 +157,7 @@ for (const width of [320, 393, 1280]) {
       await expect(header).toContainText(filename);
       await expect(header.getByRole('button', { name: 'Read', exact: true })).toBeVisible();
       for (const button of await header.getByRole('button').all()) {
+        await expectMotionSettled(button);
         const bounds = await button.boundingBox();
         if (!bounds) continue;
         expect(bounds.height).toBeGreaterThanOrEqual(44);

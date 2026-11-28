@@ -2,6 +2,7 @@ import { disabledLocalCapabilities } from '../support/disabled-local-capabilitie
 import { expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const sessionId = 'access-chat';
 const inventory = {
@@ -223,7 +224,7 @@ for (const theme of ['dark', 'light'])
     for (const name of ['Allow Once', 'Deny']) {
       const action = card.getByRole('button', { name, exact: true });
       await expect(action).toBeInViewport();
-      expect((await action.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(action);
     }
     await page.screenshot({
       path: info.outputPath(`native-approval-${theme}.png`),
@@ -262,9 +263,7 @@ for (const theme of ['dark', 'light']) {
       expect(
         await button.evaluate((el) => parseFloat(getComputedStyle(el).minHeight)),
       ).toBeGreaterThanOrEqual(44);
-      expect(Math.round((await button.boundingBox())!.height * 1000) / 1000).toBeGreaterThanOrEqual(
-        44,
-      );
+      await expectTapTargetHeight(button);
       await button.focus();
       await expect(button).toBeFocused();
       expect(await button.evaluate((el) => getComputedStyle(el).backgroundColor)).toBe(

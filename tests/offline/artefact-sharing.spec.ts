@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const artifact = '/api/telos/artifacts/' + 'a'.repeat(32);
 const bytes = Buffer.from([0, 255, 128, 65]);
@@ -115,7 +116,7 @@ for (const appearance of ['dark', 'light'] as const) {
     const link = page.getByRole('link', { name: 'Telos artifact', exact: true });
     await expect(link).toBeVisible();
     await expect(link).not.toHaveAttribute('target', '_blank');
-    expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(link);
     await expect(page.getByRole('button', { name: 'Share file' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Download file' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'File options', exact: true })).toHaveCount(4);
@@ -141,9 +142,7 @@ for (const appearance of ['dark', 'light'] as const) {
     );
     expect((await options.boundingBox())!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
     for (const name of ['Open', 'Download file', 'Share file', 'Close']) {
-      expect(
-        (await options.getByRole('button', { name }).boundingBox())!.height,
-      ).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(options.getByRole('button', { name }));
     }
     await expect(options.getByRole('button', { name: 'Download file' })).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath('file-options.png') });

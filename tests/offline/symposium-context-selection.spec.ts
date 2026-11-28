@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/symposium-context-selection.tsx')],
@@ -122,12 +123,9 @@ for (const theme of ['dark', 'light'] as const) {
         artifacts: [{ artifactId: 'retained-review', revision: 2, sha256: 'a'.repeat(64) }],
       }),
     );
-    const labelHeight = await artifact.evaluate(
-      (element) => element.closest('label')!.getBoundingClientRect().height,
-    );
-    expect(labelHeight).toBeGreaterThanOrEqual(44);
-    expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44);
-    expect((await preview.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(artifact.locator('xpath=ancestor::label[1]'));
+    await expectTapTargetHeight(search);
+    await expectTapTargetHeight(preview);
     expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(
       true,
     );

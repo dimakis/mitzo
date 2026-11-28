@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { sharedPrompt, sharedReply } from '../fixtures/symposium-shared-conversation-data';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/symposium-transcript-presentation.tsx')],
@@ -79,12 +80,7 @@ for (const theme of ['light', 'dark'])
     await page.getByRole('button', { name: /^mcp__mitzo__TaskExecution/ }).click();
     await expect(page.locator('.tool-pill-detail')).toBeVisible();
     await expect(page.locator('.tool-pill-detail')).toContainText('technical-reference');
-    // WebKit reports a 44px target as e.g. 43.99999; compare at 1/100px.
-    expect(
-      await activity.evaluate(
-        (node) => Math.round(node.getBoundingClientRect().height * 100) / 100,
-      ),
-    ).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(activity);
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     ).toBe(true);

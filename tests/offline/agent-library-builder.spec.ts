@@ -16,6 +16,7 @@ import {
   type AgentTaskRecord,
 } from '../../packages/protocol/src/agent-tasks';
 import { V2SendMessage } from '../../packages/protocol/src/ws-schemas-v2';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 const bundle = build({
@@ -671,6 +672,7 @@ test('ordinary task result keeps chat native, reviews in Library and returns to 
   await editor.getByRole('button', { name: 'Save task', exact: true }).scrollIntoViewIfNeeded();
   await expect(editor.getByRole('button', { name: 'Save task', exact: true })).toBeInViewport();
   expect(await editor.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await expectMotionSettled(editor);
   const controlHeights = await editor
     .locator('input,select,textarea,button,summary')
     .filter({ visible: true })
@@ -810,11 +812,10 @@ for (const theme of ['light', 'dark'] as const) {
     for (const field of ['Account', 'Model', 'Thinking'] as const) {
       const row = settingRow(panel, field);
       await expect(row).toBeVisible();
-      // Allow only subpixel arithmetic noise; retain the 44px layout target.
       expect(
         await row.evaluate((element) => (element as HTMLElement).offsetHeight),
       ).toBeGreaterThanOrEqual(44);
-      expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44 - 0.0001);
+      await expectTapTargetHeight(row);
     }
     await expect(settingRow(panel, 'Account')).toHaveAttribute('data-value', '');
     await chooseSetting(page, 'Account', 'personal');
