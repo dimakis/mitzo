@@ -1,37 +1,45 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { basename, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
+import { parseEnv, promisify } from 'node:util';
 import process from 'node:process';
 import console from 'node:console';
 import { prepareDevelopment, DevelopmentSetupError } from './prepare-development.mjs';
 import {
+  acquireHostLock,
+  defaultConsumerContainers,
   dependencyStoreRoot,
+  findDependencySet,
+  managedDependencyConsumers,
   ownedDirectory,
   publishDependencySet,
   publishSharedCache,
   pruneDependencyStore,
-  managedDependencyConsumers,
+  recordDependencySetUse,
+  removeAbandonedBuild,
 } from './lib/dependency-store.mjs';
 
-// An operator runs this reviewed host script; ordinary tasks cannot write the
-// fixed store root. No flag/environment variable turns a session into a writer.
-async function snapshotCommit(cwd, build) {
+// Only reviewed host code writes the store: an operator's `setup:dev:host` or
+// the release's launchd job. Task sandboxes cannot write the fixed store root,
+// and no flag or environment variable turns a session into a writer.
+const git = (args, home) =>
+  promisify(execFile)('git', args, {
+    encoding: 'utf8',
+    // No user/system Git configuration (insteadOf rewrites, credential helpers).
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+      GIT_TERMINAL_PROMPT: '0',
+    },
+  });
+
+async function snapshotCommit(repository, build, revision = 'HEAD') {
   const archive = join(build, 'source.tar');
-  const env = {
-    PATH: process.env.PATH,
-    HOME: build,
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-    GIT_TERMINAL_PROMPT: '0',
-  };
-  await promisify(execFile)(
-    'git',
-    ['-C', cwd, 'archive', '--format=tar', '--output', archive, 'HEAD'],
-    { env },
-  );
-  await promisify(execFile)('tar', ['-xf', archive, '-C', build], { env });
+  await git(['-C', repository, 'archive', '--format=tar', '--output', archive, revision], build);
+  await promisify(execFile)('tar', ['-xf', archive, '-C', build]);
   await rm(archive);
 }
 
@@ -41,18 +49,22 @@ export async function seedDependencyStore({
   snapshot = snapshotCommit,
   prepare = prepareDevelopment,
   usageRoots,
+  containers,
+  skipCurrent = false,
+  inspectConsumers,
 } = {}) {
   cwd = await realpath(cwd);
   store = await ownedDirectory(store);
   const lock = join(store, '.setup');
+  let owner;
   try {
-    await mkdir(lock);
+    owner = await acquireHostLock(lock, {
+      onReclaim: ({ build }) => removeAbandonedBuild(store, build),
+    });
   } catch (cause) {
-    if (cause.code === 'EEXIST')
-      throw Object.assign(
-        Error('Host dependency setup is already running; inspect its owner before recovery.'),
-        { code: 'writer_busy' },
-      );
+    if (cause.code === 'writer_busy')
+      cause.message =
+        'Host dependency setup is already running or its owner is unidentified; inspect it before recovery.';
     throw cause;
   }
   let build;
@@ -61,42 +73,56 @@ export async function seedDependencyStore({
   try {
     const builds = await ownedDirectory(store, join(store, '.builds'));
     build = await mkdtemp(join(builds, 'setup-'));
+    await owner.update({ build });
     await snapshot(cwd, build);
-    // Always install into a fresh protected build, never attest a task's mutable
-    // receipt/node_modules. The existing setup owns credential/cache isolation.
-    // A clean build: it neither restores a store entry nor clones shared caches.
-    const options = { cwd: build, install: true, dependencyStore: false, sharedStore: false };
-    const ready = await prepare(options);
-    if (!ready.ready || !ready.toolchainPath) throw Error('Host setup did not establish readiness');
-    const toolchain = resolve(ready.toolchainPath, '../..');
-    const published = await publishDependencySet({
-      store,
-      cwd: build,
-      runtime: { platform: ready.platform, arch: ready.arch, abi: ready.abi },
-      toolchain: relative(build, toolchain),
-      verify: () => prepare({ ...options, install: false }),
-    });
-    const shared = {};
-    for (const [kind, source, key] of [
-      ['toolchains', toolchain, basename(toolchain)],
-      ['node-gyp', ready.environment.nodeGyp, basename(ready.environment.nodeGyp)],
-      ['npm-cache', ready.environment.cache, ready.installationIdentity],
-    ]) {
-      try {
-        shared[kind] = (await publishSharedCache({ store, kind, key, source })).status;
-      } catch (cause) {
-        // The verified dependency entry stands; an unsupported cache shape
-        // (for example hard links) is reported and that cache stays per task.
-        if (!['hardlinked_artifact', 'special_artifact', 'unsafe_link'].includes(cause.code))
-          throw cause;
-        shared[kind] = `rejected:${cause.code}`;
+    const current = skipCurrent ? await findDependencySet({ store, cwd: build }) : null;
+    let published;
+    if (current) {
+      // This reviewed source is already seeded: no rebuild, just keep it recent.
+      await recordDependencySetUse({ store, key: current });
+      published = { key: current, status: 'current' };
+    } else {
+      // Always install into a fresh protected build, never attest a task's mutable
+      // receipt/node_modules. The existing setup owns credential/cache isolation.
+      // A clean build: it neither restores a store entry nor clones shared caches.
+      const options = { cwd: build, install: true, dependencyStore: false, sharedStore: false };
+      const ready = await prepare(options);
+      if (!ready.ready || !ready.toolchainPath)
+        throw Error('Host setup did not establish readiness');
+      const toolchain = resolve(ready.toolchainPath, '../..');
+      published = await publishDependencySet({
+        store,
+        cwd: build,
+        runtime: { platform: ready.platform, arch: ready.arch, abi: ready.abi },
+        toolchain: relative(build, toolchain),
+        verify: () => prepare({ ...options, install: false }),
+      });
+      published.shared = {};
+      for (const [kind, source, key] of [
+        ['toolchains', toolchain, basename(toolchain)],
+        ['node-gyp', ready.environment.nodeGyp, basename(ready.environment.nodeGyp)],
+        ['npm-cache', ready.environment.cache, ready.installationIdentity],
+      ]) {
+        try {
+          published.shared[kind] = (await publishSharedCache({ store, kind, key, source })).status;
+        } catch (cause) {
+          // The verified dependency entry stands; an unsupported cache shape
+          // (for example hard links) is reported and that cache stays per task.
+          if (!['hardlinked_artifact', 'special_artifact', 'unsafe_link'].includes(cause.code))
+            throw cause;
+          published.shared[kind] = `rejected:${cause.code}`;
+        }
       }
     }
-    const removed = await pruneDependencyStore({
-      store,
-      usageRoots: usageRoots ?? (await managedDependencyConsumers()).roots,
-    });
-    result = { ...published, shared, removed };
+    let consumers = usageRoots;
+    if (!consumers) {
+      const scan = await managedDependencyConsumers({ containers });
+      consumers = scan.roots;
+      published.consumers = { found: scan.roots.length, unreadable: scan.unreadable };
+    }
+    inspectConsumers?.(consumers);
+    const removed = await pruneDependencyStore({ store, usageRoots: consumers });
+    result = { ...published, removed };
   } catch (cause) {
     primary = cause;
   } finally {
@@ -115,15 +141,80 @@ export async function seedDependencyStore({
   return result;
 }
 
+/** The release's own consumer locations; no other .env value is read. */
+async function releaseContainers(release) {
+  let parsed = {};
+  try {
+    parsed = parseEnv(await readFile(join(release, '.env'), 'utf8'));
+  } catch (cause) {
+    if (cause.code !== 'ENOENT') throw cause;
+  }
+  return defaultConsumerContainers({
+    REPO_PATH: parsed.REPO_PATH,
+    MITZO_ORDINARY_TASK_ROOT: parsed.MITZO_ORDINARY_TASK_ROOT,
+  });
+}
+
+/** The launchd job (com.mitzo.dependency-store). Fetches reviewed `main` from
+ * the deployed release's origin into a host-owned mirror inside the store,
+ * seeds it unless that identity is already published, then applies retention
+ * using receipts from every workspace kind. Runs the release's reviewed code. */
+export async function scheduledSeed({
+  release = process.cwd(),
+  store = dependencyStoreRoot(),
+  prepare = prepareDevelopment,
+  inspectConsumers,
+} = {}) {
+  release = await realpath(release);
+  store = await ownedDirectory(store);
+  const origin = (await git(['-C', release, 'remote', 'get-url', 'origin'], release)).stdout.trim();
+  let commit;
+  const snapshot = async (_, build) => {
+    // Runs under the setup lock, so the mirror has a single writer.
+    const mirror = await ownedDirectory(store, join(store, '.source.git'));
+    await git(['init', '--bare', '--quiet', mirror], mirror);
+    await git(
+      [
+        '-C',
+        mirror,
+        'fetch',
+        '--quiet',
+        '--depth=1',
+        '--no-tags',
+        origin,
+        '+refs/heads/main:refs/heads/main',
+      ],
+      mirror,
+    );
+    commit = (
+      await git(['-C', mirror, 'rev-parse', 'refs/heads/main^{commit}'], mirror)
+    ).stdout.trim();
+    await snapshotCommit(mirror, build, commit);
+  };
+  const result = await seedDependencyStore({
+    cwd: release,
+    store,
+    snapshot,
+    prepare,
+    containers: await releaseContainers(release),
+    skipCurrent: true,
+    inspectConsumers,
+  });
+  return { ...result, commit };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  if (process.argv.length !== 2) {
+  const scheduled = process.argv.length === 3 && process.argv[2] === '--scheduled';
+  if (process.argv.length !== 2 && !scheduled) {
     console.error(
-      'Usage: npm run setup:dev:host (trusted host terminal, reviewed committed source)',
+      'Usage: npm run setup:dev:host (trusted host terminal, reviewed committed source)\n' +
+        '       node scripts/prepare-development-host.mjs --scheduled (release launchd job)',
     );
     process.exitCode = 2;
   } else {
     try {
-      console.log(JSON.stringify(await seedDependencyStore()));
+      const result = await (scheduled ? scheduledSeed() : seedDependencyStore());
+      console.log(JSON.stringify({ at: new Date().toISOString(), ...result }));
     } catch (cause) {
       console.error(
         JSON.stringify(
@@ -131,12 +222,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
             ? cause.toJSON()
             : {
                 ready: false,
+                at: new Date().toISOString(),
                 phase: 'host_dependency_store',
                 reason: ['EACCES', 'EPERM'].includes(cause.code)
                   ? 'host_writer_required'
                   : cause.code === 'writer_busy'
                     ? 'writer_busy'
                     : 'host_setup_failed',
+                // A stable code only; raw messages can carry paths or output.
+                ...(/^[A-Za-z_]{1,64}$/.test(cause.code ?? '') ? { code: cause.code } : {}),
                 message:
                   'Run the reviewed host setup outside task sandboxes; inspect the original operation before retrying.',
                 ...(cause.cleanupCode ? { cleanupFailed: true } : {}),

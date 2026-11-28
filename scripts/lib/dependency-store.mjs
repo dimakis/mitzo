@@ -281,15 +281,80 @@ async function cleanupAfter(work, primary) {
   }
 }
 
+async function readOwner(lock) {
+  try {
+    return JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8'));
+  } catch (cause) {
+    if (cause.code === 'ENOENT' || cause instanceof SyntaxError) return null;
+    throw cause;
+  }
+}
+async function writeOwner(lock, owner) {
+  const pending = join(lock, `.owner-${randomUUID()}`);
+  await writeFile(pending, JSON.stringify(owner), { flag: 'wx' });
+  await rename(pending, join(lock, 'owner.json'));
+}
+/** Only a recorded owner process that has exited is recoverable. */
+async function deadOwner(lock) {
+  const owner = await readOwner(lock);
+  if (!Number.isInteger(owner?.pid) || owner.pid <= 0) return null;
+  try {
+    process.kill(owner.pid, 0);
+    return null;
+  } catch (cause) {
+    return cause.code === 'ESRCH' ? owner : null;
+  }
+}
+
+/** Host writer locks record their owner process. A scheduled job killed while
+ * holding one must not block every later run, so a lock whose recorded owner
+ * has exited is recovered; an unidentified or live owner remains busy. */
+export async function acquireHostLock(lock, { onReclaim } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await mkdir(lock);
+    } catch (cause) {
+      if (cause.code !== 'EEXIST') throw cause;
+      const owner = attempt === 0 ? await deadOwner(lock) : null;
+      if (!owner) throw error('writer_busy');
+      const tomb = `${lock}.stale-${randomUUID()}`;
+      await rename(lock, tomb);
+      if ((await readOwner(tomb))?.pid !== owner.pid) {
+        // Another process replaced the lock between the check and the move:
+        // put it back, and report if that is impossible (inspect both paths).
+        const busy = error('writer_busy');
+        await cleanupAfter(() => rename(tomb, lock), busy);
+        throw busy;
+      }
+      await onReclaim?.(owner);
+      await rm(tomb, { recursive: true });
+      continue;
+    }
+    await writeOwner(lock, { pid: process.pid, startedAt: Date.now() });
+    return {
+      update: (fields) => writeOwner(lock, { pid: process.pid, startedAt: Date.now(), ...fields }),
+    };
+  }
+}
+
+/** Host-only. Remove a recorded abandoned build, never anything outside .builds. */
+export async function removeAbandonedBuild(store, build) {
+  if (typeof build !== 'string' || !isAbsolute(build)) return;
+  const builds = join(resolve(store), '.builds');
+  if (!inside(builds, resolve(build)) || resolve(build) === builds) return;
+  await removeOwned(resolve(build));
+}
+
 async function withWriter(store, work) {
   await ownedDirectory(store);
   const lock = join(store, '.writer');
-  try {
-    await mkdir(lock);
-  } catch (cause) {
-    if (cause.code === 'EEXIST') throw error('writer_busy');
-    throw cause;
-  }
+  await acquireHostLock(lock, {
+    // Pending publications exist only under this lock: a dead writer's remain.
+    onReclaim: async () => {
+      for (const name of await readdir(store))
+        if (name.startsWith('.pending-')) await removeOwned(join(store, name));
+    },
+  });
   let primary;
   try {
     return await work();
@@ -360,6 +425,34 @@ export async function publishDependencySet({
       await cleanupAfter(() => removeOwned(pending), primary);
     }
   });
+}
+
+/** Host-only, read-only lookup: the published entry for this source, if any. */
+export async function findDependencySet({ store = dependencyStoreRoot(), cwd }) {
+  const entries = join(store, 'entries');
+  if (!(await exists(entries))) return null;
+  for (const key of (await readdir(entries)).filter((name) => keyPattern.test(name)).sort()) {
+    let metadata;
+    try {
+      metadata = JSON.parse(await readFile(join(entries, key, 'entry.json'), 'utf8'));
+    } catch (cause) {
+      if (cause.code === 'ENOENT' || cause instanceof SyntaxError) continue;
+      throw cause;
+    }
+    if (metadata?.schema !== 2 || metadata.key !== key || !metadata.runtime) continue;
+    if ((await dependencyIdentity(cwd, metadata.runtime)) === key) return key;
+  }
+  return null;
+}
+
+/** Host-only. A scheduled run that finds main already seeded records a use. */
+export async function recordDependencySetUse({
+  store = dependencyStoreRoot(),
+  key,
+  now = Date.now(),
+}) {
+  if (!keyPattern.test(key ?? '')) throw error('invalid_entry');
+  return withWriter(store, () => recordLedgerUse(store, key, now));
 }
 
 /** Read-only store access. Stage and hash the private clone before any install

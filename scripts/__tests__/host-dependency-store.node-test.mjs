@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { seedDependencyStore } from '../prepare-development-host.mjs';
+import { scheduledSeed, seedDependencyStore } from '../prepare-development-host.mjs';
 
 const toolchainKey = 'a'.repeat(64);
 const gypKey = 'b'.repeat(64);
@@ -101,4 +101,103 @@ it('does not publish a failed install or remove another retained build', async (
   assert.deepEqual(await readdir(join(f.store, '.builds')), ['other-owner']);
   await assert.rejects(readdir(join(f.store, 'entries')), { code: 'ENOENT' });
 });
+
+const git = (cwd, ...args) =>
+  promisify(execFile)(
+    'git',
+    ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-C', cwd, ...args],
+    {
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    },
+  );
+
+async function scheduledFixture(t) {
+  const f = await fixture(t);
+  // The reviewed origin and the deployed release that the launchd job runs from.
+  const origin = join(f.cwd, '..', 'origin');
+  const release = join(f.cwd, '..', 'release');
+  await mkdir(join(origin, 'scripts'), { recursive: true });
+  await git(origin, 'init', '--quiet', '--initial-branch=main');
+  const commit = async (files) => {
+    for (const [name, content] of Object.entries(files))
+      await writeFile(join(origin, name), content);
+    await git(origin, 'add', '-A');
+    await git(origin, 'commit', '--quiet', '-m', 'change');
+    return (await git(origin, 'rev-parse', 'HEAD')).stdout.trim();
+  };
+  const first = await commit({
+    'package.json': '{"name":"fixture"}',
+    'package-lock.json': '{"packages":{}}',
+    'scripts/unrelated.mjs': 'one',
+  });
+  await git(join(f.cwd, '..'), 'clone', '--quiet', origin, release);
+  const workspaces = join(f.cwd, '..', 'workspaces');
+  await mkdir(workspaces);
+  await writeFile(join(release, '.env'), `MITZO_ORDINARY_TASK_ROOT=${workspaces}\nSECRET=x\n`);
+  const options = { release, store: f.store, prepare: f.prepare };
+  return { ...f, origin, release, workspaces, first, commit, options };
+}
+
+it('seeds reviewed origin main on schedule and skips a main that is already seeded', async (t) => {
+  const f = await scheduledFixture(t);
+  const seeded = await scheduledSeed(f.options);
+  assert.equal(seeded.status, 'published');
+  assert.equal(seeded.commit, f.first);
+  assert.equal(f.calls.length, 2);
+  // Unrelated script changes keep the same identity, so no rebuild.
+  await f.commit({ 'scripts/unrelated.mjs': 'two' });
+  const current = await scheduledSeed(f.options);
+  assert.deepEqual([current.status, current.key], ['current', seeded.key]);
+  assert.equal(f.calls.length, 2);
+  // A dependency change is built once from the new reviewed commit.
+  const changed = await f.commit({ 'package-lock.json': '{"packages":{"":{}}}' });
+  const next = await scheduledSeed(f.options);
+  assert.deepEqual([next.status, next.commit], ['published', changed]);
+  assert.notEqual(next.key, seeded.key);
+  assert.deepEqual(await readdir(join(f.store, '.builds')), []);
+});
+
+it('reads only consumer containers from the release environment', async (t) => {
+  const f = await scheduledFixture(t);
+  await mkdir(join(f.workspaces, 'task', '.mitzo-devtools'), { recursive: true });
+  const seen = [];
+  await scheduledSeed({ ...f.options, inspectConsumers: (roots) => seen.push(...roots) });
+  assert.deepEqual(seen, [join(f.workspaces, 'task')]);
+});
+
+it('recovers a lock abandoned by a dead job but never a live or unidentified owner', async (t) => {
+  const f = await scheduledFixture(t);
+  await mkdir(join(f.store, '.setup'), { recursive: true });
+  await assert.rejects(scheduledSeed(f.options), { code: 'writer_busy' });
+  await writeFile(join(f.store, '.setup/owner.json'), JSON.stringify({ pid: process.pid }));
+  await assert.rejects(scheduledSeed(f.options), { code: 'writer_busy' });
+  const dead = spawnSync(process.execPath, ['-e', '0']).pid;
+  const abandoned = join(f.store, '.builds', 'setup-abandoned');
+  await mkdir(abandoned, { recursive: true });
+  await writeFile(
+    join(f.store, '.setup/owner.json'),
+    JSON.stringify({ pid: dead, build: abandoned }),
+  );
+  assert.equal((await scheduledSeed(f.options)).status, 'published');
+  await assert.rejects(lstat(abandoned), { code: 'ENOENT' });
+});
+
+it('installs the scheduled job with the release and runs it in the background', async () => {
+  const root = join(import.meta.dirname, '..', '..');
+  const plist = await readFile(join(root, 'infra/com.mitzo.dependency-store.plist'), 'utf8');
+  assert.match(plist, /<string>com\.mitzo\.dependency-store<\/string>/);
+  assert.match(
+    plist,
+    /__MITZO_HOME__\/scripts\/prepare-development-host\.mjs<\/string>\s*<string>--scheduled</,
+  );
+  assert.match(plist, /<key>StartInterval<\/key>\s*<integer>\d+<\/integer>/);
+  assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
+  assert.match(plist, /<key>LowPriorityIO<\/key>\s*<true\/>/);
+  const deploy = await readFile(join(root, 'scripts/deploy.sh'), 'utf8');
+  assert.match(deploy, /infra\/com\.mitzo\.dependency-store\.plist/);
+  assert.match(deploy, /launchctl bootstrap "gui\/\$\(id -u\)" "\$DEPENDENCY_STORE_PLIST_DEST"/);
+});
 import process from 'node:process';
+import { execFile, spawnSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { readFile } from 'node:fs/promises';
