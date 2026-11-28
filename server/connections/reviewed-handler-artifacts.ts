@@ -3033,7 +3033,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/local-api-chat-continuity.test.ts':
     '6787a2cfde8a660694fb0e0eff211deef00e91f263f7951a13f2270a319de28b',
   '../__tests__/local-codex-observation.test.ts':
-    '719ea65fa4821b06f1a1cb6a1127eb142b4d01f4b2f7b19410e2493115e2f771',
+    'dae95b64c1558a0d610025c64da5f1585dd1687785ff0aa505e7eaaea6ac08fc',
   '../__tests__/local-codex-queue-recovery-routing.test.ts':
     '27d30f0dc9ed42c83aa2bee88b68b7f335e13a79aea71be2c05f64da261a5b0b',
   '../__tests__/local-repository-allocation-facts.test.ts':
@@ -4251,7 +4251,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../local-api-chat-continuity.ts':
     '0d72553f0f7d954c9c6ea7340c4fb297ae4399a62105c1c3ee5bf9da6dac4738',
   '../local-codex-observation.ts':
-    '628c2153927cfd57b5efa0d95953127eb5e2b40f339ee03007618c0098699fa2',
+    '819dbf758b2922dda90a481004d74994edfd89619645a6e2aa1d02dfb23d968c',
   '../local-repository-allocation-facts.ts':
     'd256fedf59eaccb3d6224ed1c180eefa308eb79fde1070989a3a2f53f9b3ad8e',
   '../local-repository-approval-recovery.ts':

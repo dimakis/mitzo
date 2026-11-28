@@ -1,4 +1,6 @@
+import { dirname, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
 import { trace } from '@opentelemetry/api';
 import { createLogger } from './logger.js';
 import { beginOperationObservation } from './operation-observation.js';
@@ -39,25 +41,39 @@ type Phase =
   | 'sdk_startup_context'
   | 'workspace_revalidation';
 const log = createLogger('local-codex-dispatch');
-/** Code location of the innermost cause's throw site, e.g.
- * `server/qualified-local-repository-actor.ts:225`. A failed phase whose cause
- * carries no system code or registered authority check would otherwise log only
- * `causeType: "Error"`. Only the repository-relative frame is kept: never the
- * message, absolute install path or any data. */
+// This module lives at <root>/server/*.ts in source runs and <root>/dist/*.js
+// when built, so its grandparent directory is the Mitzo installation root.
+const installationRoot = dirname(dirname(fileURLToPath(import.meta.url))) + sep;
+/** Code location of a cause's throw site relative to the Mitzo installation,
+ * e.g. `server/qualified-local-repository-actor.ts:225` (or `dist/…js:N` when
+ * built without source maps). A failed phase whose cause carries no system code
+ * or registered authority check would otherwise log only `causeType: "Error"`.
+ * Only real `at` frames inside the installation (never dependencies or tests)
+ * are considered; the message, absolute install path and any data are never
+ * recorded. The innermost cause with such a frame wins, falling back outwards. */
 export function localCodexCauseSite(cause: unknown): string | undefined {
-  const seen = new Set<unknown>();
-  let error = cause;
-  while (error instanceof Error && error.cause instanceof Error && !seen.has(error.cause)) {
-    seen.add(error);
-    error = error.cause;
+  const chain: Error[] = [];
+  for (let error = cause; error instanceof Error && chain.length < 16; error = error.cause) {
+    if (chain.includes(error)) break;
+    chain.push(error);
   }
-  if (!(error instanceof Error) || typeof error.stack !== 'string') return undefined;
-  for (const line of error.stack.split('\n').slice(1, 32)) {
-    const match = /[/\\]((?:server|packages\/[\w-]+\/src)\/[\w./-]+\.[cm]?[jt]sx?):(\d+)/.exec(
-      line,
-    );
-    if (match && !match[1].includes('node_modules') && !match[1].includes('__tests__'))
-      return `${match[1]}:${match[2]}`;
+  for (const error of chain.reverse()) {
+    if (typeof error.stack !== 'string') continue;
+    for (const line of error.stack.split('\n')) {
+      if (!/^\s+at /.test(line) || /node_modules|__tests__/.test(line)) continue;
+      const match = /(?:\(|\s)(file:\/\/)?([^\s()]+?):(\d+):\d+\)?$/.exec(line);
+      if (!match) continue;
+      let path = match[2];
+      try {
+        if (match[1]) path = fileURLToPath(match[1] + path);
+      } catch {
+        continue; // Not a local file frame; it cannot name an installation site.
+      }
+      if (!path.startsWith(installationRoot)) continue;
+      const site = path.slice(installationRoot.length).replaceAll(sep, '/');
+      if (/^(?:server|dist|packages\/[\w-]+\/(?:src|dist))\/[\w./-]+$/.test(site))
+        return `${site}:${match[3]}`;
+    }
   }
   return undefined;
 }

@@ -15,6 +15,7 @@ import {
 import { FrozenHostCodexExecutable } from '../frozen-host-codex-executable.js';
 import { mkdtempSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { tracer } from '../tracing.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
@@ -67,16 +68,21 @@ it.each(['bootstrap', 'host_tool_execution'] as const)(
   },
 );
 
+const installation = join(fileURLToPath(new URL('../..', import.meta.url)));
+const at = (location: string) => `    at work (${location})`;
+const failing = (message: string, ...frames: string[]) =>
+  Object.assign(new Error(message), { stack: [`Error: ${message}`, ...frames].join('\n') });
+
 it('names the innermost cause site of an uncoded phase failure without its message or install path', async () => {
   diagnosticLog.warn.mockClear();
-  const inner = Object.assign(new Error('SECRET /private/account'), {
-    stack: [
-      'Error: SECRET /private/account',
-      '    at helper (/Users/runner/work/mitzo/mitzo/node_modules/dep/index.js:3:9)',
-      '    at check (/Users/runner/work/mitzo/mitzo/server/__tests__/fixture.ts:4:2)',
-      '    at materialize (/Users/runner/work/mitzo/mitzo/server/qualified-local-repository-actor.ts:225:13)',
-    ].join('\n'),
-  });
+  const inner = failing(
+    'SECRET /private/account',
+    at(
+      join(installation, 'node_modules/@modelcontextprotocol/sdk/dist/esm/server/index.js:120:15'),
+    ),
+    at(join(installation, 'server/__tests__/fixture.ts:4:2')),
+    at(join(installation, 'server/qualified-local-repository-actor.ts:225:13')),
+  );
   const failure = new Error('Outer wrapper', { cause: inner });
   await expect(
     observeLocalCodexPhase('repository_materialization', async () => {
@@ -91,10 +97,44 @@ it('names the innermost cause site of an uncoded phase failure without its messa
       causeSite: 'server/qualified-local-repository-actor.ts:225',
     }),
   );
-  expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toMatch(
-    /SECRET|private\/account|\/Users\/runner/,
+  expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toContain('SECRET');
+  expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toContain(installation);
+});
+
+it('reads only real installation frames and falls back to an outer product site', () => {
+  // Message lines are never frames, even when they look like one.
+  const multiline = failing(
+    'git failed:\nfatal: ' + join(installation, 'server/leaked.ts:12:3'),
+    at('node:internal/child_process:420:11'),
   );
-  // Test-only and dependency frames never name a product site.
+  expect(localCodexCauseSite(multiline)).toBeUndefined();
+  // A dependency below a server/ directory, and a different installation whose
+  // path contains "server", are never reported as Mitzo sites.
+  expect(
+    localCodexCauseSite(
+      failing(
+        'dependency',
+        at(join(installation, 'node_modules/pkg/server/index.js:1:1')),
+        at('/home/server/other/server/x.ts:5:1'),
+      ),
+    ),
+  ).toBeUndefined();
+  // Built frames (no source maps) and file:// ESM frames are reported relative to the root.
+  expect(
+    localCodexCauseSite(
+      failing(
+        'built',
+        `    at ${pathToFileURL(join(installation, 'dist/repository-workspaces.js')).href}:9:2`,
+      ),
+    ),
+  ).toBe('dist/repository-workspaces.js:9');
+  // An inner cause with no product frame falls back to its wrapper's site.
+  const outer = failing(
+    'wrapper',
+    at(join(installation, 'server/repository-workspaces.ts:2145:7')),
+  );
+  Object.assign(outer, { cause: failing('inner', at('node:internal/fs/promises:1:1')) });
+  expect(localCodexCauseSite(outer)).toBe('server/repository-workspaces.ts:2145');
   expect(localCodexCauseSite(Error('thrown from a test'))).toBeUndefined();
   expect(localCodexCauseSite('not an error')).toBeUndefined();
 });
