@@ -113,8 +113,9 @@ const SHELL_EXPANSION_CHARS = /[$`\\*?[{~]/;
  * The rest of the path's word may contain only terminators (shell operators and
  * common code punctuation). Any further text joins the path or a preceding
  * substitution into one word: `$(dirname /nope)/target` writes to `//target`.
+ * Quote characters contribute no text to the word, so `get("/x")'` stays literal.
  */
-const PATH_TERMINATOR = /^[;|&)<>,\]}]*$/;
+const PATH_TERMINATOR = /^[;|&)<>,\]}'"]*$/;
 /** Bound on the filesystem probes: autofs roots such as /net can stall lookups. */
 const PATH_PROBE_TIMEOUT_MS = 500;
 /** Commands that write on behalf of another, possibly privileged, user. */
@@ -328,7 +329,11 @@ export async function checkWorktreePolicy(
       if (findAllowedWorktree(p, session.worktreePaths)) continue;
       // Text such as an HTTP API path in a script cannot name a creatable
       // location when its nearest existing ancestor is unwritable to us.
-      if (literal && !delegatesWrites && (await isUncreatableByThisProcess(p, probe, opts?.pathProbeTimeoutMs))) {
+      if (
+        literal &&
+        !delegatesWrites &&
+        (await isUncreatableByThisProcess(p, probe, opts?.pathProbeTimeoutMs))
+      ) {
         opts?.signal?.throwIfAborted();
         continue;
       }
