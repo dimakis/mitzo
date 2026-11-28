@@ -220,6 +220,37 @@ describe('retention sweep', () => {
     expect(byDir[idle].freedBytes).toBeGreaterThan(0);
   });
 
+  it('retires an owned workspace through its owner, inspecting its nested checkout', async () => {
+    const f = await fixture();
+    const checkout = await f.workspace('owned-checkout', 20);
+    const parent = join(root!, 'worktrees');
+    await age(parent, 20);
+    const retire = vi.fn(async () => {});
+    const report = await runRetentionSweep({
+      targets: [
+        {
+          directory: parent,
+          inspectDirectory: checkout,
+          bucket: 'repository-tasks',
+          owner: 'stopped',
+          ownerReason: 'session-stopped',
+          closed: false,
+          retirement: 'owned',
+          retire,
+        },
+      ],
+      policy,
+      snapshotRoot: f.snapshots,
+      assertStillEligible: async () => {},
+    });
+    expect(report.decisions[0]).toMatchObject({
+      action: 'retire',
+      reason: 'merged-and-idle',
+      outcome: 'applied',
+    });
+    expect(retire).toHaveBeenCalledOnce();
+  });
+
   it('reports without changing anything in report mode', async () => {
     const f = await fixture();
     const idle = await f.workspace('idle', 30);

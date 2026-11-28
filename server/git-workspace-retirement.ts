@@ -64,6 +64,8 @@ const GIT_TIMEOUT_MS = 120_000;
  * core.sshCommand, ...) refuses automatic retirement. */
 const ALLOWED_CONFIG = [
   /^core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks|autocrlf|eol|safecrlf|quotepath|checkstat|trustctime|longpaths|sharedrepository|commentchar|commentstring|abbrev|compression|loosecompression|bigfilethreshold|splitindex|untrackedcache|preloadindex|fsyncmethod|sparsecheckout|sparsecheckoutcone|worktree)$/,
+  // Overridden on every invocation by SAFE (hooks off, fsmonitor off).
+  /^core\.(hookspath|fsmonitor)$/,
   /^extensions\.(worktreeconfig|objectformat|partialclone|preciousobjects|refstorage)$/,
   /^remote\..+\.(url|pushurl|fetch|push|tagopt|prune|prunetags|promisor|partialclonefilter|gh-resolved|mirror|skipdefaultupdate|skipfetchall)$/,
   /^branch\..+\.[a-z0-9-]+$/,

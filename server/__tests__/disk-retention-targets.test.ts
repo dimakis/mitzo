@@ -143,6 +143,41 @@ describe('retention target collection', () => {
     expect(byDir[join(ordinary, 'o')]).toMatchObject({ retirement: 'none' });
   });
 
+  it('applies owners and live sessions found inside a workspace directory', async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-retention-targets-')));
+    const tasks = join(root, 'repository-tasks');
+    for (const dir of ['repo-1/mgmt', 'repo-2/mgmt'])
+      await mkdir(join(tasks, dir), { recursive: true });
+    const owned = async () => {};
+    const targets = await collectRetentionTargets({
+      roots: [{ path: tasks, bucket: 'repository-tasks', retirement: 'direct' }],
+      claims: [
+        claim({ id: 'task-1', directory: join(tasks, 'repo-1', 'mgmt'), ownership: 'owned' }),
+        claim({ id: 'task-2', directory: join(tasks, 'repo-2', 'mgmt'), ownership: 'owned' }),
+      ],
+      facts: facts({ liveDirectories: () => new Set([join(tasks, 'repo-2', 'mgmt')]) }),
+      ownedRetirement: (found) => (found.id === 'task-1' ? owned : undefined),
+    });
+    const byDir = Object.fromEntries(targets.map((target) => [target.directory, target]));
+    expect(byDir[join(tasks, 'repo-1')]).toMatchObject({
+      owner: 'stopped',
+      retirement: 'owned',
+      retire: owned,
+      inspectDirectory: join(tasks, 'repo-1', 'mgmt'),
+      sessionIds: ['chat'],
+    });
+    expect(byDir[join(tasks, 'repo-2')]).toMatchObject({
+      owner: 'live',
+      ownerReason: 'session-running',
+    });
+    expect(() =>
+      assertRetentionOwnerIdle(
+        { directory: join(tasks, 'repo-2'), sessionIds: [] },
+        facts({ liveDirectories: () => new Set([join(tasks, 'repo-2', 'mgmt')]) }),
+      ),
+    ).toThrow(expect.objectContaining({ code: 'owner_live' }));
+  });
+
   it('uses a fallback owner and treats unclaimed directories as uncertain when the inventory is truncated', async () => {
     root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-retention-targets-')));
     const worktrees = join(root, 'worktrees');

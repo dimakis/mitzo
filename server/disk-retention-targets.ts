@@ -1,5 +1,5 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import type { RetentionTarget } from './disk-retention.js';
 import type { WorkspaceLifecycleClaim } from './workspace-lifecycle.js';
 
@@ -24,27 +24,43 @@ export interface RetentionOwner {
   sessionIds: string[];
 }
 
-/** Reuses the lifecycle inventory claims. Anything that might be running or is
- * not settled is `live` or `uncertain`, which the policy never touches. */
+/** `path` is `directory` or inside it. */
+export function isWithinDirectory(path: string, directory: string): boolean {
+  return (
+    path === directory || path.startsWith(directory.endsWith(sep) ? directory : directory + sep)
+  );
+}
+
+/** Reuses the lifecycle inventory claims. Every claim and live session path at
+ * or inside the directory counts, so a nested owner (for example a repository
+ * task at `repo-<id>/mgmt`) protects its parent. Anything that might be running
+ * or is not settled is `live` or `uncertain`, which the policy never touches. */
 export function classifyRetentionOwner(
-  claim: WorkspaceLifecycleClaim | undefined,
+  claim: WorkspaceLifecycleClaim | readonly WorkspaceLifecycleClaim[] | undefined,
   directory: string,
   facts: RetentionOwnerFacts,
 ): RetentionOwner {
-  const sessionIds = [...(claim?.resumeReferences ?? [])];
+  const claims = claim === undefined ? [] : Array.isArray(claim) ? claim : [claim];
+  const sessionIds = [...new Set(claims.flatMap((item) => item.resumeReferences))];
   const result = (owner: RetentionOwner['owner'], ownerReason: string, closed = false) => ({
     owner,
     ownerReason,
     closed,
     sessionIds,
   });
-  if (facts.liveDirectories().has(directory)) return result('live', 'session-running');
-  if (!claim) return result('unowned', 'no-owner-claim', true);
-  if (claim.state === 'active' || claim.activeCommands > 0 || claim.queuedCommands > 0)
-    return result('live', 'active-work');
-  if (claim.leaseState === 'active') return result('live', 'active-lease');
-  if (claim.state === 'uncertain') return result('uncertain', 'operation-uncertain');
-  if (claim.ownership === 'external') return result('uncertain', 'external-owner');
+  for (const path of facts.liveDirectories())
+    if (isWithinDirectory(path, directory) || isWithinDirectory(directory, path))
+      return result('live', 'session-running');
+  if (!claims.length) return result('unowned', 'no-owner-claim', true);
+  for (const item of claims) {
+    if (item.state === 'active' || item.activeCommands > 0 || item.queuedCommands > 0)
+      return result('live', 'active-work');
+    if (item.leaseState === 'active') return result('live', 'active-lease');
+  }
+  for (const item of claims) {
+    if (item.state === 'uncertain') return result('uncertain', 'operation-uncertain');
+    if (item.ownership === 'external') return result('uncertain', 'external-owner');
+  }
   let closed = true;
   for (const id of sessionIds) {
     if (facts.isRunning(id)) return result('live', 'session-running');
@@ -102,7 +118,6 @@ export async function collectRetentionTargets(input: {
   facts: RetentionOwnerFacts;
   ownedRetirement(claim: WorkspaceLifecycleClaim): (() => Promise<void>) | undefined;
 }): Promise<Array<RetentionTarget & { sessionIds: string[] }>> {
-  const claims = new Map(input.claims.map((claim) => [claim.directory, claim]));
   const targets: Array<RetentionTarget & { sessionIds: string[] }> = [];
   for (const root of input.roots) {
     const entries = await readdir(root.path, { withFileTypes: true }).catch(
@@ -117,18 +132,32 @@ export async function collectRetentionTargets(input: {
       const info = await lstat(directory);
       if (!info.isDirectory() || info.isSymbolicLink() || (await realpath(directory)) !== directory)
         continue;
-      const claim = claims.get(directory) ?? input.fallbackClaim?.(directory);
-      if (claim?.state === 'retired' || claim?.protectedReason) continue;
-      let owner = classifyRetentionOwner(claim, directory, input.facts);
+      const found = input.claims.filter(
+        (claim) =>
+          isWithinDirectory(claim.directory, directory) &&
+          claim.state !== 'retired' &&
+          !claim.protectedReason,
+      );
+      if (!found.length) {
+        const fallback = input.fallbackClaim?.(directory);
+        if (fallback) found.push(fallback);
+      }
+      if (!found.length && input.claims.some((claim) => claim.directory === directory)) continue;
+      let owner = classifyRetentionOwner(found, directory, input.facts);
       if (owner.owner === 'unowned' && input.claimsTruncated)
         owner = { ...owner, owner: 'uncertain', ownerReason: 'inventory-truncated', closed: false };
-      const retire = claim && input.ownedRetirement(claim);
+      // Owned retirement only when exactly one owner holds the whole directory.
+      const retire = found.length === 1 ? input.ownedRetirement(found[0]) : undefined;
       targets.push({
         directory,
         bucket: root.bucket,
         ...owner,
-        retirement: retire ? 'owned' : claim?.ownership === 'owned' ? 'none' : root.retirement,
-        ...(retire ? { retire } : {}),
+        retirement: retire
+          ? 'owned'
+          : found.some((claim) => claim.ownership === 'owned')
+            ? 'none'
+            : root.retirement,
+        ...(retire ? { retire, inspectDirectory: found[0].directory } : {}),
       });
     }
   }

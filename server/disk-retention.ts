@@ -56,6 +56,8 @@ export interface RetentionTarget {
   retire?(): Promise<void>;
   /** Chats that reference this directory, rechecked before each effect. */
   sessionIds?: readonly string[];
+  /** The Git checkout to inspect when it is nested inside `directory`. */
+  inspectDirectory?: string;
 }
 
 export type RetentionAction = 'keep' | 'drop-caches' | 'retire' | 'prune';
@@ -202,7 +204,7 @@ export async function runRetentionSweep(input: {
         target.owner !== 'live' &&
         target.owner !== 'uncertain'
       ) {
-        const inspection = await inspectGitWorkspace(target.directory);
+        const inspection = await inspectGitWorkspace(target.inspectDirectory ?? target.directory);
         facts = { ...facts, merged: inspection.merged, refusal: inspection.refusal?.code };
       }
     } catch (error) {

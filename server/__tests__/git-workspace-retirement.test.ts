@@ -93,6 +93,9 @@ describe('git workspace retirement', () => {
   it('deletes a clean, pushed independent clone without archiving its caches', async () => {
     const f = await fixture();
     const path = await f.clone('clean');
+    // Hook and fsmonitor settings (husky sets core.hooksPath) are overridden on every call.
+    git(path, 'config', 'core.hooksPath', '.husky/_');
+    git(path, 'config', 'core.fsmonitor', 'true');
     await addCaches(path);
     const inspection = await inspectGitWorkspace(path);
     expect(inspection).toMatchObject({ kind: 'independent', cleanAndPushed: true, merged: true });
