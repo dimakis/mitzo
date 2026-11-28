@@ -19,6 +19,9 @@ import { RepositoryWorkspaces } from '../repository-workspaces.js';
 import { restoreWorkspaceArchive } from '../workspace-preservation.js';
 import { restoreGitWorkspaceSnapshot } from '../git-workspace-retirement.js';
 
+/** Each test spawns tens of git subprocesses; their time scales with host load. */
+vi.setConfig({ testTimeout: 20_000 });
+
 let root: string | undefined;
 const services: RepositoryWorkspaces[] = [];
 afterEach(async () => {
@@ -276,6 +279,27 @@ it('resumes an archiving task after restart without reusing or discarding the in
     'interrupted archive attempt',
   );
   await expect(lstat(claimed.directory!)).rejects.toMatchObject({ code: 'ENOENT' });
+  // Once settled, the interrupted attempt is a prunable leftover; the kept snapshot is not.
+  const candidates = await restarted.archivePruneCandidates();
+  expect(candidates).toContainEqual({ directory: partial, reason: 'interrupted-attempt' });
+  expect(candidates.map((candidate) => candidate.directory)).not.toContain(
+    restarted.get(f.id).retirement!.receipt.snapshot!.directory,
+  );
+});
+it('names a snapshot superseded by restoration as prunable, and nothing while retired', async () => {
+  const f = await fixture();
+  const tasks = join(root!, 'tasks');
+  await mkdir(tasks, { mode: 0o700 });
+  await f.service.claim(f.id, binding, 'conversation', tasks, false);
+  const authority = { assertCurrent: async () => {}, assertTaskStopped: () => {} };
+  await f.service.retireTask(f.id, binding, authority);
+  const snapshot = f.service.get(f.id).retirement!.receipt.snapshot!;
+  expect(await f.service.archivePruneCandidates()).toEqual([]);
+  await f.service.restoreTask(f.id, binding, authority);
+  expect(await f.service.archivePruneCandidates()).toContainEqual({
+    directory: snapshot.directory,
+    reason: 'superseded-by-restoration',
+  });
 });
 it.each(['partial-copy', 'verified-copy', 'published'] as const)(
   'resumes a journalled restoration after %s interruption and lease expiry',

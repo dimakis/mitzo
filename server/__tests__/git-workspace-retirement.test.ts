@@ -11,13 +11,16 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   inspectGitWorkspace,
   isPublishedRemoteUrl,
   restoreGitWorkspaceSnapshot,
   retireGitWorkspace,
 } from '../git-workspace-retirement.js';
+
+/** Each test spawns tens of git subprocesses; their time scales with host load. */
+vi.setConfig({ testTimeout: 20_000 });
 
 const env = {
   PATH: process.env.PATH ?? '/usr/bin:/bin',

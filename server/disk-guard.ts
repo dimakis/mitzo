@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { lstat, statfs } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import { statfsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createLogger, type Logger } from './logger.js';
@@ -236,6 +236,21 @@ export async function measureBucket(
   });
 }
 
+let statusProviders: {
+  usage?: () => DiskUsageReport;
+  retention?: () => unknown;
+} = {};
+/** The server registers its gauge and retention sweep here for /api/disk. */
+export function setDiskStatusProviders(next: typeof statusProviders): void {
+  statusProviders = next;
+}
+export function diskStatus() {
+  return {
+    usage: statusProviders.usage?.() ?? null,
+    retention: statusProviders.retention?.() ?? null,
+  };
+}
+
 export interface DiskUsageReport {
   space?: DiskUsageSample;
   buckets: BucketMeasurement[];
@@ -301,9 +316,4 @@ export function startDiskUsageMonitor(input: {
       clearTimeout(first);
     },
   };
-}
-
-export async function readDiskSpaceAsync(path: string): Promise<DiskSpace> {
-  const stats = await statfs(existingAncestor(path));
-  return { freeBytes: stats.bavail * stats.bsize, totalBytes: stats.blocks * stats.bsize };
 }

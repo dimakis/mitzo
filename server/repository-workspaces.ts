@@ -1433,6 +1433,65 @@ export class RepositoryWorkspaces {
     }
     return claims;
   }
+  /** Settled archive leftovers the retention policy may prune: interrupted
+   * attempts and restore scratch of finished operations, and archives superseded
+   * by a completed restoration. Never the current archive or snapshot of a
+   * retired workspace, and nothing of an operation that is still in progress. */
+  async archivePruneCandidates(): Promise<Array<{ directory: string; reason: string }>> {
+    this.assertAvailable();
+    const root = join(this.directory, 'archives');
+    const rows = this.db
+      .prepare('SELECT record FROM repository_workspaces LIMIT 10001')
+      .all() as Array<{ record: string }>;
+    if (rows.length > 10000) throw Error('Workspace claim inventory exceeds its bounded limit');
+    const candidates: Array<{ directory: string; reason: string }> = [];
+    const children = (directory: string) =>
+      readdir(directory, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+    const visit = async (receipt: WorkspaceRetirementReceipt, kept: string | undefined) => {
+      const operation = join(root, receipt.operationId);
+      if (receipt.archive?.directory === operation) {
+        // Legacy layout: the operation directory is itself the archive.
+        if (!kept) candidates.push({ directory: operation, reason: 'superseded-by-restoration' });
+        return;
+      }
+      const retained = receipt.snapshot?.directory ?? receipt.archive?.directory;
+      for (const child of await children(operation)) {
+        if (!child.isDirectory()) continue;
+        const directory = join(operation, child.name);
+        if (directory === kept) {
+          for (const inner of await children(directory))
+            if (inner.isDirectory() && inner.name.startsWith('restore-attempt-'))
+              candidates.push({
+                directory: join(directory, inner.name),
+                reason: 'restore-scratch',
+              });
+        } else
+          candidates.push({
+            directory,
+            reason: directory === retained ? 'superseded-by-restoration' : 'interrupted-attempt',
+          });
+      }
+    };
+    for (const row of rows) {
+      const record = JSON.parse(row.record) as RepositoryWorkspace;
+      const retirement = record.retirement;
+      if (!retirement || !['retired', 'restored'].includes(retirement.disposition)) continue;
+      const current = retirement.receipt;
+      await visit(
+        current,
+        retirement.disposition === 'retired'
+          ? (current.snapshot?.directory ?? current.archive?.directory)
+          : undefined,
+      );
+      for (const restoration of record.restorations ?? [])
+        if (restoration.retirement.operationId !== current.operationId)
+          await visit(restoration.retirement, undefined);
+    }
+    return candidates;
+  }
   async discard(
     id: string,
     binding: AccountBinding,
@@ -1827,6 +1886,22 @@ export class RepositoryWorkspaces {
   get(id: string): RepositoryWorkspace {
     this.assertAvailable();
     return this.getHostRecord(id);
+  }
+  /** A claimed, used task that retireTask can retire; undefined for any other
+   * allocation (ordinary workspaces, previews, sandboxes or unknown IDs). */
+  retirableTask(id: string): RepositoryWorkspace | undefined {
+    this.assertAvailable();
+    const exists = this.db.prepare('SELECT 1 FROM repository_workspaces WHERE id=?').get(id);
+    if (!exists) return undefined;
+    const record = this.getHostRecord(id);
+    const retiring = !!record.retirement && record.retirement.disposition !== 'restored';
+    return record.state === 'claimed' &&
+      !record.sandbox &&
+      !!record.taskIdentity &&
+      !!record.conversationId &&
+      !retiring
+      ? record
+      : undefined;
   }
   /** Private live completed-turn composition; no native registration/admission. */
   async capturePreparedRepositoryTransition(
