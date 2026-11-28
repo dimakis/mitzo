@@ -7,9 +7,11 @@ import { sessionProfileTools, profileToolDefinitions } from '../session-profile-
 import { agentToolCatalog } from '../agent-tool-catalog.js';
 import { revokeAuthSession } from '../auth.js';
 import { callbackOutcome, TurnCallbacks } from '../turn-callbacks.js';
+import { SpecialistContextLimitError } from '../specialist-context-envelope.js';
 import { EventStore } from '../event-store.js';
 
 const fixture = vi.hoisted(() => ({
+  omitUpdatedInput: false,
   approve: vi.fn(async (_display: unknown) => true),
   consult: vi.fn(async (_authority: unknown, _policyId: string, _input: unknown) => ({
     status: 'running',
@@ -25,10 +27,16 @@ vi.mock('../specialist-consultation-runtime.js', () => ({
     catalog: fixture.catalog,
     authorize: async (
       _a: unknown,
-      _raw: unknown,
+      raw: Record<string, unknown>,
       approve: (value: unknown) => Promise<boolean>,
     ) => {
-      const display = { accountId: 'approved-account', maxConsultations: 2 };
+      const display = {
+        ...raw,
+        maxConsultations: 2,
+        expiresAt: Date.now() + 60000,
+        maxContextBytes: 32000,
+        scope: 'Selected public context only.',
+      };
       return { approved: await approve(display) };
     },
   }),
@@ -41,7 +49,9 @@ vi.mock('../permission-handler.js', () => ({
       allowSessionGrant: false,
     });
     const approved = await fixture.approve(display);
-    return approved ? { behavior: 'allow', updatedInput: display } : { behavior: 'deny' };
+    return approved
+      ? { behavior: 'allow', ...(fixture.omitUpdatedInput ? {} : { updatedInput: display }) }
+      : { behavior: 'deny' };
   },
 }));
 const cleanup: Array<() => void> = [];
@@ -51,6 +61,7 @@ afterEach(() => {
     .reverse()
     .forEach((close) => close());
   vi.clearAllMocks();
+  fixture.omitUpdatedInput = false;
 });
 function tools() {
   const registry = new SessionRegistry();
@@ -82,6 +93,55 @@ function tools() {
 }
 const call = { turnId: 'turn', callId: 'call' };
 const signal = () => new AbortController().signal;
+it('delivers exact context-limit components as a settled no-start tool result', async () => {
+  const { tool } = tools();
+  const report = {
+    version: 1 as const,
+    encoding: 'utf8' as const,
+    scope: 'specialist_selected_context' as const,
+    limitBytes: 32000,
+    totalBytes: 36001,
+    excessBytes: 4001,
+    components: {
+      assignment: 36000,
+      reviewContribution: 0,
+      sourceMetadata: 0,
+      purpose: 0,
+      joiningBrief: 0,
+      messages: 0,
+      artifacts: 0,
+      framing: 1,
+    },
+    messages: [],
+    artifacts: [],
+  };
+  fixture.consult.mockRejectedValueOnce(new SpecialistContextLimitError(report, true));
+  const callbacks = new TurnCallbacks({ retainUnknownOutcomes: true });
+  const result = await callbacks.track(() =>
+    tool.execute(
+      'SymposiumConsult',
+      {
+        operation: 'consult',
+        requestId: randomUUID(),
+        policyId: randomUUID(),
+        role: 'planner',
+        assignment: 'Plan',
+      },
+      signal(),
+      call,
+    ),
+  );
+  expect(result?.isError).toBe(true);
+  expect(JSON.parse(result!.content)).toMatchObject({
+    error: 'context_limit',
+    outcome: 'not_started',
+    stage: 'context_preflight',
+    context: report,
+  });
+  expect(JSON.parse(result!.content).message).toContain('Narrow');
+  expect(callbackOutcome(result)).toBe('settled');
+  await expect(callbacks.settle(signal())).resolves.toBeUndefined();
+});
 it('returns the durable overlap diagnostic when consultation fails before reservation', async () => {
   const events = new EventStore(':memory:');
   cleanup.push(() => events.close());
@@ -119,54 +179,99 @@ it('exposes consultation on ordinary native, API and Claude lead routes', () => 
     expect.arrayContaining(['local-api', 'codex-owned-local', 'claude-sdk']),
   );
 });
-it('requires exact policy approval, then invokes consultation under the verified lead authority', async () => {
+it.each([false, true])(
+  'requires exact policy approval, then invokes consultation under the verified lead authority (omitted updatedInput: %s)',
+  async (omitUpdatedInput) => {
+    fixture.omitUpdatedInput = omitUpdatedInput;
+    const { tool } = tools();
+    expect(
+      (
+        await tool.execute(
+          'SymposiumConsult',
+          {
+            operation: 'authorize',
+            requestId: randomUUID(),
+            repository: 'owner/repo',
+            connectionId: 'connection',
+            routes: [
+              {
+                role: 'planner',
+                accountId: 'account',
+                model: 'model',
+                reasoningEffort: null,
+                runOn: 'local',
+                targetId: 'target',
+              },
+            ],
+          },
+          signal(),
+          call,
+        )
+      )?.isError,
+    ).toBe(false);
+    expect(fixture.approve).toHaveBeenCalledOnce();
+    expect(
+      (
+        await tool.execute(
+          'SymposiumConsult',
+          {
+            operation: 'consult',
+            requestId: randomUUID(),
+            policyId: randomUUID(),
+            role: 'planner',
+            assignment: 'Plan',
+          },
+          signal(),
+          call,
+        )
+      )?.isError,
+    ).toBe(false);
+    expect(fixture.consult.mock.calls[0][0]).toMatchObject({
+      leadSessionId: 'lead',
+      operatorConnectionId: 'viewer',
+    });
+  },
+);
+
+it('never marks a legacy request with existing effects as settled no-start', async () => {
   const { tool } = tools();
-  expect(
-    (
-      await tool.execute(
-        'SymposiumConsult',
-        {
-          operation: 'authorize',
-          requestId: randomUUID(),
-          repository: 'owner/repo',
-          connectionId: 'connection',
-          routes: [
-            {
-              role: 'planner',
-              accountId: 'account',
-              model: 'model',
-              reasoningEffort: null,
-              runOn: 'local',
-              targetId: 'target',
-            },
-          ],
-        },
-        signal(),
-        call,
-      )
-    )?.isError,
-  ).toBe(false);
-  expect(fixture.approve).toHaveBeenCalledOnce();
-  expect(
-    (
-      await tool.execute(
-        'SymposiumConsult',
-        {
-          operation: 'consult',
-          requestId: randomUUID(),
-          policyId: randomUUID(),
-          role: 'planner',
-          assignment: 'Plan',
-        },
-        signal(),
-        call,
-      )
-    )?.isError,
-  ).toBe(false);
-  expect(fixture.consult.mock.calls[0][0]).toMatchObject({
-    leadSessionId: 'lead',
-    operatorConnectionId: 'viewer',
+  const {
+    buildSpecialistContextEnvelope,
+    measureSpecialistContextEnvelope,
+    specialistContextSelection,
+  } = await import('../specialist-context-envelope.js');
+  const input = {
+    requestId: randomUUID(),
+    role: 'planner',
+    assignment: 'Plan',
+    messageIds: [],
+    artifacts: [],
+  };
+  const selection = specialistContextSelection(input, 'lead', { sequence: 0, messageId: null }, 1);
+  const envelope = buildSpecialistContextEnvelope(
+    {
+      ...selection,
+      messages: [],
+      artifacts: [],
+      summary: null,
+      capacity: { status: 'unverified', reason: 'unverified' },
+    },
+    input,
+  );
+  fixture.consult.mockRejectedValueOnce(
+    new SpecialistContextLimitError(measureSpecialistContextEnvelope(envelope, 1), false),
+  );
+  const result = await tool.execute(
+    'SymposiumConsult',
+    { ...input, operation: 'consult', policyId: randomUUID() },
+    signal(),
+    call,
+  );
+  expect(JSON.parse(result!.content)).toMatchObject({
+    error: 'context_limit',
+    outcome: 'existing_request',
   });
+  expect(callbackOutcome(result)).not.toBe('settled');
 });
 it('returns actionable missing authorization inputs without poisoning subsequent SDK turns', async () => {
   const { tool } = tools();
