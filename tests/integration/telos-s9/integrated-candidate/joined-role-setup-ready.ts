@@ -16,17 +16,25 @@ function observeFreshResponse(
 ) {
   const fresh = new WeakSet<Request>();
   const requestPages = new WeakMap<Request, string>();
-  // Bounded, query-free evidence for a missed deadline: which API responses
-  // arrived after arming, and why each one could not prove readiness.
+  // Bounded evidence for a missed deadline: which API responses arrived after
+  // arming, and why each one could not prove readiness. API paths are recorded
+  // without their query; the issuing page keeps its query (e.g. chooseChat=1).
+  // Keep the most recent entries: the late destination read is the one that
+  // matters, after background and departing-document reads.
   const ignored: string[] = [];
+  let dropped = 0;
   const note = (response: Response, reason: string) => {
     const url = new URL(response.url());
-    if (!url.pathname.startsWith('/api/') || ignored.length >= 20) return;
+    if (!url.pathname.startsWith('/api/')) return;
     const page = requestPages.get(response.request());
     ignored.push(
       `${response.request().method()} ${url.pathname} ${response.status()} ${reason}` +
         (page === undefined ? '' : ` (page ${page})`),
     );
+    if (ignored.length > 20) {
+      ignored.shift();
+      dropped++;
+    }
   };
   let resolve!: () => void;
   let reject!: (error: unknown) => void;
@@ -36,7 +44,8 @@ function observeFreshResponse(
   });
   void ready.catch(() => {});
   const onRequest = (request: Request) => {
-    requestPages.set(request, new URL(page.url()).pathname + new URL(page.url()).search);
+    const current = new URL(page.url());
+    requestPages.set(request, current.pathname + current.search);
     if (acceptsRequest(request)) fresh.add(request);
   };
   const onResponse = (response: Response) => {
@@ -63,6 +72,7 @@ function observeFreshResponse(
                 no(
                   Error(
                     'Browser readiness response deadline; observed API responses: ' +
+                      (dropped ? `(${dropped} earlier omitted) ` : '') +
                       (ignored.length ? ignored.join('; ') : 'none'),
                   ),
                 ),
