@@ -17,6 +17,8 @@ import {
   dependencyIdentity,
   lifecycleInputs,
   publishDependencySet,
+  publishSharedCache,
+  restoreSharedCache,
   restoreDependencySet,
   pruneDependencyStore,
 } from '../lib/dependency-store.mjs';
@@ -183,6 +185,56 @@ it('names why the store was not used, including sandboxes that cannot see the ho
     status: 'miss',
     reason: 'identity_not_seeded',
   });
+});
+
+it('bounds shared caches, refuses task sources and never uses or overwrites with a damaged copy', async () => {
+  const f = await fixture();
+  const source = join(f.cwd, '.mitzo-devtools/cache-source');
+  await mkdir(source, { recursive: true });
+  await writeFile(join(source, 'tarball'), 'host');
+  const [older, newer] = ['a', 'b'].map((c) => c.repeat(64));
+  await assert.rejects(
+    publishSharedCache({ store: f.store, kind: 'npm-cache', key: older, source: f.target }),
+    { code: 'untrusted_build' },
+  );
+  await publishSharedCache({ store: f.store, kind: 'npm-cache', key: older, source, now: 1 });
+  const second = await publishSharedCache({
+    store: f.store,
+    kind: 'npm-cache',
+    key: newer,
+    source,
+    now: 2,
+  });
+  assert.deepEqual(second.removed, [older]);
+  const target = join(f.target, '.mitzo-devtools/cache/npm');
+  await mkdir(target, { recursive: true });
+  assert.deepEqual(await restoreSharedCache({ store: f.store, kind: 'npm-cache', target }), {
+    status: 'hit',
+    key: newer,
+  });
+  await writeFile(join(target, 'tarball'), 'session-only');
+  assert.equal(
+    await readFile(join(f.store, 'shared/npm-cache', newer, 'payload/tarball'), 'utf8'),
+    'host',
+  );
+  // A task's own populated cache is never replaced.
+  assert.deepEqual(await restoreSharedCache({ store: f.store, kind: 'npm-cache', target }), {
+    status: 'present',
+  });
+  const empty = join(f.root, 'empty-cache');
+  await mkdir(empty);
+  const stored = join(f.store, 'shared/npm-cache', newer, 'payload/tarball');
+  await chmod(stored, 0o644);
+  await writeFile(stored, 'tampered');
+  assert.deepEqual(await restoreSharedCache({ store: f.store, kind: 'npm-cache', target: empty }), {
+    status: 'invalid',
+    reason: 'integrity_mismatch',
+  });
+  assert.deepEqual(await readdir(empty), []);
+  assert.deepEqual(
+    (await readdir(f.root)).filter((name) => name.startsWith('.shared-')),
+    [],
+  );
 });
 
 it('refuses promotion from session-owned paths and failed verification', async () => {

@@ -14,9 +14,9 @@ import {
   utimes,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { describeDependencyStore, prepareDevelopment } from '../prepare-development.mjs';
-import { publishDependencySet } from '../lib/dependency-store.mjs';
+import { publishDependencySet, publishSharedCache } from '../lib/dependency-store.mjs';
 
 const roots = [];
 afterEach(async () => {
@@ -47,6 +47,7 @@ async function fixture() {
   }
   await source(cwd);
   const calls = [];
+  const seen = [];
   let offline = false;
   let brokenProbe = false;
   async function run(command, args, options) {
@@ -62,6 +63,15 @@ async function fixture() {
       await writeFile(join(toolchain, 'package-lock.json'), '{}');
     }
     if (args[0] === 'ci') {
+      const cache = options.env.npm_config_cache;
+      const headers = join(options.env.npm_config_devdir, 'include/node.h');
+      seen.push({
+        cachedTarball: await readFile(join(cache, 'tarball'), 'utf8').catch(() => null),
+        headers: await readFile(headers, 'utf8').catch(() => null),
+      });
+      await writeFile(join(cache, 'tarball'), 'downloaded');
+      await mkdir(join(options.env.npm_config_devdir, 'include'), { recursive: true });
+      await writeFile(headers, 'node-headers');
       await mkdir(join(options.cwd, 'node_modules'), { recursive: true });
       await writeFile(join(options.cwd, 'node_modules/.package-lock.json'), 'verified-tree');
       brokenProbe = false;
@@ -96,6 +106,7 @@ async function fixture() {
     store,
     source,
     calls,
+    seen,
     options,
     goOffline: () => {
       offline = true;
@@ -185,6 +196,43 @@ it('refreshes the live-use receipt while a task keeps its store dependencies', a
   const reinstalled = await prepareDevelopment({ ...f.options, cwd: target });
   assert.equal(reinstalled.dependencyStore.status, 'rejected');
   await assert.rejects(lstat(receipt), { code: 'ENOENT' });
+});
+
+it('a lockfile miss clones the host toolchain, node-gyp headers and npm cache privately', async () => {
+  const f = await fixture();
+  const host = await prepareDevelopment({ ...f.options, dependencyStore: false });
+  const toolchain = resolve(host.toolchainPath, '../..');
+  const keys = {
+    toolchains: basename(toolchain),
+    'node-gyp': basename(host.environment.nodeGyp),
+    'npm-cache': host.installationIdentity,
+  };
+  const sources = {
+    toolchains: toolchain,
+    'node-gyp': host.environment.nodeGyp,
+    'npm-cache': host.environment.cache,
+  };
+  for (const kind of Object.keys(keys))
+    await publishSharedCache({ store: f.store, kind, key: keys[kind], source: sources[kind] });
+  // No dependency entry was published: this task's lockfile is new.
+  const target = join(f.root, 'session');
+  await f.source(target);
+  f.calls.length = 0;
+  f.seen.length = 0;
+  const result = await prepareDevelopment({ ...f.options, cwd: target });
+  assert.equal(result.dependencyStore.status, 'miss');
+  assert.deepEqual(result.sharedCaches, {
+    toolchains: 'hit',
+    'node-gyp': 'hit',
+    'npm-cache': 'hit',
+  });
+  assert.ok(!f.calls.some(({ args }) => args[0] === 'install'), 'toolchain was downloaded');
+  assert.deepEqual(f.seen, [{ cachedTarball: 'downloaded', headers: 'node-headers' }]);
+  // The task wrote its private clones; the host copies are unchanged.
+  const stored = join(f.store, 'shared/npm-cache', keys['npm-cache'], 'payload/tarball');
+  assert.equal(await readFile(stored, 'utf8'), 'downloaded');
+  await writeFile(join(result.environment.cache, 'tarball'), 'session-only');
+  assert.equal(await readFile(stored, 'utf8'), 'downloaded');
 });
 
 it('describes a store miss or refusal visibly, and stays quiet on a hit', () => {

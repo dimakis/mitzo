@@ -471,6 +471,147 @@ export async function restoreDependencySet({
   return { status: 'miss', reason: 'identity_not_seeded' };
 }
 
+// Per-host copies of caches every task otherwise builds or downloads itself.
+// Tasks receive private copy-on-write clones; they never write these copies.
+export const sharedCacheKinds = ['toolchains', 'node-gyp', 'npm-cache'];
+const sharedRetention = { toolchains: 2, 'node-gyp': 2, 'npm-cache': 1 };
+
+/** Host-only, from a fresh trusted build. An existing key is never replaced
+ * while a task could be cloning it; retention removes superseded keys. */
+export async function publishSharedCache({
+  store = dependencyStoreRoot(),
+  kind,
+  key,
+  source,
+  now = Date.now(),
+}) {
+  if (!sharedCacheKinds.includes(kind) || !keyPattern.test(key ?? ''))
+    throw error('invalid_shared_cache');
+  store = resolve(store);
+  source = await realpath(source);
+  if (!inside(join(store, '.builds'), source)) throw error('untrusted_build');
+  return withWriter(store, async () => {
+    const parent = await ownedDirectory(store, join(store, 'shared', kind));
+    const destination = join(parent, key);
+    if (!(await exists(destination))) {
+      const pending = await mkdtemp(join(store, '.pending-'));
+      let primary;
+      try {
+        await clone(source, join(pending, 'payload'));
+        const rows = await inventory(join(pending, 'payload'));
+        const modes = await originalModes(source, rows);
+        if (!validModes(modes, rows)) throw error('unsupported_mode');
+        const metadata = { schema: 1, kind, key, inventory: rows, modes, createdAt: now };
+        await writeFile(join(pending, 'entry.json'), JSON.stringify(metadata), { flag: 'wx' });
+        await permissions(pending, await inventory(pending), false);
+        await chmod(pending, 0o755);
+        await rename(pending, destination);
+        await chmod(destination, 0o555);
+      } catch (cause) {
+        primary = cause;
+        throw cause;
+      } finally {
+        await cleanupAfter(() => removeOwned(pending), primary);
+      }
+    }
+    // Keep the newest keys of this kind (by publication or re-publication).
+    const ledgerPath = join(parent, 'usage.json');
+    const ledger = (await exists(ledgerPath)) ? JSON.parse(await readFile(ledgerPath, 'utf8')) : {};
+    ledger[key] = now;
+    const keep = Object.entries(ledger)
+      .sort(([a, x], [b, y]) => y - x || b.localeCompare(a))
+      .slice(0, sharedRetention[kind])
+      .map(([name]) => name);
+    const removed = [];
+    for (const name of (await readdir(parent)).filter((name) => keyPattern.test(name))) {
+      if (keep.includes(name)) continue;
+      await removeOwned(join(parent, name));
+      removed.push(name);
+    }
+    const pending = join(parent, `.usage-${randomUUID()}`);
+    await writeFile(pending, JSON.stringify(Object.fromEntries(keep.map((k) => [k, ledger[k]]))), {
+      flag: 'wx',
+    });
+    await rename(pending, ledgerPath);
+    return { kind, key, status: 'published', removed };
+  });
+}
+
+/** Task-side, read-only store access. Clones a verified shared cache into an
+ * empty task directory (or replaces an unverified one when `replace`). A
+ * missing, removed or damaged copy is reported and the task proceeds without. */
+export async function restoreSharedCache({
+  store = dependencyStoreRoot(),
+  kind,
+  key,
+  target,
+  replace = false,
+}) {
+  if (!sharedCacheKinds.includes(kind)) throw error('invalid_shared_cache');
+  const parent = join(store, 'shared', kind);
+  if (!(await exists(parent))) return { status: 'miss' };
+  if ((await lstat(parent)).isSymbolicLink()) throw error('redirected_directory');
+  target = resolve(target);
+  const current = await exists(target);
+  if (current && (!current.isDirectory() || current.isSymbolicLink()))
+    throw error('redirected_directory');
+  if (current && !replace && (await readdir(target)).length) return { status: 'present' };
+  let selected = key;
+  if (selected === undefined) {
+    // Kinds without a task-computable key (npm cache) use the newest copy.
+    let newest = -1;
+    for (const name of (await readdir(parent)).filter((name) => keyPattern.test(name))) {
+      try {
+        const { createdAt } = JSON.parse(await readFile(join(parent, name, 'entry.json'), 'utf8'));
+        if (Number.isFinite(createdAt) && createdAt > newest)
+          [newest, selected] = [createdAt, name];
+      } catch (cause) {
+        if (cause.code !== 'ENOENT' && !(cause instanceof SyntaxError)) throw cause;
+      }
+    }
+  }
+  if (!keyPattern.test(selected ?? '') || !(await exists(join(parent, selected))))
+    return { status: 'miss' };
+  const entry = join(parent, selected);
+  const temporary = await mkdtemp(join(dirname(target), '.shared-'));
+  let primary;
+  let fallback;
+  try {
+    const metadata = JSON.parse(await readFile(join(entry, 'entry.json'), 'utf8'));
+    if (
+      metadata?.schema !== 1 ||
+      metadata.kind !== kind ||
+      metadata.key !== selected ||
+      !Array.isArray(metadata.inventory) ||
+      !validModes(metadata.modes, metadata.inventory)
+    )
+      throw error('invalid_entry');
+    const payload = join(temporary, 'payload');
+    await clone(join(entry, 'payload'), payload);
+    const rows = await inventory(payload);
+    if (JSON.stringify(rows) !== JSON.stringify(metadata.inventory))
+      throw error('integrity_mismatch');
+    await permissions(payload, rows, true, metadata.modes);
+    if (current) await rename(target, join(temporary, 'previous'));
+    await rename(payload, target);
+    return { status: 'hit', key: selected };
+  } catch (cause) {
+    primary = cause;
+    if (
+      ['integrity_mismatch', 'unsafe_link', 'invalid_entry', 'ENOENT'].includes(cause.code) ||
+      cause instanceof SyntaxError
+    )
+      return (fallback = {
+        status: 'invalid',
+        reason: cause.code === 'ENOENT' ? 'entry_removed' : (cause.code ?? 'invalid_entry'),
+      });
+    throw cause;
+  } finally {
+    const cleanupCode = await cleanupAfter(() => removeOwned(temporary), primary);
+    if (fallback && cleanupCode) fallback.cleanupReason = 'cleanup_failed';
+  }
+}
+
 /** Task-side. Keep the advisory receipt fresh while the task still uses the
  * entry's dependencies; drop it once a private install replaced them. */
 export async function recordDependencyUse({ cwd, key, current }) {

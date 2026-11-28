@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
-import { join, relative, resolve } from 'node:path';
+import { basename, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import process from 'node:process';
@@ -10,6 +10,7 @@ import {
   dependencyStoreRoot,
   ownedDirectory,
   publishDependencySet,
+  publishSharedCache,
   pruneDependencyStore,
   managedDependencyConsumers,
 } from './lib/dependency-store.mjs';
@@ -63,21 +64,39 @@ export async function seedDependencyStore({
     await snapshot(cwd, build);
     // Always install into a fresh protected build, never attest a task's mutable
     // receipt/node_modules. The existing setup owns credential/cache isolation.
-    const options = { cwd: build, install: true, dependencyStore: false };
+    // A clean build: it neither restores a store entry nor clones shared caches.
+    const options = { cwd: build, install: true, dependencyStore: false, sharedStore: false };
     const ready = await prepare(options);
     if (!ready.ready || !ready.toolchainPath) throw Error('Host setup did not establish readiness');
+    const toolchain = resolve(ready.toolchainPath, '../..');
     const published = await publishDependencySet({
       store,
       cwd: build,
       runtime: { platform: ready.platform, arch: ready.arch, abi: ready.abi },
-      toolchain: relative(build, resolve(ready.toolchainPath, '../..')),
+      toolchain: relative(build, toolchain),
       verify: () => prepare({ ...options, install: false }),
     });
+    const shared = {};
+    for (const [kind, source, key] of [
+      ['toolchains', toolchain, basename(toolchain)],
+      ['node-gyp', ready.environment.nodeGyp, basename(ready.environment.nodeGyp)],
+      ['npm-cache', ready.environment.cache, ready.installationIdentity],
+    ]) {
+      try {
+        shared[kind] = (await publishSharedCache({ store, kind, key, source })).status;
+      } catch (cause) {
+        // The verified dependency entry stands; an unsupported cache shape
+        // (for example hard links) is reported and that cache stays per task.
+        if (!['hardlinked_artifact', 'special_artifact', 'unsafe_link'].includes(cause.code))
+          throw cause;
+        shared[kind] = `rejected:${cause.code}`;
+      }
+    }
     const removed = await pruneDependencyStore({
       store,
       usageRoots: usageRoots ?? (await managedDependencyConsumers()),
     });
-    result = { ...published, removed };
+    result = { ...published, shared, removed };
   } catch (cause) {
     primary = cause;
   } finally {

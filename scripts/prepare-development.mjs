@@ -14,7 +14,7 @@ import {
   readdir,
   stat,
 } from 'node:fs/promises';
-import { join, resolve, relative, isAbsolute, sep } from 'node:path';
+import { basename, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import process from 'node:process';
@@ -25,6 +25,7 @@ import {
   dependencyStoreRoot,
   recordDependencyUse,
   restoreDependencySet,
+  restoreSharedCache,
 } from './lib/dependency-store.mjs';
 
 const storeAdvice = {
@@ -222,6 +223,7 @@ export async function prepareDevelopment({
   cwd = process.cwd(),
   install = false,
   dependencyStore = dependencyStoreRoot(),
+  sharedStore = dependencyStore,
   run = async (command, args, options) => {
     const result = await execute(command, args, { ...options, encoding: 'utf8' });
     return { stdout: String(result.stdout), stderr: String(result.stderr) };
@@ -236,6 +238,7 @@ export async function prepareDevelopment({
   let temporary;
   let pendingError;
   let storeResult = { status: 'not_requested' };
+  const sharedCaches = {};
   try {
     const available = await freeBytes();
     if (available < 2 * 1024 ** 3)
@@ -353,12 +356,31 @@ export async function prepareDevelopment({
     env.PYTHONPYCACHEPREFIX = await directory(temporary, 'python-cache');
     const bin = join(toolchain, 'node_modules', '.bin');
     const toolchainReceiptPath = join(toolchain, 'receipt.json');
-    const previousToolchain = await readReceipt(toolchainReceiptPath);
-    const previousArtifacts = await toolchainArtifacts(toolchain, bin);
-    const verifiedToolchain =
-      previousArtifacts !== null &&
-      previousToolchain?.toolchainKey === toolchainKey &&
-      previousToolchain?.artifacts === previousArtifacts;
+    let previousToolchain, previousArtifacts, verifiedToolchain;
+    const inspectToolchain = async () => {
+      previousToolchain = await readReceipt(toolchainReceiptPath);
+      previousArtifacts = await toolchainArtifacts(toolchain, bin);
+      verifiedToolchain =
+        previousArtifacts !== null &&
+        previousToolchain?.toolchainKey === toolchainKey &&
+        previousToolchain?.artifacts === previousArtifacts;
+    };
+    await inspectToolchain();
+    if (install && !verifiedToolchain && sharedStore) {
+      // The host's verified toolchain, cloned, instead of a per-task download.
+      // The same receipt check below must still accept the clone.
+      phase = 'shared_cache';
+      effectStatus = 'may_have_changed';
+      const restored = await restoreSharedCache({
+        store: sharedStore,
+        kind: 'toolchains',
+        key: toolchainKey,
+        target: toolchain,
+        replace: true,
+      });
+      sharedCaches.toolchains = restored.status;
+      if (restored.status === 'hit') await inspectToolchain();
+    }
     let npm = 'npm',
       node = process.execPath;
     const local = await access(join(bin, 'node')).then(
@@ -532,6 +554,19 @@ export async function prepareDevelopment({
         throw failure(phase, cause, 'Checkout lifecycle setup failed.', effectStatus);
       }
     }
+    if (install && !reused && sharedStore) {
+      // Native headers and package tarballs from the host's last trusted build,
+      // as private clones: npm still verifies every tarball's lockfile integrity.
+      phase = 'shared_cache';
+      effectStatus = 'may_have_changed';
+      for (const [kind, target, key] of [
+        ['node-gyp', environment.nodeGyp, basename(environment.nodeGyp)],
+        ['npm-cache', environment.cache, undefined],
+      ])
+        sharedCaches[kind] = (
+          await restoreSharedCache({ store: sharedStore, kind, key, target })
+        ).status;
+    }
     if (install && !reused) {
       phase = 'dependencies';
       effectStatus = 'may_have_changed';
@@ -586,6 +621,7 @@ export async function prepareDevelopment({
       installationIdentity,
       reused,
       dependencyStore: storeResult,
+      sharedCaches,
     };
   } catch (cause) {
     pendingError = failure(phase, cause, 'Development setup failed.', effectStatus);
