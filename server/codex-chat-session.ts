@@ -2731,12 +2731,6 @@ async function openCodexChatBound(
   const knowledgeIdentity = { sessionId: options.conversationId, route } as const;
   const hostKnowledgeEnabled =
     !!options.ownedLocal && !options.adviserScope && hasHostKnowledgeStore();
-  // Local Codex turns otherwise leave no trace of why published knowledge is absent.
-  if (options.ownedLocal && !hostKnowledgeEnabled)
-    recordHostKnowledgeSelectionSkipped(
-      options.adviserScope ? 'adviser_scope' : 'store_not_enrolled',
-      { ...knowledgeIdentity, commandId: options.messageId },
-    );
   const runtimeOptions: CodexConversationOptions = {
     ...(selectedTelosRole && options.ownedLocal
       ? {
@@ -2884,13 +2878,21 @@ async function openCodexChatBound(
     systemPrompt: persistentSystemPrompt,
     // Application context is rebuilt at every turn admission, also after compaction.
     // Never retain learning instructions as immutable provider thread instructions.
-    prepareSystemPrompt: async () =>
-      options.adviserScope
+    prepareSystemPrompt: async (_signal: AbortSignal, turn?: { commandId: string }) => {
+      // Every Local Codex turn records why published knowledge is absent; the
+      // enrolled path below replaces this callback and records its own selection.
+      if (options.ownedLocal && !hostKnowledgeEnabled)
+        recordHostKnowledgeSelectionSkipped(
+          options.adviserScope ? 'adviser_scope' : 'store_not_enrolled',
+          { ...knowledgeIdentity, commandId: turn?.commandId },
+        );
+      return options.adviserScope
         ? ''
         : sessionLearningGuidance(
             options.eventStore.getSession(options.conversationId)?.learningPolicy ??
               parseSessionLearningPolicy(),
-          ),
+          );
+    },
     startupSignal: signal,
     prepareAgentContext: ownedHost
       ? async (signal) => {

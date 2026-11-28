@@ -3654,21 +3654,27 @@ it('keeps scoped adviser context isolated when ordinary local discovery and effi
   try {
     mocks.knowledgeLog.info.mockClear();
     query = await openCodexChat({ ...f.opts, adviserScope: scope });
-    expect(mocks.knowledgeLog.info).toHaveBeenCalledExactlyOnceWith(
-      'Local Codex knowledge selection skipped',
-      expect.objectContaining({
-        outcome: 'skipped',
-        reason: 'adviser_scope',
-        sessionId: 'owned-session',
-      }),
-    );
+    // Opening records nothing: each turn's prompt preparation records its own skip.
+    expect(mocks.knowledgeLog.info).not.toHaveBeenCalled();
     const captured = mocks.conversationOptions!;
     expect(captured.tools).toEqual([]);
-    expect(
-      await (captured.prepareSystemPrompt as (signal: AbortSignal) => Promise<string>)(
-        new AbortController().signal,
-      ),
-    ).toBe('');
+    const prepare = captured.prepareSystemPrompt as (
+      signal: AbortSignal,
+      turn?: { commandId: string },
+    ) => Promise<string>;
+    for (const commandId of ['first-turn', 'second-turn']) {
+      expect(await prepare(new AbortController().signal, { commandId })).toBe('');
+      expect(mocks.knowledgeLog.info).toHaveBeenLastCalledWith(
+        'Local Codex knowledge selection skipped',
+        expect.objectContaining({
+          outcome: 'skipped',
+          reason: 'adviser_scope',
+          sessionId: 'owned-session',
+          commandId,
+        }),
+      );
+    }
+    expect(mocks.knowledgeLog.info).toHaveBeenCalledTimes(2);
     expect(captured.onApplicationContextAccepted).toBeUndefined();
     expect(reconcile).not.toHaveBeenCalled();
     expect(captured.disableWebSearch).toBe(true);
