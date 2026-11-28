@@ -214,6 +214,14 @@ it('installs Playwright browsers once per version into a staged shared directory
     },
   });
   assert.equal(failed, 'failed:ECONNRESET');
+  const exited = await installSharedBrowsers({
+    store: f.store,
+    build,
+    run: async () => {
+      throw Object.assign(Error('Command failed'), { code: 1 });
+    },
+  });
+  assert.equal(exited, 'failed:exit_1');
   assert.equal(await readFile(join(shared, 'chromium'), 'utf8'), 'browser');
   assert.deepEqual(
     (await readdir(join(f.store, 'shared'))).filter((name) => name.startsWith('.browsers-')),

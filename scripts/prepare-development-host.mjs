@@ -106,7 +106,10 @@ export async function installSharedBrowsers({
       await rm(home, { recursive: true });
     } catch (cause) {
       // Report a stable code only; installer output can be large or sensitive.
-      return `failed:${/^[A-Za-z_]{1,64}$/.test(cause.code ?? '') ? cause.code : 'install_failed'}`;
+      if (/^[A-Za-z_]{1,64}$/.test(cause.code ?? '')) return `failed:${cause.code}`;
+      if (Number.isInteger(cause.code)) return `failed:exit_${cause.code}`;
+      if (cause.signal) return `failed:signal_${cause.signal}`;
+      return 'failed:install_failed';
     }
     await writeFile(
       join(pending, sharedBrowsersMarker),
