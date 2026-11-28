@@ -318,6 +318,17 @@ window.addEventListener('load', async () => {{
                         cleanup_errors.append("delete: device still present")
                 except Exception as error:
                     cleanup_errors.append(f"delete verification: {type(error).__name__}")
+                if cleanup_errors and evidence is None and not failed:
+                    try:
+                        evidence = capture_failure(
+                            device, bundle_id, preferences, "cleanup",
+                            RuntimeError("; ".join(cleanup_errors)), diagnostics_root, process_id,
+                        )
+                    except Exception as capture_error:
+                        print(
+                            f"Native evidence capture failed: {type(capture_error).__name__}",
+                            file=sys.stderr,
+                        )
             if cleanup_errors:
                 message = "Native fixture cleanup failed: " + "; ".join(cleanup_errors)
                 if evidence is not None:
