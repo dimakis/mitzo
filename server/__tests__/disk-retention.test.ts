@@ -14,7 +14,7 @@ import {
 vi.setConfig({ testTimeout: 20_000 });
 
 const DAY = 86_400_000;
-const policy = resolveRetentionPolicy({});
+const policy = resolveRetentionPolicy({ MITZO_DISK_RETENTION: 'apply' });
 const env = {
   PATH: process.env.PATH ?? '/usr/bin:/bin',
   GIT_CONFIG_GLOBAL: '/dev/null',
@@ -104,15 +104,20 @@ describe('retention plan', () => {
     ).toMatchObject({ action: 'drop-caches', reason: 'retire-refused:git_config_not_allowlisted' });
   });
 
-  it('reads policy overrides and the off and report modes', () => {
-    expect(policy).toMatchObject({ mode: 'apply', cacheIdleDays: 3, retireIdleDays: 14 });
+  it('reports by default, makes apply an explicit opt-in and reads overrides', () => {
+    expect(resolveRetentionPolicy({})).toMatchObject({
+      mode: 'report',
+      cacheIdleDays: 3,
+      retireIdleDays: 14,
+    });
+    expect(policy.mode).toBe('apply');
     expect(
       resolveRetentionPolicy({
         MITZO_DISK_RETENTION: 'report',
         MITZO_RETENTION_CACHE_IDLE_DAYS: '7',
       }),
     ).toMatchObject({ mode: 'report', cacheIdleDays: 7 });
-    expect(resolveRetentionPolicy({ MITZO_DISK_RETENTION: 'bogus' }).mode).toBe('apply');
+    expect(resolveRetentionPolicy({ MITZO_DISK_RETENTION: 'bogus' }).mode).toBe('report');
   });
 });
 

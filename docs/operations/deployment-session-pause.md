@@ -28,6 +28,13 @@ settled or change permanent quarantines. Preserve all retained ledger, maintenan
 startup-marker and ownership evidence. Resolve any existing hold through its
 original owner before choosing a direct restart.
 
+Disk retention ships in `report` mode: a deploy never starts deleting
+workspaces by itself. After reading the first sweep's decisions in
+`GET /api/disk`, the user can opt in with `MITZO_DISK_RETENTION=apply` in the
+runtime `.env` (see [disk retention](disk-retention.md#turning-retention-on)).
+`create-release.sh` keeps the live release and one rollback and prunes older
+releases; `MITZO_RELEASE_RETENTION=off` disables that.
+
 ## Retained pause/continuation protocol
 
 The following protocol remains available for explicitly selected session-control

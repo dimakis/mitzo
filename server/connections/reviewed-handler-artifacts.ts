@@ -267,7 +267,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/features/watch-approval-types.md':
     '08cb59068407842170f497a038fa754524992fca67b55329bae2ffccd6be196c',
   '../../docs/operations/deployment-session-pause.md':
-    '267499ce548c1057bd2904678aa77b4bef838c72693ae347207a1a1bb9460e5d',
+    '631a7cd2702c372005bbb04d4c30fd9677e1bde0800288a19aab1aee7a66ee02',
   '../../docs/operations/drained-maintenance-handoff.md':
     'fc50e5004ebe00ef8c478093a55eadf2df05116ceb8c82d412cbfadfa7540104',
   '../../docs/operations/host-codex-login-refresh.md':

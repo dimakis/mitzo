@@ -52,11 +52,27 @@ chat only reinstalls dependencies (`npm run setup:dev -- --install`).
 Every effect rechecks the owner first. A failed decision keeps the workspace and
 is logged with a stable code and stage.
 
-Settings: `MITZO_DISK_RETENTION=apply|report|off` (default `apply`; `report`
-decides and logs without acting), `MITZO_RETENTION_CACHE_IDLE_DAYS` (3),
+Settings: `MITZO_DISK_RETENTION=report|apply|off`. The shipped default is
+`report`: the sweep decides and logs, and nothing is deleted. Deletion is an
+explicit opt-in (see "Turning retention on" below). Other settings:
+`MITZO_RETENTION_CACHE_IDLE_DAYS` (3),
 `MITZO_RETENTION_RETIRE_IDLE_DAYS` (14), `MITZO_RETENTION_SNAPSHOT_DAYS` (180),
 `MITZO_RETENTION_ARCHIVE_PRUNE_DAYS` (7). Retention is off when repository
 maintenance is disabled for development isolation.
+
+### Turning retention on
+
+1. Deploy with the default (`report`). About 10 minutes after startup, the first
+   sweep runs.
+2. Read `GET /api/disk`. Its `retention.decisions` lists every workspace with its
+   action (`keep`, `drop-caches`, `retire`, `prune`), reason and outcome
+   `reported`. The Grafana "Disk retention decisions" panel shows the same lines.
+3. If the decisions are right, set `MITZO_DISK_RETENTION=apply` in the runtime
+   `.env` and restart the server (or deploy). The next sweep acts.
+4. To stop acting, set it back to `report`, or to `off` to stop sweeping.
+
+Release pruning is separate and on by default: releases hold no user state.
+`MITZO_RELEASE_RETENTION=off` disables it.
 
 ## Retirement as a Git snapshot
 

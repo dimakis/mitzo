@@ -17,7 +17,7 @@ const ACTIVITY_SCAN_LIMIT = 50_000;
 const CACHE_SCAN_DEPTH = 8;
 
 export interface RetentionPolicy {
-  /** apply: act; report: decide and log only; off: do not sweep. */
+  /** apply: act (explicit opt-in); report (default): decide and log only; off: do not sweep. */
   mode: 'apply' | 'report' | 'off';
   cacheIdleDays: number;
   retireIdleDays: number;
@@ -34,7 +34,7 @@ export function resolveRetentionPolicy(
   };
   const mode = env.MITZO_DISK_RETENTION;
   return {
-    mode: mode === 'report' || mode === 'off' ? mode : 'apply',
+    mode: mode === 'apply' || mode === 'off' ? mode : 'report',
     cacheIdleDays: days('MITZO_RETENTION_CACHE_IDLE_DAYS', 3),
     retireIdleDays: days('MITZO_RETENTION_RETIRE_IDLE_DAYS', 14),
     snapshotRetentionDays: days('MITZO_RETENTION_SNAPSHOT_DAYS', 180),
