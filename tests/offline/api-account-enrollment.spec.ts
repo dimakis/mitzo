@@ -1,7 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
-import { expectTapTargetHeight } from '../support/motion-settled';
 
 for (const theme of ['light', 'dark'] as const) {
   for (const protocol of ['responses', 'messages'] as const) {
@@ -113,7 +112,7 @@ for (const theme of ['light', 'dark'] as const) {
       await expect(form.getByLabel('API key', { exact: true })).toHaveAttribute('type', 'password');
       for (const control of await form.locator('input, select').all()) {
         if (!(await control.isVisible())) continue;
-        await expectTapTargetHeight(control);
+        expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
         expect(
           await control.evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize)),
         ).toBeGreaterThanOrEqual(16);

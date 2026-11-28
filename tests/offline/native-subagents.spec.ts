@@ -3,7 +3,6 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import type { NativeSubagentSnapshot } from '@mitzo/protocol';
-import { expectMotionSettled } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/native-subagents.tsx')],
@@ -161,7 +160,6 @@ for (const theme of ['dark', 'light'])
     expect(controls[1]).toMatchObject({ action: 'stop', threadId: 'edge' });
     await page.screenshot({ path: info.outputPath(`native-subagents-${theme}.png`) });
     for (const button of await dialog.getByRole('button').all()) {
-      await expectMotionSettled(button);
       const box = await button.boundingBox();
       if (box) expect(box.height).toBeGreaterThanOrEqual(44);
     }

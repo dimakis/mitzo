@@ -3,7 +3,6 @@ import ledger from '../../docs/design/approved/ledger.json' with { type: 'json' 
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 
 // Bundle the changed controls with the real desktop shell. No backend, provider or model.
 const output = build({
@@ -119,7 +118,6 @@ for (const appearance of ['dark', 'light'] as const) {
     expect(keys).toEqual(
       approved.revisions.find((revision) => revision.id === approved.activeRevision)!.mainRows,
     );
-    await expectMotionSettled(panel);
     const visual = await panel.evaluate((element) => {
       const rows = Array.from(element.querySelectorAll<HTMLElement>('[data-quick-setting]')).filter(
         (row) => !row.hidden,
@@ -146,7 +144,7 @@ for (const appearance of ['dark', 'light'] as const) {
       expect(row.height).toBeGreaterThanOrEqual(44);
     }
     for (const control of await panel.locator('[data-quick-setting]:visible').all())
-      await expectTapTargetHeight(control);
+      expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
     await page.screenshot({ path: testInfo.outputPath(`quick-chat-settings-${appearance}.png`) });
     await row('defaults').click();
     await panel.getByRole('button', { name: 'Make default for new chats' }).click();

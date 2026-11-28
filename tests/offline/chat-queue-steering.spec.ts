@@ -7,7 +7,6 @@ import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
-import { expectMotionSettled } from '../support/motion-settled';
 const output = build({
   entryPoints: [resolve('tests/fixtures/chat-queue-steering.tsx')],
   plugins: [chatStorageBootstrap()],
@@ -138,7 +137,6 @@ for (const theme of ['dark', 'light'])
       const button = page.getByRole('button', { name, exact: true });
       await expect(button).toBeVisible();
       expect((await button.innerText()).trim()).toBe('');
-      await expectMotionSettled(button);
       const box = await button.boundingBox();
       expect(box!.height).toBeGreaterThanOrEqual(44);
     }

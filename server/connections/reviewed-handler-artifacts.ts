@@ -165,7 +165,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/fixtures/composer-responsive.tsx':
     'f11043b10b6685e3b4b1c34a4f8ab3721668e9f6ec6cd29badddacea5190c11e',
   '../../tests/offline/composer-responsive.spec.ts':
-    'e14c90b306f1cb080fecf2015a3322924b9d6cc8b1279006f98b774b0e042c2c',
+    '8f2ad5edefa5173b3bde0000e5508eda9aa06f8042680fc6f3bedcf6a7b89ec8',
   '../__tests__/logger.test.ts': '85d7949fc6644fe3bb65071e258fad21251623bd6e2c791eaa647f14d8703252',
   '../__tests__/observability-config.test.ts':
     'fa39ed82f927a0900ee382a24612c2c24a911c844d95163fc4dfa43a821a3e2c',
@@ -2421,7 +2421,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/anthropic-account-enrollment.spec.ts':
     'ec4081892806b3432cacae45098d1ba0fd34b499905c4127a10683cb3781d67b',
   '../../tests/offline/api-account-enrollment.spec.ts':
-    '37fb20d06c7314224c09fc4286cc0a340bb272f90cb2a5ece0881b2f90425265',
+    '9a7ba17821fd533d6bcaddda712a9a85725da651c966f66f61d947910b19594f',
   '../../tests/offline/approved-chat.spec.ts':
     '865702136c41dc652266522891bb9ca0a71c99548e18d99c25220be17ed285d9',
   '../../tests/offline/briefing-owned-launch.spec.ts':
@@ -2435,11 +2435,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/chat-model-settings.spec.ts':
     'd1a199def861983d7917fb348117ee7fbc5cf0cb84667f972b912c34b1446209',
   '../../tests/offline/chat-queue-steering.spec.ts':
-    'a7b2d3f402174b4b128e5396370c81e20028456da0ec5007524a290b7153231a',
+    '66288dbc3bf6d48ef18257e6367516f5729d0c4ae38f3bc16255ca2475904a82',
   '../../tests/offline/chat-runtime-tools.spec.ts':
     '79e59c9fde6aeb2f39be147999eb9185f4a182fce2e2faaaf42f670d2918da33',
   '../../tests/offline/chat-settings-surface.spec.ts':
-    'f22463e3cc45b36c800c512a9c6124b96ccb267b69c8c693d5168925d0714349',
+    '723801bf293794ea06ca3cff7a5fe9287bfc69e75982102464d269c4c0396d08',
   '../../tests/offline/chat-status-freshness.spec.ts':
     '7a5572da530b785993e34d4d3ac2dd7903277006f865d588d98d6165869acf3a',
   '../../tests/offline/claude-account-connect.spec.ts':
@@ -2467,7 +2467,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/native-subagent-visibility.spec.ts':
     '2799dcc59128faf458bff10913d1b6f4f0b77392b2b652565ed6e473a1d79e33',
   '../../tests/offline/native-subagents.spec.ts':
-    '568065836c1927c961478134c8b750abe20633635c109be8b8818b78570368dc',
+    '32359e1c7a446c2792ca45331d3bc488cf270378ad95ca269e12901e89ad256f',
   '../../tests/offline/ordinary-collaboration-status.spec.ts':
     'c64e2c1735821b922226c9dc0199e9dbc5998e846d13fc87ea3b56319e1ad3af',
   '../../tests/offline/pdf-import.spec.ts':
@@ -2491,7 +2491,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/session-launch.spec.ts':
     '7c177f34c677c09c9c2b8e6327687dbff8e9ab6f1663024ed15d54a6ceb55d06',
   '../../tests/offline/session-library.spec.ts':
-    'af404644569447386e22f0d3dae667a39e945c68563d031452370aef0ecfd159',
+    '4ecdc4ffa1e62dd21d7ef4f061e21c2776709ccb770e0fbd48b6cb9168856ff5',
   '../../tests/offline/session-timers.spec.ts':
     '8d4893464d480106a6938ca298e376766a3058c6862669363da6492ef0403752',
   '../../tests/offline/steering-failure-reference.spec.ts':

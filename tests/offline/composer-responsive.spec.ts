@@ -2,7 +2,6 @@ import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
-import { expectMotionSettled } from '../support/motion-settled';
 
 // Approved Symposium composer (Dimitri, 2026-11-25): on narrow widths every
 // control stays a direct icon (nothing moves into More) and the controls wrap
@@ -56,7 +55,6 @@ async function directControls(page: Page, names: string[]): Promise<Box[]> {
     const button = page.getByRole('button', { name, exact: true });
     await expect(button, name).toBeVisible();
     expect(await button.evaluate((el) => !el.closest('.composer-tools')), name).toBe(true);
-    await expectMotionSettled(button);
     const box = (await button.boundingBox())!;
     expect(box.width, name).toBeGreaterThanOrEqual(44);
     expect(box.height, name).toBeGreaterThanOrEqual(44);

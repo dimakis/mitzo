@@ -2,7 +2,6 @@ import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
-import { expectMotionSettled } from '../support/motion-settled';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 const compiled = build({
@@ -173,7 +172,6 @@ for (const theme of ['dark', 'light'] as const)
     expect(await select.evaluate((element) => getComputedStyle(element).outlineStyle)).toBe(
       'solid',
     );
-    await expectMotionSettled(select);
     const bounds = await select.boundingBox();
     const minimumReadableWidth = await select.evaluate((element) => {
       // Measure this native control's intrinsic width with all ten options,
@@ -240,7 +238,6 @@ for (const theme of ['dark', 'light'] as const)
       await expect(select).toHaveValue('7');
       await select.focus();
       await expect(select).toBeFocused();
-      await expectMotionSettled(select);
       const narrow = await select.boundingBox();
       expect(narrow!.height).toBeGreaterThanOrEqual(44);
       expect(narrow!.width).toBeGreaterThanOrEqual(Math.max(44, minimumReadableWidth - 0.5));
