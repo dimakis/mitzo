@@ -2215,9 +2215,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/integration/telos-s9/integrated-candidate/joined-repository-source.ts':
     'fb972ba40c5f0cc6f580066007148cd7a2abe692c43864a020b825e0f2dc506f',
   '../../tests/integration/telos-s9/integrated-candidate/joined-role-setup-ready.test.ts':
-    '3ab82b4078860c4d280dc4ce6ccec5dc95a44948bce1718ab32387b751405c3d',
+    '32a97b185fc442101a9e6c07135171c1eb1aa1ec659520d815b584291d2779d7',
   '../../tests/integration/telos-s9/integrated-candidate/joined-role-setup-ready.ts':
-    '2c4de3f897f7eea77aff0e4f686ac6c78b532a43bb6a027f3abd9b508f14e02c',
+    'a3f765e5b1f1fdb2bc7b90a46974f02fdc8dc94dacfe9c48ff2f88217b3ca8d3',
   '../../tests/integration/telos-s9/integrated-candidate/joined-shards.mjs':
     '9d18bdf9b55095a3253ef095a6501bda98ba40431686c5fe9b91eb0c9b16b240',
   '../../tests/integration/telos-s9/integrated-candidate/legacy-backup-child-app.mjs':

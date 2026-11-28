@@ -298,6 +298,27 @@ it.each(['status', 'finished', 'schema', 'item', 'conversation', 'destination', 
     expect(f.events.listenerCount('response')).toBe(0);
   },
 );
+it('names ignored responses and the page that issued them when chooser readiness misses its deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const url = origin + '/api/telos/work/items/studio';
+    const work = actToItemChatChooser(f.page, chooserTarget, async () => {
+      Object.assign(f.page, { url: () => origin + '/chat/worker-chat?tab=1' });
+      const departing = f.request(undefined, url, 'GET');
+      f.start(departing);
+      f.respond(departing, { body: linkedWork() });
+    });
+    const refused = expect(work).rejects.toThrow(
+      'Browser readiness response deadline; observed API responses: ' +
+        'GET /api/telos/work/items/studio 200 not-destination (page /chat/worker-chat?tab=1)',
+    );
+    await vi.advanceTimersByTimeAsync(10000);
+    await refused;
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it('ignores old requests, foreign origin/item/role and non-POST responses before the fresh clicked review', async () => {
   const f = fixture();
   const old = f.request();
