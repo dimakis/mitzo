@@ -153,9 +153,8 @@ fi
 echo "Released $SOURCE_COMMIT from $REMOTE_REF to $RELEASE_DIR"
 
 # Release retention: keep the live release and one rollback, prune older ones.
+# MITZO_RELEASE_RETENTION=off in this shell or in the runtime .env disables it.
 # Failure is reported and never fails an otherwise successful release.
-if [ "${MITZO_RELEASE_RETENTION:-on}" != "off" ]; then
-  node "$RELEASE_DIR/scripts/prune-releases.mjs" --root "$RELEASE_ROOT" --live "$RELEASE_DIR" \
-    ${PREVIOUS_RELEASE:+--previous "$PREVIOUS_RELEASE"} ||
-    echo "Warning: release retention failed; older releases were kept" >&2
-fi
+node "$RELEASE_DIR/scripts/prune-releases.mjs" --root "$RELEASE_ROOT" --live "$RELEASE_DIR" \
+  --env-file "$RUNTIME_ROOT/.env" ${PREVIOUS_RELEASE:+--previous "$PREVIOUS_RELEASE"} ||
+  echo "Warning: release retention failed; older releases were kept" >&2

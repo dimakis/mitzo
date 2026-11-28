@@ -343,7 +343,6 @@ export function createWorktree(
 ): string {
   const prefix = opts?.prefix ?? '.claude';
   const dir = opts?.dir ?? join(baseRepo, prefix, 'worktrees');
-  assertDiskSpaceForAllocation('workspace', dir);
   mkdirSync(dir, { recursive: true });
 
   const worktreePath = join(dir, sessionId);
@@ -367,6 +366,8 @@ export function createWorktree(
     return worktreePath;
   }
 
+  // Only a new checkout allocates disk; reattaching above must stay possible.
+  assertDiskSpaceForAllocation('workspace', dir);
   const startPoint = opts?.startPoint ?? fetchWorktreeBaseSync(baseRepo);
   try {
     execFileSync(
@@ -411,7 +412,6 @@ export async function createWorktreeAsync(
         execFileAsync('git', args, { timeout: WORKTREE_GIT_TIMEOUT_MS, signal: opts?.abortSignal });
   const prefix = opts?.prefix ?? '.claude';
   const dir = opts?.dir ?? join(baseRepo, prefix, 'worktrees');
-  assertDiskSpaceForAllocation('workspace', dir);
   if (safeGit) {
     opts?.abortSignal?.throwIfAborted();
     await opts?.safeLocalBeforeEffect?.();
@@ -447,6 +447,8 @@ export async function createWorktreeAsync(
   if (safeGit && opts?.safeLocalRequireExisting)
     throw Error('Completed worktree is missing; preserve its original completion history');
 
+  // Only a new checkout allocates disk; reattaching above must stay possible.
+  assertDiskSpaceForAllocation('workspace', dir);
   const startPoint = opts?.startPoint ?? (await fetchWorktreeBase(baseRepo, opts?.abortSignal));
   const checkout = safeGit ? ['--no-checkout'] : [];
   if (safeGit && opts?.safeLocalRequireNew) {

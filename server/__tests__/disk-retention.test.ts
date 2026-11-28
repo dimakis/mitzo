@@ -256,6 +256,40 @@ describe('retention sweep', () => {
     expect(retire).toHaveBeenCalledOnce();
   });
 
+  it('drops only caches git ignores, never tracked lookalikes or unproven directories', async () => {
+    const f = await fixture();
+    const path = await f.workspace('lookalike', 5);
+    await mkdir(join(path, 'coverage'));
+    await writeFile(join(path, 'coverage', 'source.txt'), 'tracked content\n');
+    git(path, 'add', 'coverage');
+    git(path, 'commit', '-qm', 'tracked coverage directory');
+    await mkdir(join(path, '.mitzo-devtools', 'cache'), { recursive: true });
+    await writeFile(join(path, '.mitzo-devtools', 'cache', 'blob'), 'tool cache');
+    const plain = join(root!, 'worktrees', 'not-git');
+    await mkdir(join(plain, 'node_modules'), { recursive: true });
+    await writeFile(join(plain, 'node_modules', 'file.js'), 'unknown provenance');
+    await age(path, 5);
+    await age(plain, 5);
+    const target = (directory: string): RetentionTarget => ({
+      directory,
+      bucket: 'worktrees',
+      owner: 'stopped',
+      ownerReason: 'ended',
+      closed: false,
+      retirement: 'direct',
+    });
+    await runRetentionSweep({
+      targets: [target(path), target(plain)],
+      policy,
+      snapshotRoot: f.snapshots,
+      assertStillEligible: async () => {},
+    });
+    expect(await exists(join(path, 'node_modules'))).toBe(false);
+    expect(await exists(join(path, '.mitzo-devtools', 'cache'))).toBe(false);
+    expect(await exists(join(path, 'coverage', 'source.txt'))).toBe(true);
+    expect(await exists(join(plain, 'node_modules', 'file.js'))).toBe(true);
+  });
+
   it('reports without changing anything in report mode', async () => {
     const f = await fixture();
     const idle = await f.workspace('idle', 30);

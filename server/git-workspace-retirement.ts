@@ -74,6 +74,21 @@ const ALLOWED_CONFIG = [
   /^diff\.(algorithm|renames|colormoved|mnemonicprefix|noprefix|renamelimit|submodule)$/,
 ];
 
+/** The subset of `paths` (relative to `repository`) that Git ignores. Tracked
+ * paths are never reported, even when an ignore pattern matches them. */
+export async function gitIgnoredDirectories(
+  repository: string,
+  paths: readonly string[],
+): Promise<string[]> {
+  if (!paths.length) return [];
+  const { stdout } = await git(repository, ['check-ignore', '--stdin', '-z'], {
+    input: paths.join('\0') + '\0',
+    allowExit: [1],
+  });
+  const ignored = new Set(stdout.split('\0').filter(Boolean));
+  return paths.filter((path) => ignored.has(path));
+}
+
 export function isPublishedRemoteUrl(url: string): boolean {
   return /^(https?|ssh|git):\/\/[^/]/i.test(url) || /^[\w.-]+@[\w.-]+:[^/]/.test(url);
 }
@@ -236,6 +251,7 @@ export interface GitWorkspaceInspection {
   bundleRefs: string[];
   publishedOids: string[];
   unpushedCommits: number;
+  /** HEAD is on a published default branch and nothing local would be lost. */
   merged: boolean;
   dirty: boolean;
   nestedPaths: string[];
@@ -363,13 +379,22 @@ export async function inspectGitWorkspace(
   const published = Object.entries(remotes)
     .filter(([, url]) => isPublishedRemoteUrl(url))
     .map(([name]) => name);
-  const publishedOids = [
-    ...new Set(
-      Object.entries(refs)
-        .filter(([name]) => published.some((remote) => name.startsWith(`refs/remotes/${remote}/`)))
-        .map(([, oid]) => oid),
-    ),
-  ];
+  // Only a published remote's default branch counts as durable: feature branches
+  // are deleted after squash merges or force-pushed, and remote-tracking refs can
+  // be stale. Commits not on a default branch are always bundled.
+  const defaultBranches: string[] = [];
+  for (const remote of published) {
+    const symbolic = (
+      await git(directory, ['symbolic-ref', '-q', `refs/remotes/${remote}/HEAD`], {
+        allowExit: [1],
+      })
+    ).stdout.trim();
+    const found = [symbolic, `refs/remotes/${remote}/main`, `refs/remotes/${remote}/master`].find(
+      (ref) => ref && refs[ref],
+    );
+    if (found) defaultBranches.push(found);
+  }
+  const publishedOids = [...new Set(defaultBranches.map((ref) => refs[ref]))];
   const bundleRefs =
     kind === 'linked'
       ? head
@@ -391,30 +416,16 @@ export async function inspectGitWorkspace(
       )
     : 0;
 
-  let merged = false;
+  let headOnDefaultBranch = false;
   if (head)
-    for (const remote of published) {
-      const candidates = [
-        (
-          await git(directory, ['symbolic-ref', '-q', `refs/remotes/${remote}/HEAD`], {
-            allowExit: [1],
-          })
-        ).stdout.trim(),
-        `refs/remotes/${remote}/main`,
-        `refs/remotes/${remote}/master`,
-      ].filter((ref) => ref && refs[ref]);
+    for (const ref of defaultBranches)
       if (
-        candidates.length &&
-        (
-          await git(directory, ['merge-base', '--is-ancestor', 'HEAD', candidates[0]], {
-            allowExit: [1],
-          })
-        ).code === 0
+        (await git(directory, ['merge-base', '--is-ancestor', 'HEAD', ref], { allowExit: [1] }))
+          .code === 0
       ) {
-        merged = true;
+        headOnDefaultBranch = true;
         break;
       }
-    }
 
   const status = (
     await git(directory, [
@@ -510,13 +521,21 @@ export async function inspectGitWorkspace(
     nested.push(inspection);
   }
   const nestedRefusal = nested.find((inspection) => inspection.refusal);
+  const cleanAndPushed =
+    !dirty &&
+    unpushedCommits === 0 &&
+    ignoredFiles.length === 0 &&
+    nested.every((child) => child.cleanAndPushed);
+  // Only refs this workspace owns: a linked worktree shares the common
+  // repository's refs, which other sessions and fetches update constantly.
+  const owned = new Set([...bundleRefs, ...(branch ? [`refs/heads/${branch}`] : [])]);
   const fingerprint = createHash('sha256')
     .update(
       JSON.stringify({
         head,
         branch,
         status,
-        refs,
+        refs: Object.fromEntries(Object.entries(refs).filter(([name]) => owned.has(name))),
         files: fingerprintFiles.sort(),
         nested: nested.map((inspection) => inspection.fingerprint),
       }),
@@ -535,7 +554,7 @@ export async function inspectGitWorkspace(
     bundleRefs,
     publishedOids,
     unpushedCommits,
-    merged,
+    merged: headOnDefaultBranch && cleanAndPushed,
     dirty,
     nestedPaths,
     cachePaths,
@@ -543,11 +562,7 @@ export async function inspectGitWorkspace(
     ignoredBytes,
     nested,
     fingerprint,
-    cleanAndPushed:
-      !dirty &&
-      unpushedCommits === 0 &&
-      ignoredFiles.length === 0 &&
-      nested.every((child) => child.cleanAndPushed),
+    cleanAndPushed,
   };
   if (nestedRefusal?.refusal)
     inspection.refusal = {
@@ -752,7 +767,13 @@ function run(command: string, args: string[]): Promise<string> {
     execFile(
       command,
       args,
-      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS },
+      {
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        // A restore clone may reach the network: never prompt, and allow it time.
+        timeout: command === 'git' ? 10 * GIT_TIMEOUT_MS : GIT_TIMEOUT_MS,
+        env: command === 'git' ? gitEnv() : process.env,
+      },
       (error, stdout, stderr) =>
         error
           ? fail(
@@ -883,6 +904,17 @@ export async function restoreGitWorkspaceSnapshot(
     const source = (origin && options.sources?.[origin]) ?? options.source ?? (origin || undefined);
     if (source) await run('git', ['clone', '-q', '--no-checkout', source, destination]);
     else await run('git', ['init', '-q', destination]);
+    // A local source may predate the bundle's base on the default branch; only
+    // then fetch the published origin.
+    if (
+      bundle &&
+      origin &&
+      source !== origin &&
+      isPublishedRemoteUrl(origin) &&
+      (await git(destination, ['bundle', 'verify', '-q', bundle], { allowExit: [1, 128] })).code !==
+        0
+    )
+      await git(destination, ['fetch', '-q', origin, '+refs/heads/*:refs/remotes/origin/*']);
     if (bundle) {
       const heads = (await git(destination, ['bundle', 'list-heads', bundle])).stdout
         .split('\n')
@@ -901,13 +933,15 @@ export async function restoreGitWorkspaceSnapshot(
           .code === 0;
       if (present) await git(destination, ['update-ref', ref, oid]);
     }
-    for (const [name, url] of Object.entries(value.remotes)) {
-      const known = (await git(destination, ['remote'])).stdout.split('\n').includes(name);
+    // Recreate exactly the original remotes; a local clone source is not one.
+    const present = (await git(destination, ['remote'])).stdout.split('\n').filter(Boolean);
+    for (const name of present)
+      if (!(name in value.remotes)) await git(destination, ['remote', 'remove', name]);
+    for (const [name, url] of Object.entries(value.remotes))
       await git(
         destination,
-        known ? ['remote', 'set-url', name, url] : ['remote', 'add', name, url],
+        present.includes(name) ? ['remote', 'set-url', name, url] : ['remote', 'add', name, url],
       );
-    }
     if (value.branch) await git(destination, ['checkout', '-q', value.branch]);
     else if (value.head) await git(destination, ['checkout', '-q', '--detach', value.head]);
   }

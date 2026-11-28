@@ -2,7 +2,7 @@ import { lstat, mkdir, mkdtemp, realpath, rm, utimes, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { pruneReleases } from '../prune-releases.mjs';
+import { pruneReleases, releaseRetentionDisabled } from '../prune-releases.mjs';
 
 let root: string | undefined;
 afterEach(async () => {
@@ -59,6 +59,19 @@ it('picks the newest other release as rollback when none is named and never prun
   expect(result.reasons['main-00000000000a']).toBe('in-use');
   expect(result.reasons['main-00000000000b']).toBe('rollback');
   expect(result.pruned).toEqual([]);
+});
+
+it('honours MITZO_RELEASE_RETENTION=off from the process or the runtime .env', async () => {
+  const dir = await releases(['main-000000000021']);
+  const envFile = join(dir, 'runtime.env');
+  await writeFile(envFile, 'OTHER=1\nMITZO_RELEASE_RETENTION="off"\n');
+  expect(await releaseRetentionDisabled({ envFile, env: {} })).toBe(true);
+  expect(await releaseRetentionDisabled({ env: { MITZO_RELEASE_RETENTION: 'off' } })).toBe(true);
+  await writeFile(envFile, 'MITZO_RELEASE_RETENTION=on\n');
+  expect(await releaseRetentionDisabled({ envFile, env: {} })).toBe(false);
+  expect(await releaseRetentionDisabled({ envFile: join(dir, 'missing.env'), env: {} })).toBe(
+    false,
+  );
 });
 
 it('reports without deleting in dry-run mode and refuses a live release outside the root', async () => {

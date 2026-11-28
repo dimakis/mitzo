@@ -1977,7 +1977,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/ci-unit-shards.mjs':
     '258e043afa0e4bc105387a928982620f4a1c1c66e2e190e3c9430b0702a48720',
   '../../scripts/create-release.sh':
-    'bcc957a8f6d8ff90687ff7d71d2fa6ca48004917d5d713c5c5d6f87e19b04f1c',
+    '113d47d923748a0ce9f0be48749b606f0413ed9ea4c2e54eca121ccabd80a7ae',
   '../../scripts/deploy.sh': 'da5b4ebae36cc6a35dd6a70a09f522469dc3841195a8e483ffcffda4492c2992',
   '../../scripts/deployment-maintenance-bootstrap.mjs':
     '9f6f6034dd5effc7cddee9f8243d410e54cf6269c87884ee235ffaa09893c869',
@@ -2574,7 +2574,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'f2bdc506c50dc9e213d4592f954948b7ecdd0a21ef4f0f2373a95f6eb17adbda',
   '../../vendor/security/zod3-collection-bounds.patch':
     '78e0b2a64f711e04185ec0eb0f32c0d8df7e71ab2cf0ccaf658414cceb171c56',
-  '../../vitest.config.ts': '699431252067bfb2918bb97baf3ef2accd06c59de426e7508e8f5b8d3c2cf034',
+  '../../vitest.config.ts': 'cb0693ef01dac2e55296b3217a3d13a84afb758762ca18cedc1641e1581b91ae',
   '../__tests__/account-profiles.test.ts':
     '928d83e3b74b36af4b5c1be852f6b97dbe56a125c1656bcda8b120d057acf614',
   '../__tests__/adviser-harness-composition.test.ts':
@@ -4298,7 +4298,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../local-repository-worktree.ts':
     '71bf9e4865487db36a5980a746a0224030119602197c62c05352aa57a928e24d',
   '../local-session-removal.ts': '2b7fdd4cc61b0c8cc32c6daf545d30a0b88eac3b3e6b32d1faf97e693ab30842',
-  '../logger-transport.ts': '21284c3143116634e57ec29deae5e41fbe3d0fb54bfabd903819747b80d44189',
+  '../logger-transport.ts': 'd3426f25dcea07651adb728b40e1b2f900cb6c2e4138939572386ccb0534a020',
   '../logger.ts': 'ac5221a86dac252f3e69d2d489f4696155975ec6a5f1f4c22786254fd4bae24f',
   '../mcp-config.ts': '6b7edecfee8c64bdd230338dc88f5ddd99e901098673d65bdb8e22ab6978171b',
   '../mcp-launch-environment.ts':
@@ -4609,7 +4609,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '07274f9b713cc0928a84a5a980e3951be436d58a1e57a1624195eca4ddac7189',
   '../repository-workspace-runtime.ts':
     'd38dda8f3f2b47d585169fa65639247328624d84254432d0aba7db95f470e2a9',
-  '../repository-workspaces.ts': 'a439058a4d48d8722980a774c3d0dcdb1010b9f8a37d02529545ac9b2154c6ef',
+  '../repository-workspaces.ts': '82bf0a7bcc369a36dd840f366f94a110d51ecf22dc62652637d24dd76541621c',
   '../request-performance.ts': '1471c42f5ced30faf6e7390f07041bffedcfc103262844e0ecb16a3523572e8d',
   '../request-web-access.ts': 'fd0def0ad03444c4c273b0c1cfcf3192bd226289258d7ac4d6c09fd2060497be',
   '../research-instructions.ts': '43b6b28df80b4b1e306619c7089c5e3e1326cfc97253f810a1732ce67bf9c082',
@@ -5081,7 +5081,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'eb377ad70361797cb34de00c1974952b76cd81041da7668631b138cf5d44473f',
   '../workspace-runtime-private-paths.ts':
     '410c17be4af2845dd2f6a8fad8da345d20df29bd4bb981ee588e6e062f81185d',
-  '../worktree.ts': '28313202338c1e2e68b3bcce2480d6c0392a9b736d0945cfb380e68f3b544dff',
+  '../worktree.ts': '4a3f621fdfe2b5c4d44a2199d80dc21ba2b671c30f3de679de1ba35b7b8e16da',
   '../ws-handler-v2.ts': 'aaba841636efed833ce43840180b1bb76bb8d9b47ca62422a6bad61907058769',
   'capabilities/approval.ts': '23f8d2d336c01d4680c322b105f1125bc66cc4ac5c7b2a910afcba5d31f48508',
   'capabilities/github-publish-pr-transport.ts':

@@ -15,3 +15,7 @@ export interface PruneReleasesResult {
 export function pruneReleases(input: PruneReleasesInput): Promise<PruneReleasesResult>;
 export function processWorkingDirectories(): Promise<Set<string>>;
 export function launchAgentReferences(root: string, agents?: string): Promise<Set<string>>;
+export function releaseRetentionDisabled(input?: {
+  envFile?: string;
+  env?: Record<string, string | undefined>;
+}): Promise<boolean>;

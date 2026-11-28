@@ -233,6 +233,43 @@ describe('operational logging transport reopen', () => {
     }
   });
 
+  it('keeps backing off while each reopened worker fails asynchronously', () => {
+    const { created, factory, dest, advance } = reopenable();
+    const enospc = () => Object.assign(new Error('full'), { code: 'ENOSPC' });
+    created[0].emit('error', enospc());
+    advance(1_000);
+    dest.write('{"n":1}\n');
+    expect(factory).toHaveBeenCalledTimes(2);
+    // Like a pino worker: the factory returned, then the write failed later.
+    created[1].emit('error', enospc());
+    advance(1_000);
+    dest.write('{"n":2}\n');
+    expect(factory).toHaveBeenCalledTimes(2);
+    advance(1_000);
+    dest.write('{"n":3}\n');
+    expect(factory).toHaveBeenCalledTimes(3);
+    created[2].emit('error', enospc());
+    advance(2_000);
+    dest.write('{"n":4}\n');
+    expect(factory).toHaveBeenCalledTimes(3);
+    advance(2_000);
+    dest.write('{"n":5}\n');
+    expect(factory).toHaveBeenCalledTimes(4);
+  });
+
+  it('resets the backoff once a reopened worker stays healthy', () => {
+    const { created, factory, dest, advance } = reopenable();
+    created[0].emit('error', new Error('first'));
+    advance(1_000);
+    dest.write('{"n":1}\n');
+    advance(1_000);
+    dest.write('{"n":2}\n');
+    created[1].emit('error', new Error('later, unrelated'));
+    advance(1_000);
+    dest.write('{"n":3}\n');
+    expect(factory).toHaveBeenCalledTimes(3);
+  });
+
   it('fails over again when a reopened transport errors and ignores stale transport errors', () => {
     const { created, factory, fallback, dest, advance } = reopenable();
     created[0].emit('error', new Error('first'));

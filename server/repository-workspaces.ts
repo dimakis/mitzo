@@ -1769,9 +1769,17 @@ export class RepositoryWorkspaces {
         receipt.snapshot
           ? verifyGitSnapshotRestoration(receipt.snapshot, receipt.directory)
           : verifyWorkspaceArchiveRestoration(receipt.archive!, receipt.directory);
+      // Restore from the retained prepared source when it is still present, so
+      // restoration stays local unless the bundle's base is newer than it.
+      const localSource = this.source(record);
       const restoreInto = (attempt: Parameters<typeof restoreOwnedGitSnapshot>[2]) =>
         receipt.snapshot
-          ? restoreOwnedGitSnapshot(receipt.snapshot, receipt.directory, attempt)
+          ? restoreOwnedGitSnapshot(
+              receipt.snapshot,
+              receipt.directory,
+              attempt,
+              existsSync(join(localSource, '.git')) ? { source: localSource } : {},
+            )
           : restoreWorkspaceArchive(receipt.archive!, receipt.directory, attempt);
       if (!reconciling && existsSync(receipt.directory))
         throw Error('An existing directory requires its original restoration journal');
@@ -4224,7 +4232,6 @@ export class RepositoryWorkspaces {
       const expected = this.snapshotHostInput(input),
         signal = input.signal;
       signal.throwIfAborted();
-      assertDiskSpaceForAllocation('workspace', expected.taskRoot);
       const descriptor = this.getHostReservation(expected),
         record = this.getHostRecord(expected.id);
       if (descriptor.state === 'claiming')
@@ -4252,6 +4259,9 @@ export class RepositoryWorkspaces {
       await this.assertHostSource(record, signal);
       await this.assertHostRoot(descriptor.hostReservation);
       signal.throwIfAborted();
+      // Only a new checkout allocates disk: resuming a claimed task stays possible
+      // below the floor. Refuse before the claim journal moves.
+      assertDiskSpaceForAllocation('workspace', expected.taskRoot);
       const claiming: RepositoryWorkspace = { ...record, state: 'claiming' };
       this.db
         .transaction(() => {

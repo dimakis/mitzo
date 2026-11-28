@@ -60,6 +60,23 @@ export async function launchAgentReferences(
   return names;
 }
 
+/** `MITZO_RELEASE_RETENTION=off` in the process environment or the runtime .env
+ * (the same file the release copies) disables pruning. */
+export async function releaseRetentionDisabled({ envFile, env = process.env } = {}) {
+  if (env.MITZO_RELEASE_RETENTION !== undefined) return env.MITZO_RELEASE_RETENTION === 'off';
+  if (!envFile) return false;
+  const text = await readFile(envFile, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') return '';
+    throw error;
+  });
+  const value = text
+    .split('\n')
+    .map((line) => /^\s*MITZO_RELEASE_RETENTION\s*=\s*["']?([^"'\s#]*)["']?/.exec(line)?.[1])
+    .filter((match) => match !== undefined)
+    .at(-1);
+  return value === 'off';
+}
+
 export async function pruneReleases({
   root,
   live,
@@ -128,8 +145,16 @@ async function main(argv) {
   const root = value('--root');
   const live = value('--live');
   if (!root || !live) {
-    console.error('usage: prune-releases.mjs --root DIR --live DIR [--previous DIR] [--dry-run]');
+    console.error(
+      'usage: prune-releases.mjs --root DIR --live DIR [--previous DIR] [--env-file FILE] [--dry-run]',
+    );
     process.exit(2);
+  }
+  if (await releaseRetentionDisabled({ envFile: value('--env-file') })) {
+    console.log(
+      JSON.stringify({ module: 'release-retention', action: 'skip', reason: 'disabled' }),
+    );
+    return;
   }
   await pruneReleases({
     root,

@@ -3,6 +3,7 @@ import { basename, join } from 'node:path';
 import { measureBucket } from './disk-guard.js';
 import {
   REGENERABLE_DIRECTORY_NAMES,
+  gitIgnoredDirectories,
   inspectGitWorkspace,
   retireGitWorkspace,
 } from './git-workspace-retirement.js';
@@ -131,19 +132,33 @@ async function idleDays(
   return Math.max(0, (now - newest) / DAY_MS);
 }
 
+/** Cache directories that are safe to drop. `.mitzo-devtools` caches are
+ * Mitzo's own setup output. Any other cache-named directory must be ignored by
+ * the Git repository that contains it: tracked lookalikes and directories
+ * outside any repository are kept. */
 async function findCaches(directory: string): Promise<string[]> {
-  const found: string[] = [];
-  const walk = async (path: string, depth: number) => {
+  const devtools: string[] = [];
+  const candidates = new Map<string, string[]>();
+  const walk = async (path: string, depth: number, repository: string | undefined) => {
     if (depth > CACHE_SCAN_DEPTH) return;
-    for (const entry of await readdir(path, { withFileTypes: true })) {
+    const entries = await readdir(path, { withFileTypes: true });
+    const owner = entries.some((entry) => entry.name === '.git') ? path : repository;
+    for (const entry of entries) {
       if (!entry.isDirectory() || entry.name === '.git') continue;
       const child = join(path, entry.name);
-      if (isCache(entry.name, path)) found.push(child);
-      else await walk(child, depth + 1);
+      if (!isCache(entry.name, path)) await walk(child, depth + 1, owner);
+      else if (basename(path) === '.mitzo-devtools') devtools.push(child);
+      else if (owner) candidates.set(owner, [...(candidates.get(owner) ?? []), child]);
     }
   };
-  await walk(directory, 0);
-  return found;
+  await walk(directory, 0, undefined);
+  const ignored: string[] = [];
+  for (const [repository, paths] of candidates) {
+    const relative = paths.map((path) => path.slice(repository.length + 1));
+    for (const path of await gitIgnoredDirectories(repository, relative))
+      ignored.push(join(repository, path));
+  }
+  return [...devtools, ...ignored];
 }
 
 async function sizeOf(path: string): Promise<number> {

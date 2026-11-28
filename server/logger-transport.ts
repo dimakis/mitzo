@@ -48,6 +48,7 @@ export function resilientLogDestination(
   let failure: { code: string; at: number } | undefined;
   let reopenAt = 0;
   let reopenAttempts = 0;
+  let healthyAfter = 0;
   let writing = false;
   let pending = '';
   let dropped = 0;
@@ -186,7 +187,10 @@ export function resilientLogDestination(
         previousTransportCleanup: cleanup,
       }) + '\n';
     failure = undefined;
-    reopenAttempts = 0;
+    // A worker reports write errors asynchronously, after the factory returned.
+    // Keep the attempt count until it has stayed healthy for one base delay, so
+    // a still-full disk keeps backing off instead of churning workers.
+    healthyAfter = now() + baseDelay;
     failed = false;
     attach(next);
     enqueue(report);
@@ -195,6 +199,7 @@ export function resilientLogDestination(
 
   function write(line: string) {
     if (failed) reopen();
+    else if (reopenAttempts && now() >= healthyAfter) reopenAttempts = 0;
     if (!failed) {
       try {
         transport.write(line);

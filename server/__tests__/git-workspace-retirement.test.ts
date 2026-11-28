@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  gitIgnoredDirectories,
   inspectGitWorkspace,
   isPublishedRemoteUrl,
   restoreGitWorkspaceSnapshot,
@@ -214,6 +215,54 @@ describe('git workspace retirement', () => {
       'nested unpushed\n',
     );
     expect(await exists(join(restored, '.nested', 'inner', 'node_modules'))).toBe(false);
+  });
+
+  it('counts only the remote default branch as published, so a deleted remote branch loses nothing', async () => {
+    const f = await fixture();
+    const path = await f.clone('feature-pushed');
+    git(path, 'checkout', '-qb', 'feature');
+    await writeFile(join(path, 'feature.txt'), 'pushed but never merged\n');
+    git(path, 'add', '.');
+    git(path, 'commit', '-qm', 'feature work');
+    git(path, 'push', '-q', f.upstream, 'feature');
+    // A remote-tracking ref for the pushed branch, as after a fetch.
+    git(path, 'update-ref', 'refs/remotes/origin/feature', 'HEAD');
+    const inspection = await inspectGitWorkspace(path);
+    expect(inspection).toMatchObject({ unpushedCommits: 1, cleanAndPushed: false });
+    const result = await retireGitWorkspace(path, { archiveRoot: f.archives, operationId: 'op-8' });
+    execFileSync('git', ['-C', f.upstream, 'branch', '-D', 'feature'], { env });
+    const restored = join(root!, 'feature-restored');
+    await restoreGitWorkspaceSnapshot(result.snapshot.directory, restored, { source: f.upstream });
+    expect(await readFile(join(restored, 'feature.txt'), 'utf8')).toBe('pushed but never merged\n');
+  });
+
+  it('is not merged while it has uncommitted work, and ignores unrelated ref updates', async () => {
+    const f = await fixture();
+    const main = await f.clone('main-busy');
+    const linked = join(root!, 'linked-busy');
+    git(main, 'worktree', 'add', '-q', '-b', 'session/busy', linked, 'origin/main');
+    await writeFile(join(linked, 'README.md'), 'uncommitted edit on main\n');
+    expect(await inspectGitWorkspace(linked)).toMatchObject({ merged: false, dirty: true });
+    await writeFile(join(linked, 'README.md'), 'base\n');
+    const before = await inspectGitWorkspace(linked);
+    expect(before).toMatchObject({ merged: true, cleanAndPushed: true });
+    // Another session commits on its own branch in the shared repository.
+    git(main, 'branch', 'session/other', 'origin/main');
+    git(main, 'update-ref', 'refs/remotes/origin/elsewhere', 'origin/main');
+    expect((await inspectGitWorkspace(linked)).fingerprint).toBe(before.fingerprint);
+  });
+
+  it('reports which directories git ignores so tracked lookalikes are never treated as caches', async () => {
+    const f = await fixture();
+    const path = await f.clone('lookalike');
+    await mkdir(join(path, 'coverage'));
+    await writeFile(join(path, 'coverage', 'source.txt'), 'tracked content\n');
+    git(path, 'add', 'coverage');
+    git(path, 'commit', '-qm', 'tracked coverage directory');
+    await addCaches(path);
+    expect(await gitIgnoredDirectories(path, ['coverage', 'node_modules'])).toEqual([
+      'node_modules',
+    ]);
   });
 
   it('retains a workspace whose repository config could execute commands', async () => {
