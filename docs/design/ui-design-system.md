@@ -28,6 +28,26 @@ on phone/desktop, both themes and alternate appearance; see
 
 # Mitzo UI design contract
 
+## Shared discussion identity
+
+The existing Agents header trigger displays **Symposium · N agents** for a
+canonical shared discussion, including one remaining member after others leave.
+It opens the same Agents dialog and preserves its accessible name, focus and
+open state. Counts describe membership, including unavailable agents, rather than
+running processes. Loading and failed refresh retain the last confirmed count
+with a visible qualification. Ordinary single-agent chats keep their bot entry.
+
+Chats rows, the desktop sidebar/tree and preview reuse one quiet metadata marker
+with the same count and an unavailable-member count when needed. Identity comes
+from the list's canonical membership summary; badges do not fetch transcripts.
+Opening the row retains its original discussion destination. Participant-history
+search keeps its exact matching history destination and existing return link.
+No extra panel, card, composer row, theme or navigation hierarchy is introduced.
+
+This implements Dimitri's explicit 21 November S9 handoff, using the shared
+spacing/type/color tokens and existing row/trigger patterns. See
+[source evidence and outstanding visual gates](../evidence/symposium-chat-identity-2026-11-21.md).
+
 ## Background task receipts
 
 Verified background-task receipts reuse the existing nested tool/activity
@@ -44,6 +64,23 @@ introduced. See [implementation, evidence and integration limits](../features/ba
 
 Preserve the existing Agents menu and icon-only composer. Status and recipients
 share its mounted information line above the composer. Inline @ remains collapsible.
+The status line keeps one fixed-height, nonwrapping row. Its left summary opens
+the existing Agents dialog; the right recipient action keeps the existing recipient
+selection owner. Show agent names when space allows and counts below the shared
+480px container breakpoint. The header and status summary register with the same
+dialog owner, preserving focus return and the composer draft.
+
+Agents rows retain seat identity and membership order across activity broadcasts.
+Keep transient status and metadata on clipped single lines; Details exposes their
+full text. Details distinguishes membership from runtime activity and preserves
+known profile, account, model and mode when observations disappear. Mark retained
+configuration honestly and offer Refresh for unavailable observations. Per-seat
+lifecycle actions/results remain slots for the removal/Stop owner. An inspected
+seat removed from membership retains read-only Details, without live controls.
+Keep typed `membership` (`joined` / `removed`) separate from `membershipLabel`
+presentation. Unavailable observations do not remove a joined seat; retained removed
+rows keep Details/history and the original recovery result slot without policy or
+live preview/profile controls. Display labels never determine control availability.
 With multiple participants, the rainbow context wheel opens the shared dialog with
 one ordinary recorded-usage row per agent, preserving unavailable/error states and
 Refresh. Its number is agent count; percentages belong to individual measured usage.
@@ -58,6 +95,24 @@ that follow-up. Agents read when addressed; retain honest existing automatic-rea
 policy state and allow explicit removal. Preserve Add agent, preview, Details and
 Chat settings. Approved by Dimitri on 16 November 2026 after interactive revision 3;
 see the appended Symposium approval in the ledger. Runtime adoption remains separate.
+
+On narrow widths the Symposium composer wraps onto **two rows of icons**. Every
+control stays a direct, 44px control: nothing moves into **More composer
+actions**. The first row holds the recipient trigger, More, Resources and Agents.
+The second row holds context usage, voice and the primary actions, which share
+one row. With an extra retained source Stop, context usage ends the first row so
+neither row overflows at 280px. Row membership is fixed per state, so typing,
+queueing and sending do not move controls. The ordinary (non-Symposium) composer
+keeps its approved single-row layout. Approved by Dimitri on 25 November 2026
+(ledger revision `two-row-narrow-composer-2026-11-25`).
+
+The inline @ selector remains separate. Expanded recipients use a bounded,
+scrollable row across the composer, with wrapping full names and their existing
+selection behavior. In Symposium chats, text entry has a viewport-relative height
+limit even when expanded, so long drafts do not displace the control rows.
+Existing status and Send/Queue owners remain unchanged; the revision-3 control
+identities are preserved and no alternate recipient dialog or palette is added.
+See [validation and remaining browser/phone gates](../evidence/symposium-responsive-composer-2026-11-21.md).
 
 ## Conversation tree navigation
 

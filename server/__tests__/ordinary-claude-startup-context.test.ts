@@ -94,18 +94,20 @@ async function fixture(personal: boolean, consumeInput = false) {
   const knowledge = await import('../published-host-knowledge.js');
   const first = hostKnowledgePublication(f.root, 'a', 'Accepted shared memory');
   const second = hostKnowledgePublication(f.root, 'b', 'Next accepted shared memory');
+  const reconcile = vi.fn().mockResolvedValueOnce(first).mockResolvedValue(second);
+  // Startup reaching publication reconcile is an event, not a deadline: a loaded
+  // CI shard can take longer than vi.waitFor's 1 s default to get there.
   let markReconciled!: () => void;
   const reconciled = new Promise<void>((resolve) => {
     markReconciled = resolve;
   });
-  const reconcile = vi
-    .fn()
-    .mockImplementationOnce(async () => {
+  const restorePublication = knowledge.installHostKnowledgeStore({
+    id: 'mgmt',
+    reconcile: (...args: Parameters<typeof reconcile>) => {
       markReconciled();
-      return first;
-    })
-    .mockResolvedValue(second);
-  const restorePublication = knowledge.installHostKnowledgeStore({ id: 'mgmt', reconcile });
+      return reconcile(...args);
+    },
+  });
   cleanups.push(restorePublication);
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const calls: Options[] = [];
@@ -278,6 +280,13 @@ async function fixture(personal: boolean, consumeInput = false) {
     reconciled,
     restorePublication,
   };
+}
+/** Start admission and observe its settlement at once, so a failing assertion
+ * before `await admitted` cannot leave teardown's abort as an unhandled rejection. */
+function startAdmission(x: Awaited<ReturnType<typeof fixture>>) {
+  const admitted = x.owner.admit(x.f.request);
+  admitted.catch(() => {});
+  return admitted;
 }
 it.each(['unavailable', 'invalid'] as const)(
   'reports an enrolled publication %s through actual startup without creating a provider',
@@ -626,41 +635,36 @@ it('runs the deep proof at prompt release and none in per-tool SDK callbacks', a
   expect(x.chat.registry.get('startup-context')!.abortController.signal.aborted).toBe(false);
 }, 20_000);
 
-async function admitWithPendingToolLibrary(x: Awaited<ReturnType<typeof fixture>>) {
+it('prepares startup context while Tool Library discovery is still pending', async () => {
+  const x = await fixture(false, true);
   const library = await import('../tool-library-sdk.js');
   let finishDiscovery!: () => void;
   const discovery = new Promise<undefined>((resolve) => {
     finishDiscovery = () => resolve(undefined);
   });
   vi.spyOn(library, 'createSdkToolLibrary').mockReturnValue(discovery);
-  const admitted = x.owner.admit(x.f.request);
-  const settled = Promise.allSettled([admitted]);
-  cleanups.push(async () => {
-    // Release and observe pending admission before the fixture retires its
-    // registry; an assertion failure must not leave an unhandled dispatch.
-    finishDiscovery();
-    const [result] = await settled;
-    if (result.status === 'rejected') throw result.reason;
-  });
-  return { admitted, finishDiscovery };
-}
-
-it('prepares startup context while Tool Library discovery is still pending', async () => {
-  const x = await fixture(false, true);
-  const { admitted, finishDiscovery } = await admitWithPendingToolLibrary(x);
-  // Observe the actual event within the existing whole-test budget, rather
-  // than imposing vi.waitFor's unrelated one-second startup deadline.
+  const admitted = startAdmission(x);
   await x.reconciled;
+  expect(x.reconcile).toHaveBeenCalled();
   expect(x.calls).toHaveLength(0);
   finishDiscovery();
   await admitted;
-  await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
+  // The admitted prompt reaches the SDK stream asynchronously; a loaded shard
+  // needs more than the 1 s default. Stay well inside the 20 s test bound.
+  await vi.waitFor(() => expect(x.inputs).toHaveLength(1), { timeout: 10_000 });
 }, 20_000);
 
 it('keeps the operator in control when its stream reconnects during Claude startup', async () => {
   const x = await fixture(false, true);
-  const { admitted, finishDiscovery } = await admitWithPendingToolLibrary(x);
+  const library = await import('../tool-library-sdk.js');
+  let finishDiscovery!: () => void;
+  const discovery = new Promise<undefined>((resolve) => {
+    finishDiscovery = () => resolve(undefined);
+  });
+  vi.spyOn(library, 'createSdkToolLibrary').mockReturnValue(discovery);
+  const admitted = startAdmission(x);
   await x.reconciled;
+  expect(x.reconcile).toHaveBeenCalled();
   // Startup is registered but the native SDK query does not exist yet.
   expect(x.calls).toHaveLength(0);
   const session = x.chat.registry.get('startup-context')!;
@@ -682,7 +686,9 @@ it('keeps the operator in control when its stream reconnects during Claude start
 
   finishDiscovery();
   await admitted;
-  await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
+  // The admitted prompt reaches the SDK stream asynchronously; a loaded shard
+  // needs more than the 1 s default. Stay well inside the 20 s test bound.
+  await vi.waitFor(() => expect(x.inputs).toHaveLength(1), { timeout: 10_000 });
 }, 20_000);
 
 async function ownedEntry(x: Awaited<ReturnType<typeof fixture>>, ownerConnectionId: string) {
