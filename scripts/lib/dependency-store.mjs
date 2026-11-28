@@ -103,21 +103,71 @@ async function workspacePaths(cwd) {
     .sort();
 }
 
+// npm runs these during `npm ci`; their code shapes the installed tree.
+const installHooks = [
+  'preinstall',
+  'install',
+  'postinstall',
+  'preprepare',
+  'prepare',
+  'postprepare',
+];
+const pathReference = /(?:^|[\s'"=;&|(])((?:\.\/)?[\w@-][\w@.-]*(?:\/[\w@.-]+)+)/g;
+const relativeImport =
+  /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"](\.\.?\/[^'"]+)['"]/gm;
+const lifecycleFileLimit = 200;
+
+/** Files that install lifecycle hooks execute, with their relative imports.
+ * Anything not provably resolved is incomplete, and the identity then keys
+ * the whole scripts tree as before rather than trusting a partial list. */
+export async function lifecycleInputs(cwd) {
+  const files = new Set();
+  const pending = [];
+  for (const path of ['', ...(await workspacePaths(cwd))]) {
+    const filename = join(cwd, path, 'package.json');
+    if (!(await exists(filename))) continue;
+    const scripts = JSON.parse(await readFile(filename, 'utf8')).scripts ?? {};
+    for (const hook of installHooks) {
+      if (typeof scripts[hook] !== 'string') continue;
+      for (const [, reference] of scripts[hook].matchAll(pathReference))
+        pending.push(join(cwd, path, reference));
+    }
+  }
+  while (pending.length) {
+    const file = resolve(pending.pop());
+    const name = relative(cwd, file);
+    if (files.has(name)) continue;
+    const info = inside(cwd, file) ? await exists(file) : null;
+    if (!info?.isFile() || files.size >= lifecycleFileLimit) return { complete: false, files: [] };
+    files.add(name);
+    if (!/\.[cm]?js$/.test(file)) continue;
+    for (const [, specifier] of (await readFile(file, 'utf8')).matchAll(relativeImport))
+      pending.push(join(dirname(file), specifier));
+  }
+  return { complete: true, files: [...files].sort() };
+}
+
 export async function dependencyIdentity(cwd, runtime) {
   const manifests = [];
   for (const path of ['', ...(await workspacePaths(cwd))]) {
     const filename = join(cwd, path, 'package.json');
     if (await exists(filename)) manifests.push([path, await fileDigest(filename)]);
   }
+  const lifecycle = await lifecycleInputs(cwd);
   return hash(
     JSON.stringify({
-      schema: 2,
+      schema: 3,
       lock: await fileDigest(join(cwd, 'package-lock.json')),
       runtime,
       manifests,
       native: await inventory(join(cwd, 'packages/sqlite-file-owner'), { nativeSource: true }),
-      // Root lifecycle hooks and vendored packages can change without a lock edit.
-      scripts: await inventory(join(cwd, 'scripts'), { nativeSource: true }),
+      // Install hooks and vendored packages can change without a lock edit.
+      // Unrelated scripts are excluded so ordinary work keeps its store hit.
+      lifecycle: lifecycle.complete
+        ? await Promise.all(
+            lifecycle.files.map(async (name) => [name, await fileDigest(join(cwd, name))]),
+          )
+        : await inventory(join(cwd, 'scripts'), { nativeSource: true }),
       vendor: await inventory(join(cwd, 'vendor'), { nativeSource: true }),
     }),
   );

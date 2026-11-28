@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   dependencyIdentity,
+  lifecycleInputs,
   publishDependencySet,
   restoreDependencySet,
   pruneDependencyStore,
@@ -109,6 +110,60 @@ it('keys the lockfile, runtime and native workspace source, excluding generated 
   assert.notEqual(await dependencyIdentity(f.cwd, { ...runtime, abi: 'different' }), key);
   await writeFile(join(f.cwd, 'packages/sqlite-file-owner/owner.cc'), 'changed-source');
   assert.notEqual(await dependencyIdentity(f.cwd, runtime), key);
+});
+
+it('keys install lifecycle inputs, not unrelated repository scripts', async () => {
+  const f = await fixture();
+  await mkdir(join(f.cwd, 'scripts/lib'), { recursive: true });
+  await writeFile(
+    join(f.cwd, 'package.json'),
+    JSON.stringify({
+      name: 'fixture',
+      workspaces: ['packages/*'],
+      scripts: {
+        postinstall: 'node scripts/hook.mjs',
+        prepare: 'husky || true',
+        test: 'node scripts/unrelated.mjs',
+      },
+    }),
+  );
+  await writeFile(join(f.cwd, 'scripts/hook.mjs'), "import { x } from './lib/helper.mjs';");
+  await writeFile(join(f.cwd, 'scripts/lib/helper.mjs'), 'export const x = 1;');
+  await writeFile(join(f.cwd, 'scripts/unrelated.mjs'), 'one');
+  assert.deepEqual(await lifecycleInputs(f.cwd), {
+    complete: true,
+    files: ['scripts/hook.mjs', 'scripts/lib/helper.mjs'],
+  });
+  const key = await dependencyIdentity(f.cwd, runtime);
+  // Ordinary repository work must not make every task miss the store.
+  await writeFile(join(f.cwd, 'scripts/unrelated.mjs'), 'two');
+  assert.equal(await dependencyIdentity(f.cwd, runtime), key);
+  await writeFile(join(f.cwd, 'scripts/lib/helper.mjs'), 'export const x = 2;');
+  const helperKey = await dependencyIdentity(f.cwd, runtime);
+  assert.notEqual(helperKey, key);
+  await writeFile(join(f.cwd, 'scripts/hook.mjs'), "import { x } from './lib/helper.mjs'; x;");
+  assert.notEqual(await dependencyIdentity(f.cwd, runtime), helperKey);
+});
+
+it('keys the whole scripts tree when a lifecycle input cannot be resolved', async () => {
+  const f = await fixture();
+  await mkdir(join(f.cwd, 'scripts'), { recursive: true });
+  await writeFile(
+    join(f.cwd, 'package.json'),
+    JSON.stringify({ name: 'fixture', scripts: { postinstall: 'bash scripts/missing.sh' } }),
+  );
+  await writeFile(join(f.cwd, 'scripts/unrelated.mjs'), 'one');
+  assert.equal((await lifecycleInputs(f.cwd)).complete, false);
+  const key = await dependencyIdentity(f.cwd, runtime);
+  await writeFile(join(f.cwd, 'scripts/unrelated.mjs'), 'two');
+  assert.notEqual(await dependencyIdentity(f.cwd, runtime), key);
+});
+
+it('resolves every install lifecycle input of this repository precisely', async () => {
+  const repository = join(import.meta.dirname, '..', '..');
+  const inputs = await lifecycleInputs(repository);
+  assert.equal(inputs.complete, true);
+  assert.ok(inputs.files.includes('scripts/prepare-terminal-native.mjs'));
 });
 
 it('refuses promotion from session-owned paths and failed verification', async () => {
