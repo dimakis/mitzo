@@ -4729,6 +4729,12 @@ textarea:focus {
   left: 0;
   right: 0;
   bottom: 0;
+  /* On desktop the shell renders the viewer inside its centre pane, yet the
+     viewer covers the whole viewport. Layer it above the shell's positioned
+     chrome (resize dividers use z-index 2) so nothing bleeds through. Its
+     dialogs use the top layer; the mobile tab bar, banners and toasts stay above. */
+  z-index: 10;
+  isolation: isolate;
   background: var(--bg);
   overflow: hidden;
 }
@@ -8625,6 +8631,14 @@ option {
 
 .agent-activity-label {
   color: var(--color-text);
+}
+
+.agent-activity-header > .symposium-seat-label {
+  min-width: 0;
+  max-width: 35%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .agent-activity-preview {

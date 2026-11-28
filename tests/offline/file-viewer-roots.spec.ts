@@ -101,6 +101,23 @@ for (const viewport of [
   });
 }
 
+test('desktop shell chrome does not bleed through an open document', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/files?path=report.md');
+  await expect(page.getByRole('heading', { name: 'Report', exact: true })).toBeVisible();
+  // The shell keeps its navigation resize divider behind the full-viewport viewer.
+  const dividers = page.locator('.resize-divider');
+  await expect(dividers.first()).toBeAttached();
+  for (const divider of await dividers.all()) {
+    const bounds = (await divider.boundingBox())!;
+    const topmostInViewer = await page.evaluate(
+      ({ x, y }) => Boolean(document.elementFromPoint(x, y)?.closest('.viewer-page')),
+      { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 },
+    );
+    expect(topmostInViewer).toBe(true);
+  }
+});
+
 for (const width of [320, 393, 1280]) {
   for (const theme of ['dark', 'light']) {
     test(`file header counts the safe area once at ${width}px in ${theme}`, async ({
