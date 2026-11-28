@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/symposium-roster-surface.tsx')],
   bundle: true,
@@ -92,7 +93,7 @@ for (const theme of ['dark', 'light'])
         true,
       );
       for (const control of [opener, rail.getByRole('button', { name: 'To Architect, Reviewer' })])
-        expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        await expectTapTargetHeight(control);
       await page.screenshot({
         path: info.outputPath(`status-${width}-${theme}.png`),
         fullPage: true,

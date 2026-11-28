@@ -19,6 +19,7 @@ import {
   OrdinaryCodexContinuationCommandSchema,
 } from '../../packages/protocol/src/local-codex-first-command';
 import { SwitchSessionMessage } from '../../packages/protocol/src/ws-schemas-v2';
+import { expectTapTargetHeight } from '../support/motion-settled';
 test.use({ baseURL: 'https://mitzo-ui.test' });
 const preparationId = '11111111-1111-4111-8111-111111111111';
 const sessionId = 'local-fixture';
@@ -361,10 +362,7 @@ for (const appearance of ['light', 'dark'] as const) {
     );
     await page.getByRole('button', { name: 'OpenShell', exact: true }).focus();
     await expect(page.getByRole('button', { name: 'OpenShell', exact: true })).toBeFocused();
-    const runOnBounds = await page
-      .getByRole('button', { name: 'OpenShell', exact: true })
-      .boundingBox();
-    expect(runOnBounds?.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(page.getByRole('button', { name: 'OpenShell', exact: true }));
     await expect(
       page.getByRole('button', { name: /^(Send message|Start session)$/, exact: true }),
     ).toBeDisabled();

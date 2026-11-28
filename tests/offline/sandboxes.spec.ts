@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { build } from 'esbuild';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { expectMotionSettled } from '../support/motion-settled';
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/sandboxes.tsx')],
   bundle: true,
@@ -251,6 +252,7 @@ for (const theme of ['dark', 'light'] as const)
       for (const name of ['Replace spare', 'Remove spare', 'Recheck ownership']) {
         const button = obsoleteDialog.getByRole('button', { name, exact: true });
         await button.scrollIntoViewIfNeeded();
+        await expectMotionSettled(button);
         const rect = (await button.boundingBox())!;
         expect(rect.height).toBeGreaterThanOrEqual(44);
         expect(rect.x).toBeGreaterThanOrEqual(0);

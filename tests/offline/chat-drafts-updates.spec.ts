@@ -7,6 +7,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
 import { keepIdleOfflineWebSocket } from '../support/idle-offline-websocket';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 // Serve the real production build, but intercept every transport: these checks
 // never start a backend, deploy Mitzo, or call a provider/model.
@@ -909,7 +910,7 @@ test('drafts and updates: narrow/mobile and desktop appearance, scrolling and ke
     const discard = page.getByRole('button', { name: 'Discard draft', exact: true }).last();
     await discard.scrollIntoViewIfNeeded();
     await expect(discard).toBeInViewport();
-    expect((await discard.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(discard);
     await page.screenshot({
       path: testInfo.outputPath(`drafts-final-item-${theme}.png`),
       animations: 'disabled',
@@ -922,7 +923,7 @@ test('drafts and updates: narrow/mobile and desktop appearance, scrolling and ke
     await check.scrollIntoViewIfNeeded();
     await check.focus();
     await expect(check).toBeFocused();
-    expect((await check.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(check);
     await layout(page);
     await page.screenshot({
       path: testInfo.outputPath(`updates-${theme}-${accent}-${font}.png`),

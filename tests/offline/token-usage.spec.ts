@@ -2,6 +2,7 @@ import { disabledLocalCapabilities } from '../support/disabled-local-capabilitie
 import { expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 
@@ -139,7 +140,7 @@ test('token usage separates capacity from cumulative usage with reachable help',
   const wheel = page.getByRole('button', { name: 'Token usage', exact: true });
   await expect(wheel).toBeVisible();
   await settled(page);
-  expect((await wheel.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(wheel);
   await expect(page.locator('.token-bar--normal')).toBeVisible();
   await wheel.click();
   const panel = page.locator('.token-bar-detail');
@@ -150,7 +151,7 @@ test('token usage separates capacity from cumulative usage with reachable help',
   const help = panel.locator('summary');
   await expect(help).toHaveText('How these numbers work');
   await settled(page);
-  expect((await help.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(help);
   for (const appearance of ['dark', 'light'] as const) {
     await page.evaluate((theme) => {
       document.documentElement.dataset.theme = theme;
