@@ -20,6 +20,7 @@ import {
   type WorkspaceRetirementReceipt,
   type WorkspaceRetirementOwner,
 } from './workspace-preservation.js';
+import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import type { WorkspaceLifecycleClaim } from './workspace-lifecycle.js';
 import { CodexToolFailure } from './codex-tool-failure.js';
 import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
@@ -2876,6 +2877,9 @@ export class RepositoryWorkspaces {
   async prepare(id: string, binding: AccountBinding, signal: AbortSignal) {
     return this.runOperation(async () => {
       const record = this.get(id);
+      // Refuse before the preparation journal moves: a clone that fills the disk
+      // midway leaves an uncertain allocation behind.
+      assertDiskSpaceForAllocation('workspace', this.directory);
       if (record.retirement && record.retirement.disposition !== 'restored')
         throw Error('Repository preparation is retiring');
       const originalRecord = JSON.stringify(record);
@@ -4107,6 +4111,7 @@ export class RepositoryWorkspaces {
       const expected = this.snapshotHostInput(input),
         signal = input.signal;
       signal.throwIfAborted();
+      assertDiskSpaceForAllocation('workspace', expected.taskRoot);
       const descriptor = this.getHostReservation(expected),
         record = this.getHostRecord(expected.id);
       if (descriptor.state === 'claiming')
@@ -4262,6 +4267,8 @@ export class RepositoryWorkspaces {
       // Reserve ownership before any task copy. A failed copy retains this conversation's identity.
       if (this.get(id).state !== 'ready')
         throw new Error('Repository preparation already reserved');
+      // A host copy is refused below the free-space floor before the claim journal moves.
+      if (!sandbox) assertDiskSpaceForAllocation('workspace', taskRoot);
       const originalRecord = JSON.stringify(record);
       record.state = 'claiming';
       record.conversationId = conversationId;

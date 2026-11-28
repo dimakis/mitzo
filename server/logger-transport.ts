@@ -1,4 +1,4 @@
-import { write } from 'node:fs';
+import { write as writeDescriptor } from 'node:fs';
 import type { DestinationStream } from 'pino';
 
 interface LogTransport extends DestinationStream {
@@ -35,7 +35,7 @@ function errorCode(error: unknown): string {
 export function resilientLogDestination(
   source: LogTransport | (() => LogTransport),
   fallback: FallbackWrite = (line, done) => {
-    write(2, line, (error, bytesWritten) => done(error, bytesWritten));
+    writeDescriptor(2, line, (error, bytesWritten) => done(error, bytesWritten));
   },
   options: ReopenOptions = {},
 ): DestinationStream {

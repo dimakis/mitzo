@@ -467,6 +467,7 @@ import {
   finalizeCloseout,
   getSessionSdkId,
 } from './session-index.js';
+import { subagentDiskAdmission } from './disk-guard.js';
 import { createLogger } from './logger.js';
 import { withSpan, withSpanAsync } from './tracing.js';
 import {
@@ -3205,6 +3206,8 @@ async function _startChatInner(
             behavior: 'deny',
             message: 'Tool is not selected by this session’s published agent profile.',
           };
+        const diskRefusal = subagentDiskAdmission(name, cwd);
+        if (diskRefusal) return diskRefusal;
         const personalConfig = options.ordinarySdkAuthority?.configDirectory();
         if (personalConfig) {
           const refusal = claudePersonalToolPermission(name, input, cwd, personalConfig);

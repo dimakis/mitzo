@@ -24,6 +24,7 @@ import {
   WORKTREE_GIT_TIMEOUT_MS,
   WORKTREE_REMOVE_TIMEOUT_MS,
 } from './constants.js';
+import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import { createLogger } from './logger.js';
 import type { WorktreeCleanupPolicy } from './development-isolation.js';
 
@@ -342,6 +343,7 @@ export function createWorktree(
 ): string {
   const prefix = opts?.prefix ?? '.claude';
   const dir = opts?.dir ?? join(baseRepo, prefix, 'worktrees');
+  assertDiskSpaceForAllocation('workspace', dir);
   mkdirSync(dir, { recursive: true });
 
   const worktreePath = join(dir, sessionId);
@@ -409,6 +411,7 @@ export async function createWorktreeAsync(
         execFileAsync('git', args, { timeout: WORKTREE_GIT_TIMEOUT_MS, signal: opts?.abortSignal });
   const prefix = opts?.prefix ?? '.claude';
   const dir = opts?.dir ?? join(baseRepo, prefix, 'worktrees');
+  assertDiskSpaceForAllocation('workspace', dir);
   if (safeGit) {
     opts?.abortSignal?.throwIfAborted();
     await opts?.safeLocalBeforeEffect?.();
