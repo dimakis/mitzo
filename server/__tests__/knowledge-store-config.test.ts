@@ -26,7 +26,15 @@ import {
   assertNativeExecutionCurrent,
 } from '../codex-native-execution-policy.js';
 import { cachedKnowledgeConversion } from '../knowledge-adapter-cache.js';
-import { knowledgeStoreFromEnvironment, mgmtKnowledgeAdapter } from '../knowledge-store-config.js';
+import {
+  KnowledgeAdapterError,
+  knowledgeAdapterDiagnostic,
+  knowledgePrewarmDiagnostic,
+  knowledgeStoreFromEnvironment,
+  mgmtKnowledgeAdapter,
+} from '../knowledge-store-config.js';
+import { SessionRuntimeError } from '../session-runtime-error.js';
+import { KnowledgePublicationUnavailableError } from '../knowledge-publication-bridge.js';
 const roots: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -233,6 +241,10 @@ it.each([
   'staged-dirty',
   'untracked-directory',
   'missing-release',
+  'missing-builder',
+  'unpinned-builder',
+  'adapter-failure',
+  'adapter-unclassified-failure',
 ])('requires a %s publications directory while running the pinned adapter', async (kind) => {
   const f = fixture();
   let release = join(f.root, 'release');
@@ -252,6 +264,12 @@ c=json.loads(pathlib.Path(a.config).read_text())
 state_root=pathlib.Path(c['root'])
 counter=state_root/'adapter-calls'
 counter.write_text(str(int(counter.read_text())+1 if counter.exists() else 1))
+if c.get('fixtureMode') in ('adapter-failure','adapter-unclassified-failure'):
+ # The real adapter prints its blocked state and exits 1. Only its fixed
+ # PublicationFailure message is classified; other errors may carry paths.
+ error='publication failed: stage=publisher exit_status=2' if c['fixtureMode']=='adapter-failure' else 'Git fetch failed for /private/source token=secret'
+ print(json.dumps({'status':'blocked','lastError':error,'lastFailure':{'stage':'seed-build','exitStatus':9}}))
+ raise SystemExit(1)
 root=state_root/'publications'
 bundle=root/('release-'+a.published_revision)
 (bundle/'mgmt').mkdir(parents=True, exist_ok=True)
@@ -297,7 +315,27 @@ print(json.dumps(output))
     git('worktree', 'add', '-q', '--detach', linked, releaseCommit);
     release = linked;
   }
-  const adapterConfiguration = JSON.parse(readFileSync(f.adapterConfig, 'utf8'));
+  // The MGMT seed builder reads Git objects for the pinned Mitzo commit only, so a
+  // bare repository is a complete builder.
+  const builder = join(f.root, 'mitzo');
+  execFileSync('git', ['init', '-q', '--bare', builder]);
+  const tree = execFileSync('git', ['-C', builder, 'mktree'], { input: '', encoding: 'utf8' });
+  const builderCommit = execFileSync('git', ['-C', builder, 'commit-tree', tree.trim()], {
+    input: 'builder\n',
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    },
+  }).trim();
+  if (kind === 'missing-builder') rmSync(builder, { recursive: true });
+  const adapterConfiguration = {
+    ...JSON.parse(readFileSync(f.adapterConfig, 'utf8')),
+    builderCommit: kind === 'unpinned-builder' ? 'e'.repeat(40) : builderCommit,
+  };
   writeFileSync(f.adapterConfig, JSON.stringify({ ...adapterConfiguration, fixtureMode: kind }));
   const adapter = mgmtKnowledgeAdapter(
     {
@@ -359,6 +397,26 @@ print(json.dumps(output))
       return;
     }
   }
+  if (kind.endsWith('builder') || kind.startsWith('adapter-')) {
+    const error = await adapter({ revision }, AbortSignal.timeout(5000)).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(KnowledgeAdapterError);
+    // A wrapping admission error still yields only the bounded diagnosis.
+    const wrapped = new SessionRuntimeError('knowledge_unavailable', { cause: error });
+    const diagnostic = knowledgeAdapterDiagnostic(wrapped);
+    expect(JSON.stringify(diagnostic)).not.toMatch(/secret|private|token/);
+    if (kind.endsWith('builder')) {
+      expect(diagnostic).toEqual({ adapterReason: 'builder_unavailable' });
+      // A builder that cannot run the pinned commit fails before conversion.
+      expect(existsSync(join(f.root, 'adapter/adapter-calls'))).toBe(false);
+    } else {
+      expect(diagnostic).toEqual({
+        adapterReason: 'conversion_failed',
+        ...(kind === 'adapter-failure' ? { adapterStage: 'publisher', adapterExitStatus: 2 } : {}),
+      });
+      expect(readFileSync(join(f.root, 'adapter/adapter-calls'), 'utf8')).toBe('1');
+    }
+    return;
+  }
   if (kind === 'symlink') {
     mkdirSync(join(f.root, 'outside'));
     symlinkSync(join(f.root, 'outside'), join(f.root, 'adapter/publications'));
@@ -381,9 +439,11 @@ print(json.dumps(output))
       .baselineSha256,
   });
   if (['combined-probe', 'linked-worktree'].includes(kind)) {
-    expect(readFileSync(gitCalls, 'utf8').trim().split('\n')).toHaveLength(2);
+    // Release status and branch probes, then the builder probe before conversion.
+    expect(readFileSync(gitCalls, 'utf8').trim().split('\n')).toHaveLength(3);
+    // A cache hit needs no builder, so only the release is revalidated.
     expect(await adapter({ revision }, AbortSignal.timeout(5000))).toEqual(result);
-    expect(readFileSync(gitCalls, 'utf8').trim().split('\n')).toHaveLength(4);
+    expect(readFileSync(gitCalls, 'utf8').trim().split('\n')).toHaveLength(5);
     expect(readFileSync(join(f.root, 'adapter/adapter-calls'), 'utf8')).toBe('1');
   }
   if (kind.startsWith('cached')) {
@@ -418,4 +478,34 @@ print(json.dumps(output))
   await expect(adapter({ revision }, AbortSignal.timeout(5000))).rejects.toThrow(
     'clean pinned detached release',
   );
+});
+
+it('reports publication classification and adapter fields together in one prewarm diagnostic', () => {
+  const adapterFailure = new SessionRuntimeError('knowledge_unavailable', {
+    cause: new KnowledgeAdapterError('conversion_failed', { stage: 'publisher', exitStatus: 2 }),
+  });
+  expect(knowledgePrewarmDiagnostic(adapterFailure)).toEqual({
+    reason: 'adapter_failed',
+    adapterReason: 'conversion_failed',
+    adapterStage: 'publisher',
+    adapterExitStatus: 2,
+  });
+  expect(
+    knowledgePrewarmDiagnostic(
+      new SessionRuntimeError('knowledge_unavailable', {
+        cause: new KnowledgeAdapterError('builder_unavailable'),
+      }),
+    ),
+  ).toEqual({ reason: 'adapter_failed', adapterReason: 'builder_unavailable' });
+  // Transport failures carry no adapter fields.
+  expect(
+    knowledgePrewarmDiagnostic(new KnowledgePublicationUnavailableError('publisher_status', 503)),
+  ).toEqual({ reason: 'publisher_status', status: 503 });
+  // The diagnostic never overrides the log line's own stage/code or leaks messages.
+  for (const error of [adapterFailure, new Error('/private/var/mitzo secret-token')]) {
+    const fields = knowledgePrewarmDiagnostic(error);
+    expect(Object.keys(fields)).not.toContain('stage');
+    expect(Object.keys(fields)).not.toContain('code');
+    expect(JSON.stringify(fields)).not.toMatch(/private|secret|token/);
+  }
 });

@@ -85,6 +85,8 @@ export function createTelosWorkRouter(options: {
   ordinaryDelegateSlice?(request: TelosWorkRoleRequest): Promise<unknown>;
   delegateSlice?(request: TelosWorkRoleRequest): Promise<unknown>;
   assertRoleAssignment?(itemId: string, role: 'lead' | 'worker', conversationId: string): void;
+  /** Operator's existing chats with advisory adoption eligibility. */
+  adoptionCandidates?(store: TelosWorkStore, operatorAuthSessionId: string): unknown;
   /** Denial-only real host fence, called synchronously under the Telos writer
    * transaction. Missing/unknown/busy host state refuses permanent deletion. */
   assertLifecycleQuiescent?(itemId: string, original: TelosWorkStore): void;
@@ -386,6 +388,19 @@ export function createTelosWorkRouter(options: {
         }),
       'collection',
     );
+  });
+  // Read-only picker rows. Eligibility is advisory; setup rechecks under its hold.
+  router.get('/api/telos/work/adoption-candidates', options.operatorAuth, (_req, res) => {
+    const authority = actor(res);
+    if (!authority) return;
+    const list = options.adoptionCandidates;
+    if (!list) {
+      res
+        .status(503)
+        .json({ code: 'unavailable', error: 'Existing-chat adoption is unavailable on this host' });
+      return;
+    }
+    run(res, (store) => list(store, authority.id), 'lifecycle');
   });
   router.get('/api/telos/work/items/:itemId', options.operatorAuth, (req, res) => {
     const authority = actor(res);
