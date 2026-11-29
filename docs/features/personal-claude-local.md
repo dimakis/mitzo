@@ -165,6 +165,10 @@ signed-in account's values. `planType` supports `pro`, `max` and `ultra`; it mus
 native CLI's observed subscription type. Model entries are configured availability,
 not proof of subscription access; choose models available to the actual account.
 
+The SDK may display `Claude Ultra` while the native subscription ID remains
+`max`. That display label is supported with a verified native `max` account;
+keep `planType` matched to the native CLI ID rather than the marketing label.
+
 After changing subscription plans, reconnect the existing managed account in
 Connections. Verified sign-in updates its plan while preserving its account ID,
 native configuration directory and conversation history. Saved turns retain

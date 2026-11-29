@@ -66,15 +66,15 @@ it('reports failed Check sign-in when the native status passes but the SDK accou
   expect(profiles.catalog()[0].signIn?.status).toBe('failed');
   expect(f.accountInfo).toHaveBeenCalledOnce();
 });
-it.each(['max', 'ultra'])(
+it.each(['max', 'ultra', 'max-with-ultra-label'])(
   'reads native %s model capabilities without a prompt and closes its isolated metadata query',
   async (plan) => {
     const f = fixture();
-    f.env.MITZO_CLAUDE_EXPECTED_PLAN = plan;
+    f.env.MITZO_CLAUDE_EXPECTED_PLAN = plan === 'max-with-ultra-label' ? 'max' : plan;
     f.accountInfo.mockResolvedValueOnce({
       apiProvider: 'firstParty',
       email: f.env.MITZO_CLAUDE_EXPECTED_EMAIL,
-      subscriptionType: plan === 'ultra' ? 'Claude Ultra' : 'Claude Max',
+      subscriptionType: plan === 'max' ? 'Claude Max' : 'Claude Ultra',
       apiKeySource: 'none',
     });
     const result = await discoverClaudeModels(f.env, new AbortController().signal);

@@ -13,6 +13,7 @@ it.each([
   ['Claude Max', 'max'],
   ['Claude Pro', 'pro'],
   ['Claude Ultra', 'ultra'],
+  ['Claude Ultra', 'max'],
   ['ultra', 'ultra'],
   ['max', 'max'],
   ['pro', 'pro'],
@@ -27,7 +28,6 @@ it.each([
 
 it.each([
   { subscriptionType: 'Claude Pro' },
-  { subscriptionType: 'Claude Ultra' },
   { subscriptionType: 'Claude Team' },
   { subscriptionType: 'Claude API' },
   { subscriptionType: undefined },
@@ -59,6 +59,15 @@ it('does not accept missing or unsupported plans even when both sides agree', ()
       ),
     ).toThrow();
   }
+});
+
+it.each(['pro', 'unknown'])('rejects the Ultra display label for a configured %s plan', (plan) => {
+  expect(() =>
+    assertClaudeSubscriptionAccount(
+      { apiProvider: 'firstParty', email: 'person@example.test', subscriptionType: 'Claude Ultra' },
+      { MITZO_CLAUDE_EXPECTED_EMAIL: 'person@example.test', MITZO_CLAUDE_EXPECTED_PLAN: plan },
+    ),
+  ).toThrow(expect.objectContaining({ reason: 'identity_mismatch' }));
 });
 
 it.each([

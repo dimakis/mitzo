@@ -245,7 +245,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/features/ios-notification-approval-recovery.md':
     '25c69af97177d864958bff98a953bd9cb0e12aa67f09bf45349b5e4f67757671',
   '../../docs/features/personal-claude-local.md':
-    '94f32b179200098f714d339db705ef398b308c806bdc54e94ae0285fa08ef919',
+    '0713c7b8ee87b6f37619dd91cf14ae2fca0cf3bf79c680a441cbe746e0d8744f',
   '../../docs/features/session-resource-removal.md':
     'd4cc0ee7798066e6f2742a0d577ced6e3fe181706c506db1b152a34e18898c59',
   '../../docs/features/session-timers.md':
@@ -2679,7 +2679,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/claude-message-retractions.test.ts':
     '8ead4ee1b0c243c55ccb0a0c320eacd4afc74e9f0eaaba10019f851c54e82b53',
   '../__tests__/claude-model-discovery.test.ts':
-    '16d1c728cbc708bae52020f0c6d3cf11e751d578e662689645827d80cf640dfa',
+    'd790cbd44ba9aa2c795bfae611e4c61978b6812d8a4b075e192c2d0015675793',
   '../__tests__/claude-native-development.test.ts':
     '5b4f3ca5f844921e7fb660e53f8027ae7ad306d6680692ba69b8b1f013d79379',
   '../__tests__/claude-personal-account.test.ts':
@@ -2695,7 +2695,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/claude-startup-context.test.ts':
     'ef9a5ed33d3f8a814bcad92e55d7681c0dbfdeca61eb9df7f5d59960bac5a5f6',
   '../__tests__/claude-subscription-custody.test.ts':
-    'ee2583f154fdc6bf0a745b89e2eab03c38fa83511384a6db59eb3e5b02e447d9',
+    'de34fc7bee2613c4ba327b82c57244f9a989186d0318265705ca974fc92d6fb9',
   '../__tests__/codex-api-provider.test.ts':
     '16b4e9bc67c63ffedd1c6587fe680965c930dbd0e6d8a88f3d4d27607dd78e82',
   '../__tests__/codex-app-server-client.test.ts':
@@ -3970,7 +3970,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../claude-startup-context.ts':
     '3cc22640b2c8eb70f3886224c3fff433b535056d88fea3d3bf12fb950f9edb96',
   '../claude-subscription-custody.ts':
-    '2dd8c24eeeeca717c1560417ec6f2c4cf95cf5f67f9d04115cf18ad33e3965be',
+    '8172610d07a90d588e4d28a9985e8c21b53fb8a8a37c4a59eb3c0835aafd6b46',
   '../codex-account.ts': '3cec7e112fae3db683086ff96ec8dde029a6087272f403ce21f65228022eca1c',
   '../codex-admission-preparation.ts':
     '0cb595a8fed20de735d4fa718544baf1a36ccebf3beecc763badd696e4af3098',
