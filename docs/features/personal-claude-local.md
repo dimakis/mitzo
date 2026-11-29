@@ -161,9 +161,19 @@ to sign out. Never paste tokens into profile JSON or chat.
 
 Add an entry to the operator's existing `MITZO_ACCOUNT_PROFILES_FILE`. Retain the
 existing Vertex entry. Replace the example email and absolute directory with the
-signed-in account's values. `planType` supports `pro` and `max`; it must match the
+signed-in account's values. `planType` supports `pro`, `max` and `ultra`; it must match the
 native CLI's observed subscription type. Model entries are configured availability,
 not proof of subscription access; choose models available to the actual account.
+
+The SDK may display `Claude Ultra` while the native subscription ID remains
+`max`. That display label is supported with a verified native `max` account;
+keep `planType` matched to the native CLI ID rather than the marketing label.
+
+After changing subscription plans, reconnect the existing managed account in
+Connections. Verified sign-in updates its plan while preserving its account ID,
+native configuration directory and conversation history. Saved turns retain
+their original custody checks; reconnect does not replay an uncertain turn or
+automatically migrate an existing session's retained plan identity.
 
 ```json
 {
