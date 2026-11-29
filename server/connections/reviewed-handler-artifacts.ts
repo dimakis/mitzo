@@ -245,7 +245,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/features/ios-notification-approval-recovery.md':
     '25c69af97177d864958bff98a953bd9cb0e12aa67f09bf45349b5e4f67757671',
   '../../docs/features/personal-claude-local.md':
-    '874a513f4b8d71c61ddafab7d878c79786538c52aee5e6cca205585304c7d58d',
+    '94f32b179200098f714d339db705ef398b308c806bdc54e94ae0285fa08ef919',
   '../../docs/features/session-resource-removal.md':
     'd4cc0ee7798066e6f2742a0d577ced6e3fe181706c506db1b152a34e18898c59',
   '../../docs/features/session-timers.md':
@@ -2655,11 +2655,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/claude-account-history.test.ts':
     'd6436f966881065bde719731ae07639f18694465b595eaa52d611173f58b4bb0',
   '../__tests__/claude-account-login.test.ts':
-    'ec39e133535b7169f1733196aa8543f60975cb9b79466f3e1568c99b305a1993',
+    'f288baeba583eb1ca18a9a1dce9bc321fab7a6f89c0ca3d447eb3018cedec3fc',
   '../__tests__/claude-account-router.test.ts':
     '0466af14870c32b60b80fd8f467bcdc1dcd98eb429ae069c8bcccf1392b9ab16',
   '../__tests__/claude-account-store.test.ts':
-    '5d3f79a78607600f8d116bfd3e6f2259ebf3570ca1230b6fb301d96cdcb99499',
+    'cfb262e6b02814f94975c5ea2dc24e8f9cdd1b70d80095fa873d99e1528eaf8a',
   '../__tests__/claude-child-diagnostics.test.ts':
     'c3a7e87a6a63b3b8f97f1bfd7f013e6bf4964d97e90a0b6be2fdf63afc0e5453',
   '../__tests__/claude-coordination-consultation.test.ts':
@@ -3953,7 +3953,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '7479fc4e14433a5f918f4f931a027164b063aabf2950bb9a349c5d283f12d7a4',
   '../claude-account-login.ts': '3857b02e3b4db1d5f869475721d72504348f72c3fe66dfe86f71f0d539061934',
   '../claude-account-router.ts': 'd2fb76fc573f246ddbfc57a8ef3c3ab3450737c16a9ae3364326b9865e01f04d',
-  '../claude-account-store.ts': '53373172b027efbdebe60216646ddee34d26c52e47dddb051d630c3e9b0cd3e2',
+  '../claude-account-store.ts': 'bf83032af116ff7093d007bb07fa974826ae594b1619711afda7687716aa27da',
   '../claude-child-diagnostics.ts':
     'feb3b816e40224e5c1b96483b96b08a9c793c39cbd0d6d20a7c6ec8fed862ec1',
   '../claude-login-process.ts': '302589ac714b47a5cc8f737f76192dee55579bc4cf1a9f17f1793b4169b9fbc2',
