@@ -387,7 +387,7 @@ export function ClaudeAccountConnection({ accountId: selectedAccountId }: { acco
   return (
     <section className="connections-setup" aria-labelledby="claude-connect-heading">
       <h2 id="claude-connect-heading">Claude subscription</h2>
-      <p>Connect your Claude Pro or Max account for chats on Local Mac.</p>
+      <p>Connect your Claude Pro, Max or Ultra account for chats on Local Mac.</p>
       {!snapshot && !error && <p role="status">Loading Claude account status…</p>}
       {snapshot?.enabled === false && <p>Claude subscription sign-in requires Local Mac.</p>}
       {authority &&
@@ -396,7 +396,7 @@ export function ClaudeAccountConnection({ accountId: selectedAccountId }: { acco
             <div className="access-row-copy">
               <h3>{account.label}</h3>
               <p>
-                {account.email} · {account.planType === 'max' ? 'Max' : 'Pro'}
+                {account.email} · {{ pro: 'Pro', max: 'Max', ultra: 'Ultra' }[account.planType]}
               </p>
               <p className="workspace-muted">
                 Last connected {new Date(account.verifiedAt).toLocaleString()}

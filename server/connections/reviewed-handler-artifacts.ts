@@ -473,7 +473,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/ChatWelcome.tsx':
     'be4dd3a9269459ddbfeeab8daa3b55c3fdc12bad84f12446a4dece772036ae5f',
   '../../frontend/src/components/ClaudeAccountConnection.tsx':
-    '6de46bf9ef603fd3ec780fbdb9de8bd21ff61ee80481524ccb86c297ee9670c2',
+    '6daf3f7c8a85db7ffc3c901ae1a3462ab12b49ffa10afa9c5bd5904f3d82e8f4',
   '../../frontend/src/components/CodexQueueStatus.css':
     'e6fe728282f4c522a33bc71128880ceec14c0bee1814f061d88975d699295032',
   '../../frontend/src/components/CodexQueueStatus.tsx':
@@ -773,7 +773,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/__tests__/ChatReplyVisibleSource.test.tsx':
     '0986c45f5bd81c9ee8422245c9e93cca8acb0bf8c856771c55b35188206af093',
   '../../frontend/src/components/__tests__/ClaudeAccountConnection.test.tsx':
-    '694576397ee6952731085923af0ea18a2025bd96e0bf8864cf6ed6718ab25bea',
+    'a288efadd0d0a96f307aeb00629680505ffc6c7d6140186ad3a702357cc65167',
   '../../frontend/src/components/__tests__/CodexQueueStatus.local-recovery.test.tsx':
     '427a07c94b7e92d850c1498b1af07ff3735c56375b22f8686c31070fe0a7afd2',
   '../../frontend/src/components/__tests__/CodexQueueStatus.test.tsx':
@@ -1171,7 +1171,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/lib/chat-storage-write.ts':
     '5ee77bede642adace111a8de275dbcd9b4c06e204fc4cee6110e4aaf8cb5ef8f',
   '../../frontend/src/lib/claude-account-api.ts':
-    '6434a06f5350267b263fec65b38fa80b81809e5f4cb3875ac8c2fbf97013e7dc',
+    '4ec46aece8aa8bbbf470eaf30205272bcfe90e8b1ecd9a2ea00089c99c079308',
   '../../frontend/src/lib/command-delivery-tracing.ts':
     '4f7a5fb2b5a4f4a0d39244121022efd1e3e90f52280dc367561924b9f4ca49d4',
   '../../frontend/src/lib/compaction-presentation.ts':
@@ -1324,7 +1324,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/ConnectionsRoute.tsx':
     '73524a2b6ff2a19bb6a7bced8a99f7f5f3cec3aeb6d3f50957f948d7ce11e14e',
   '../../frontend/src/pages/ConnectionsView.tsx':
-    '9781df7959b8b27362f2bc3928662b595b8298e52f6bc053ffd54975a1ff65e5',
+    'ff23af0f7f0c5c4e0388ee3e1f731b0a98079100d1a5ca86779748d9599d29b3',
   '../../frontend/src/pages/DesktopChatView.tsx':
     '8a51ac963d1717d34aa5b5d96feac5a295028145c528f57af83669be418e4e6a',
   '../../frontend/src/pages/FileViewer.tsx':
@@ -1738,7 +1738,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/ordinary-local-vertex-admission.ts':
     '5d7c87e31ba37b722c21713d1ec3cad3131ba343e3c08ccb5aa5f8da53a29703',
   '../../packages/protocol/src/ordinary-local-vertex-custody.ts':
-    '727a2f43424d9d554fa9f4746b040c3f9c19e17f067fa53163a33ed886578c78',
+    '1c124c3c2294e9a66c868178855d289571a560ecb9ceca5d323fb749ffdb27f8',
   '../../packages/protocol/src/ordinary-openshell-admission.ts':
     'e0bf739a1a01a4a0068710b6297a890319a9a0d0c52caef40a66317a3f09d451',
   '../../packages/protocol/src/ordinary-prepared-session.ts':
@@ -2445,7 +2445,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/chat-status-freshness.spec.ts':
     '7a5572da530b785993e34d4d3ac2dd7903277006f865d588d98d6165869acf3a',
   '../../tests/offline/claude-account-connect.spec.ts':
-    '9df4eff1a83102920a5d1b06dc90d8df84f941c5a5d96fb27eff87d401e33b3b',
+    'd4a90c2db5902ae890269995a23eac54d2cf3106ea7f56a3868ada90d31363bc',
   '../../tests/offline/composer-receipt.spec.ts':
     'ead7e8106a8b7ff0a9bcec66f222e055dc1546cd467f4b95dd0b62d266a3e56b',
   '../../tests/offline/device-continuity.spec.ts':
@@ -2673,13 +2673,13 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/claude-login-supervisor.test.ts':
     'b5bff226051d8e7ff843e301aaec27868146745622993cc625d46adc72ba05e9',
   '../__tests__/claude-login-verification.test.ts':
-    '797dbf9475236f698f540b928498b856aa43bfa2ad1ebc71dd0b28a36065659f',
+    'a7dd3a2239ae0fe9b0a7763738f6264a88762561065aea97d8d5e6a29a039613',
   '../__tests__/claude-managed-profiles.test.ts':
-    'a68e41f0a6117e120509894afb4f35c92e7e4487c813cbf7d092969a5c358aea',
+    '61341f02460d77f8492c36ab6062acb8620e27665e6864bc12f1ec825472578d',
   '../__tests__/claude-message-retractions.test.ts':
     '8ead4ee1b0c243c55ccb0a0c320eacd4afc74e9f0eaaba10019f851c54e82b53',
   '../__tests__/claude-model-discovery.test.ts':
-    '53842f767f4e40930f2c6f2315ae367a472debbbd6dbf482e14caacb8638bc09',
+    '16d1c728cbc708bae52020f0c6d3cf11e751d578e662689645827d80cf640dfa',
   '../__tests__/claude-native-development.test.ts':
     '5b4f3ca5f844921e7fb660e53f8027ae7ad306d6680692ba69b8b1f013d79379',
   '../__tests__/claude-personal-account.test.ts':
@@ -2695,7 +2695,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/claude-startup-context.test.ts':
     'ef9a5ed33d3f8a814bcad92e55d7681c0dbfdeca61eb9df7f5d59960bac5a5f6',
   '../__tests__/claude-subscription-custody.test.ts':
-    '270f461db2e609a28195f1407457369f5371ef9892a0bf1f57cf7887b238edc1',
+    'ee2583f154fdc6bf0a745b89e2eab03c38fa83511384a6db59eb3e5b02e447d9',
   '../__tests__/codex-api-provider.test.ts':
     '16b4e9bc67c63ffedd1c6587fe680965c930dbd0e6d8a88f3d4d27607dd78e82',
   '../__tests__/codex-app-server-client.test.ts':
@@ -3873,7 +3873,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '5ae8b1e43c22f3047d2e94b21345f9a3cd0675d8605c3d3d9420532e59448209',
   '../account-harness-connection.ts':
     'a964b559eb869ac947edd14c6ce68cdaac114255af8d8b347bd34b81401fe856',
-  '../account-profiles.ts': '594631b5682fe15043a0b7a87c0c94415a2557c2d25394702290dea427479f10',
+  '../account-profiles.ts': 'bc8d9b819f2c2a51ea03d44b5450fa11a4e0f52436f373eeede02e9926055e02',
   '../adviser-harness-failure.ts':
     'ac311607c69114d86322ad600a9ed79b0d946d9cd6a2552c91448154b4ffd050',
   '../adviser-harness-runtime.ts':
@@ -3953,10 +3953,10 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '7479fc4e14433a5f918f4f931a027164b063aabf2950bb9a349c5d283f12d7a4',
   '../claude-account-login.ts': '3857b02e3b4db1d5f869475721d72504348f72c3fe66dfe86f71f0d539061934',
   '../claude-account-router.ts': 'd2fb76fc573f246ddbfc57a8ef3c3ab3450737c16a9ae3364326b9865e01f04d',
-  '../claude-account-store.ts': '99d6054f487411d9a208613a0c5d0733bd29669151dffe5cb15fb5aa6da9cbd6',
+  '../claude-account-store.ts': '53373172b027efbdebe60216646ddee34d26c52e47dddb051d630c3e9b0cd3e2',
   '../claude-child-diagnostics.ts':
     'feb3b816e40224e5c1b96483b96b08a9c793c39cbd0d6d20a7c6ec8fed862ec1',
-  '../claude-login-process.ts': 'ef2e7682ce50b1fa9a53b415f18ab63be862154f4d64f8bdea469545ed6346ee',
+  '../claude-login-process.ts': '302589ac714b47a5cc8f737f76192dee55579bc4cf1a9f17f1793b4169b9fbc2',
   '../claude-login-supervisor.cjs':
     '14b9ae4e9f2fbbf279140e4024e0d15a473b74e2eaf9cd89148d301c13c858c9',
   '../claude-message-retractions.ts':
@@ -3970,7 +3970,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../claude-startup-context.ts':
     '3cc22640b2c8eb70f3886224c3fff433b535056d88fea3d3bf12fb950f9edb96',
   '../claude-subscription-custody.ts':
-    'c05bce6c0a5268dcc2e0fe5072bcaf0a1d1d53c2063a55350e239045fb34e0b1',
+    '2dd8c24eeeeca717c1560417ec6f2c4cf95cf5f67f9d04115cf18ad33e3965be',
   '../codex-account.ts': '3cec7e112fae3db683086ff96ec8dde029a6087272f403ce21f65228022eca1c',
   '../codex-admission-preparation.ts':
     '0cb595a8fed20de735d4fa718544baf1a36ccebf3beecc763badd696e4af3098',

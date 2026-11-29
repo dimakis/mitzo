@@ -66,30 +66,40 @@ it('reports failed Check sign-in when the native status passes but the SDK accou
   expect(profiles.catalog()[0].signIn?.status).toBe('failed');
   expect(f.accountInfo).toHaveBeenCalledOnce();
 });
-it('reads native model capabilities without a prompt and closes its isolated metadata query', async () => {
-  const f = fixture();
-  const result = await discoverClaudeModels(f.env, new AbortController().signal);
-  expect(result).toEqual([
-    { id: 'opus', label: 'Claude Opus', reasoningEfforts: ['low', 'high', 'max'] },
-    { id: 'haiku', label: 'Claude Haiku' },
-  ]);
-  const request = vi.mocked(query).mock.calls.at(-1)![0];
-  expect(request.options).toMatchObject({
-    env: f.env,
-    tools: [],
-    settingSources: [],
-    strictMcpConfig: true,
-    persistSession: false,
-    settings: { disableAllHooks: true },
-  });
-  expect(typeof request.prompt).not.toBe('string');
-  const messages = [];
-  for await (const message of request.prompt as AsyncIterable<unknown>) messages.push(message);
-  expect(messages).toEqual([]);
-  expect(f.verify).toHaveBeenCalledTimes(2);
-  expect(f.close).toHaveBeenCalledOnce();
-  expect(existsSync(request.options!.cwd!)).toBe(false);
-});
+it.each(['max', 'ultra'])(
+  'reads native %s model capabilities without a prompt and closes its isolated metadata query',
+  async (plan) => {
+    const f = fixture();
+    f.env.MITZO_CLAUDE_EXPECTED_PLAN = plan;
+    f.accountInfo.mockResolvedValueOnce({
+      apiProvider: 'firstParty',
+      email: f.env.MITZO_CLAUDE_EXPECTED_EMAIL,
+      subscriptionType: plan === 'ultra' ? 'Claude Ultra' : 'Claude Max',
+      apiKeySource: 'none',
+    });
+    const result = await discoverClaudeModels(f.env, new AbortController().signal);
+    expect(result).toEqual([
+      { id: 'opus', label: 'Claude Opus', reasoningEfforts: ['low', 'high', 'max'] },
+      { id: 'haiku', label: 'Claude Haiku' },
+    ]);
+    const request = vi.mocked(query).mock.calls.at(-1)![0];
+    expect(request.options).toMatchObject({
+      env: f.env,
+      tools: [],
+      settingSources: [],
+      strictMcpConfig: true,
+      persistSession: false,
+      settings: { disableAllHooks: true },
+    });
+    expect(typeof request.prompt).not.toBe('string');
+    const messages = [];
+    for await (const message of request.prompt as AsyncIterable<unknown>) messages.push(message);
+    expect(messages).toEqual([]);
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    expect(f.close).toHaveBeenCalledOnce();
+    expect(existsSync(request.options!.cwd!)).toBe(false);
+  },
+);
 it.each(['identity', 'custody', 'cancelled'])(
   'rejects %s changes and closes the metadata query',
   async (failure) => {

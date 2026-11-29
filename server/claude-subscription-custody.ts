@@ -57,9 +57,11 @@ export function assertClaudeSubscriptionAccount(
   const plan =
     info.subscriptionType === 'Claude Max' || info.subscriptionType === 'max'
       ? 'max'
-      : info.subscriptionType === 'Claude Pro' || info.subscriptionType === 'pro'
-        ? 'pro'
-        : undefined;
+      : info.subscriptionType === 'Claude Ultra' || info.subscriptionType === 'ultra'
+        ? 'ultra'
+        : info.subscriptionType === 'Claude Pro' || info.subscriptionType === 'pro'
+          ? 'pro'
+          : undefined;
   const mismatches: IdentityDiagnostic['mismatches'] = [];
   if (!info.email || info.email.toLowerCase() !== env.MITZO_CLAUDE_EXPECTED_EMAIL?.toLowerCase())
     mismatches.push('email');
@@ -139,7 +141,7 @@ const Status = z.object({
   authMethod: z.literal('claude.ai'),
   apiProvider: z.literal('firstParty'),
   email: z.email(),
-  subscriptionType: z.enum(['pro', 'max']),
+  subscriptionType: z.enum(['pro', 'max', 'ultra']),
 });
 
 /** Native Claude owns OAuth and token refresh. Only account/root/binary identity is retained here. */

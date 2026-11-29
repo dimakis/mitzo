@@ -12,6 +12,8 @@ import {
 it.each([
   ['Claude Max', 'max'],
   ['Claude Pro', 'pro'],
+  ['Claude Ultra', 'ultra'],
+  ['ultra', 'ultra'],
   ['max', 'max'],
   ['pro', 'pro'],
 ])('accepts the SDK subscription label %s for the configured %s plan', (subscriptionType, plan) => {
@@ -25,6 +27,7 @@ it.each([
 
 it.each([
   { subscriptionType: 'Claude Pro' },
+  { subscriptionType: 'Claude Ultra' },
   { subscriptionType: 'Claude Team' },
   { subscriptionType: 'Claude API' },
   { subscriptionType: undefined },
@@ -93,7 +96,7 @@ const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-function fixture(failNativeCommand = false) {
+function fixture(failNativeCommand = false, plan = 'max') {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-custody-')));
   roots.push(root);
   const config = join(root, 'personal');
@@ -113,7 +116,7 @@ function fixture(failNativeCommand = false) {
     authMethod: 'claude.ai',
     apiProvider: 'firstParty',
     email: 'person@example.test',
-    subscriptionType: 'max',
+    subscriptionType: plan,
   };
   const writeStatus = (value = identity) => writeFileSync(status, JSON.stringify(value));
   writeStatus();
@@ -122,21 +125,24 @@ function fixture(failNativeCommand = false) {
     HOME: root,
     CLAUDE_CONFIG_DIR: config,
     MITZO_CLAUDE_EXPECTED_EMAIL: identity.email,
-    MITZO_CLAUDE_EXPECTED_PLAN: 'max',
+    MITZO_CLAUDE_EXPECTED_PLAN: plan,
   };
   return { root, config, executable, identity, env, writeStatus };
 }
-it('verifies the native CLI account without persisting tokens and permits refresh for the same identity', async () => {
-  const f = fixture(),
-    custody = ClaudeSubscriptionCustody.capture(f.env, f.executable);
-  await custody.verify(f.env, new AbortController().signal);
-  expect(
-    ClaudeSubscriptionCustody.reopen(custody.snapshot(), f.env, f.executable).snapshot(),
-  ).toEqual(custody.snapshot());
-  expect(JSON.stringify(custody.snapshot())).not.toMatch(/accessToken|refreshToken/);
-  f.writeStatus();
-  await custody.verify(f.env, new AbortController().signal);
-});
+it.each(['max', 'ultra'])(
+  'verifies and reopens native %s custody without persisting tokens',
+  async (plan) => {
+    const f = fixture(false, plan),
+      custody = ClaudeSubscriptionCustody.capture(f.env, f.executable);
+    await custody.verify(f.env, new AbortController().signal);
+    expect(
+      ClaudeSubscriptionCustody.reopen(custody.snapshot(), f.env, f.executable).snapshot(),
+    ).toEqual(custody.snapshot());
+    expect(JSON.stringify(custody.snapshot())).not.toMatch(/accessToken|refreshToken/);
+    f.writeStatus();
+    await custody.verify(f.env, new AbortController().signal);
+  },
+);
 it('runs a deployed release binary for retained custody but refuses an in-place binary change', () => {
   const f = fixture(),
     custody = ClaudeSubscriptionCustody.capture(f.env, f.executable);

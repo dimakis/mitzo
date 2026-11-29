@@ -12,7 +12,7 @@ import {
 
 export const ClaudeIdentity = z.strictObject({
   email: z.email(),
-  planType: z.enum(['pro', 'max']),
+  planType: z.enum(['pro', 'max', 'ultra']),
 });
 export type ClaudeIdentity = z.infer<typeof ClaudeIdentity>;
 export const ClaudeLoginInput = z.strictObject({
