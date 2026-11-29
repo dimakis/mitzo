@@ -78,16 +78,15 @@ export class PrMonitorLeases {
         };
         if (!this.current(scope)) return null;
         const prior = this.row(s.id);
-        if (prior && now < prior.last_seen_at) {
-          this.invalidate(s.id);
+        // A competitor's clock was read before it waited for this lock, so it
+        // can be slightly older or newer than the owner's. A live owner therefore
+        // coalesces competitors without any write: only the owner's own checks
+        // advance the clock high-water mark, and acquisition never fences or
+        // poisons another owner's token.
+        if (prior?.owner_token && prior.revision === s.revision && now < prior.expires_at)
           return null;
-        }
-        if (prior?.owner_token && prior.revision === s.revision && now < prior.expires_at) {
-          this.db
-            .prepare('UPDATE pr_monitor_leases SET last_seen_at=? WHERE subscription_id=?')
-            .run(now, s.id);
-          return null;
-        }
+        // Behind retained history: mint no new generation until the clock passes it.
+        if (prior && now < prior.last_seen_at) return null;
         const generation = (prior?.generation ?? 0) + 1;
         if (!Number.isSafeInteger(generation)) throw Error('observation_generation_exhausted');
         const claim: PrMonitorClaim = {

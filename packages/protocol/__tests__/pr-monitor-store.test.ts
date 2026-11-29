@@ -380,14 +380,7 @@ describe('PR monitor event-store owner', () => {
     (code) => {
       const s = open();
       s.prMonitor.create('request', input());
-      s.prMonitor.fail(
-        'ordinary:user',
-        'chat',
-        id,
-        1,
-        { code, stage: 'read', nextRefreshAt: 62000 },
-        2000,
-      );
+      failClaimed(s, { code, stage: 'read', nextRefreshAt: 62000 });
       const view = s.prMonitor.read('ordinary:user', 'chat', id);
       expect(view.subscription.lifecycle).toBe('paused');
       expect(view.refreshState).toBe('backoff');

@@ -284,6 +284,21 @@ it('fails conservatively on expiry, backward/invalid clocks and does not revive 
   expect(() => f.a.prMonitor.leases.assert(next, 2001)).toThrow('observation_claim_lost');
   expect(() => f.acquire(f.b, NaN)).toThrow('invalid_observation_clock');
 });
+it('keeps a live owner when competitors read their clocks before or after the owner', () => {
+  const f = fixture();
+  const claim = f.acquire(f.a, 1000);
+  f.a.prMonitor.leases.assert(claim, 1005);
+  // A competitor whose clock read is newer than the owner's next check coalesces
+  // without moving the owner's high-water mark.
+  expect(f.acquire(f.b, 1010)).toBeNull();
+  expect(() => f.a.prMonitor.leases.assert(claim, 1008)).not.toThrow();
+  // A competitor whose clock read is older than the owner's last check neither
+  // poisons nor fences the live token.
+  expect(f.acquire(f.b, 1006)).toBeNull();
+  expect(() => f.a.prMonitor.leases.assert(claim, 1009)).not.toThrow();
+  expect(() => f.publish(claim, 1009)).not.toThrow();
+  expect(f.view().snapshot).not.toBeNull();
+});
 it('keeps one bounded row and monotonic generations across many acquisitions and releases', () => {
   const f = fixture();
   let generation = 0;
