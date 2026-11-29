@@ -249,6 +249,15 @@ describe('checkWorktreePolicy', () => {
       expect(await checkWorktreePolicy(session, 'Bash', { command }, { pathProbe: rootOnly })).toBe(
         null,
       );
+      // A quote after the path that closes one opened earlier in the word is safe.
+      expect(
+        await checkWorktreePolicy(
+          session,
+          'Bash',
+          { command: `python3 -c 'requests.get("/traces/abc")'` },
+          { pathProbe: rootOnly },
+        ),
+      ).toBeNull();
     });
 
     it('still refuses paths whose nearest existing ancestor is writable', async () => {
@@ -326,6 +335,11 @@ describe('checkWorktreePolicy', () => {
         '/nope',
       ],
       ['code punctuation joined to path text', 'echo x > $(echo /nope),/f', '/nope'],
+      [
+        'quote opened after the path spans a space',
+        'echo x > /Volumes/My" Drive/f"',
+        '/Volumes/My',
+      ],
     ])('refuses non-literal or privileged references (%s)', async (_case, command, path) => {
       expect(await checkWorktreePolicy(session, 'Bash', { command }, { pathProbe: rootOnly })).toBe(
         refusal(path),

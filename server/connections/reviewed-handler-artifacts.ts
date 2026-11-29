@@ -1586,7 +1586,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/harness/src/tool-tiers.ts':
     '9738cbac21f86ced4c24769d551a139f2c30b9b4e93adf6e6e74b876b7bb6c32',
   '../../packages/harness/src/worktree-guard.ts':
-    'f46707f05d332198fa571a97e68224ed444f2bfcf42059f0f9bc53cf5566a28e',
+    '6b43d840f76c3b7369f37548a2ea782675768e4a3e233c0c87b25b750fee5ad3',
   '../../packages/protocol/__tests__/collaboration-conversation.test.ts':
     'c5fcb68fc501fd84a14b71a76ba1d18e8d61614e50ceb0dd30227c54937e5311',
   '../../packages/protocol/__tests__/collaboration-durable-transcript.test.ts':

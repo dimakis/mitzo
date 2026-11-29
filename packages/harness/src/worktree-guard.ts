@@ -113,9 +113,31 @@ const SHELL_EXPANSION_CHARS = /[$`\\*?[{~]/;
  * The rest of the path's word may contain only terminators (shell operators and
  * common code punctuation). Any further text joins the path or a preceding
  * substitution into one word: `$(dirname /nope)/target` writes to `//target`.
- * Quote characters contribute no text to the word, so `get("/x")'` stays literal.
+ * Quote characters contribute no text to the word, so `-c 'get("/x")'` stays
+ * literal; {@link suffixOpensQuote} refuses a quote that would instead open one.
  */
 const PATH_TERMINATOR = /^[;|&)<>,\]}'"]*$/;
+
+/**
+ * Whether a quote in the suffix opens a new quoted span. The suffix is cut at the
+ * first whitespace, so an opened quote would carry the same shell word past it:
+ * `> /Volumes/My" Drive/f"` writes to `/Volumes/My Drive/f`, not `/Volumes/My`.
+ * Only a quote closing one opened earlier in the word (prefix or match) is safe.
+ */
+function suffixOpensQuote(head: string, suffix: string): boolean {
+  let open: string | undefined;
+  for (const char of head) {
+    if (char !== '"' && char !== "'") continue;
+    if (!open) open = char;
+    else if (char === open) open = undefined;
+  }
+  for (const char of suffix) {
+    if (char !== '"' && char !== "'") continue;
+    if (!open) return true;
+    if (char === open) open = undefined;
+  }
+  return false;
+}
 /** Bound on the filesystem probes: autofs roots such as /net can stall lookups. */
 const PATH_PROBE_TIMEOUT_MS = 500;
 /** Commands that write on behalf of another, possibly privileged, user. */
@@ -129,7 +151,8 @@ function isLiteralReference(command: string, start: number, end: number, path: s
   return (
     !SHELL_EXPANSION_CHARS.test(prefix) &&
     !SHELL_EXPANSION_CHARS.test(suffix) &&
-    PATH_TERMINATOR.test(suffix)
+    PATH_TERMINATOR.test(suffix) &&
+    !suffixOpensQuote(command.slice(wordStart, end), suffix)
   );
 }
 
