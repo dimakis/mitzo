@@ -288,7 +288,7 @@ export async function verifyClaudeLoginIdentity(
       authMethod: z.literal('claude.ai'),
       apiProvider: z.literal('firstParty'),
       email: z.email(),
-      subscriptionType: z.enum(['pro', 'max']),
+      subscriptionType: z.enum(['pro', 'max', 'ultra']),
     })
     .parse(JSON.parse(stdout));
   const selected = {

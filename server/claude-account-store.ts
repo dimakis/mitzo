@@ -12,7 +12,7 @@ import {
 
 export const ClaudeIdentity = z.strictObject({
   email: z.email(),
-  planType: z.enum(['pro', 'max']),
+  planType: z.enum(['pro', 'max', 'ultra']),
 });
 export type ClaudeIdentity = z.infer<typeof ClaudeIdentity>;
 export const ClaudeLoginInput = z.strictObject({
@@ -231,12 +231,10 @@ export class ClaudeAccountStore {
     });
     this.db.transaction(() => {
       const previous = this.accounts().find((row) => row.id === account.id);
-      if (
-        previous &&
-        (previous.email.toLowerCase() !== account.email.toLowerCase() ||
-          previous.planType !== account.planType)
-      )
-        throw Error('Sign in with the original Claude account and plan');
+      // A verified reconnect may observe a subscription upgrade or downgrade.
+      // Keep the original account and native config custody; never replace its owner.
+      if (previous && previous.email.toLowerCase() !== account.email.toLowerCase())
+        throw Error('Sign in with the original Claude account');
       this.db
         .prepare('INSERT OR REPLACE INTO accounts VALUES (?, ?)')
         .run(account.id, JSON.stringify(account));

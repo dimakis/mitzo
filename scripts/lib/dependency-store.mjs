@@ -7,6 +7,7 @@ import {
   chmod,
   cp,
   lstat,
+  lutimes,
   mkdir,
   mkdtemp,
   readFile,
@@ -19,7 +20,7 @@ import {
   open,
 } from 'node:fs/promises';
 import { userInfo } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 
 export const dependencyStoreRoot = () =>
@@ -103,21 +104,89 @@ async function workspacePaths(cwd) {
     .sort();
 }
 
+// npm runs these during `npm ci`; their code shapes the installed tree.
+const installHooks = [
+  'preinstall',
+  'install',
+  'postinstall',
+  'preprepare',
+  'prepare',
+  'postprepare',
+];
+// Hook commands this module can follow precisely. Anything else (npm run, npx,
+// shells, quoting, substitution) is incomplete and keys the whole scripts tree.
+const inputFreeCommands = new Set(['husky', 'true']);
+const nodeScript = /^(?:\.\/)?[\w@.-]+(?:\/[\w@.-]+)*\.[cm]?js$/;
+function hookInputs(command, path) {
+  if (/[`$"'\\<>()]/.test(command)) return null;
+  const inputs = [];
+  for (const segment of command.split(/&&|\|\||[;|\n]/)) {
+    const [program, first, ...rest] = segment.trim().split(/\s+/).filter(Boolean);
+    if (!program || (inputFreeCommands.has(program) && first === undefined)) continue;
+    // node-gyp builds from native source the identity already hashes.
+    if (program === 'node-gyp' && path === 'packages/sqlite-file-owner') continue;
+    if (program === 'node' && nodeScript.test(first ?? '') && !rest.some((a) => a.includes('/')))
+      inputs.push(first);
+    else return null;
+  }
+  return inputs;
+}
+const relativeImport =
+  /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"](\.\.?\/[^'"]+)['"]/gm;
+const lifecycleFileLimit = 200;
+
+/** Files that install lifecycle hooks execute, with their relative imports.
+ * Anything not provably resolved is incomplete, and the identity then keys
+ * the whole scripts tree as before rather than trusting a partial list. */
+export async function lifecycleInputs(cwd) {
+  const files = new Set();
+  const pending = [];
+  for (const path of ['', ...(await workspacePaths(cwd))]) {
+    const filename = join(cwd, path, 'package.json');
+    if (!(await exists(filename))) continue;
+    const scripts = JSON.parse(await readFile(filename, 'utf8')).scripts ?? {};
+    for (const hook of installHooks) {
+      if (typeof scripts[hook] !== 'string') continue;
+      const inputs = hookInputs(scripts[hook], path);
+      if (!inputs) return { complete: false, files: [] };
+      for (const reference of inputs) pending.push(join(cwd, path, reference));
+    }
+  }
+  while (pending.length) {
+    const file = resolve(pending.pop());
+    const name = relative(cwd, file);
+    if (files.has(name)) continue;
+    const info = inside(cwd, file) ? await exists(file) : null;
+    if (!info?.isFile() || files.size >= lifecycleFileLimit) return { complete: false, files: [] };
+    files.add(name);
+    if (!/\.[cm]?js$/.test(file)) continue;
+    for (const [, specifier] of (await readFile(file, 'utf8')).matchAll(relativeImport))
+      pending.push(join(dirname(file), specifier));
+  }
+  return { complete: true, files: [...files].sort() };
+}
+
 export async function dependencyIdentity(cwd, runtime) {
   const manifests = [];
   for (const path of ['', ...(await workspacePaths(cwd))]) {
     const filename = join(cwd, path, 'package.json');
     if (await exists(filename)) manifests.push([path, await fileDigest(filename)]);
   }
+  const lifecycle = await lifecycleInputs(cwd);
   return hash(
     JSON.stringify({
-      schema: 2,
+      schema: 3,
       lock: await fileDigest(join(cwd, 'package-lock.json')),
       runtime,
       manifests,
       native: await inventory(join(cwd, 'packages/sqlite-file-owner'), { nativeSource: true }),
-      // Root lifecycle hooks and vendored packages can change without a lock edit.
-      scripts: await inventory(join(cwd, 'scripts'), { nativeSource: true }),
+      // Install hooks and vendored packages can change without a lock edit.
+      // Unrelated scripts are excluded so ordinary work keeps its store hit.
+      lifecycle: lifecycle.complete
+        ? await Promise.all(
+            lifecycle.files.map(async (name) => [name, await fileDigest(join(cwd, name))]),
+          )
+        : await inventory(join(cwd, 'scripts'), { nativeSource: true }),
       vendor: await inventory(join(cwd, 'vendor'), { nativeSource: true }),
     }),
   );
@@ -230,15 +299,80 @@ async function cleanupAfter(work, primary) {
   }
 }
 
+async function readOwner(lock) {
+  try {
+    return JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8'));
+  } catch (cause) {
+    if (cause.code === 'ENOENT' || cause instanceof SyntaxError) return null;
+    throw cause;
+  }
+}
+async function writeOwner(lock, owner) {
+  const pending = join(lock, `.owner-${randomUUID()}`);
+  await writeFile(pending, JSON.stringify(owner), { flag: 'wx' });
+  await rename(pending, join(lock, 'owner.json'));
+}
+/** Only a recorded owner process that has exited is recoverable. */
+async function deadOwner(lock) {
+  const owner = await readOwner(lock);
+  if (!Number.isInteger(owner?.pid) || owner.pid <= 0) return null;
+  try {
+    process.kill(owner.pid, 0);
+    return null;
+  } catch (cause) {
+    return cause.code === 'ESRCH' ? owner : null;
+  }
+}
+
+/** Host writer locks record their owner process. A scheduled job killed while
+ * holding one must not block every later run, so a lock whose recorded owner
+ * has exited is recovered; an unidentified or live owner remains busy. */
+export async function acquireHostLock(lock, { onReclaim } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await mkdir(lock);
+    } catch (cause) {
+      if (cause.code !== 'EEXIST') throw cause;
+      const owner = attempt === 0 ? await deadOwner(lock) : null;
+      if (!owner) throw error('writer_busy');
+      const tomb = `${lock}.stale-${randomUUID()}`;
+      await rename(lock, tomb);
+      if ((await readOwner(tomb))?.pid !== owner.pid) {
+        // Another process replaced the lock between the check and the move:
+        // put it back, and report if that is impossible (inspect both paths).
+        const busy = error('writer_busy');
+        await cleanupAfter(() => rename(tomb, lock), busy);
+        throw busy;
+      }
+      await onReclaim?.(owner);
+      await rm(tomb, { recursive: true });
+      continue;
+    }
+    await writeOwner(lock, { pid: process.pid, startedAt: Date.now() });
+    return {
+      update: (fields) => writeOwner(lock, { pid: process.pid, startedAt: Date.now(), ...fields }),
+    };
+  }
+}
+
+/** Host-only. Remove a recorded abandoned build, never anything outside .builds. */
+export async function removeAbandonedBuild(store, build) {
+  if (typeof build !== 'string' || !isAbsolute(build)) return;
+  const builds = join(resolve(store), '.builds');
+  if (!inside(builds, resolve(build)) || resolve(build) === builds) return;
+  await removeOwned(resolve(build));
+}
+
 async function withWriter(store, work) {
   await ownedDirectory(store);
   const lock = join(store, '.writer');
-  try {
-    await mkdir(lock);
-  } catch (cause) {
-    if (cause.code === 'EEXIST') throw error('writer_busy');
-    throw cause;
-  }
+  await acquireHostLock(lock, {
+    // Pending publications exist only under this lock: a dead writer's remain.
+    onReclaim: async () => {
+      for (const name of await readdir(store))
+        if (name.startsWith('.pending-')) await removeOwned(join(store, name));
+    },
+  });
   let primary;
   try {
     return await work();
@@ -311,11 +445,59 @@ export async function publishDependencySet({
   });
 }
 
+/** Host-only, read-only lookup: the published entry for this source, built
+ * with the expected toolchain on this platform, if any. The toolchain part
+ * names the Node/npm specification, so a new Node major (new ABI) rebuilds
+ * rather than reusing an entry that tasks on the new runtime cannot match. */
+export async function findDependencySet({ store = dependencyStoreRoot(), cwd, toolchain }) {
+  if (!toolchainPattern.test(toolchain ?? '')) throw error('invalid_toolchain');
+  const entries = join(store, 'entries');
+  if (!(await exists(entries))) return null;
+  for (const key of (await readdir(entries)).filter((name) => keyPattern.test(name)).sort()) {
+    let metadata;
+    try {
+      metadata = JSON.parse(await readFile(join(entries, key, 'entry.json'), 'utf8'));
+    } catch (cause) {
+      if (cause.code === 'ENOENT' || cause instanceof SyntaxError) continue;
+      throw cause;
+    }
+    if (metadata?.schema !== 2 || metadata.key !== key || !metadata.runtime) continue;
+    if (
+      metadata.runtime.platform !== process.platform ||
+      metadata.runtime.arch !== process.arch ||
+      !Array.isArray(metadata.parts) ||
+      !metadata.parts.includes(toolchain)
+    )
+      continue;
+    if ((await dependencyIdentity(cwd, metadata.runtime)) === key) return key;
+  }
+  return null;
+}
+
+/** Host-only. A scheduled run that finds main already seeded records a use. */
+export async function recordDependencySetUse({
+  store = dependencyStoreRoot(),
+  key,
+  now = Date.now(),
+}) {
+  if (!keyPattern.test(key ?? '')) throw error('invalid_entry');
+  return withWriter(store, () => recordLedgerUse(store, key, now));
+}
+
 /** Read-only store access. Stage and hash the private clone before any install
  * path is replaced. A missing or damaged entry falls back to isolated setup. */
-export async function restoreDependencySet({ store = dependencyStoreRoot(), cwd }) {
+export async function restoreDependencySet({
+  store = dependencyStoreRoot(),
+  cwd,
+  platform = process.platform,
+}) {
   const entries = join(store, 'entries');
-  if (!(await exists(entries))) return { status: 'miss' };
+  if (!(await exists(entries)))
+    // The store is a Mac host namespace. A Linux sandbox (OpenShell) without
+    // it cannot use the store at all; say so rather than report a plain miss.
+    return (await exists(store)) || platform === 'darwin'
+      ? { status: 'miss', reason: 'store_not_seeded' }
+      : { status: 'unavailable', reason: 'host_store_not_visible' };
   if ((await lstat(entries)).isSymbolicLink()) throw error('redirected_directory');
   cwd = await realpath(cwd);
   for (const key of (await readdir(entries)).filter((name) => keyPattern.test(name)).sort()) {
@@ -408,17 +590,282 @@ export async function restoreDependencySet({ store = dependencyStoreRoot(), cwd 
       }
     }
   }
-  return { status: 'miss' };
+  return { status: 'miss', reason: 'identity_not_seeded' };
 }
 
-export async function managedDependencyConsumers() {
-  const root = join(userInfo().homedir, '.local', 'share', 'mitzo', 'ordinary-tasks');
-  if (!(await exists(root))) return [];
-  const entries = await readdir(root, { withFileTypes: true });
-  if (entries.length > 10000) throw error('consumer_scan_limit');
-  return entries
-    .filter((entry) => entry.isDirectory() && /^(repo|ordinary)-[a-f0-9-]+$/.test(entry.name))
-    .map((entry) => join(root, entry.name));
+// Per-host copies of caches every task otherwise builds or downloads itself.
+// Tasks receive private copy-on-write clones; they never write these copies.
+export const sharedCacheKinds = ['toolchains', 'node-gyp', 'npm-cache'];
+const sharedRetention = { toolchains: 2, 'node-gyp': 2, 'npm-cache': 1 };
+
+/** Host-only, from a fresh trusted build. An existing key is never replaced
+ * while a task could be cloning it; retention removes superseded keys. */
+export async function publishSharedCache({
+  store = dependencyStoreRoot(),
+  kind,
+  key,
+  // Optional task-computable lookup key when `key` itself is not (toolchains
+  // are keyed by resolved versions but selected by specification).
+  selector,
+  source,
+  now = Date.now(),
+}) {
+  if (
+    !sharedCacheKinds.includes(kind) ||
+    !keyPattern.test(key ?? '') ||
+    (selector !== undefined && !keyPattern.test(selector))
+  )
+    throw error('invalid_shared_cache');
+  store = resolve(store);
+  source = await realpath(source);
+  if (!inside(join(store, '.builds'), source)) throw error('untrusted_build');
+  return withWriter(store, async () => {
+    const parent = await ownedDirectory(store, join(store, 'shared', kind));
+    const destination = join(parent, key);
+    if (!(await exists(destination))) {
+      const pending = await mkdtemp(join(store, '.pending-'));
+      let primary;
+      try {
+        await clone(source, join(pending, 'payload'));
+        const rows = await inventory(join(pending, 'payload'));
+        const modes = await originalModes(source, rows);
+        if (!validModes(modes, rows)) throw error('unsupported_mode');
+        const metadata = {
+          schema: 1,
+          kind,
+          key,
+          ...(selector ? { selector } : {}),
+          inventory: rows,
+          modes,
+          createdAt: now,
+        };
+        await writeFile(join(pending, 'entry.json'), JSON.stringify(metadata), { flag: 'wx' });
+        await permissions(pending, await inventory(pending), false);
+        await chmod(pending, 0o755);
+        await rename(pending, destination);
+        await chmod(destination, 0o555);
+      } catch (cause) {
+        primary = cause;
+        throw cause;
+      } finally {
+        await cleanupAfter(() => removeOwned(pending), primary);
+      }
+    }
+    // Keep the newest keys of this kind (by publication or re-publication).
+    const ledgerPath = join(parent, 'usage.json');
+    const ledger = (await exists(ledgerPath)) ? JSON.parse(await readFile(ledgerPath, 'utf8')) : {};
+    ledger[key] = now;
+    const keep = Object.entries(ledger)
+      .sort(([a, x], [b, y]) => y - x || b.localeCompare(a))
+      .slice(0, sharedRetention[kind])
+      .map(([name]) => name);
+    const removed = [];
+    for (const name of (await readdir(parent)).filter((name) => keyPattern.test(name))) {
+      if (keep.includes(name)) continue;
+      await removeOwned(join(parent, name));
+      removed.push(name);
+    }
+    const pending = join(parent, `.usage-${randomUUID()}`);
+    await writeFile(pending, JSON.stringify(Object.fromEntries(keep.map((k) => [k, ledger[k]]))), {
+      flag: 'wx',
+    });
+    await rename(pending, ledgerPath);
+    return { kind, key, status: 'published', removed };
+  });
+}
+
+/** Task-side, read-only store access. Clones a verified shared cache into an
+ * empty task directory (or replaces an unverified one when `replace`). A
+ * missing, removed or damaged copy is reported and the task proceeds without. */
+export async function restoreSharedCache({
+  store = dependencyStoreRoot(),
+  kind,
+  key,
+  selector,
+  target,
+  replace = false,
+}) {
+  if (!sharedCacheKinds.includes(kind)) throw error('invalid_shared_cache');
+  const parent = join(store, 'shared', kind);
+  if (!(await exists(parent))) return { status: 'miss' };
+  if ((await lstat(parent)).isSymbolicLink()) throw error('redirected_directory');
+  target = resolve(target);
+  const current = await exists(target);
+  if (current && (!current.isDirectory() || current.isSymbolicLink()))
+    throw error('redirected_directory');
+  if (current && !replace && (await readdir(target)).length) return { status: 'present' };
+  let selected = key;
+  if (selected === undefined) {
+    // Without a task-computable key, use the newest copy (of this selector).
+    let newest = -1;
+    for (const name of (await readdir(parent)).filter((name) => keyPattern.test(name))) {
+      try {
+        const metadata = JSON.parse(await readFile(join(parent, name, 'entry.json'), 'utf8'));
+        if (selector !== undefined && metadata?.selector !== selector) continue;
+        if (Number.isFinite(metadata?.createdAt) && metadata.createdAt > newest)
+          [newest, selected] = [metadata.createdAt, name];
+      } catch (cause) {
+        if (cause.code !== 'ENOENT' && !(cause instanceof SyntaxError)) throw cause;
+      }
+    }
+  }
+  if (!keyPattern.test(selected ?? '') || !(await exists(join(parent, selected))))
+    return { status: 'miss' };
+  const entry = join(parent, selected);
+  const temporary = await mkdtemp(join(dirname(target), '.shared-'));
+  let primary;
+  let fallback;
+  try {
+    const metadata = JSON.parse(await readFile(join(entry, 'entry.json'), 'utf8'));
+    if (
+      metadata?.schema !== 1 ||
+      metadata.kind !== kind ||
+      metadata.key !== selected ||
+      !Array.isArray(metadata.inventory) ||
+      !validModes(metadata.modes, metadata.inventory)
+    )
+      throw error('invalid_entry');
+    const payload = join(temporary, 'payload');
+    await clone(join(entry, 'payload'), payload);
+    const rows = await inventory(payload);
+    if (JSON.stringify(rows) !== JSON.stringify(metadata.inventory))
+      throw error('integrity_mismatch');
+    await permissions(payload, rows, true, metadata.modes);
+    if (current) await rename(target, join(temporary, 'previous'));
+    await rename(payload, target);
+    return { status: 'hit', key: selected };
+  } catch (cause) {
+    primary = cause;
+    if (
+      ['integrity_mismatch', 'unsafe_link', 'invalid_entry', 'ENOENT'].includes(cause.code) ||
+      cause instanceof SyntaxError
+    )
+      return (fallback = {
+        status: 'invalid',
+        reason: cause.code === 'ENOENT' ? 'entry_removed' : (cause.code ?? 'invalid_entry'),
+      });
+    // Shared caches are an optimisation: any other clone failure (another
+    // volume, a read denial) is reported and the task installs privately.
+    // A redirected task destination remains an explicit refusal.
+    if (['redirected_directory', 'workspace_escape'].includes(cause.code)) throw cause;
+    const code =
+      typeof cause.code === 'string' && /^[A-Za-z_]{1,64}$/.test(cause.code)
+        ? cause.code
+        : 'clone_failed';
+    return (fallback = { status: 'failed', reason: code });
+  } finally {
+    const cleanupCode = await cleanupAfter(() => removeOwned(temporary), primary);
+    if (fallback && cleanupCode) fallback.cleanupReason = 'cleanup_failed';
+  }
+}
+
+// One Playwright browser installation per host, staged by the host job and
+// selected only for the exact Playwright version a task has installed.
+export const sharedBrowsersMarker = 'mitzo-browsers.json';
+export async function hostPlaywrightBrowsers({
+  store,
+  cwd = process.cwd(),
+  env = process.env,
+  platform = process.platform,
+} = {}) {
+  if (env.PLAYWRIGHT_BROWSERS_PATH)
+    return { status: 'configured', path: env.PLAYWRIGHT_BROWSERS_PATH };
+  if (platform !== 'darwin') return { status: 'unavailable' };
+  // Resolved only now: CI containers can run as a uid without a passwd entry,
+  // where os.userInfo() throws, and they always set PLAYWRIGHT_BROWSERS_PATH.
+  const path = join(store ?? dependencyStoreRoot(), 'shared', 'playwright-browsers');
+  const read = async (file) => {
+    try {
+      return JSON.parse(await readFile(file, 'utf8'));
+    } catch (cause) {
+      if (cause.code === 'ENOENT' || cause instanceof SyntaxError) return null;
+      throw cause;
+    }
+  };
+  const marker = await read(join(path, sharedBrowsersMarker));
+  if (!marker) return { status: 'not_seeded' };
+  const installed = await read(join(cwd, 'node_modules', 'playwright-core', 'package.json'));
+  if (!installed?.version || installed.version !== marker.version)
+    return { status: 'version_mismatch' };
+  return { status: 'shared', path };
+}
+
+/** Task-side. Keep the advisory receipt fresh while the task still uses the
+ * entry's dependencies; drop it once a private install replaced them. */
+export async function recordDependencyUse({ cwd, key, current }) {
+  const path = join(cwd, '.mitzo-devtools', 'dependency-store-use.json');
+  let receipt = null;
+  try {
+    if (current) receipt = JSON.parse(await readFile(path, 'utf8'));
+  } catch (cause) {
+    if (cause.code === 'ENOENT') return;
+    if (!(cause instanceof SyntaxError)) throw cause;
+  }
+  if (receipt?.key !== key) return rm(path, { force: true });
+  const now = new Date();
+  await lutimes(path, now, now);
+}
+
+/** Directories that hold task workspaces of every kind: ordinary and Symposium
+ * specialist tasks, repository tasks, and Claude/Cursor session worktrees. */
+export function defaultConsumerContainers(
+  env = process.env,
+  home = userInfo().homedir,
+  // Secondary repositories (.mitzo.json `repos`) get session worktrees too.
+  repositories = [],
+) {
+  const containers = [
+    env.MITZO_ORDINARY_TASK_ROOT || join(home, '.local', 'share', 'mitzo', 'ordinary-tasks'),
+  ];
+  for (const repository of [env.REPO_PATH, ...repositories])
+    if (typeof repository === 'string' && isAbsolute(repository))
+      for (const path of ['.claude/worktrees', '.claude/repository-tasks', '.cursor/worktrees'])
+        containers.push(join(repository, path));
+  return [...new Set(containers)];
+}
+
+const consumerSkip = new Set(['node_modules', '.git', '.mitzo-devtools']);
+/** Host-only, bounded. Finds task checkouts (directories holding .mitzo-devtools)
+ * up to `maxDepth` below each container: every workspace, then only hidden or
+ * lockfile-bearing children (nested clones such as .repository-tasks/<repo>).
+ * Symlinks and dependency trees are never followed. Results are advisory: they
+ * affect retention only. Unreadable directories are counted, not fatal. */
+export async function managedDependencyConsumers({
+  containers = defaultConsumerContainers(),
+  maxDepth = 4,
+  limit = 200_000,
+} = {}) {
+  const roots = new Set();
+  let visited = 0;
+  let unreadable = 0;
+  async function visit(directory, depth) {
+    if (++visited > limit) throw error('consumer_scan_limit');
+    let children;
+    try {
+      children = await readdir(directory, { withFileTypes: true });
+    } catch (cause) {
+      if (['ENOENT', 'ENOTDIR'].includes(cause.code)) return;
+      if (!['EACCES', 'EPERM'].includes(cause.code)) throw cause;
+      unreadable += 1;
+      return;
+    }
+    if (children.some((child) => child.name === '.mitzo-devtools' && child.isDirectory()))
+      roots.add(directory);
+    if (depth >= maxDepth) return;
+    for (const child of children) {
+      if (!child.isDirectory() || consumerSkip.has(child.name)) continue;
+      const path = join(directory, child.name);
+      if (
+        depth === 0 ||
+        child.name.startsWith('.') ||
+        basename(directory).startsWith('.') ||
+        (await exists(join(path, 'package-lock.json')))
+      )
+        await visit(path, depth + 1);
+    }
+  }
+  for (const container of containers) await visit(resolve(container), 0);
+  return { roots: [...roots], unreadable };
 }
 
 const receiptLimit = 1024;
@@ -499,6 +946,8 @@ export async function pruneDependencyStore({
         key,
         path,
         legacy,
+        // A live task (recent receipt) keeps its entry regardless of the count.
+        live: !legacy && Number.isFinite(usage[key]) && now - usage[key] <= maxAgeMs,
         used: legacy
           ? 0
           : Math.max(
@@ -511,7 +960,13 @@ export async function pruneDependencyStore({
     candidates.sort((a, b) => b.used - a.used || b.key.localeCompare(a.key));
     const removed = [];
     for (const [index, item] of candidates.entries()) {
-      if (!item.legacy && index < maxEntries && now - item.used <= maxAgeMs) continue;
+      // Live entries may exceed the entry bound, up to a hard ceiling of twice
+      // it: a pruned entry never breaks a task's existing private clone.
+      if (
+        (item.live && index < 2 * maxEntries) ||
+        (!item.legacy && index < maxEntries && now - item.used <= maxAgeMs)
+      )
+        continue;
       await removeOwned(item.path);
       removed.push(item.key);
     }

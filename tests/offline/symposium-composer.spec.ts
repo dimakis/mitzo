@@ -22,6 +22,7 @@ import {
   settings,
   uuid,
 } from '../fixtures/symposium-shared-conversation-data';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 // Intercepted presentation only; actual authenticated application acceptance is separate.
 const bundle = build({
@@ -595,7 +596,7 @@ for (const theme of ['dark', 'light'])
       });
       await expect(confirmForward).toBeEnabled();
       expect(reviewCount).toBe(3);
-      if (isMobile) expect((await confirmForward.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (isMobile) await expectTapTargetHeight(confirmForward);
       await page.screenshot({
         path: info.outputPath('forward-context-review-' + theme + '.png'),
         fullPage: true,
@@ -614,7 +615,7 @@ for (const theme of ['dark', 'light'])
       );
       await expect(input).toHaveValue('Review this exact discussion. ');
       expect(await context.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
-      if (isMobile) expect((await attach.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (isMobile) await expectTapTargetHeight(attach);
       await page.screenshot({
         path: info.outputPath('prompt-context-review-' + theme + '.png'),
         fullPage: true,
@@ -629,7 +630,7 @@ for (const theme of ['dark', 'light'])
         page.getByText('Reviewed context attached: Review this exact source'),
       ).toBeVisible();
       await expect(send).toBeEnabled();
-      if (isMobile) expect((await send.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (isMobile) await expectTapTargetHeight(send);
       await send.click();
       await expect(page.getByText('Reviewer answer from the retained command.')).toBeVisible();
       await expect(input).toHaveValue('');
@@ -885,7 +886,7 @@ for (const theme of ['dark', 'light'])
       });
       const stop = page.getByRole('button', { name: 'Stop Architect, Reviewer' });
       await expect(stop).toBeVisible();
-      if (isMobile) expect((await stop.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (isMobile) await expectTapTargetHeight(stop);
       await stop.click();
       await page.getByRole('button', { name: 'Conversation status details' }).click();
       const status = page.getByRole('dialog', { name: 'Conversation status', exact: true });
@@ -942,7 +943,7 @@ for (const theme of ['dark', 'light'])
       await expect(composer).toHaveValue('Keep the next draft while the other agent is uncertain.');
       expect(sends).toBe(1);
       await expect(send).toBeEnabled();
-      if (isMobile) expect((await send.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (isMobile) await expectTapTargetHeight(send);
       expect(
         await page
           .locator('main')

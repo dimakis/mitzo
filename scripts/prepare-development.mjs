@@ -14,7 +14,7 @@ import {
   readdir,
   stat,
 } from 'node:fs/promises';
-import { join, resolve, relative, isAbsolute, sep } from 'node:path';
+import { basename, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import process from 'node:process';
@@ -23,8 +23,28 @@ import { URL } from 'node:url';
 import {
   dependencyIdentity,
   dependencyStoreRoot,
+  hostPlaywrightBrowsers,
+  recordDependencyUse,
   restoreDependencySet,
+  restoreSharedCache,
 } from './lib/dependency-store.mjs';
+
+const storeAdvice = {
+  store_not_seeded:
+    'The host store has no entries yet; installing privately. The scheduled host job (com.mitzo.dependency-store) seeds it from reviewed main.',
+  identity_not_seeded:
+    'No verified entry matches this lockfile, install hooks, Node ABI and platform; installing privately. The host job seeds reviewed main, so a branch-only dependency change stays private.',
+  host_store_not_visible:
+    'This sandbox cannot see the Mac host store (OpenShell and other Linux containers), so dependencies install privately inside it.',
+};
+/** One visible line when setup could not use the shared store; null on a hit. */
+export function describeDependencyStore(result) {
+  if (!result || ['hit', 'not_requested'].includes(result.status)) return null;
+  const reason = result.reason ?? 'unknown';
+  const advice =
+    storeAdvice[reason] ?? `A store entry was not usable (${reason}); installing privately.`;
+  return `Dependency store ${result.status} (${reason}): ${advice}`;
+}
 
 const execute = promisify(execFile);
 
@@ -164,6 +184,11 @@ async function directory(root, ...parts) {
   return current;
 }
 const digest = (value) => createHash('sha256').update(value).digest('hex');
+/** The task toolchain's specification key; its directory name under
+ * .mitzo-devtools/toolchains. A new Node major (new ABI) changes it. */
+export function developmentToolchainKey(platform = process.platform, arch = process.arch) {
+  return digest(JSON.stringify({ schema: 1, platform, arch, node: 'node@24', npm: 'npm@11.18.0' }));
+}
 async function readReceipt(path) {
   try {
     return JSON.parse(await readFile(path, 'utf8'));
@@ -263,6 +288,7 @@ export async function prepareDevelopment({
   cwd = process.cwd(),
   install = false,
   dependencyStore = dependencyStoreRoot(),
+  sharedStore = dependencyStore,
   run = async (command, args, options) => {
     const result = await execute(command, args, { ...options, encoding: 'utf8' });
     return { stdout: String(result.stdout), stderr: String(result.stderr) };
@@ -277,6 +303,7 @@ export async function prepareDevelopment({
   let temporary;
   let pendingError;
   let storeResult = { status: 'not_requested' };
+  const sharedCaches = {};
   try {
     const available = await freeBytes();
     if (available < 2 * 1024 ** 3)
@@ -379,15 +406,7 @@ export async function prepareDevelopment({
         );
       }
     }
-    const toolchainKey = digest(
-      JSON.stringify({
-        schema: 1,
-        platform: process.platform,
-        arch: process.arch,
-        node: 'node@24',
-        npm: 'npm@11.18.0',
-      }),
-    );
+    const toolchainKey = developmentToolchainKey();
     const toolchain = await directory(tools, 'toolchains', toolchainKey);
     env.npm_config_cache = await directory(tools, 'cache', 'toolchains', toolchainKey);
     // node-gyp imports Python from npm's verified implementation tree. Keep
@@ -396,12 +415,32 @@ export async function prepareDevelopment({
     env.PYTHONPYCACHEPREFIX = await directory(temporary, 'python-cache');
     const bin = join(toolchain, 'node_modules', '.bin');
     const toolchainReceiptPath = join(toolchain, 'receipt.json');
-    const previousToolchain = await readReceipt(toolchainReceiptPath);
-    const previousArtifacts = await toolchainArtifacts(toolchain, bin);
-    const verifiedToolchain =
-      previousArtifacts !== null &&
-      previousToolchain?.toolchainKey === toolchainKey &&
-      previousToolchain?.artifacts === previousArtifacts;
+    let previousToolchain, previousArtifacts, verifiedToolchain;
+    const inspectToolchain = async () => {
+      previousToolchain = await readReceipt(toolchainReceiptPath);
+      previousArtifacts = await toolchainArtifacts(toolchain, bin);
+      verifiedToolchain =
+        previousArtifacts !== null &&
+        previousToolchain?.toolchainKey === toolchainKey &&
+        previousToolchain?.artifacts === previousArtifacts;
+    };
+    await inspectToolchain();
+    if (install && !verifiedToolchain && sharedStore) {
+      // The host's verified toolchain, cloned, instead of a per-task download.
+      // The same receipt check below must still accept the clone.
+      phase = 'shared_cache';
+      effectStatus = 'may_have_changed';
+      const restored = await restoreSharedCache({
+        store: sharedStore,
+        kind: 'toolchains',
+        // Newest verified copy of this specification (resolved Node/npm vary).
+        selector: toolchainKey,
+        target: toolchain,
+        replace: true,
+      });
+      sharedCaches.toolchains = restored.status;
+      if (restored.status === 'hit') await inspectToolchain();
+    }
     let npm = 'npm',
       node = process.execPath;
     const local = await access(join(bin, 'node')).then(
@@ -502,6 +541,7 @@ export async function prepareDevelopment({
         temporary,
       );
     }
+    const dependencyKey = await dependencyIdentity(cwd, runtime);
     const installationIdentity = digest(
       JSON.stringify({
         schema: 1,
@@ -515,7 +555,7 @@ export async function prepareDevelopment({
         prerequisites,
         manifest,
         lockfile,
-        dependencyKey: await dependencyIdentity(cwd, runtime),
+        dependencyKey,
       }),
     );
     environment.cache = await directory(tools, 'cache', 'dependencies', installationIdentity);
@@ -586,6 +626,19 @@ export async function prepareDevelopment({
         throw failure(phase, cause, 'Checkout lifecycle setup failed.', effectStatus, cwd);
       }
     }
+    if (install && !reused && sharedStore) {
+      // Native headers and package tarballs from the host's last trusted build,
+      // as private clones: npm still verifies every tarball's lockfile integrity.
+      phase = 'shared_cache';
+      effectStatus = 'may_have_changed';
+      for (const [kind, target, key] of [
+        ['node-gyp', environment.nodeGyp, basename(environment.nodeGyp)],
+        ['npm-cache', environment.cache, undefined],
+      ])
+        sharedCaches[kind] = (
+          await restoreSharedCache({ store: sharedStore, kind, key, target })
+        ).status;
+    }
     if (install && !reused) {
       phase = 'dependencies';
       effectStatus = 'may_have_changed';
@@ -625,6 +678,8 @@ export async function prepareDevelopment({
         { installationIdentity, artifacts: installedDependencies },
         temporary,
       );
+      // Host retention keeps entries that live tasks still use.
+      await recordDependencyUse({ cwd, key: dependencyKey, current: reused });
     }
     return {
       ready: true,
@@ -639,6 +694,11 @@ export async function prepareDevelopment({
       installationIdentity,
       reused,
       dependencyStore: storeResult,
+      sharedCaches,
+      // npm run test:browser / test:ui select a shared copy automatically.
+      browsers: sharedStore
+        ? await hostPlaywrightBrowsers({ store: sharedStore, cwd })
+        : { status: 'not_requested' },
     };
   } catch (cause) {
     pendingError = failure(phase, cause, 'Development setup failed.', effectStatus, cwd);
@@ -665,9 +725,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     process.exitCode = 2;
   } else {
     try {
-      console.log(
-        JSON.stringify(await prepareDevelopment({ install: process.argv.includes('--install') })),
-      );
+      const result = await prepareDevelopment({ install: process.argv.includes('--install') });
+      const notice = describeDependencyStore(result.dependencyStore);
+      if (notice) console.error(notice);
+      console.log(JSON.stringify(result));
     } catch (error) {
       console.error(
         JSON.stringify(

@@ -413,6 +413,18 @@ physical publication directory, receipt, baseline and complete file hashes/modes
 A cache hit avoids Python startup and another Git fetch. An invalid matching cache
 blocks admission; a different accepted revision requires its own conversion.
 
+Before a conversion, Mitzo runs the builder's own probe:
+`git -C <mitzoRepo> cat-file -e <builderCommit>^{commit}`. A bare repository
+containing that commit is a complete builder. Keep `mitzoRepo` outside release
+directories that cleanup may delete. A missing builder or commit fails with
+`builder_unavailable` and does not start Python. Any other adapter failure
+reports `conversion_failed`. When the adapter's fixed
+`publication failed: stage=<stage> exit_status=<n>` result is present, that
+stage and exit status are reported as well. The prewarm warning logs these as
+`adapterReason`, `adapterStage` and `adapterExitStatus`. Adapter output, paths
+and other error text are never logged. A cached conversion does not need the
+builder, so losing it stays latent until a new accepted revision arrives.
+
 Legacy HTTP sends acknowledge retention as soon as their exact user-message event
 is durable, independently of runtime readiness. The stable `retained: true` receipt
 means the prompt was saved, not that execution was admitted. Retries keep the same

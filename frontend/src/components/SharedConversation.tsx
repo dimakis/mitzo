@@ -48,6 +48,7 @@ import {
 import { ConversationAgents } from './ConversationAgents';
 import type { SharedConversationIdentity } from '../lib/shared-conversation-identity';
 import { CollaborationTranscript } from './CollaborationTranscript';
+import { SeatColorProvider } from './SeatColorProvider';
 import { ChatInput } from './ChatInput';
 import { ChatStatusMessage } from './ChatStatusMessage';
 import { ChatArea, type ChatAreaProps } from './ChatArea';
@@ -163,7 +164,9 @@ export function SharedConversationHost({
   return (
     <Context.Provider value={value}>
       <ConversationAgentsPanelContext.Provider value={panel}>
-        {children}
+        <SeatColorProvider roster={value.presentation.projection?.view.seatOrder}>
+          {children}
+        </SeatColorProvider>
       </ConversationAgentsPanelContext.Provider>
     </Context.Provider>
   );

@@ -86,7 +86,7 @@ const ClaudeProfile = z.strictObject({
   provider: z.literal('anthropic-claude'),
   credentialRef: z.string().refine(isAbsolute, 'Claude configuration directory must be absolute'),
   email: z.email(),
-  planType: z.enum(['pro', 'max']),
+  planType: z.enum(['pro', 'max', 'ultra']),
   models: VertexProfile.shape.models,
   paidReasoningRates: PaidReasoningRates.optional(),
 });

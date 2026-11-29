@@ -2,6 +2,7 @@ import { disabledLocalCapabilities } from '../support/disabled-local-capabilitie
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 test.use({ baseURL: 'https://mitzo-ui.test' });
 test('curates context packs with accepted pins, explicit publication and responsive source previews', async ({
   page,
@@ -214,11 +215,7 @@ test('curates context packs with accepted pins, explicit publication and respons
       .click();
     await page.getByLabel('Pack name').focus();
     await expect(page.getByLabel('Pack name')).toBeFocused();
-    expect(
-      await page
-        .getByLabel('Pack name')
-        .evaluate((element) => element.getBoundingClientRect().height),
-    ).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(page.getByLabel('Pack name'));
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
       true,
     );

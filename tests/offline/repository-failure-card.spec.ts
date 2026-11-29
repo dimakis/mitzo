@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const output = build({
   entryPoints: [resolve('tests/fixtures/repository-failure-card.tsx')],
@@ -78,7 +79,7 @@ for (const theme of ['dark', 'light'] as const)
       'href',
       '/chat?repositoryPreparation=8ca30b0d-3e65-4eeb-8244-f6277350818f',
     );
-    expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(link);
     await page.evaluate(() => {
       document.documentElement.style.fontSize = '125%';
     });
