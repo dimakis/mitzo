@@ -4213,7 +4213,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../inbox-reconciliation.ts': '75d1f9af6ae2dc05b6eb49fb9e147325099cbf3936ae889863ed3dbbe575566f',
   '../inbox-scanner.ts': 'ee00e0aa6dce28803d51d14ee85c3807d365a6ff1db6239913f05060fe0af161',
   '../inbox.ts': '06abae2a6e493924b18cfe44a5afd6b6ad9c5a6180b5af429aef05aa5d127ad2',
-  '../index.ts': '7869ea0bbd9d9ccd95384f10d08a16b83905422c8374912ad147d40ddcfddf48',
+  '../index.ts': '32cb54fe9e3bdf2e4942769de697701ce45613745919b5f60b15a3a0bf9eafa2',
   '../installed-custom-tools.ts':
     '103aa54c9df80d683bb0a8f58fa296970e5be0bad0a37acb3a7b2b7e32079af3',
   '../integration-tool-discovery.ts':
@@ -4238,7 +4238,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../knowledge-publication-bridge.ts':
     '79543edeacc9f8973130dcab7a80dcc26e0c32677fa5d3e73a3c75ef9a8e5cd7',
   '../knowledge-store-config.ts':
-    '4b58a667a3abe0e573f022dbc98364530da73f9f7513f4b420ee0ac53220781c',
+    'd9b5b6066a5202b1d3e970dabb314e4ad35558d73ffbb7ba0b9f7bd4a0efc15e',
   '../knowledge-view.ts': '0582477ca1248067b1c10a97509f0a518343a8aa388f669d8297ef45e87b8559',
   '../lazy-mcp-source.ts': 'bd93f94687b160ad0df2fa761a4287a6d76d1186d6736811408c91b9dcf49dae',
   '../legacy-chat-delivery.ts': '30e041a7b8d1279cefae9198639444fa8e3dd4f76386598ec50ce66741f09f5c',
