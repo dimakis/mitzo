@@ -1,4 +1,12 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { Link } from 'react-router-dom';
 import {
   DEFAULT_MITZO_PROFILE_ID,
@@ -24,18 +32,41 @@ import '../styles/header-actions.css';
 import { ConversationRepositoryPicker } from './ConversationRepositoryPicker';
 import { QuickSettingsContext, type SettingsDestination } from '../lib/quick-settings-context';
 import { QuickSettingsField } from './QuickChatSettings';
+import { useConversationAgentsPanel } from '../lib/conversation-agents-panel';
+import { SpecialistModelPolicySettings } from './SpecialistModelPolicySettings';
+import {
+  sharedConversationLabel,
+  type SharedConversationIdentity,
+} from '../lib/shared-conversation-identity';
+import { ConversationContextSelection } from './ConversationContextSelection';
+import { useConversationContextArtifacts } from '../hooks/useConversationContextArtifacts';
+import type { ConversationContextMessageMetadata } from '../lib/conversation-context-selection';
 
 export interface ConversationAgent {
   id: string;
   name: string;
   account?: string;
+  accountId?: string;
   model?: string;
   thinking?: string;
+  profile?: string;
+  mode?: string;
+  /** Lifecycle data supplied by the membership owner, never inferred from labels. */
+  membership?: 'joined' | 'removed';
+  membershipLabel?: string;
+  configurationNote?: string;
+  diagnostic?: string;
   location?: string;
   state: string;
+  activityState?: string;
   /** Ordinary history destination only; never a runtime/control binding. */
   historySessionId?: string;
   policy?: { reads: boolean; replies: boolean };
+}
+function agentMembershipLabel(agent: ConversationAgent) {
+  return agent.membership === 'removed'
+    ? 'Removed from roster'
+    : (agent.membershipLabel ?? (agent.membership === 'joined' ? 'Member' : undefined));
 }
 const defaultAgent = {
   kind: 'builtin' as const,
@@ -59,12 +90,15 @@ const initial = (): ConversationAgentSetup => ({
  */
 export function ConversationAgents(props: {
   scope: string;
+  modelPolicySessionId?: string;
   agents: ConversationAgent[];
   messages: FinishedMessage[];
   repository?: string;
   compact?: boolean;
   /** Shared ordinary discussions keep names in their existing header action. */
   showParticipantNames?: boolean;
+  /** Canonical shared identity; this uses the existing panel trigger and owner. */
+  sharedIdentity?: SharedConversationIdentity;
   addressedReadingOnly?: boolean;
   leading?: ReactNode;
   actions?: ReactNode;
@@ -73,6 +107,11 @@ export function ConversationAgents(props: {
   onDraftProfile?(id: string): void;
   unavailableReason?: string;
   renderPreview?(agent: ConversationAgent): ReactNode;
+  /** Lifecycle controls and receipts remain with their existing owners. */
+  renderAgentActions?(agent: ConversationAgent): ReactNode;
+  renderAgentResult?(agent: ConversationAgent): ReactNode;
+  onRefresh?(): void;
+  rosterError?: string;
   onPolicyChange?(id: string, policy: { reads: boolean; replies: boolean }): void;
   /** Confirmed policy state and explicit recovery controls from the existing owner. */
   policyFeedback?: ReactNode;
@@ -94,11 +133,14 @@ function ParticipantHeaderFrame({ compact, children }: { compact?: boolean; chil
   return compact ? children : <div className="conversation-participants-container">{children}</div>;
 }
 function ConversationAgentsBody({
+  modelPolicySessionId,
+  scope,
   agents,
   messages,
   repository,
   compact,
   showParticipantNames,
+  sharedIdentity,
   addressedReadingOnly,
   leading,
   actions,
@@ -107,6 +149,10 @@ function ConversationAgentsBody({
   onDraftProfile,
   unavailableReason,
   renderPreview,
+  renderAgentActions,
+  renderAgentResult,
+  onRefresh,
+  rosterError,
   onPolicyChange,
   policyFeedback,
   policyUnavailableReason,
@@ -116,6 +162,19 @@ function ConversationAgentsBody({
     'agents' | 'add' | 'review' | 'settings' | 'preview' | 'details'
   >('agents');
   const [open, setOpen] = useState(false);
+  const panel = useConversationAgentsPanel(scope);
+  const registerPanel = panel?.register;
+  // Callers own display retention: the shared projection retains known values
+  // with an explicit last-known note, while other callers' undefined fields are
+  // intentional unset/default values that must not be refilled from history.
+  useLayoutEffect(
+    () =>
+      registerPanel?.(() => {
+        setView('agents');
+        setOpen(true);
+      }),
+    [registerPanel],
+  );
   const [setupPage, setSetupPage] = useState<SettingsDestination | null>(null);
   const setupFields = useRef<HTMLDivElement>(null);
   const previousSetupPage = useRef<SettingsDestination | null>(null);
@@ -126,7 +185,28 @@ function ConversationAgentsBody({
   }, [open]);
   const { ref: dialogMotionRef, present } = useMotionPresence(open, 'fade');
   const [previewId, setPreviewId] = useState<string | null>(null);
-  const previewAgent = agents.find((agent) => agent.id === previewId);
+  const [inspectedAgent, setInspectedAgent] = useState<ConversationAgent>();
+  useEffect(() => {
+    setOpen(false);
+    setView('agents');
+    setPreviewId(null);
+    setInspectedAgent(undefined);
+  }, [registerPanel]);
+  const currentPreviewAgent = agents.find((agent) => agent.id === previewId);
+  const previewRemoved = !currentPreviewAgent || currentPreviewAgent.membership === 'removed';
+  const previewAgent =
+    currentPreviewAgent ??
+    (view === 'details' && inspectedAgent?.id === previewId ? inspectedAgent : undefined);
+  const detailsButtons = useRef(new Map<string, HTMLButtonElement>());
+  const addButton = useRef<HTMLButtonElement>(null);
+  const previousView = useRef(view);
+  useLayoutEffect(() => {
+    if (view === 'agents' && previousView.current === 'details')
+      (detailsButtons.current.get(previewId ?? '') ?? addButton.current)?.focus({
+        preventScroll: true,
+      });
+    previousView.current = view;
+  }, [view, previewId]);
   const [profileReason, setProfileReason] = useState<string>();
   const joining = useConversationJoiningReview(joiningOwner, () => {
     setOpen(false);
@@ -142,7 +222,7 @@ function ConversationAgentsBody({
     if (restoredSetup) setSetup(structuredClone(restoredSetup));
   }, [restoredSetup]);
   const names = agents.map((a) => a.name).join(', ');
-  const namesVisible = !compact || showParticipantNames;
+  const namesVisible = !compact || showParticipantNames || !!sharedIdentity;
   const headerAgents = agents.slice(0, 2);
   const nameValid =
     /^[A-Za-z][A-Za-z0-9_-]{0,23}$/.test(setup.name) &&
@@ -189,9 +269,26 @@ function ConversationAgentsBody({
             : view === 'details'
               ? (previewAgent?.name ?? 'Agent details')
               : 'Agents';
-  const selectable = messages.filter((m) =>
-    m.blocks.some((b) => b.blockType === 'text' && b.content),
+  const contextArtifacts = useConversationContextArtifacts(
+    joiningOwner,
+    open &&
+      view === 'add' &&
+      setup.context === 'selected' &&
+      (!compactSetup || setupPage?.key === 'more'),
   );
+  // Only ordinary rows without their own recorded provenance use this source's name.
+  const sourceAgent = agents.find((agent) => agent.id === scope);
+  const sourceName = sourceAgent?.name;
+  const messageMetadata = useMemo(() => {
+    const metadata: Record<string, ConversationContextMessageMetadata> = {};
+    if (sourceName)
+      for (const message of messages) {
+        if (message.role === 'assistant' && !message.agentMessage && !message.symposiumProvenance) {
+          metadata[message.messageId] = { authorId: scope, authorLabel: sourceName };
+        }
+      }
+    return metadata;
+  }, [messages, scope, sourceName]);
   // No freshness, capacity, allocation or provider readiness is inferred from catalog data.
   const unavailable =
     unavailableReason ??
@@ -211,6 +308,10 @@ function ConversationAgentsBody({
             type="button"
             className={`conversation-participants-trigger${compact && !namesVisible ? ' header-action' : ''}`}
             aria-label={`Agents${names ? ', ' + names : ''}`}
+            aria-description={
+              sharedIdentity ? sharedConversationLabel(sharedIdentity.agentCount) : undefined
+            }
+            data-discussion-id={sharedIdentity?.collaborationId}
             aria-expanded={open}
             onClick={(event) => {
               event.currentTarget.focus();
@@ -219,35 +320,52 @@ function ConversationAgentsBody({
             }}
           >
             <UiIcon name={compact || agents.length <= 1 ? 'bot' : 'agents'} />
-            {namesVisible && (
-              <span>
-                <strong>
-                  <span className="conversation-participant-names">
-                    {headerAgents.map((a) => a.name).join(' · ')
-                      ? headerAgents.map((agent, index) => (
-                          <span
-                            key={agent.id}
-                            className={
-                              index === 1 ? 'conversation-participant-additional-name' : undefined
-                            }
-                          >
-                            {index === 1 ? ' · ' : ''}
-                            {agent.name}
-                          </span>
-                        ))
-                      : 'Agents'}
-                  </span>
-                  {agents.length > 2 && (
-                    <span className="conversation-participant-wide-count">
-                      +{agents.length - 2}
-                    </span>
-                  )}
-                  {agents.length > 1 && (
-                    <span className="conversation-participant-count">+{agents.length - 1}</span>
-                  )}
-                </strong>
-                <small>{agents.length > 1 ? 'Shared discussion' : 'Agent chat'}</small>
+            {sharedIdentity ? (
+              <span className="conversation-shared-identity">
+                <strong>{sharedConversationLabel(sharedIdentity.agentCount)}</strong>
+                {sharedIdentity.state !== 'current' && (
+                  <small
+                    aria-label={
+                      sharedIdentity.state === 'stale'
+                        ? 'Agent membership could not be refreshed'
+                        : 'Agent membership is refreshing'
+                    }
+                  >
+                    {sharedIdentity.state === 'stale' ? 'Membership not refreshed' : 'Refreshing…'}
+                  </small>
+                )}
               </span>
+            ) : (
+              namesVisible && (
+                <span>
+                  <strong>
+                    <span className="conversation-participant-names">
+                      {headerAgents.map((a) => a.name).join(' · ')
+                        ? headerAgents.map((agent, index) => (
+                            <span
+                              key={agent.id}
+                              className={
+                                index === 1 ? 'conversation-participant-additional-name' : undefined
+                              }
+                            >
+                              {index === 1 ? ' · ' : ''}
+                              {agent.name}
+                            </span>
+                          ))
+                        : 'Agents'}
+                    </span>
+                    {agents.length > 2 && (
+                      <span className="conversation-participant-wide-count">
+                        +{agents.length - 2}
+                      </span>
+                    )}
+                    {agents.length > 1 && (
+                      <span className="conversation-participant-count">+{agents.length - 1}</span>
+                    )}
+                  </strong>
+                  <small>{agents.length > 1 ? 'Shared discussion' : 'Agent chat'}</small>
+                </span>
+              )
             )}
             {namesVisible && <UiIcon name="down" />}
           </button>
@@ -286,19 +404,35 @@ function ConversationAgentsBody({
                 {policyFeedback && (
                   <div className="conversation-policy-feedback">{policyFeedback}</div>
                 )}
+                {rosterError && (
+                  <div role="alert">
+                    <p>{rosterError}</p>
+                    {onRefresh && (
+                      <button type="button" className="home-secondary" onClick={onRefresh}>
+                        Refresh agent status
+                      </button>
+                    )}
+                  </div>
+                )}
+                {modelPolicySessionId && (
+                  <SpecialistModelPolicySettings
+                    key={modelPolicySessionId}
+                    sessionId={modelPolicySessionId}
+                  />
+                )}
                 {agents.length === 0 && <p role="status">Agent details are loading.</p>}
                 {agents.map((a) => (
-                  <article className="conversation-agent-record" key={a.id}>
+                  <article className="conversation-agent-record" key={a.id} data-agent-id={a.id}>
                     <div className="conversation-agent-heading">
                       <UiIcon name="bot" />
                       <div>
                         <strong>{a.name}</strong>
-                        <small>
+                        <small title={[a.account, a.model, a.thinking].filter(Boolean).join(' · ')}>
                           {[a.account, a.model, a.thinking].filter(Boolean).join(' · ') ||
                             'Settings unavailable'}
                         </small>
                       </div>
-                      {(onPreview || renderPreview) && (
+                      {a.membership !== 'removed' && (onPreview || renderPreview) && (
                         <button
                           type="button"
                           aria-label={`Preview ${a.name} conversation`}
@@ -326,34 +460,73 @@ function ConversationAgentsBody({
                         </Link>
                       )}
                     </div>
-                    <p className="conversation-agent-state">
-                      {[a.location, a.state].filter(Boolean).join(' · ')}
+                    <p
+                      className="conversation-agent-state"
+                      title={[agentMembershipLabel(a), a.location, a.state, a.diagnostic]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    >
+                      {[
+                        agentMembershipLabel(a),
+                        a.location,
+                        a.state,
+                        a.diagnostic ? 'Needs attention · open Details' : undefined,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
                     </p>
-                    <fieldset className="conversation-agent-policy">
-                      <legend className="sr-only">Sharing for {a.name}</legend>
-                      {addressedReadingOnly ? (
-                        <>
-                          <p>
-                            {a.policy?.reads
-                              ? 'Automatic discussion sharing is enabled.'
-                              : a.policy
-                                ? 'Reads when addressed'
-                                : 'Reading policy has not been checked.'}
-                          </p>
-                          {a.policy?.reads && (
-                            <button
-                              type="button"
-                              className="home-secondary"
-                              disabled={!onPolicyChange}
-                              onClick={() =>
-                                onPolicyChange?.(a.id, { reads: false, replies: a.policy!.replies })
+                    {renderAgentActions && (
+                      <div className="conversation-agent-actions">{renderAgentActions(a)}</div>
+                    )}
+                    {renderAgentResult && (
+                      <div className="conversation-agent-result">{renderAgentResult(a)}</div>
+                    )}
+                    {a.membership !== 'removed' && (
+                      <fieldset className="conversation-agent-policy">
+                        <legend className="sr-only">Sharing for {a.name}</legend>
+                        {addressedReadingOnly ? (
+                          <>
+                            <p>
+                              {a.policy?.reads
+                                ? 'Automatic discussion sharing is enabled.'
+                                : a.policy
+                                  ? 'Reads when addressed'
+                                  : 'Reading policy has not been checked.'}
+                            </p>
+                            {a.policy?.reads && (
+                              <button
+                                type="button"
+                                className="home-secondary"
+                                disabled={!onPolicyChange}
+                                onClick={() =>
+                                  onPolicyChange?.(a.id, {
+                                    reads: false,
+                                    replies: a.policy!.replies,
+                                  })
+                                }
+                              >
+                                Read only when addressed
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <label>
+                            <input
+                              type="checkbox"
+                              ref={(input) => {
+                                if (input) input.indeterminate = !a.policy;
+                              }}
+                              aria-checked={!a.policy ? 'mixed' : undefined}
+                              checked={a.policy?.reads ?? false}
+                              disabled={!a.policy || !onPolicyChange}
+                              onChange={(e) =>
+                                a.policy &&
+                                onPolicyChange?.(a.id, { ...a.policy, reads: e.target.checked })
                               }
-                            >
-                              Read only when addressed
-                            </button>
-                          )}
-                        </>
-                      ) : (
+                            />
+                            <span>Reads future discussion</span>
+                          </label>
+                        )}
                         <label>
                           <input
                             type="checkbox"
@@ -361,35 +534,21 @@ function ConversationAgentsBody({
                               if (input) input.indeterminate = !a.policy;
                             }}
                             aria-checked={!a.policy ? 'mixed' : undefined}
-                            checked={a.policy?.reads ?? false}
+                            checked={a.policy?.replies ?? false}
                             disabled={!a.policy || !onPolicyChange}
                             onChange={(e) =>
                               a.policy &&
-                              onPolicyChange?.(a.id, { ...a.policy, reads: e.target.checked })
+                              onPolicyChange?.(a.id, { ...a.policy, replies: e.target.checked })
                             }
                           />
-                          <span>Reads future discussion</span>
+                          <span>Replies by default</span>
                         </label>
-                      )}
-                      <label>
-                        <input
-                          type="checkbox"
-                          ref={(input) => {
-                            if (input) input.indeterminate = !a.policy;
-                          }}
-                          aria-checked={!a.policy ? 'mixed' : undefined}
-                          checked={a.policy?.replies ?? false}
-                          disabled={!a.policy || !onPolicyChange}
-                          onChange={(e) =>
-                            a.policy &&
-                            onPolicyChange?.(a.id, { ...a.policy, replies: e.target.checked })
-                          }
-                        />
-                        <span>Replies by default</span>
-                      </label>
-                    </fieldset>
-                    {!a.policy && <p role="status">Sharing settings have not been checked.</p>}
-                    {(!a.policy || !onPolicyChange) && (
+                      </fieldset>
+                    )}
+                    {a.membership !== 'removed' && !a.policy && (
+                      <p role="status">Sharing settings have not been checked.</p>
+                    )}
+                    {a.membership !== 'removed' && (!a.policy || !onPolicyChange) && (
                       <small>
                         {policyUnavailableReason ??
                           'Discussion sharing settings are not available for this agent yet.'}
@@ -399,7 +558,12 @@ function ConversationAgentsBody({
                       type="button"
                       className="conversation-agents-row"
                       aria-label={`Details for ${a.name}`}
+                      ref={(button) => {
+                        if (button) detailsButtons.current.set(a.id, button);
+                        else detailsButtons.current.delete(a.id);
+                      }}
                       onClick={() => {
+                        setInspectedAgent(a);
                         setPreviewId(a.id);
                         setView('details');
                       }}
@@ -433,7 +597,15 @@ function ConversationAgentsBody({
             {view === 'details' &&
               (previewAgent ? (
                 <>
+                  {previewRemoved && (
+                    <p role="status">
+                      No longer in this roster. Last inspected details are retained; no live
+                      controls are available.
+                    </p>
+                  )}
                   <dl className="conversation-agent-facts">
+                    <dt>Profile</dt>
+                    <dd>{previewAgent.profile || 'Not reported'}</dd>
                     <dt>Account</dt>
                     <dd>{previewAgent.account || 'Not reported'}</dd>
                     <dt>Model</dt>
@@ -442,10 +614,29 @@ function ConversationAgentsBody({
                     <dd>{previewAgent.thinking || 'Not reported'}</dd>
                     <dt>Run on</dt>
                     <dd>{previewAgent.location || 'Not reported'}</dd>
-                    <dt>State</dt>
-                    <dd>{previewAgent.state}</dd>
+                    <dt>Mode</dt>
+                    <dd>{previewAgent.mode || 'Not reported'}</dd>
+                    <dt>Membership</dt>
+                    <dd>
+                      {!previewRemoved
+                        ? agentMembershipLabel(previewAgent) || 'Not reported'
+                        : 'Removed from roster'}
+                    </dd>
+                    <dt>Runtime activity</dt>
+                    <dd>{!previewRemoved ? previewAgent.state : 'Not observed'}</dd>
                   </dl>
-                  {onDraftProfile && (
+                  {previewAgent.configurationNote && (
+                    <p className="conversation-agents-explanation">
+                      {previewAgent.configurationNote}
+                    </p>
+                  )}
+                  {previewAgent.diagnostic && <p role="status">{previewAgent.diagnostic}</p>}
+                  {!previewRemoved && onRefresh && (
+                    <button type="button" className="home-secondary" onClick={onRefresh}>
+                      Refresh agent status
+                    </button>
+                  )}
+                  {!previewRemoved && onDraftProfile && (
                     <button
                       type="button"
                       className="conversation-agents-row"
@@ -463,7 +654,7 @@ function ConversationAgentsBody({
               ))}
             {view === 'settings' && settings}
             {view === 'preview' &&
-              (previewAgent ? (
+              (previewAgent && !previewRemoved ? (
                 renderPreview?.(previewAgent)
               ) : (
                 <p role="status">This agent is no longer available.</p>
@@ -629,97 +820,29 @@ function ConversationAgentsBody({
                       </p>
                     ) : (
                       <>
-                        <p className="conversation-agents-explanation">
-                          Choose messages and saved artifact versions. Leave all unchecked for the
-                          joining brief only.
-                        </p>
-                        <fieldset className="conversation-context-selection">
-                          <legend>Messages</legend>
-                          {selectable.length === 0 && <p>No messages yet.</p>}
-                          {selectable.map((m) => (
-                            <label key={m.messageId}>
-                              <input
-                                type="checkbox"
-                                checked={setup.messageIds.includes(m.messageId)}
-                                onChange={(e) =>
-                                  setSetup((s) => ({
-                                    ...s,
-                                    messageIds: e.target.checked
-                                      ? [...s.messageIds, m.messageId]
-                                      : s.messageIds.filter((id) => id !== m.messageId),
-                                  }))
-                                }
-                              />
-                              <span>
-                                <small>
-                                  {m.role === 'user'
-                                    ? 'You'
-                                    : m.symposiumProvenance && 'seatLabel' in m.symposiumProvenance
-                                      ? m.symposiumProvenance.seatLabel
-                                      : 'Agent'}
-                                </small>
-                                {m.blocks
-                                  .filter((b) => b.blockType === 'text')
-                                  .map((b) => b.content)
-                                  .join('\n')}
-                              </span>
-                            </label>
-                          ))}
-                        </fieldset>
-                        {joiningOwner?.artifacts ? (
-                          <fieldset className="conversation-context-selection">
-                            <legend>Artifacts</legend>
-                            {joiningOwner.artifacts.length === 0 && (
-                              <p>No artifacts in this conversation.</p>
-                            )}
-                            {joiningOwner.artifacts.map((artifact) => (
-                              <label
-                                key={`${artifact.artifactId}:${artifact.revision}:${artifact.sha256}`}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={setup.artifacts.some(
-                                    (a) =>
-                                      a.artifactId === artifact.artifactId &&
-                                      a.revision === artifact.revision &&
-                                      a.sha256 === artifact.sha256,
-                                  )}
-                                  onChange={(event) =>
-                                    setSetup((s) => ({
-                                      ...s,
-                                      artifacts: event.target.checked
-                                        ? [
-                                            ...s.artifacts,
-                                            {
-                                              artifactId: artifact.artifactId,
-                                              revision: artifact.revision,
-                                              sha256: artifact.sha256,
-                                            },
-                                          ]
-                                        : s.artifacts.filter(
-                                            (a) =>
-                                              a.artifactId !== artifact.artifactId ||
-                                              a.revision !== artifact.revision ||
-                                              a.sha256 !== artifact.sha256,
-                                          ),
-                                    }))
-                                  }
-                                />
-                                <span>
-                                  {artifact.title}
-                                  <small>Saved version {artifact.revision}</small>
-                                </span>
-                              </label>
-                            ))}
-                          </fieldset>
-                        ) : (
-                          <p className="conversation-agents-explanation">
-                            Saved artifact versions are not available for selection yet.
-                          </p>
+                        {contextArtifacts.loading && (
+                          <p role="status">Loading retained artifacts…</p>
                         )}
-                        {setup.messageIds.length === 0 && setup.artifacts.length === 0 && (
-                          <p>Joining brief only.</p>
+                        {joiningOwner?.artifactsUnavailableReason && (
+                          <p role="status">{joiningOwner.artifactsUnavailableReason}</p>
                         )}
+                        {contextArtifacts.error && (
+                          <div role="alert">
+                            <p>{contextArtifacts.error}</p>
+                            <button type="button" onClick={contextArtifacts.retry}>
+                              Retry artifact list
+                            </button>
+                          </div>
+                        )}
+                        <ConversationContextSelection
+                          messages={messages}
+                          messageMetadata={messageMetadata}
+                          messageIds={setup.messageIds}
+                          artifacts={contextArtifacts.artifacts}
+                          selectedArtifacts={setup.artifacts}
+                          onMessagesChange={(messageIds) => setSetup((s) => ({ ...s, messageIds }))}
+                          onArtifactsChange={(artifacts) => setSetup((s) => ({ ...s, artifacts }))}
+                        />
                       </>
                     )}
                   </QuickSettingsField>
@@ -750,6 +873,7 @@ function ConversationAgentsBody({
                   </button>
                   <button
                     type="button"
+                    ref={addButton}
                     className="conversation-agents-primary"
                     onClick={() => {
                       if (joining.join?.state === 'linked') {

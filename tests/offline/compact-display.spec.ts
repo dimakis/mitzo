@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { compactDisplayResponse } from '../fixtures/compact-display-data';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/compact-display.tsx')],
@@ -67,6 +68,7 @@ test('preview controls share one row on phones and retain local interactions', a
     const boxes = [];
     for (const select of await controls.getByRole('combobox').all()) {
       await expect(select).toBeInViewport();
+      await expectMotionSettled(select);
       const box = (await select.boundingBox())!;
       expect(box.height).toBeGreaterThanOrEqual(44);
       expect(box.width).toBeGreaterThanOrEqual(44);
@@ -143,6 +145,7 @@ for (const theme of ['dark', 'light']) {
         // Focus must preserve touch geometry, including after dialog focus restoration.
         await button.focus();
         const name = (await button.getAttribute('aria-label')) ?? (await button.innerText());
+        await expectMotionSettled(button);
         const box = (await button.boundingBox())!;
         expect(box.width, `${name} focused width at ${width}px`).toBeGreaterThanOrEqual(44);
         expect(box.height, `${name} focused height at ${width}px`).toBeGreaterThanOrEqual(44);

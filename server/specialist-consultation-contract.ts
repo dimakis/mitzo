@@ -1,7 +1,12 @@
 import { z } from 'zod';
-import { AgentProfileSelectionSchema, CollaborationSnapshotSelectionSchema } from '@mitzo/protocol';
+import {
+  AgentProfileSelectionSchema,
+  CollaborationSnapshotSelectionSchema,
+  SpecialistAllowanceSchema,
+} from '@mitzo/protocol';
 
 const id = z.string().trim().min(1).max(200);
+export const ConsultationAllowanceSchema = SpecialistAllowanceSchema;
 export const SpecialistRouteInputSchema = z.strictObject({
   role: id,
   agent: AgentProfileSelectionSchema.optional(),
@@ -11,6 +16,7 @@ export const SpecialistRouteInputSchema = z.strictObject({
   reasoningEffort: id.nullable(),
   runOn: z.enum(['local', 'openshell']).default('local'),
   targetId: id,
+  permissionMode: z.enum(['ask', 'agent', 'auto']).optional(),
 });
 export const SpecialistRouteSchema = SpecialistRouteInputSchema.extend({
   agent: AgentProfileSelectionSchema,
@@ -36,7 +42,7 @@ export const SpecialistAuthorizationInputSchema = z
     connectionId: id,
     routes: z.array(SpecialistRouteInputSchema).min(1).max(8),
     durationMinutes: z.number().int().min(1).max(120).default(30),
-    maxConsultations: z.number().int().min(1).max(8).default(4),
+    maxConsultations: ConsultationAllowanceSchema.default(4),
     maxContextBytes: z.number().int().min(1).max(128000).default(32000),
   })
   .transform((input) => ({
@@ -50,7 +56,7 @@ export const SpecialistAuthorizationInputSchema = z
 export const SpecialistPolicyInputSchema = z.strictObject({
   requestId: z.uuid(),
   expiresAt: z.number().int().positive(),
-  maxConsultations: z.number().int().min(1).max(8),
+  maxConsultations: ConsultationAllowanceSchema,
   maxContextBytes: z.number().int().min(1).max(128000),
   repository: id,
   connectionId: id,
@@ -62,6 +68,7 @@ export const SpecialistPolicySchema = SpecialistPolicyInputSchema.extend({
   leadSessionId: id,
   authSessionId: id,
   revoked: z.boolean(),
+  allowanceRevision: z.number().int().nonnegative().optional(),
 });
 export type SpecialistPolicy = z.infer<typeof SpecialistPolicySchema>;
 export type SpecialistRoute = z.infer<typeof SpecialistRouteSchema>;
@@ -70,7 +77,10 @@ export const ConsultationRecordSchema = z.strictObject({
   policyId: z.uuid(),
   leadSessionId: id,
   revision: z.number().int().nonnegative(),
-  attemptOrdinal: z.number().int().nonnegative().max(7),
+  attemptOrdinal: z.number().int().nonnegative(),
+  // Old receipts remain charged: missing evidence never refunds dispatched work.
+  allowanceState: z.enum(['held', 'charged', 'released']).default('charged'),
+  modelPolicyRevision: z.string().optional(),
   input: ConsultationInputSchema,
   route: SpecialistRouteSchema,
   boundary: CollaborationSnapshotSelectionSchema.shape.boundary,
@@ -92,6 +102,7 @@ export const ConsultationRecordSchema = z.strictObject({
   review: z.unknown().optional(),
   messageInput: z.unknown().optional(),
   routingAudit: z.unknown().optional(),
+  contextEnvelope: z.unknown().optional(),
   diagnostic: z.strictObject({ code: id, stage: id, message: z.string().max(1000) }).nullable(),
 });
 export type ConsultationRecord = z.infer<typeof ConsultationRecordSchema>;
@@ -109,7 +120,7 @@ export const specialistToolSchema = z.strictObject({
   repository: id.optional(),
   connectionId: id.optional(),
   durationMinutes: z.number().int().min(1).max(120).optional(),
-  maxConsultations: z.number().int().min(1).max(8).optional(),
+  maxConsultations: ConsultationAllowanceSchema.optional(),
   maxContextBytes: z.number().int().min(1).max(128000).optional(),
 });
 /** Validation precedes service entry and all approvals, allocation and dispatch.
@@ -141,4 +152,4 @@ export const specialistToolDefinition = {
   input_schema: z.toJSONSchema(specialistToolSchema),
 };
 export const SPECIALIST_INSTRUCTIONS =
-  '\nUse SymposiumConsult when consequential planning, product decisions, investigations or delivery would benefit from a saved specialist. Simple tasks stay with you; do not call a separate classifier. Catalog and select published profiles and eligible configured routes, then authorize one bounded policy for the work. Prefer a strong planner followed by an independent strong reviewer from another model family when an eligible route exists. Use reviewOf to retain that relationship. Request only needed public context; never copy hidden reasoning, credentials or private tool payloads. Consultations return receipts: use read until a terminal attributed contribution is available, then reconcile it and continue as the accountable lead. Do not equate joining, dispatch or partial text with completion. State routing refusals, uncertain outcomes and unavailable independence explicitly. Never recruit recursively or start unbounded review loops.\n';
+  '\nUse SymposiumConsult when consequential planning, product decisions, investigations or delivery would benefit from a saved specialist. Simple tasks stay with you; do not call a separate classifier. Catalog and select published profiles and eligible configured routes, then authorize one bounded policy for the work. Prefer a strong planner followed by an independent strong reviewer from another model family when an eligible route exists. Use reviewOf to retain that relationship. Request only needed public context; never copy hidden reasoning, credentials or private tool payloads. Consultations return receipts: use read until a terminal attributed contribution is available, then reconcile it and continue as the accountable lead. Do not equate joining, dispatch or partial text with completion. State routing refusals, uncertain outcomes and unavailable independence explicitly. The catalog names an account with no repository source in unavailable as repository_scope_not_assigned, repository_connection_unverified, repository_connection_unavailable or repository_scope_ambiguous; the operator assigns that account to the GitHub connection in Connections. Never recruit recursively or start unbounded review loops.\n';

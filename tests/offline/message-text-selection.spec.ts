@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const output = build({
   entryPoints: [resolve('tests/fixtures/message-text-selection.tsx')],
@@ -101,6 +102,7 @@ for (const theme of ['dark', 'light']) {
       await expect(page.getByRole('menu')).toHaveCount(0);
       await page.evaluate(() => window.getSelection()!.removeAllRanges());
       const actions = message.getByRole('button', { name: 'Message actions', exact: true });
+      await expectMotionSettled(actions);
       const box = await actions.boundingBox();
       expect(box!.width).toBeGreaterThanOrEqual(44);
       expect(box!.height).toBeGreaterThanOrEqual(44);

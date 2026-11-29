@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { HTML_PREVIEW_BOOTSTRAP, htmlPreviewPolicy } from '../../server/html-preview-shell';
 import { deployedSecurityHeaders } from '../support/response-security';
+import { expectMotionSettled } from '../support/motion-settled';
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/mockup-collection.tsx')],
   bundle: true,
@@ -66,6 +67,7 @@ for (const theme of ['light', 'dark'])
     await page.getByRole('tab', { name: 'Mockups' }).click();
     await expect(page.getByRole('button', { name: /^Open (Design|Release)/ })).toHaveCount(8);
     for (const tab of await page.getByRole('tab').all()) {
+      await expectMotionSettled(tab);
       const box = (await tab.boundingBox())!;
       expect(box.height).toBeGreaterThanOrEqual(44);
       expect(await tab.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(

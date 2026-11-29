@@ -8,6 +8,7 @@ import {
   DEFAULT_MITZO_PROFILE_ID,
   DEFAULT_MITZO_PROFILE_REVISION,
 } from '../../packages/protocol/src/index';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/legacy-native-continuation.tsx')],
@@ -318,7 +319,7 @@ for (const { theme, preclaim, accepted = false } of [
       });
       await expect(discardButton).toBeVisible();
       await discardButton.scrollIntoViewIfNeeded();
-      expect((await discardButton.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(discardButton);
       await page.screenshot({
         path: testInfo.outputPath('legacy-native-preclaim-recovery-button.png'),
         fullPage: true,
@@ -355,6 +356,7 @@ for (const { theme, preclaim, accepted = false } of [
       'I understand earlier effects',
       'I approve the displayed model',
     ]) {
+      await expectMotionSettled(page.getByLabel(new RegExp(label)).locator('..'));
       const bounds = await page.getByLabel(new RegExp(label)).locator('..').boundingBox();
       expect(bounds!.height).toBeGreaterThanOrEqual(44);
     }

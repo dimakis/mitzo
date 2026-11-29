@@ -1,9 +1,34 @@
 import { disabledLocalCapabilities } from '../support/disabled-local-capabilities';
-import { expectMotionSettled } from '../support/motion-settled';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
 const mutations: { path: string; body: Record<string, unknown> }[] = [];
+test('an opening failure shows its recovery action without a stale connecting label', async ({
+  page,
+}) => {
+  await page.route('**/api/terminals', (route) =>
+    route.fulfill({
+      status: 409,
+      json: {
+        error: 'This chat’s workspace is unavailable. Resume the original chat, then retry.',
+        code: 'terminal_workspace_unavailable',
+        diagnosticId: 'offline-diagnostic',
+      },
+    }),
+  );
+  await page.goto('/terminal?sessionId=chat-a');
+  await expect(page.getByRole('alert')).toHaveText(
+    'This chat’s workspace is unavailable. Resume the original chat, then retry.',
+  );
+  await page.getByRole('button', { name: 'Show controls' }).click();
+  await expect(page.getByRole('button', { name: 'Choose terminal destination' })).toContainText(
+    'Unavailable',
+  );
+  await expect(page.getByText('Connecting…', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Run command' })).toBeDisabled();
+});
 test.beforeEach(async ({ page }) => {
   mutations.length = 0;
   let preferences = { revision: 0, names: { briefing: 'Minion', terminal: 'Minion' }, pins: [] };
@@ -275,7 +300,7 @@ test('recovers an owned pending adviser sign-in after navigation and reload with
     ).toBeDisabled();
     const cancel = dialog.getByRole('button', { name: 'Cancel sign-in' });
     await cancel.scrollIntoViewIfNeeded();
-    expect((await cancel.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(cancel);
     await page.screenshot({
       path: testInfo.outputPath(`adviser-pending-${remount}.png`),
       animations: 'disabled',
@@ -396,9 +421,7 @@ test('recovers a saved adviser connection without another browser sign-in', asyn
   const dialog = page.getByRole('dialog', { name: 'Adviser accounts' });
   const retry = dialog.getByRole('button', { name: 'Retry connection to Personal ChatGPT' });
   await expect(retry).toBeVisible();
-  expect(
-    await retry.evaluate((element) => element.getBoundingClientRect().height),
-  ).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(retry);
   await page.screenshot({ path: testInfo.outputPath('adviser-retry-dark.png') });
   await page.evaluate(() => {
     document.documentElement.dataset.theme = 'light';

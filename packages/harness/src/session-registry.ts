@@ -27,9 +27,14 @@ import type {
   AgentDefinition,
   OrdinaryTurnLifecycle,
   OrdinarySdkInterruptTarget,
+  ContextSnapshotOwner,
 } from '@mitzo/protocol';
 
 export interface ManagedSession {
+  /** Installed only by a qualified adapter for this exact native query/turn generation. */
+  contextSnapshotOwner?: ContextSnapshotOwner;
+  /** Attachment fence for read-only inspections; not a native query or usage identity. */
+  contextSnapshotAttachment?: object;
   /** Trusted contributor driver owns exact terminal/drain; viewers only own attachment. */
   contributorExecutionOwner?: true;
   /** Existing permission queue owner only; never an SDK/model execution. */
@@ -189,16 +194,25 @@ export interface CloseoutEpisode {
 export type CloseoutHandler = (clientId: string, episode: CloseoutEpisode) => void;
 
 export class SessionRegistry {
-  private startups = new Map<string, { sessionId?: string; abortController: AbortController }>();
+  private startups = new Map<
+    string,
+    { sessionId?: string; abortController: AbortController; contributorExecution?: true }
+  >();
 
-  /** Cancellation ownership only; preparation is not a routable query or tool authority. */
+  /** Cancellation ownership only; preparation is not a routable query or tool authority.
+   * A contributor startup is drained by its Symposium owner, not by shutdown. */
   registerStartup(
     clientId: string,
     sessionId: string | undefined,
     abortController: AbortController,
+    options: { contributorExecution?: boolean } = {},
   ): () => void {
     if (this.startups.has(clientId)) throw Error('Session startup already in progress');
-    const owner = { sessionId, abortController };
+    const owner = {
+      sessionId,
+      abortController,
+      ...(options.contributorExecution ? { contributorExecution: true as const } : {}),
+    };
     this.startups.set(clientId, owner);
     return () => {
       if (this.startups.get(clientId) === owner) this.startups.delete(clientId);
@@ -304,6 +318,7 @@ export class SessionRegistry {
       startup.abortController.abort();
     this.sessions.set(clientId, {
       ...init,
+      contextSnapshotAttachment: {},
       worktreePaths: new Map(),
       currentSnapshot: null,
       activeSkillPolicy: null,
@@ -351,6 +366,7 @@ export class SessionRegistry {
     if (this.suspended.has(clientId)) return;
 
     this.attached.delete(clientId);
+    session.contextSnapshotAttachment = {};
     this.clearDetachTimer(clientId);
     this.clearCloseoutTimer(clientId);
 
@@ -408,6 +424,7 @@ export class SessionRegistry {
     if (!session) return false;
 
     session.transport = transport;
+    session.contextSnapshotAttachment = {};
     this.attached.add(clientId);
     this.clearDetachTimer(clientId);
     this.clearCloseoutTimer(clientId);
@@ -559,6 +576,27 @@ export class SessionRegistry {
   }
 
   /**
+   * Shutdown's first step: end ordinary drivers and pending startups before any
+   * slower cleanup, so a supervisor kill cannot leave their native CLI process
+   * groups running without the server. Contributor drivers and publication
+   * queues keep their own drain. Returns the number of owners aborted.
+   */
+  abortOrdinaryRuntimeOwners(): number {
+    let aborted = 0;
+    for (const [clientId, startup] of [...this.startups]) {
+      if (startup.contributorExecution) continue;
+      this.abort(clientId);
+      aborted++;
+    }
+    for (const [clientId, session] of [...this.sessions]) {
+      if (!session.ordinaryRuntimeOwner || session.contributorExecutionOwner) continue;
+      this.abort(clientId);
+      aborted++;
+    }
+    return aborted;
+  }
+
+  /**
    * Clean up all sessions and timers. Used for graceful shutdown.
    */
   dispose(): void {
@@ -608,6 +646,7 @@ export class SessionRegistry {
     // Idempotent: if already suspended, only refresh the grace timer —
     // don't reset the buffer (visibilitychange + pagehide can fire twice).
     if (!this.suspended.has(clientId)) {
+      session.contextSnapshotAttachment = {};
       this.suspended.add(clientId);
       this.suspendBuffers.set(clientId, []);
     }
@@ -654,6 +693,8 @@ export class SessionRegistry {
    */
   resume(clientId: string): Record<string, unknown>[] {
     if (!this.suspended.has(clientId)) return [];
+    const session = this.sessions.get(clientId);
+    if (session) session.contextSnapshotAttachment = {};
     const buffer = this.suspendBuffers.get(clientId) ?? [];
     this.clearSuspendState(clientId);
     return buffer;

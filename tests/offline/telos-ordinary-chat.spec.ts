@@ -8,6 +8,7 @@ import { localInventoryFixture } from '../../frontend/src/test-utils/local-inven
 import { OrdinaryWorkspaceFirstCommandSchema } from '../../packages/protocol/src/ordinary-workspace-public';
 import { sha256Hex } from '../../frontend/src/lib/browser-crypto';
 import { settingsHome, settingRow } from '../support/chat-settings';
+import { expectMotionSettled } from '../support/motion-settled';
 test.use({ baseURL: 'https://mitzo-ui.test' });
 const compiled = build({
   entryPoints: [resolve('tests/fixtures/telos-ordinary-chat.tsx')],
@@ -280,6 +281,7 @@ for (const theme of ['dark', 'light'] as const)
     await expect(agents).toHaveText('');
     await expect(agents).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
     await expect(agents).toHaveCSS('border-width', '0px');
+    await expectMotionSettled(agents);
     const geometry = await agents.boundingBox();
     expect(geometry!.width).toBeGreaterThanOrEqual(44);
     expect(geometry!.height).toBeGreaterThanOrEqual(44);

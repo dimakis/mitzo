@@ -176,17 +176,28 @@ export async function executeTrustedGitHubRead(
   if (!home) throw new Error('Trusted GitHub credentials are unavailable');
   const request = trustedGitHubReadRequest(endpoint, view);
   const sourceLimit = log ? GITHUB_LOG_SOURCE_LIMIT : maxOutputBytes;
-  let body = await run(request.file, [...request.args, ...(observeResponse ? ['--include'] : [])], {
-    signal,
-    timeoutMs,
-    maxOutputBytes: sourceLimit + (observeResponse ? 16384 : 0),
-    env: { HOME: home, GH_HOST: 'github.com' },
-    readOnly: true,
-    boundedReadDiagnostics: log !== undefined,
-    preserveWhitespace: log !== undefined || observeResponse !== undefined,
-    acceptHttpErrorResponse: observeResponse !== undefined,
-    assertRuntimeCurrent: assertCurrent,
-  });
+  // The CLI rejects ANSI-bearing plain logs by default. Capture them into the
+  // bounded pipe only: githubLogPage strips terminal controls before delivery.
+  // Ordinary JSON reads retain the CLI's default refusal.
+  let body = await run(
+    request.file,
+    [
+      ...request.args,
+      ...(log ? ['--allow-escape-sequences'] : []),
+      ...(observeResponse ? ['--include'] : []),
+    ],
+    {
+      signal,
+      timeoutMs,
+      maxOutputBytes: sourceLimit + (observeResponse ? 16384 : 0),
+      env: { HOME: home, GH_HOST: 'github.com' },
+      readOnly: true,
+      boundedReadDiagnostics: log !== undefined,
+      preserveWhitespace: log !== undefined || observeResponse !== undefined,
+      acceptHttpErrorResponse: observeResponse !== undefined,
+      assertRuntimeCurrent: assertCurrent,
+    },
+  );
   if (observeResponse) {
     const { body: payload, ...response } = parseGitHubReadEnvelope(body, sourceLimit + 16384);
     if (Buffer.byteLength(payload) > sourceLimit) throw Error('github_response_invalid');

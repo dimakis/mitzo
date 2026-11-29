@@ -36,7 +36,9 @@ type DiscussionMessage = Pick<
   CollaborationMessage,
   'sequence' | 'author' | 'text' | 'source' | 'inReplyTo'
 > &
-  Partial<Pick<CollaborationMessage, 'snapshot' | 'forward' | 'images'>>;
+  Partial<
+    Pick<CollaborationMessage, 'snapshot' | 'forward' | 'images' | 'origin' | 'replyToDeliveryId'>
+  >;
 type MessageContextReference =
   | {
       kind: 'snapshot';
@@ -87,7 +89,8 @@ function discussionMessage(message: DiscussionMessage, contexts: PreparedMessage
 }
 // The preparation inventory uses the same encoder before retaining/compiling
 // source witnesses. Raw material here grants no delivery or source capability.
-function discussionMaterial(
+/** Exported for focused encoding tests; delivery uses discussionMessage(). */
+export function discussionMaterial(
   message: DiscussionMessage,
   context?: Pick<PreparedMessageContext, 'sha256' | 'material'>,
 ) {
@@ -97,8 +100,12 @@ function discussionMaterial(
   return {
     sequence: message.sequence,
     author: message.author,
+    ...(message.origin ? { origin: message.origin } : {}),
     text: message.text,
-    ...(message.inReplyTo ? { inReplyTo: message.inReplyTo } : {}),
+    // An agent reply projection's quote is its own prompt, which history already
+    // carries. Repeating it in every later delivery only inflates agent context;
+    // the transcript derives that quote from replyToDeliveryId instead.
+    ...(message.inReplyTo && !message.replyToDeliveryId ? { inReplyTo: message.inReplyTo } : {}),
     ...(message.images?.length
       ? {
           attachments: message.images.map((image) => ({
@@ -136,7 +143,7 @@ export class ApplicationCollaborationMessaging {
     signal: AbortSignal,
   ) {
     this.current(auth, signal);
-    const view = this.store.collaborationConversation.view(group);
+    const view = this.store.collaborationConversation.state(group);
     const result = (reason: string | null) => ({
       collaborationId: group,
       sessionId,
@@ -206,7 +213,7 @@ export class ApplicationCollaborationMessaging {
           : {}),
       });
       context.assertCurrent();
-      const current = this.store.collaborationConversation.view(group);
+      const current = this.store.collaborationConversation.state(group);
       if (
         current.membershipRevision !== view.membershipRevision ||
         current.policySequence !== view.policySequence ||
@@ -281,7 +288,7 @@ export class ApplicationCollaborationMessaging {
     const input = CollaborationAgentStopInputSchema.parse(raw);
     const current = () => {
       this.current(auth);
-      const view = this.store.collaborationConversation.view(group);
+      const view = this.store.collaborationConversation.state(group);
       if (
         // A later unrelated join does not replace this exact command or its
         // retained Stop identity. Recheck current membership and native custody;
@@ -438,16 +445,21 @@ export class ApplicationCollaborationMessaging {
     raw: unknown,
     signal: AbortSignal,
     originatingAuthority?: () => void,
+    origin: CollaborationMessage['origin'] | null = null,
   ) {
     this.current(auth, signal);
     originatingAuthority?.();
     const input = CollaborationMessageInputSchema.parse(raw);
-    const retained = this.store.collaborationConversation.getMessageForRequest(group, input);
+    const retained = this.store.collaborationConversation.getMessageForRequest(
+      group,
+      input,
+      origin,
+    );
     if (retained) {
       this.reconcile(auth, group);
       return this.store.collaborationConversation.getMessage(group, retained.messageId)!;
     }
-    const view = this.store.collaborationConversation.view(group);
+    const view = this.store.collaborationConversation.state(group);
     const responders =
       input.responders.kind === 'all'
         ? view.participantSessionIds
@@ -484,7 +496,7 @@ export class ApplicationCollaborationMessaging {
       group,
       settings,
       responders,
-      this.store.collaborationConversation.view(group).cursor,
+      this.store.collaborationConversation.state(group).cursor,
       signal,
       input.snapshot ? { reference: input.snapshot, sessionIds: readers } : undefined,
     );
@@ -505,7 +517,7 @@ export class ApplicationCollaborationMessaging {
       const membership = this.store.getSessionCollaboration(group);
       if (
         membership?.revision !== view.membershipRevision ||
-        this.store.collaborationConversation.view(group).policySequence !== view.policySequence
+        this.store.collaborationConversation.state(group).policySequence !== view.policySequence
       )
         throw new CollaborationContractError('conflict');
       for (const [sessionId, selected] of settings) {
@@ -522,6 +534,7 @@ export class ApplicationCollaborationMessaging {
     const acceptedWhilePreparing = this.store.collaborationConversation.getMessageForRequest(
       group,
       input,
+      origin,
     );
     if (acceptedWhilePreparing) {
       this.reconcile(auth, group);
@@ -532,7 +545,7 @@ export class ApplicationCollaborationMessaging {
     }
     // Renew the pending discussion after compilation awaits, before any message
     // or command mutation. Refuse an overfull packet without retaining a send.
-    const pending = this.store.collaborationConversation.view(group);
+    const pending = this.store.collaborationConversation.state(group);
     const reply = this.store.collaborationConversation.resolveMessageReply(
       group,
       input.replyToMessageId,
@@ -547,6 +560,7 @@ export class ApplicationCollaborationMessaging {
         {
           sequence: pending.cursor + 1,
           author: 'operator',
+          ...(origin ? { origin } : {}),
           text: input.text,
           images: input.images,
           source: null,
@@ -579,7 +593,7 @@ export class ApplicationCollaborationMessaging {
         snapshots,
       );
     }
-    const message = this.store.collaborationConversation.acceptMessage(group, input);
+    const message = this.store.collaborationConversation.acceptMessage(group, input, origin);
     for (const delivery of message.deliveries.filter((d) => d.purpose === 'reply')) {
       // Claim synchronously before the first await. Concurrent request replay can
       // observe this receipt but cannot dispatch another command. A crash in this
@@ -895,7 +909,7 @@ export class ApplicationCollaborationMessaging {
    * No private reasoning/tools/provider payload, inference or durable reply write. */
   progress(auth: AuthSession, group: string): CollaborationProgress {
     this.current(auth);
-    const view = this.store.collaborationConversation.view(group);
+    const view = this.store.collaborationConversation.state(group);
     const replies = new OrdinaryCollaborationReplies(this.store);
     const result: CollaborationProgress = {
       collaborationId: group,
@@ -1011,7 +1025,7 @@ export class ApplicationCollaborationMessaging {
       if (page.length < 50) break;
     }
     this.current(auth);
-    const currentView = this.store.collaborationConversation.view(group);
+    const currentView = this.store.collaborationConversation.state(group);
     if (currentView.membershipRevision !== view.membershipRevision)
       throw new CollaborationContractError('conflict');
     for (const renew of renewals) renew();
@@ -1025,7 +1039,7 @@ export class ApplicationCollaborationMessaging {
   reconcile(auth: AuthSession, group: string) {
     this.current(auth);
     const replies = new OrdinaryCollaborationReplies(this.store);
-    const view = this.store.collaborationConversation.view(group);
+    const view = this.store.collaborationConversation.state(group);
     let after = 0;
     for (;;) {
       const page = this.store.collaborationConversation.messagesForReplyReconciliation(
