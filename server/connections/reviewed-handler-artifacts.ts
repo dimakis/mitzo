@@ -267,7 +267,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/features/watch-approval-types.md':
     '08cb59068407842170f497a038fa754524992fca67b55329bae2ffccd6be196c',
   '../../docs/operations/deployment-session-pause.md':
-    '631a7cd2702c372005bbb04d4c30fd9677e1bde0800288a19aab1aee7a66ee02',
+    '75acf489e57306e4eda695eebb2179abaa45d0f87e539b06bad5a6b01adb3b11',
   '../../docs/operations/drained-maintenance-handoff.md':
     'fc50e5004ebe00ef8c478093a55eadf2df05116ceb8c82d412cbfadfa7540104',
   '../../docs/operations/host-codex-login-refresh.md':
@@ -1980,7 +1980,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '258e043afa0e4bc105387a928982620f4a1c1c66e2e190e3c9430b0702a48720',
   '../../scripts/create-release.sh':
     '113d47d923748a0ce9f0be48749b606f0413ed9ea4c2e54eca121ccabd80a7ae',
-  '../../scripts/deploy.sh': 'bed9a661abfd659e55d9e67792c3009215d10584efc98268c0dba98cb9472f4d',
+  '../../scripts/deploy.sh': '6141a04b73d0f771294d83a25d703c6c57e73e8353d64458e06b4be5b6966330',
   '../../scripts/deployment-maintenance-bootstrap.mjs':
     '9f6f6034dd5effc7cddee9f8243d410e54cf6269c87884ee235ffaa09893c869',
   '../../scripts/deployment-maintenance-guard.sh':
@@ -4213,7 +4213,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../inbox-reconciliation.ts': '75d1f9af6ae2dc05b6eb49fb9e147325099cbf3936ae889863ed3dbbe575566f',
   '../inbox-scanner.ts': 'ee00e0aa6dce28803d51d14ee85c3807d365a6ff1db6239913f05060fe0af161',
   '../inbox.ts': '06abae2a6e493924b18cfe44a5afd6b6ad9c5a6180b5af429aef05aa5d127ad2',
-  '../index.ts': '4f8abc310fca83322252724f5ff8db38380fb5c7013f3ab5c5d1bdf306f153f8',
+  '../index.ts': '70ecc9124433154c9f470f1d2ae003b2d99f6777b34e1371e32aae7b520d628d',
   '../installed-custom-tools.ts':
     '103aa54c9df80d683bb0a8f58fa296970e5be0bad0a37acb3a7b2b7e32079af3',
   '../integration-tool-discovery.ts':

@@ -1754,6 +1754,7 @@ checkPort(PORT).then(async (inUse) => {
     setDiskStatusProviders({
       usage: diskUsage.report,
       retention: retention.report,
+      retentionPreview: retention.preview,
       releaseJournal: join(releaseRoot, '.release-retention.jsonl'),
     });
 

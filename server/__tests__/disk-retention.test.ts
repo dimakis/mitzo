@@ -7,6 +7,7 @@ import {
   planWorkspaceRetention,
   resolveRetentionPolicy,
   runRetentionSweep,
+  startDiskRetention,
   type RetentionTarget,
 } from '../disk-retention.js';
 
@@ -356,6 +357,103 @@ describe('retention sweep', () => {
     });
     expect(report.decisions[0]).toMatchObject({ action: 'retire', outcome: 'reported' });
     expect(await exists(join(idle, 'node_modules'))).toBe(true);
+  });
+
+  it('in apply mode, records a dry run before the first deletion after start', async () => {
+    const f = await fixture();
+    const idle = await f.workspace('idle', 30);
+    const live = await f.workspace('live', 30);
+    const targets: RetentionTarget[] = [
+      {
+        directory: idle,
+        bucket: 'worktrees',
+        owner: 'stopped',
+        ownerReason: 'ended',
+        closed: true,
+        retirement: 'direct',
+      },
+      {
+        directory: live,
+        bucket: 'worktrees',
+        owner: 'live',
+        ownerReason: 'running',
+        closed: false,
+        retirement: 'direct',
+      },
+    ];
+    const logged: Array<[string, Record<string, unknown> | undefined]> = [];
+    const logger = {
+      info: (message: string, fields?: Record<string, unknown>) => logged.push([message, fields]),
+      warn: (message: string, fields?: Record<string, unknown>) => logged.push([message, fields]),
+    };
+    const retention = startDiskRetention({
+      policy,
+      snapshotRoot: f.snapshots,
+      collectTargets: async () => targets,
+      assertStillEligible: async () => {},
+      initialDelayMs: 3_600_000,
+      intervalMs: 3_600_000,
+      log: logger as never,
+    });
+    try {
+      const dryRun = await retention.runNow();
+      expect(dryRun).toMatchObject({ mode: 'report', dryRunFor: 'apply' });
+      expect(dryRun!.decisions).toContainEqual(
+        expect.objectContaining({
+          directory: idle,
+          action: 'retire',
+          reason: 'closed-and-idle',
+          outcome: 'reported',
+        }),
+      );
+      expect(dryRun!.decisions).toContainEqual(
+        expect.objectContaining({ directory: live, action: 'keep', reason: 'owner-live' }),
+      );
+      // Nothing deleted, and the decisions are logged and served by /api/disk.
+      expect(await exists(join(idle, 'node_modules'))).toBe(true);
+      expect(logged).toContainEqual([
+        'disk retention decision',
+        expect.objectContaining({ directory: idle, action: 'retire', outcome: 'reported' }),
+      ]);
+      expect(logged).toContainEqual([
+        'disk retention dry run before first apply',
+        expect.objectContaining({ mode: 'apply', wouldRetire: 1 }),
+      ]);
+      expect(retention.preview()).toMatchObject({ dryRunFor: 'apply' });
+
+      const applied = await retention.runNow();
+      expect(applied).toMatchObject({ mode: 'apply' });
+      expect(applied!.dryRunFor).toBeUndefined();
+      expect(applied!.decisions).toContainEqual(
+        expect.objectContaining({ directory: idle, action: 'retire', outcome: 'applied' }),
+      );
+      expect(await exists(idle)).toBe(false);
+      expect(await exists(join(live, 'node_modules'))).toBe(true);
+      // The preview stays visible after apply for audit.
+      expect(retention.preview()!.decisions).toContainEqual(
+        expect.objectContaining({ directory: idle, outcome: 'reported' }),
+      );
+    } finally {
+      retention.stop();
+    }
+  });
+
+  it('does not dry-run first in report mode', async () => {
+    const f = await fixture();
+    const retention = startDiskRetention({
+      policy: { ...policy, mode: 'report' },
+      snapshotRoot: f.snapshots,
+      collectTargets: async () => [],
+      assertStillEligible: async () => {},
+      initialDelayMs: 3_600_000,
+      intervalMs: 3_600_000,
+    });
+    try {
+      expect((await retention.runNow())!.dryRunFor).toBeUndefined();
+      expect(retention.preview()).toBeUndefined();
+    } finally {
+      retention.stop();
+    }
   });
 
   it('keeps a workspace whose owner became live before the effect', async () => {

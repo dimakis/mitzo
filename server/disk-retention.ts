@@ -18,7 +18,8 @@ const ACTIVITY_SCAN_LIMIT = 50_000;
 const CACHE_SCAN_DEPTH = 8;
 
 export interface RetentionPolicy {
-  /** apply: act (explicit opt-in); report (default): decide and log only; off: do not sweep. */
+  /** apply: act (deploy.sh sets it when the operator has not chosen a mode);
+   * report (server fallback): decide and log only; off: do not sweep. */
   mode: 'apply' | 'report' | 'off';
   cacheIdleDays: number;
   retireIdleDays: number;
@@ -79,6 +80,9 @@ export interface RetentionDecision {
 }
 export interface RetentionReport {
   mode: RetentionPolicy['mode'];
+  /** Set on the dry run that precedes the first apply sweep after each start:
+   * what apply mode would do, recorded before it deletes anything. */
+  dryRunFor?: 'apply';
   policy: RetentionPolicy;
   startedAt: string;
   finishedAt: string;
@@ -365,7 +369,11 @@ export async function runRetentionSweep(input: {
   return report;
 }
 
-/** Periodic sweep. The latest report is kept for /api/disk. */
+/** Periodic sweep. The latest report is kept for /api/disk. In apply mode the
+ * first sweep after each start is a dry run: its decisions (what would be
+ * dropped, retired or pruned, and why) are logged and kept as the preview in
+ * /api/disk, so the first deletions after a deploy are auditable before they
+ * happen. The next sweep applies. */
 export function startDiskRetention(input: {
   policy: RetentionPolicy;
   snapshotRoot: string;
@@ -374,27 +382,50 @@ export function startDiskRetention(input: {
   assertStillEligible(target: RetentionTarget): Promise<void>;
   intervalMs?: number;
   initialDelayMs?: number;
+  log?: Pick<Logger, 'info' | 'warn'>;
 }): {
   report(): RetentionReport | undefined;
+  /** The dry run that preceded the first apply sweep, if any. */
+  preview(): RetentionReport | undefined;
   runNow(): Promise<RetentionReport | undefined>;
   stop(): void;
 } {
+  const logger = input.log ?? log;
   let last: RetentionReport | undefined;
+  let preview: RetentionReport | undefined;
   let running: Promise<RetentionReport | undefined> | undefined;
+  const sweep = async (policy: RetentionPolicy) =>
+    runRetentionSweep({
+      targets: await input.collectTargets(),
+      policy,
+      snapshotRoot: input.snapshotRoot,
+      assertStillEligible: input.assertStillEligible,
+      archivePrunes: input.archivePrunes,
+      log: logger,
+    });
   const run = () => {
     if (input.policy.mode === 'off') return Promise.resolve(undefined);
     running ??= (async () => {
       try {
-        last = await runRetentionSweep({
-          targets: await input.collectTargets(),
-          policy: input.policy,
-          snapshotRoot: input.snapshotRoot,
-          assertStillEligible: input.assertStillEligible,
-          archivePrunes: input.archivePrunes,
-        });
+        if (input.policy.mode === 'apply' && !preview) {
+          const dryRun = await sweep({ ...input.policy, mode: 'report' });
+          const would = (action: RetentionAction) =>
+            dryRun.decisions.filter((decision) => decision.action === action).length;
+          logger.info('disk retention dry run before first apply', {
+            mode: 'apply',
+            wouldDropCaches: would('drop-caches'),
+            wouldRetire: would('retire'),
+            wouldPrune: would('prune'),
+            failed: dryRun.failed,
+          });
+          preview = { ...dryRun, dryRunFor: 'apply' };
+          last = preview;
+          return structuredClone(last);
+        }
+        last = await sweep(input.policy);
         return last;
       } catch (error) {
-        log.warn('disk retention sweep failed', failure(error, 'sweep'));
+        logger.warn('disk retention sweep failed', failure(error, 'sweep'));
         return undefined;
       } finally {
         running = undefined;
@@ -406,9 +437,10 @@ export function startDiskRetention(input: {
   const timer = setInterval(() => void run(), input.intervalMs ?? 6 * 3600_000);
   first.unref?.();
   timer.unref?.();
-  if (input.policy.mode === 'off') log.info('disk retention disabled', { mode: 'off' });
+  if (input.policy.mode === 'off') logger.info('disk retention disabled', { mode: 'off' });
   return {
     report: () => (last ? structuredClone(last) : undefined),
+    preview: () => (preview ? structuredClone(preview) : undefined),
     runNow: run,
     stop() {
       clearTimeout(first);

@@ -239,6 +239,8 @@ export async function measureBucket(
 let statusProviders: {
   usage?: () => DiskUsageReport;
   retention?: () => unknown;
+  /** Dry run recorded before the first apply sweep after start. */
+  retentionPreview?: () => unknown;
   /** Journal written by scripts/prune-releases.mjs in the release root. */
   releaseJournal?: string;
 } = {};
@@ -250,6 +252,7 @@ export async function diskStatus() {
   return {
     usage: statusProviders.usage?.() ?? null,
     retention: statusProviders.retention?.() ?? null,
+    retentionPreview: statusProviders.retentionPreview?.() ?? null,
     releaseRetention: statusProviders.releaseJournal
       ? await readRetentionJournal(statusProviders.releaseJournal)
       : null,

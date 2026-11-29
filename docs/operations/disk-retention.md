@@ -52,24 +52,39 @@ chat only reinstalls dependencies (`npm run setup:dev -- --install`).
 Every effect rechecks the owner first. A failed decision keeps the workspace and
 is logged with a stable code and stage.
 
-Settings: `MITZO_DISK_RETENTION=report|apply|off`. The shipped default is
-`report`: the sweep decides and logs, and nothing is deleted. Deletion is an
-explicit opt-in (see "Turning retention on" below). Other settings:
+Settings: `MITZO_DISK_RETENTION=report|apply|off`. `scripts/deploy.sh` sets
+`MITZO_DISK_RETENTION=apply` in the deployed `.env` when the operator has not
+set it (Dimitri chose apply mode for Deploy 3, 29 November 2026). Any explicit
+value, including `report`, `off` or an empty value, is kept. The server's own
+fallback, for a runtime that was not deployed this way, is still `report`.
+Other settings:
 `MITZO_RETENTION_CACHE_IDLE_DAYS` (3),
 `MITZO_RETENTION_RETIRE_IDLE_DAYS` (14), `MITZO_RETENTION_SNAPSHOT_DAYS` (180),
 `MITZO_RETENTION_ARCHIVE_PRUNE_DAYS` (7). Retention is off when repository
 maintenance is disabled for development isolation.
 
-### Turning retention on
+### Deploy defaults and the dry run before the first apply
 
-1. Deploy with the default (`report`). About 10 minutes after startup, the first
-   sweep runs.
-2. Read `GET /api/disk`. Its `retention.decisions` lists every workspace with its
-   action (`keep`, `drop-caches`, `retire`, `prune`), reason and outcome
-   `reported`. The Grafana "Disk retention decisions" panel shows the same lines.
-3. If the decisions are right, set `MITZO_DISK_RETENTION=apply` in the runtime
-   `.env` and restart the server (or deploy). The next sweep acts.
-4. To stop acting, set it back to `report`, or to `off` to stop sweeping.
+1. Deploy. `deploy.sh` prints `runtime-env-defaults` with the effective mode and
+   whether it came from the operator or the deploy default.
+2. In apply mode, the first sweep after every start (about 10 minutes after
+   startup) is a dry run. It deletes nothing. Its decisions are logged as
+   `disk retention decision` lines with outcome `reported`, followed by
+   `disk retention dry run before first apply` with the counts that would be
+   dropped, retired and pruned.
+3. Read `GET /api/disk`. `retentionPreview` holds that dry run (`dryRunFor:
+"apply"`): every workspace with its action (`keep`, `drop-caches`, `retire`,
+   `prune`) and reason. It stays available after deletions start, for audit.
+   The Grafana "Disk retention decisions" panel shows the same lines.
+4. The next sweep (6 hours later) applies. `retention` then shows the latest
+   applied report.
+5. To stop acting before then, set `MITZO_DISK_RETENTION=report` (decide and log
+   only) or `off` (no sweep) in the runtime `.env` and restart. A later deploy
+   keeps that value.
+
+The protections do not change with the mode: live and uncertain owners are never
+touched, unpushed or dirty work is kept as a bundle plus patch, and release
+pruning selects only `main-<12 hex>` directories.
 
 Release pruning is separate and on by default: releases hold no user state.
 `MITZO_RELEASE_RETENTION=off` disables it.
@@ -134,7 +149,8 @@ ruled in or out.
 If a directory is gone and none of these records names it, Mitzo did not delete it.
 
 - `GET /api/disk`: free space, floor, per-bucket sizes, the latest retention
-  report (every decision with its reason and outcome) and the release journal.
+  report (every decision with its reason and outcome), the dry run recorded
+  before the first apply sweep (`retentionPreview`) and the release journal.
 - Logs (Loki `{app="mitzo"}`): module `disk-guard` (`disk usage sample` every 5
   minutes, `disk bucket usage` every 6 hours, floor crossings, refusals), module
   `disk-retention` (one line per non-keep decision and a sweep summary) and module
@@ -145,6 +161,18 @@ If a directory is gone and none of these records names it, Mitzo did not delete 
   floor (critical), disk gauge silent for 30 minutes (the server or its logger
   stopped), retention decisions failing. Add a contact point in Grafana to route
   them.
+
+## Dependency store check after deploy
+
+After restarting the server, `deploy.sh` runs `scripts/check-dependency-store.mjs`
+(read-only). It passes when the `com.mitzo.dependency-store` launchd job is
+loaded and the host store has an entry for the deployed release's dependency
+identity (`seeded`), or a live process holds the store's writer lock
+(`seeding`). The job starts at load, so the check polls for up to 60 seconds
+before reporting `not-seeded`. The result is one JSON line in the deploy output
+and in `<release>/logs/deploy-checks.jsonl`. A failure prints a warning and the
+deploy continues; it does not roll back. See
+[dependency store](dependency-store.md).
 
 ## Logger recovery
 
