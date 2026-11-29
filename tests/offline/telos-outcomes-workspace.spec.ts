@@ -8,6 +8,7 @@ import { projectTelosWorkRecord } from '../../server/telos-work-record';
 import { createTelosWorkFixtures } from '../../server/__tests__/fixtures/telos-work-fixtures';
 import { TelosWorkItemSchema, TelosWorkViewSchema } from '@mitzo/protocol';
 import { readFile } from 'node:fs/promises';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 test.use({ baseURL: 'https://mitzo-ui.test' });
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/telos-outcomes-workspace.tsx')],
@@ -451,7 +452,7 @@ for (const theme of ['dark', 'light'])
     expect((await search.boundingBox())!.width).toBeGreaterThan(180);
     await search.fill('recording');
     const target = page.getByRole('button', { name: 'Plan the recording setup', exact: true });
-    expect((await target.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(target);
     await page.screenshot({ path: info.outputPath('tree-' + theme + '.png'), fullPage: true });
     const originalChild = records[1];
     records[1] = {
@@ -499,6 +500,7 @@ for (const theme of ['dark', 'light'])
     await expect(page.getByRole('button', { name: 'Work', exact: true })).toHaveCount(0);
     await expect(page.locator('.telos-item-workspace')).toBeVisible();
     const priority = page.getByRole('combobox', { name: 'Priority', exact: true });
+    await expectMotionSettled(priority);
     const priorityBounds = (await priority.boundingBox())!;
     expect(priorityBounds.height).toBeGreaterThanOrEqual(44);
     expect(priorityBounds.width).toBeGreaterThanOrEqual(44);
@@ -1131,6 +1133,7 @@ for (const theme of ['dark', 'light'])
       path: info.outputPath('coordinator-labels-' + theme + '.png'),
       fullPage: true,
     });
+    await expectMotionSettled(coordinatorRow);
     const coordinatorGeometry = await coordinatorRow.evaluate((row) => {
       const bounds = row.getBoundingClientRect();
       const tokens = [...row.querySelectorAll('.todo-priority-badge, .telos-node-status')].map(

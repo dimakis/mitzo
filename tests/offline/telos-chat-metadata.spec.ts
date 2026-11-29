@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/telos-chat-metadata.tsx')],
   bundle: true,
@@ -120,7 +121,7 @@ for (const theme of ['dark', 'light'])
       ).toBeVisible();
       const provenance = additional.locator('..').locator('details');
       const summary = provenance.locator('summary');
-      expect((await summary.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(summary);
       await expect(provenance).not.toHaveAttribute('open', '');
       await summary.focus();
       await page.keyboard.press('Enter');

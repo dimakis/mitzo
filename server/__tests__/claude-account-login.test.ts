@@ -2,7 +2,11 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ClaudeAccountStore, readManagedClaudeProfiles } from '../claude-account-store.js';
+import {
+  ClaudeAccountStore,
+  readManagedClaudeProfiles,
+  type ClaudeIdentity,
+} from '../claude-account-store.js';
 import { ClaudeAccountLogin } from '../claude-account-login.js';
 
 const roots: string[] = [];
@@ -212,7 +216,7 @@ function fixture() {
     submit,
     cancel,
   }));
-  const identity = { email: 'person@example.test', planType: 'max' as const };
+  const identity: ClaudeIdentity = { email: 'person@example.test', planType: 'max' };
   const verify = vi.fn(async () => identity);
   let current = true;
   let revoke!: () => void;
@@ -274,6 +278,20 @@ it('retains an exact login attempt, accepts a private code once, and registers o
   expect(publicStatus).toContain(f.identity.email);
   expect(publicStatus).not.toMatch(/secret-code|credentialRef|CLAUDE_CONFIG_DIR|accessToken/);
   expect(publicStatus).not.toContain(f.root);
+
+  const config = f.store.config(first.accountId);
+  f.verify.mockResolvedValueOnce({ ...f.identity, planType: 'ultra' });
+  const reconnect = { ...input(), accountId: first.accountId };
+  await f.host.start(session, reconnect);
+  f.complete();
+  await vi.waitFor(() =>
+    expect(f.host.status(session, reconnect.requestId).state).toBe('connected'),
+  );
+  expect(f.host.list(session).accounts).toEqual([
+    expect.objectContaining({ id: first.accountId, planType: 'ultra' }),
+  ]);
+  expect(f.createLogin.mock.calls.at(-1)![0]).toBe(config);
+  expect(f.verify).toHaveBeenCalledTimes(2);
 });
 
 it('cancels on revocation and never publishes a late successful login', async () => {

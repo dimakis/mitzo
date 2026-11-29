@@ -1443,8 +1443,17 @@
   overflow-y: auto;
   overscroll-behavior-y: contain;
 }
-.conversation-composer--new > * {
+.conversation-composer--new > *,
+.conversation-composer--new > .conversation-composer-slot > * {
   flex-shrink: 0;
+}
+/* Existing-chat Telos role setup hides the new-chat composer but keeps it
+   mounted: its draft control must stay live for the role draft flush. */
+.conversation-composer-slot {
+  display: contents;
+}
+.conversation-composer-slot[hidden] {
+  display: none;
 }
 .conversation-composer--new .repository-chat-picker {
   flex-shrink: 1;

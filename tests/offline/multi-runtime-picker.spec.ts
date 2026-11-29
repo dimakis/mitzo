@@ -13,6 +13,7 @@ import { sha256Hex } from '../../frontend/src/lib/browser-crypto';
 import { SymposiumProfileDefinitionSchema } from '../../packages/protocol/src/symposium';
 import { multiRuntimeInventoryFixture } from '../../frontend/src/test-utils/multi-runtime-inventory-fixture';
 import { SessionLaunchConfigSchema, type SessionLaunchDefaults } from '@mitzo/protocol';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 
@@ -426,7 +427,7 @@ test('Approved composer clean saved-design reference aligns Agent and Account fi
   expect(Math.abs(accountBox.x - agentBox.x)).toBeLessThanOrEqual(1);
   expect(Math.abs(accountBox.width - agentBox.width)).toBeLessThanOrEqual(1);
   for (const row of await panel.locator('[data-quick-setting]:visible').all())
-    expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(row);
   await expect(workspace).toHaveAttribute('aria-expanded', 'true');
   await expect(input).toBeInViewport();
   const bounds = (await panel.boundingBox())!;
@@ -611,8 +612,7 @@ for (const appearance of ['light', 'dark'] as const) {
       const thinkingBox = (await settingRow(panel, 'Thinking').boundingBox())!;
       expect(thinkingBox.y).toBeGreaterThan(modelBox.y);
       expect(Math.abs(thinkingBox.x - modelBox.x)).toBeLessThan(1);
-      for (const row of await rows.all())
-        expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      for (const row of await rows.all()) await expectTapTargetHeight(row);
       await expect(panel.getByRole('button', { name: 'Done', exact: true })).toBeInViewport();
       await expect(composer).toBeInViewport();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(

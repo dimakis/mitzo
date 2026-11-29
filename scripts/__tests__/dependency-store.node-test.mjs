@@ -15,7 +15,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   dependencyIdentity,
+  defaultConsumerContainers,
+  findDependencySet,
+  hostPlaywrightBrowsers,
+  lifecycleInputs,
+  managedDependencyConsumers,
   publishDependencySet,
+  publishSharedCache,
+  restoreSharedCache,
   restoreDependencySet,
   pruneDependencyStore,
 } from '../lib/dependency-store.mjs';
@@ -109,6 +116,215 @@ it('keys the lockfile, runtime and native workspace source, excluding generated 
   assert.notEqual(await dependencyIdentity(f.cwd, { ...runtime, abi: 'different' }), key);
   await writeFile(join(f.cwd, 'packages/sqlite-file-owner/owner.cc'), 'changed-source');
   assert.notEqual(await dependencyIdentity(f.cwd, runtime), key);
+});
+
+it('keys install lifecycle inputs, not unrelated repository scripts', async () => {
+  const f = await fixture();
+  await mkdir(join(f.cwd, 'scripts/lib'), { recursive: true });
+  await writeFile(
+    join(f.cwd, 'package.json'),
+    JSON.stringify({
+      name: 'fixture',
+      workspaces: ['packages/*'],
+      scripts: {
+        postinstall: 'node scripts/hook.mjs',
+        prepare: 'husky || true',
+        test: 'node scripts/unrelated.mjs',
+      },
+    }),
+  );
+  await writeFile(join(f.cwd, 'scripts/hook.mjs'), "import { x } from './lib/helper.mjs';");
+  await writeFile(join(f.cwd, 'scripts/lib/helper.mjs'), 'export const x = 1;');
+  await writeFile(join(f.cwd, 'scripts/unrelated.mjs'), 'one');
+  assert.deepEqual(await lifecycleInputs(f.cwd), {
+    complete: true,
+    files: ['scripts/hook.mjs', 'scripts/lib/helper.mjs'],
+  });
+  const key = await dependencyIdentity(f.cwd, runtime);
+  // Ordinary repository work must not make every task miss the store.
+  await writeFile(join(f.cwd, 'scripts/unrelated.mjs'), 'two');
+  assert.equal(await dependencyIdentity(f.cwd, runtime), key);
+  await writeFile(join(f.cwd, 'scripts/lib/helper.mjs'), 'export const x = 2;');
+  const helperKey = await dependencyIdentity(f.cwd, runtime);
+  assert.notEqual(helperKey, key);
+  await writeFile(join(f.cwd, 'scripts/hook.mjs'), "import { x } from './lib/helper.mjs'; x;");
+  assert.notEqual(await dependencyIdentity(f.cwd, runtime), helperKey);
+});
+
+it('keys the whole scripts tree when a lifecycle input cannot be resolved', async () => {
+  const f = await fixture();
+  await mkdir(join(f.cwd, 'scripts'), { recursive: true });
+  await writeFile(
+    join(f.cwd, 'package.json'),
+    JSON.stringify({ name: 'fixture', scripts: { postinstall: 'bash scripts/missing.sh' } }),
+  );
+  await writeFile(join(f.cwd, 'scripts/unrelated.mjs'), 'one');
+  assert.equal((await lifecycleInputs(f.cwd)).complete, false);
+  const key = await dependencyIdentity(f.cwd, runtime);
+  await writeFile(join(f.cwd, 'scripts/unrelated.mjs'), 'two');
+  assert.notEqual(await dependencyIdentity(f.cwd, runtime), key);
+});
+
+it('fails closed for hook commands whose inputs it cannot follow', async () => {
+  const f = await fixture();
+  await writeFile(join(f.cwd, 'install.js'), 'one');
+  const inputs = async (postinstall) => {
+    await writeFile(
+      join(f.cwd, 'package.json'),
+      JSON.stringify({ name: 'fixture', scripts: { postinstall } }),
+    );
+    return lifecycleInputs(f.cwd);
+  };
+  assert.deepEqual(await inputs('node install.js'), { complete: true, files: ['install.js'] });
+  assert.deepEqual(await inputs('husky || true'), { complete: true, files: [] });
+  // node-gyp is input-free only for the native package whose source is hashed.
+  for (const command of [
+    'npm run build:native',
+    'npx tsx scripts/x.ts',
+    'bash install.sh',
+    'node-gyp rebuild',
+    'node "install.js"',
+  ])
+    assert.equal((await inputs(command)).complete, false, command);
+});
+
+it('resolves every install lifecycle input of this repository precisely', async () => {
+  const repository = join(import.meta.dirname, '..', '..');
+  const inputs = await lifecycleInputs(repository);
+  assert.equal(inputs.complete, true);
+  assert.ok(inputs.files.includes('scripts/prepare-terminal-native.mjs'));
+});
+
+it('names why the store was not used, including sandboxes that cannot see the host', async () => {
+  const f = await fixture();
+  assert.deepEqual(await restoreDependencySet({ store: f.store, cwd: f.target }), {
+    status: 'miss',
+    reason: 'store_not_seeded',
+  });
+  // OpenShell (Linux container) sandboxes never mount the Mac host store.
+  assert.deepEqual(
+    await restoreDependencySet({ store: join(f.root, 'absent'), cwd: f.target, platform: 'linux' }),
+    { status: 'unavailable', reason: 'host_store_not_visible' },
+  );
+  await f.publish();
+  await writeFile(join(f.target, 'package-lock.json'), '{"packages":{"":{}}}');
+  assert.deepEqual(await restoreDependencySet({ store: f.store, cwd: f.target }), {
+    status: 'miss',
+    reason: 'identity_not_seeded',
+  });
+});
+
+it('bounds shared caches, refuses task sources and never uses or overwrites with a damaged copy', async () => {
+  const f = await fixture();
+  const source = join(f.cwd, '.mitzo-devtools/cache-source');
+  await mkdir(source, { recursive: true });
+  await writeFile(join(source, 'tarball'), 'host');
+  const [older, newer] = ['a', 'b'].map((c) => c.repeat(64));
+  await assert.rejects(
+    publishSharedCache({ store: f.store, kind: 'npm-cache', key: older, source: f.target }),
+    { code: 'untrusted_build' },
+  );
+  await publishSharedCache({ store: f.store, kind: 'npm-cache', key: older, source, now: 1 });
+  const second = await publishSharedCache({
+    store: f.store,
+    kind: 'npm-cache',
+    key: newer,
+    source,
+    now: 2,
+  });
+  assert.deepEqual(second.removed, [older]);
+  const target = join(f.target, '.mitzo-devtools/cache/npm');
+  await mkdir(target, { recursive: true });
+  assert.deepEqual(await restoreSharedCache({ store: f.store, kind: 'npm-cache', target }), {
+    status: 'hit',
+    key: newer,
+  });
+  await writeFile(join(target, 'tarball'), 'session-only');
+  assert.equal(
+    await readFile(join(f.store, 'shared/npm-cache', newer, 'payload/tarball'), 'utf8'),
+    'host',
+  );
+  // A task's own populated cache is never replaced.
+  assert.deepEqual(await restoreSharedCache({ store: f.store, kind: 'npm-cache', target }), {
+    status: 'present',
+  });
+  const empty = join(f.root, 'empty-cache');
+  await mkdir(empty);
+  const stored = join(f.store, 'shared/npm-cache', newer, 'payload/tarball');
+  await chmod(stored, 0o644);
+  await writeFile(stored, 'tampered');
+  assert.deepEqual(await restoreSharedCache({ store: f.store, kind: 'npm-cache', target: empty }), {
+    status: 'invalid',
+    reason: 'integrity_mismatch',
+  });
+  assert.deepEqual(await readdir(empty), []);
+  assert.deepEqual(
+    (await readdir(f.root)).filter((name) => name.startsWith('.shared-')),
+    [],
+  );
+});
+
+it('treats an entry built with another toolchain or platform as not current', async () => {
+  const f = await fixture();
+  const entry = await f.publish();
+  const find = (toolchain) => findDependencySet({ store: f.store, cwd: f.cwd, toolchain });
+  assert.equal(await find(f.toolchain), entry.key);
+  // A Node specification change (new ABI) must rebuild, not stay "current".
+  assert.equal(await find('.mitzo-devtools/toolchains/other'), null);
+});
+
+it('selects the newest shared toolchain for the task toolchain specification', async () => {
+  const f = await fixture();
+  const spec = 'd'.repeat(64);
+  const publish = async (key, selector, version, now) => {
+    const source = join(f.cwd, '.mitzo-devtools', `toolchain-${version}`);
+    await mkdir(source, { recursive: true });
+    await writeFile(join(source, 'node'), version);
+    await publishSharedCache({ store: f.store, kind: 'toolchains', key, selector, source, now });
+  };
+  await publish('1'.repeat(64), spec, '24.1.0', 1);
+  await publish('2'.repeat(64), spec, '24.2.0', 2);
+  await publish('3'.repeat(64), 'e'.repeat(64), '26.0.0', 3);
+  const target = join(f.target, '.mitzo-devtools/toolchains/spec');
+  await mkdir(target, { recursive: true });
+  const restored = await restoreSharedCache({
+    store: f.store,
+    kind: 'toolchains',
+    selector: spec,
+    target,
+    replace: true,
+  });
+  assert.deepEqual(restored, { status: 'hit', key: '2'.repeat(64) });
+  assert.equal(await readFile(join(target, 'node'), 'utf8'), '24.2.0');
+  assert.deepEqual(
+    await restoreSharedCache({
+      store: f.store,
+      kind: 'toolchains',
+      selector: 'f'.repeat(64),
+      target,
+      replace: true,
+    }),
+    { status: 'miss' },
+  );
+});
+
+it('reports an unexpected shared clone failure instead of failing setup', async () => {
+  const f = await fixture();
+  const source = join(f.cwd, '.mitzo-devtools/cache-source');
+  await mkdir(join(source, 'locked'), { recursive: true });
+  await writeFile(join(source, 'locked', 'tarball'), 'host');
+  const key = 'a'.repeat(64);
+  await publishSharedCache({ store: f.store, kind: 'npm-cache', key, source });
+  // An unreadable payload stands in for EXDEV/EPERM clone failures.
+  const locked = join(f.store, 'shared/npm-cache', key, 'payload', 'locked');
+  await chmod(locked, 0o000);
+  const target = join(f.root, 'cache');
+  await mkdir(target);
+  const result = await restoreSharedCache({ store: f.store, kind: 'npm-cache', target });
+  await chmod(locked, 0o555);
+  assert.equal(result.status, 'failed');
+  assert.match(result.reason, /^[A-Za-z_]+$/);
+  assert.deepEqual(await readdir(target), []);
 });
 
 it('refuses promotion from session-owned paths and failed verification', async () => {
@@ -206,6 +422,119 @@ it('retains the recently read entry and expires old entries without touching oth
   await pruneDependencyStore({ store: f.store, now: Date.now() + 31 * 86400_000 });
   assert.deepEqual(await readdir(join(f.store, 'entries')), []);
 });
+it('never prunes entries that live workspaces still use, even beyond the entry bound', async () => {
+  const f = await fixture();
+  const first = await f.publish();
+  await writeFile(join(f.cwd, 'package-lock.json'), '{"packages":{}}');
+  const second = await f.publish();
+  await writeFile(join(f.cwd, 'package-lock.json'), '{"packages":{"":{}}}');
+  const third = await f.publish();
+  const tasks = [];
+  for (const [name, key] of [
+    ['live-first', first.key],
+    ['live-second', second.key],
+    ['live-third', third.key],
+  ]) {
+    const task = join(f.root, name);
+    await mkdir(join(task, '.mitzo-devtools'), { recursive: true });
+    await writeFile(
+      join(task, '.mitzo-devtools/dependency-store-use.json'),
+      JSON.stringify({ key }),
+    );
+    tasks.push(task);
+  }
+  assert.deepEqual(
+    await pruneDependencyStore({ store: f.store, maxEntries: 2, usageRoots: tasks }),
+    [],
+  );
+  // Live entries still have a hard ceiling of twice the entry bound.
+  assert.equal(
+    (await pruneDependencyStore({ store: f.store, maxEntries: 1, usageRoots: tasks })).length,
+    1,
+  );
+  // Once no task has used an entry within the age bound, the entry bound applies.
+  const later = Date.now() + 31 * 86400_000;
+  assert.equal(
+    (await pruneDependencyStore({ store: f.store, maxEntries: 1, usageRoots: tasks, now: later }))
+      .length,
+    2,
+  );
+});
+
+it('discovers task checkouts in every workspace layout without walking dependencies', async () => {
+  const f = await fixture();
+  const container = join(f.root, 'workspaces');
+  const consumer = async (...parts) => {
+    await mkdir(join(container, ...parts, '.mitzo-devtools'), { recursive: true });
+    return join(container, ...parts);
+  };
+  const expected = [
+    await consumer('ordinary-1'), // ordinary or specialist task
+    await consumer('worktree-1', '.repository-tasks', 'mitzo'), // nested clone in a worktree
+    await consumer('worktree-2', '.scratch', 'mitzo'),
+  ];
+  await mkdir(join(container, 'worktree-3', 'checkout'), { recursive: true });
+  await writeFile(join(container, 'worktree-3', 'checkout', 'package-lock.json'), '{}');
+  expected.push(await consumer('worktree-3', 'checkout')); // nested non-hidden checkout
+  await consumer('worktree-4', 'node_modules', 'pkg'); // dependency trees are never walked
+  await mkdir(join(container, 'outside', '.mitzo-devtools'), { recursive: true });
+  await symlink(join(container, 'outside'), join(container, 'worktree-5'));
+  const { roots } = await managedDependencyConsumers({ containers: [container] });
+  assert.deepEqual(roots.sort(), [...expected, join(container, 'outside')].sort());
+  await assert.rejects(managedDependencyConsumers({ containers: [container], limit: 3 }), {
+    code: 'consumer_scan_limit',
+  });
+});
+
+it('derives consumer containers for ordinary, repository and worktree tasks', () => {
+  const containers = defaultConsumerContainers({ REPO_PATH: '/repo' }, '/home/user');
+  assert.deepEqual(containers, [
+    '/home/user/.local/share/mitzo/ordinary-tasks',
+    '/repo/.claude/worktrees',
+    '/repo/.claude/repository-tasks',
+    '/repo/.cursor/worktrees',
+  ]);
+  assert.deepEqual(defaultConsumerContainers({ MITZO_ORDINARY_TASK_ROOT: '/tasks' }, '/h'), [
+    '/tasks',
+  ]);
+  // Secondary repositories (.mitzo.json repos) get their own session worktrees.
+  assert.deepEqual(
+    defaultConsumerContainers({ MITZO_ORDINARY_TASK_ROOT: '/tasks' }, '/h', ['/mitzo', 'rel']),
+    [
+      '/tasks',
+      '/mitzo/.claude/worktrees',
+      '/mitzo/.claude/repository-tasks',
+      '/mitzo/.cursor/worktrees',
+    ],
+  );
+});
+
+it('selects the host Playwright browsers only for the installed Playwright version', async () => {
+  const f = await fixture();
+  await mkdir(join(f.target, 'node_modules/playwright-core'), { recursive: true });
+  await writeFile(
+    join(f.target, 'node_modules/playwright-core/package.json'),
+    '{"version":"1.63.0"}',
+  );
+  const select = (env = {}) =>
+    hostPlaywrightBrowsers({ store: f.store, cwd: f.target, env, platform: 'darwin' });
+  assert.deepEqual(await select({ PLAYWRIGHT_BROWSERS_PATH: '/ci' }), {
+    status: 'configured',
+    path: '/ci',
+  });
+  assert.deepEqual(await select(), { status: 'not_seeded' });
+  const shared = join(f.store, 'shared/playwright-browsers');
+  await mkdir(shared, { recursive: true });
+  await writeFile(join(shared, 'mitzo-browsers.json'), '{"version":"1.62.0"}');
+  assert.deepEqual(await select(), { status: 'version_mismatch' });
+  await writeFile(join(shared, 'mitzo-browsers.json'), '{"version":"1.63.0"}');
+  assert.deepEqual(await select(), { status: 'shared', path: shared });
+  assert.deepEqual(
+    await hostPlaywrightBrowsers({ store: f.store, cwd: f.target, env: {}, platform: 'linux' }),
+    { status: 'unavailable' },
+  );
+});
+
 it('restores the host build modes that the copied toolchain receipt hashes', async () => {
   const f = await fixture();
   // A host installation created under umask 077.

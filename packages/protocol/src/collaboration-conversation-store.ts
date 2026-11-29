@@ -33,6 +33,7 @@ import {
   collaborationCapacityOperationKey,
   CollaborationNativeCapacityWitnessSchema,
   CollaborationMessageInputSchema,
+  CollaborationMessageOriginSchema,
   CollaborationReplyInputSchema,
   CollaborationMessageSchema,
   CollaborationDeliverySchema,
@@ -46,6 +47,7 @@ import {
   CollaborationAllocationSchema,
   CollaborationEventSchema,
   CollaborationViewSchema,
+  CollaborationStateSchema,
   CollaborationCursorSchema,
   CollaborationBeginSchema,
   type CollaborationPolicy,
@@ -187,6 +189,18 @@ export class CollaborationConversationStore {
         ON collaboration_records(collaboration_id,record_id,revision DESC) WHERE kind='message';
     `);
   }
+  /** Every send reads membership, policy, history and delivery state several
+   * times. Compile each fixed statement once per connection, as the event and
+   * replay stores do, instead of re-parsing the same SQL on every call. */
+  private readonly statements = new Map<string, Database.Statement>();
+  private statement(source: string): Database.Statement {
+    let statement = this.statements.get(source);
+    if (!statement) {
+      statement = this.db.prepare(source);
+      this.statements.set(source, statement);
+    }
+    return statement;
+  }
   private group(id: string) {
     SessionCollaborationIdSchema.parse(id);
     const group = this.owners.membership(id);
@@ -194,12 +208,10 @@ export class CollaborationConversationStore {
     return group;
   }
   private current<T>(group: string, kind: string, key: string, schema: z.ZodType<T>): T | null {
-    const row = this.db
-      .prepare(
-        `SELECT body FROM collaboration_records
+    const row = this.statement(
+      `SELECT body FROM collaboration_records
       WHERE collaboration_id=? AND kind=? AND record_id=? ORDER BY revision DESC LIMIT 1`,
-      )
-      .get(group, kind, key) as Row | undefined;
+    ).get(group, kind, key) as Row | undefined;
     return row ? schema.parse(JSON.parse(row.body)) : null;
   }
   private recent<T>(group: string, kind: 'message' | 'join', schema: z.ZodType<T>): T[] {
@@ -207,31 +219,25 @@ export class CollaborationConversationStore {
       kind === 'message'
         ? "ORDER BY CAST(json_extract(r.body,'$.sequence') AS INTEGER) DESC LIMIT 51"
         : "AND json_extract(r.body,'$.state')<>'linked' ORDER BY r.record_id LIMIT 17";
-    const rows = this.db
-      .prepare(
-        `SELECT r.body FROM collaboration_records r
+    const rows = this.statement(
+      `SELECT r.body FROM collaboration_records r
       WHERE collaboration_id=? AND kind=? AND NOT EXISTS (SELECT 1 FROM collaboration_records n
       WHERE n.collaboration_id=r.collaboration_id AND n.kind=r.kind AND n.record_id=r.record_id AND n.revision>r.revision)
       ${bound}`,
-      )
-      .all(group, kind) as Row[];
+    ).all(group, kind) as Row[];
     return rows.map((row) => schema.parse(JSON.parse(row.body)));
   }
   private put(group: string, kind: string, key: string, value: unknown) {
-    this.db
-      .prepare(
-        `INSERT INTO collaboration_records SELECT ?,?,?,
+    this.statement(
+      `INSERT INTO collaboration_records SELECT ?,?,?,
       coalesce(max(revision),0)+1,? FROM collaboration_records WHERE collaboration_id=? AND kind=? AND record_id=?`,
-      )
-      .run(group, kind, key, JSON.stringify(value), group, kind, key);
+    ).run(group, kind, key, JSON.stringify(value), group, kind, key);
   }
   private cursor(group: string): number {
     return (
-      this.db
-        .prepare(
-          'SELECT coalesce(max(sequence),0) AS value FROM collaboration_events WHERE collaboration_id=?',
-        )
-        .get(group) as { value: number }
+      this.statement(
+        'SELECT coalesce(max(sequence),0) AS value FROM collaboration_events WHERE collaboration_id=?',
+      ).get(group) as { value: number }
     ).value;
   }
   private event(group: string, change: CollaborationEvent['change']) {
@@ -242,9 +248,11 @@ export class CollaborationConversationStore {
       sequence: this.cursor(group) + 1,
       change,
     });
-    this.db
-      .prepare('INSERT INTO collaboration_events VALUES (?,?,?)')
-      .run(group, event.sequence, JSON.stringify(event));
+    this.statement('INSERT INTO collaboration_events VALUES (?,?,?)').run(
+      group,
+      event.sequence,
+      JSON.stringify(event),
+    );
     return event;
   }
   /** Commit the result and its retry proof in the same transaction, before any external effects. */
@@ -261,19 +269,20 @@ export class CollaborationConversationStore {
         SessionCollaborationIdSchema.parse(group);
         if (requireGroup) this.group(group);
         const fingerprint = sha(input);
-        const receipt = this.db
-          .prepare(
-            'SELECT fingerprint,result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
-          )
-          .get(group, requestId) as { fingerprint: string; result: string } | undefined;
+        const receipt = this.statement(
+          'SELECT fingerprint,result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
+        ).get(group, requestId) as { fingerprint: string; result: string } | undefined;
         if (receipt) {
           if (receipt.fingerprint !== fingerprint) throw new ContractError('request_conflict');
           return schema.parse(JSON.parse(receipt.result));
         }
         const result = schema.parse(commit());
-        this.db
-          .prepare('INSERT INTO collaboration_requests VALUES (?,?,?,?)')
-          .run(group, requestId, fingerprint, JSON.stringify(result));
+        this.statement('INSERT INTO collaboration_requests VALUES (?,?,?,?)').run(
+          group,
+          requestId,
+          fingerprint,
+          JSON.stringify(result),
+        );
         return result;
       })
       .immediate();
@@ -308,13 +317,11 @@ export class CollaborationConversationStore {
   }
   private navigationProjection(includeSummaries: boolean) {
     const discussions: SharedConversationSummary[] = [];
-    const rows = this.db
-      .prepare(
-        `SELECT r.collaboration_id, r.revision, r.participant_session_ids FROM session_collaboration_revisions r
+    const rows = this.statement(
+      `SELECT r.collaboration_id, r.revision, r.participant_session_ids FROM session_collaboration_revisions r
       WHERE NOT EXISTS (SELECT 1 FROM session_collaboration_revisions n
       WHERE n.collaboration_id=r.collaboration_id AND n.revision>r.revision) ORDER BY r.collaboration_id`,
-      )
-      .all() as Array<{
+    ).all() as Array<{
       collaboration_id: string;
       revision: number;
       participant_session_ids: string;
@@ -396,13 +403,11 @@ export class CollaborationConversationStore {
         if (this.owners.membership(group)) throw new ContractError('conflict');
         if (!this.owners.available(input.sessionId))
           throw new ContractError('unavailable_recipient');
-        const enrolled = this.db
-          .prepare(
-            `SELECT 1 FROM session_collaboration_revisions r WHERE
+        const enrolled = this.statement(
+          `SELECT 1 FROM session_collaboration_revisions r WHERE
         NOT EXISTS (SELECT 1 FROM session_collaboration_revisions n WHERE n.collaboration_id=r.collaboration_id AND n.revision>r.revision)
         AND EXISTS (SELECT 1 FROM json_each(r.participant_session_ids) WHERE value=?) LIMIT 1`,
-          )
-          .get(input.sessionId);
+        ).get(input.sessionId);
         if (enrolled) throw new ContractError('conflict');
         return this.owners.beginMembership(group, input.sessionId);
       },
@@ -424,13 +429,11 @@ export class CollaborationConversationStore {
     return (
       group.revision >= sinceRevision &&
       group.participantSessionIds.includes(sessionId) &&
-      !this.db
-        .prepare(
-          `SELECT 1 FROM session_collaboration_revisions
+      !this.statement(
+        `SELECT 1 FROM session_collaboration_revisions
         WHERE collaboration_id=? AND revision>? AND revision<=? AND NOT EXISTS
         (SELECT 1 FROM json_each(participant_session_ids) WHERE value=?) LIMIT 1`,
-        )
-        .get(group.collaborationId, sinceRevision, group.revision, sessionId)
+      ).get(group.collaborationId, sinceRevision, group.revision, sessionId)
     );
   }
   private policies(group: SessionCollaboration): CollaborationPolicy[] {
@@ -444,13 +447,11 @@ export class CollaborationConversationStore {
       // Re-enrollment never resurrects a previously revoked reader/default-responder policy.
       const removed =
         policy &&
-        this.db
-          .prepare(
-            `SELECT 1 FROM session_collaboration_revisions
+        this.statement(
+          `SELECT 1 FROM session_collaboration_revisions
         WHERE collaboration_id=? AND revision>? AND NOT EXISTS
         (SELECT 1 FROM json_each(participant_session_ids) WHERE value=?) LIMIT 1`,
-          )
-          .get(group.collaborationId, policy.membershipRevision, sessionId);
+        ).get(group.collaborationId, policy.membershipRevision, sessionId);
       return policy && !removed
         ? policy
         : {
@@ -466,23 +467,19 @@ export class CollaborationConversationStore {
   }
   private policySequence(group: string) {
     return (
-      this.db
-        .prepare(
-          `SELECT coalesce(max(sequence),0) AS value FROM collaboration_events
+      this.statement(
+        `SELECT coalesce(max(sequence),0) AS value FROM collaboration_events
       WHERE collaboration_id=? AND json_extract(body,'$.change.kind') IN ('policy','membership')`,
-        )
-        .get(group) as { value: number }
+      ).get(group) as { value: number }
     ).value;
   }
   /** Called inside the existing membership owner's immediate transaction. */
   membershipChanged(membership: SessionCollaboration): void {
     if (!this.db.inTransaction) throw new ContractError('invalid_transition');
-    const previous = this.db
-      .prepare(
-        `SELECT participant_session_ids FROM session_collaboration_revisions
+    const previous = this.statement(
+      `SELECT participant_session_ids FROM session_collaboration_revisions
       WHERE collaboration_id=? AND revision=?`,
-      )
-      .get(membership.collaborationId, membership.revision - 1) as
+    ).get(membership.collaborationId, membership.revision - 1) as
       { participant_session_ids: string } | undefined;
     if (!previous) throw new ContractError('conflict');
     const priorIds = SessionCollaborationSchema.shape.participantSessionIds.parse(
@@ -541,22 +538,27 @@ export class CollaborationConversationStore {
     );
   }
   /** Observe an exact committed request before considering any new dispatch. */
-  getMessageForRequest(group: string, raw: unknown) {
+  getMessageForRequest(
+    group: string,
+    raw: unknown,
+    expectedOrigin?: CollaborationMessage['origin'] | null,
+  ) {
     this.group(group);
     const input = CollaborationMessageInputSchema.parse(raw);
     if (input.responders.kind === 'selected') input.responders.sessionIds.sort();
-    const row = this.db
-      .prepare(
-        'SELECT fingerprint,result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
-      )
-      .get(group, input.requestId) as { fingerprint: string; result: string } | undefined;
+    const row = this.statement(
+      'SELECT fingerprint,result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
+    ).get(group, input.requestId) as { fingerprint: string; result: string } | undefined;
     if (!row) return null;
-    if (row.fingerprint !== sha({ kind: 'message', input }))
+    const retained = CollaborationMessageSchema.parse(JSON.parse(row.result));
+    if (expectedOrigin !== undefined && !isDeepStrictEqual(retained.origin ?? null, expectedOrigin))
       throw new ContractError('request_conflict');
-    return this.getMessage(
-      group,
-      CollaborationMessageSchema.parse(JSON.parse(row.result)).messageId,
-    );
+    if (
+      row.fingerprint !==
+      sha({ kind: 'message', input, ...(retained.origin ? { origin: retained.origin } : {}) })
+    )
+      throw new ContractError('request_conflict');
+    return this.getMessage(group, retained.messageId);
   }
   /** Resolve the same canonical quote for capacity preflight and durable acceptance. */
   resolveMessageReply(
@@ -570,23 +572,29 @@ export class CollaborationConversationStore {
       replyToMessageId: original.messageId,
       inReplyTo: {
         messageId: original.projectionId,
-        role: original.author === 'operator' ? 'user' : 'assistant',
+        role: original.author === 'operator' && !original.origin ? 'user' : 'assistant',
         text: original.text,
         ...(original.recordedAt !== undefined ? { timestamp: original.recordedAt } : {}),
       },
     };
   }
 
-  acceptMessage(group: string, raw: unknown) {
+  acceptMessage(
+    group: string,
+    raw: unknown,
+    trustedOrigin?: CollaborationMessage['origin'] | null,
+  ) {
     const input = CollaborationMessageInputSchema.parse(raw);
+    const origin = trustedOrigin ? CollaborationMessageOriginSchema.parse(trustedOrigin) : null;
     if (input.responders.kind === 'selected') input.responders.sessionIds.sort();
     return this.mutation(
       group,
       input.requestId,
-      { kind: 'message', input },
+      { kind: 'message', input, ...(origin ? { origin } : {}) },
       CollaborationMessageSchema,
       () => {
         const current = this.membership(group, input.expectedMembershipRevision);
+        if (origin) this.requireRecipients(current, [origin.sessionId]);
         if (this.policySequence(group) !== input.expectedPolicySequence)
           throw new ContractError('conflict');
         const policies = this.policies(current);
@@ -642,6 +650,7 @@ export class CollaborationConversationStore {
           projectionId: randomUUID(),
           sequence: this.cursor(group) + 1,
           author: 'operator',
+          ...(origin ? { origin } : {}),
           source: null,
           replyToDeliveryId: null,
           text: input.text,
@@ -728,11 +737,9 @@ export class CollaborationConversationStore {
   getRetainedForwardPreparation(group: string, requestId: string) {
     this.group(group);
     z.uuid().parse(requestId);
-    const receipt = this.db
-      .prepare(
-        'SELECT result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
-      )
-      .get(group, requestId) as { result: string } | undefined;
+    const receipt = this.statement(
+      'SELECT result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
+    ).get(group, requestId) as { result: string } | undefined;
     if (!receipt) return null;
     const initial = CollaborationForwardPreparationSchema.safeParse(JSON.parse(receipt.result));
     if (!initial.success) throw new ContractError('request_conflict');
@@ -751,12 +758,10 @@ export class CollaborationConversationStore {
     const source = record.input.selection.sourceConversationId;
     if (!source) return;
     const revision = record.input.selection.target.expectedMembershipRevision;
-    const original = this.db
-      .prepare(
-        `SELECT participant_session_ids FROM session_collaboration_revisions
+    const original = this.statement(
+      `SELECT participant_session_ids FROM session_collaboration_revisions
       WHERE collaboration_id=? AND revision=?`,
-      )
-      .get(group, revision) as { participant_session_ids: string } | undefined;
+    ).get(group, revision) as { participant_session_ids: string } | undefined;
     if (!original) throw new ContractError('snapshot_changed');
     const members = SessionCollaborationSchema.shape.participantSessionIds.parse(
       JSON.parse(original.participant_session_ids),
@@ -774,11 +779,9 @@ export class CollaborationConversationStore {
       CollaborationForwardPreparationSchema,
     );
     if (!record) return null;
-    const receipt = this.db
-      .prepare(
-        'SELECT fingerprint,result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
-      )
-      .get(group, record.input.selection.requestId) as
+    const receipt = this.statement(
+      'SELECT fingerprint,result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
+    ).get(group, record.input.selection.requestId) as
       { fingerprint: string; result: string } | undefined;
     if (!receipt) throw new ContractError('snapshot_changed');
     const initial = CollaborationForwardPreparationSchema.parse(JSON.parse(receipt.result));
@@ -1048,17 +1051,15 @@ export class CollaborationConversationStore {
         if (
           delivery.purpose === 'reply' &&
           input.commandId &&
-          this.db
-            .prepare(
-              `SELECT 1 FROM collaboration_records r, json_each(r.body,'$.deliveries') d
+          this.statement(
+            `SELECT 1 FROM collaboration_records r, json_each(r.body,'$.deliveries') d
            WHERE r.kind='message' AND NOT EXISTS (
              SELECT 1 FROM collaboration_records newer WHERE newer.collaboration_id=r.collaboration_id
              AND newer.kind=r.kind AND newer.record_id=r.record_id AND newer.revision>r.revision)
            AND json_extract(d.value,'$.commandId')=?
            AND json_extract(d.value,'$.purpose')='reply'
            AND json_extract(d.value,'$.deliveryId')<>? LIMIT 1`,
-            )
-            .get(input.commandId, deliveryId)
+          ).get(input.commandId, deliveryId)
         )
           throw new ContractError('reply_conflict');
         const next = CollaborationDeliverySchema.parse({
@@ -1190,6 +1191,7 @@ export class CollaborationConversationStore {
           recordedAt: Date.now(),
           source: input.source,
           replyToDeliveryId: delivery.deliveryId,
+          ...this.resolveMessageReply(group, message.messageId),
           membershipRevision: message.membershipRevision,
           policySequence: message.policySequence,
           policyRevisions: message.policyRevisions,
@@ -1261,13 +1263,11 @@ export class CollaborationConversationStore {
   getReviewCompilationForSnapshot(group: string, snapshotId: string) {
     this.group(group);
     z.uuid().parse(snapshotId);
-    const row = this.db
-      .prepare(
-        `SELECT body FROM collaboration_records WHERE collaboration_id=?
+    const row = this.statement(
+      `SELECT body FROM collaboration_records WHERE collaboration_id=?
        AND kind='review-compilation' AND json_extract(body,'$.snapshotId')=?
        ORDER BY revision DESC LIMIT 1`,
-      )
-      .get(group, snapshotId) as Row | undefined;
+    ).get(group, snapshotId) as Row | undefined;
     return row ? ReviewCompilation.parse(JSON.parse(row.body)) : null;
   }
   completeReviewCompilation(
@@ -1539,15 +1539,13 @@ export class CollaborationConversationStore {
    * Delivery uses the retained owner record and requires uninterrupted membership. */
   getLinkedJoinForSession(group: string, sessionId: string) {
     const membership = this.group(group);
-    const rows = this.db
-      .prepare(
-        `SELECT r.body FROM collaboration_records r
+    const rows = this.statement(
+      `SELECT r.body FROM collaboration_records r
       WHERE collaboration_id=? AND kind='join' AND json_extract(r.body,'$.sessionId')=?
       AND json_extract(r.body,'$.state')='linked' AND NOT EXISTS (
         SELECT 1 FROM collaboration_records n WHERE n.collaboration_id=r.collaboration_id
         AND n.kind=r.kind AND n.record_id=r.record_id AND n.revision>r.revision) LIMIT 2`,
-      )
-      .all(group, sessionId) as Row[];
+    ).all(group, sessionId) as Row[];
     if (rows.length > 1) throw new ContractError('allocation_conflict');
     const join = rows.length ? CollaborationJoinSchema.parse(JSON.parse(rows[0].body)) : null;
     if (join && !this.continuousMember(membership, join.linkedFromRevision! + 1, sessionId))
@@ -1558,11 +1556,9 @@ export class CollaborationConversationStore {
   getJoinForRequest(group: string, raw: unknown) {
     this.group(group);
     const input = CollaborationJoinInputSchema.parse(raw);
-    const row = this.db
-      .prepare(
-        'SELECT fingerprint,result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
-      )
-      .get(group, input.requestId) as { fingerprint: string; result: string } | undefined;
+    const row = this.statement(
+      'SELECT fingerprint,result FROM collaboration_requests WHERE collaboration_id=? AND request_id=?',
+    ).get(group, input.requestId) as { fingerprint: string; result: string } | undefined;
     if (!row) return null;
     if (row.fingerprint !== sha({ kind: 'join', input }))
       throw new ContractError('request_conflict');
@@ -1587,12 +1583,10 @@ export class CollaborationConversationStore {
           proof.sessionId !== input.sessionId ||
           sha(proof.settings) !== sha(join.settings) ||
           !this.owners.available(input.sessionId) ||
-          this.db
-            .prepare(
-              `SELECT 1 FROM session_collaboration_revisions
+          this.statement(
+            `SELECT 1 FROM session_collaboration_revisions
           WHERE EXISTS (SELECT 1 FROM json_each(participant_session_ids) WHERE value=?) LIMIT 1`,
-            )
-            .get(input.sessionId)
+          ).get(input.sessionId)
         )
           throw new ContractError('allocation_conflict');
         const next: CollaborationJoin = { ...join, state: 'allocated', sessionId: input.sessionId };
@@ -1665,12 +1659,10 @@ export class CollaborationConversationStore {
         if (
           !currentSettings ||
           sha(currentSettings) !== sha(join.settings) ||
-          this.db
-            .prepare(
-              `SELECT 1 FROM session_collaboration_revisions WHERE collaboration_id<>?
+          this.statement(
+            `SELECT 1 FROM session_collaboration_revisions WHERE collaboration_id<>?
           AND EXISTS (SELECT 1 FROM json_each(participant_session_ids) WHERE value=?) LIMIT 1`,
-            )
-            .get(group, join.sessionId)
+          ).get(group, join.sessionId)
         )
           throw new ContractError('allocation_conflict');
         this.owners.setMembership(group, {
@@ -1694,11 +1686,9 @@ export class CollaborationConversationStore {
       CollaborationCursorSchema.parse({ after });
       const highWatermark = this.cursor(group);
       if (after > highWatermark) throw new ContractError('conflict');
-      const rows = this.db
-        .prepare(
-          'SELECT body FROM collaboration_events WHERE collaboration_id=? AND sequence>? ORDER BY sequence LIMIT 51',
-        )
-        .all(group, after) as Row[];
+      const rows = this.statement(
+        'SELECT body FROM collaboration_events WHERE collaboration_id=? AND sequence>? ORDER BY sequence LIMIT 51',
+      ).all(group, after) as Row[];
       const events = rows
         .slice(0, 50)
         .map((row) => CollaborationEventSchema.parse(JSON.parse(row.body)));
@@ -1769,16 +1759,14 @@ export class CollaborationConversationStore {
       const delivery = message?.deliveries.find((row) => row.deliveryId === deliveryId);
       if (!delivery || delivery.purpose !== 'reply') throw new ContractError('reply_conflict');
       if (!delivery.commandId) return [];
-      const rows = this.db
-        .prepare(
-          `SELECT r.body FROM collaboration_records r
+      const rows = this.statement(
+        `SELECT r.body FROM collaboration_records r
         WHERE collaboration_id=? AND kind='message'
         AND json_extract(body,'$.replyToDeliveryId')=?
         AND NOT EXISTS (SELECT 1 FROM collaboration_records n WHERE n.collaboration_id=r.collaboration_id
           AND n.kind=r.kind AND n.record_id=r.record_id AND n.revision>r.revision)
         ORDER BY CAST(json_extract(body,'$.sequence') AS INTEGER) LIMIT 51`,
-        )
-        .all(group, deliveryId) as Row[];
+      ).all(group, deliveryId) as Row[];
       if (rows.length > 50) throw new ContractError('capacity_refused');
       return rows.map((row) => {
         const reply = CollaborationMessageSchema.parse(JSON.parse(row.body));
@@ -1797,9 +1785,8 @@ export class CollaborationConversationStore {
   /** Host reconciliation keyset, independent of the recent display window. */
   messagesForReplyReconciliation(group: string, after: number, through: number) {
     this.group(group);
-    const rows = this.db
-      .prepare(
-        `SELECT r.body FROM collaboration_records r
+    const rows = this.statement(
+      `SELECT r.body FROM collaboration_records r
       WHERE collaboration_id=? AND kind='message' AND json_extract(body,'$.author')='operator'
       AND CAST(json_extract(body,'$.sequence') AS INTEGER)>?
       AND CAST(json_extract(body,'$.sequence') AS INTEGER)<=?
@@ -1808,8 +1795,7 @@ export class CollaborationConversationStore {
       AND NOT EXISTS (SELECT 1 FROM collaboration_records n WHERE n.collaboration_id=r.collaboration_id
         AND n.kind=r.kind AND n.record_id=r.record_id AND n.revision>r.revision)
       ORDER BY CAST(json_extract(body,'$.sequence') AS INTEGER) LIMIT 50`,
-      )
-      .all(group, after, through) as Row[];
+    ).all(group, after, through) as Row[];
     return rows.map((row) => CollaborationMessageSchema.parse(JSON.parse(row.body)));
   }
   /** Host-only pending discussion inventory; display pagination never defines delivery. */
@@ -1818,9 +1804,8 @@ export class CollaborationConversationStore {
     z.string().min(1).max(200).parse(sessionId);
     z.number().int().nonnegative().parse(after);
     z.number().int().nonnegative().parse(through);
-    const rows = this.db
-      .prepare(
-        `SELECT r.body FROM collaboration_records r
+    const rows = this.statement(
+      `SELECT r.body FROM collaboration_records r
       WHERE collaboration_id=? AND kind='message'
       AND CAST(json_extract(body,'$.sequence') AS INTEGER)>?
       AND CAST(json_extract(body,'$.sequence') AS INTEGER)<=?
@@ -1831,9 +1816,28 @@ export class CollaborationConversationStore {
         AND json_extract(d.value,'$.commandId') IS NULL
         AND json_extract(d.value,'$.status')='pending')
       ORDER BY CAST(json_extract(body,'$.sequence') AS INTEGER) LIMIT 50`,
-      )
-      .all(group, after, through, sessionId) as Row[];
+    ).all(group, after, through, sessionId) as Row[];
     return rows.map((row) => CollaborationMessageSchema.parse(JSON.parse(row.body)));
+  }
+  /** Membership, policy and cursor fields of view() without its discussion
+   * page. Delivery guards recheck these several times per send; reading and
+   * validating the 50-message page each time made sends grow with history. */
+  state(group: string) {
+    return this.db.transaction(() => this.stateOf(group, this.group(group)))();
+  }
+  private stateOf(group: string, membership: SessionCollaboration) {
+    return CollaborationStateSchema.parse({
+      version: 1,
+      collaborationId: group,
+      membershipRevision: membership.revision,
+      participantSessionIds: membership.participantSessionIds,
+      unavailableParticipantSessionIds: membership.participantSessionIds.filter(
+        (id) => !this.owners.available(id),
+      ),
+      cursor: this.cursor(group),
+      policySequence: this.policySequence(group),
+      policies: this.policies(membership),
+    });
   }
   view(group: string) {
     return this.db.transaction(() => {
@@ -1842,16 +1846,15 @@ export class CollaborationConversationStore {
         (a, b) => a.sequence - b.sequence,
       );
       return CollaborationViewSchema.parse({
-        version: 1,
-        collaborationId: group,
-        membershipRevision: membership.revision,
-        participantSessionIds: membership.participantSessionIds,
-        unavailableParticipantSessionIds: membership.participantSessionIds.filter(
-          (id) => !this.owners.available(id),
-        ),
-        cursor: this.cursor(group),
-        policySequence: this.policySequence(group),
-        policies: this.policies(membership),
+        ...this.stateOf(group, membership),
+        seatOrder: (
+          this.statement(
+            `SELECT seats.value AS sessionId
+          FROM session_collaboration_revisions AS revisions, json_each(revisions.participant_session_ids) AS seats
+          WHERE revisions.collaboration_id=?
+          GROUP BY seats.value ORDER BY MIN(revisions.revision), seats.value`,
+          ).all(group) as { sessionId: string }[]
+        ).map((row) => row.sessionId),
         messages: messages.slice(-50),
         hasEarlierMessages: messages.length > 50,
         joins: this.recent(group, 'join', CollaborationJoinSchema),

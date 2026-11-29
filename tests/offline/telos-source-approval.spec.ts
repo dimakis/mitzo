@@ -11,6 +11,7 @@ import type {
   TelosSourcePermissionReview,
 } from '@mitzo/protocol';
 import type { createTelosSourceApprovalData } from '../fixtures/telos-source-approval-data';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 const compiled = build({
@@ -379,6 +380,7 @@ for (const theme of ['dark', 'light'] as const)
                 checkboxes.every((checkbox) => !(checkbox as HTMLInputElement).checked),
               ),
           ).toBe(true);
+          await expectMotionSettled(card);
           const choices = await card.locator('.telos-source-choice').evaluateAll((labels) =>
             labels.map((label) => ({
               width: label.getBoundingClientRect().width,
@@ -409,7 +411,7 @@ for (const theme of ['dark', 'light'] as const)
           for (const name of ['Allow Once', kind === 'create' ? 'Cancel' : 'Deny']) {
             const action = card.getByRole('button', { name, exact: true });
             await expect(action).toBeInViewport();
-            expect((await action.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+            await expectTapTargetHeight(action);
           }
           return card;
         };
@@ -632,7 +634,7 @@ for (const theme of ['dark', 'light'] as const)
             exact: true,
           });
           await more.scrollIntoViewIfNeeded();
-          expect((await more.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+          await expectTapTargetHeight(more);
           const beforeMaterialRead = host.retainedOwnerCounts();
           const previewCountBeforeMaterialRead = previews.length;
           materialReadUnavailable = true;
