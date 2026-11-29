@@ -2,6 +2,7 @@ import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 // Component adoption fixture: actual ordinary renderer/composer, entirely intercepted.
 // Full ResponsiveChatView adoption and current S5b integration remain separate gates.
@@ -215,7 +216,7 @@ for (const theme of ['dark', 'light']) {
     await page.getByRole('button', { name: 'Open Assigned worker', exact: true }).click();
     await expect(input).toHaveValue('Keep this unsent worker draft.');
     for (const button of await page.locator('.telos-chat-context-row button').all()) {
-      expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(button);
     }
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(
       true,

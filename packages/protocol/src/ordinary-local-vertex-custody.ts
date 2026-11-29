@@ -29,7 +29,7 @@ export const ClaudeSubscriptionCustodySchema = z.strictObject({
   kind: z.literal('claude-host-login'),
   version: z.literal(1),
   email: z.email(),
-  planType: z.enum(['pro', 'max']),
+  planType: z.enum(['pro', 'max', 'ultra']),
   config: hostIdentity,
   executable: hostIdentity
     .extend({ size: z.string(), mtimeNs: z.string(), ctimeNs: z.string() })

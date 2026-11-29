@@ -7,6 +7,7 @@ const tools = JSON.parse(
   readFileSync(new URL('../fixtures/agent-tool-catalog.json', import.meta.url), 'utf8'),
 );
 import { deployedSecurityHeaders } from '../support/response-security';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/agent-tool-selection.tsx')],
@@ -128,7 +129,7 @@ for (const theme of ['dark', 'light'])
     });
     const category = library.getByLabel('Category', { exact: true });
     const search = library.getByRole('searchbox', { name: 'Search tool library' });
-    expect((await category.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(category);
     await category.selectOption('Web');
     await search.fill('mitzo:Read');
     await expect(library.getByText('No matching tools', { exact: true })).toBeVisible();
@@ -147,7 +148,7 @@ for (const theme of ['dark', 'light'])
       library.getByRole('heading', { name: 'ReadPastSession', exact: true }),
     ).toBeVisible();
     const toggle = read.locator('.tool-library-details > summary');
-    expect((await toggle.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(toggle);
     await toggle.focus();
     await page.keyboard.press('Enter');
     await expect(
@@ -204,9 +205,7 @@ for (const theme of ['dark', 'light'])
         devicePixelHeight: captureGeometry.documentHeight * captureGeometry.devicePixelRatio,
       }),
     );
-    expect(
-      (await last.locator('.tool-library-details > summary').boundingBox())!.height,
-    ).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(last.locator('.tool-library-details > summary'));
     await expect(last.locator('.tool-library-details > summary')).toBeInViewport();
     const largeTextCapture = await page.screenshot({
       path: info.outputPath(`tool-library-large-text-${theme}.png`),

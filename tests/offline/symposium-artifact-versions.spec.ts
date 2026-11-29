@@ -7,6 +7,7 @@ import { createTelosArtifactRouter } from '../../server/telos-artifact-routes';
 import { createCollaborationRetainedArtifactFixture } from '../../server/__tests__/fixtures/collaboration-retained-artifacts';
 import { listenOnLoopback, closeTestServer } from '../../server/__tests__/loopback-test-server';
 import { deployedSecurityHeaders } from '../support/response-security';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/symposium-artifact-versions.tsx')],
@@ -145,6 +146,7 @@ for (const theme of ['dark', 'light'] as const)
         page.getByRole('button', { name: 'Done', exact: true }),
         page.getByRole('button', { name: 'Close', exact: true }),
       ]) {
+        await expectMotionSettled(control);
         const box = await control.boundingBox();
         expect(box!.height).toBeGreaterThanOrEqual(44);
       }
