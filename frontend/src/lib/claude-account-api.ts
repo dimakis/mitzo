@@ -41,7 +41,7 @@ export const ClaudeAccountSnapshot = z.object({
       id: z.string(),
       label: z.string(),
       email: z.email(),
-      planType: z.enum(['pro', 'max']),
+      planType: z.enum(['pro', 'max', 'ultra']),
       verifiedAt: z.number(),
     }),
   ),

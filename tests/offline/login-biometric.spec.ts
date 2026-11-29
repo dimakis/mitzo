@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { build } from 'esbuild';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/login-biometric.tsx')],
@@ -60,7 +61,7 @@ for (const theme of ['dark', 'light']) {
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
         true,
       );
-      expect((await enable.locator('..').boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(enable.locator('..'));
       await enable.focus();
       await page.keyboard.press('Space');
       await expect(enable).toBeChecked();

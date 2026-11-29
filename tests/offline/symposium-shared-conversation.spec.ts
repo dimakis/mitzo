@@ -8,6 +8,7 @@ import {
   CollaborationViewSchema,
 } from '../../packages/protocol/src/index';
 import { sharedConversationView } from '../fixtures/symposium-shared-conversation-data';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 // Actual protocol/parser/projection/components with synthetic schema-valid retained outcomes.
 // No installed application owners or provider calls: this establishes UI behavior only.
@@ -226,7 +227,7 @@ for (const theme of ['dark', 'light'])
     const dialog = page.getByRole('dialog', { name: 'Agents', exact: true });
     const participantHistory = dialog.getByRole('link', { name: 'Open Reviewer history' });
     await expect(participantHistory).toHaveAttribute('href', '/chat/reviewer');
-    expect((await participantHistory.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(participantHistory);
     await dialog.getByRole('checkbox', { name: 'Reads future discussion' }).first().click();
     try {
       await expect(dialog.getByRole('status')).toHaveText('Saving discussion sharing choices…');

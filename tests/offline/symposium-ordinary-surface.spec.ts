@@ -6,6 +6,7 @@ import {
   sharedConversationView,
   sharedReply,
 } from '../fixtures/symposium-shared-conversation-data';
+import { expectMotionSettled } from '../support/motion-settled';
 
 // Production ordinary composition; only auth/HTTP/external membership boundaries
 // are deterministic fixtures. Actual application admission is slice 3's matrix.
@@ -218,6 +219,7 @@ for (const theme of ['dark', 'light'])
       await page.keyboard.press('Escape');
       await expect(agents).toBeFocused();
       for (const action of await heading.getByRole('button').all()) {
+        await expectMotionSettled(action);
         const bounds = (await action.boundingBox())!;
         expect(bounds.x).toBeGreaterThanOrEqual(0);
         expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
@@ -274,6 +276,7 @@ for (const theme of ['dark', 'light'])
         await expect(heading.getByText('Symposium · 2 agents', { exact: true })).toBeVisible();
         await expect(heading.getByLabel(state, { exact: true })).toBeVisible();
         for (const action of await heading.getByRole('button').all()) {
+          await expectMotionSettled(action);
           const bounds = (await action.boundingBox())!;
           expect(bounds.x).toBeGreaterThanOrEqual(0);
           expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);

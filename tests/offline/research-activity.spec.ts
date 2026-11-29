@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 const bundled = build({
   entryPoints: [resolve('tests/fixtures/research-activity.tsx')],
   bundle: true,
@@ -55,7 +56,7 @@ for (const theme of ['dark', 'light'] as const)
       'false',
     );
     await expect(page.getByText(/Detailed speculative/)).toHaveCount(0);
-    expect((await activity.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(activity);
     await page
       .getByRole('button', { name: /^Thought/ })
       .first()

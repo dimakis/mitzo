@@ -18,7 +18,7 @@ it('adds verified Claude accounts without editing or replacing operator profiles
   expect(isPrivateCodexPath(join(managed, 'future-login', 'credentials'))).toBe(true);
   const store = new ClaudeAccountStore(managed);
   const attempt = store.reserve('browser', Date.now() + 60_000, { requestId: crypto.randomUUID() });
-  store.connected(attempt, { email: 'person@example.test', planType: 'max' });
+  store.connected(attempt, { email: 'person@example.test', planType: 'ultra' });
   store.close();
   const path = join(root, 'profiles.json');
   const configured = JSON.stringify([
@@ -54,6 +54,7 @@ it('adds verified Claude accounts without editing or replacing operator profiles
   expect(personal).toMatchObject({
     CLAUDE_CONFIG_DIR: store.config(attempt.accountId),
     MITZO_CLAUDE_EXPECTED_EMAIL: 'person@example.test',
+    MITZO_CLAUDE_EXPECTED_PLAN: 'ultra',
   });
   expect(personal.ANTHROPIC_API_KEY).toBeUndefined();
   expect(personal.ANTHROPIC_BASE_URL).toBeUndefined();
