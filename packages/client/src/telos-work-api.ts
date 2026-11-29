@@ -10,6 +10,7 @@ import {
   TelosOrdinaryWorkRoleSetupInputSchema,
   TelosOrdinaryWorkReviewedRoleSetupInputSchema,
   TelosOrdinaryWorkDelegationInputSchema,
+  TelosAdoptionCandidatesSchema,
   type TelosOrdinaryWorkRoleSetupInput,
   type TelosOrdinaryWorkReviewedRoleSetupInput,
   type TelosOrdinaryWorkDelegationInput,
@@ -365,6 +366,10 @@ export class TelosWorkApiClient {
       );
     }
     return schema.parse(await response.json());
+  }
+  /** The operator's existing chats with advisory eligibility for a Telos role. */
+  adoptionCandidates(signal?: AbortSignal) {
+    return this.request('adoption-candidates', TelosAdoptionCandidatesSchema, undefined, signal);
   }
   read(itemId: string, signal?: AbortSignal) {
     const id = TelosWorkIdSchema.parse(itemId);

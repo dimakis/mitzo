@@ -332,6 +332,7 @@ function DesktopChatViewContent() {
   const roleSetupRequested = !sessionId && searchParams.has('telosRoleItem');
   const invalidRoleSetup = roleSetupRequested && !roleIntent;
   const [roleSetupLocked, setRoleSetupLocked] = useState(false);
+  const [roleExistingChat, setRoleExistingChat] = useState(false);
   const [roleDraftError, setRoleDraftError] = useState<string | null>(null);
   const flushRoleDraft = useCallback(() => {
     if (repositoryDraftControl.current?.flush?.() !== true) {
@@ -2071,10 +2072,12 @@ function DesktopChatViewContent() {
                       mode={mode}
                       draftId={newChatDraft.draft.id}
                       onLocked={setRoleSetupLocked}
+                      onExistingChange={setRoleExistingChat}
                       beforeConfirm={flushRoleDraft}
-                      onBound={(id) => {
+                      onBound={(id, adopted) => {
                         if (!flushRoleDraft()) return;
-                        if (getSessionChatDraft(id)) {
+                        // An adopted chat keeps its own drafts and settings.
+                        if (adopted || getSessionChatDraft(id)) {
                           newChatDraft.releaseUrlOwnership();
                           navigate(`/chat/${encodeURIComponent(id)}`);
                           return;
@@ -2092,233 +2095,245 @@ function DesktopChatViewContent() {
                       }}
                     />
                   )}
-                  {newChatDraft.defaultsHydrating ? (
-                    <ChatStatusMessage status="Loading saved agent configuration…" busy />
-                  ) : (
-                    <ChatInput
-                      composerCapabilities={chatComposerCapabilities({
-                        ordinary: explicitNew || localBound,
-                        location:
-                          localRuntime.binding?.execution.location ??
-                          localRuntime.intent.execution.location,
-                        sessionId: activeSessionId,
-                        draftId: newChatDraft.draft.id,
-                        blocked: controlsBlocked || repositoryHandoff.present || isSymposium,
-                      })}
-                      steeringTargetCommandId={steerTarget}
-                      replyTarget={
-                        replySelection?.session === activeSessionId
-                          ? replySelection?.message
-                          : undefined
-                      }
-                      onClearReply={() =>
-                        setReplySelection((current) =>
-                          current?.session === activeSessionId ? null : current,
-                        )
-                      }
-                      collaboration={
-                        activeSessionId && !controlsBlocked && !localBound && ordinaryControls ? (
-                          <OrdinaryCollaborationEntry sessionId={activeSessionId} compact />
-                        ) : undefined
-                      }
-                      compactions={compactionHistory.records}
-                      compactionError={compactionHistory.error}
-                      compactionTruncated={compactionHistory.truncated}
-                      sendLabel={!activeSessionId && ordinaryControls ? 'Start session' : undefined}
-                      boundedFirstCommand={localFirstCommand || controlsBlocked}
-                      guardedConversation={localRuntime.commandAvailable}
-                      cwd={localRuntime.cwd}
-                      skillWorkspaceId={
-                        activeSessionId ? undefined : repositorySelection?.repositoryWorkspaceId
-                      }
-                      validateSend={
-                        localRuntime.ordinaryWorkspaceId && localRuntime.commandAvailable
-                          ? (text, images) => prepareOrdinaryCommand(text, images).reason
-                          : localRuntime.continuation &&
-                              activeSessionId &&
-                              localRuntime.repositoryWorkspaceId
-                            ? (text, images) =>
-                                prepareLocalContinuationCommand(
-                                  localRuntime.intent,
-                                  localRuntime.inventory,
-                                  {
-                                    sessionId: activeSessionId,
-                                    clientMsgId: createBrowserId(),
-                                    repositoryWorkspaceId: localRuntime.repositoryWorkspaceId!,
-                                    mode: localRuntime.mode ?? 'agent',
-                                    retainedAgentProfile: localRuntime.agentProfile,
-                                    retainedAgentContext: localRuntime.agentContext,
-                                    nativeConstraint: localRuntime.nativeConstraint,
-                                    text,
-                                    images: images?.map(({ data, mediaType }) => ({
-                                      data,
-                                      mediaType,
-                                    })),
-                                  },
-                                ).reason
-                            : localFirstCommand &&
-                                (repositorySelection?.repositoryWorkspaceId ||
-                                  defaultWorkspaceAvailable)
+                  <div
+                    className="conversation-composer-slot"
+                    hidden={!!roleIntent && roleExistingChat}
+                  >
+                    {newChatDraft.defaultsHydrating ? (
+                      <ChatStatusMessage status="Loading saved agent configuration…" busy />
+                    ) : (
+                      <ChatInput
+                        composerCapabilities={chatComposerCapabilities({
+                          ordinary: explicitNew || localBound,
+                          location:
+                            localRuntime.binding?.execution.location ??
+                            localRuntime.intent.execution.location,
+                          sessionId: activeSessionId,
+                          draftId: newChatDraft.draft.id,
+                          blocked: controlsBlocked || repositoryHandoff.present || isSymposium,
+                        })}
+                        steeringTargetCommandId={steerTarget}
+                        replyTarget={
+                          replySelection?.session === activeSessionId
+                            ? replySelection?.message
+                            : undefined
+                        }
+                        onClearReply={() =>
+                          setReplySelection((current) =>
+                            current?.session === activeSessionId ? null : current,
+                          )
+                        }
+                        collaboration={
+                          activeSessionId && !controlsBlocked && !localBound && ordinaryControls ? (
+                            <OrdinaryCollaborationEntry sessionId={activeSessionId} compact />
+                          ) : undefined
+                        }
+                        compactions={compactionHistory.records}
+                        compactionError={compactionHistory.error}
+                        compactionTruncated={compactionHistory.truncated}
+                        sendLabel={
+                          !activeSessionId && ordinaryControls ? 'Start session' : undefined
+                        }
+                        boundedFirstCommand={localFirstCommand || controlsBlocked}
+                        guardedConversation={localRuntime.commandAvailable}
+                        cwd={localRuntime.cwd}
+                        skillWorkspaceId={
+                          activeSessionId ? undefined : repositorySelection?.repositoryWorkspaceId
+                        }
+                        validateSend={
+                          localRuntime.ordinaryWorkspaceId && localRuntime.commandAvailable
+                            ? (text, images) => prepareOrdinaryCommand(text, images).reason
+                            : localRuntime.continuation &&
+                                activeSessionId &&
+                                localRuntime.repositoryWorkspaceId
                               ? (text, images) =>
-                                  prepareLocalFirstCommand(
+                                  prepareLocalContinuationCommand(
                                     localRuntime.intent,
                                     localRuntime.inventory,
                                     {
+                                      sessionId: activeSessionId,
                                       clientMsgId: createBrowserId(),
-                                      repositoryWorkspaceId:
-                                        repositorySelection?.repositoryWorkspaceId,
-                                      mode,
+                                      repositoryWorkspaceId: localRuntime.repositoryWorkspaceId!,
+                                      mode: localRuntime.mode ?? 'agent',
+                                      retainedAgentProfile: localRuntime.agentProfile,
+                                      retainedAgentContext: localRuntime.agentContext,
+                                      nativeConstraint: localRuntime.nativeConstraint,
                                       text,
-                                      sourceSnapshots: newChatDraft.draft.settings.sourceSnapshots,
                                       images: images?.map(({ data, mediaType }) => ({
                                         data,
                                         mediaType,
                                       })),
                                     },
                                   ).reason
-                              : undefined
-                      }
-                      savedChatDraft={launch || savedLaunch ? undefined : savedChatDraft}
-                      externalContextBlocks={explicitNew ? currentDefaultContext : undefined}
-                      onExternalContextBlockToggle={
-                        explicitNew ? newChatDraft.removeContextBlock : undefined
-                      }
-                      acceptedComposerDraft={
-                        localCommand?.state === 'consumed' &&
-                        localCommand.sessionId === activeSessionId
-                          ? localCommand.composerDraft
-                          : undefined
-                      }
-                      composerGeneration={chatDraftRevision}
-                      key={
-                        repositoryHandoff.present
-                          ? `${repositoryHandoff.scope}:${repositoryHandoff.preparation ? 'loaded' : 'loading'}`
-                          : undefined
-                      }
-                      sendDisabledAction={
-                        localCommand &&
-                        !localCommandInFlight(localCommand.state) &&
-                        localCommand.state !== 'consumed'
-                          ? deliveryRecovery.action
-                          : undefined
-                      }
-                      sendDisabledReason={
-                        (invalidRoleSetup
-                          ? 'This work conversation setup is unavailable. Return to the work item and choose a supported role.'
-                          : roleIntent
-                            ? 'Open the bound work chat before sending a message.'
+                              : localFirstCommand &&
+                                  (repositorySelection?.repositoryWorkspaceId ||
+                                    defaultWorkspaceAvailable)
+                                ? (text, images) =>
+                                    prepareLocalFirstCommand(
+                                      localRuntime.intent,
+                                      localRuntime.inventory,
+                                      {
+                                        clientMsgId: createBrowserId(),
+                                        repositoryWorkspaceId:
+                                          repositorySelection?.repositoryWorkspaceId,
+                                        mode,
+                                        text,
+                                        sourceSnapshots:
+                                          newChatDraft.draft.settings.sourceSnapshots,
+                                        images: images?.map(({ data, mediaType }) => ({
+                                          data,
+                                          mediaType,
+                                        })),
+                                      },
+                                    ).reason
+                                : undefined
+                        }
+                        savedChatDraft={launch || savedLaunch ? undefined : savedChatDraft}
+                        externalContextBlocks={explicitNew ? currentDefaultContext : undefined}
+                        onExternalContextBlockToggle={
+                          explicitNew ? newChatDraft.removeContextBlock : undefined
+                        }
+                        acceptedComposerDraft={
+                          localCommand?.state === 'consumed' &&
+                          localCommand.sessionId === activeSessionId
+                            ? localCommand.composerDraft
+                            : undefined
+                        }
+                        composerGeneration={chatDraftRevision}
+                        key={
+                          repositoryHandoff.present
+                            ? `${repositoryHandoff.scope}:${repositoryHandoff.preparation ? 'loaded' : 'loading'}`
+                            : undefined
+                        }
+                        sendDisabledAction={
+                          localCommand &&
+                          !localCommandInFlight(localCommand.state) &&
+                          localCommand.state !== 'consumed'
+                            ? deliveryRecovery.action
+                            : undefined
+                        }
+                        sendDisabledReason={
+                          (invalidRoleSetup
+                            ? 'This work conversation setup is unavailable. Return to the work item and choose a supported role.'
+                            : roleIntent
+                              ? 'Open the bound work chat before sending a message.'
+                              : undefined) ??
+                          defaultsReason ??
+                          extraToolsReason ??
+                          defaultContextReason ??
+                          builderSourceReason ??
+                          localRuntime.reason ??
+                          defaultWorkspaceReason ??
+                          (controlsBlocked ? 'Loading conversation settings…' : undefined) ??
+                          (localRuntime.commandAvailable &&
+                          localCommand &&
+                          localCommand.state !== 'consumed'
+                            ? localCommandStatusMessage(localCommand.state)
                             : undefined) ??
-                        defaultsReason ??
-                        extraToolsReason ??
-                        defaultContextReason ??
-                        builderSourceReason ??
-                        localRuntime.reason ??
-                        defaultWorkspaceReason ??
-                        (controlsBlocked ? 'Loading conversation settings…' : undefined) ??
-                        (localRuntime.commandAvailable &&
-                        localCommand &&
-                        localCommand.state !== 'consumed'
-                          ? localCommandStatusMessage(localCommand.state)
-                          : undefined) ??
-                        (explicitNew && localCommand && localCommand.state !== 'consumed'
-                          ? localCommandStatusMessage(localCommand.state)
-                          : undefined) ??
-                        (localFirstCommand && (!localTransportAvailable || !connected)
-                          ? 'Execution connection is unavailable. Reconnect before sending.'
-                          : undefined) ??
-                        (explicitNew &&
-                        !defaultWorkspaceAvailable &&
-                        !repositorySelection?.repositoryWorkspaceId
-                          ? 'Prepare a repository before sending the command.'
-                          : undefined) ??
-                        (launchDeliveryPending
-                          ? 'Waiting for this launch’s delivery confirmation. Its draft is retained.'
-                          : undefined) ??
-                        (launchAccountError || undefined) ??
-                        missingDraftReason ??
-                        repositoryAccountReason ??
-                        (launch?.briefing
-                          ? 'Send the reviewed briefing prompt first, then ask a follow-up.'
-                          : undefined) ??
-                        repositoryHandoffReason ??
-                        (!activeSessionId && !explicitNew ? agentProfileBlocked : undefined) ??
-                        (!activeSessionId && repositorySelection?.blocked
-                          ? 'Prepare or remove the repository before sending.'
-                          : !activeSessionId && !accountSelection
-                            ? 'Select an account before sending.'
-                            : undefined)
-                      }
-                      onSend={(
-                        text,
-                        images,
-                        context,
-                        onDelivery,
-                        onSessionAssigned,
-                        composerDraft,
-                        replyTo,
-                        queuedCommandId,
-                      ) =>
-                        handleSend(
+                          (explicitNew && localCommand && localCommand.state !== 'consumed'
+                            ? localCommandStatusMessage(localCommand.state)
+                            : undefined) ??
+                          (localFirstCommand && (!localTransportAvailable || !connected)
+                            ? 'Execution connection is unavailable. Reconnect before sending.'
+                            : undefined) ??
+                          (explicitNew &&
+                          !defaultWorkspaceAvailable &&
+                          !repositorySelection?.repositoryWorkspaceId
+                            ? 'Prepare a repository before sending the command.'
+                            : undefined) ??
+                          (launchDeliveryPending
+                            ? 'Waiting for this launch’s delivery confirmation. Its draft is retained.'
+                            : undefined) ??
+                          (launchAccountError || undefined) ??
+                          missingDraftReason ??
+                          repositoryAccountReason ??
+                          (launch?.briefing
+                            ? 'Send the reviewed briefing prompt first, then ask a follow-up.'
+                            : undefined) ??
+                          repositoryHandoffReason ??
+                          (!activeSessionId && !explicitNew ? agentProfileBlocked : undefined) ??
+                          (!activeSessionId && repositorySelection?.blocked
+                            ? 'Prepare or remove the repository before sending.'
+                            : !activeSessionId && !accountSelection
+                              ? 'Select an account before sending.'
+                              : undefined)
+                        }
+                        onSend={(
                           text,
                           images,
                           context,
-                          false,
                           onDelivery,
                           onSessionAssigned,
                           composerDraft,
                           replyTo,
                           queuedCommandId,
-                        )
-                      }
-                      onStop={handleStop}
-                      onInterrupt={localBound && !supportsSteering ? undefined : handleInterrupt}
-                      interruptLabel={supportsSteering ? 'Steer current turn' : undefined}
-                      interruptDisabledReason={
-                        supportsSteering
-                          ? !steerTarget
-                            ? 'Waiting for the active turn to be confirmed.'
-                            : undefined
-                          : localBound
-                            ? 'Steering is unavailable for this engine and runtime. Your prompt remains queued.'
-                            : undefined
-                      }
-                      running={repositoryHandoff.present ? false : messages.running}
-                      awaitingApproval={
-                        !explicitNew && !repositoryHandoff.present && !!messages.permission
-                      }
-                      draftControl={repositoryDraftControl}
-                      draftStorageKey={
-                        repositoryHandoff.present
-                          ? repositoryPromptDraftKey(repositoryHandoff.id ?? '')
-                          : launch?.draftId
-                            ? chatDraftTextKey(launch.draftId)
-                            : newChatDraft.missing
-                              ? chatDraftStorageKey(newChatDraft.draft.id)
+                        ) =>
+                          handleSend(
+                            text,
+                            images,
+                            context,
+                            false,
+                            onDelivery,
+                            onSessionAssigned,
+                            composerDraft,
+                            replyTo,
+                            queuedCommandId,
+                          )
+                        }
+                        onStop={handleStop}
+                        onInterrupt={localBound && !supportsSteering ? undefined : handleInterrupt}
+                        interruptLabel={supportsSteering ? 'Steer current turn' : undefined}
+                        interruptDisabledReason={
+                          supportsSteering
+                            ? !steerTarget
+                              ? 'Waiting for the active turn to be confirmed.'
                               : undefined
-                      }
-                      initialText={
-                        repositoryHandoff.present
-                          ? repositoryHandoff.preparation?.prompt
-                          : searchParams.get('prompt') || undefined
-                      }
-                      voice={voice}
-                      branch={messages.branch || undefined}
-                      isolation={isolation}
-                      onIsolationChange={
-                        !activeSessionId && !explicitNew ? setIsolation : undefined
-                      }
-                      isWorktree={messages.isWorktree}
-                      wtId={messages.wtId || undefined}
-                      sessionId={
-                        repositoryHandoff.present ? undefined : (commandSessionId ?? undefined)
-                      }
-                      tokenState={tokens}
-                      messages={sessionId && sessionId !== activeSessionId ? [] : messages.messages}
-                      current={sessionId && sessionId !== activeSessionId ? null : messages.current}
-                      bootContext={bootContext}
-                      sessionContext={sessionContext}
-                    />
-                  )}
+                            : localBound
+                              ? 'Steering is unavailable for this engine and runtime. Your prompt remains queued.'
+                              : undefined
+                        }
+                        running={repositoryHandoff.present ? false : messages.running}
+                        awaitingApproval={
+                          !explicitNew && !repositoryHandoff.present && !!messages.permission
+                        }
+                        draftControl={repositoryDraftControl}
+                        draftStorageKey={
+                          repositoryHandoff.present
+                            ? repositoryPromptDraftKey(repositoryHandoff.id ?? '')
+                            : launch?.draftId
+                              ? chatDraftTextKey(launch.draftId)
+                              : newChatDraft.missing
+                                ? chatDraftStorageKey(newChatDraft.draft.id)
+                                : undefined
+                        }
+                        initialText={
+                          repositoryHandoff.present
+                            ? repositoryHandoff.preparation?.prompt
+                            : searchParams.get('prompt') || undefined
+                        }
+                        voice={voice}
+                        branch={messages.branch || undefined}
+                        isolation={isolation}
+                        onIsolationChange={
+                          !activeSessionId && !explicitNew ? setIsolation : undefined
+                        }
+                        isWorktree={messages.isWorktree}
+                        wtId={messages.wtId || undefined}
+                        sessionId={
+                          repositoryHandoff.present ? undefined : (commandSessionId ?? undefined)
+                        }
+                        tokenState={tokens}
+                        messages={
+                          sessionId && sessionId !== activeSessionId ? [] : messages.messages
+                        }
+                        current={
+                          sessionId && sessionId !== activeSessionId ? null : messages.current
+                        }
+                        bootContext={bootContext}
+                        sessionContext={sessionContext}
+                      />
+                    )}
+                  </div>
                 </div>
               }
             />

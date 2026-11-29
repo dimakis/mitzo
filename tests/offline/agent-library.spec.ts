@@ -10,6 +10,7 @@ import {
   type AgentLibraryDraft,
   type AgentLibraryVersion,
 } from '@mitzo/protocol';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 async function editableProfileName(page: Page) {
@@ -391,13 +392,8 @@ async function exerciseLibraryJourney(
   await expect(page.getByRole('button', { name: /Use in Symposium/ })).toHaveCount(0);
   await page.getByRole('button', { name: 'Assign task', exact: true }).click();
   await taskAdvanced(page);
-  for (const label of ['Agent profile', 'Schedule', 'Notifications']) {
-    expect(
-      await page
-        .getByRole('combobox', { name: label, exact: true })
-        .evaluate((element) => element.getBoundingClientRect().height),
-    ).toBeGreaterThanOrEqual(44);
-  }
+  for (const label of ['Agent profile', 'Schedule', 'Notifications'])
+    await expectTapTargetHeight(page.getByRole('combobox', { name: label, exact: true }));
   await page.getByLabel('Task name', { exact: true }).fill('Retained task');
   await page
     .getByRole('textbox', { name: 'Objective', exact: true })
@@ -650,11 +646,10 @@ async function exerciseLibraryJourney(
     for (const field of ['Account', 'Model', 'Thinking'] as const) {
       const row = settingRow(chatPanel, field);
       await expect(row).toBeVisible();
-      // Allow only subpixel arithmetic noise; retain the 44px layout target.
       expect(
         await row.evaluate((element) => (element as HTMLElement).offsetHeight),
       ).toBeGreaterThanOrEqual(44);
-      expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44 - 0.0001);
+      await expectTapTargetHeight(row);
     }
     await chatPanel.press('Escape');
     await expect(chatSettings).toBeFocused();
@@ -665,7 +660,7 @@ async function exerciseLibraryJourney(
     // rounded input surface; validate that complete surface's touch geometry.
     const composerSurface = page.locator('.chat-input-row').filter({ has: composer });
     await expect(composerSurface).toBeInViewport();
-    expect((await composerSurface.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(composerSurface);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
       true,
     );
@@ -689,11 +684,7 @@ async function exerciseLibraryJourney(
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
       true,
     );
-    expect(
-      await page
-        .getByLabel('Agent name')
-        .evaluate((element) => element.getBoundingClientRect().height),
-    ).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(page.getByLabel('Agent name'));
     if (font === 'georgia')
       expect(
         await page
@@ -775,9 +766,7 @@ async function exerciseLibraryJourney(
       page.getByRole('button', { name: 'Discard unsaved edits', exact: true }),
     ).toHaveCount(0);
     const contextSource = page.getByRole('combobox', { name: 'Context source', exact: true });
-    expect(
-      await contextSource.evaluate((element) => element.getBoundingClientRect().height),
-    ).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(contextSource);
     await contextSource.focus();
     await expect(contextSource).toBeFocused();
     await page.screenshot({
@@ -833,11 +822,7 @@ async function exerciseLibraryJourney(
     fullPage: true,
   });
   await page.getByRole('tab', { name: 'Context', exact: true }).click();
-  expect(
-    await page
-      .getByRole('combobox', { name: 'Context source', exact: true })
-      .evaluate((element) => element.getBoundingClientRect().height),
-  ).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(page.getByRole('combobox', { name: 'Context source', exact: true }));
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({
     path: testInfo.outputPath('agent-context-large-text.png'),
@@ -886,14 +871,10 @@ async function exerciseLibraryJourney(
   const profilePicker = page.getByRole('combobox', { name: 'Agent', exact: true });
   await expect(profilePicker).toBeVisible();
   await expect(profilePicker).toBeEnabled();
-  const pickerGeometry = await profilePicker.evaluate((element) => ({
-    layout: (element as HTMLSelectElement).offsetHeight,
-    rendered: element.getBoundingClientRect().height,
-  }));
-  // Fractional motion offsets can yield 43.999969px for a 44px control in Chromium.
-  // Require the full layout target and agreement within floating-point precision.
-  expect(pickerGeometry.layout).toBeGreaterThanOrEqual(44);
-  expect(pickerGeometry.rendered).toBeCloseTo(pickerGeometry.layout, 3);
+  expect(
+    await profilePicker.evaluate((element) => (element as HTMLSelectElement).offsetHeight),
+  ).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(profilePicker);
   await profilePicker.focus();
   await expect(profilePicker).toBeFocused();
   expect(inferenceRequests).toEqual([]);

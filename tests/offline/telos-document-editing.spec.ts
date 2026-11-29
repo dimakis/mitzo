@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { deployedSecurityHeaders } from '../support/response-security';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const artifact = '/api/telos/artifacts/' + 'a'.repeat(32);
 const bundled = build({
@@ -126,7 +127,7 @@ for (const theme of ['dark', 'light']) {
     const edit = page.getByRole('button', { name: 'Edit', exact: true });
     await edit.focus();
     await expect(edit).toBeFocused();
-    expect((await edit.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(edit);
     await edit.click();
     const source = page.getByRole('textbox', { name: 'Document source' });
     await source.fill('# My updated review\n\nRetained draft.');

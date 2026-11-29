@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { deployedSecurityHeaders } from '../support/response-security';
 import { HTML_PREVIEW_BOOTSTRAP, htmlPreviewPolicy } from '../../server/html-preview-shell';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const hostHeaders = deployedSecurityHeaders();
 const previewHeaders: Record<string, string> = {
@@ -190,7 +191,7 @@ for (const native of [false, true])
       ).toBeVisible();
       await expect(page.locator('iframe[title="empty.html preview"]')).toBeVisible();
       for (const button of await page.locator('.html-preview-card button').all())
-        expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        await expectTapTargetHeight(button);
       await page.evaluate(() => {
         document.documentElement.style.fontSize = '20px';
       });

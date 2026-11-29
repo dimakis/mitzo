@@ -1,5 +1,5 @@
 import { disabledLocalCapabilities } from '../support/disabled-local-capabilities';
-import { expectMotionSettled } from '../support/motion-settled';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -300,7 +300,7 @@ test('recovers an owned pending adviser sign-in after navigation and reload with
     ).toBeDisabled();
     const cancel = dialog.getByRole('button', { name: 'Cancel sign-in' });
     await cancel.scrollIntoViewIfNeeded();
-    expect((await cancel.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(cancel);
     await page.screenshot({
       path: testInfo.outputPath(`adviser-pending-${remount}.png`),
       animations: 'disabled',
@@ -421,9 +421,7 @@ test('recovers a saved adviser connection without another browser sign-in', asyn
   const dialog = page.getByRole('dialog', { name: 'Adviser accounts' });
   const retry = dialog.getByRole('button', { name: 'Retry connection to Personal ChatGPT' });
   await expect(retry).toBeVisible();
-  expect(
-    await retry.evaluate((element) => element.getBoundingClientRect().height),
-  ).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(retry);
   await page.screenshot({ path: testInfo.outputPath('adviser-retry-dark.png') });
   await page.evaluate(() => {
     document.documentElement.dataset.theme = 'light';

@@ -281,6 +281,7 @@ import { SymposiumProfileProposalStore } from './symposium-profile-proposals.js'
 import { initializeSessionLaunches, closeSessionLaunches } from './session-launch-controller.js';
 import { createTelosSessionLaunchHost } from './telos-session-launch-host.js';
 import { createTelosAdoptionRuntime } from './telos-adoption-runtime.js';
+import { listTelosAdoptionCandidates } from './telos-adoption-candidates.js';
 import { resolveTelosRepositoryChatSelection } from './telos-repository-chat-selection.js';
 import type { TelosOrdinaryWorkRoleSetupInput } from '@mitzo/protocol';
 import { createTelosSessionProposalRouter } from './telos-session-launch-adapters.js';
@@ -2744,6 +2745,15 @@ app.use(
     roleReview: (request) => telosRoleHost().review(request),
     advisorPreview: (request) => saveTelosAdvisorDraft('preview', request),
     advisorSave: (request) => saveTelosAdvisorDraft('save', request),
+    adoptionCandidates: (store, operatorAuthSessionId) =>
+      listTelosAdoptionCandidates({
+        events: eventStore,
+        workspaces: getOrdinaryWorkspaces(),
+        work: store,
+        runtime: telosAdoptionRuntime,
+        ordinaryConversation: (id) => isAvailableTelosWorkConversation(eventStore.getSession(id)),
+        operatorAuthSessionId,
+      }),
     assertRoleAssignment: (itemId, role, conversationId) => {
       const context = resolveTelosWorkRoleContext(
         eventStore,

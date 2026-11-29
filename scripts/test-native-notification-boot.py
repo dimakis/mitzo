@@ -121,6 +121,7 @@ class FailureEvidenceTests(unittest.TestCase):
             def command(*args, **options):
                 order.append(args[0])
                 if args[:2] == ('list','runtimes'): return json.dumps({'runtimes':[{'isAvailable':True,'identifier':'fixture.iOS-26','version':'26.0'}]})
+                if args[:2] == ('list','devices'): return json.dumps({'devices':{}})
                 if args[0]=='create': return 'owned-device'
                 if args[0] in ['boot','install','delete','get_app_container','launch']: self.assertEqual(args[1],'owned-device')
                 if args[0]=='get_app_container': return str(container)
@@ -286,11 +287,14 @@ class FailureEvidenceTests(unittest.TestCase):
             preferences.write_bytes(plistlib.dumps({
                 'mitzo_notification_server_url': smoke.ORIGIN,
             }))
+            listed = []
             def simctl(*args, **options):
                 if args[:2] == ('list', 'runtimes'):
                     return json.dumps({'runtimes': [{
                         'isAvailable': True, 'identifier': 'fixture.iOS-26', 'version': '26.0',
                     }]})
+                if args[:2] == ('list', 'devices'):
+                    return json.dumps({'devices': {'fixture.iOS-26': [{'udid': udid} for udid in listed]}})
                 if args[0] == 'install':
                     copied = Path(args[2])
                     self.assertNotIn('server', json.loads((copied / 'capacitor.config.json').read_text()))
@@ -308,6 +312,21 @@ class FailureEvidenceTests(unittest.TestCase):
             ):
                 smoke.smoke(app, root / 'evidence')
                 capture.assert_not_called()
+            # A cold first boot can make shutdown outlast its bound while deletion
+            # still removes the owned device: that is a passing, non-leaking run.
+            def slow_shutdown(command, **options):
+                raise subprocess.TimeoutExpired(command, options['timeout'])
+            with (
+                patch.object(smoke, 'simctl', side_effect=simctl),
+                patch.object(smoke, 'wait_for_boot'),
+                patch.object(smoke, 'capture_failure') as capture,
+                patch.object(smoke.subprocess, 'run', side_effect=slow_shutdown),
+                patch.object(smoke.time, 'monotonic', side_effect=[0, 0]),
+            ):
+                smoke.smoke(app, root / 'evidence')
+                capture.assert_not_called()
+            # A device that survives deletion is a leaked fixture and still fails.
+            listed.append('owned-device')
             with (
                 patch.object(smoke, 'simctl', side_effect=simctl),
                 patch.object(smoke, 'wait_for_boot'),
@@ -315,7 +334,7 @@ class FailureEvidenceTests(unittest.TestCase):
                 patch.object(smoke.subprocess, 'run', side_effect=OSError('shutdown failed')),
                 patch.object(smoke.time, 'monotonic', side_effect=[0, 0]),
             ):
-                with self.assertRaisesRegex(RuntimeError, 'cleanup'):
+                with self.assertRaisesRegex(RuntimeError, 'cleanup failed: delete: device still present'):
                     smoke.smoke(app, root / 'evidence')
                 capture.assert_called_once()
                 self.assertEqual(capture.call_args.args[3], 'cleanup')

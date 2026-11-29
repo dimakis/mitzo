@@ -54,12 +54,18 @@ export function assertClaudeSubscriptionAccount(
 ) {
   // SDK accountInfo() uses display labels; `claude auth status --json` uses IDs.
   // Accept only the known personal plans, never arbitrary matching strings.
+  // The SDK can render planDisplayName as "Claude Ultra" over a native Max
+  // subscription. Native custody verification still requires the exact plan ID.
   const plan =
     info.subscriptionType === 'Claude Max' || info.subscriptionType === 'max'
       ? 'max'
-      : info.subscriptionType === 'Claude Pro' || info.subscriptionType === 'pro'
-        ? 'pro'
-        : undefined;
+      : info.subscriptionType === 'Claude Ultra' && env.MITZO_CLAUDE_EXPECTED_PLAN === 'max'
+        ? 'max'
+        : info.subscriptionType === 'Claude Ultra' || info.subscriptionType === 'ultra'
+          ? 'ultra'
+          : info.subscriptionType === 'Claude Pro' || info.subscriptionType === 'pro'
+            ? 'pro'
+            : undefined;
   const mismatches: IdentityDiagnostic['mismatches'] = [];
   if (!info.email || info.email.toLowerCase() !== env.MITZO_CLAUDE_EXPECTED_EMAIL?.toLowerCase())
     mismatches.push('email');
@@ -139,7 +145,7 @@ const Status = z.object({
   authMethod: z.literal('claude.ai'),
   apiProvider: z.literal('firstParty'),
   email: z.email(),
-  subscriptionType: z.enum(['pro', 'max']),
+  subscriptionType: z.enum(['pro', 'max', 'ultra']),
 });
 
 /** Native Claude owns OAuth and token refresh. Only account/root/binary identity is retained here. */

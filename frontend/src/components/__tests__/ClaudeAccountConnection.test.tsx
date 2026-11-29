@@ -222,7 +222,7 @@ it.each(['verified', 'failed', 'unavailable', 'revoked'] as const)(
       id: accountId,
       label: 'Personal Claude',
       email: 'person@example.test',
-      planType: 'max',
+      planType: 'ultra',
       verifiedAt: Date.now(),
     };
     let finish!: (value: Response) => void;
@@ -234,7 +234,7 @@ it.each(['verified', 'failed', 'unavailable', 'revoked'] as const)(
       return response(snapshot([], [account]));
     });
     show(accountId);
-    await screen.findByText('person@example.test · Max');
+    await screen.findByText('person@example.test · Ultra');
     expect(mocks.fetch.mock.calls.some(([url]) => url === '/api/connections-access')).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: 'Check sign-in status' }));
     await screen.findByText('Checking native Claude sign-in…');

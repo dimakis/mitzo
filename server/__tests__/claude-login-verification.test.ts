@@ -12,7 +12,7 @@ afterEach(() => {
   vi.mocked(discoverClaudeModels).mockReset();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
-function fixture() {
+function fixture(plan = 'max') {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-login-verification-')));
   roots.push(root);
   const executable = join(root, 'claude');
@@ -21,7 +21,7 @@ function fixture() {
     authMethod: 'claude.ai',
     apiProvider: 'firstParty',
     email: 'fixture@example.test',
-    subscriptionType: 'max',
+    subscriptionType: plan,
   };
   writeFileSync(executable, "#!/bin/sh\nprintf '%s\\n' '" + JSON.stringify(status) + "'\n", {
     mode: 0o700,
@@ -38,20 +38,23 @@ it('does not report a connected account when native status passes but SDK discov
   vi.mocked(discoverClaudeModels).mockRejectedValueOnce(failure);
   await expect(verifyClaudeLoginIdentity(root, new AbortController().signal)).rejects.toBe(failure);
 });
-it('checks the SDK using the exact native account before publishing sign-in success', async () => {
-  const root = fixture();
-  const signal = new AbortController().signal;
-  vi.mocked(discoverClaudeModels).mockResolvedValueOnce([{ id: 'sonnet', label: 'Sonnet' }]);
-  await expect(verifyClaudeLoginIdentity(root, signal)).resolves.toEqual({
-    email: 'fixture@example.test',
-    planType: 'max',
-  });
-  expect(discoverClaudeModels).toHaveBeenCalledWith(
-    expect.objectContaining({
-      CLAUDE_CONFIG_DIR: root,
-      MITZO_CLAUDE_EXPECTED_EMAIL: 'fixture@example.test',
-      MITZO_CLAUDE_EXPECTED_PLAN: 'max',
-    }),
-    expect.any(AbortSignal),
-  );
-});
+it.each(['max', 'ultra'])(
+  'checks the SDK using the exact native %s account before publishing sign-in success',
+  async (plan) => {
+    const root = fixture(plan);
+    const signal = new AbortController().signal;
+    vi.mocked(discoverClaudeModels).mockResolvedValueOnce([{ id: 'sonnet', label: 'Sonnet' }]);
+    await expect(verifyClaudeLoginIdentity(root, signal)).resolves.toEqual({
+      email: 'fixture@example.test',
+      planType: plan,
+    });
+    expect(discoverClaudeModels).toHaveBeenCalledWith(
+      expect.objectContaining({
+        CLAUDE_CONFIG_DIR: root,
+        MITZO_CLAUDE_EXPECTED_EMAIL: 'fixture@example.test',
+        MITZO_CLAUDE_EXPECTED_PLAN: plan,
+      }),
+      expect.any(AbortSignal),
+    );
+  },
+);

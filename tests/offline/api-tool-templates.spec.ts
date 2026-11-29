@@ -4,6 +4,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { deployedSecurityHeaders } from '../support/response-security';
+import { expectTapTargetHeight } from '../support/motion-settled';
 const builtins = JSON.parse(
   readFileSync(new URL('../fixtures/agent-tool-catalog.json', import.meta.url), 'utf8'),
 );
@@ -193,8 +194,7 @@ for (const theme of ['dark', 'light'])
       true,
     );
     for (const button of await editor.locator('button, input, select').all()) {
-      if (await button.isVisible())
-        expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (await button.isVisible()) await expectTapTargetHeight(button);
     }
     expect(errors).toEqual([]);
   });
