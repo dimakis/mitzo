@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { localInventoryFixture } from '../../frontend/src/test-utils/local-inventory-fixture';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const bundled = build({
   entryPoints: [resolve('tests/fixtures/session-launch.tsx')],
@@ -181,6 +182,7 @@ for (const mode of ['start', 'create', 'adopt', 'replace', 'release']) {
       expect(bounds!.width).toBeLessThanOrEqual(isMobile ? 320 : 1280);
       expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
       const close = dialog.getByRole('button', { name: 'Close', exact: true });
+      await expectMotionSettled(close);
       const closeBounds = await close.boundingBox();
       expect(closeBounds!.width).toBeGreaterThanOrEqual(44);
       expect(closeBounds!.height).toBeGreaterThanOrEqual(44);

@@ -1,8 +1,32 @@
+import { collaborationSourceDiagnostic } from './collaboration-source-diagnostic.js';
+
 /** Only reviewed, fixed diagnostics cross the tool boundary. Original causes
  * remain in the controller's structured log, never in a tool error string. */
 export function specialistDiagnostic(cause: unknown) {
+  const source = collaborationSourceDiagnostic(cause);
+  if (source) return source;
   const message = cause instanceof Error ? cause.message : '';
   const rules = [
+    [
+      /^Selected model is Off/,
+      'model_off',
+      'This model is Off in Symposium model policy. Ask the operator to edit Model policy in Agents, or authorize a consultation policy whose routes for this role are not Off. No replacement was selected.',
+    ],
+    [
+      /^Model consultation allowance/,
+      'model_allowance_exhausted',
+      'This model has reached its conversation allowance. Edit or remove its allowance in Agents → Model policy.',
+    ],
+    [
+      /^Model policy changed/,
+      'model_policy_changed',
+      'Model policy changed before admission. Inspect the current policy and recover the original request for fresh review.',
+    ],
+    [
+      /^Specialist admission was not approved/,
+      'admission_not_approved',
+      'The specialist admission was not approved. No consultation was reserved or dispatched.',
+    ],
     [
       /^No eligible independent specialist/,
       'independent_route_unavailable',
@@ -36,7 +60,7 @@ export function specialistDiagnostic(cause: unknown) {
     [
       /^Consultation call budget/,
       'budget_exhausted',
-      'The approved consultation call budget is exhausted. Request a new bounded policy before more model work.',
+      'The approved consultation allowance is exhausted. Edit or remove it in Agents → Model policy before more model work.',
     ],
     [
       /^Consultation policy expired or revoked|^Original consultation authorization/,
@@ -47,6 +71,11 @@ export function specialistDiagnostic(cause: unknown) {
       /^Consultation.*conflict|^Specialist .*changed/,
       'selection_changed',
       'The original request, profile, account or owner changed. Inspect the retained receipt and review a new policy where needed.',
+    ],
+    [
+      /^Consultation request not found$/,
+      'consultation_not_found',
+      'No consultation is recorded for this requestId in this conversation, so none started under it. Check the original consult result before starting a new request.',
     ],
     [
       /^Another consultation is preparing/,
@@ -64,7 +93,7 @@ export function specialistDiagnostic(cause: unknown) {
       'Bounded specialists cannot recruit other specialists. Return the request to the accountable lead.',
     ],
     [
-      /^Repository source is not configured for this specialist account$/,
+      /^Repository source is not configured for this specialist account(?: \([a-z_]+\))?$/,
       'repository_source_unassigned',
       'The selected repository and connection are not assigned to this specialist account. Pick a repository listed for that accountId in catalog, or ask the operator to assign the connection to the account in Connections.',
     ],

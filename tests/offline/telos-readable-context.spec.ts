@@ -2,6 +2,7 @@ import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 // Actual retained-context renderer and ordinary composer; no app build or backend.
 const bundle = build({
@@ -79,7 +80,7 @@ for (const theme of ['dark', 'light']) {
       details.getByRole('button'),
     ]) {
       await control.scrollIntoViewIfNeeded();
-      expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(control);
     }
     expect(
       await details.getByRole('link', { name: 'Open overall goal' }).getAttribute('href'),

@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 for (const theme of ['dark', 'light'] as const) {
   test(`Claude phone sign-in recovers private code delivery: ${theme}`, async ({
@@ -19,8 +20,7 @@ for (const theme of ['dark', 'light'] as const) {
       for (const control of await page
         .locator('.connections-setup :is(button, input, select)')
         .all())
-        if (await control.isVisible())
-          expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+        if (await control.isVisible()) await expectTapTargetHeight(control);
     };
     let state = 'idle',
       requestId = '',
@@ -72,7 +72,7 @@ for (const theme of ['dark', 'light'] as const) {
                 id: accountId(),
                 label: 'Personal Claude',
                 email: 'person@example.test',
-                planType: 'max',
+                planType: 'ultra',
                 verifiedAt: Date.now(),
               },
             ]
@@ -178,7 +178,7 @@ for (const theme of ['dark', 'light'] as const) {
     await expect.poll(() => checks).toBe(1);
     releaseCheck!();
     await expect(page.getByText('Personal Claude: Signed in.', { exact: true })).toBeVisible();
-    await expect(page.getByText('person@example.test · Max')).toBeVisible();
+    await expect(page.getByText('person@example.test · Ultra')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Start chat' })).toBeEnabled();
     expect(starts).toBe(1);
     expect(codes).toBe(1);
@@ -221,7 +221,7 @@ for (const theme of ['dark', 'light'] as const) {
     expect(removals).toBe(0);
     await checkControls();
     await page.getByRole('button', { name: 'Confirm removal' }).click();
-    await expect(page.getByText('person@example.test · Max')).toHaveCount(0);
+    await expect(page.getByText('person@example.test · Ultra')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Sign in with Claude' })).toBeEnabled();
     expect(removals).toBe(1);
     await page.reload();

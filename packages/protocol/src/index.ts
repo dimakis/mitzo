@@ -1,7 +1,9 @@
 export * from './markdown-paths.js';
+export * from './specialist-model-policy.js';
 export * from './ordinary-turn.js';
 export { conversationActivities } from './conversation-activity.js';
 export type { OrdinarySkillContext } from './ordinary-skill-context.js';
+export * from './context-snapshot.js';
 export {
   ToolFailureSchema,
   toolFailure,
@@ -43,6 +45,7 @@ export type {
   RawToolResultImage,
   ToolResultImage,
   Session,
+  SharedConversationSummary,
   SessionClosedBy,
   SessionState,
   ClientSessionState,
@@ -73,6 +76,7 @@ export type {
   SubagentUsage,
   SubagentStatus,
   SubagentDiagnostic,
+  BackgroundTaskObservation,
   AgentDefinitionSource,
   AgentDefinition,
   AgentIdentity,
@@ -279,6 +283,13 @@ export { isRegisteredConversation } from './conversation-identity.js';
 
 export { ModelTokenLimitsSchema, type ModelTokenLimits } from './token-limits.js';
 export {
+  ContextMeasurementSchema,
+  ContextObservationSchema,
+  ContextRequestUsageSchema,
+  type ContextMeasurement,
+  type ContextObservation,
+} from './context-measurement.js';
+export {
   TerminalOpenBody,
   TerminalInputBody,
   TerminalResizeBody,
@@ -353,6 +364,7 @@ export {
 } from './agent-context-recipe.js';
 
 export { sessionApprovalServer } from './session-approval-scope.js';
+export * from './restart-settlement.js';
 export * from './ordinary-local-admission.js';
 export * from './prepared-repository-transition.js';
 export * from './local-codex-first-command.js';
@@ -430,6 +442,7 @@ export {
 } from './message-reply.js';
 export * from './session-prompts.js';
 export * from './native-subagents.js';
+export * from './background-task.js';
 export * from './session-access.js';
 export * from './session-learning.js';
 export * from './telos-work-team.js';

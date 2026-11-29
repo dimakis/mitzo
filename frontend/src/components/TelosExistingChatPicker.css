@@ -1,0 +1,132 @@
+/* Existing-chat rows inside the Telos role setup (.repository-chat-picker).
+   Rows, not cards: grouped bordered rows with named reasons. */
+.telos-existing-chats {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.telos-existing-chats-status {
+  color: var(--color-muted);
+}
+.telos-existing-chats-search {
+  display: flex;
+  flex-direction: row !important;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-muted);
+}
+.repository-chat-picker .telos-existing-chats-search input {
+  border: 0;
+  background: transparent;
+  padding-inline: 0;
+  font-size: var(--text-base);
+}
+.telos-existing-chats-filter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+}
+.repository-chat-picker .telos-existing-chats-filter label {
+  flex-direction: row;
+  align-items: center;
+  min-height: var(--control-height);
+}
+.repository-chat-picker .telos-existing-chats-filter input {
+  width: auto;
+  min-height: 0;
+}
+.telos-existing-chats-rows {
+  max-height: 16rem;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  border-top: 1px solid var(--color-border);
+}
+.repository-chat-picker .telos-existing-chat-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-1);
+  border: 0;
+  border-bottom: 1px solid var(--color-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-text);
+  text-align: left;
+}
+.telos-existing-chat-row[aria-checked='true'] {
+  background: var(--color-panel);
+}
+.telos-existing-chat-row[aria-disabled='true'] .telos-existing-chat-title {
+  color: var(--color-muted);
+}
+.telos-existing-chat-copy {
+  display: grid;
+  min-width: 0;
+}
+.telos-existing-chat-title,
+.telos-existing-chat-meta {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.telos-existing-chat-title {
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.telos-existing-chat-meta {
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+}
+.telos-existing-chat-engine {
+  margin-right: var(--space-1);
+  padding: 0 var(--space-1);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  font-family: var(--font-mono);
+}
+.telos-existing-chat-state {
+  font-size: var(--text-xs);
+  color: var(--color-accent);
+}
+.telos-existing-chat-state--blocked {
+  color: var(--color-warning);
+}
+.repository-chat-picker .telos-existing-chats-reason {
+  color: var(--color-warning);
+}
+.telos-role-source {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+}
+.repository-chat-picker .telos-role-source button {
+  align-self: stretch;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+.repository-chat-picker .telos-role-source button[aria-checked='true'] {
+  background: var(--color-panel);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+.telos-role-first-owner {
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--color-accent);
+}

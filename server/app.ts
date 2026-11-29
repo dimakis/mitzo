@@ -1,4 +1,5 @@
 import { SessionRuntimeError, findSessionRuntimeError } from './session-runtime-error.js';
+import { EVENT_STREAM_RETRY_MS } from './constants.js';
 import { agentMessageRuntime } from './agent-message-runtime.js';
 import {
   continueOwnedLocalVertexQueue,
@@ -143,6 +144,9 @@ import { knowledgeLibraryFromEnvironment } from './knowledge-library-runtime.js'
 import { installKnowledgeDraftRuntime } from './session-knowledge-tools.js';
 import { installSessionLearningRuntime } from './session-learning-tools.js';
 import { createSessionLearningRouter } from './session-learning-router.js';
+import { createContextSnapshotRouter } from './context-snapshot-router.js';
+import { createRuntimeContextSnapshots } from './context-snapshot-runtime.js';
+import { setCodexContextSnapshots } from './codex-chat-session.js';
 import { createKnowledgeLibraryLoader } from './knowledge-library-loader.js';
 import { requestOperatorGithubPublication } from './github-publishing-tool.js';
 import { createCredentialConnectionsRouter } from './credential-connections-router.js';
@@ -269,6 +273,7 @@ import { createOutputContributorRouter } from './output-contributor-routes.js';
 import { createSessionCollaborationRouter } from './session-collaboration-router.js';
 import { CollaborationApplicationReview } from './collaboration-application-review.js';
 import { SpecialistConsultations } from './specialist-consultations.js';
+import { createSpecialistModelPolicyRouter } from './specialist-model-policy-router.js';
 import {
   setSpecialistConsultations,
   closeSpecialistConsultations,
@@ -282,6 +287,7 @@ import { SymposiumProfileProposalStore } from './symposium-profile-proposals.js'
 import { initializeSessionLaunches, closeSessionLaunches } from './session-launch-controller.js';
 import { createTelosSessionLaunchHost } from './telos-session-launch-host.js';
 import { createTelosAdoptionRuntime } from './telos-adoption-runtime.js';
+import { listTelosAdoptionCandidates } from './telos-adoption-candidates.js';
 import { resolveTelosRepositoryChatSelection } from './telos-repository-chat-selection.js';
 import type { TelosOrdinaryWorkRoleSetupInput } from '@mitzo/protocol';
 import { createTelosSessionProposalRouter } from './telos-session-launch-adapters.js';
@@ -2026,6 +2032,9 @@ app.get('/api/events', (req, res) => {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no', // nginx: don't buffer SSE
   });
+  // Shorten the browser's native reconnect delay (WebKit defaults to 3 s per
+  // attempt, which left the chat list showing "Reconnecting" for 3-10 s).
+  res.write(`retry: ${EVENT_STREAM_RETRY_MS}\n\n`);
 
   const clientId = randomUUID();
   sseRegistry.add(clientId, res);
@@ -2742,6 +2751,15 @@ app.use(
     roleReview: (request) => telosRoleHost().review(request),
     advisorPreview: (request) => saveTelosAdvisorDraft('preview', request),
     advisorSave: (request) => saveTelosAdvisorDraft('save', request),
+    adoptionCandidates: (store, operatorAuthSessionId) =>
+      listTelosAdoptionCandidates({
+        events: eventStore,
+        workspaces: getOrdinaryWorkspaces(),
+        work: store,
+        runtime: telosAdoptionRuntime,
+        ordinaryConversation: (id) => isAvailableTelosWorkConversation(eventStore.getSession(id)),
+        operatorAuthSessionId,
+      }),
     assertRoleAssignment: (itemId, role, conversationId) => {
       const context = resolveTelosWorkRoleContext(
         eventStore,
@@ -3760,6 +3778,13 @@ setSpecialistConsultations(
 
 mountObservedRouter(
   app,
+  '/api/specialist-model-policy',
+  operatorAuthMiddleware,
+  createSpecialistModelPolicyRouter(eventStore),
+);
+
+mountObservedRouter(
+  app,
   '/api/session-collaborations',
   operatorAuthMiddleware,
   createSessionCollaborationRouter({
@@ -3844,6 +3869,8 @@ const resourceRemovals = new SessionResourceRemovalService({
   store: eventStore.removals,
   cancelPrompts: (id) => getSessionPrompts().cancelSession(id),
   restorePrompts: (id) => getSessionPrompts().store.keepSession(id),
+  // Called only once release is underway; preparation merely paused them.
+  releasePassive: (id) => prMonitorController.stopConversation(id, 'deleted'),
 });
 const localRemoval = createLocalSessionRemoval({
   events: eventStore,
@@ -3932,6 +3959,14 @@ const sessionCapabilityGrants = new SessionCapabilityGrants(
   registry,
   repositoryCapabilityIdentity,
   prMonitorController.consent,
+);
+const contextSnapshots = createRuntimeContextSnapshots(eventStore, registry);
+setCodexContextSnapshots(registry, contextSnapshots);
+mountObservedRouter(
+  app,
+  '/api/sessions/:id/context-snapshot',
+  operatorAuthMiddleware,
+  createContextSnapshotRouter(eventStore, contextSnapshots),
 );
 mountObservedRouter(
   app,

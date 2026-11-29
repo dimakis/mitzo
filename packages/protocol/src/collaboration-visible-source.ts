@@ -24,6 +24,33 @@ const boundedId = (expression: string) => `CASE WHEN typeof(${expression})='text
  AND length(CAST(${expression} AS BLOB))<=800 AND length(${expression}) BETWEEN 1 AND 200
  THEN ${expression} END`;
 const messageIdProjection = boundedId("json_extract(payload,'$.messageId')");
+// A queued user message is not the active command. Prefer the retained reply
+// mapping, then the dispatch owner (also covers tool/thinking-only messages).
+// Older histories without either marker can use their preceding user command.
+// An ambiguous or malformed mapping must not fall back to transcript adjacency.
+// A retired latest dispatch likewise yields no owner; do not select an older
+// dispatch or infer ownership from an adjacent prompt after its terminal event.
+const replyMapping = `r.session_id=s.session_id AND r.seq<=@through
+ AND r.type='ordinary_reply_source'
+ AND json_extract(r.payload,'$.messageId')=json_extract(s.payload,'$.messageId')`;
+const dispatch = `d.session_id=s.session_id AND d.seq<s.seq
+ AND d.type='ordinary_provider_dispatch_started'`;
+const owningCommand = `CASE
+ WHEN EXISTS (SELECT 1 FROM events r WHERE ${replyMapping}) THEN (
+   SELECT CASE WHEN count(*)=1 AND ${ordinary('r')}
+     AND json_extract(r.payload,'$.version') IN (1,2)
+     THEN ${boundedId("json_extract(r.payload,'$.commandId')")} END
+   FROM events r WHERE ${replyMapping})
+ WHEN EXISTS (SELECT 1 FROM events d WHERE ${dispatch}) THEN (
+   SELECT CASE WHEN ${ordinary('d')} AND NOT EXISTS (
+     SELECT 1 FROM events t WHERE t.session_id=d.session_id AND t.seq>d.seq AND t.seq<s.seq
+     AND t.type IN ('ordinary_command_completed','ordinary_provider_turn_terminal')
+     AND json_extract(t.payload,'$.messageId')=json_extract(d.payload,'$.messageId'))
+     THEN ${boundedId("json_extract(d.payload,'$.messageId')")} END
+   FROM events d WHERE ${dispatch} ORDER BY d.seq DESC LIMIT 1)
+ ELSE (SELECT ${boundedId("json_extract(u.payload,'$.messageId')")} FROM events u
+   WHERE u.session_id=s.session_id AND u.seq<s.seq AND u.type='user_message' AND ${ordinary('u')}
+   AND json_type(u.payload,'$.steersMessageId') IS NULL ORDER BY u.seq DESC LIMIT 1) END`;
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 function fail(): never {
   throw new CollaborationContractError('snapshot_changed');
@@ -70,13 +97,32 @@ function currentReplyRetracted(
     .get({ session, messageId, start });
 }
 
+/** The session's first public command. A messageId qualifies by durable identity;
+ * a null messageId is a legacy row whose stored public text must match exactly. */
+export interface CollaborationInitialCommand {
+  messageId: string | null;
+  text: string | null;
+}
+/** A bare string is the legacy text-only identity. */
+export type CollaborationInitialCommandInput =
+  CollaborationInitialCommand | string | null | undefined;
+
+function normalizeInitialCommand(
+  input: CollaborationInitialCommandInput,
+): (CollaborationInitialCommand & ({ messageId: string } | { text: string })) | null {
+  const value = typeof input === 'string' ? { messageId: null, text: input } : input;
+  if (!value) return null;
+  if (value.messageId) return { messageId: value.messageId, text: value.text };
+  return value.text ? { messageId: null, text: value.text } : null;
+}
+
 /** Capture from retained events only. The highwater and completed anchor belong
  * to the same SQLite read transaction as every bounded visible-text projection.
  * No lifecycle recovery, SDK discovery, provider payload or event replay is used. */
 export function captureCollaborationDurableTranscript(
   db: Database.Database,
   session: string,
-  initialPrompt?: string | null,
+  initialCommand?: CollaborationInitialCommandInput,
 ) {
   CollaborationDurableTranscriptSchema.shape.sourceConversationId.parse(session);
   return db.transaction(() => {
@@ -87,7 +133,7 @@ export function captureCollaborationDurableTranscript(
     // Freeze a complete prefix while a later ordinary reply streams. Global
     // event sequences have session gaps, so use the actual preceding session
     // event, not start-1. The ordinary source validator still rejects an active
-    // or interleaved turn inside the selected boundary.
+    // or unqualified overlapping turn inside the selected boundary.
     const unfinished = db
       .prepare(
         `SELECT MIN(s.seq) AS seq FROM events s
@@ -184,7 +230,7 @@ export function captureCollaborationDurableTranscript(
       .get(args) as { messageId: unknown } | undefined;
     if (!last || typeof last.messageId !== 'string') fail();
     const boundary = { sequence: through, messageId: last.messageId };
-    const source = openCollaborationVisibleSource(db, session, boundary, initialPrompt);
+    const source = openCollaborationVisibleSource(db, session, boundary, initialCommand);
     // Enforce full-prefix count and aggregate byte bounds before paging, so
     // neither an empty result nor truncation can qualify an incomplete source.
     source.readPrefixWitness();
@@ -209,9 +255,9 @@ export function openCollaborationVisibleSource(
   db: Database.Database,
   session: string,
   boundary: Boundary,
-  initialPrompt?: string | null,
+  initialCommand?: CollaborationInitialCommandInput,
 ) {
-  return createVisibleSource(db, session, boundary, initialPrompt);
+  return createVisibleSource(db, session, boundary, initialCommand);
 }
 
 /** Exact finalized ordinary reply, independently of whole-context eligibility.
@@ -301,10 +347,11 @@ function createVisibleSource(
   db: Database.Database,
   session: string,
   boundary: Boundary,
-  initialPrompt?: string | null,
+  initialCommand?: CollaborationInitialCommandInput,
   exactReply?: string,
   streaming = false,
 ) {
+  const initial = normalizeInitialCommand(initialCommand);
   const through = boundary.sequence;
   if (!Number.isSafeInteger(through) || through < 0) fail();
   const args = { session, through };
@@ -344,8 +391,10 @@ function createVisibleSource(
       )
       .get(args);
     if (unverified) fail();
-    // Replay inserts an assistant at message_start, whereas frozen pins use message_end.
-    // Refuse the unsupported interleaving globally, including empty/artifact-only selections.
+    // Frozen pins retain completion order. A correction may arrive while the
+    // assistant is open, but must name its retained ordinary command. Preserve
+    // the guard for overlapping assistants and unqualified user messages, even
+    // for empty/artifact-only selections. No provider acceptance is inferred.
     const interleaved = db
       .prepare(
         `SELECT 1 FROM events s WHERE s.session_id=@session
@@ -355,22 +404,39 @@ function createVisibleSource(
         AND json_extract(e.payload,'$.messageId')=json_extract(s.payload,'$.messageId')
         AND EXISTS (SELECT 1 FROM events t WHERE t.session_id=s.session_id
           AND t.seq>s.seq AND t.seq<e.seq AND t.type IN ('user_message','message_start')
-          AND ${ordinary('t')})) LIMIT 1`,
+          AND ${ordinary('t')} AND NOT COALESCE((
+            t.type='user_message'
+            AND json_extract(t.payload,'$.commandState')='steering'
+            AND ${boundedId("json_extract(t.payload,'$.steersMessageId')")} = (${owningCommand})
+            AND EXISTS (SELECT 1 FROM events u WHERE u.session_id=s.session_id
+              AND u.seq<s.seq AND u.type='user_message' AND ${ordinary('u')}
+              AND json_type(u.payload,'$.steersMessageId') IS NULL
+              AND json_extract(u.payload,'$.messageId')=json_extract(t.payload,'$.steersMessageId'))
+          ),0))) LIMIT 1`,
       )
       .get(args);
-    if (interleaved) fail();
-    if (initialPrompt) {
+    if (interleaved)
+      throw new CollaborationContractError('source_history_overlap_invalid', 'snapshot_changed');
+    if (initial) {
+      // The first command must be the first visible anchor, as stored. Legacy
+      // replay hoists delayed initial prompts; that ordering is not qualified here.
       const prompt = db
         .prepare(
-          `SELECT seq FROM events WHERE session_id=? AND seq<=? AND ${ordinary()}
-        AND type='user_message' AND json_extract(payload,'$.text')=? ORDER BY seq LIMIT 1`,
+          initial.messageId === null
+            ? `SELECT seq FROM events WHERE session_id=? AND seq<=? AND ${ordinary()}
+        AND type='user_message' AND json_extract(payload,'$.text')=? ORDER BY seq LIMIT 1`
+            : `SELECT seq FROM events WHERE session_id=? AND seq<=? AND ${ordinary()}
+        AND type='user_message' AND json_extract(payload,'$.messageId')=? ORDER BY seq LIMIT 1`,
         )
-        .get(session, through, initialPrompt) as { seq: number } | undefined;
+        .get(session, through, initial.messageId ?? initial.text) as { seq: number } | undefined;
       const first = db
         .prepare(`SELECT seq FROM events WHERE ${anchors} ORDER BY seq LIMIT 1`)
         .get(args) as { seq: number } | undefined;
-      // Legacy replay hoists delayed initial prompts. That ordering is not qualified by this reader.
-      if (!prompt || prompt.seq !== first?.seq) fail();
+      if (!prompt || prompt.seq !== first?.seq)
+        throw new CollaborationContractError(
+          'source_initial_command_unverified',
+          'snapshot_changed',
+        );
     }
     const last = db
       .prepare(
@@ -419,7 +485,7 @@ function createVisibleSource(
     )
       fail();
     const blocks: Message['blocks'] = [];
-    const envelope = {
+    const envelope: Message = {
       conversationId: session,
       messageId: anchor.messageId,
       sequence: anchor.seq,
@@ -434,6 +500,24 @@ function createVisibleSource(
     };
     charge(0);
     if (anchor.type === 'user_message') {
+      // Add overlap provenance only for the newly supported shape; previously
+      // qualified non-overlapping snapshots keep their exact serialized pins.
+      const correction = db
+        .prepare(
+          `SELECT
+        CAST(${boundedId("json_extract(t.payload,'$.steersMessageId')")} AS BLOB) AS target
+        FROM events t WHERE t.session_id=@session AND t.seq=@seq AND EXISTS (
+          SELECT 1 FROM events s JOIN events e ON e.session_id=s.session_id
+          AND e.type='message_end' AND ${ordinary('e')}
+          AND json_extract(e.payload,'$.messageId')=json_extract(s.payload,'$.messageId')
+          WHERE s.session_id=t.session_id AND s.type='message_start' AND ${ordinary('s')}
+          AND s.seq<t.seq AND e.seq>t.seq AND e.seq<=@through)`,
+        )
+        .get({ ...args, seq: anchor.seq }) as { target: unknown } | undefined;
+      if (correction) {
+        envelope.steersMessageId = decodeSourceText(correction.target);
+        charge(Buffer.byteLength(JSON.stringify(envelope)) - bytes);
+      }
       const blockId = `user-${anchor.messageId}`;
       charge(Buffer.byteLength(JSON.stringify({ blockId, content: '', sha256: '0'.repeat(64) })));
       const row = db
@@ -464,6 +548,17 @@ function createVisibleSource(
         .get(session, streaming ? through + 1 : anchor.seq, anchor.messageId) as
         { seq: number } | undefined;
       if (!start) fail();
+      if (
+        db
+          .prepare(
+            `SELECT 1 FROM events WHERE session_id=? AND seq>? AND seq<?
+        AND type='user_message' AND ${ordinary()} LIMIT 1`,
+          )
+          .get(session, start.seq, anchor.seq)
+      ) {
+        envelope.startedAtSequence = start.seq;
+        charge(Buffer.byteLength(JSON.stringify(envelope)) - bytes);
+      }
       type Row = {
         seq: number;
         type: string;
