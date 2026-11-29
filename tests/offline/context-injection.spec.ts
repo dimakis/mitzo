@@ -2,6 +2,7 @@ import { disabledLocalCapabilities } from '../support/disabled-local-capabilitie
 import { expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 const question = 'What state are my Strats in?';
@@ -181,7 +182,7 @@ test('context selection is visible on send, echoed content collapses, and replay
   await expect(injected).toHaveAttribute('aria-expanded', 'false');
   await expect(page.locator('.msg-bubble-content')).toHaveText(question);
   await expect(page.locator('.msg-context-injection-source pre')).toHaveCount(0);
-  expect((await injected.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(injected);
 
   for (const theme of ['dark', 'light'] as const) {
     await page.evaluate((theme) => {
@@ -266,6 +267,7 @@ test('long unbroken context names wrap without displacing the copy action', asyn
       true,
     );
     const panelBounds = (await panel.boundingBox())!;
+    await expectMotionSettled(copy);
     const copyBounds = (await copy.boundingBox())!;
     expect(copyBounds.x).toBeGreaterThanOrEqual(panelBounds.x);
     expect(copyBounds.x + copyBounds.width).toBeLessThanOrEqual(panelBounds.x + panelBounds.width);

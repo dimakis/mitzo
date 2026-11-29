@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const bundled = build({
   entryPoints: [resolve('tests/fixtures/compaction-dialog.tsx')],
@@ -55,6 +56,7 @@ for (const theme of ['dark', 'light'])
     await expect(dialog.getByText(/not exact compaction sizes/)).toBeVisible();
     await page.screenshot({ path: info.outputPath(`compaction-${theme}-completed.png`) });
     const close = dialog.getByRole('button', { name: 'Close', exact: true });
+    await expectMotionSettled(close);
     const closeBounds = await close.boundingBox();
     if (isMobile) {
       expect(closeBounds!.width).toBeGreaterThanOrEqual(44);

@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
+import { expectTapTargetHeight } from '../support/motion-settled';
 const relay = {
   id: 'relay-fixture',
   sessionId: 'original-chat',
@@ -189,11 +190,7 @@ for (const light of [false, true])
     const password = page.getByLabel('Password or token', { exact: true });
     await password.scrollIntoViewIfNeeded();
     await page.screenshot({ path: info.outputPath('private-relay-entry.png') });
-    expect(
-      await page
-        .getByRole('button', { name: 'Save securely and continue' })
-        .evaluate((el) => el.getBoundingClientRect().height),
-    ).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(page.getByRole('button', { name: 'Save securely and continue' }));
     await password.fill('synthetic-secret');
     await page.getByLabel('Mitzo passphrase', { exact: true }).fill('synthetic-unlock');
     await page.getByRole('button', { name: 'Save securely and continue' }).click();

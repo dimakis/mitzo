@@ -1,0 +1,59 @@
+{
+  "date": "2026-11-28",
+  "telosSlice": "63a5465b113280cb",
+  "sourceSnapshot": "1eeb0207bc92cd0cebc06aa6f1614f62ba09c210",
+  "store": "temporary store root inside the task workspace (never the host store)",
+  "seed": {
+    "executor": "TaskExecution host executor (internet)",
+    "elapsedSeconds": 108.2,
+    "status": "published",
+    "shared": { "toolchains": "published", "node-gyp": "published", "npm-cache": "published" },
+    "abandonedLockRecovered": true,
+    "abandonedLockNote": "An earlier seed was killed mid-install when its executor run returned; the next seed found the dead owner's .setup lock, removed its recorded build and proceeded."
+  },
+  "currentSourceRerun": {
+    "elapsedSeconds": 32.6,
+    "status": "current",
+    "rebuild": false
+  },
+  "restore": {
+    "engine": "Local Mac Claude SDK native sandbox (this session)",
+    "freshCheckouts": 3,
+    "elapsedSeconds": [36.5, 30.6, 35.9],
+    "status": ["hit", "hit", "hit"],
+    "ready": [true, true, true],
+    "networkUsed": false,
+    "duNodeModulesMiB": 1063,
+    "apfsAccounting": {
+      "method": "fcntl(F_LOG2PHYS_EXT) physical extent comparison of every restored regular file against its store source",
+      "filesPerTask": 53082,
+      "sharedBytesPerTask": 1512535177,
+      "newlyWrittenBytesPerTask": 208
+    },
+    "metadataBound": {
+      "method": "20 additional payload clones; volume free-space change / 20. statfs on this host moves in 100,000-block (390.6 MiB) steps, so the bound adds one step.",
+      "secondsPerClone": 22.02,
+      "deltaMiB": 1171.9,
+      "perCloneUpperBoundMiB": 78.1,
+      "note": "Includes concurrent host activity; an upper bound, not a point estimate."
+    },
+    "workspaceLinksResolveToOwnPackages": ["client", "harness", "protocol", "sqlite-file-owner"],
+    "independentCloneWrites": true,
+    "storeUnchangedAfterTaskWrite": true,
+    "sandboxStoreWriteDenied": true
+  },
+  "consumerScan": {
+    "host": "this Mac, read-only",
+    "elapsedMs": 5135,
+    "consumers": 146,
+    "byKind": { "ordinary": 43, "worktree": 68, "repository-task": 35 }
+  },
+  "nativeSandboxWithoutStore": "npm run setup:dev -- --install fails in the native Claude SDK sandbox (node-gyp header download blocked; .gitmodules/.idea tar entries denied). A store hit skips npm ci and succeeds there.",
+  "notQualifiedHere": [
+    "Real Playwright browser download: the executor's network proxy closed connections to cdn.playwright.dev. Install, staging, version selection and failure reporting are covered offline.",
+    "Local Mac Codex runtime restore: not run in this session; its native policy reads '/' and write-protects the store namespace (server/owned-local-codex-native-policy.ts).",
+    "OpenShell: the named refusal (host_store_not_visible) is unit-tested, not observed in a live OpenShell sandbox.",
+    "The canonical host store was not seeded and the launchd job was not installed: that requires a deploy."
+  ],
+  "liveModelCalls": 0
+}

@@ -22,6 +22,12 @@ const ids = z
   .refine((values) => new Set(values).size === values.length, 'Duplicate ID');
 const request = { requestId: z.uuid(), expectedMembershipRevision: sequence };
 const author = z.union([z.literal('operator'), z.strictObject({ sessionId: id })]);
+/** Trusted application origin, separate from operator authorization and verified reply sources.
+ * This is deliberately absent from the public send input. */
+export const CollaborationMessageOriginSchema = z.strictObject({
+  sessionId: id,
+  requestId: z.uuid(),
+});
 export const CollaborationMessageSourceSchema = z.strictObject({
   conversationId: id,
   commandId: id,
@@ -247,6 +253,7 @@ export const CollaborationMessageSchema = z
     projectionId: z.uuid(),
     sequence,
     author,
+    origin: CollaborationMessageOriginSchema.optional(),
     text: z.string().max(100_000),
     images: ChatImagesSchema.optional(),
     /** Time recorded by the shared store; absent on older retained records. */
@@ -267,6 +274,14 @@ export const CollaborationMessageSchema = z
     deliveries: z.array(CollaborationDeliverySchema).max(16),
   })
   .superRefine((message, context) => {
+    if (
+      message.origin &&
+      (message.author !== 'operator' ||
+        message.source !== null ||
+        message.replyToDeliveryId !== null ||
+        message.forward)
+    )
+      context.addIssue({ code: 'custom', message: 'Invalid automated prompt origin' });
     if (
       message.forward
         ? message.author !== 'operator' ||
@@ -599,6 +614,8 @@ export const CollaborationViewSchema = z.strictObject({
   collaborationId: SessionCollaborationIdSchema,
   membershipRevision: sequence,
   participantSessionIds: ids,
+  /** First membership appearance, including removed seats; presentation only. */
+  seatOrder: z.array(id).optional(),
   unavailableParticipantSessionIds: ids,
   cursor: sequence,
   policySequence: sequence,
@@ -655,6 +672,17 @@ export type CollaborationSnapshot = z.infer<typeof CollaborationSnapshotSchema>;
 export type CollaborationJoin = z.infer<typeof CollaborationJoinSchema>;
 export type CollaborationEvent = z.infer<typeof CollaborationEventSchema>;
 export type CollaborationView = z.infer<typeof CollaborationViewSchema>;
+/** Host-internal guard read: the view's membership, policy and cursor only. */
+export const CollaborationStateSchema = CollaborationViewSchema.pick({
+  version: true,
+  collaborationId: true,
+  membershipRevision: true,
+  participantSessionIds: true,
+  unavailableParticipantSessionIds: true,
+  cursor: true,
+  policySequence: true,
+  policies: true,
+});
 export type CollaborationEvents = z.infer<typeof CollaborationEventsSchema>;
 export type CollaborationPolicyUpdate = z.infer<typeof CollaborationPolicyUpdateSchema>;
 export type CollaborationMessageInput = z.infer<typeof CollaborationMessageInputSchema>;

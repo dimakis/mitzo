@@ -1,4 +1,5 @@
 import { knowledgePublicationFailureDiagnostic } from './knowledge-publication-bridge.js';
+import { knowledgeAdapterDiagnostic } from './knowledge-store-config.js';
 
 type PrewarmLog = Record<
   'warn' | 'info' | 'debug',
@@ -23,8 +24,18 @@ function prewarmReporter(log: PrewarmLog) {
       consecutiveFailures++;
       safely(() => {
         const diagnostic = knowledgePublicationFailureDiagnostic(error);
-        const key = JSON.stringify([diagnostic.stage, diagnostic.code, diagnostic.status]);
-        const data = { ...diagnostic, consecutiveFailures };
+        // Adapter fields distinguish a persistent cause (an unavailable pinned
+        // builder) from a conversion failure; a change of either warns again.
+        const adapter = knowledgeAdapterDiagnostic(error);
+        const key = JSON.stringify([
+          diagnostic.stage,
+          diagnostic.code,
+          diagnostic.status,
+          adapter.adapterReason,
+          adapter.adapterStage,
+          adapter.adapterExitStatus,
+        ]);
+        const data = { ...diagnostic, ...adapter, consecutiveFailures };
         if (key === reported) log.debug('Knowledge conversion prewarming still unavailable', data);
         else {
           reported = key;

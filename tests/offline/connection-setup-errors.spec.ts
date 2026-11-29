@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
+import { expectMotionSettled } from '../support/motion-settled';
 
 for (const theme of ['light', 'dark'] as const) {
   test(`connection setup retains actionable errors and recovers: ${theme}`, async ({
@@ -111,6 +112,7 @@ for (const theme of ['light', 'dark'] as const) {
     await connect.focus();
     await expect(connect).toBeFocused();
     await connect.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+    await expectMotionSettled(connect);
     const box = await connect.boundingBox();
     expect(box!.height).toBeGreaterThanOrEqual(44);
     await page.screenshot({

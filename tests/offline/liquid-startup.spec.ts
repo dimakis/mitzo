@@ -2,6 +2,7 @@ import { test, expect, type Page, type Route } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
+import { expectTapTargetHeight } from '../support/motion-settled';
 const catalog = JSON.parse(readFileSync('content/quotes/catalog.json', 'utf8'));
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/liquid-startup.tsx')],
@@ -108,7 +109,7 @@ test('liquid startup: reduced motion, offline first launch and expired login', a
   const retry = page.getByRole('button', { name: 'Retry' });
   await retry.scrollIntoViewIfNeeded();
   await expect(retry).toBeInViewport();
-  expect((await retry.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(retry);
   await retry.click();
   await app.respond(401);
   await expect(page.getByRole('heading', { name: 'Sign in to Mitzo' })).toBeVisible();

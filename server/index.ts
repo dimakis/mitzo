@@ -310,6 +310,8 @@ if (process.env.MITZO_LOCAL_KNOWLEDGE_ENABLED === '1') {
   installHostKnowledgeStore(store);
 }
 const knowledgePrewarming = startKnowledgePrewarming(configuredOpenShellRuntime?.knowledgeStore, {
+  // The reporter adds bounded adapter fields so a persistent cause (such as a
+  // deleted builder) is distinguishable from a transient one.
   log,
 });
 const warmPoolHost = startWarmPoolHost(configuredOpenShellRuntime, {

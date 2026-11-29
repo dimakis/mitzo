@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { startKnowledgePrewarming } from '../knowledge-prewarming.js';
 import { KnowledgePublicationUnavailableError } from '../knowledge-publication-bridge.js';
+import { KnowledgeAdapterError } from '../knowledge-store-config.js';
 
 const fakeLog = () => ({ warn: vi.fn(), info: vi.fn(), debug: vi.fn() });
 afterEach(() => vi.useRealTimers());
@@ -99,6 +100,37 @@ it('reports the failing stage once per distinct failure, counts repeats quietly 
   expect(log.warn).toHaveBeenLastCalledWith(
     expect.any(String),
     expect.objectContaining({ status: 404, consecutiveFailures: 1 }),
+  );
+  await host.close();
+});
+it('reports adapter causes and warns again when the adapter cause changes', async () => {
+  vi.useFakeTimers();
+  const log = fakeLog();
+  const builderMissing = () => new KnowledgeAdapterError('builder_unavailable');
+  const prewarm = vi
+    .fn<(signal: AbortSignal) => Promise<void>>()
+    .mockRejectedValueOnce(builderMissing())
+    .mockRejectedValueOnce(builderMissing())
+    .mockRejectedValueOnce(
+      new KnowledgeAdapterError('conversion_failed', { stage: 'convert', exitStatus: 3 }),
+    );
+  const host = startKnowledgePrewarming({ prewarm }, { intervalMs: 100, log })!;
+  await vi.advanceTimersByTimeAsync(100);
+  expect(log.warn).toHaveBeenCalledExactlyOnceWith(
+    expect.any(String),
+    expect.objectContaining({ adapterReason: 'builder_unavailable', consecutiveFailures: 1 }),
+  );
+  expect(log.debug).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(log.warn).toHaveBeenCalledTimes(2);
+  expect(log.warn).toHaveBeenLastCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      adapterReason: 'conversion_failed',
+      adapterStage: 'convert',
+      adapterExitStatus: 3,
+      consecutiveFailures: 3,
+    }),
   );
   await host.close();
 });
