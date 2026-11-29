@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 const output = build({
   entryPoints: [resolve('tests/fixtures/agent-messages.tsx')],
@@ -57,7 +58,7 @@ for (const theme of ['dark', 'light'])
     const link = incoming.getByRole('link', { name: 'PR coordinator — native subagents first' });
     await link.focus();
     await expect(link).toBeFocused();
-    expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(link);
     const quote = page.locator('.chat-messages .chat-reply-link');
     await expect(quote).toContainText('You');
     await expect(quote.locator('time')).toBeVisible();

@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const bundled = build({
   entryPoints: [resolve('tests/fixtures/tool-results.tsx')],
@@ -56,6 +57,7 @@ for (const theme of ['dark', 'light'])
     );
     if (isMobile)
       for (const button of await result.getByRole('button').all()) {
+        await expectMotionSettled(button);
         const bounds = await button.boundingBox();
         if (bounds) expect(bounds.height).toBeGreaterThanOrEqual(44);
       }

@@ -8,6 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
   chmodSync,
+  readFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +17,39 @@ import { loadAccountProfiles } from '../account-profiles.js';
 import { workspaceRuntimeAuthorityPaths } from '../workspace-runtime-private-paths.js';
 
 beforeEach(resetOfflineUserEnvironment);
+
+it('updates a verified reconnect plan while preserving account and config identity', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-upgrade-')));
+  const store = new ClaudeAccountStore(join(root, 'accounts'));
+  try {
+    const first = store.reserve('operator', Date.now() + 60_000, {
+      requestId: crypto.randomUUID(),
+      label: 'Personal Claude',
+    });
+    store.connected(first, { email: 'person@example.test', planType: 'max' });
+    const config = store.config(first.accountId);
+    const history = join(config, 'history.jsonl');
+    writeFileSync(history, 'retained native history');
+    const reconnect = store.reserve('operator', Date.now() + 60_000, {
+      requestId: crypto.randomUUID(),
+      accountId: first.accountId,
+      label: 'Personal Claude',
+    });
+    expect(() =>
+      store.connected(reconnect, { email: 'other@example.test', planType: 'ultra' }),
+    ).toThrow('original Claude account');
+    expect(store.accounts()[0].planType).toBe('max');
+    store.connected(reconnect, { email: 'PERSON@example.test', planType: 'ultra' });
+    expect(store.accounts()).toEqual([
+      expect.objectContaining({ id: first.accountId, planType: 'ultra' }),
+    ]);
+    expect(store.config(first.accountId)).toBe(config);
+    expect(readFileSync(history, 'utf8')).toBe('retained native history');
+  } finally {
+    store.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it('keeps configured Vertex profiles available before the managed journal is initialized', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-empty-')));

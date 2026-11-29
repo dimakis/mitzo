@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/telos-worker-receipt.tsx')],
@@ -64,6 +65,7 @@ for (const theme of ['dark', 'light']) {
           };
         }),
       ).toEqual({ gap: '10px', padding: '13px', width: '30px', height: '36px', radius: '6px' });
+      await expectMotionSettled(link);
       const bounds = await link.boundingBox();
       expect(bounds!.height).toBeGreaterThanOrEqual(44);
       expect(

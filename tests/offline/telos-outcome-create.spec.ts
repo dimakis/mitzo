@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import type { createTelosSourceApprovalData } from '../../server/__tests__/fixtures/telos-source-approval-data';
+import { expectMotionSettled } from '../support/motion-settled';
 
 // Exercise supported HTTP origins without secure-context crypto.randomUUID.
 test.use({ baseURL: 'http://mitzo-ui.test' });
@@ -124,6 +125,7 @@ for (const theme of ['dark', 'light'])
         await expect(page.getByRole('checkbox').first()).not.toBeVisible();
         expect(saves).toEqual([]);
         expect(host.counts().canonicalCreates).toBe(0);
+        await expectMotionSettled(save);
         const bounds = await save.boundingBox();
         expect(bounds!.height).toBeGreaterThanOrEqual(44);
         expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844);
@@ -136,6 +138,7 @@ for (const theme of ['dark', 'light'])
           await expect(input).toBeFocused();
           await input.fill('Focus on mobile first and test recovery.');
           const send = page.getByRole('button', { name: 'Send changes' });
+          await expectMotionSettled(send);
           const sendBounds = await send.boundingBox();
           expect(sendBounds!.height).toBeGreaterThanOrEqual(44);
           expect(sendBounds!.y + sendBounds!.height).toBeLessThanOrEqual(844);

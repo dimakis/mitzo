@@ -3,9 +3,13 @@ import { z } from 'zod';
 import {
   CollaborationSettingsSchema,
   OrdinaryWorkspaceSettingsSchema,
+  TelosExistingChatAdoptionSchema,
   TelosOrdinaryWorkRoleSetupInputSchema,
+  TelosRepositoryChatSettingsSchema,
   TelosWorkRoleSetupRequestSchema,
   type OrdinaryWorkspaceSettings,
+  type TelosExistingChatAdoption,
+  type TelosRepositoryChatSettings,
   TelosWorkIdSchema,
   TelosWorkRoleContextSelectionSchema,
   TelosWorkRoleSetupInputSchema,
@@ -46,7 +50,9 @@ export function readTelosRoleIntent(params: URLSearchParams): TelosRoleRouteInte
 export interface TelosRoleSetupOptions {
   draftId: string | null;
   intent: TelosRoleRouteIntent | null;
-  settings: CollaborationSettings | OrdinaryWorkspaceSettings | null;
+  settings: RoleSettings | null;
+  /** Existing chat selected for this role. Its retained settings are `settings`. */
+  adoption?: TelosExistingChatAdoption | null;
   api: Pick<TelosWorkApiClient, 'roleContext' | 'setupRole' | 'read'> &
     Partial<
       Pick<
@@ -57,7 +63,8 @@ export interface TelosRoleSetupOptions {
         | 'setupReviewedOrdinaryRole'
       >
     >;
-  onBound?(conversationId: string): void;
+  /** `adopted` is passed (true) only when an existing chat was assigned. */
+  onBound?(conversationId: string, adopted?: true): void;
 }
 const displayFields = {
   presentation: TelosWorkRolePresentationSchema.optional(),
@@ -131,9 +138,20 @@ const LegacyStoredSchema = z.strictObject({
   receipt: TelosWorkCommandReceiptSchema.nullable(),
   rejections: z.array(RejectionSchema).default([]),
 });
-const RoleSettingsSchema = CollaborationSettingsSchema.or(OrdinaryWorkspaceSettingsSchema);
+const RoleSettingsSchema = z.union([
+  CollaborationSettingsSchema,
+  OrdinaryWorkspaceSettingsSchema,
+  TelosRepositoryChatSettingsSchema,
+]);
+type RoleSettings = CollaborationSettings | OrdinaryWorkspaceSettings | TelosRepositoryChatSettings;
 const ReviewV2Schema = z
-  .strictObject({ ...ReviewSchema.shape, settings: RoleSettingsSchema })
+  .strictObject({
+    ...ReviewSchema.shape,
+    settings: RoleSettingsSchema,
+    /** Reviewed existing chat; its current owner, when replacing one. */
+    adoption: TelosExistingChatAdoptionSchema.optional(),
+    replacedConversationId: TelosWorkIdSchema.optional(),
+  })
   .superRefine(validateReview);
 const RejectionV2Schema = z
   .strictObject({ ...RejectionSchema.shape, submission: TelosWorkRoleSetupRequestSchema })
@@ -152,7 +170,11 @@ const StoredV2Schema = z
       value.submission &&
       (!value.review ||
         !equal(value.submission.settings, value.review.settings) ||
-        !equal(value.submission.contextSelection, value.review.context))
+        !equal(value.submission.contextSelection, value.review.context) ||
+        !equal(
+          'adoption' in value.submission ? value.submission.adoption : undefined,
+          value.review.adoption,
+        ))
     )
       context.addIssue({
         code: 'custom',
@@ -180,12 +202,13 @@ const canonical = (value: unknown): unknown =>
       : value;
 const equal = (a: unknown, b: unknown) =>
   JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
-function sameSettings(
-  retained: CollaborationSettings | OrdinaryWorkspaceSettings,
-  supplied: CollaborationSettings | OrdinaryWorkspaceSettings | null,
-) {
+function sameSettings(retained: RoleSettings, supplied: RoleSettings | null) {
   const parsed = RoleSettingsSchema.safeParse(supplied);
   return parsed.success && equal(retained, parsed.data);
+}
+/** The reviewed existing chat (or none) must still be the selected one. */
+function sameAdoption(review: object, supplied: TelosExistingChatAdoption | null | undefined) {
+  return equal(('adoption' in review ? review.adoption : undefined) ?? null, supplied ?? null);
 }
 const key = (id: string) => `mitzo-telos-role-setup:${encodeURIComponent(id)}`;
 const rejectedMessage =
@@ -340,6 +363,13 @@ export function useTelosRoleSetup(options: TelosRoleSetupOptions) {
     try {
       const intent = IntentSchema.parse(structuredClone(selected.intent));
       const settings = RoleSettingsSchema.parse(structuredClone(selected.settings));
+      const adoption = selected.adoption
+        ? TelosExistingChatAdoptionSchema.parse(structuredClone(selected.adoption))
+        : undefined;
+      if (adoption && (intent.mode !== 'assign' || !('version' in settings)))
+        throw new Error(
+          'Existing-chat adoption assigns a lead or worker with its retained settings',
+        );
       const work = await selected.api.read(intent.itemId, abort.signal);
       if (!active(operation, draftId, selected.intent)) return;
       const reviewed = work.sources.filter((source) => source.selection.kind === 'selected');
@@ -399,6 +429,14 @@ export function useTelosRoleSetup(options: TelosRoleSetupOptions) {
           ...display,
           expectedAssignmentRevision: intent.mode === 'assign' ? (assignment?.revision ?? 0) : null,
           priorLinkIds: work.links.map((link) => link.linkId),
+          ...(adoption
+            ? {
+                adoption,
+                ...(assignment
+                  ? { replacedConversationId: assignment.conversation.conversationId }
+                  : {}),
+              }
+            : {}),
         },
         submission: null,
         receipt: null,
@@ -433,18 +471,35 @@ export function useTelosRoleSetup(options: TelosRoleSetupOptions) {
       if (
         retry ||
         !equal(saved.intent, selected.intent) ||
-        !sameSettings(saved.review!.settings, selected.settings)
+        !sameSettings(saved.review!.settings, selected.settings) ||
+        !sameAdoption(saved.review!, selected.adoption)
       )
         return;
+      const review = saved.review!;
+      const adoption = 'adoption' in review ? review.adoption : undefined;
       saved.submission = TelosWorkRoleSetupRequestSchema.parse({
-        ...('version' in saved.review!.settings ? { version: 2 } : {}),
+        ...('version' in review.settings ? { version: 2 } : {}),
         itemId: saved.intent.itemId,
         role: saved.intent.role,
         requestId: createBrowserId(),
-        expectedRevision: saved.review!.context.brief.revision,
-        expectedAssignmentRevision: saved.review!.expectedAssignmentRevision,
-        settings: saved.review!.settings,
-        contextSelection: saved.review!.context,
+        expectedRevision: review.context.brief.revision,
+        expectedAssignmentRevision: review.expectedAssignmentRevision,
+        settings: review.settings,
+        contextSelection: review.context,
+        // An existing chat is either the first owner or an explicit replacement.
+        ...(adoption
+          ? {
+              adoption,
+              ...('replacedConversationId' in review && review.replacedConversationId
+                ? {
+                    replacement: {
+                      conversationId: review.replacedConversationId,
+                      assignmentRevision: review.expectedAssignmentRevision,
+                    },
+                  }
+                : { createOnly: true }),
+            }
+          : {}),
       });
     }
     try {
@@ -495,7 +550,9 @@ export function useTelosRoleSetup(options: TelosRoleSetupOptions) {
       saved = { ...saved, receipt };
       persist(saved);
       update({ saved, pending: null, error: null, uncertain: false, storageError: false });
-      latest.current.onBound?.(conversationId);
+      // Adopted chats keep their own drafts; hosts must not move this one into them.
+      if (sameAdoption(saved.review!, null)) latest.current.onBound?.(conversationId);
+      else latest.current.onBound?.(conversationId, true);
     } catch (error) {
       if (!active(operation, draftId, selected.intent)) return;
       const recovery = TelosWorkRoleSetupRecoverySchema.safeParse(
@@ -595,8 +652,15 @@ export function useTelosRoleSetup(options: TelosRoleSetupOptions) {
       !visibleState.saved?.submission &&
       visibleState.saved?.review != null &&
       equal(visibleState.saved.intent, options.intent) &&
-      sameSettings(visibleState.saved.review.settings, options.settings),
+      sameSettings(visibleState.saved.review.settings, options.settings) &&
+      sameAdoption(visibleState.saved.review, options.adoption),
     boundConversationId,
+    /** The retained review assigns an existing chat rather than a new one. */
+    adopted: Boolean(
+      visibleState.saved?.review &&
+      'adoption' in visibleState.saved.review &&
+      visibleState.saved.review.adoption,
+    ),
     replacing:
       visibleState.saved?.intent.mode === 'assign' &&
       (visibleState.saved.review?.expectedAssignmentRevision ?? 0) > 0,
