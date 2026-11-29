@@ -31,12 +31,28 @@ Retry-After survives restart. Ordinary authenticated repository reads therefore
 perform a charged `/user` attestation followed by a charged endpoint read.
 
 Foreground/background requests share 20% headroom, half the available background
-allocation, a paced background burst of 16, 60 requests/120 points per minute,
-four global in-flight reservations and two per connection. The observer retains
-its independent 16-call/20-second refresh bound. The adapter charges each actual
-transport call rather than assuming a fixed refresh cost; additional external-CI
-reads consume that same bound. Missing/invalid metadata produces backoff, and
-Retry-After is retained independently of whether quota metadata is usable.
+allocation, a paced background burst of `GITHUB_READ_BACKGROUND_BURST` (32),
+60 requests/120 points per minute, four global in-flight reservations and two per
+connection. The observer retains its own per-refresh request cap. The adapter
+charges each actual transport call rather than assuming a fixed refresh cost;
+additional external-CI reads consume that same bound. Partial or invalid quota
+metadata produces backoff, and Retry-After is retained independently of whether
+quota metadata is usable.
+
+A successful response with no `x-ratelimit-*` headers at all is charged but is
+not a throttle signal. GitHub serves CI job logs by redirecting to blob storage,
+and `gh api --include` reports only that final response. Such a read neither
+defers the principal nor fails; it leaves quota freshness unchanged and releases
+its completed probe gate, so the next read may probe again (still one at a time).
+
+A refused reservation carries the earliest time it could be admitted when that
+is known: a free in-flight slot (rechecked every 250 ms), the end of a running
+probe, the one-minute window or a retained Retry-After. Interactive
+`GitHubRead`/TaskExecution reads and registration wait, abortably, for up to
+10 seconds when that time falls inside the bound, minting a new request ID per
+attempt. Longer delays, including the headroom floor, fail at once with
+`quota_delayed`. Background observation never waits; its scheduler retries on a
+later tick.
 
 ## Retention contract
 

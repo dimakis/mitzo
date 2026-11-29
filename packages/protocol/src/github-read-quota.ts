@@ -29,6 +29,14 @@ type Metadata = { limit: number; remaining: number; resetAt: number; retryAt?: n
  * multi-workflow refresh is not withdrawn after every hourly reset. Observers cap
  * a collection at this many requests. */
 export const GITHUB_READ_BACKGROUND_BURST = 32;
+/** In-flight slots are released by transport completion, not time. A waiting
+ * foreground caller rechecks after this interval. */
+export const GITHUB_QUOTA_SLOT_RETRY_MS = 250;
+/** `retryAt` is the earliest time the same request could be admitted, when known.
+ * Absent means the delay has no bounded wait (for example background pacing). */
+export type GitHubQuotaDelay = Error & { retryAt?: number };
+const quotaDelayed = (retryAt?: number): GitHubQuotaDelay =>
+  Object.assign(Error('quota_delayed'), retryAt === undefined ? {} : { retryAt });
 /** REST resource budget shared by authenticated principal, never by rotating
  * connection/token. Outstanding reservations survive restart and are not refunded.
  * GraphQL requires a separately qualified points owner and is not admitted here. */
@@ -194,26 +202,19 @@ export class GitHubReadQuota {
         points: number;
       };
       const active = this.active(r.connectionId, r.now);
-      if (
-        s.retryAt > r.now ||
-        window.requests >= 60 ||
-        window.points + r.cost > 120 ||
-        active.total >= 4 ||
-        active.connection >= 2
-      )
-        throw Error('quota_delayed');
+      if (s.retryAt > r.now) throw quotaDelayed(s.retryAt);
+      if (window.requests >= 60 || window.points + r.cost > 120)
+        throw quotaDelayed(this.windowOpensAt(r.principalId, r.now));
+      if (active.total >= 4 || active.connection >= 2)
+        throw quotaDelayed(r.now + GITHUB_QUOTA_SLOT_RETRY_MS);
       const fresh = s.resetAt > r.now && s.observedAt >= r.now - 60000;
       if (!fresh) {
-        if (
-          !r.probe ||
-          r.cost !== 1 ||
-          active.principal(r.principalId) ||
-          (s.probeAt !== null && r.now - s.probeAt < 60000)
-        )
-          throw Error('quota_delayed');
+        if (!r.probe || r.cost !== 1) throw quotaDelayed();
+        if (active.principal(r.principalId)) throw quotaDelayed(r.now + GITHUB_QUOTA_SLOT_RETRY_MS);
+        if (s.probeAt !== null && r.now - s.probeAt < 60000) throw quotaDelayed(s.probeAt + 60000);
         s.probeAt = r.now;
       } else {
-        if (s.remaining - r.cost < Math.ceil(s.limit * 0.2)) throw Error('quota_delayed');
+        if (s.remaining - r.cost < Math.ceil(s.limit * 0.2)) throw quotaDelayed(s.resetAt);
         const paced = Math.min(
           s.allocation,
           GITHUB_READ_BACKGROUND_BURST +
@@ -222,7 +223,7 @@ export class GitHubReadQuota {
                 Math.max(1, s.resetAt - s.epochStart),
             ),
         );
-        if (r.background && s.spent + r.cost > paced) throw Error('quota_delayed');
+        if (r.background && s.spent + r.cost > paced) throw quotaDelayed();
         if (r.background) s.spent += r.cost;
         s.remaining -= r.cost;
       }
@@ -233,6 +234,27 @@ export class GitHubReadQuota {
         .prepare('INSERT INTO github_read_reservations VALUES (?,?,?,?,?,?,?,0,0)')
         .run(r.requestId, r.principalId, r.connectionId, fingerprint, r.cost, r.now, expiresAt);
       return { id: r.requestId, expiresAt };
+    })();
+  }
+  /** The oldest reservation in the one-minute window leaves it first. */
+  private windowOpensAt(principalId: string, now: number) {
+    const { oldest } = this.db
+      .prepare('SELECT min(at) oldest FROM github_read_reservations WHERE principal_id=? AND at>?')
+      .get(principalId, now - 60000) as { oldest: number | null };
+    return (oldest ?? now) + 60001;
+  }
+  /** A successful response without REST quota headers (for example a log
+   * download GitHub redirects to blob storage) proves the credential is usable
+   * but carries no budget metadata. The charge stands and freshness is unchanged;
+   * only the completed probe's one-minute gate is released, so the next read may
+   * probe again. Probes stay exclusive per principal. */
+  releaseUnmeteredProbe(principalId: string) {
+    if (!/^github:[1-9][0-9]*$/.test(principalId)) throw Error('invalid_quota_request');
+    this.db.transaction(() => {
+      const s = this.inspect(principalId);
+      if (s.probeAt === null) return;
+      s.probeAt = null;
+      this.save(principalId, s);
     })();
   }
   private active(connectionId: string, now: number) {
@@ -302,9 +324,11 @@ export class GitHubReadQuota {
     return this.db.transaction(() => {
       this.capacity(requestId);
       const current = this.control();
-      if (current.probe_at !== null && now - current.probe_at < 60000) throw Error('quota_delayed');
+      if (current.probe_at !== null && now - current.probe_at < 60000)
+        throw quotaDelayed(current.probe_at + 60000);
       const active = this.active(connectionId, now);
-      if (active.total >= 4 || active.connection >= 2) throw Error('quota_delayed');
+      if (active.total >= 4 || active.connection >= 2)
+        throw quotaDelayed(now + GITHUB_QUOTA_SLOT_RETRY_MS);
       const expiresAt = now + 20000;
       this.db
         .prepare('INSERT INTO github_read_reservations VALUES (?,?,?,?,?,?,?,0,0)')

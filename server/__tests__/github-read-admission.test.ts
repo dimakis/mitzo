@@ -102,6 +102,77 @@ it('charges a response before a revoked authority or changed numeric account can
   ).rejects.toThrow('connection_unavailable');
   expect(q.inspect('github:43').charged).toBe(1);
 });
+it('charges redirected log downloads without quota headers and keeps later reads admissible', async () => {
+  const { q, a } = fixture();
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  await a.read('/user', request(), async () => response());
+  now += 61000; // metadata is stale, so each read becomes the principal's probe
+  const blob = vi.fn(async () => ({ status: 200, headers: {}, data: null }));
+  const logs = '/repos/o/r/actions/jobs/7/logs';
+  await a.read(logs, request('one', 'github:42'), blob);
+  await a.read(logs, request('one', 'github:42'), blob);
+  expect(blob).toHaveBeenCalledTimes(2);
+  expect(q.inspect('github:42')).toMatchObject({ charged: 3, retryAt: 0, probeAt: null });
+  // Partial or malformed metadata is still not trusted.
+  await expect(
+    a.read(logs, request('one', 'github:42'), async () => ({
+      status: 200,
+      headers: { 'x-ratelimit-remaining': '10' },
+      data: null,
+    })),
+  ).rejects.toThrow('quota_delayed');
+  expect(q.inspect('github:42').retryAt).toBeGreaterThan(now);
+});
+it('lets an interactive read wait for an in-flight slot while background reads fail fast', async () => {
+  const { q, a } = fixture();
+  await a.read('/user', request(), async () => response());
+  const release: (() => void)[] = [];
+  const held = () =>
+    new Promise<GitHubReadResponse>((resolve) => release.push(() => resolve(response())));
+  const first = a.read('/repos/o/r', request('one', 'github:42'), held);
+  const second = a.read('/repos/o/r', request('one', 'github:42'), held);
+  await expect(
+    a.read('/repos/o/r', { ...request('one', 'github:42'), background: true }, async () =>
+      response(),
+    ),
+  ).rejects.toThrow('quota_delayed');
+  const third = vi.fn(async () => response());
+  const waiting = a.read('/repos/o/r', request('one', 'github:42'), third);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(third).not.toHaveBeenCalled();
+  release.shift()!();
+  await first;
+  await waiting;
+  expect(third).toHaveBeenCalledTimes(1);
+  release.shift()!();
+  await second;
+  expect(q.inspect('github:42').charged).toBe(4);
+});
+it('stops waiting for admission when the caller aborts', async () => {
+  const { a } = fixture();
+  await a.read('/user', request(), async () => response());
+  let release!: () => void;
+  const held = a.read(
+    '/repos/o/r',
+    request('one', 'github:42'),
+    () => new Promise<GitHubReadResponse>((resolve) => (release = () => resolve(response()))),
+  );
+  const other = a.read(
+    '/repos/o/r',
+    request('one', 'github:42'),
+    () => new Promise<GitHubReadResponse>(() => undefined),
+  );
+  const c = new AbortController();
+  const waiting = a.read('/repos/o/r', { ...request('one', 'github:42'), signal: c.signal }, () =>
+    Promise.resolve(response()),
+  );
+  c.abort(Error('caller stopped'));
+  await expect(waiting).rejects.toThrow('caller stopped');
+  release();
+  await held;
+  void other;
+});
 it('retains failed bootstrap debt until a subsequent authenticated identity is known', async () => {
   const { q, a } = fixture();
   let now = Date.now();
