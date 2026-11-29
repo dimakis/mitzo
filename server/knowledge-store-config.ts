@@ -50,6 +50,63 @@ const MgmtConfig = z.object({
   builderCommit: commit,
   portablePolicy: z.boolean().default(false),
 });
+/** Bounded adapter failure categories. Adapter output, paths and credentials stay private. */
+export type KnowledgeAdapterFailureReason = 'builder_unavailable' | 'conversion_failed';
+export class KnowledgeAdapterError extends Error {
+  constructor(
+    readonly reason: KnowledgeAdapterFailureReason,
+    readonly failure: { stage?: string; exitStatus?: number } = {},
+  ) {
+    super(
+      reason === 'builder_unavailable'
+        ? 'Pinned knowledge builder commit is unavailable; restore the builder repository'
+        : 'Knowledge bundle conversion failed; inspect adapter status',
+    );
+    this.name = 'KnowledgeAdapterError';
+  }
+}
+
+// MGMT's PublicationFailure message is fixed and refreshed on every blocked run;
+// its stored lastFailure can be stale and other lastError text may carry paths.
+const publicationFailure =
+  /^publication failed: stage=([a-z][a-z-]{0,31}) exit_status=(-?[0-9]{1,3})$/;
+function adapterPublicationFailure(error: unknown): { stage?: string; exitStatus?: number } {
+  const stdout = (error as { stdout?: unknown } | undefined)?.stdout;
+  if (typeof stdout !== 'string') return {};
+  let state: unknown;
+  try {
+    state = JSON.parse(stdout.trim().split('\n').at(-1) ?? '');
+  } catch {
+    // Optional detail: a crashed adapter prints no state, so keep the bounded reason only.
+    return {};
+  }
+  const match =
+    state && typeof state === 'object'
+      ? publicationFailure.exec(String((state as { lastError?: unknown }).lastError))
+      : null;
+  return match ? { stage: match[1], exitStatus: Number(match[2]) } : {};
+}
+
+/** Log fields for an adapter failure anywhere in a wrapped admission error's causes. */
+export function knowledgeAdapterDiagnostic(error: unknown): {
+  adapterReason?: KnowledgeAdapterFailureReason;
+  adapterStage?: string;
+  adapterExitStatus?: number;
+} {
+  for (let depth = 0; depth < 16 && error instanceof Error; depth++) {
+    if (error instanceof KnowledgeAdapterError)
+      return {
+        adapterReason: error.reason,
+        ...(error.failure.stage === undefined ? {} : { adapterStage: error.failure.stage }),
+        ...(error.failure.exitStatus === undefined
+          ? {}
+          : { adapterExitStatus: error.failure.exitStatus }),
+      };
+    error = error.cause;
+  }
+  return {};
+}
+
 export interface KnowledgeStore {
   id: string;
   reconcile(signal: AbortSignal): Promise<KnowledgeBundleSelection>;
@@ -155,6 +212,27 @@ export function mgmtKnowledgeAdapter(
       signal,
     );
     if (cached) return cached;
+    // The MGMT seed builder runs this exact probe before converting. Its host
+    // directory lives outside adapter state, so report its loss specifically
+    // instead of as an anonymous conversion failure.
+    try {
+      await execute(
+        'git',
+        [
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-C',
+          adapter.mitzoRepo,
+          'cat-file',
+          '-e',
+          `${adapter.builderCommit}^{commit}`,
+        ],
+        { env, signal, timeout: 30000, maxBuffer: 1024 * 1024 },
+      );
+    } catch {
+      signal.throwIfAborted();
+      throw new KnowledgeAdapterError('builder_unavailable');
+    }
     let output: {
       status?: string;
       publishedCommit?: string;
@@ -176,9 +254,9 @@ export function mgmtKnowledgeAdapter(
         { cwd: config.release, env, signal, timeout: 1100000, maxBuffer: 1024 * 1024 },
       );
       output = JSON.parse(result.stdout);
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
-      throw new Error('Knowledge bundle conversion failed; inspect adapter status');
+      throw new KnowledgeAdapterError('conversion_failed', adapterPublicationFailure(error));
     }
     if (
       output.status !== 'current' ||

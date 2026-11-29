@@ -4,6 +4,7 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { offlineRoleReview } from '../support/telos-role-presentation';
 import type { TelosOrdinaryWorkRoleSetupInput as TelosWorkRoleSetupInput } from '../../packages/protocol/src/telos-ordinary-work';
+import { expectTapTargetHeight } from '../support/motion-settled';
 
 // Actual client, hook, setup component and ChatInput; all traffic intercepted.
 const compiled = build({
@@ -214,7 +215,7 @@ for (const theme of ['dark', 'light'])
     await review.scrollIntoViewIfNeeded();
     await review.focus();
     await expect(review).toBeFocused();
-    expect((await review.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(review);
     await page.screenshot({ path: info.outputPath(`role-ordinary-recovery-${theme}.png`) });
     await review.press('Enter');
     await expect(confirm).toBeEnabled();

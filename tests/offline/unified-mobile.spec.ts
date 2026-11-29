@@ -1,5 +1,5 @@
 import { reviewQueuedDrafts, closeComposerStatus } from '../support/composer-status';
-import { expectMotionSettled } from '../support/motion-settled';
+import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 import { createTelosWorkFixtures } from '../../frontend/src/test-utils/telos-work-fixtures';
 import { readChatStorage } from '../support/persisted-chat-storage';
 import {
@@ -534,8 +534,7 @@ test('composer: commands use a quiet icon with discoverable labels', async ({ pa
   await page.getByRole('button', { name: 'More composer actions', exact: true }).click();
   await draft.fill('Keep this draft while browsing commands');
   await expect(commands.locator('.chat-input-command-label')).toBeVisible();
-  // WebKit can report 43.99997px for a 44px control during menu motion.
-  expect(Math.round((await commands.boundingBox())!.height)).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(commands);
   await commands.click();
   await expect(draft).toHaveValue('Keep this draft while browsing commands');
   await page.keyboard.press('Escape');
@@ -1068,11 +1067,11 @@ test('Today details and nickname controls inherit appearance and remain usable w
       await expect(
         control.locator(`svg[data-icon="${direction}"][aria-hidden="true"]`),
       ).toBeVisible();
-      expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(control);
     }
     const close = pinPopup.getByRole('button', { name: 'Close', exact: true });
     await expect(close.locator('svg[data-icon="close"][aria-hidden="true"]')).toBeVisible();
-    expect((await close.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(close);
     await page.screenshot({
       path: testInfo.outputPath(`pins-${variant.theme}-${variant.font}-${variant.accent}.png`),
       animations: 'disabled',
@@ -1411,6 +1410,7 @@ test('desktop Work keeps legacy collection actions visible with one compact head
     await expect(page.getByRole('heading', { name: 'Work', exact: true })).toBeVisible();
     expect((await heading.boundingBox())!.height).toBeLessThanOrEqual(80);
     for (const button of await heading.getByRole('button').all()) {
+      await expectMotionSettled(button);
       const box = (await button.boundingBox())!;
       expect(box.height).toBeGreaterThanOrEqual(44);
       expect(box.x).toBeGreaterThanOrEqual(0);
@@ -1448,6 +1448,7 @@ test('desktop Work starts an unsent planning draft from the canonical collection
     expect(headerBox.x).toBeGreaterThanOrEqual(0);
     expect(headerBox.x + headerBox.width).toBeLessThanOrEqual(width);
     for (const button of await heading.getByRole('button').all()) {
+      await expectMotionSettled(button);
       const box = (await button.boundingBox())!;
       expect(box.height).toBeGreaterThanOrEqual(44);
       expect(box.x).toBeGreaterThanOrEqual(0);
@@ -2016,7 +2017,7 @@ test('combined conversation uses the approved Agents header and ordinary compose
       expect(await draft.evaluate((el) => getComputedStyle(el).fontFamily)).toContain('Georgia');
       const queue = page.getByRole('button', { name: 'Queue for approval', exact: true });
       await expect(queue).toBeInViewport();
-      if (isMobile) expect((await queue.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      if (isMobile) await expectTapTargetHeight(queue);
       expect(
         await page
           .locator('.symposium-perspective-panel')
@@ -2640,7 +2641,7 @@ test('reviewed launches let users dismiss Agent settings and reach Send at a sho
   await expect(status).toContainText('Saved outgoing messages are unavailable');
   const dialogRetry = status.getByRole('button', { name: 'Retry', exact: true });
   await expectMotionSettled(dialogRetry);
-  expect((await dialogRetry.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(dialogRetry);
   for (const theme of ['light', 'dark']) {
     await page.evaluate((theme) => {
       document.documentElement.dataset.theme = theme;
@@ -2926,8 +2927,7 @@ test('failed briefing registration survives a completed turn and reload without 
         ? readBounds.x - labelBounds.x - labelBounds.width
         : readBounds.y - labelBounds.y - labelBounds.height;
     expect(rowGap).toBeGreaterThanOrEqual(layout.gap);
-    for (const control of [read, change])
-      expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    for (const control of [read, change]) await expectTapTargetHeight(control);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
       page.viewportSize()!.width,
     );
@@ -2964,7 +2964,7 @@ test('failed briefing registration survives a completed turn and reload without 
   });
   expect(geometry.left).toBeGreaterThanOrEqual(geometry.gutter);
   expect(geometry.right).toBeGreaterThanOrEqual(geometry.gutter);
-  expect((await retry.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(retry);
   for (const appearance of [
     { theme: 'dark', accent: 'lavender', font: 'system' },
     { theme: 'light', accent: 'teal', font: 'georgia' },
@@ -3136,7 +3136,7 @@ test('saved chat identity failures lock model controls until an explicit success
       await expect(
         page.getByRole('button', { name: 'Change account or model', exact: true }),
       ).toHaveCount(0);
-      expect((await retry.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(retry);
       const alert = page.getByRole('alert').filter({ has: retry });
       const alignment = await alert.evaluate((element) => {
         const bounds = element.getBoundingClientRect();
@@ -3331,7 +3331,7 @@ test('profile draft cards appear in conversation and save without opening Worksp
       const save = panel.getByRole('button', { name: 'Save reusable profile' });
       await save.scrollIntoViewIfNeeded();
       await expect(save).toBeEnabled();
-      expect((await save.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expectTapTargetHeight(save);
       await save.focus();
       await expect(save).toBeFocused();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
@@ -3452,6 +3452,7 @@ for (const appearance of [
       animations: 'disabled',
     });
     if (testInfo.project.name.startsWith('mobile')) {
+      await expectMotionSettled(spawning);
       const size = await spawning.boundingBox();
       expect(size?.height).toBeGreaterThanOrEqual(44);
       expect(size?.width).toBeGreaterThanOrEqual(44);
@@ -3543,6 +3544,7 @@ test('daily quote setting preserves saved truth and suppresses delivery until en
     await page.evaluate(() => {
       document.documentElement.style.fontSize = '18px';
     });
+    await expectMotionSettled(toggle.locator('xpath=ancestor::label[1]'));
     const geometry = await toggle.evaluate((element) => {
       const label = element.closest('label')!;
       const sample = document.createElement('span');
@@ -3576,7 +3578,7 @@ test('daily quote setting preserves saved truth and suppresses delivery until en
   await expect(toggle).not.toBeChecked();
   await expect(toggle).toBeDisabled();
   const review = page.getByRole('button', { name: 'Review current setting', exact: true });
-  expect((await review.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(review);
   await review.click();
   await expect(toggle).toBeEnabled();
   expect(writes).toHaveLength(1);
@@ -3749,7 +3751,7 @@ for (const appearance of [
       return Math.abs(user.getBoundingClientRect().right - contentRight);
     });
     expect(alignment).toBeLessThan(2);
-    expect((await toggle.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(toggle);
     await page.screenshot({
       path: testInfo.outputPath(`activity-collapsed-${appearance.theme}.png`),
       animations: 'disabled',
@@ -4374,7 +4376,7 @@ test('rejected idle ordinary Send keeps attachments and an explicit retry withou
   // Measure the real 44px target after its disclosure/popover entrance, not
   // WebKit's intermediate compositor geometry. Keep the exact accessibility floor.
   await expectMotionSettled(retry);
-  expect((await retry.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await expectTapTargetHeight(retry);
   for (const theme of ['dark', 'light']) {
     await page.evaluate((theme) => {
       document.documentElement.dataset.theme = theme;

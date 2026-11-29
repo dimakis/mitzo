@@ -2,6 +2,7 @@ import { expect, test, type Locator } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
+import { expectMotionSettled } from '../support/motion-settled';
 
 const report =
   '{"kind":"worker-working-file","path":"/private/var/folders/y6/3pqs6vkj5wv1qkm5v1cq2n0r0000gn/T/mitzo-ordinary-native-5Ei8um/tasks/ordinary-b59f0cb9-245b-45bd-b766-c2010a341476/recording-review-report.md","sha256":"c441b505b586215cea00efb1ba5904d02229283d3c954ad65874a8077c7df287","sessionId":"05d53de8-4f5f-887f-9af4-46fceec8816d","taskId":"26c80140-7947-4a9b-beef-0bea07c755d1"}';
@@ -206,6 +207,7 @@ for (const profile of profiles)
         child.getByRole('button', { name: 'Status: active', exact: true }),
       ).toBeVisible();
       const link = row.getByRole('link', { name: 'worker-chat', exact: true });
+      await expectMotionSettled(link);
       const linkRect = await link.boundingBox();
       expect(linkRect!.width).toBeGreaterThanOrEqual(44);
       expect(linkRect!.height).toBeGreaterThanOrEqual(44);
