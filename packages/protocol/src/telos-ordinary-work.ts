@@ -20,6 +20,7 @@ export const TelosExistingChatAdoptionSchema = z.strictObject({
   expectedEpoch: z.number().int().nonnegative().safe(),
   custodyHash: z.string().regex(/^[a-f0-9]{64}$/),
 });
+export type TelosExistingChatAdoption = z.infer<typeof TelosExistingChatAdoptionSchema>;
 /** Reviewed latest admitted settings of an adopted repository-backed Claude chat.
  * Adoption-only: no allocation, preparation or command is derived from it. */
 export const TelosRepositoryChatSettingsSchema = z.strictObject({
@@ -29,6 +30,38 @@ export const TelosRepositoryChatSettingsSchema = z.strictObject({
   workspace: z.strictObject({ kind: z.literal('repository'), workspaceId: z.uuid() }),
 });
 export type TelosRepositoryChatSettings = z.infer<typeof TelosRepositoryChatSettingsSchema>;
+/** Why an operator's existing chat cannot own Telos work right now. */
+export const TelosAdoptionCandidateReasonSchema = z.enum([
+  'existing_chat_openshell',
+  'existing_chat_foreign_operator',
+  'existing_chat_busy',
+  'existing_chat_incompatible',
+  'existing_chat_has_role',
+]);
+/** Read-only listing row for the operator's existing-chat picker. Eligibility is
+ * advisory: the reviewed setup owner rechecks custody, idleness and availability
+ * under its adoption hold before any assignment. */
+export const TelosAdoptionCandidateSchema = z.strictObject({
+  conversationId: TelosWorkIdSchema,
+  title: z.string().max(1000),
+  updatedAt: z.number().int().nonnegative().safe(),
+  engine: z.enum(['codex', 'claude']).nullable(),
+  accountLabel: z.string().max(200).nullable(),
+  model: z.string().max(200).nullable(),
+  location: z.enum(['local', 'openshell']).nullable(),
+  reason: TelosAdoptionCandidateReasonSchema.optional(),
+  message: z.string().max(500).optional(),
+  adoption: TelosExistingChatAdoptionSchema.optional(),
+  settings: z
+    .union([OrdinaryWorkspaceSettingsSchema, TelosRepositoryChatSettingsSchema])
+    .optional(),
+});
+export type TelosAdoptionCandidate = z.infer<typeof TelosAdoptionCandidateSchema>;
+export const TelosAdoptionCandidatesSchema = z.strictObject({
+  candidates: z.array(TelosAdoptionCandidateSchema).max(100),
+  truncated: z.boolean(),
+});
+export type TelosAdoptionCandidates = z.infer<typeof TelosAdoptionCandidatesSchema>;
 /** Exact former responsibility, bound to the operator's immutable review. */
 export const TelosOwnerReplacementSchema = z.strictObject({
   conversationId: TelosWorkIdSchema,

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { useEffect, useRef } from 'react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
@@ -724,6 +724,87 @@ vi.mock('../../hooks/useTelosRoleSetup', async (importOriginal) => {
   };
 });
 for (const Page of [ChatView, DesktopChatView]) {
+  it(`${Page.name} approves an existing chat for a role with the hidden composer's draft still flushable`, async () => {
+    roleDraftFence.setup.mockReset().mockResolvedValue(undefined);
+    HTMLDialogElement.prototype.showModal = function () {
+      this.setAttribute('open', '');
+    };
+    HTMLDialogElement.prototype.close = function () {
+      this.removeAttribute('open');
+    };
+    const workspaceId = '22222222-2222-4222-8222-222222222222';
+    vi.mocked(apiFetch).mockImplementation(
+      async (url) =>
+        new Response(
+          url === '/api/telos/work/adoption-candidates'
+            ? JSON.stringify({
+                candidates: [
+                  {
+                    conversationId: 'existing-claude-chat',
+                    title: 'Deploy 2 planning',
+                    updatedAt: 1,
+                    engine: 'claude',
+                    accountLabel: 'Personal Claude',
+                    model: 'opus',
+                    location: 'local',
+                    adoption: {
+                      conversationId: 'existing-claude-chat',
+                      workspaceId,
+                      workspaceKind: 'repository',
+                      expectedEpoch: 0,
+                      custodyHash: 'c'.repeat(64),
+                    },
+                    settings: {
+                      version: 2,
+                      binding: {
+                        version: 2,
+                        account: {
+                          accountId: 'claude-personal',
+                          provider: 'anthropic-claude',
+                          profileRevision: 'claude-profile-v1',
+                        },
+                        harness: { implementation: 'claude-sdk' },
+                        execution: { location: 'local', targetId: 'mac', targetRevision: 'r1' },
+                      },
+                      selection: {
+                        version: 1,
+                        agent: { profileId: 'agent', revision: 1 },
+                        context: { source: 'none', revision: null },
+                        permission: { mode: 'agent', revision: 0 },
+                        model: 'opus',
+                        thinking: null,
+                      },
+                      workspace: { kind: 'repository', workspaceId },
+                    },
+                  },
+                ],
+                truncated: false,
+              })
+            : url === '/api/session-launch/defaults'
+              ? '{"revision":0,"configuration":null}'
+              : '[]',
+        ),
+    );
+    const draft = createChatDraft();
+    draft.settings.selection = { accountId: 'work', model: 'luna', reasoningEffort: 'low' };
+    draft.settings.search = 'telosRoleItem=item&telosRole=lead&telosRoleMode=assign';
+    localStorage.setItem(`mitzo-chat-draft:${draft.id}`, JSON.stringify(draft));
+    mount(Page, `/chat?draft=${draft.id}&${draft.settings.search}`);
+    fireEvent.click(screen.getByRole('radio', { name: 'Existing chat' }));
+    // The composer is hidden, not unmounted: its draft control stays live.
+    await waitFor(() =>
+      expect(screen.getByLabelText('Message Mitzo').closest('[hidden]')).not.toBeNull(),
+    );
+    fireEvent.click(await screen.findByRole('radio', { name: /Deploy 2 planning/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Review & assign lead' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Assign existing chat as lead' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Approve & assign lead' }));
+    await waitFor(() => expect(roleDraftFence.setup).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(screen.getByTestId('location').textContent).toBe('/chat/confirmed-role-chat'),
+    );
+    expect(screen.queryByText(/Could not preserve this draft/)).toBeNull();
+  });
   it(`${Page.name} releases the old role URL owner before a post-binding draft write`, async () => {
     roleDraftFence.setup.mockReset().mockResolvedValue(undefined);
     const draft = createChatDraft();

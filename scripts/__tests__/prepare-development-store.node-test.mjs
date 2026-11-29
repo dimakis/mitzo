@@ -11,11 +11,12 @@ import {
   rm,
   writeFile,
   symlink,
+  utimes,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative, resolve } from 'node:path';
-import { prepareDevelopment } from '../prepare-development.mjs';
-import { publishDependencySet } from '../lib/dependency-store.mjs';
+import { basename, join, relative, resolve } from 'node:path';
+import { describeDependencyStore, prepareDevelopment } from '../prepare-development.mjs';
+import { publishDependencySet, publishSharedCache } from '../lib/dependency-store.mjs';
 
 const roots = [];
 afterEach(async () => {
@@ -46,6 +47,7 @@ async function fixture() {
   }
   await source(cwd);
   const calls = [];
+  const seen = [];
   let offline = false;
   let brokenProbe = false;
   async function run(command, args, options) {
@@ -61,6 +63,15 @@ async function fixture() {
       await writeFile(join(toolchain, 'package-lock.json'), '{}');
     }
     if (args[0] === 'ci') {
+      const cache = options.env.npm_config_cache;
+      const headers = join(options.env.npm_config_devdir, 'include/node.h');
+      seen.push({
+        cachedTarball: await readFile(join(cache, 'tarball'), 'utf8').catch(() => null),
+        headers: await readFile(headers, 'utf8').catch(() => null),
+      });
+      await writeFile(join(cache, 'tarball'), 'downloaded');
+      await mkdir(join(options.env.npm_config_devdir, 'include'), { recursive: true });
+      await writeFile(headers, 'node-headers');
       await mkdir(join(options.cwd, 'node_modules'), { recursive: true });
       await writeFile(join(options.cwd, 'node_modules/.package-lock.json'), 'verified-tree');
       brokenProbe = false;
@@ -95,6 +106,7 @@ async function fixture() {
     store,
     source,
     calls,
+    seen,
     options,
     goOffline: () => {
       offline = true;
@@ -154,6 +166,93 @@ it('a verified host miss becomes an offline hit in a fresh task, including its t
   assert.ok(
     JSON.parse(await readFile(join(target, '.mitzo-devtools/readiness.json'), 'utf8'))
       .installationIdentity,
+  );
+});
+
+it('refreshes the live-use receipt while a task keeps its store dependencies', async () => {
+  const f = await fixture();
+  const first = await prepareDevelopment(f.options);
+  await publishDependencySet({
+    store: f.store,
+    cwd: f.cwd,
+    runtime: { platform: first.platform, arch: first.arch, abi: first.abi },
+    toolchain: relative(f.cwd, resolve(first.toolchainPath, '../..')),
+    verify: () => prepareDevelopment({ ...f.options, install: false }),
+  });
+  const target = join(f.root, 'session');
+  await f.source(target);
+  assert.equal(
+    (await prepareDevelopment({ ...f.options, cwd: target })).dependencyStore.status,
+    'hit',
+  );
+  const receipt = join(target, '.mitzo-devtools/dependency-store-use.json');
+  const old = new Date(Date.now() - 20 * 86400_000);
+  await utimes(receipt, old, old);
+  const again = await prepareDevelopment({ ...f.options, cwd: target });
+  assert.equal(again.reused, true);
+  assert.ok((await lstat(receipt)).mtimeMs > old.getTime() + 86400_000);
+  // A private reinstall no longer uses the entry, so it stops claiming retention.
+  f.breakProbe();
+  const reinstalled = await prepareDevelopment({ ...f.options, cwd: target });
+  assert.equal(reinstalled.dependencyStore.status, 'rejected');
+  await assert.rejects(lstat(receipt), { code: 'ENOENT' });
+});
+
+it('a lockfile miss clones the host toolchain, node-gyp headers and npm cache privately', async () => {
+  const f = await fixture();
+  const host = await prepareDevelopment({ ...f.options, dependencyStore: false });
+  const toolchain = resolve(host.toolchainPath, '../..');
+  const keys = {
+    toolchains: '9'.repeat(64),
+    'node-gyp': basename(host.environment.nodeGyp),
+    'npm-cache': host.installationIdentity,
+  };
+  const sources = {
+    toolchains: toolchain,
+    'node-gyp': host.environment.nodeGyp,
+    'npm-cache': host.environment.cache,
+  };
+  for (const kind of Object.keys(keys))
+    await publishSharedCache({
+      store: f.store,
+      kind,
+      key: keys[kind],
+      // The host keys toolchains by resolved versions; tasks select by spec.
+      selector: kind === 'toolchains' ? basename(toolchain) : undefined,
+      source: sources[kind],
+    });
+  // No dependency entry was published: this task's lockfile is new.
+  const target = join(f.root, 'session');
+  await f.source(target);
+  f.calls.length = 0;
+  f.seen.length = 0;
+  const result = await prepareDevelopment({ ...f.options, cwd: target });
+  assert.equal(result.dependencyStore.status, 'miss');
+  assert.deepEqual(result.sharedCaches, {
+    toolchains: 'hit',
+    'node-gyp': 'hit',
+    'npm-cache': 'hit',
+  });
+  assert.ok(!f.calls.some(({ args }) => args[0] === 'install'), 'toolchain was downloaded');
+  // Browsers are reported, never silently assumed (no shared copy here).
+  assert.ok(['not_seeded', 'unavailable', 'configured'].includes(result.browsers.status));
+  assert.deepEqual(f.seen, [{ cachedTarball: 'downloaded', headers: 'node-headers' }]);
+  // The task wrote its private clones; the host copies are unchanged.
+  const stored = join(f.store, 'shared/npm-cache', keys['npm-cache'], 'payload/tarball');
+  assert.equal(await readFile(stored, 'utf8'), 'downloaded');
+  await writeFile(join(result.environment.cache, 'tarball'), 'session-only');
+  assert.equal(await readFile(stored, 'utf8'), 'downloaded');
+});
+
+it('describes a store miss or refusal visibly, and stays quiet on a hit', () => {
+  assert.equal(describeDependencyStore({ status: 'hit', key: 'k' }), null);
+  assert.match(
+    describeDependencyStore({ status: 'unavailable', reason: 'host_store_not_visible' }),
+    /^Dependency store unavailable \(host_store_not_visible\): .*OpenShell/,
+  );
+  assert.match(
+    describeDependencyStore({ status: 'miss', reason: 'store_not_seeded' }),
+    /^Dependency store miss \(store_not_seeded\): /,
   );
 });
 
