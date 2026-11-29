@@ -513,7 +513,7 @@ export function ConnectionsView({ mode = 'add', connectionId }: ConnectionsViewP
                 <article className="access-row">
                   <div className="access-row-copy">
                     <h3>Claude</h3>
-                    <p>Use a personal Claude Pro or Max subscription on Local Mac.</p>
+                    <p>Use a personal Claude Pro, Max or Ultra subscription on Local Mac.</p>
                   </div>
                   <Link className="access-row-action" to="/connections?manage=claude">
                     Choose Claude

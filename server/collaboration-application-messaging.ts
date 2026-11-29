@@ -143,7 +143,7 @@ export class ApplicationCollaborationMessaging {
     signal: AbortSignal,
   ) {
     this.current(auth, signal);
-    const view = this.store.collaborationConversation.view(group);
+    const view = this.store.collaborationConversation.state(group);
     const result = (reason: string | null) => ({
       collaborationId: group,
       sessionId,
@@ -213,7 +213,7 @@ export class ApplicationCollaborationMessaging {
           : {}),
       });
       context.assertCurrent();
-      const current = this.store.collaborationConversation.view(group);
+      const current = this.store.collaborationConversation.state(group);
       if (
         current.membershipRevision !== view.membershipRevision ||
         current.policySequence !== view.policySequence ||
@@ -288,7 +288,7 @@ export class ApplicationCollaborationMessaging {
     const input = CollaborationAgentStopInputSchema.parse(raw);
     const current = () => {
       this.current(auth);
-      const view = this.store.collaborationConversation.view(group);
+      const view = this.store.collaborationConversation.state(group);
       if (
         // A later unrelated join does not replace this exact command or its
         // retained Stop identity. Recheck current membership and native custody;
@@ -459,7 +459,7 @@ export class ApplicationCollaborationMessaging {
       this.reconcile(auth, group);
       return this.store.collaborationConversation.getMessage(group, retained.messageId)!;
     }
-    const view = this.store.collaborationConversation.view(group);
+    const view = this.store.collaborationConversation.state(group);
     const responders =
       input.responders.kind === 'all'
         ? view.participantSessionIds
@@ -496,7 +496,7 @@ export class ApplicationCollaborationMessaging {
       group,
       settings,
       responders,
-      this.store.collaborationConversation.view(group).cursor,
+      this.store.collaborationConversation.state(group).cursor,
       signal,
       input.snapshot ? { reference: input.snapshot, sessionIds: readers } : undefined,
     );
@@ -517,7 +517,7 @@ export class ApplicationCollaborationMessaging {
       const membership = this.store.getSessionCollaboration(group);
       if (
         membership?.revision !== view.membershipRevision ||
-        this.store.collaborationConversation.view(group).policySequence !== view.policySequence
+        this.store.collaborationConversation.state(group).policySequence !== view.policySequence
       )
         throw new CollaborationContractError('conflict');
       for (const [sessionId, selected] of settings) {
@@ -545,7 +545,7 @@ export class ApplicationCollaborationMessaging {
     }
     // Renew the pending discussion after compilation awaits, before any message
     // or command mutation. Refuse an overfull packet without retaining a send.
-    const pending = this.store.collaborationConversation.view(group);
+    const pending = this.store.collaborationConversation.state(group);
     const reply = this.store.collaborationConversation.resolveMessageReply(
       group,
       input.replyToMessageId,
@@ -909,7 +909,7 @@ export class ApplicationCollaborationMessaging {
    * No private reasoning/tools/provider payload, inference or durable reply write. */
   progress(auth: AuthSession, group: string): CollaborationProgress {
     this.current(auth);
-    const view = this.store.collaborationConversation.view(group);
+    const view = this.store.collaborationConversation.state(group);
     const replies = new OrdinaryCollaborationReplies(this.store);
     const result: CollaborationProgress = {
       collaborationId: group,
@@ -1025,7 +1025,7 @@ export class ApplicationCollaborationMessaging {
       if (page.length < 50) break;
     }
     this.current(auth);
-    const currentView = this.store.collaborationConversation.view(group);
+    const currentView = this.store.collaborationConversation.state(group);
     if (currentView.membershipRevision !== view.membershipRevision)
       throw new CollaborationContractError('conflict');
     for (const renew of renewals) renew();
@@ -1039,7 +1039,7 @@ export class ApplicationCollaborationMessaging {
   reconcile(auth: AuthSession, group: string) {
     this.current(auth);
     const replies = new OrdinaryCollaborationReplies(this.store);
-    const view = this.store.collaborationConversation.view(group);
+    const view = this.store.collaborationConversation.state(group);
     let after = 0;
     for (;;) {
       const page = this.store.collaborationConversation.messagesForReplyReconciliation(

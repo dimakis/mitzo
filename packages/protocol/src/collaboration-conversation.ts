@@ -672,6 +672,17 @@ export type CollaborationSnapshot = z.infer<typeof CollaborationSnapshotSchema>;
 export type CollaborationJoin = z.infer<typeof CollaborationJoinSchema>;
 export type CollaborationEvent = z.infer<typeof CollaborationEventSchema>;
 export type CollaborationView = z.infer<typeof CollaborationViewSchema>;
+/** Host-internal guard read: the view's membership, policy and cursor only. */
+export const CollaborationStateSchema = CollaborationViewSchema.pick({
+  version: true,
+  collaborationId: true,
+  membershipRevision: true,
+  participantSessionIds: true,
+  unavailableParticipantSessionIds: true,
+  cursor: true,
+  policySequence: true,
+  policies: true,
+});
 export type CollaborationEvents = z.infer<typeof CollaborationEventsSchema>;
 export type CollaborationPolicyUpdate = z.infer<typeof CollaborationPolicyUpdateSchema>;
 export type CollaborationMessageInput = z.infer<typeof CollaborationMessageInputSchema>;

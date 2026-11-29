@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
+import { expectTapTargetHeight } from '../support/motion-settled';
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/sandboxes.tsx')],
   bundle: true,
@@ -182,7 +183,7 @@ for (const theme of ['dark', 'light'] as const)
     await expect(confirmation).toBeDisabled();
     await dialog.getByRole('checkbox').check();
     await confirmation.scrollIntoViewIfNeeded();
-    expect((await confirmation.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expectTapTargetHeight(confirmation);
     await page.screenshot({ path: info.outputPath('sandbox-batch-' + theme + '.png') });
     await confirmation.click();
     await expect(dialog.getByText('Deleted; chat and checkpoint retained')).toBeVisible();
