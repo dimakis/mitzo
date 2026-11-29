@@ -647,6 +647,28 @@ export function createOrdinaryLocalVertexSdkQuery<
           observeAssistantFollowUp(event, state.callbacks);
           yield event;
         }
+        const ended = states.get(run)!;
+        if (
+          !terminal &&
+          !closed &&
+          !ended.retired &&
+          !owners.controller.signal.aborted &&
+          ended.commandInputUuid !== undefined
+        ) {
+          // The CLI process ended after receiving this run's input but before
+          // its result. No successor can finish that turn, so end the runtime;
+          // its owner settles the turn as interrupted.
+          log.warn('SDK process ended without a result for its input', {
+            code: 'sdk_process_ended_without_result',
+            stage: 'provider_terminal',
+            sdkSessionId: owners.sdkSessionId,
+            commandId: ended.commandId(),
+            inputEchoed,
+          });
+          throw new SessionRuntimeError('runtime_unavailable', {
+            cause: Error('SDK process ended without a result'),
+          });
+        }
       } catch (error) {
         if (!terminal || owners.controller.signal.aborted) throw error;
         const state = states.get(run)!;

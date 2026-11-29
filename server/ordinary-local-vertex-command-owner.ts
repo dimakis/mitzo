@@ -190,6 +190,35 @@ export class OrdinaryLocalVertexCommandOwner {
     this.owners.query.abort();
     return { commandId: active.commandId, inputAcknowledged };
   }
+  /** The SDK query ended without settling its active turn: the CLI exited or
+   * crashed, this owner aborted after an identity, authority or store failure,
+   * or the query loop stopped early. Retire this owner (it never dispatches
+   * again) and return the exact command, and its execution if one began, so
+   * the caller settles it from durable evidence. Undefined when no command
+   * was in flight: a matched result, Stop or escalation already settled it. */
+  runtimeEnded(): { sessionId: string; commandId: string; execution?: ExecutionToken } | undefined {
+    const active = this.#active;
+    const commandId = active?.commandId ?? this.#dispatchingCommandId;
+    this.#failed = true;
+    this.#paused = true;
+    this.#active = undefined;
+    this.#dispatchingCommandId = undefined;
+    this.#inputUuid = undefined;
+    this.#inputDispatched = undefined;
+    this.#inputYielded = false;
+    // A Stop awaiting this turn's echo is honoured: the turn has ended.
+    const deferred = this.#deferredStop;
+    this.#deferredStop = undefined;
+    deferred?.resolve();
+    if (!commandId) return;
+    this.#pending = this.#pending.filter((id) => id !== commandId);
+    if (active) this.owners.onTerminal?.(commandId);
+    return {
+      sessionId: this.owners.sessionId,
+      commandId,
+      ...(active ? { execution: active.execution } : {}),
+    };
+  }
   async stopBeforeInput(commandId: string, requestId: string): Promise<boolean> {
     if (
       this.#active?.commandId !== commandId ||
