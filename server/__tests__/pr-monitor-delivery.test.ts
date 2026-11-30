@@ -152,31 +152,59 @@ function fixture(runtime: Binding = binding(), pageSize?: number) {
         }) as never,
     });
   };
-  const publish = (findings: PrMonitorFinding[], head = HEAD, baseline = false, id_ = id) => {
-    const id = id_;
-    const view = s.read(OP, CHAT, id);
-    return s.publish({
-      operatorId: OP,
-      conversationId: CHAT,
-      subscriptionId: id,
-      expectedRevision: view.subscription.revision,
-      expectedSnapshotRevision: view.subscription.snapshotRevision,
-      // Observed long enough ago that the outbox settle delay has elapsed.
-      snapshot: {
-        title: 'Example',
-        state: 'open',
-        headSha: head,
-        baseSha: 'c'.repeat(40),
-        complete: true,
-        observedAt: Date.now() - 120_000,
-        ci: findings.length ? 'failed' : 'passed',
-        review: 'none',
-      },
-      findings,
-      baseline,
-      assertCurrent: () => undefined,
-    });
+  // Observation writes require the controller lease, whose clock is monotonic
+  // per subscription. Observed long enough ago that the settle delay elapsed.
+  let clock = 0;
+  const claimed = <T>(sid: string, write: (claim: never, now: number) => T): T => {
+    clock = Math.max(clock + 1, Date.now() - 120_000);
+    const now = clock;
+    const claim = s.leases.acquire(s.read(OP, CHAT, sid).subscription, now)!;
+    try {
+      return write(claim as never, now);
+    } finally {
+      s.leases.release(claim);
+    }
   };
+  const publish = (findings: PrMonitorFinding[], head = HEAD, baseline = false, id_ = id) =>
+    claimed(id_, (claim, now) => {
+      const view = s.read(OP, CHAT, id_);
+      return s.publish({
+        claim,
+        now: () => now,
+        operatorId: OP,
+        conversationId: CHAT,
+        subscriptionId: id_,
+        expectedRevision: view.subscription.revision,
+        expectedSnapshotRevision: view.subscription.snapshotRevision,
+        snapshot: {
+          title: 'Example',
+          state: 'open',
+          headSha: head,
+          baseSha: 'c'.repeat(40),
+          complete: true,
+          observedAt: now,
+          ci: findings.length ? 'failed' : 'passed',
+          review: 'none',
+        },
+        findings,
+        baseline,
+        assertCurrent: () => undefined,
+      });
+    });
+  const fail = (diagnostic: Parameters<typeof s.fail>[0]['diagnostic'], id_ = id) =>
+    claimed(id_, (claim, now) => {
+      const view = s.read(OP, CHAT, id_);
+      return s.fail({
+        claim,
+        now: () => now,
+        operatorId: OP,
+        conversationId: CHAT,
+        subscriptionId: id_,
+        expectedRevision: view.subscription.revision,
+        expectedSnapshotRevision: view.subscription.snapshotRevision,
+        diagnostic,
+      });
+    });
   const ports = {
     execution: vi.fn((_: string) => structuredClone(execution) as typeof execution),
     persistent: vi.fn(() => true),
@@ -221,6 +249,7 @@ function fixture(runtime: Binding = binding(), pageSize?: number) {
     ports,
     watch,
     publish,
+    fail,
     passive,
     get prompts() {
       return prompts;
@@ -359,19 +388,7 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
     const f = actionable();
     f.port.inspect.mockResolvedValue({ busy: true });
     await f.service.tick();
-    const view = f.s.read(OP, CHAT, f.id);
-    f.s.fail(
-      OP,
-      CHAT,
-      f.id,
-      view.subscription.revision,
-      {
-        code: 'rate_limited',
-        stage: 'read',
-        nextRefreshAt: 0,
-      },
-      Date.now(),
-    );
+    f.fail({ code: 'rate_limited', stage: 'read', nextRefreshAt: 0 });
     f.port.inspect.mockResolvedValue({ busy: false });
     await f.service.tick();
     expect(f.port.deliver).not.toHaveBeenCalled();
