@@ -139,6 +139,31 @@ describe('createSessionEventCache', () => {
     expect(store.getSessionEventsInRange).toHaveBeenLastCalledWith('s', 0, 4, 4000);
   });
 
+  it('never answers a cursor read from an in-flight read that started at an older head', async () => {
+    const store = source(6);
+    let release!: () => void;
+    let gated = true;
+    const yieldTurn = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          if (!gated) return resolve();
+          release = resolve;
+        }),
+    );
+    const cache = createSessionEventCache(store, { chunk: 2, yieldTurn });
+    const opening = cache.read('s');
+    await vi.waitFor(() => expect(yieldTurn).toHaveBeenCalled());
+    // Live events land while the opening read is mid-extend at head 12.
+    store.events.push({ ...store.events[0], seq: 14 }, { ...store.events[0], seq: 16 });
+    const reconnect = cache.read('s', 16);
+    gated = false;
+    release();
+    expect((await opening).at(-1)?.seq).toBe(12);
+    expect((await reconnect).map((event) => event.seq)).toEqual([2, 4, 6, 8, 10, 12, 14, 16]);
+    // A cursor beyond the durable head returns what exists, without looping.
+    expect((await cache.read('s', 99)).at(-1)?.seq).toBe(16);
+  });
+
   it('releases sessions that have not been read within the idle window', async () => {
     let clock = 0;
     const store = source(3);

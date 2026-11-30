@@ -119,7 +119,16 @@ export function createSessionEventCache(source: SessionEventSource, options: Opt
   return {
     /** Events through `cursor` (default: all), oldest first. The array is the caller's. */
     async read(sessionId: string, cursor?: number): Promise<StoredEvent[]> {
-      const { events } = await current(sessionId);
+      let entry = await current(sessionId);
+      // A joined in-flight read fixed its head when it started. A cursor read
+      // must cover its own cursor, so extend again until it does or the
+      // durable head stops advancing (a cursor beyond the head).
+      while (cursor !== undefined && entry.through < cursor) {
+        const next = await current(sessionId);
+        if (next.through <= entry.through) break;
+        entry = next;
+      }
+      const { events } = entry;
       if (cursor === undefined) return events.slice();
       let low = 0;
       let high = events.length;
