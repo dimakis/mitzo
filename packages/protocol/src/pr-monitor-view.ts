@@ -296,7 +296,9 @@ function authorityControl(
       detail: 'Stopped. Status is no longer read. Tap Watch to resume.',
       expiresAt: null,
     };
-  if (ref.expiresAt <= now)
+  // Standing v008 Watch authorities carry no expiry (expiresAt null).
+  const expiresAt: number | null = ref.expiresAt ?? null;
+  if (expiresAt !== null && expiresAt <= now)
     return {
       state: 'expired',
       label: 'Expired',
@@ -304,7 +306,7 @@ function authorityControl(
         kind === 'watch'
           ? 'Watch ended with its GitHub connection or chat. Tap Watch to resume.'
           : 'Auto-fix authority expired.',
-      expiresAt: ref.expiresAt,
+      expiresAt,
     };
   return {
     state: 'on',
@@ -313,7 +315,7 @@ function authorityControl(
       kind === 'watch'
         ? 'Reads GitHub status only. Never pushes, fixes or merges.'
         : 'Reruns known-flaky jobs within its bounded authority.',
-    expiresAt: ref.expiresAt,
+    expiresAt,
   };
 }
 

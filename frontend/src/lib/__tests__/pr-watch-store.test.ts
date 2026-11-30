@@ -52,6 +52,12 @@ describe('describePrMonitor', () => {
     expect(status.needsYouReason).toMatch(/merge decision/);
   });
 
+  it('treats a standing v008 Watch without expiry as on, not expired', () => {
+    const p = prProjectionFixture({ now });
+    (p.subscription.watch as unknown as { expiresAt: number | null }).expiresAt = null;
+    expect(describePrMonitor(p, now).watch).toMatchObject({ state: 'on', expiresAt: null });
+  });
+
   it('marks expired and revoked Watch distinctly and never as current', () => {
     const expired = describePrMonitor(prProjectionFixture({ now, watch: 'expired' }), now);
     expect(expired.watch.state).toBe('expired');
