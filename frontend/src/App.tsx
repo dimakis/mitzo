@@ -1,6 +1,7 @@
 import { Suspense, type ReactNode } from 'react';
 import {
   SandboxesView,
+  PullRequestsView,
   TerminalView,
   SettingsView,
   DraftsView,
@@ -207,6 +208,21 @@ export function App() {
                     </ProtectedRoute>
                   }
                 />
+                {['/pull-requests', '/pull-requests/:conversationId/:subscriptionId'].map(
+                  (path) => (
+                    <Route
+                      key={path}
+                      path={path}
+                      element={
+                        <ProtectedRoute>
+                          <PageRoute>
+                            <PullRequestsView />
+                          </PageRoute>
+                        </ProtectedRoute>
+                      }
+                    />
+                  ),
+                )}
                 <Route
                   path="/sandboxes"
                   element={

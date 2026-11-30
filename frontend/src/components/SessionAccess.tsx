@@ -14,6 +14,9 @@ import { UiIcon } from './UiIcon';
 import { ReusableAccessGrants } from './ReusableAccessGrants';
 import { SessionChatLinks } from './SessionChatLinks';
 import { SessionCapabilities } from './SessionCapabilities';
+import { PrWatchBadge, PrWatchSection } from './PrWatch';
+import { usePrWatchRefresh } from '../lib/pr-watch-store';
+import { prBadgeLabel, useSessionPrStatuses } from '../lib/pr-watch-presentation';
 import type { SessionLinksData } from '../hooks/useSessionLaunch';
 import '../styles/session-access.css';
 import '../styles/chat-sheets.css';
@@ -195,6 +198,7 @@ function AccessContent({
           data={launches}
           disabled={Boolean(disabled || !connected || launches?.error)}
         />
+        <PrWatchSection sessionId={sessionId} disabled={Boolean(disabled || !connected)} />
         {!sessionId && (
           <p>
             No session has started. The selected account has not been used in this conversation.
@@ -356,13 +360,20 @@ export function SessionAccess(props: Props) {
     window.addEventListener(AUTH_LOST_EVENT, lost);
     return () => window.removeEventListener(AUTH_LOST_EVENT, lost);
   }, []);
+  usePrWatchRefresh({ sessionId: props.sessionId }, props.connected ?? true);
+  const pr = useSessionPrStatuses(props.sessionId);
+  // A failed read never leaves the last healthy colour in place.
+  const prUnavailable = Boolean(pr.inventory?.error) && pr.projections.length > 0;
+  const label = `Links & access${prBadgeLabel(pr.watched, pr.needsYou)}${
+    prUnavailable ? ', pull request status unavailable' : ''
+  }`;
   return (
     <>
       <button
         type="button"
         className="session-access-trigger header-action"
-        aria-label="Links & access"
-        title="Links & access"
+        aria-label={label}
+        title={label}
         onClick={(event) => {
           event.currentTarget.focus();
           setPage('links');
@@ -371,6 +382,7 @@ export function SessionAccess(props: Props) {
       >
         <UiIcon name="connections" />
         <span className="session-access-label">Links &amp; access</span>
+        <PrWatchBadge urgency={pr.urgency} needsYou={pr.needsYou} unavailable={prUnavailable} />
       </button>
       {open && (
         <HomeDialog
