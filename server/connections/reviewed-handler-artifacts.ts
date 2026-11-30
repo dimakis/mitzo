@@ -4499,7 +4499,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../ordinary-local-workspace-owner.ts':
     'a3b3f0ffe8157de1a95f1bb490510baa5a7437750cf7f4a49713e514b827ec04',
   '../ordinary-openshell-codex-entry-owner.ts':
-    'bd9e58c4298a4f21a035cf511d73e1822a52ab5fc8271253d5e39c3d2ed17c3f',
+    '51843cae716142aec3de1df1435bed842d2d4c047859aebee0faf7ab62140f93',
   '../ordinary-openshell-codex-entry.ts':
     'd6c03c8acf4ddd29712c9ac2daa48e42d3db18ee258340872e78a079d969f977',
   '../ordinary-openshell-codex-owned-runtime.ts':

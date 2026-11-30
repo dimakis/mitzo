@@ -73,10 +73,14 @@ export function ordinaryOpenShellCodexContractRevision(
  * deployment may renew a declaration accepted under a listed earlier pin, with
  * the same targetId, OpenShell CLI binary, image, policy and seed stack. The
  * prior contract must still derive from accepted Git and the measured binary.
- * Mirrors REVIEWED_V2_CLI_UPGRADES for Local Codex (PR #1420, Dimitri's
- * 2026-11-26 decision). The image is not rebuilt by renewal: it keeps the
- * Codex it was built with until an operator rebuilds and re-declares it.
- * Unlisted versions stay refused; add an entry only with a new review.
+ * Shaped like Local Codex's REVIEWED_V2_CLI_UPGRADES, but a separate review.
+ * Renewal does not rebuild the image: until an operator rebuilds and
+ * re-declares it, the deployed sandbox keeps the Codex it was built with
+ * (0.160.0) while this declaration and new chat identities attest 0.171.0.
+ * Dimitri accepted that mismatch for Deploy 3 on 2026-11-30 (PR #1491), with
+ * the image rebuild as an immediate follow-up. See
+ * docs/features/codex-runtime-0.171.0.md. Unlisted versions stay refused;
+ * add an entry only with a new review.
  */
 const REVIEWED_OPENSHELL_CODEX_CLI_UPGRADES: Readonly<Record<string, readonly string[]>> = {
   '0.171.0': ['0.160.0'],
