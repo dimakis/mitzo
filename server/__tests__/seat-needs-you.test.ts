@@ -53,7 +53,13 @@ beforeEach(() => {
   notifications = new NotificationStore(join(dir, 'notifications.db'));
   seats = new SeatStore(join(dir, 'seats.db'));
   seats.createSeat({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' });
-  seats.startTerm({ seatId: 'cos', chatId: 'term-1', reason: 'first', expectedTerm: 0 });
+  seats.startTerm({
+    seatId: 'cos',
+    chatId: 'term-1',
+    reason: 'first',
+    expectedTerm: 0,
+    requestId: crypto.randomUUID(),
+  });
   seats.append({
     seatId: 'cos',
     ledger: 'workers',

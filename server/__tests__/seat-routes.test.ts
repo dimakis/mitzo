@@ -39,6 +39,7 @@ beforeEach(() => {
         items: [],
       }),
       operatorAuth: (_req, res, next) => (authorized ? next() : void res.status(403).json({})),
+      telosItemExists: (itemId) => itemId === '9023449ff7a06d01',
     }),
   );
 });
@@ -100,24 +101,41 @@ it('creates a seat, starts terms with a snapshot at handover, and serves summari
     count: 2,
     items: [],
   });
-  const second = await request(app)
-    .post('/api/seats/cos/terms')
-    .send({
-      chatId: 'term-2',
-      reason: '75% context',
-      expectedTerm: 1,
-      requestId: crypto.randomUUID(),
-    })
-    .expect(201);
+  const rotation = {
+    chatId: 'term-2',
+    reason: '75% context',
+    expectedTerm: 1,
+    requestId: crypto.randomUUID(),
+  };
+  const second = await request(app).post('/api/seats/cos/terms').send(rotation).expect(201);
   expect(second.body).toMatchObject({
+    replayed: false,
     term: { term: 2, chatId: 'term-2' },
     snapshot: { artifactId: 'b'.repeat(32), itemId: '9023449ff7a06d01' },
   });
+  // A retry after a lost response replays the original result.
+  const retry = await request(app).post('/api/seats/cos/terms').send(rotation).expect(200);
+  expect(retry.body).toEqual({ ...second.body, replayed: true });
+});
+
+it('refuses a seat whose Telos snapshot item does not exist', async () => {
+  const refused = await request(app)
+    .post('/api/seats')
+    .send({ id: 'cos', title: 'Chief of Staff', telosItemId: 'deadbeefdeadbeef' })
+    .expect(400);
+  expect(refused.body).toMatchObject({ code: 'telos_item_not_found' });
+  expect(seats.seats()).toEqual([]);
 });
 
 it('reports failures with structured codes and keeps the current term on a failed snapshot', async () => {
   seats.createSeat({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' });
-  seats.startTerm({ seatId: 'cos', chatId: 'term-1', reason: 'first', expectedTerm: 0 });
+  seats.startTerm({
+    seatId: 'cos',
+    chatId: 'term-1',
+    reason: 'first',
+    expectedTerm: 0,
+    requestId: crypto.randomUUID(),
+  });
   sinkFails = true;
   const failed = await request(app)
     .post('/api/seats/cos/terms')

@@ -5834,6 +5834,18 @@ mountObservedRouter(
     sink: seatSnapshotSink,
     needsYou: seatNeedsYou,
     operatorAuth: operatorAuthMiddleware,
+    telosItemExists: (itemId) => {
+      const items = new TelosItemStore(telosDatabasePath(), { readOnly: true });
+      try {
+        items.read(itemId);
+        return true;
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Telos item not found') return false;
+        throw error;
+      } finally {
+        items.close();
+      }
+    },
     changed: () => sseRegistry.broadcast('seats_changed', {}),
   }),
 );

@@ -36,18 +36,23 @@ Every write is one append-only revision of one ledger:
 
 ### Authority
 
-| Caller                   | Read        | Append                                                           |
-| ------------------------ | ----------- | ---------------------------------------------------------------- |
-| Current term chat        | all ledgers | any stored ledger                                                |
-| Former term chat         | all ledgers | refused (read-only history)                                      |
-| Chat listed in `workers` | all ledgers | only its own `workers` row (key and `data.chatId` = its chat id) |
-| Anyone else              | refused     | refused                                                          |
+| Caller                   | Read                             | Append                                                           |
+| ------------------------ | -------------------------------- | ---------------------------------------------------------------- |
+| Current term chat        | all ledgers, including Needs you | any stored ledger                                                |
+| Former term chat         | stored ledgers                   | refused (read-only history)                                      |
+| Chat listed in `workers` | stored ledgers                   | only its own `workers` row (key and `data.chatId` = its chat id) |
+| Anyone else              | refused                          | refused                                                          |
+
+Every `workers` row must use the worker's chat id as both `key` and
+`data.chatId`; membership, own-report checks and Needs you all read that one
+identity.
 
 Refusals are structured: `{status: 'refused', code, message, seat?, ledger?, chatId?, role?}`.
 Codes: `seat_not_found`, `seat_membership_missing`, `seat_ambiguous`,
 `ledger_reader_unauthorized`, `ledger_writer_unauthorized`, `ledger_derived`,
 `ledger_revision_conflict`, `ledger_request_conflict`, `ledger_entry_invalid`,
-`seat_term_conflict`, `handover_ledgers_changed`. Tool failures that are not
+`seat_term_conflict`, `seat_term_request_conflict`, `handover_ledgers_changed`,
+`telos_item_not_found`. Tool failures that are not
 refusals return `{status: 'failed', code}`, for example `seat_store_unavailable`
 or `ledger_read_only` in Ask mode.
 
@@ -76,7 +81,9 @@ Catalog source "Chief of Staff seat"; behaviour `mixed` (`read` is a read).
 ```
 
 `seatId` is optional when the chat belongs to one seat. Ask mode keeps the tool
-read-only, both at SDK admission and inside the handler.
+read-only, both at SDK admission and inside the handler. Needs you carries other
+chats' pending requests, so only the current term receives it. Agents default to
+`scope: "seat"` and must ask for `"all"` explicitly. Workers never receive it.
 
 ## HTTP API (UI)
 
@@ -85,15 +92,15 @@ and return `Cache-Control: no-store`. A successful agent append broadcasts the
 SSE event `seats_changed`; Inbox changes keep broadcasting
 `notifications_changed`. Refresh Needs you on either.
 
-| Method and path                                                         | Response                                                                                                |
-| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `GET /api/seats`                                                        | `{ seats: SeatSummary[] }`                                                                              |
-| `GET /api/seats/:id`                                                    | `SeatSummary & { terms: SeatTerm[] }`                                                                   |
-| `GET /api/seats/:id/needs-you?scope=all\|seat`                          | `NeedsYouView`                                                                                          |
-| `GET /api/seats/:id/ledgers/:ledger?historyAfterRevision=N`             | `SeatLedgerView` (+ `history`), or `NeedsYouView` for `needs_you`                                       |
-| `POST /api/seats` `{id, title, telosItemId}`                            | `SeatRecord` (201)                                                                                      |
-| `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}` | `{term, snapshot}` (201). With a current term this is a handover: snapshot first, then the term commit. |
-| `POST /api/seats/:id/snapshot` `{reason, requestId}`                    | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                                         |
+| Method and path                                                         | Response                                                                                 |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `GET /api/seats`                                                        | `{ seats: SeatSummary[] }`                                                               |
+| `GET /api/seats/:id`                                                    | `SeatSummary & { terms: SeatTerm[] }`                                                    |
+| `GET /api/seats/:id/needs-you?scope=all\|seat`                          | `NeedsYouView`                                                                           |
+| `GET /api/seats/:id/ledgers/:ledger?historyAfterRevision=N`             | `SeatLedgerView` (+ `history`), or `NeedsYouView` for `needs_you`                        |
+| `POST /api/seats` `{id, title, telosItemId}`                            | `SeatRecord` (201); 400 `telos_item_not_found` if the snapshot item does not exist       |
+| `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}` | `{term, snapshot, ledgerRevisions, replayed}` (201; 200 when an exact retry is replayed) |
+| `POST /api/seats/:id/snapshot` `{reason, requestId}`                    | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                          |
 
 `SeatSummary.counts` = `{needsYou, mergeQueue (not merged or dropped), openIncidents (not resolved), workers}`,
 for the Today card and the pinned row.
@@ -139,15 +146,25 @@ through `chat.href`.
 
 `snapshotSeat` saves one Markdown artifact per seat
 (`cos-seat-<id>-ledgers.md`) on the seat's Telos item. Each save is a retained
-revision, holding a human summary and the full structured state as JSON.
-`handoverSeat` (used by slice 4 rotation):
+revision, holding a human summary and the full structured state of the four
+stored ledgers as JSON. Needs you is recorded as counts only (by kind and
+relation). Request titles, tool inputs, chat ids and previews are never copied
+into the artifact.
 
-1. Snapshot first. On failure it throws `seat_snapshot_failed` (logged with
-   stage and code), and the old term stays the holder.
-2. Commit the new term against the same `expectedTerm` and ledger revisions.
-   If a write landed in between, it is refused with `handover_ledgers_changed`.
-   Take a new snapshot with a new `requestId`.
-3. The ending term records `ledgerRevisions` and the snapshot receipt.
+`handoverSeat` starts every term (the HTTP route and slice 4 rotation use it):
+
+1. An exact retry (same `requestId` and chat) replays the original result,
+   without another snapshot. The same `requestId` for a different chat is
+   refused with `seat_term_request_conflict`.
+2. A stale `expectedTerm` is refused with `seat_term_conflict` before anything
+   is written.
+3. With a current term, snapshot first. On failure it throws
+   `seat_snapshot_failed` (logged with stage and code), and the old term stays
+   the holder.
+4. Commit the new term against the same ledger revisions. If a write landed in
+   between, it is refused with `handover_ledgers_changed`. Retry with a new
+   `requestId`.
+5. The ending term records `ledgerRevisions` and the snapshot receipt.
 
 ## Not in this slice
 

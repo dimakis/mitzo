@@ -46,7 +46,13 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'ledger-tool-'));
   seats = new SeatStore(join(dir, 'seats.db'));
   seats.createSeat({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' });
-  seats.startTerm({ seatId: 'cos', chatId: 'term-1', reason: 'first', expectedTerm: 0 });
+  seats.startTerm({
+    seatId: 'cos',
+    chatId: 'term-1',
+    reason: 'first',
+    expectedTerm: 0,
+    requestId: crypto.randomUUID(),
+  });
   registry = new SessionRegistry();
   for (const chat of ['term-1', 'worker-a', 'stranger']) register(chat);
   unbind = bindAgentLibraryTransport('operator', { id: 'login', expiresAt: Date.now() + 60000 });
@@ -117,7 +123,15 @@ it('lets the seat term append with attribution and read every ledger plus Needs 
     updatedBy: 'term-1',
     source: 'roster',
   });
-  expect(read.body.needsYou).toMatchObject({ ledger: 'needs_you', count: 0 });
+  expect(read.body.needsYou).toMatchObject({ ledger: 'needs_you', count: 0, scope: 'seat' });
+  const all = await ledger('term-1', { action: 'read', ledger: 'needs_you', scope: 'all' });
+  expect(all.body.needsYou.scope).toBe('all');
+  // Workers never receive other chats' pending requests.
+  const workerRead = await ledger('worker-a', { action: 'read' });
+  expect(workerRead.body.role).toBe('worker');
+  expect(workerRead.body.needsYou).toBeUndefined();
+  const workerNeeds = await ledger('worker-a', { action: 'read', ledger: 'needs_you' });
+  expect(workerNeeds.body).toMatchObject({ code: 'ledger_reader_unauthorized', role: 'worker' });
   const history = await ledger('term-1', {
     action: 'read',
     ledger: 'workers',

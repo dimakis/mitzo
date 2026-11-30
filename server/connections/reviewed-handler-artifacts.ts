@@ -1781,6 +1781,8 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '1f8d68e9cb51a1ba71116b41c0a744386784c5d9aa4cb1dd84693dc24032fdf2',
   '../../packages/protocol/src/runtime-readiness.ts':
     '735c82d0fda67d1db30683749b3a3924bacec38de75107de79b9ae9982e98379',
+  '../../packages/protocol/src/seat.ts':
+    '4b58fc15f23d336a6714574ff140d69455f794dba075c5bfb370871ab9cf0d05',
   '../../packages/protocol/src/session-access.ts':
     '3fbb60864d761dd2976ef06b2215dde01474f34ed87ee637a770c30a3d6ea5f4',
   '../../packages/protocol/src/session-approval-scope.ts':
@@ -2069,7 +2071,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/fixtures/agent-library-builder.tsx':
     '3182f33a70edf28862c55c5dc5462ecf3618351f179cfed4f7b7cf85ddd07d82',
   '../../tests/fixtures/agent-tool-catalog.json':
-    'b3985c1abc8346ecbdf8b9490ec1e2525ef3211f833133b89ea3b145bf8891e4',
+    '216620e493a7ce7074136c733b239f1a2f24428310470006663bd3ba3f215730',
   '../../tests/fixtures/anthropic-account-enrollment.tsx':
     '31331fa4a056600c2e3bba9a7c0ee28f8b1c0616eb81f0954de68424741033e0',
   '../../tests/fixtures/chat-claude-retractions.tsx':
@@ -3549,6 +3551,14 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '0d2664596c72ea961ea32c15b9fe962d0a508dd85405177497df6cfa6d37ce46',
   '../__tests__/sdk-user-steering.test.ts':
     '8e9f8714d8f4f4d7b7e9ac3a455076462a1f8cb67ed6ca454ef57045df45d508',
+  '../__tests__/seat-needs-you.test.ts':
+    '4f02b3bb8c2f08d0bc087c86074bf9934e7e479f8c1eb80d31fa934925dadf25',
+  '../__tests__/seat-routes.test.ts':
+    'e268ccbdf003e7122cc7ef9f5fb37fadb985fc112150d16c0f8022e52656edcb',
+  '../__tests__/seat-snapshot.test.ts':
+    '4f34bd86c6d9e4ffcd8b34cb938b6d82e430e74b2d9e7a03dd4b054da21fc4f7',
+  '../__tests__/seat-store.test.ts':
+    '2016b1cf62b8d35725a6118e6a478bd609718b1c1fc449b9000472c50ac04e4d',
   '../__tests__/secret-relay-artifacts.test.ts':
     '5d5cc05b95e5db78e25418520c16a13b7b68d137d002ea88d2cb468ddf2246e7',
   '../__tests__/secret-relay-browser-driver.test.ts':
@@ -3641,6 +3651,8 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '09f1fbdf92c53fa3a8c741572a1a74c833004eb82a744bc965a16a59b8c45f59',
   '../__tests__/session-learning-tools.test.ts':
     '7a03b6b18ab84af712372e8f20e0f7df67367ed8c80718eddedbb8c713665abd',
+  '../__tests__/session-ledger-tools.test.ts':
+    '75546b689efc5fd1c8b2003c8ce78fffdfbeae9971fa6c216dbf9a21af15e639',
   '../__tests__/session-library-operator.test.ts':
     'fd0d47cba957cbd22e5dc6ac2e8c02cf40dc9f0006dbdd6ea81eaf6743a2e50b',
   '../__tests__/session-list-metadata.test.ts':
@@ -3936,7 +3948,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../api-tool-router.ts': '2b95fa7fa918be7ea1b59e04293d7fbbd80e55ef719d1b0a90e65ffb2e0b3eef',
   '../api-tool-runtime.ts': 'b81ed9f222e6b6aea47425b4fa33511c26235e02e5c548221522bd2cae43ed6c',
   '../api-tool-template.ts': '32908a45ddeacada75dfb4a1d0e8d2370b3fe441fabf8dad3d2fd3edb8eb8c51',
-  '../app.ts': 'ecbb802bcfc90327a380699bfe1edf142af2f8869bfbd2e6b2326924e505ba8c',
+  '../app.ts': '38aae78aa9c1dc3091c708ef491659f3e85e3cd413d9441b3301bdc28ffe5484',
   '../approved-url-fetch.ts': '523bbd692e74a9c16b7fd851b6b4b1cdc6be5581e083c04f9549662e11548ee3',
   '../auth-check-tracing.ts': '067dc344d8ee76ffe39739a99076f614711ca3d11f96682c842c596a7bbd112e',
   '../auth-route-boundary.ts': '9b853baf795f6c65a7cf956311787d049c961291cf4817ad53ad9e22ec62dd4c',
@@ -4683,6 +4695,10 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '8bfb43b18a89e7f0b12f833b2dd17f27a0e67d428dc780ebaca0e47a30328cb0',
   '../sdk-turn-query.ts': '15c1c70a00dbbd3430b2dd9843fb1e153af503cbeefe1740dbfb1ac7a5b02d09',
   '../sdk-user-steering.ts': '182fac659cd5f04df4a89fe80b1a0537ed8f0d865fb3d66f6e2ef3a1b559a34a',
+  '../seat-needs-you.ts': '3334a6afadf4bb9e6e2e23d0b8e9e59d437f940708a43e1e22e45b2dade04d51',
+  '../seat-routes.ts': '02cdec3b57774b8221924662be2212c3a3737dab42dd16ad37c7b269a87b4473',
+  '../seat-snapshot.ts': 'f2dcb3a9f57864d70c93ce1b2e5e25e70b23a3a36cb5a4f97d509b3b11292040',
+  '../seat-store.ts': 'f022f2282c5f6795247e26845b067bd0baa0416323d541f35e1de8a96ef13a85',
   '../secret-relay-browser-driver.ts':
     'd70e2fd59291afadcfb3c8e94a0c103a27e94fab88d1618d9fa6b8d271543f1d',
   '../secret-relay-browser.ts': '3da18091f444a4b87ceeb4097c09708f95988ff0192f9be743019d597afc1f2e',
@@ -4744,6 +4760,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '52503a7b4900412691746f2a83e954659f0d5c7e97dc5f5ef20f56d93a7aefbc',
   '../session-learning-tools.ts':
     '482f960c42033828946e9de27071b3a8c2e97606500567aa8d3516b410fea39b',
+  '../session-ledger-tools.ts': '37f77b3736d2dc3464ec2d09b360d23508478e2367fd1d72d65bd4b8098bcd8d',
   '../session-list-metadata.ts': 'd765ce349fcf6e2cba2ade65f6697c0377e6f8802c043910b097a4b198251f29',
   '../session-local-repository-tools.ts':
     '9addbe23dbd5815506e1012e98f0b44abc9f9cabea85db2fc90c96452a429e2d',
