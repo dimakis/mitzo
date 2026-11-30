@@ -2771,7 +2771,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/codex-prepared-repository-boundary.test.ts':
     '907f275fb0a01d79c8fe4f0c3d829015e90441c3bbbf0b5ad12577f1f77deb12',
   '../__tests__/codex-private-path.test.ts':
-    '8df34c2fefa1be54889109409619a5d216f43b0bd516c7be40c5a4ebf4951226',
+    '0eceaf2e70a35e50660b97ef1c301a7d1cc42b8253145b971d0a5e3f87bb72fa',
   '../__tests__/codex-recovery-read-budget.test.ts':
     'ddbad5753b0da8557f5169df2887e5a0f2330a8168a24de73795c04fb606b534',
   '../__tests__/codex-runtime-diagnostics.test.ts':
@@ -4024,7 +4024,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../codex-output-timing.ts': '32283e843552e4a673ab3885f396ac0fcbc2782345b9f8b94730643de7581c8f',
   '../codex-preparation-failure.ts':
     'b76cbc686699361be933d90fbea859fda9055d1a8eb7d8d55dbe12a4ab862476',
-  '../codex-private-path.ts': 'cffd2ba0d47ce631bd63550cc6db9b8184c8bf3373af6e3d42a27f8693a0337c',
+  '../codex-private-path.ts': '7b6623b4d2f392949fb15f17559dd0eb8666101592f1a428ee88cc08217bd183',
   '../codex-queue-routes.ts': '792ece3bc1174a2b6e134875f3101ffd77254270ef672d5de6aa58f36f06b6ac',
   '../codex-recovery-tree.ts': '106ca5af4ded379ba79028aa6dbca39a55032f7f366c0b8497cdf876a92c62ad',
   '../codex-rollover-context.ts':
@@ -4377,7 +4377,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../notification-response-receipts.ts':
     '7d2cbee00670b82e8ce0ec93d21ff5bf22b063eb35c44da7fa62193f6420959e',
   '../notification-routes.ts': '36f3d088666f1c49913f335761f5852430c8d8d49117b057c2eced922f46ae6d',
-  '../notification-store.ts': 'fc3e426859ecd298d351bae466b37952ce64b47f833d05dbbcda5cb1a639c7fc',
+  '../notification-store.ts': 'ad8e0008394bcc0e857b3438c48e3ebb8e3213f1211f531611301e7cd78c32d9',
   '../openai-account-enrollment-keychain.ts':
     '8bd52d66fc18bb9a573b3602f20eff4fdbdd9194ced1f30246d39584f4076cbe',
   '../openai-account-enrollment.ts':
