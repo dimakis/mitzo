@@ -5123,11 +5123,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/__tests__/github-read-quota.test.ts':
     '71957c9cd30ed2aecb3a500b9d7a9b2540d03e5b944b555010570251aacb9d23',
   '../../packages/protocol/__tests__/pr-monitor-store.test.ts':
-    'c2b4cb69723d13ff77ec3fa154b0fcd760c7f409788cb74e00a75dc438979f00',
+    '0ef8197abd09a359e201b52f997d6f8c8dbac4ca792ff4412572431616c2748d',
   '../../packages/protocol/src/github-read-quota.ts':
     '53ebe678b8cbff254b186a4ceaa931a804c94e072a97bc0611c7374c1e572755',
   '../../packages/protocol/src/pr-monitor-store.ts':
-    'f58de8d2e0c3121b6bd538be94be8cc43cb221c09f78107c47d5048858f7b9ca',
+    '20a6783f9d876aad68926f162f6ab0a34e13d8c9b7a4f31900d01f567a121bc5',
   '../../packages/protocol/src/pr-monitor.ts':
     '62a7d22a882772b4839cc94aa1ffa5e2fc73ffbe64fda2d28836297f2f4de0c6',
   '../__tests__/pr-monitor-consent.test.ts':
@@ -5141,7 +5141,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../github-read-response.ts': 'dc11f3e2a606bac5fcadaa2121a45b42bcb12e03e6abe2b5e6ef5ced08646f0f',
   '../pr-monitor-consent.ts': '29964af7bde14f20f206678ec3247bcd938234eddbfade9712481f4f88a5568e',
   '../pr-monitor-github.ts': '707d184d95623d269de0cc0aaea42e59faecf5d803d45e1e1d92f35eb1e03fad',
-  '../pr-monitor-observer.ts': '9adb63f8e88182637b0959e575496e5fbdcbde00272c9812de87c4d31d802b6d',
+  '../pr-monitor-observer.ts': 'c4da17893f6f509b0906818e5c9ffd18c493a1d4462d02cbf5d779c8564c64d9',
   '../pr-monitor-runtime.ts': '36c134eed592254b8147dd757a0a914c2921737798b4b6de6bd36fb32018ac5e',
   '../__tests__/pr-monitor-application.test.ts':
     'fa9d322c1568c722a368cd5903d0d70bff8b79e95cabb4f2d443138d0ba25535',
@@ -5155,6 +5155,14 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '933a790188920368ef2a48738c0dfa46a51fd6fc325223cc5815c694acdf3e7d',
   '../pr-monitor-centaur.ts': '2ae376ef41f1ff6f7c6f4dcd7e7029a6b1445145985fa544f21a1f1bf27e5e47',
   '../pr-monitor-controller.ts': 'c5f2ad4191186ec1d532f9091abcf35a80a5429955c257e1694f11b4de2672c9',
+  '../../packages/protocol/src/pr-monitor-lease.ts':
+    'b5628c942d33c8662807327f088082868639a137c32a94faf38633a404143662',
+  '../../packages/protocol/__tests__/pr-monitor-lease.test.ts':
+    '4a6e4257e081516653b834dd43f4d3688e267e493cc3a57c50ea44a13b6de7d3',
+  '../__tests__/pr-monitor-observer-lease.test.ts':
+    'f1c4ef092cc7ac553b3c83d827a991d023be1665256ca9edf949d2b6f8fa5b51',
+  '../__tests__/fixtures/pr-monitor.ts':
+    'd3b1cdb02be58f931387a884f923bbbee641f4094569d44db7b723f5068f83f6',
   '../github-read-admission.ts': 'a9970647be88cac541302ae2e61010b9c19f6e550108c4acfec5a81866136c22',
   '../__tests__/github-read-admission.test.ts':
     'bf642fdd1ed67551a2991f8e90e4f906e28d17b1d9adfec9a1f7b1665c636d31',
