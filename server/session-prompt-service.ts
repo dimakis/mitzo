@@ -278,7 +278,8 @@ export class SessionPromptService {
     return completion;
   }
   private async dispatch(delivery: SessionPromptDelivery) {
-    if (delivery.state !== 'pending') return;
+    // Shutdown is not a verdict on the recipient: unstarted work stays pending.
+    if (delivery.state !== 'pending' || this.closed) return;
     const controller = new AbortController();
     this.controllers.set(delivery.id, controller);
     let claimed = false;
@@ -306,6 +307,17 @@ export class SessionPromptService {
       // Acceptance is retained even if a simultaneous pause/cancel won the race.
       this.store.finish(delivery.id, 'accepted', null);
     } catch (error) {
+      // A PR wake interrupted by shutdown before its claim sent nothing: keep it
+      // queued for the next process instead of recording a terminal outcome.
+      if (delivery.kind === 'pr-monitor' && !claimed && this.closed) {
+        log.info('PR Watch wake left queued across shutdown', {
+          stage: 'dispatch',
+          code: 'pr_wake_shutdown_deferred',
+          deliveryId: delivery.id,
+          sessionId: delivery.recipientSessionId,
+        });
+        return;
+      }
       if (error instanceof PrWakeCancelled && !claimed) {
         this.store.cancelPrWake(delivery.id, error.reason);
         log.info('PR Watch wake cancelled before admission', {

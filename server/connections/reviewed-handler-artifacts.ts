@@ -4772,7 +4772,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../session-prompt-runtime.ts':
     '7dbb885d8fcfb57a009f03c708a8244c8bb73ab4b3943a63393d23b82d6c4ad8',
   '../session-prompt-service.ts':
-    '8774bbe4d6116217af23d7eb3da4bf030e0d6d234055a610fb367f2ec9d88fe2',
+    '066f001a239a1406487848e1247668bb274557eb85a3ac27ae6ddf992f0b8717',
   '../session-prompt-store.ts': '3d0c445dbdcaf1b07ccbd2fb88b5c150af018dca08d7b88d7dc8992e380bdf4a',
   '../session-prompt-tools.ts': 'fe14a13d9c93c43d5d4782ed18743038e1ca290ff631a5235b860318e7771928',
   '../session-registry.ts': 'd91b89354926d0ec7355e73fcae4f41066008d63097ca00077f37022fc554ccf',

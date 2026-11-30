@@ -600,6 +600,27 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
     expect(f.ports.fence).toHaveBeenCalledWith(CHAT, f.id);
   });
 
+  it('keeps a wake queued when shutdown closes the fence mid-admission, then wakes once after restart', async () => {
+    const f = actionable();
+    // Shutdown starts while the first wake is being admitted; the closed
+    // controller's fence now refuses as if the chat were unavailable.
+    f.port.inspect.mockImplementationOnce(async () => {
+      f.service.close();
+      f.ports.fence.mockImplementation(() => {
+        throw Error('conversation_unavailable');
+      });
+      return { busy: false };
+    });
+    await f.service.tick();
+    expect(f.port.deliver).not.toHaveBeenCalled();
+    expect(f.receipt().delivery).toMatchObject({ state: 'queued' });
+    f.ports.fence.mockImplementation(() => undefined);
+    f.restart();
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(1);
+    expect(f.receipt().delivery).toMatchObject({ state: 'delivered' });
+  });
+
   it('rotates candidates so persistent, already-woken failures cannot starve a new one', async () => {
     const f = fixture(binding(), 1);
     const old = f.id,
