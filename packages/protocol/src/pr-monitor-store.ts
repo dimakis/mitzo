@@ -282,6 +282,14 @@ export class PrMonitorStore {
         .all(conversationId) as { operator_id: string; id: string }[];
       for (const r of rows) {
         const view = this.read(r.operator_id, conversationId, r.id);
+        // A reversible stop (removal preparation) must not revive finished rows:
+        // merged/removed stay terminal and closed keeps its renew-to-reopen state,
+        // so a kept removal cannot make them renewable or count against the caps.
+        if (
+          reason === 'stopped' &&
+          ['removed', 'merged', 'closed'].includes(view.subscription.lifecycle)
+        )
+          continue;
         view.subscription.revision++;
         view.subscription.lifecycle = reason === 'deleted' ? 'removed' : 'paused';
         view.subscription.nextRefreshAt = null;
