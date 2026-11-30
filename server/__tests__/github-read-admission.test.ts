@@ -114,6 +114,15 @@ it('charges redirected log downloads without quota headers and keeps later reads
   await a.read(logs, request('one', 'github:42'), blob);
   expect(blob).toHaveBeenCalledTimes(2);
   expect(q.inspect('github:42')).toMatchObject({ charged: 3, retryAt: 0, probeAt: null });
+  // A failed blob-storage response also carries no quota headers: its real
+  // status reaches the caller and the principal is not deferred.
+  const failedBlob = await a.read(logs, request('one', 'github:42'), async () => ({
+    status: 404,
+    headers: {},
+    data: null,
+  }));
+  expect(failedBlob.status).toBe(404);
+  expect(q.inspect('github:42')).toMatchObject({ charged: 4, retryAt: 0 });
   // Partial or malformed metadata is still not trusted.
   await expect(
     a.read(logs, request('one', 'github:42'), async () => ({

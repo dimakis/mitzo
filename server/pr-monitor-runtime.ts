@@ -46,7 +46,9 @@ export function createPrMonitorObservationRuntime(options: {
     capture: (conversationId, id) => consent.capture(conversationId, id),
     read,
     eligibleAuthors: options.eligibleAuthors,
-    reserve: () => undefined, // Observer retains its 16-call/20-second refresh bound.
+    // Each read is charged by the shared quota owner; the observer still caps a
+    // refresh at PR_MONITOR_MAX_REQUESTS calls within its 20-second deadline.
+    reserve: () => undefined,
   });
   return {
     consent,

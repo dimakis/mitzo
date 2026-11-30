@@ -5142,7 +5142,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../pr-monitor-consent.ts': '29964af7bde14f20f206678ec3247bcd938234eddbfade9712481f4f88a5568e',
   '../pr-monitor-github.ts': '707d184d95623d269de0cc0aaea42e59faecf5d803d45e1e1d92f35eb1e03fad',
   '../pr-monitor-observer.ts': '9adb63f8e88182637b0959e575496e5fbdcbde00272c9812de87c4d31d802b6d',
-  '../pr-monitor-runtime.ts': 'ac0df477071b6ad357e4af55720d484bef273b69956f5a8aa932a51ae8444930',
+  '../pr-monitor-runtime.ts': '36c134eed592254b8147dd757a0a914c2921737798b4b6de6bd36fb32018ac5e',
   '../__tests__/pr-monitor-application.test.ts':
     'fa9d322c1568c722a368cd5903d0d70bff8b79e95cabb4f2d443138d0ba25535',
   '../__tests__/pr-monitor-centaur.test.ts':
@@ -5155,7 +5155,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '933a790188920368ef2a48738c0dfa46a51fd6fc325223cc5815c694acdf3e7d',
   '../pr-monitor-centaur.ts': '2ae376ef41f1ff6f7c6f4dcd7e7029a6b1445145985fa544f21a1f1bf27e5e47',
   '../pr-monitor-controller.ts': 'c5f2ad4191186ec1d532f9091abcf35a80a5429955c257e1694f11b4de2672c9',
-  '../github-read-admission.ts': '043f8b1b018c4ae6b700469b2b9fde12a7bda760cdb79e12ec5de2362e768026',
+  '../github-read-admission.ts': 'a9970647be88cac541302ae2e61010b9c19f6e550108c4acfec5a81866136c22',
   '../__tests__/github-read-admission.test.ts':
-    '779551fff5d9a1936e1c82fc44d4cdb25ef0daaa4e21be9b1b9201a05b6401e9',
+    'bf642fdd1ed67551a2991f8e90e4f906e28d17b1d9adfec9a1f7b1665c636d31',
 });

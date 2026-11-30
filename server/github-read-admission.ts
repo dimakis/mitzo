@@ -150,15 +150,12 @@ export class GitHubReadAdmission {
       h = response.headers;
     const retry = Math.max(response.retryAfterMs ?? 0, response.status === 429 ? 60000 : 0);
     if (retry > 0) this.quota.defer(principalId, now + Math.min(retry, 86400000), now);
-    if (
-      retry === 0 &&
-      response.status >= 200 &&
-      response.status < 300 &&
-      Object.keys(h).every((key) => !key.startsWith('x-ratelimit-'))
-    ) {
+    if (retry === 0 && Object.keys(h).every((key) => !key.startsWith('x-ratelimit-'))) {
       // A redirected download (CI job logs) reports only the final storage
-      // response, which carries no GitHub quota headers. The read succeeded and
-      // was charged; absent metadata is not a throttle signal.
+      // response, which carries no GitHub quota headers, whether it succeeded
+      // or failed. The read was charged; absent metadata is not a throttle
+      // signal, so the real status reaches the caller's diagnostics instead of
+      // an account-wide quota_delayed backoff.
       this.quota.releaseUnmeteredProbe(principalId);
       return;
     }
