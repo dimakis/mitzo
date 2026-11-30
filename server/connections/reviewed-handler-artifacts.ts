@@ -2727,7 +2727,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/codex-chat-selected-tools.test.ts':
     '84fb2d8174e2ac7c69554c66a03cee713a360edd2eddf23b54ebc4d1cb839c29',
   '../__tests__/codex-chat-session.test.ts':
-    '2fda2ee3d0791d5fdce7738f86f425d95737f95529f1a9d2f8b171ed129eedc5',
+    '62117f72c5efca90ef680162a27ddc455d1ae86a091d62b8fd3067904ef91262',
   '../__tests__/codex-conversation-rpc-cleanup.integration.test.ts':
     '25267beedb7c3a0e08eaa7c78b68e2c8adb595fd9cabe1c1b0691115283da6e9',
   '../__tests__/codex-conversation-store-statements.test.ts':
@@ -3273,7 +3273,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/ordinary-local-vertex-owned-runtime.test.ts':
     'f54b300c69668515af4ee5a8c2d43834f4f8e40341be9a078e97ab9b1c7f9e45',
   '../__tests__/ordinary-local-vertex-sdk-effects.test.ts':
-    'fa0f1840b2c0513a8147c4b5bbb69b1daf95d42a202b2cac52793c0b21e8bccf',
+    '795fb1fc70a7ffa9212d171e5b440af44484ee31b426347b01c4e470fe99f863',
   '../__tests__/ordinary-local-vertex-sdk-query.test.ts':
     'ba7ac70bbe35feee7fa52d8574d2207e7621f69bfa7ebb85bea445b98efb4832',
   '../__tests__/ordinary-openshell-codex-entry-role.test.ts':
@@ -3995,7 +3995,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'f4cf473eeaf86705c592132dc5bb197de969fb97c420638fd88055f5757a1296',
   '../codex-approved-search.ts': 'eaec7066315ae88f4f72e0af04f2bc1a37f916385e7eecb4abe708097b0f5a01',
   '../codex-borrowed-search.ts': '9614d2109b5ee0d65d641ca6e743d3c22a3cd8d70c48178d1a0bdfefcbcf35e1',
-  '../codex-chat-session.ts': 'b5f48c97f7e2620f338b2fdb6463131a824a951e934a359a23e83a321e82e7af',
+  '../codex-chat-session.ts': 'bfb9b9913f4bee75b71192efcd5bd0db6c51e332168e67de3c7c600f77e9f4b2',
   '../codex-conversation-store.ts':
     '640aa060c1e44e436983c799abe491d7d2475b2dea3196d855434de98ba2adef',
   '../codex-conversation.ts': '60b362e357e04a980a475d7b0244e92e78401947b19d437ccceb63846418957c',
