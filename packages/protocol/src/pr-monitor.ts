@@ -193,6 +193,7 @@ export const PrMonitorDeliveryReasonSchema = z.enum([
   'authority_revoked',
   'runtime_unsupported',
   'conversation_unavailable',
+  'connection_unavailable',
   'permission_lost',
   'openshell_detached',
   'admission_refused',

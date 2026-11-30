@@ -67,6 +67,10 @@ export function createPrMonitorDelivery(options: {
   execution(conversationId: string): Execution;
   hasPersistentRevocationAuthority(): boolean;
   isLoginCurrent(auth: AuthSession): boolean;
+  /** The consent owner's existing Watch fence (PrMonitorConsent.capture()()):
+   * throws authority_unavailable or connection_unavailable unless the Watch is
+   * unrevoked, scope equals the live connection and the subscription watches. */
+  fence(conversationId: string, subscriptionId: string): void;
   /** Candidates read per collection tick (default 50). */
   pageSize?: number;
 }): PrWakeSource {
@@ -87,15 +91,30 @@ export function createPrMonitorDelivery(options: {
     if (s.conversationId !== watch.conversationId) return { refuse: 'authority_required' };
     return { auth };
   };
-  // conversation_busy is normal: the wake stays queued until the chat is idle.
+  // conversation_busy/connection_busy are normal: the wake stays queued.
+  const BUSY = new Set(['conversation_busy', 'connection_busy']);
   const execution = (s: PrMonitorSubscription): 'ready' | 'busy' | PrMonitorDeliveryReason => {
     if (!runtimeSupported(s.execution.binding)) return 'runtime_unsupported';
     try {
-      return isDeepStrictEqual(options.execution(s.conversationId), s.execution)
-        ? 'ready'
-        : 'conversation_unavailable';
+      if (!isDeepStrictEqual(options.execution(s.conversationId), s.execution))
+        return 'conversation_unavailable';
     } catch (error) {
-      return (error as Error).message === 'conversation_busy' ? 'busy' : 'conversation_unavailable';
+      return BUSY.has((error as Error).message) ? 'busy' : 'conversation_unavailable';
+    }
+    // Closes the window between a connection change and the next observation
+    // tick: the consent owner re-proves Watch and live connection scope.
+    try {
+      options.fence(s.conversationId, s.id);
+      return 'ready';
+    } catch (error) {
+      const code = (error as Error).message;
+      return BUSY.has(code)
+        ? 'busy'
+        : code === 'connection_unavailable'
+          ? 'connection_unavailable'
+          : code === 'conversation_unavailable'
+            ? 'conversation_unavailable'
+            : 'authority_required';
     }
   };
   const currentEvents = (view: PrMonitorObservation, ids: string[]) => {

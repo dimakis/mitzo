@@ -181,12 +181,14 @@ function fixture(runtime: Binding = binding(), pageSize?: number) {
     execution: vi.fn((_: string) => structuredClone(execution) as typeof execution),
     persistent: vi.fn(() => true),
     loginCurrent: vi.fn((_: { id: string; expiresAt: number }) => true),
+    fence: vi.fn((_c: string, _s: string) => undefined as void),
   };
   const wakes = createPrMonitorDelivery({
     store: s,
     execution: (cid) => ports.execution(cid),
     hasPersistentRevocationAuthority: () => ports.persistent(),
     isLoginCurrent: (auth) => ports.loginCurrent(auth),
+    fence: (cid, sid) => ports.fence(cid, sid),
     ...(pageSize ? { pageSize } : {}),
   });
   // Native ordinary admission boundary: busy state, admission and its receipt.
@@ -569,6 +571,33 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
     expect(f.port.deliver).toHaveBeenCalledTimes(3);
     expect(f.prompts.delivery(stuck.id).state).toBe('uncertain');
     expect(f.port.deliver.mock.calls.filter(([d]) => d.id === stuck.id)).toHaveLength(1);
+  });
+
+  it('re-proves Watch and live connection scope through the consent fence right before admission', async () => {
+    const f = actionable();
+    f.port.inspect.mockResolvedValue({ busy: true });
+    await f.service.tick();
+    expect(f.receipt().delivery).toMatchObject({ state: 'queued' });
+    // Busy owners inside the fence keep the wake queued, never cancel it.
+    f.ports.fence.mockImplementation(() => {
+      throw Error('connection_busy');
+    });
+    f.port.inspect.mockResolvedValue({ busy: false });
+    await f.service.tick();
+    expect(f.port.deliver).not.toHaveBeenCalled();
+    expect(f.receipt().delivery).toMatchObject({ state: 'queued' });
+    // Connection revoked/changed before observation notices: cancelled, no wake.
+    f.ports.fence.mockImplementation(() => {
+      throw Error('connection_unavailable');
+    });
+    await f.service.tick();
+    await f.service.tick();
+    expect(f.port.deliver).not.toHaveBeenCalled();
+    expect(f.receipt().delivery).toMatchObject({
+      state: 'cancelled',
+      reason: 'connection_unavailable',
+    });
+    expect(f.ports.fence).toHaveBeenCalledWith(CHAT, f.id);
   });
 
   it('rotates candidates so persistent, already-woken failures cannot starve a new one', async () => {

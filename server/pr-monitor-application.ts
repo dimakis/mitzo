@@ -106,6 +106,9 @@ export function createApplicationPrMonitor(options: {
       execution,
       hasPersistentRevocationAuthority: () => options.auth.hasPersistentRevocationAuthority(),
       isLoginCurrent: (auth) => options.auth.isLoginCurrent(auth),
+      // Reuse the consent owner's fence; never a second scope implementation.
+      fence: (conversationId, subscriptionId) =>
+        controller.consent.capture(conversationId, subscriptionId)(),
     }),
   });
 }
