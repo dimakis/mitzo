@@ -322,11 +322,11 @@ async function assertRestoredFailure(
   const messages =
     path === 'history'
       ? await chat.getMessages(sessionId)
-      : chat.getReconnectTranscript(sessionId, events.at(-1)!.seq).messages;
+      : (await chat.getReconnectTranscript(sessionId, events.at(-1)!.seq)).messages;
   const prefix =
     path === 'history'
       ? await chat.getMessages(sessionId, failed.seq)
-      : chat.getReconnectTranscript(sessionId, failed.seq).messages;
+      : (await chat.getReconnectTranscript(sessionId, failed.seq)).messages;
   restorationCaptures.push({ path, events, messages, prefix });
   const output = process.env.MITZO_WATCH_HISTORY_FIXTURE_OUTPUT;
   if (output) writeFileSync(output, JSON.stringify(restorationCaptures, null, 2) + '\n');
@@ -356,7 +356,7 @@ async function assertRestoredFailure(
       expect(restored.indexOf(replies[0])).toBeLessThan(restored.indexOf(feedback[0]));
     }
   }
-  expect(chat.getReconnectTranscript(sessionId, failed.seq).current).toBeNull();
+  expect((await chat.getReconnectTranscript(sessionId, failed.seq)).current).toBeNull();
 }
 
 it.each([

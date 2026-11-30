@@ -183,7 +183,7 @@ it.each(['ready', 'failed', 'recovery-failed'] as const)(
         const through = errors[0].seq;
         for (const restored of [
           await chat.getMessages(id, through),
-          chat.getReconnectTranscript(id, through).messages,
+          (await chat.getReconnectTranscript(id, through)).messages,
         ]) {
           expect(restored.at(-1)?.blocks).toContainEqual(
             expect.objectContaining({

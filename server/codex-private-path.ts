@@ -1,7 +1,7 @@
 import { configuredKnowledgeLibraryPrivatePaths } from './knowledge-library-private-paths.js';
 import { workspaceRuntimePrivateFiles } from './workspace-runtime-private-paths.js';
-import { realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { telosPrivateStorageRoots } from './telos-private-paths.js';
 import { claudeAccountsDirectory } from './claude-account-store.js';
@@ -101,14 +101,45 @@ export function privateCodexPathSnapshot(
   options: PrivatePathOptions = {},
 ) {
   const roots = privateCodexRoots(extraRoots, options);
+  // Compare canonical targets with both the configured and canonical form of
+  // each root, so a symlinked home or temp directory cannot hide a private root.
+  const aliases = (root: string) => {
+    try {
+      return [resolve(root), canonical(root)];
+    } catch {
+      // An unresolvable root still protects its configured path.
+      return [resolve(root)];
+    }
+  };
+  const prefixes = [...new Set(roots.flatMap(aliases))].map((root) =>
+    root.endsWith(sep) ? root : root + sep,
+  );
+  // One snapshot serves one scan or query. Reuse each parent directory's
+  // resolution, but still inspect every file so a symlinked entry resolves
+  // exactly as an uncached realpath would.
+  const directories = new Map<string, string>();
+  const resolvedTarget = (path: string) => {
+    const full = resolve(path);
+    const parent = dirname(full);
+    if (parent === full) return canonical(full);
+    let directory = directories.get(parent);
+    if (directory === undefined) {
+      directory = canonical(parent);
+      directories.set(parent, directory);
+    }
+    try {
+      if (lstatSync(full).isSymbolicLink()) return canonical(full);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    return join(directory, basename(full));
+  };
   return {
     roots,
     isPrivate: (path: string) => {
-      const target = canonical(path);
-      return roots.some((root) => {
-        const rel = relative(root, target);
-        return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('../'));
-      });
+      const target = resolvedTarget(path);
+      const withSeparator = target.endsWith(sep) ? target : target + sep;
+      return prefixes.some((prefix) => withSeparator.startsWith(prefix));
     },
   };
 }

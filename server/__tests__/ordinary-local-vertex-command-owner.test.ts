@@ -829,6 +829,21 @@ it('escalates a turn still STOPPING by closing its query and settling it stopped
   await expect(f.owner.resultObserved('input')).rejects.toThrow();
 });
 
+it('reports a running turn only once its execution began, never during dispatch preparation', async () => {
+  const f = setup();
+  // A preparing command has no execution: a runtime failure now keeps the
+  // visible startup failure path instead of waiting for a turn settlement.
+  let proceed!: () => void;
+  f.assertCurrent
+    .mockImplementationOnce(() => {}) // admission fence
+    .mockImplementationOnce(() => new Promise<void>((resolve) => (proceed = resolve)));
+  const dispatching = f.owner.enqueue('first');
+  await vi.waitFor(() => expect(proceed).toBeTypeOf('function'));
+  expect(f.owner.turnRunning()).toBe(false);
+  proceed();
+  await dispatching;
+  expect(f.owner.turnRunning()).toBe(true);
+});
 it('never claims or begins a dispatch that resumes after its runtime ended', async () => {
   const f = setup();
   // Dispatch is suspended in its authority fence when the runtime ends.

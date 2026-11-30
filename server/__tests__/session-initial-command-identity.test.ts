@@ -182,7 +182,7 @@ it('replays a repaired non-Anthropic repository chat without a phantom preamble 
 
   const history = reader();
   const messages = await history.getMessages('codex-repo');
-  const reconnect = history.getReconnectTranscript('codex-repo', through);
+  const reconnect = await history.getReconnectTranscript('codex-repo', through);
   const transcript = await history.getSessionTranscript('codex-repo');
   for (const restored of [messages, reconnect.messages, transcript.messages]) {
     expect(userTexts(restored)).toEqual([TYPED]);
