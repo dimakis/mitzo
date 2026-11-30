@@ -18,6 +18,12 @@ import {
 export const prMonitorDigest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const row = (value: unknown) => value as { data: string } | undefined;
+/** Renewable subscriptions (including closed) per conversation and operator. */
+export const PR_MONITOR_CONVERSATION_CAP = 20;
+export const PR_MONITOR_OPERATOR_CAP = 100;
+/** Terminal rows listed after every renewable subscription. */
+export const PR_MONITOR_LIST_HISTORY = 20;
+const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
 function boundedEvents(events: PrMonitorEvent[]): PrMonitorEvent[] {
   const selected: PrMonitorEvent[] = [];
   let references = 0;
@@ -80,18 +86,24 @@ export class PrMonitorStore {
           )
       )
         throw Error('subscription_exists');
-      // Only active subscriptions count toward the caps: terminal (removed,
-      // merged, closed) rows are retained history and are never compacted.
+      // Only renewable subscriptions count toward the caps. Terminal (removed,
+      // merged) rows are retained history and are never compacted. Closed rows
+      // still count: Watch can be renewed on them to detect a reopen, so leaving
+      // them out would let renewals push active subscriptions past the caps.
       const count = this.db
         .prepare(
           `SELECT count(*) total, coalesce(sum(conversation_id=?),0) conversation FROM pr_monitor_subscriptions
-           WHERE operator_id=? AND json_extract(data,'$.subscription.lifecycle') NOT IN ('removed','merged','closed')`,
+           WHERE operator_id=? AND json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})`,
         )
         .get(subscription.conversationId, subscription.operatorId) as {
         total: number;
         conversation: number;
       };
-      if (count.total >= 100 || count.conversation >= 20) throw Error('subscription_limit');
+      if (
+        count.total >= PR_MONITOR_OPERATOR_CAP ||
+        count.conversation >= PR_MONITOR_CONVERSATION_CAP
+      )
+        throw Error('subscription_limit');
       const result: PrMonitorObservation = {
         compactedEvents: 0,
         baselinePending: true,
@@ -134,14 +146,30 @@ export class PrMonitorStore {
     PrMonitorSubscriptionSchema.parse(view.subscription);
     return view;
   }
+  /** Every renewable subscription (at most the per-conversation cap), then up
+   * to PR_MONITOR_LIST_HISTORY terminal rows. A running Watch can therefore
+   * never be paged out of the projection its controls depend on. */
   list(operatorId: string, conversationId: string): PrMonitorObservation[] {
     return (
       this.db
         .prepare(
-          'SELECT id FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=? ORDER BY id LIMIT 20',
+          `SELECT id FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=?
+           ORDER BY json_extract(data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}), id
+           LIMIT ?`,
         )
-        .all(operatorId, conversationId) as { id: string }[]
+        .all(operatorId, conversationId, PR_MONITOR_CONVERSATION_CAP + PR_MONITOR_LIST_HISTORY) as {
+        id: string;
+      }[]
     ).map((r) => this.read(operatorId, conversationId, r.id));
+  }
+  /** Exact lookup that reports absence instead of throwing. */
+  find(operatorId: string, conversationId: string, id: string): PrMonitorObservation | undefined {
+    const exists = this.db
+      .prepare(
+        'SELECT 1 FROM pr_monitor_subscriptions WHERE id=? AND operator_id=? AND conversation_id=?',
+      )
+      .get(id, operatorId, conversationId);
+    return exists ? this.read(operatorId, conversationId, id) : undefined;
   }
   projection(operatorId: string, conversationId: string, id: string): PrMonitorProjection {
     const view = this.read(operatorId, conversationId, id);

@@ -379,4 +379,46 @@ describe('PR monitor event-store owner', () => {
     s.prMonitor.stopConversation('chat', 'deleted');
     expect(() => create(21)).not.toThrow();
   });
+  it('lists every renewable subscription ahead of retained history and counts closed ones', () => {
+    const s = open();
+    const db = (s as unknown as { db: import('better-sqlite3').Database }).db;
+    const setLifecycle = (subscriptionId: string, lifecycle: string) =>
+      db
+        .prepare(
+          `UPDATE pr_monitor_subscriptions SET data=json_set(data,'$.subscription.lifecycle',?) WHERE id=?`,
+        )
+        .run(lifecycle, subscriptionId);
+    // UUIDs sort lexically; history rows sort before the active row on purpose.
+    const create = (n: number, subscriptionId: string) =>
+      s.prMonitor.create(`request-${n}`, {
+        ...input(),
+        id: subscriptionId,
+        github: { ...input().github, pr: n, prNodeId: `pr-node-${n}` },
+      });
+    for (let n = 1; n <= 45; n++) {
+      const historyId = `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+      create(n, historyId);
+      setLifecycle(historyId, n % 2 ? 'merged' : 'removed');
+    }
+    const active = 'ffffffff-0000-4000-8000-000000000001';
+    create(100, active);
+    const listed = s.prMonitor.list('ordinary:user', 'chat').map((v) => v.subscription.id);
+    expect(listed[0]).toBe(active);
+    // Bounded: every renewable row plus history, up to cap + history rows.
+    expect(listed).toHaveLength(40);
+    expect(s.prMonitor.find('ordinary:user', 'chat', active)?.subscription.id).toBe(active);
+    expect(s.prMonitor.find('ordinary:user', 'chat', randomUUID())).toBeUndefined();
+    // Closed rows can renew Watch, so they stay within the cap.
+    for (let n = 101; n < 120; n++) {
+      const closedId = randomUUID();
+      create(n, closedId);
+      setLifecycle(closedId, 'closed');
+    }
+    expect(() => create(120, randomUUID())).toThrow('subscription_limit');
+    const renewable = s.prMonitor
+      .list('ordinary:user', 'chat')
+      .slice(0, 20)
+      .map((v) => v.subscription.lifecycle);
+    expect(renewable.filter((l) => l === 'removed' || l === 'merged')).toEqual([]);
+  });
 });

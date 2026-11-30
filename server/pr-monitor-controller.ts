@@ -201,9 +201,8 @@ export function createPrMonitorController(options: Options) {
     );
     const hex = digest(['pr-registration-v1', conversationId, input.requestId]);
     const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-    const existing = options.eventStore.prMonitor
-      .list('ordinary:user', conversationId)
-      .find((v) => v.subscription.id === id);
+    // Exact lookup: a bounded list can omit an existing row and repeat reads.
+    const existing = options.eventStore.prMonitor.find('ordinary:user', conversationId, id);
     if (existing) {
       const s = existing.subscription;
       if (

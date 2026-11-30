@@ -3,6 +3,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import type { KnowledgeStore } from './knowledge-store-config.js';
+import { knowledgeFreshnessNotice, type KnowledgeFreshness } from './knowledge-last-known-good.js';
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
 const Baseline = z.object({
@@ -16,6 +17,7 @@ type View = {
   baselineSha256: string;
   files: z.infer<typeof Baseline>['files'];
   context: string;
+  freshness?: KnowledgeFreshness;
 };
 let store: KnowledgeStore | undefined;
 const views = new WeakMap<object, View>();
@@ -133,7 +135,8 @@ export async function prepareHostKnowledge(
   signal.throwIfAborted();
   if (store !== selected)
     throw new PublishedKnowledgeProblem('enrollment_changed', 'Host knowledge enrollment changed');
-  view.context = `${additionalContext()}# Published MGMT knowledge\nAccepted source: ${view.sourceCommit}\nUse ReadKnowledge with action published to list or read accepted memory. This view supersedes older accepted knowledge in the task checkout. Keep task edits separate; a candidate or local commit is not shared acceptance.${preserveProfile ? ' The selected agent profile retains its separately recorded context revision.' : ''}\n${guidance}`;
+  view.freshness = publication.freshness;
+  view.context = `${additionalContext()}# Published MGMT knowledge\nAccepted source: ${view.sourceCommit}\n${knowledgeFreshnessNotice(publication.freshness)}Use ReadKnowledge with action published to list or read accepted memory. This view supersedes older accepted knowledge in the task checkout. Keep task edits separate; a candidate or local commit is not shared acceptance.${preserveProfile ? ' The selected agent profile retains its separately recorded context revision.' : ''}\n${guidance}`;
   views.set(session, view);
   return view;
 }
@@ -141,7 +144,11 @@ export async function prepareHostKnowledge(
 export async function readHostKnowledge(session: object, path?: string, query = '', offset = 0) {
   const view = views.get(session);
   if (!view || view.store !== store) return undefined;
-  const identity = { sourceCommit: view.sourceCommit, baselineSha256: view.baselineSha256 };
+  const identity = {
+    sourceCommit: view.sourceCommit,
+    baselineSha256: view.baselineSha256,
+    ...(view.freshness ? { freshness: view.freshness } : {}),
+  };
   if (path) {
     const content = await read(view, path);
     if (view.store !== store || views.get(session) !== view)
