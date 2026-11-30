@@ -3052,6 +3052,13 @@ export class EventStore {
     }).immediate();
   }
 
+  /** Run one live interrupted-turn settlement as a single immediate
+   * transaction. A failed write rolls every step back, leaving the execution
+   * and claim exactly as startup settlement expects to find them. */
+  settleOrdinarySdkInterruption<T>(settle: () => T): T {
+    return this.db!.transaction(settle).immediate();
+  }
+
   /** A Claude SDK command whose execution began but whose input its owner
    * proved was never yielded to the CLI before the runtime ended (for example,
    * an input refused before release). It is cancelled positively, as a

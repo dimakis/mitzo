@@ -25,6 +25,7 @@ type RestartStore = InterruptionStore &
 type LiveInterruptionStore = InterruptionStore &
   Pick<
     EventStore,
+    | 'settleOrdinarySdkInterruption'
     | 'interruptExecution'
     | 'cancelUndispatchedOrdinarySdkCommand'
     | 'settleUncertainOrdinarySdkCommand'
@@ -174,23 +175,31 @@ export interface EndedOrdinarySdkTurn {
  * durable evidence and unconfirmed tool calls are listed. An input proven
  * never yielded is cancelled positively instead (abandoned, not delivered).
  * Nothing is resent. Idempotent: a second call writes nothing. Returns the
- * durable notices it wrote, for live delivery. Store failures propagate to
- * the caller, which must report them; the chat then stays visibly blocked
- * until restart recovery can settle it. */
+ * durable notices it wrote, for live delivery. All writes form one
+ * transaction: a store failure rolls back to the unsettled state and
+ * propagates to the caller, which must report it; the chat then stays
+ * visibly blocked until startup settlement settles it the same way. */
 export function settleEndedOrdinarySdkTurn(
   store: LiveInterruptionStore,
   ended: EndedOrdinarySdkTurn,
 ): StoredEvent[] {
   const cause = 'runtime_ended' as const;
   const before = store.getSessionPredecessorSeq(ended.sessionId, Number.MAX_SAFE_INTEGER);
-  const cancelled =
-    !!ended.execution &&
-    !ended.inputYielded &&
-    store.cancelUndispatchedOrdinarySdkCommand(ended.execution, ended.commandId, cause);
-  const interrupted =
-    !!ended.execution && !cancelled && store.interruptExecution(ended.execution, 'interrupted');
-  const outcome = store.settleUncertainOrdinarySdkCommand(ended.sessionId, ended.commandId, cause);
-  if (interrupted) settleInterruptedTurn(store, ended.execution!, cause);
+  const { cancelled, interrupted, outcome } = store.settleOrdinarySdkInterruption(() => {
+    const cancelled =
+      !!ended.execution &&
+      !ended.inputYielded &&
+      store.cancelUndispatchedOrdinarySdkCommand(ended.execution, ended.commandId, cause);
+    const interrupted =
+      !!ended.execution && !cancelled && store.interruptExecution(ended.execution, 'interrupted');
+    const outcome = store.settleUncertainOrdinarySdkCommand(
+      ended.sessionId,
+      ended.commandId,
+      cause,
+    );
+    if (interrupted) settleInterruptedTurn(store, ended.execution!, cause);
+    return { cancelled, interrupted, outcome };
+  });
   if (cancelled || interrupted || outcome)
     log.info('Ended SDK turn settled', {
       code: 'ordinary_sdk_turn_interrupted',

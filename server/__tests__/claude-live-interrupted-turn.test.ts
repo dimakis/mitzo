@@ -379,45 +379,59 @@ it('settles a turn whose owner failed to record its input acknowledgement', asyn
   await x.nextMessageDispatches();
 });
 
-it('reports a settlement failure visibly and leaves it to restart settlement, never silently', async () => {
-  const x = await ownedClaudeChat();
-  const peer = await x.firstTurn();
-  x.acknowledge(peer);
-  x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
-  const interrupt = vi.spyOn(x.store, 'interruptExecution').mockImplementation(() => {
-    throw Error('SQLITE_FULL: database or disk is full');
-  });
-  peer.crash();
+it.each([
+  ['the execution transition', 'interruptExecution'],
+  ['the turn notice', 'append'],
+] as const)(
+  'reports a settlement failure at %s visibly and leaves it to restart settlement, never silently',
+  async (_label, failing) => {
+    const x = await ownedClaudeChat();
+    const peer = await x.firstTurn();
+    x.acknowledge(peer);
+    x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
+    const original = (x.store[failing] as (...args: unknown[]) => unknown).bind(x.store);
+    const interrupt = vi.spyOn(x.store, failing).mockImplementation(((...args: unknown[]) => {
+      // Fail only the settlement write: the transition itself, or the notice
+      // written after it (which must roll that transition back).
+      if (failing === 'interruptExecution' || (args[2] as { interruption?: unknown })?.interruption)
+        throw Error('SQLITE_FULL: database or disk is full');
+      return original(...args);
+    }) as never);
+    peer.crash();
 
-  await vi.waitFor(() => expect(x.chat.registry.findBySessionId(x.sessionId)).toBeFalsy(), {
-    timeout: 10_000,
-  });
-  // The live stream names the failure with a stable code and reference...
-  await vi.waitFor(() =>
-    expect(x.sent).toHaveBeenCalledWith(
+    await vi.waitFor(() => expect(x.chat.registry.findBySessionId(x.sessionId)).toBeFalsy(), {
+      timeout: 10_000,
+    });
+    // The live stream names the failure with a stable code and reference...
+    await vi.waitFor(() =>
+      expect(x.sent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'error',
+          error: expect.stringMatching(/could not record the outcome of this turn.*Reference: /),
+          runtimeFailure: expect.objectContaining({ runtimeFailureCode: 'recovery_unavailable' }),
+        }),
+      ),
+    );
+    // ...nothing was half-settled, and the chat explains why it is blocked
+    // rather than failing silently.
+    expect(x.store.getSession(x.sessionId)?.executionPhase).toBe('RUNNING');
+    expect(x.notices()).toEqual([]);
+    expect(x.continuation()).toEqual({
+      available: false,
+      reason: expect.stringMatching(/unconfirmed outcome/),
+    });
+    // Startup settlement (the same settlement path) recovers it after a restart.
+    interrupt.mockRestore();
+    const { recoverAfterRestart } = await import('../restart-interruption.js');
+    recoverAfterRestart(x.store);
+    expect(x.notices()).toEqual([
       expect.objectContaining({
-        type: 'error',
-        error: expect.stringMatching(/could not record the outcome of this turn.*Reference: /),
-        runtimeFailure: expect.objectContaining({ runtimeFailureCode: 'recovery_unavailable' }),
+        interruption: expect.objectContaining({
+          reason: 'server_restart',
+          uncertainOperations: [expect.objectContaining({ toolName: 'Bash' })],
+        }),
       }),
-    ),
-  );
-  // ...and the chat explains why it is blocked rather than failing silently.
-  expect(x.continuation()).toEqual({
-    available: false,
-    reason: expect.stringMatching(/unconfirmed outcome/),
-  });
-  // Startup settlement (the same settlement path) recovers it after a restart.
-  interrupt.mockRestore();
-  const { recoverAfterRestart } = await import('../restart-interruption.js');
-  recoverAfterRestart(x.store);
-  expect(x.notices()).toEqual([
-    expect.objectContaining({
-      interruption: expect.objectContaining({
-        reason: 'server_restart',
-        uncertainOperations: [expect.objectContaining({ toolName: 'Bash' })],
-      }),
-    }),
-  ]);
-  await x.nextMessageDispatches();
-});
+    ]);
+    await x.nextMessageDispatches();
+  },
+);

@@ -637,6 +637,9 @@ export class OrdinaryLocalVertexCommandOwner {
       this.owners.onTerminal?.(commandId);
       return this.#dispatch(preparationSignal, admittingCommandId);
     }
+    // The runtime can end while authority I/O above is awaited; its cleanup
+    // settlement has then run. A retired owner never claims or begins work.
+    if (this.#failed) throw Error('Original SDK owner unavailable');
     if (
       admission.state === 'reserved'
         ? !this.owners.store.claimOrdinaryLocalVertexCommandDispatch(commandId)
