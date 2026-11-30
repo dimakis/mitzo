@@ -1328,7 +1328,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '1147ff7a54279264c4573fb85baeb3d4cff826974f36794d0f28ca13113f2575',
   '../../frontend/src/lib/web-access-outcome.ts':
     '89b884c09d8c7b6b4c236bc4cba6fb4b2a775823e55a893f56241b488f39d803',
-  '../../frontend/src/main.tsx': '415bccb40c63cddffd1921c3b5c359619366d038d29caceec3e1a7b51f8da4d0',
+  '../../frontend/src/main.tsx': '7440e5dc43237b8a6c04ffbd2ee4355a003a269345d09c9923350e3e3fc4f23c',
   '../../frontend/src/pages/AgentLibrary.tsx':
     'e71c544e721388bcd86fc539d35ebd1ea243d1ee37e30edc113626dd66f382f6',
   '../../frontend/src/pages/BackupsView.css':
@@ -1424,7 +1424,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/__tests__/TodoWorkspace.test.tsx':
     '6da5dfa21630d242bb7d070c6487772106a81b31eccfb015f5ea999025d89427',
   '../../frontend/src/render-app.tsx':
-    'ee2bdd5da0ff5e7fe15d8e32f9ebc9c21fab60c5d7c2d6a9189336dd9a0d81aa',
+    '9cd74e0637e2282de3d90e1c5f2bdc18a9df307f8f97244ed8f8395ff8c5ac60',
   '../../frontend/src/styles/agent-library.css':
     '693c8477ad3e0c01bbab01d1054d3993475caa8b6b21b526e481d2f00ad6bdcd',
   '../../frontend/src/styles/chat-drafts.css':
