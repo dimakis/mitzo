@@ -1401,6 +1401,17 @@ it.each(
       return instance;
     });
     const chat = await import('../../server/chat.js');
+    /** A refused input is proven undelivered: its ended runtime leaves no
+     * running execution or unconfirmed claim that would block the next message. */
+    const expectRefusedInputSettled = (sessionId: string) => {
+      const meta = chat.eventStore.getSession(sessionId);
+      if (meta?.executionPhase)
+        expect(meta).toMatchObject({
+          executionPhase: 'TERMINAL',
+          executionTerminalReason: 'abandoned',
+        });
+      expect(chat.eventStore.hasUncertainOrdinaryCommand(sessionId)).toBe(false);
+    };
     chat.eventStore.upsertSession({
       sessionId: 'information-fixture',
       conversationSource: 'mitzo',
@@ -1627,6 +1638,7 @@ it.each(
           JSON.stringify([errors, services.diagnostics, spans, transport.send.mock.calls]),
         ).not.toMatch(/synthetic-secret|private\/account/);
         expect(errors[0].payload.runtimeFailure).not.toHaveProperty('failedCheck');
+        expectRefusedInputSettled(sessionId);
         return;
       }
       await vi.waitFor(() => expect(providerInputs).toHaveLength(1), { timeout: 10000 });
@@ -1664,6 +1676,7 @@ it.each(
       expect(JSON.stringify(events)).not.toContain('synthetic-secret');
       expect(JSON.stringify(transport.send.mock.calls)).not.toContain('synthetic-secret');
       expect(services.requests).toHaveLength(1);
+      expectRefusedInputSettled(sessionId);
       return;
     }
     // HTTP preparation has finished. A late deadline callback cannot abort the
