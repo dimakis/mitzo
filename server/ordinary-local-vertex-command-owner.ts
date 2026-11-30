@@ -190,6 +190,42 @@ export class OrdinaryLocalVertexCommandOwner {
     this.owners.query.abort();
     return { commandId: active.commandId, inputAcknowledged };
   }
+  /** The SDK query ended without settling its active turn: the CLI exited or
+   * crashed, this owner aborted after an identity, authority or store failure,
+   * or the query loop stopped early. Retire this owner (it never dispatches
+   * again) and return the exact command, its execution if one began and
+   * whether its input was released to the CLI, so the caller settles it.
+   * Undefined when no command was in flight: a matched result, Stop or
+   * escalation already settled it. */
+  runtimeEnded():
+    | { sessionId: string; commandId: string; execution?: ExecutionToken; inputYielded: boolean }
+    | undefined {
+    const active = this.#active;
+    const commandId = active?.commandId ?? this.#dispatchingCommandId;
+    // The final input fence runs before the prompt is yielded to the CLI, so
+    // an input that never passed it is proven undelivered.
+    const inputYielded = !!active && (this.#inputYielded || !!this.#inputUuid);
+    this.#failed = true;
+    this.#paused = true;
+    this.#active = undefined;
+    this.#dispatchingCommandId = undefined;
+    this.#inputUuid = undefined;
+    this.#inputDispatched = undefined;
+    this.#inputYielded = false;
+    // A Stop awaiting this turn's echo is honoured: the turn has ended.
+    const deferred = this.#deferredStop;
+    this.#deferredStop = undefined;
+    deferred?.resolve();
+    if (!commandId) return;
+    this.#pending = this.#pending.filter((id) => id !== commandId);
+    if (active) this.owners.onTerminal?.(commandId);
+    return {
+      sessionId: this.owners.sessionId,
+      commandId,
+      inputYielded,
+      ...(active ? { execution: active.execution } : {}),
+    };
+  }
   async stopBeforeInput(commandId: string, requestId: string): Promise<boolean> {
     if (
       this.#active?.commandId !== commandId ||
@@ -601,6 +637,9 @@ export class OrdinaryLocalVertexCommandOwner {
       this.owners.onTerminal?.(commandId);
       return this.#dispatch(preparationSignal, admittingCommandId);
     }
+    // The runtime can end while authority I/O above is awaited; its cleanup
+    // settlement has then run. A retired owner never claims or begins work.
+    if (this.#failed) throw Error('Original SDK owner unavailable');
     if (
       admission.state === 'reserved'
         ? !this.owners.store.claimOrdinaryLocalVertexCommandDispatch(commandId)

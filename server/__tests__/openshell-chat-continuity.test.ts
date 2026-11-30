@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { SUPPORTED_CODEX_CLI_VERSION } from '../codex-app-server-client.js';
 import { login, authenticateToken, revokeAuthSession } from '../auth.js';
 import { ordinaryOpenShellCodexTarget } from '../ordinary-openshell-codex-route.js';
 import { ordinaryOpenShellCodexContinuationTarget } from '../openshell-chat-continuity.js';
@@ -106,6 +108,42 @@ describe('OpenShell chat continuity across upgrades (offline)', () => {
     expect(ordinaryOpenShellCodexContinuationTarget(f)).toEqual({
       ...f.target,
       targetRevision: f.binding.execution.targetRevision,
+    });
+    expect(f).toEqual(before);
+  });
+  it('continues a chat bound under the reviewed 0.160.0 Codex pin on 0.171.0 without rewriting it', () => {
+    expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.171.0');
+    // Mirrors ordinaryOpenShellCodexTarget's identity tuple; the first assertion
+    // proves the mirror before deriving the 0.160.0 identity from it.
+    const identity = (version: string) =>
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            'ordinary-openshell-codex-target-v2',
+            'sandbox',
+            version,
+            'enabled',
+            config.cli,
+            config.workspace,
+            config.gateway,
+            config.gatewayEndpoint,
+            config.gatewayInsecure,
+            [],
+            config.workdir,
+            config.cliContract,
+          ]),
+        )
+        .digest('hex');
+    expect(identity(SUPPORTED_CODEX_CLI_VERSION)).toBe(target().targetRevision);
+    const original = identity('0.160.0');
+    expect(original).not.toBe(target().targetRevision);
+    const f = fixture();
+    f.binding.execution.targetRevision = original;
+    f.custody.binding = f.binding;
+    const before = structuredClone(f);
+    expect(ordinaryOpenShellCodexContinuationTarget(f)).toEqual({
+      ...f.target,
+      targetRevision: original,
     });
     expect(f).toEqual(before);
   });
