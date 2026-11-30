@@ -435,6 +435,12 @@ import {
   type ConnectionsRuntime,
 } from './connections-runtime.js';
 import { getLocalCommit, isUpdateAvailable } from './git-version.js';
+import {
+  CLIENT_BUILD_HEADER,
+  clientBuildHeader,
+  createClientDiagnosticsRouter,
+  frontendBuildId,
+} from './client-diagnostics.js';
 import { requestPerformance, mountObservedRouter } from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
 import {
@@ -551,6 +557,24 @@ app.use((_req, res, next) => {
   next();
 });
 
+// --- Served frontend build ---
+// Every API response names the served build so a client can detect that it is
+// running another release (a long-lived tab or a native app bundle).
+const indexHtmlPath = join(__dirname, '..', 'frontend', 'dist', 'index.html');
+let buildHash = '';
+let frontendBuild: string | null = null;
+try {
+  const indexHtml = readFileSync(indexHtmlPath, 'utf8');
+  buildHash = createHash('md5').update(indexHtml).digest('hex').slice(0, 8);
+  frontendBuild = frontendBuildId(indexHtml);
+} catch {
+  // Expected when frontend hasn't been built yet
+}
+app.use(
+  '/api',
+  clientBuildHeader(() => frontendBuild),
+);
+
 // --- CORS for non-same-origin clients (Capacitor iOS, etc.) ---
 // Mounted before yapper proxy so cross-origin voice requests get CORS headers.
 // Auth preflight must be observed before CORS responds without reaching the route.
@@ -566,7 +590,7 @@ if (CORS_ALLOWED_ORIGINS.length > 0) {
     if (origin && CORS_ALLOWED_ORIGINS.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+      res.setHeader('Access-Control-Expose-Headers', `Content-Disposition, ${CLIENT_BUILD_HEADER}`);
       res.vary('Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
@@ -814,6 +838,14 @@ mountObservedRouter(
 );
 // Preserve ordinary authentication responses, then require an operator before large bodies.
 installChatCommandJson(app, authMiddleware, operatorAuthMiddleware);
+// Small, schema-bounded client reports; mounted before the general 10 MB parser.
+app.use(
+  '/api/client-diagnostics',
+  authMiddleware,
+  requireSameOriginJson,
+  express.json({ limit: '16kb' }),
+  createClientDiagnosticsRouter(),
+);
 app.use(express.json({ limit: '10mb' }));
 app.use(
   createTelosImportRouter({
@@ -850,14 +882,6 @@ const loginLimiter = rateLimit({
 });
 
 // --- Version / update state ---
-
-const indexHtmlPath = join(__dirname, '..', 'frontend', 'dist', 'index.html');
-let buildHash = '';
-try {
-  buildHash = createHash('md5').update(readFileSync(indexHtmlPath)).digest('hex').slice(0, 8);
-} catch {
-  // Expected when frontend hasn't been built yet
-}
 
 const startupCommit = getLocalCommit();
 let updateAvailable = false;
@@ -962,7 +986,7 @@ export async function runUpdateCheck() {
 // --- Routes ---
 
 app.get('/api/version', (_req, res) =>
-  res.json({ hash: buildHash, commit: startupCommit, updateAvailable }),
+  res.json({ hash: buildHash, build: frontendBuild, commit: startupCommit, updateAvailable }),
 );
 
 app.post('/api/version/check', authMiddleware, async (_req, res) => {
