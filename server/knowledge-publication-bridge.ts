@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
-import { SessionRuntimeError } from './session-runtime-error.js';
+import { SessionRuntimeError, findSessionRuntimeError } from './session-runtime-error.js';
 import { isDeepStrictEqual } from 'node:util';
 import {
   parsePortableSpokePolicy,
@@ -100,12 +100,72 @@ const Manifest = z
   })
   .strict();
 
+/** The original cause's system code (ECONNREFUSED, ENOENT, UND_ERR_*), or TIMEOUT.
+ * Only an allowlisted code shape is kept: never messages, paths or addresses. */
+function systemErrorCode(error: unknown): string | undefined {
+  for (let depth = 0; depth < 4 && error instanceof Error; depth++) {
+    if (error.name === 'TimeoutError') return 'TIMEOUT';
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && /^(E[A-Z0-9]{2,20}|UND_ERR_[A-Z_]{1,30})$/.test(code))
+      return code;
+    error = error.cause;
+  }
+  return undefined;
+}
+
+type TransportFailure = 'publisher_unreachable' | 'publisher_status' | 'publisher_stream_failed';
 /** A bounded admission failure; never retain transport bodies, URLs, or credentials. */
 export class KnowledgePublicationUnavailableError extends Error {
-  constructor() {
+  readonly errorCode?: string;
+  constructor(
+    readonly reason: TransportFailure = 'publisher_unreachable',
+    readonly status?: number,
+    cause?: unknown,
+  ) {
     super('Fresh knowledge publication unavailable');
     this.name = 'KnowledgePublicationUnavailableError';
+    this.errorCode = systemErrorCode(cause);
   }
+}
+
+type StageFailure = 'publisher_response_invalid' | 'publication_rejected' | 'adapter_failed';
+// Tags the original error object with the stage it escaped, preserving its
+// identity and message for callers; classification never reads the message.
+const failedStages = new WeakMap<object, StageFailure>();
+async function stage<T>(reason: StageFailure, signal: AbortSignal, work: () => Promise<T>) {
+  try {
+    return await work();
+  } catch (error) {
+    if (!signal.aborted && typeof error === 'object' && error && !failedStages.has(error))
+      failedStages.set(error, reason);
+    throw error;
+  }
+}
+
+/** Stable failure category for logs: the stage that failed, never bodies, paths
+ * or credentials. Errors the bridge did not raise at a known stage stay
+ * `unexpected_failure`, so a defect is never reported as a verification result. */
+export function knowledgePublicationFailure(error: unknown): {
+  reason: string;
+  status?: number;
+  errorCode?: string;
+} {
+  const result = (reason: string, status?: number, errorCode = systemErrorCode(error)) => ({
+    reason,
+    ...(status === undefined ? {} : { status }),
+    ...(errorCode === undefined ? {} : { errorCode }),
+  });
+  if (error instanceof KnowledgePublicationUnavailableError)
+    return result(error.reason, error.status, error.errorCode);
+  const runtime = findSessionRuntimeError(error);
+  if (runtime?.code === 'knowledge_unavailable')
+    return result('adapter_failed', undefined, systemErrorCode(runtime.cause));
+  const failed = typeof error === 'object' && error ? failedStages.get(error) : undefined;
+  if (failed === 'publication_rejected' && systemErrorCode(error))
+    return result('publication_file_unavailable');
+  if (failed) return result(failed);
+  if (error instanceof Error && error.name === 'AbortError') return { reason: 'aborted' };
+  return result('unexpected_failure');
 }
 
 export class KnowledgePublicationBridge {
@@ -169,11 +229,34 @@ export class KnowledgePublicationBridge {
           signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
         },
       );
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
-      throw new KnowledgePublicationUnavailableError();
+      throw new KnowledgePublicationUnavailableError('publisher_unreachable', undefined, error);
     }
-    if (!response.ok) throw new KnowledgePublicationUnavailableError();
+    if (!response.ok)
+      throw new KnowledgePublicationUnavailableError('publisher_status', response.status);
+    const selection = await stage('publisher_response_invalid', signal, () =>
+      this.readSelection(response, signal),
+    );
+    const manifest = await stage('publication_rejected', signal, () =>
+      this.verify(selection, signal),
+    );
+    signal.throwIfAborted();
+    let bundle: Omit<KnowledgeBundleSelection, 'baselineSha256'>;
+    try {
+      bundle = await this.adapt(selection, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      // Retain the cause privately; wrappers can preserve a reviewed diagnosis
+      // without copying adapter output or granting permission to resend.
+      throw new SessionRuntimeError('knowledge_unavailable', { cause: error });
+    }
+    return stage('adapter_failed', signal, () =>
+      this.checkBundle(bundle, selection, manifest, signal),
+    );
+  }
+
+  private async readSelection(response: Response, signal: AbortSignal) {
     const reader = response.body?.getReader();
     if (!reader) throw new Error('Publication response missing');
     const chunks: Uint8Array[] = [];
@@ -181,9 +264,13 @@ export class KnowledgePublicationBridge {
     try {
       while (true) {
         signal.throwIfAborted();
-        const { done, value } = await reader.read().catch(() => {
+        const { done, value } = await reader.read().catch((error: unknown) => {
           signal.throwIfAborted();
-          throw new KnowledgePublicationUnavailableError();
+          throw new KnowledgePublicationUnavailableError(
+            'publisher_stream_failed',
+            undefined,
+            error,
+          );
         });
         if (done) break;
         bytes += value.byteLength;
@@ -197,18 +284,16 @@ export class KnowledgePublicationBridge {
       reader.releaseLock();
     }
     const raw = Buffer.concat(chunks).toString('utf8');
-    const selection = Selection.parse(JSON.parse(raw).current);
-    const manifest = await this.verify(selection, signal);
-    signal.throwIfAborted();
-    let bundle: Omit<KnowledgeBundleSelection, 'baselineSha256'>;
-    try {
-      bundle = await this.adapt(selection, signal);
-    } catch (error) {
-      signal.throwIfAborted();
-      // Retain the cause privately; wrappers can preserve a reviewed diagnosis
-      // without copying adapter output or granting permission to resend.
-      throw new SessionRuntimeError('knowledge_unavailable', { cause: error });
-    }
+    return Selection.parse(JSON.parse(raw).current);
+  }
+
+  /** The adapter's bundle must reproduce the verified publication exactly. */
+  private async checkBundle(
+    bundle: Omit<KnowledgeBundleSelection, 'baselineSha256'>,
+    selection: PublishedKnowledgeSelection,
+    manifest: z.infer<typeof Manifest>,
+    signal: AbortSignal,
+  ): Promise<KnowledgeBundleSelection> {
     if (bundle.sourceCommit !== selection.revision)
       throw new Error('Bundle revision differs from publication');
     if (!isAbsolute(bundle.seed)) throw new Error('Bundle seed must be absolute');

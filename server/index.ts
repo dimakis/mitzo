@@ -2,11 +2,7 @@
 import './deployment-maintenance-entry.js';
 import { bindTelosWorkUpdateBroadcast } from './telos-work-updates.js';
 import { installHostKnowledgeStore } from './published-host-knowledge.js';
-import {
-  knowledgeAdapterDiagnostic,
-  knowledgeFailureReason,
-  localKnowledgeStore,
-} from './knowledge-store-config.js';
+import { knowledgePrewarmDiagnostic, localKnowledgeStore } from './knowledge-store-config.js';
 import { createDeploymentRuntime } from './deployment-runtime.js';
 import { createDeploymentRouter } from './deployment-routes.js';
 import { getLocalCommit } from './git-version.js';
@@ -311,14 +307,13 @@ const localKnowledge = localKnowledgeStore(process.env, configuredOpenShellRunti
 if (localKnowledge) installHostKnowledgeStore(localKnowledge);
 const prewarmedKnowledge = configuredOpenShellRuntime?.knowledgeStore ?? localKnowledge;
 const knowledgePrewarming = startKnowledgePrewarming(prewarmedKnowledge, {
-  // A persistent cause (such as a deleted builder) must be distinguishable from a
-  // transient one; only bounded categories and identities are logged.
+  // A persistent cause (a failing publisher stage or a deleted builder) must be
+  // distinguishable from a transient one; only bounded, allowlisted fields are logged.
   onError: (error) =>
     log.warn('Knowledge conversion prewarming unavailable; commands use the last verified bundle', {
       stage: 'knowledge_prewarm',
       code: 'knowledge_prewarm_failed',
-      reason: knowledgeFailureReason(error),
-      ...knowledgeAdapterDiagnostic(error),
+      ...knowledgePrewarmDiagnostic(error),
       freshness: prewarmedKnowledge?.freshness?.(),
     }),
 });
