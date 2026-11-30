@@ -944,9 +944,14 @@ function SharedConversationBodyContent({
                   currentByMessage: {},
                   // Deferred history is a loading state, not a transcript of cards only.
                   launchRequests: [],
+                  // A failed read stays deferred (its ordinary messages are unverified)
+                  // but must not claim to still be checking; the rail names the cause.
                   beforeMessages: (
                     <p className="conversation-replay-status">
-                      Checking retained discussion history…
+                      {(presentation.error && !presentation.loading) ||
+                      (host.error && !host.confirmed)
+                        ? 'Couldn’t load the discussion history. Refresh to try again.'
+                        : 'Checking retained discussion history…'}
                     </p>
                   ),
                 }
