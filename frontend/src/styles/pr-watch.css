@@ -261,6 +261,19 @@
 .pr-watch-card-footer {
   font-size: var(--text-sm);
 }
+.pr-watch-summary {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+  overflow-wrap: anywhere;
+}
+.pr-watch-summary h3 {
+  margin: 0;
+  font-size: var(--text-base);
+}
+.pr-watch-summary p {
+  margin: 0;
+}
 .pr-watch-page {
   display: grid;
   gap: var(--space-4);

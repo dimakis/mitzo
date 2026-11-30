@@ -2,6 +2,7 @@ import { useId, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
   describePrMonitor,
+  PR_RETAINED_EVIDENCE_LABEL,
   type PrMonitorProjectionView,
   type PrMonitorStatus,
 } from '@mitzo/protocol';
@@ -11,9 +12,11 @@ import type { ManagedConnection } from '../types/connections';
 import {
   dismissPrWatchOperation,
   parsePrReference,
+  refreshSessionPrWatch,
   retryPrWatchOperation,
   startWatch,
   stopWatch,
+  usePrWatchRefresh,
   usePrWatchSnapshot,
   watchNewPr,
   type PrWatchOperation,
@@ -62,14 +65,7 @@ export function PrWatchBadge({
   );
 }
 
-function OperationNotice({
-  op,
-  passphraseLabel,
-}: {
-  op: PrWatchOperation;
-  passphraseLabel: string;
-}) {
-  const [passphrase, setPassphrase] = useState('');
+function OperationNotice({ op }: { op: PrWatchOperation }) {
   const verb = op.kind === 'register' ? 'Add' : op.kind === 'watch' ? 'Watch' : 'Stop watching';
   const role = op.state === 'blocked' || op.state === 'failed' ? 'alert' : 'status';
   const retryable = op.state === 'uncertain' || op.state === 'failed';
@@ -89,33 +85,13 @@ function OperationNotice({
         {op.message}
       </p>
       {retryable && (
-        <form
-          className="pr-watch-inline-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void retryPrWatchOperation(op, passphrase || undefined);
-            setPassphrase('');
-          }}
+        <button
+          type="button"
+          className="session-links-new"
+          onClick={() => void retryPrWatchOperation(op)}
         >
-          {op.needsPassphrase && (
-            <label>
-              {passphraseLabel}
-              <input
-                type="password"
-                autoComplete="current-password"
-                value={passphrase}
-                onChange={(e) => setPassphrase(e.target.value)}
-              />
-            </label>
-          )}
-          <button
-            type="submit"
-            className="session-links-new"
-            disabled={op.needsPassphrase && !passphrase}
-          >
-            Retry same request
-          </button>
-        </form>
+          Retry same request
+        </button>
       )}
       {op.state !== 'queued' && op.state !== 'uncertain' && (
         <button
@@ -147,7 +123,7 @@ export function PrWatchOperations({
   return (
     <div className="pr-watch-operations">
       {visible.map((op) => (
-        <OperationNotice key={op.requestId} op={op} passphraseLabel="Passphrase to confirm" />
+        <OperationNotice key={op.requestId} op={op} />
       ))}
     </div>
   );
@@ -182,7 +158,9 @@ export function PrWatchRow({
           <span>
             {status.freshness.state === 'current'
               ? `Checked ${formatAge(status.lastSuccessfulRefreshAt, now)}`
-              : status.freshness.label}
+              : status.lastSuccessfulRefreshAt === null
+                ? status.freshness.label
+                : `${status.freshness.label} · ${formatAge(status.lastSuccessfulRefreshAt, now)}`}
           </span>
         </span>
         {status.needsYouReason && (
@@ -266,18 +244,9 @@ export function PrWatchCard({
       op.subscriptionId === projection.subscription.id &&
       (op.state === 'queued' || op.state === 'uncertain'),
   );
-  const [confirming, setConfirming] = useState<'watch' | 'stop' | null>(null);
-  const [passphrase, setPassphrase] = useState('');
   const id = useId();
   const terminal = status.attention === 'done';
   const watchOn = status.watch.state === 'on' || status.watch.state === 'revoking';
-  const confirm = (event: FormEvent) => {
-    event.preventDefault();
-    if (confirming === 'watch') void startWatch(projection, passphrase);
-    if (confirming === 'stop') void stopWatch(projection);
-    setPassphrase('');
-    setConfirming(null);
-  };
   return (
     <section className="pr-watch-card" aria-labelledby={`${id}-title`}>
       <header className="pr-watch-card-header">
@@ -299,9 +268,10 @@ export function PrWatchCard({
             : 'status'
         }
       >
-        <strong>{status.freshness.label}.</strong> Last successful refresh{' '}
-        {formatAge(status.lastSuccessfulRefreshAt, now)}.
-        {status.freshness.detail ? ` ${status.freshness.detail}` : ''}
+        <strong>{status.freshness.label}</strong>
+        {status.lastSuccessfulRefreshAt !== null &&
+          ` · last successful refresh ${formatAge(status.lastSuccessfulRefreshAt, now)}`}
+        {status.freshness.detail ? `. ${status.freshness.detail}` : ''}
       </p>
       <dl className="pr-watch-facts">
         <div>
@@ -348,55 +318,13 @@ export function PrWatchCard({
           <ControlRow
             id={`${id}-watch`}
             title="Watch"
-            description={
-              status.watch.state === 'on' && status.watch.expiresAt
-                ? `${status.watch.detail} Until ${new Date(status.watch.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
-                : status.watch.detail
-            }
+            description={status.watch.detail}
             checked={watchOn}
             state={pending ? 'Checking' : status.watch.label}
             disabled={disabled || pending || status.watch.state === 'revoking'}
-            onToggle={() => setConfirming(watchOn ? 'stop' : 'watch')}
-          >
-            {confirming && (
-              <form className="pr-watch-inline-form" onSubmit={confirm}>
-                {confirming === 'watch' ? (
-                  <>
-                    <p>
-                      Watch reads CI and review status for this PR in the background, read-only, for{' '}
-                      up to 8 hours. It never fixes or merges.
-                    </p>
-                    <label>
-                      Passphrase to confirm
-                      <input
-                        type="password"
-                        autoComplete="current-password"
-                        value={passphrase}
-                        onChange={(e) => setPassphrase(e.target.value)}
-                        autoFocus
-                      />
-                    </label>
-                  </>
-                ) : (
-                  <p>Stop watching? The PR, its owner and the merge gate are unaffected.</p>
-                )}
-                <button
-                  type="submit"
-                  className="session-links-new"
-                  disabled={confirming === 'watch' && !passphrase}
-                >
-                  {confirming === 'watch' ? 'Start watching' : 'Stop watching'}
-                </button>
-                <button
-                  type="button"
-                  className="session-links-new"
-                  onClick={() => setConfirming(null)}
-                >
-                  Cancel
-                </button>
-              </form>
-            )}
-          </ControlRow>
+            // v008: reading status needs no approval; Watch and Stop are one tap.
+            onToggle={() => void (watchOn ? stopWatch(projection) : startWatch(projection))}
+          />
           <ControlRow
             id={`${id}-autofix`}
             title="Auto-fix flakes"
@@ -466,7 +394,6 @@ function WatchPullRequestForm({
   const [loadError, setLoadError] = useState('');
   const [connectionId, setConnectionId] = useState('');
   const [value, setValue] = useState('');
-  const [passphrase, setPassphrase] = useState('');
   const [error, setError] = useState('');
   const loadConnections = () => {
     if (connections) return;
@@ -500,19 +427,13 @@ function WatchPullRequestForm({
     const parsed = parsePrReference(value, allowed);
     if ('error' in parsed) return setError(parsed.error);
     setError('');
-    const secret = passphrase;
-    setPassphrase('');
     setValue('');
-    void watchNewPr(
-      sessionId,
-      {
-        ...parsed,
-        connectionId: connection.id,
-        connectionRevision: connection.revision,
-        expectedExecutionDigest: executionDigest,
-      },
-      secret,
-    );
+    void watchNewPr(sessionId, {
+      ...parsed,
+      connectionId: connection.id,
+      connectionRevision: connection.revision,
+      expectedExecutionDigest: executionDigest,
+    });
   };
   return (
     <details
@@ -558,31 +479,111 @@ function WatchPullRequestForm({
             aria-describedby={error ? `${sessionId}-pr-error` : undefined}
           />
         </label>
-        <label>
-          Passphrase to confirm
-          <input
-            type="password"
-            autoComplete="current-password"
-            value={passphrase}
-            onChange={(e) => setPassphrase(e.target.value)}
-          />
-        </label>
         {error && (
           <p role="alert" id={`${sessionId}-pr-error`}>
             {error}
           </p>
         )}
-        <p className="workspace-muted">Watch is read-only. Auto-fix and merging stay off.</p>
-        <button
-          type="submit"
-          className="session-links-new"
-          disabled={disabled || !value.trim() || !passphrase}
-        >
+        <p className="workspace-muted">
+          PR Watch reads GitHub only. Auto-fix and merging stay off.
+        </p>
+        <button type="submit" className="session-links-new" disabled={disabled || !value.trim()}>
           <UiIcon name="plus" size={16} />
           Watch
         </button>
       </form>
     </details>
+  );
+}
+
+/** Session details summary (v008): #1439's evidence rows, no controls. */
+export function PrWatchSessionSummary({ sessionId }: { sessionId: string }) {
+  usePrWatchRefresh({ sessionId });
+  const { inventory, projections } = useSessionPrStatuses(sessionId);
+  const now = useNow();
+  if (!inventory || (!projections.length && !inventory.error)) return null;
+  return (
+    <section className="pr-watch-summary" aria-labelledby={`${sessionId}-pr-summary`}>
+      <h3 id={`${sessionId}-pr-summary`}>Pull requests</h3>
+      {inventory.error && (
+        <p role="alert">
+          {inventory.error.message}
+          {inventory.data ? ` ${PR_RETAINED_EVIDENCE_LABEL}.` : ''}
+        </p>
+      )}
+      {projections.map((projection) => {
+        const status = describePrMonitor(projection, now);
+        return (
+          <dl className="pr-watch-facts" key={status.key}>
+            <div>
+              <dt>Pull request</dt>
+              <dd>
+                <a href={status.url} target="_blank" rel="noreferrer">
+                  {status.reference} <UiIcon name="arrowUpRight" size={16} />
+                </a>
+              </dd>
+            </div>
+            <div>
+              <dt>Observed head</dt>
+              <dd>
+                {status.headShort ? <code title={status.headSha!}>{status.headShort}</code> : '—'}
+              </dd>
+            </div>
+            <div>
+              <dt>State</dt>
+              <dd>
+                {status.merge.label} · {status.ci.label} · {status.review.label}
+              </dd>
+            </div>
+            <div>
+              <dt>Last successful refresh</dt>
+              <dd>
+                {status.freshness.state === 'current'
+                  ? formatAge(status.lastSuccessfulRefreshAt, now)
+                  : status.lastSuccessfulRefreshAt === null
+                    ? status.freshness.label
+                    : `${status.freshness.label} · ${formatAge(status.lastSuccessfulRefreshAt, now)}`}
+              </dd>
+            </div>
+            <div>
+              <dt>Next refresh</dt>
+              <dd>
+                {projection.subscription.nextRefreshAt === null
+                  ? 'Not scheduled'
+                  : projection.subscription.nextRefreshAt <= now
+                    ? 'Due now'
+                    : new Date(projection.subscription.nextRefreshAt).toLocaleTimeString()}
+              </dd>
+            </div>
+            <details className="pr-watch-events">
+              <summary>Activity and runtime</summary>
+              <p className="workspace-muted">
+                {projection.counters.observations} observations ·{' '}
+                {projection.counters.distinctEvents} distinct events · woke this chat{' '}
+                {projection.counters.wakes ?? 0}× · refresh {projection.refreshState}
+                {projection.diagnostic ? ` · ${projection.diagnostic.code}` : ''}
+              </p>
+            </details>
+          </dl>
+        );
+      })}
+      <div className="session-links-heading">
+        <button
+          type="button"
+          className="session-links-new"
+          disabled={inventory.loading}
+          onClick={() => void refreshSessionPrWatch(sessionId)}
+        >
+          {inventory.loading ? 'Refreshing…' : 'Refresh PR status'}
+        </button>
+        <Link
+          className="workspace-text-link"
+          to={`/chat/${encodeURIComponent(sessionId)}?access=links`}
+        >
+          Manage in Links &amp; access <UiIcon name="forward" size={16} />
+        </Link>
+      </div>
+    </section>
   );
 }
 

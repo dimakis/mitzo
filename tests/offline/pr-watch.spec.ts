@@ -159,6 +159,18 @@ for (const theme of ['dark', 'light'])
     const state = await serve(page, theme);
     await page.goto('/');
 
+    // Session details (v008): evidence rows only, with refresh and a route to manage.
+    await page.getByRole('link', { name: 'Session details' }).click();
+    const details = page.getByRole('region', { name: 'Pull requests' });
+    await expect(details).toContainText('Observed head');
+    await expect(details).toContainText(PR_FIXTURE_HEAD.slice(0, 7));
+    await expect(details).toContainText('Next refresh');
+    await expect(details.getByRole('button', { name: 'Refresh PR status' })).toBeEnabled();
+    await expect(details.getByRole('link', { name: /Manage in Links & access/ })).toBeVisible();
+    await expect(details.getByRole('switch')).toHaveCount(0);
+    await shot('session-details');
+    await page.getByRole('link', { name: 'Back to chat' }).click();
+
     // Header badge: most urgent dot plus an accessible count of PRs needing you.
     const trigger = page.getByRole('button', {
       name: 'Links & access, 2 watched pull requests, 1 needs you',
@@ -210,7 +222,7 @@ for (const theme of ['dark', 'light'])
     await page.getByRole('link', { name: /dimakis\/mitzo#1432/ }).click();
     const card = page.getByRole('region', { name: /dimakis\/mitzo#1432/ });
     await expect(card.locator('code')).toHaveText(PR_FIXTURE_HEAD.slice(0, 7));
-    await expect(card).toContainText('Last successful refresh 1 min ago');
+    await expect(card).toContainText('Current · last successful refresh 1 min ago');
     await expect(card).toContainText('All checks passed');
     await expect(card).toContainText('No open review findings');
     const watch = card.getByRole('switch', { name: 'Watch' });
@@ -223,11 +235,11 @@ for (const theme of ['dark', 'light'])
     await expect(merge).toHaveAccessibleDescription(/landing authorization/);
     await shot('pr-page');
 
-    // An unanswered stop is uncertain, never success, and other controls do not move.
+    // v008: the card toggle stops in one tap. An unanswered stop is uncertain,
+    // never success, and the other controls do not move.
     state.abortWrites = true;
     await watch.focus();
     await page.keyboard.press('Enter');
-    await card.getByRole('button', { name: 'Stop watching', exact: true }).click();
     await expect(card).toContainText('Stop watching dimakis/mitzo#1432: not confirmed');
     await expect(watch).toHaveText('Checking');
     await expect(autoFix).toHaveAttribute('aria-checked', 'false');

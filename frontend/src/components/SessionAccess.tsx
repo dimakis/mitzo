@@ -355,6 +355,15 @@ export function SessionAccess(props: Props) {
   useEffect(() => {
     if (page === 'links' && paneTrigger.current?.isConnected) paneTrigger.current.focus();
   }, [page]);
+  // Session details links here with ?access=links ("Manage in Links & access").
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('access') !== 'links') return;
+    url.searchParams.delete('access');
+    window.history.replaceState(window.history.state, '', url);
+    setPage('links');
+    setOpen(true);
+  }, []);
   useEffect(() => {
     const lost = () => setOpen(false);
     window.addEventListener(AUTH_LOST_EVENT, lost);

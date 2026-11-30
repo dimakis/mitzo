@@ -10,7 +10,6 @@ import {
   type PrMonitorProjectionView,
 } from '@mitzo/protocol';
 import { apiFetch, AUTH_RESTORED_EVENT } from './api-fetch';
-import { reauthorize } from './connections-api';
 
 /**
  * Shared PR Watch client state. The header badge, Links & access, the right
@@ -37,7 +36,6 @@ export type PrWatchOperation = {
   body: Record<string, unknown>;
   state: PrWatchOperationState;
   message: string;
-  needsPassphrase: boolean;
   updatedAt: number;
 };
 export type PrReadError = { kind: 'permission' | 'unavailable' | 'invalid'; message: string };
@@ -62,7 +60,6 @@ const STORAGE_KEY = 'mitzo.prWatch.operations.v1';
 const READ_TIMEOUT_MS = 15_000;
 const WRITE_TIMEOUT_MS = 25_000;
 const DELIVERED_RETENTION_MS = 120_000;
-export const PR_WATCH_DURATION_MINUTES = 480;
 
 function loadOperations(): PrWatchOperation[] {
   try {
@@ -269,7 +266,7 @@ function reconcile(sessionId: string, projections: PrMonitorProjectionView[]) {
           ...op,
           subscriptionId: match.subscription.id,
           state: 'delivered' as const,
-          message: 'Pull request added. Turn on Watch to read its status.',
+          message: 'Watching. PR Watch reads GitHub only.',
           updatedAt: now,
         };
       }
@@ -302,20 +299,10 @@ export function dismissPrWatchOperation(requestId: string) {
 }
 
 type Outcome = { state: PrWatchOperationState; message: string; result?: unknown };
-async function send(op: PrWatchOperation, passphrase: string | undefined): Promise<Outcome> {
-  let csrf: string | undefined;
-  if (op.needsPassphrase) {
-    if (!passphrase)
-      return { state: 'blocked', message: 'Enter your passphrase to confirm this change.' };
-    try {
-      csrf = (await reauthorize(passphrase)).csrf;
-    } catch {
-      return {
-        state: 'blocked',
-        message: 'Passphrase was not accepted. Nothing was changed.',
-      };
-    }
-  }
+/** v008: reading PR status is standing read-only access under the GitHub
+ * connection. Start, resume and Stop use the ordinary session only; there is
+ * no passphrase, duration or per-Watch review. */
+async function send(op: PrWatchOperation): Promise<Outcome> {
   const path =
     op.kind === 'register'
       ? '/pr-monitor'
@@ -329,7 +316,7 @@ async function send(op: PrWatchOperation, passphrase: string | undefined): Promi
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Mitzo-Access-Intent': 'manage-grants' },
-        body: JSON.stringify(csrf ? { ...op.body, csrf } : op.body),
+        body: JSON.stringify(op.body),
       },
       WRITE_TIMEOUT_MS,
     );
@@ -358,7 +345,7 @@ async function send(op: PrWatchOperation, passphrase: string | undefined): Promi
     return code === 'watch_scope_changed'
       ? {
           state: 'blocked',
-          message: 'The PR, connection or chat changed. Refresh and review Watch again.',
+          message: 'The PR, its GitHub connection or this chat changed. Refresh, then try again.',
         }
       : {
           state: 'uncertain',
@@ -375,7 +362,11 @@ async function send(op: PrWatchOperation, passphrase: string | undefined): Promi
     const receipt = PrMonitorRegistrationReceiptSchema.safeParse(result);
     if (!receipt.success || receipt.data.projection.subscription.conversationId !== op.sessionId)
       return { state: 'uncertain', message: 'The registration receipt could not be verified.' };
-    return { state: 'delivered', message: 'Pull request added.', result: receipt.data };
+    return {
+      state: 'delivered',
+      message: 'Watching. PR Watch reads GitHub only.',
+      result: receipt.data,
+    };
   }
   const authority = PrMonitorAuthoritySchema.safeParse(result);
   if (
@@ -393,9 +384,9 @@ async function send(op: PrWatchOperation, passphrase: string | undefined): Promi
   };
 }
 
-async function execute(op: PrWatchOperation, passphrase?: string): Promise<Outcome> {
+async function execute(op: PrWatchOperation): Promise<Outcome> {
   upsert({ ...op, state: 'queued', message: 'Sending…', updatedAt: Date.now() });
-  const outcome = await send(op, passphrase);
+  const outcome = await send(op);
   if (outcome.state !== 'delivered')
     console.warn('PR Watch change was not confirmed', {
       code: `pr_watch_${op.kind}_${outcome.state}`,
@@ -404,68 +395,31 @@ async function execute(op: PrWatchOperation, passphrase?: string): Promise<Outco
       subscriptionId: op.subscriptionId,
       requestId: op.requestId,
     });
-  upsert({ ...op, state: outcome.state, message: outcome.message, updatedAt: Date.now() });
+  const registered = (outcome.result as { projection?: PrMonitorProjectionView } | undefined)
+    ?.projection?.subscription.id;
+  upsert({
+    ...op,
+    subscriptionId: op.subscriptionId ?? registered ?? null,
+    state: outcome.state,
+    message: outcome.message,
+    updatedAt: Date.now(),
+  });
   void refreshSessionPrWatch(op.sessionId);
   return outcome;
 }
 
-function watchBody(p: PrMonitorProjectionView, scope: PrMonitorAuthority['scope']) {
-  return {
-    requestId: crypto.randomUUID(),
-    expectedRevision: p.subscription.revision,
-    expectedAuthorityRevision: p.subscription.watch?.revision ?? 0,
-    durationMinutes: PR_WATCH_DURATION_MINUTES,
-    reviewedScope: scope,
-  };
-}
-/** Scope reviewed for Watch, derived only from the server's retained subscription. */
-export function reviewedWatchScope(p: PrMonitorProjectionView): PrMonitorAuthority['scope'] | null {
-  const g = p.subscription.github;
-  if (!g.principalId) return null;
-  return {
-    connectionId: g.connectionId,
-    connectionRevision: g.identityRevision,
-    githubPrincipalId: g.principalId,
-    repositoryId: g.repositoryId,
-    prNodeId: g.prNodeId,
-  };
-}
 const reference = (p: PrMonitorProjectionView) =>
   `${p.subscription.github.owner}/${p.subscription.github.name}#${p.subscription.github.pr}`;
 
-export function startWatch(p: PrMonitorProjectionView, passphrase: string) {
-  const scope = reviewedWatchScope(p);
-  const body = scope ? watchBody(p, scope) : null;
-  const op: PrWatchOperation = {
-    requestId: body?.requestId ?? crypto.randomUUID(),
-    kind: 'watch',
-    sessionId: p.subscription.conversationId,
-    subscriptionId: p.subscription.id,
-    reference: reference(p),
-    body: body ?? {},
-    state: 'queued',
-    message: '',
-    needsPassphrase: true,
-    updatedAt: Date.now(),
-  };
-  if (!body) {
-    upsert({
-      ...op,
-      state: 'blocked',
-      message: 'The GitHub identity for this PR is not verified. Re-add the PR to review Watch.',
-    });
-    return Promise.resolve();
-  }
-  return execute(op, passphrase).then(() => undefined);
-}
-export function stopWatch(p: PrMonitorProjectionView) {
+function authorityChange(p: PrMonitorProjectionView, kind: 'watch' | 'stop') {
   const requestId = crypto.randomUUID();
   return execute({
     requestId,
-    kind: 'stop',
+    kind,
     sessionId: p.subscription.conversationId,
     subscriptionId: p.subscription.id,
     reference: reference(p),
+    // Exact-revision fences only; the server owns scope and lifetime.
     body: {
       requestId,
       expectedRevision: p.subscription.revision,
@@ -473,18 +427,17 @@ export function stopWatch(p: PrMonitorProjectionView) {
     },
     state: 'queued',
     message: '',
-    needsPassphrase: false,
     updatedAt: Date.now(),
   }).then(() => undefined);
 }
-/** Add a PR (registered paused) and, after its receipt, review Watch with the same proof. */
-export async function watchNewPr(
-  sessionId: string,
-  input: PrRegistrationInput,
-  passphrase: string,
-) {
+/** Resume read-only Watch in one tap. */
+export const startWatch = (p: PrMonitorProjectionView) => authorityChange(p, 'watch');
+/** Stop Watch. The PR, its owner and the merge gate are unaffected. */
+export const stopWatch = (p: PrMonitorProjectionView) => authorityChange(p, 'stop');
+/** Add a PR; the server starts read-only Watch with the registration. */
+export async function watchNewPr(sessionId: string, input: PrRegistrationInput) {
   const requestId = crypto.randomUUID();
-  const op: PrWatchOperation = {
+  await execute({
     requestId,
     kind: 'register',
     sessionId,
@@ -493,42 +446,12 @@ export async function watchNewPr(
     body: { requestId, ...input },
     state: 'queued',
     message: '',
-    needsPassphrase: true,
-    updatedAt: Date.now(),
-  };
-  const outcome = await execute(op, passphrase);
-  if (outcome.state !== 'delivered' || !outcome.result) return;
-  const receipt = outcome.result as {
-    projection: PrMonitorProjectionView;
-    reviewedScope: PrMonitorAuthority['scope'];
-  };
-  upsert({
-    ...op,
-    subscriptionId: receipt.projection.subscription.id,
-    state: 'delivered',
-    message: 'Pull request added.',
     updatedAt: Date.now(),
   });
-  const body = watchBody(receipt.projection, receipt.reviewedScope);
-  await execute(
-    {
-      requestId: body.requestId,
-      kind: 'watch',
-      sessionId,
-      subscriptionId: receipt.projection.subscription.id,
-      reference: op.reference,
-      body,
-      state: 'queued',
-      message: '',
-      needsPassphrase: true,
-      updatedAt: Date.now(),
-    },
-    passphrase,
-  );
 }
 /** Retry an uncertain or failed change with its original request ID and body. */
-export function retryPrWatchOperation(op: PrWatchOperation, passphrase?: string) {
-  return execute(op, passphrase).then(() => undefined);
+export function retryPrWatchOperation(op: PrWatchOperation) {
+  return execute(op).then(() => undefined);
 }
 
 /** Keep a session's (or the overview's) status fresh while something renders it. */

@@ -625,7 +625,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/SecretRelayDestinations.tsx':
     '1c2fc9a0d5e6121d7c3ad625629e6f3c58860ead1f2d472ea473d8f33d3299f6',
   '../../frontend/src/components/SessionAccess.tsx':
-    '47f5b95bdabd9ab60a1aebb0a23783e251834d607133bf953076e6ad97de841c',
+    '14b6aaa3c708368cfe3b15b6280302b3c2356a5aea6f61a44851ca6e39e74b53',
   '../../frontend/src/components/SessionActivityStatus.css':
     '2ca54a2ec355da7c210f8070916620dbe7a84518761844d68e2e5b0125741da3',
   '../../frontend/src/components/SessionActivityStatus.tsx':

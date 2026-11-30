@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PrMonitorInventorySchema, describePrMonitor, summarizePrMonitors } from '@mitzo/protocol';
+import {
+  PR_FIRST_OBSERVATION_LABEL,
+  PR_RETAINED_EVIDENCE_LABEL,
+  PrMonitorInventorySchema,
+  describePrMonitor,
+  summarizePrMonitors,
+} from '@mitzo/protocol';
 import { apiFetch } from '../api-fetch';
-import { reauthorize } from '../connections-api';
 import {
   parsePrReference,
   refreshSessionPrWatch,
@@ -11,6 +16,7 @@ import {
   startWatch,
   stopWatch,
   usePrWatchSnapshot,
+  watchNewPr,
 } from '../pr-watch-store';
 import {
   PR_FIXTURE_HEAD,
@@ -20,7 +26,6 @@ import {
 import { renderHook } from '@testing-library/react';
 
 vi.mock('../api-fetch', () => ({ apiFetch: vi.fn(), AUTH_RESTORED_EVENT: 'auth-restored' }));
-vi.mock('../connections-api', () => ({ reauthorize: vi.fn() }));
 
 const json = (status: number, body: unknown) =>
   ({ ok: status >= 200 && status < 300, status, json: async () => body }) as Response;
@@ -30,7 +35,6 @@ const snapshot = () => renderHook(() => usePrWatchSnapshot()).result.current;
 beforeEach(() => {
   sessionStorage.clear();
   resetPrWatchStore();
-  vi.mocked(reauthorize).mockResolvedValue({ csrf: 'proof', expiresAt: now + 60_000 });
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 afterEach(() => vi.resetAllMocks());
@@ -66,7 +70,28 @@ describe('describePrMonitor', () => {
     expect(status.freshness.state).toBe('dependency');
     expect(status.attention).toBe('failing');
     const old = prProjectionFixture({ now: now - 3600_000 });
-    expect(describePrMonitor(old, now).freshness.state).toBe('stale');
+    expect(describePrMonitor(old, now).freshness).toMatchObject({
+      state: 'stale',
+      label: PR_RETAINED_EVIDENCE_LABEL,
+    });
+  });
+
+  it("uses #1439's wording for quota, head changes, incomplete and first reads", () => {
+    const text = (code: 'quota_delayed' | 'head_changed' | 'rate_limited') => {
+      const p = prProjectionFixture({ now });
+      p.refreshState = code === 'quota_delayed' ? 'quota_delayed' : 'stale';
+      p.diagnostic = { code, stage: 'read', nextRefreshAt: null };
+      return describePrMonitor(p, now).freshness.detail;
+    };
+    expect(text('quota_delayed')).toBe('Refresh is waiting for its GitHub quota.');
+    expect(text('head_changed')).toBe('The PR head changed during refresh.');
+    expect(text('rate_limited')).toBe('GitHub rate limit reached.');
+    const partial = prProjectionFixture({ now });
+    partial.refreshState = 'partial';
+    expect(describePrMonitor(partial, now).freshness.detail).toBe('Evidence is incomplete.');
+    const first = prProjectionFixture({ now });
+    first.subscription.lastSuccessfulRefreshAt = null;
+    expect(describePrMonitor(first, now).freshness.label).toBe(PR_FIRST_OBSERVATION_LABEL);
   });
 
   it('reports a merge arm for an older head as disarmed by the new push', () => {
@@ -138,37 +163,65 @@ describe('PR Watch client state', () => {
   it('classifies blocked, failed, uncertain and delivered outcomes', async () => {
     const projection = prProjectionFixture({ now, watch: 'off' });
     vi.mocked(apiFetch).mockResolvedValueOnce(json(403, {}));
-    await startWatch(projection, 'pass');
+    await startWatch(projection);
     expect(snapshot().operations.at(-1)?.state).toBe('blocked');
 
     resetPrWatchStore();
     vi.mocked(apiFetch).mockResolvedValueOnce(json(400, {})).mockResolvedValue(json(503, {}));
-    await startWatch(projection, 'pass');
+    await startWatch(projection);
     expect(snapshot().operations.at(-1)?.state).toBe('failed');
 
     resetPrWatchStore();
     vi.mocked(apiFetch)
       .mockRejectedValueOnce(new TypeError('network'))
       .mockResolvedValue(json(503, {}));
-    await startWatch(projection, 'pass');
+    await startWatch(projection);
     expect(snapshot().operations.at(-1)?.state).toBe('uncertain');
 
     resetPrWatchStore();
     vi.mocked(apiFetch)
       .mockResolvedValueOnce(json(201, prWatchAuthorityFixture(projection, false, now)))
       .mockResolvedValue(json(503, {}));
-    await startWatch(projection, 'pass');
+    await startWatch(projection);
     expect(snapshot().operations.at(-1)?.state).toBe('delivered');
   });
 
-  it('a wrong passphrase blocks without sending the change', async () => {
-    vi.mocked(reauthorize).mockRejectedValue(new Error('denied'));
-    vi.mocked(apiFetch).mockResolvedValue(json(503, {}));
-    await startWatch(prProjectionFixture({ now, watch: 'off' }), 'wrong');
-    expect(vi.mocked(apiFetch).mock.calls.filter(([, init]) => init?.method === 'POST')).toEqual(
-      [],
-    );
-    expect(snapshot().operations.at(-1)?.state).toBe('blocked');
+  it('v008: Watch needs no passphrase, duration or scope, only revision fences', async () => {
+    const projection = prProjectionFixture({ now, watch: 'revoked' });
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(json(201, prWatchAuthorityFixture(projection, false, now)))
+      .mockResolvedValue(json(503, {}));
+    await startWatch(projection);
+    const [path, init] = vi.mocked(apiFetch).mock.calls[0];
+    expect(path).toBe(`/api/sessions/chat-1/access-grants/pr-watch/${projection.subscription.id}`);
+    expect(JSON.parse(String(init?.body))).toEqual({
+      requestId: expect.any(String),
+      expectedRevision: 3,
+      expectedAuthorityRevision: 2,
+    });
+    expect(snapshot().operations.at(-1)?.state).toBe('delivered');
+  });
+
+  it('adding a PR is one request and the server starts Watch', async () => {
+    const watching = prProjectionFixture({ now });
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(json(201, { projection: watching }))
+      .mockResolvedValue(json(503, {}));
+    await watchNewPr('chat-1', {
+      connectionId: watching.subscription.github.connectionId,
+      connectionRevision: 4,
+      owner: 'dimakis',
+      name: 'mitzo',
+      pr: 1432,
+      expectedExecutionDigest: 'd'.repeat(64),
+    });
+    const posts = vi.mocked(apiFetch).mock.calls.filter(([, i]) => i?.method === 'POST');
+    expect(posts).toHaveLength(1);
+    expect(JSON.parse(String(posts[0][1]?.body))).not.toHaveProperty('csrf');
+    expect(snapshot().operations.at(-1)).toMatchObject({
+      state: 'delivered',
+      subscriptionId: watching.subscription.id,
+    });
   });
 
   it('stopping Watch sends only the Watch revoke and never touches other authorities', async () => {
@@ -194,7 +247,7 @@ describe('PR Watch client state', () => {
     vi.mocked(apiFetch)
       .mockRejectedValueOnce(new TypeError('network'))
       .mockResolvedValue(json(503, {}));
-    await startWatch(projection, 'pass');
+    await startWatch(projection);
     const original = snapshot().operations.at(-1)!;
     const firstBody = JSON.parse(String(vi.mocked(apiFetch).mock.calls[0][1]?.body));
 
@@ -210,7 +263,7 @@ describe('PR Watch client state', () => {
     vi.mocked(apiFetch)
       .mockResolvedValueOnce(json(201, prWatchAuthorityFixture(projection, false, now)))
       .mockResolvedValue(json(503, {}));
-    await retryPrWatchOperation(snapshot().operations[0], 'pass');
+    await retryPrWatchOperation(snapshot().operations[0]);
     const retryBody = JSON.parse(String(vi.mocked(apiFetch).mock.calls[0][1]?.body));
     expect(retryBody.requestId).toBe(firstBody.requestId);
     expect(snapshot().operations[0].state).toBe('delivered');
@@ -220,7 +273,7 @@ describe('PR Watch client state', () => {
     const off = prProjectionFixture({ now, watch: 'off' });
     vi.mocked(apiFetch).mockRejectedValueOnce(new TypeError('network'));
     vi.mocked(apiFetch).mockResolvedValueOnce(json(503, {}));
-    await startWatch(off, 'pass');
+    await startWatch(off);
     expect(snapshot().operations.at(-1)?.state).toBe('uncertain');
     await refreshSessionPrWatch('chat-1'); // drain the refresh started by the change
     expect(snapshot().operations.at(-1)?.state).toBe('uncertain');

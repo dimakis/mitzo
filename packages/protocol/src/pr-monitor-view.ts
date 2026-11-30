@@ -150,9 +150,10 @@ export type PrMonitorOverview = {
   }[];
 };
 
+/** v008 registration starts Watch; older servers also return the reviewed scope. */
 export const PrMonitorRegistrationReceiptSchema = z.object({
   projection: PrMonitorProjectionWireSchema,
-  reviewedScope: PrMonitorAuthoritySchema.shape.scope,
+  reviewedScope: PrMonitorAuthoritySchema.shape.scope.optional(),
 });
 
 /** Display freshness. "Current" requires a recent complete successful refresh. */
@@ -210,18 +211,21 @@ const reviewLabels: Record<string, string> = {
   actionable: 'Review findings to address',
   partial: 'Review partly reported',
 };
+/** #1439's honest wording, adopted everywhere by the accepted v008 design. */
+export const PR_RETAINED_EVIDENCE_LABEL = 'Retained evidence · may be stale';
+export const PR_FIRST_OBSERVATION_LABEL = 'Waiting for first observation';
 const diagnosticText: Record<(typeof PR_MONITOR_DIAGNOSTIC_CODES)[number], string> = {
-  rate_limited: 'GitHub rate limit reached. Reads resume after the reset.',
-  read_failed: 'The last GitHub read failed. Retained status may be out of date.',
-  authority_unavailable: 'Watch authority is unavailable. Review Watch again to resume.',
+  rate_limited: 'GitHub rate limit reached.',
+  read_failed: 'The last GitHub read failed.',
+  authority_unavailable: 'Watch is unavailable for this PR. Tap Watch to resume.',
   connection_unavailable: 'The GitHub connection is unavailable or changed. Check Connections.',
   conversation_unavailable: 'This chat’s account or runtime changed. Refresh the chat.',
-  conversation_busy: 'The chat is busy. Status refresh is retrying.',
-  connection_busy: 'The GitHub connection is changing. Status refresh is retrying.',
-  head_changed: 'A new push arrived during the read. Refreshing for the new head.',
-  incomplete: 'GitHub returned incomplete status. Some checks or reviews are not shown.',
+  conversation_busy: 'The chat is busy. Refresh is retrying.',
+  connection_busy: 'The GitHub connection is changing. Refresh is retrying.',
+  head_changed: 'The PR head changed during refresh.',
+  incomplete: 'Evidence is incomplete.',
   retention_limit: 'Older evidence was compacted. Recent evidence is shown.',
-  quota_delayed: 'The shared GitHub budget is low. Refresh is delayed.',
+  quota_delayed: 'Refresh is waiting for its GitHub quota.',
 };
 const dependencyCodes = new Set([
   'authority_unavailable',
@@ -275,7 +279,7 @@ function authorityControl(
       ? {
           state: 'off',
           label: 'Off',
-          detail: 'Status is not read in the background.',
+          detail: 'Not watching. Tap Watch to read GitHub status for this PR.',
           expiresAt: null,
         }
       : {
@@ -289,14 +293,17 @@ function authorityControl(
     return {
       state: 'revoked',
       label: 'Stopped',
-      detail: 'Watch was stopped. Status is no longer read in the background.',
+      detail: 'Stopped. Status is no longer read. Tap Watch to resume.',
       expiresAt: null,
     };
   if (ref.expiresAt <= now)
     return {
       state: 'expired',
       label: 'Expired',
-      detail: `${kind === 'watch' ? 'Watch' : 'Auto-fix'} authority expired. Review it again to resume.`,
+      detail:
+        kind === 'watch'
+          ? 'Watch ended with its GitHub connection or chat. Tap Watch to resume.'
+          : 'Auto-fix authority expired.',
       expiresAt: ref.expiresAt,
     };
   return {
@@ -304,7 +311,7 @@ function authorityControl(
     label: 'On',
     detail:
       kind === 'watch'
-        ? 'Read-only status checks. Watch never pushes, fixes or merges.'
+        ? 'Reads GitHub status only. Never pushes, fixes or merges.'
         : 'Reruns known-flaky jobs within its bounded authority.',
     expiresAt: ref.expiresAt,
   };
@@ -330,47 +337,36 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   );
   const autoFix = authorityControl(s.autoFix, now, 'autoFix', false);
 
+  // Retained evidence is always labelled with its age by the renderer and is
+  // never presented as current unless the last refresh is complete and recent.
   let freshness: PrFreshness;
   if (watch.state === 'revoked' || watch.state === 'off')
-    freshness = {
-      state: s.lastSuccessfulRefreshAt === null ? 'pending' : 'stale',
-      label: s.lastSuccessfulRefreshAt === null ? 'Not checked' : 'Not refreshing',
-      detail:
-        s.lastSuccessfulRefreshAt === null
-          ? 'Turn on Watch to read status in the background.'
-          : 'Watch is off. The last observed status is shown.',
-    };
+    freshness =
+      s.lastSuccessfulRefreshAt === null
+        ? { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: watch.detail }
+        : { state: 'stale', label: PR_RETAINED_EVIDENCE_LABEL, detail: watch.detail };
   else if (diagnostic && (dependencyCodes.has(diagnostic.code) || view.refreshState === 'blocked'))
     freshness = { state: 'dependency', label: 'Blocked', detail: diagnosticText[diagnostic.code] };
   else if (diagnostic && (diagnostic.code === 'read_failed' || view.refreshState === 'backoff'))
     freshness = {
       state: 'error',
-      label: 'Refresh failing',
+      label: PR_RETAINED_EVIDENCE_LABEL,
       detail: diagnosticText[diagnostic.code],
     };
   else if (s.lastSuccessfulRefreshAt === null)
-    freshness = {
-      state: 'pending',
-      label: 'Not checked yet',
-      detail:
-        watch.state === 'on'
-          ? 'The first status read is pending.'
-          : 'Turn on Watch to read status in the background.',
-    };
+    freshness = { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: null };
   else if (
     view.refreshState !== 'current' ||
     (!closed && now - s.lastSuccessfulRefreshAt > PR_MONITOR_STALE_AFTER_MS)
   )
     freshness = {
       state: 'stale',
-      label: 'Stale',
+      label: PR_RETAINED_EVIDENCE_LABEL,
       detail: diagnostic
         ? diagnosticText[diagnostic.code]
         : view.refreshState === 'partial'
           ? diagnosticText.incomplete
-          : watch.state === 'on'
-            ? 'Status has not refreshed recently.'
-            : 'Watch is off, so status is not refreshed.',
+          : null,
     };
   else freshness = { state: 'current', label: 'Current', detail: null };
 
