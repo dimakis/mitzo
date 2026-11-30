@@ -157,7 +157,8 @@ export class SessionPromptService {
     if (!wakes || this.closed) return;
     let intents: ReturnType<PrWakeSource['collect']>;
     try {
-      intents = wakes.collect(Date.now());
+      // Read-only pre-check: nothing new means no write transaction at all.
+      intents = wakes.collect(Date.now(), (key, ids) => this.store.unrecordedPrEvents(key, ids));
     } catch (error) {
       log.warn('PR Watch wake collection unavailable', {
         stage: 'collect',

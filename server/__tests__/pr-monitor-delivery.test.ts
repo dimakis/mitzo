@@ -60,14 +60,13 @@ afterEach(() =>
     .forEach((fn) => fn()),
 );
 
-function fixture(runtime: Binding = binding()) {
+function fixture(runtime: Binding = binding(), pageSize?: number) {
   const root = mkdtempSync(join(tmpdir(), 'pr-delivery-'));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const path = join(root, 'events.db');
   const events = new EventStore(path);
   cleanup.push(() => events.close());
   events.upsertSession({ sessionId: CHAT });
-  const id = randomUUID();
   const execution = {
     binding: runtime,
     selectionRevision: 's1',
@@ -75,35 +74,42 @@ function fixture(runtime: Binding = binding()) {
     workspaceId: 'workspace',
   };
   const s = events.prMonitor;
-  s.create(randomUUID(), {
-    version: 1,
-    id,
-    revision: 1,
-    operatorId: OP,
-    conversationId: CHAT,
-    github: {
-      connectionId: randomUUID(),
-      identityRevision: '1',
-      repositoryId: 'repo-node',
-      owner: 'owner',
-      name: 'repo',
-      pr: 7,
-      prNodeId: 'pr-node',
-    },
-    execution,
-    head: null,
-    watch: null,
-    autoFix: null,
-    merge: null,
-    lifecycle: 'paused',
-    lastAttemptAt: null,
-    lastSuccessfulRefreshAt: null,
-    nextRefreshAt: null,
-    snapshotRevision: 0,
-    eligibilityRevision: 0,
-    eligibilityDigest: 'b'.repeat(64),
-  });
-  const watch = (change: (previous: ReturnType<typeof s.authority>) => object) => {
+  /** One subscription per PR in the same chat; distinct PR node identities. */
+  const create = (pr = 7) => {
+    const sid = randomUUID();
+    s.create(randomUUID(), {
+      version: 1,
+      id: sid,
+      revision: 1,
+      operatorId: OP,
+      conversationId: CHAT,
+      github: {
+        connectionId: randomUUID(),
+        identityRevision: '1',
+        repositoryId: 'repo-node',
+        owner: 'owner',
+        name: 'repo',
+        pr,
+        prNodeId: pr === 7 ? 'pr-node' : `pr-node-${pr}`,
+      },
+      execution,
+      head: null,
+      watch: null,
+      autoFix: null,
+      merge: null,
+      lifecycle: 'paused',
+      lastAttemptAt: null,
+      lastSuccessfulRefreshAt: null,
+      nextRefreshAt: null,
+      snapshotRevision: 0,
+      eligibilityRevision: 0,
+      eligibilityDigest: 'b'.repeat(64),
+    });
+    return sid;
+  };
+  const id = create();
+  const watch = (change: (previous: ReturnType<typeof s.authority>) => object, id_ = id) => {
+    const id = id_;
     const view = s.read(OP, CHAT, id);
     const previous = s.authority(id, 'pr-watch');
     return s.mutateAuthority({
@@ -135,7 +141,7 @@ function fixture(runtime: Binding = binding()) {
             connectionRevision: '1',
             githubPrincipalId: '42',
             repositoryId: 'repo-node',
-            prNodeId: 'pr-node',
+            prNodeId: view.subscription.github.prNodeId,
           },
           settingsDigest: null,
           maxAttemptsPerBatch: null,
@@ -146,7 +152,8 @@ function fixture(runtime: Binding = binding()) {
         }) as never,
     });
   };
-  const publish = (findings: PrMonitorFinding[], head = HEAD, baseline = false) => {
+  const publish = (findings: PrMonitorFinding[], head = HEAD, baseline = false, id_ = id) => {
+    const id = id_;
     const view = s.read(OP, CHAT, id);
     return s.publish({
       operatorId: OP,
@@ -180,6 +187,7 @@ function fixture(runtime: Binding = binding()) {
     execution: (cid) => ports.execution(cid),
     hasPersistentRevocationAuthority: () => ports.persistent(),
     isLoginCurrent: (auth) => ports.loginCurrent(auth),
+    ...(pageSize ? { pageSize } : {}),
   });
   // Native ordinary admission boundary: busy state, admission and its receipt.
   const port = {
@@ -205,6 +213,7 @@ function fixture(runtime: Binding = binding()) {
   });
   return {
     id,
+    create,
     s,
     port,
     ports,
@@ -377,9 +386,11 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
     f.publish([failure(9)], HEAD2);
     f.port.inspect.mockResolvedValue({ busy: false });
     await f.service.tick();
+    // The new head is not held behind the superseded wake; the old one is cancelled.
     const all = f.prompts.deliveries().filter((d) => d.kind === 'pr-monitor');
-    expect(all.map((d) => [d.state, d.reason, d.pr!.headSha])).toEqual([
+    expect(all.map((d) => [d.state, d.reason ?? null, d.pr!.headSha])).toEqual([
       ['cancelled', 'stale_head', HEAD],
+      ['accepted', null, HEAD2],
     ]);
     await f.service.tick();
     expect(f.port.deliver).toHaveBeenCalledTimes(1);
@@ -519,5 +530,64 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
     await f.service.tick();
     expect(f.port.deliver).toHaveBeenCalledTimes(1);
     expect(f.receipt()).toMatchObject({ delivery: { state: 'delivered' }, wakes: 1 });
+  });
+
+  it('names only events not yet woken, so a follow-up wake never repeats handled work', async () => {
+    const f = actionable();
+    await f.service.tick();
+    f.publish([failure(), failure(3)]);
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(2);
+    const second = f.port.deliver.mock.calls[1]![0];
+    expect(second.pr!.eventIds).toHaveLength(1);
+    expect(second.text).toContain('/job/3');
+    expect(second.text).not.toContain('/job/2');
+  });
+
+  it('lets a new head or a renewed Watch wake past an old receipt that stays uncertain', async () => {
+    const f = actionable();
+    f.port.deliver.mockRejectedValueOnce(Error('reply lost'));
+    f.port.receipt.mockReturnValue('uncertain');
+    await f.service.tick();
+    const stuck = f.receipt().delivery!;
+    expect(stuck.state).toBe('uncertain');
+    // Same head and Watch: still held for reconciliation.
+    f.publish([failure(), failure(3)]);
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(1);
+    // Renewed Watch: a new baseline, then a new actionable event wakes once.
+    f.watch(() => ({}));
+    f.publish([failure(), failure(3)], HEAD, true);
+    f.publish([failure(), failure(3), failure(4)]);
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(2);
+    expect(f.port.deliver.mock.calls[1]![0].text).toContain('/job/4');
+    // New head: not blocked by either earlier receipt.
+    f.port.receipt.mockReturnValue('absent');
+    f.publish([failure(9)], HEAD2);
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(3);
+    expect(f.prompts.delivery(stuck.id).state).toBe('uncertain');
+    expect(f.port.deliver.mock.calls.filter(([d]) => d.id === stuck.id)).toHaveLength(1);
+  });
+
+  it('rotates candidates so persistent, already-woken failures cannot starve a new one', async () => {
+    const f = fixture(binding(), 1);
+    const old = f.id,
+      fresh = f.create(8);
+    for (const sid of [old, fresh]) {
+      f.watch(() => ({}), sid);
+      f.publish([], HEAD, true, sid);
+    }
+    f.publish([failure()], HEAD, false, old);
+    await f.service.tick();
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(1);
+    // The old outbox keeps its earlier availableAt and stays first in order.
+    f.publish([failure()], HEAD, false, old);
+    f.publish([failure(5)], HEAD, false, fresh);
+    for (let i = 0; i < 3; i++) await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(2);
+    expect(f.port.deliver.mock.calls[1]![0].pr!.subscriptionId).toBe(fresh);
   });
 });

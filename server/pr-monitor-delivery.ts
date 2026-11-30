@@ -14,9 +14,16 @@ export type PrWakeVerdict = 'ready' | 'defer' | { cancel: PrMonitorDeliveryReaso
  * scheduler, provider client or admission; it only decides what may be queued
  * and whether a queued wake is still current. */
 export interface PrWakeSource {
-  collect(now: number): SessionPromptPrWakeIntent[];
+  /** `unrecorded` is the queue owner's read-only filter: event ids not yet
+   * recorded for this subscription, or none while an earlier wake for the same
+   * generation and Watch revision is unreconciled. */
+  collect(now: number, unrecorded: PrWakeUnrecorded): SessionPromptPrWakeIntent[];
   check(delivery: SessionPromptDelivery, now: number): PrWakeVerdict;
 }
+export type PrWakeUnrecorded = (
+  key: { subscriptionId: string; generation: number; watchRevision: number },
+  eventIds: string[],
+) => string[];
 
 type Execution = PrMonitorSubscription['execution'];
 const SUMMARY_LIMIT = 280;
@@ -60,6 +67,8 @@ export function createPrMonitorDelivery(options: {
   execution(conversationId: string): Execution;
   hasPersistentRevocationAuthority(): boolean;
   isLoginCurrent(auth: AuthSession): boolean;
+  /** Candidates read per collection tick (default 50). */
+  pageSize?: number;
 }): PrWakeSource {
   const authority = (
     view: PrMonitorObservation,
@@ -104,14 +113,33 @@ export function createPrMonitorDelivery(options: {
       ? (events as PrMonitorEvent[])
       : null;
   };
+  // Keyset rotation: long-lived, already-woken outboxes cannot starve new ones.
+  const pageSize = options.pageSize ?? 50;
+  let after: { availableAt: number; id: string } | null = null;
   return {
-    collect(now) {
+    collect(now, unrecorded) {
       const intents: SessionPromptPrWakeIntent[] = [];
-      for (const view of options.store.wakeCandidates(now)) {
+      const page = options.store.wakeCandidates(now, after, pageSize);
+      const last = page.at(-1);
+      after =
+        page.length < pageSize || !last?.outbox
+          ? null
+          : { availableAt: last.outbox.availableAt, id: last.subscription.id };
+      for (const view of page) {
         const s = view.subscription;
         if (view.refreshState !== 'current' || s.lifecycle !== 'watching' || !view.outbox) continue;
-        const events = currentEvents(view, view.outbox.eventIds);
-        if (!events?.length) continue;
+        const current = currentEvents(view, view.outbox.eventIds);
+        if (!current?.length) continue;
+        const watchRevision = s.watch?.revision ?? 0;
+        const fresh = new Set(
+          unrecorded(
+            { subscriptionId: s.id, generation: view.outbox.generation, watchRevision },
+            current.map((e) => e.id),
+          ),
+        );
+        // The wake names only events not yet woken: text and receipt agree.
+        const events = current.filter((e) => fresh.has(e.id));
+        if (!events.length) continue;
         const granted = authority(view, now);
         const runtime = execution(s);
         const blocked =
@@ -127,6 +155,7 @@ export function createPrMonitorDelivery(options: {
           eventIds: events.map((e) => e.id),
           headSha: view.outbox.headSha,
           generation: view.outbox.generation,
+          watchRevision,
           text: prWakeText(view, events),
           auth: 'auth' in granted ? granted.auth : { id: 'none', expiresAt: 0 },
           blocked,

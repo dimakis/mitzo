@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   SessionTimerCreateSchema,
   SessionTimerChangeSchema,
@@ -26,6 +27,8 @@ export interface SessionPromptPrWake {
   eventIds: string[];
   headSha: string;
   generation: number;
+  /** pr-watch authority revision at collection; a renewal starts a new key. */
+  watchRevision: number;
 }
 export interface SessionPromptDelivery {
   id: string;
@@ -99,6 +102,9 @@ export class SessionPromptStore {
       );
       CREATE INDEX IF NOT EXISTS session_prompt_pr_wake_delivery
         ON session_prompt_pr_wakes(subscription_id, delivery_id);
+      CREATE INDEX IF NOT EXISTS session_prompt_delivery_pr_subscription
+        ON session_prompt_deliveries(json_extract(data, '$.pr.subscriptionId'))
+        WHERE json_extract(data, '$.pr.subscriptionId') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS session_prompt_delivery_state
         ON session_prompt_deliveries(json_extract(data, '$.state'));
       CREATE INDEX IF NOT EXISTS session_prompt_timer_status
@@ -441,28 +447,38 @@ export class SessionPromptStore {
       return delivery;
     });
   }
-  /** Record one PR Watch wake for event identities not already recorded for this
-   * subscription. Duplicate polls/webhooks and restarts find every identity
-   * mapped and record nothing. While an earlier wake is queued, dispatching or
-   * uncertain, nothing new is recorded: its receipt must be reconciled first. */
+  /** Read-only: event ids not yet recorded for this subscription. Returns none
+   * while an earlier wake for the same head generation and Watch revision is
+   * queued, dispatching or uncertain: its receipt must be reconciled first. A
+   * new head or renewed Watch is not blocked by an old unreconciled receipt,
+   * which stays uncertain and is never resent. */
+  unrecordedPrEvents(
+    key: { subscriptionId: string; generation: number; watchRevision: number },
+    eventIds: string[],
+  ): string[] {
+    if (
+      this.db
+        .prepare(
+          "SELECT 1 FROM session_prompt_deliveries WHERE json_extract(data,'$.pr.subscriptionId')=? AND json_extract(data,'$.state') IN ('pending','dispatching','uncertain') AND json_extract(data,'$.pr.generation')=? AND coalesce(json_extract(data,'$.pr.watchRevision'),0)=? LIMIT 1",
+        )
+        .get(key.subscriptionId, key.generation, key.watchRevision)
+    )
+      return [];
+    const seen = this.db.prepare(
+      'SELECT 1 FROM session_prompt_pr_wakes WHERE subscription_id=? AND event_id=?',
+    );
+    return [...new Set(eventIds)].sort().filter((id) => !seen.get(key.subscriptionId, id));
+  }
+  /** Record one PR Watch wake for exactly the intent's unrecorded event ids.
+   * Duplicate polls/webhooks and restarts find every identity mapped and record
+   * nothing. If anything changed since collection, nothing is recorded and the
+   * next tick recollects, so the stored text always matches its event ids. */
   recordPrWake(intent: SessionPromptPrWakeIntent, now = Date.now()): SessionPromptDelivery | null {
     return this.db
       .transaction(() => {
-        if (
-          this.db
-            .prepare(
-              "SELECT 1 FROM session_prompt_deliveries WHERE json_extract(data,'$.pr.subscriptionId')=? AND json_extract(data,'$.state') IN ('pending','dispatching','uncertain') LIMIT 1",
-            )
-            .get(intent.subscriptionId)
-        )
-          return null;
-        const seen = this.db.prepare(
-          'SELECT 1 FROM session_prompt_pr_wakes WHERE subscription_id=? AND event_id=?',
-        );
-        const eventIds = [...new Set(intent.eventIds)]
-          .sort()
-          .filter((eventId) => !seen.get(intent.subscriptionId, eventId));
-        if (!eventIds.length) return null;
+        const eventIds = this.unrecordedPrEvents(intent, intent.eventIds);
+        const requested = [...new Set(intent.eventIds)].sort();
+        if (!eventIds.length || !isDeepStrictEqual(eventIds, requested)) return null;
         const closed = this.db
           .prepare('SELECT 1 FROM session_prompt_closed_sessions WHERE session_id=?')
           .get(intent.recipientSessionId);
@@ -491,6 +507,7 @@ export class SessionPromptStore {
             eventIds,
             headSha: intent.headSha,
             generation: intent.generation,
+            watchRevision: intent.watchRevision,
           },
         };
         this.saveDelivery(delivery);
