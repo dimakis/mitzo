@@ -223,8 +223,9 @@ Credentials remain host-side and are excluded from publications and sandbox cont
 
 ### Deploy-time adapter migration
 
-On 28 November 2026 release cleanup deleted the enrolled builder under
-`~/tools/mitzo-releases`, which blocked publication. `scripts/deploy.sh` now runs
+On 28 November 2026 the enrolled builder under `~/tools/mitzo-releases` was found
+deleted. Who deleted it is unproven, and publication had been blocked since 20
+November, about eight days. `scripts/deploy.sh` now runs
 `scripts/migrate-knowledge-adapter.mjs` immediately before restarting the server.
 The script reads the enrollment from the release `.env` and works as follows:
 
@@ -248,6 +249,20 @@ in that case, restore both files from their newest `.bak-*` copies. Each run
 appends one line, with a stage and a bounded reason, to
 `logs/deploy-checks.jsonl`. To repin later, change the pinned MGMT commit
 through a reviewed PR.
+
+The migration only moves enrollment forward, so it never undoes an operator's
+deliberate change:
+
+- It migrates the builder only while `builderSourceUrl` is absent, which is the
+  pre-migration layout. A builder it manages is still re-checked on every deploy.
+- It repins the release only when the enrolled `releaseCommit` is an ancestor
+  of the repository pin.
+- A newer or unrelated operator pin, or an operator's own builder, is left
+  unchanged and logged as `preserved`.
+
+Because the pin is reviewed in this repository, the migration does not use the
+`--allow-knowledge-enrollment-change` opt-out. That flag guards the choice of
+store, not the adapter release pinned here.
 
 The MGMT adapter configuration names private `root`, identical `sourceUrl`, pinned
 `mitzoRepo` and `builderCommit`. Its state directory must already exist, belong to
