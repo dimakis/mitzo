@@ -1013,6 +1013,22 @@ Inbox reuses the shared collection rows, full-content inspector, heading, icons 
 
 Inbox keeps a reading surface of at least three shared control heights on phones. If the heading and refinements exceed the available vertical space, the collection itself can scroll while its list remains usable. Check short native viewports and large text with body scrolling locked.
 
+## Earlier messages in a paged transcript
+
+Opening a chat installs only the newest screenful of its history. While older
+history remains on the server, `EarlierMessages` is the first transcript entry:
+a full-width, unboxed divider row (the compaction-marker pattern, not a card)
+with a `UiIcon`, accent text and a `--control-height` target. Reaching it loads
+the next page automatically; its button stays available for keyboard and
+assistive use. Loading disables the button and says so. A failure stays in the
+row as an alert with an explicit retry and is never retried automatically.
+Prepending a page keeps the reader on the same content (restoring the distance
+from the bottom, since WebKit has no scroll anchoring); a reader following the
+live bottom is unaffected. Reply quotes resolve from originals the server returns
+with the page, and a compaction marker whose message is not loaded yet appears
+with that page rather than at the end as position-unknown. The row disappears
+once the history is complete.
+
 ## Chat activity disclosure
 
 Composer utilities use quiet shared icons, with their names available to assistive

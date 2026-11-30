@@ -29,6 +29,12 @@ export function verifyPreparedSeed(
 
 export function canonicalJsonPayload(value: unknown): string;
 
+export function verifyRuntimeImageCodex(
+  manifest: { runtime: Record<string, unknown> & { codexVersion?: string } },
+  versionOutput: string,
+  pinFile: string,
+): string;
+
 export function validateSeedBaseline(
   baseline: Record<string, unknown>,
   manifest: Record<string, unknown>,

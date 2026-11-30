@@ -6,25 +6,36 @@ import {
   replayEventsToTranscript,
   type RawSdkMessage,
   type ReplayInitialCommand,
+  type RestoredMessage,
 } from './conversation-transcript.js';
 import { restoreOwnedVertexInitialPrompt } from './ordinary-local-vertex-replay.js';
+import { createSessionEventCache } from './session-event-cache.js';
+import { selectTranscriptPage, type TranscriptPageBounds } from './transcript-page.js';
 import {
   annotateTranscriptAge,
   observeTranscriptAsync,
   observeTranscriptSync,
 } from './transcript-observation.js';
 
+/** Providers whose first command may be restored from retained custody. */
+const OWNED_REPLAY_PROVIDERS: readonly string[] = [
+  'anthropic-vertex',
+  'anthropic-claude',
+  'anthropic-api',
+];
+
 interface Dependencies {
   store: Pick<
     EventStore,
     | 'getSession'
     | 'getInitialCommand'
-    | 'getSessionEvents'
-    | 'getSessionEventsThroughCursor'
+    | 'getSessionEventCursor'
+    | 'getSessionEventsInRange'
     | 'getOrdinaryLocalVertexCustody'
     | 'getSendCommand'
     | 'upsertSession'
   >;
+  eventCache?: Parameters<typeof createSessionEventCache>[1];
   getSessionDirs(): Promise<string[]>;
   getSessionInfo(sessionId: string, dir: string): Promise<{ cwd?: string } | null | undefined>;
   getLegacyMessages(sessionId: string, dir: string): Promise<RawSdkMessage[]>;
@@ -44,12 +55,10 @@ export function createSessionTranscriptReader(read: Dependencies) {
     annotateTranscriptAge(session?.createdAt);
     return session;
   };
+  const cache = createSessionEventCache(store, read.eventCache);
   const eventsFor = (sessionId: string, cursor?: number) =>
-    observeTranscriptSync('events_read', (observation) => {
-      const events =
-        cursor === undefined
-          ? store.getSessionEvents(sessionId)
-          : store.getSessionEventsThroughCursor(sessionId, cursor);
+    observeTranscriptAsync('events_read', async (observation) => {
+      const events = await cache.read(sessionId, cursor);
       observation.annotate({ 'transcript.events_count': events.length });
       return events;
     });
@@ -86,9 +95,7 @@ export function createSessionTranscriptReader(read: Dependencies) {
     const identified = initial?.messageId ? initial : undefined;
     if (
       !session?.accountBinding ||
-      !['anthropic-vertex', 'anthropic-claude', 'anthropic-api'].includes(
-        session.accountBinding.provider,
-      )
+      !OWNED_REPLAY_PROVIDERS.includes(session.accountBinding.provider)
     )
       return { events, initialPrompt: identified ?? initial?.text ?? undefined };
     const custody = store.getOrdinaryLocalVertexCustody(sessionId);
@@ -102,14 +109,49 @@ export function createSessionTranscriptReader(read: Dependencies) {
     );
     return { events: restored.events, initialPrompt: identified ?? restored.initialPrompt };
   };
+  /** Everything outside the event prefix that can change its projection. */
+  const projectionInputs = (sessionId: string) => {
+    const session = store.getSession(sessionId);
+    // Only these providers consult custody during projection (see `projection`).
+    const custody = OWNED_REPLAY_PROVIDERS.includes(session?.accountBinding?.provider ?? '')
+      ? store.getOrdinaryLocalVertexCustody(sessionId)
+      : undefined;
+    const command = custody ? store.getSendCommand(custody.initialCommandId) : undefined;
+    return JSON.stringify([
+      store.getInitialCommand(sessionId) ?? null,
+      session?.accountBinding?.provider ?? null,
+      session?.initialPrompt ?? null,
+      custody?.initialCommandId ?? null,
+      command?.sessionId ?? null,
+      command?.payload.text ?? null,
+    ]);
+  };
   const project = <T>(
     sessionId: string,
     events: StoredEvent[],
     work: (events: StoredEvent[], initialPrompt?: ReplayInitialCommand) => T,
   ) =>
-    observeTranscriptSync('projection', () => {
-      const selected = projection(sessionId, events);
-      return work(selected.events, selected.initialPrompt);
+    observeTranscriptSync('projection', (observation) => {
+      // Each projected transcript is serialized, never mutated, so an
+      // identical prefix and identical metadata can share one projection.
+      const through = events.length ? events[events.length - 1].seq : 0;
+      let computed = false;
+      const value = cache.memo(
+        sessionId,
+        through,
+        JSON.stringify([
+          work === replayEventsToMessages ? 'messages' : 'transcript',
+          events.length,
+          projectionInputs(sessionId),
+        ]),
+        () => {
+          computed = true;
+          const selected = projection(sessionId, events);
+          return work(selected.events, selected.initialPrompt);
+        },
+      );
+      observation.annotate({ 'transcript.projection_cached': !computed });
+      return value;
     });
   const legacyMessages = (sessionId: string) =>
     observeTranscriptAsync('legacy_read', async () => {
@@ -156,35 +198,43 @@ export function createSessionTranscriptReader(read: Dependencies) {
         return [];
       }
     });
+  const paged = <T extends { messages: RestoredMessage[] }>(
+    value: T,
+    page?: TranscriptPageBounds,
+  ) => (page ? { ...value, ...selectTranscriptPage(value.messages, page) } : value);
   return {
     async getMessages(sessionId: string, cursor?: number) {
       if (!sessionFor(sessionId)) return [];
-      const events = eventsFor(sessionId, cursor);
+      const events = await eventsFor(sessionId, cursor);
       if (!events.length) return cursor === undefined ? legacyMessages(sessionId) : [];
       if (cursor === undefined)
         await observeTranscriptAsync('workspace_recovery', () => recoverWorkspace(sessionId));
       return project(sessionId, events, replayEventsToMessages);
     },
-    getReconnectTranscript(sessionId: string, cursor: number) {
+    async getReconnectTranscript(sessionId: string, cursor: number, page?: TranscriptPageBounds) {
       if (!sessionFor(sessionId)) return { messages: [], current: null, currents: [] };
-      return project(sessionId, eventsFor(sessionId, cursor), replayEventsToTranscript);
+      return paged(
+        project(sessionId, await eventsFor(sessionId, cursor), replayEventsToTranscript),
+        page,
+      );
     },
-    async getSessionTranscript(sessionId: string) {
+    async getSessionTranscript(sessionId: string, page?: TranscriptPageBounds) {
       if (!sessionFor(sessionId)) return { messages: [], current: null, currents: [], cursor: 0 };
-      const events = eventsFor(sessionId);
+      const events = await eventsFor(sessionId);
       // Already observed an empty prefix: do not call getMessages and query it again.
       if (!events.length)
-        return {
-          messages: await legacyMessages(sessionId),
-          current: null,
-          currents: [],
-          cursor: 0,
-        };
+        return paged(
+          { messages: await legacyMessages(sessionId), current: null, currents: [], cursor: 0 },
+          page,
+        );
       await observeTranscriptAsync('workspace_recovery', () => recoverWorkspace(sessionId));
-      return {
-        ...project(sessionId, events, replayEventsToTranscript),
-        cursor: events[events.length - 1].seq,
-      };
+      return paged(
+        {
+          ...project(sessionId, events, replayEventsToTranscript),
+          cursor: events[events.length - 1].seq,
+        },
+        page,
+      );
     },
   };
 }

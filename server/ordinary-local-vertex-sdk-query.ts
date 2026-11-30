@@ -186,15 +186,28 @@ export function sdkCallbackOptions(
               }
               return state.runCallback(async () => {
                 try {
-                  const allowed = () =>
-                    data.hook_event_name !== 'PreToolUse' ||
-                    state.checkTool(data.tool_name) === 'allow';
+                  let deniedReason = 'Tool not allowed by the frozen command skill ceiling';
+                  const allowed = () => {
+                    if (data.hook_event_name !== 'PreToolUse') return true;
+                    try {
+                      return state.checkTool(data.tool_name) === 'allow';
+                    } catch (error) {
+                      // Any other authority failure keeps failing the callback.
+                      if (!signal.aborted) throw error;
+                      // The CLI already cancelled this callback (a requested
+                      // Stop), and the paused command can no longer run tools.
+                      // Deny explicitly: the tool provably does not start,
+                      // rather than ending on a failure reported as an unknown
+                      // tool effect.
+                      deniedReason = 'The original command is no longer running tools.';
+                      return false;
+                    }
+                  };
                   const denied = () => ({
                     hookSpecificOutput: {
                       hookEventName: 'PreToolUse' as const,
                       permissionDecision: 'deny' as const,
-                      permissionDecisionReason:
-                        'Tool not allowed by the frozen command skill ceiling',
+                      permissionDecisionReason: deniedReason,
                     },
                   });
                   if (!allowed()) return denied();

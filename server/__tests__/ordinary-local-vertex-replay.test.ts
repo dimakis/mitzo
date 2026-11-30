@@ -87,9 +87,9 @@ it('serves the saved conversation over actual history and reconnect HTTP reads a
     sessionId: 'saved',
     payload: { text },
   } as never);
-  vi.spyOn(eventStore, 'getSessionEvents').mockReturnValue(events);
-  vi.spyOn(eventStore, 'getSessionEventsThroughCursor').mockImplementation((_id, cursor) =>
-    events.filter((event) => event.seq <= cursor),
+  vi.spyOn(eventStore, 'getSessionEventCursor').mockReturnValue(events.at(-1)!.seq);
+  vi.spyOn(eventStore, 'getSessionEventsInRange').mockImplementation((_id, after, through, limit) =>
+    events.filter((event) => event.seq > after && event.seq <= through).slice(0, limit),
   );
   const app = express();
   app.get(

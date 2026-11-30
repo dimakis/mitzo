@@ -75,6 +75,93 @@ refused until separately reviewed. The v1 legacy bridge (release
 those v1 declarations need requalification/recovery. Saved proofs and receipts
 are never rewritten.
 
+## OpenShell declaration renewal (accepted temporary mismatch)
+
+The OpenShell Codex declaration's contract revision hashes the shared pin with
+`MITZO_OPENSHELL_IMAGE`. Deployment renewal formerly required the accepted
+prior release's pin to equal the candidate's, so every release containing this
+upgrade failed `release-runtime-declarations.mjs --prepare` with
+`local_runtime_declarations_invalid`. `REVIEWED_OPENSHELL_CODEX_CLI_UPGRADES`
+in `server/openshell-codex-version.ts` now admits exactly the
+0.160.0 to 0.171.0 pair. Prior release selector equality, target equivalence,
+prior contract derivation from accepted Git and OpenShell CLI measurement are
+still verified; other pins and any image, binary, policy, stack or namespace
+change stay refused.
+
+Renewal does not rebuild the image. The deployed image
+`mitzo-mgmt-runtime:knowledge-5fad397b-0af5cff8-20261030` was built with the
+0.160.0 pin, and its launcher checks the image's own baked pin. Until it is
+rebuilt, new OpenShell chats' declaration and `targetRevision`, and server
+labels such as `nativeVersion`, say 0.171.0 while the sandbox app-server is
+0.160.0. The known protocol difference is that 0.160.0 can still send
+`currentTime/read`.
+Retained OpenShell conversations keep their original `targetRevision`.
+Decision: Dimitri accepted this mismatch for Deploy 3 on 30 November 2026
+([PR #1491](https://github.com/dimakis/mitzo/pull/1491#issuecomment-7277414097)),
+on condition that rebuilding the image on 0.171.0 is an immediate follow-up.
+
+## Rebuilding the OpenShell image on 0.171.0
+
+The image is adopted through the existing accepted stack lock
+(`infra/openshell/production-stack.lock.json`), not a separate operator
+declaration:
+
+- **Staging** (`scripts/stage-openshell-release.sh`) builds the image from the
+  shared pin, observes `codex --version` from the staged image and records it as
+  `runtime.codexVersion` in the lock. A new image never inherits a previous
+  image's declaration.
+- **Prepare** derives the old declaration from the release that selected it,
+  including that release's image and lock. A changed image or lock is adopted
+  only when the candidate selects its own lock file, that file equals the Git
+  blob of an accepted main commit, the lock pins the configured image and its
+  `codexVersion` equals the candidate's pin. The lock may differ from the prior
+  release's lock only in fields image staging rewrites (image and digest,
+  source commits, knowledge attestation, `codexVersion` and policy `sha256`);
+  any other stack change is still refused. The target identity and every other
+  renewal check are unchanged; the renewed declaration attests the new image.
+- **Preflight** (`scripts/verify-openshell-production.mjs`) runs the pinned
+  image under Podman. When the lock declares `codexVersion`, it must equal the
+  pin and the image must report exactly that version. A lock staged before this
+  field existed is reported as `OPENSHELL_PRODUCTION_IMAGE_CODEX_UNDECLARED`
+  instead of blocking deployment.
+- **Sandbox connection**: the server reads the Codex version from the
+  app-server `initialize` response and admits only the pin or a reviewed
+  earlier version, closing the connection with
+  `codex_runtime_version_unsupported` otherwise. Owned (ordinary) OpenShell
+  sandboxes retained from the 0.160.0 image stay continuable until lifecycle
+  cleanup removes them (Dimitri's choice, 30 November 2026); new sandboxes come
+  from the verified 0.171.0 image.
+
+**Prerequisite: profile-path retained conversations.** Non-owned OpenShell
+conversations do not keep their retained sandbox across an image change. On
+resume, `prepareRetainedRuntimeMigration` migrates the sandbox to the lock's
+`runtime.digest`. With today's code, restaging the lock would make two groups
+unresumable:
+
+- sandboxes on the current image (`sha256:3339…`), because the reviewed
+  migration source list in `openshell-runtime-migration-adapter.ts` only
+  contains `sha256:b89016…`;
+- conversations whose committed migration targeted `sha256:3339…`, because a
+  changed target throws `Retained migration target changed` before the
+  committed path is reached.
+
+Before the restaged lock lands, a separate reviewed change must admit the
+current digest as a migration source and let a committed migration start a new
+generation toward the new target, retaining the original checkpoint history.
+Otherwise these conversations become unresumable. That change is not part of
+this source update.
+
+Operator steps, from clean Mitzo and MGMT checkouts at current `origin/main`,
+after that prerequisite has landed:
+
+1. `scripts/stage-openshell-release.sh MGMT_REPO SEED_OUTPUT` and confirm it
+   prints `RUNTIME_CODEX_VERSION=0.171.0`.
+2. Open a pull request with the lock and `production.env.example` changes, and
+   land it through the normal review and CI gates.
+3. Run the accepted MGMT publisher, then create and deploy the release from
+   that main commit. Prepare renews the OpenShell declaration; the preflight
+   must print `OPENSHELL_PRODUCTION_IMAGE_CODEX=0.171.0`.
+
 The source update does not install a production executable, rebuild a deployed
 OpenShell image, activate a release or prove consumer adoption. Those operations
 retain their separate review, CI and deployment authorization.

@@ -265,6 +265,14 @@ export interface UnsettledToolCall {
   input?: string;
 }
 
+/** The identity of a started built-in sub-agent, as its subagent_start recorded it. */
+export interface OpenSubagent {
+  parentToolId: string;
+  parentBlockId: string;
+  subagentMessageId: string;
+  messageId?: string;
+}
+
 export interface SymposiumSeatSandboxRecord {
   artifact?: ArtifactAdmissionReferenceV1 | ArtifactReaderReferenceV1;
   sessionId: string;
@@ -3160,20 +3168,51 @@ export class EventStore {
     )?.client_msg_id;
   }
 
-  /** Top-level tool calls of one execution with no recorded result, in call
-   * order. Undefined when the execution's start event is not retained. */
-  getUnsettledToolCalls(token: ExecutionToken): UnsettledToolCall[] | undefined {
+  /** Built-in sub-agents this execution started with no recorded end (of any
+   * status). Undefined when the execution's start event is not retained. */
+  getOpenSubagents(token: ExecutionToken): OpenSubagent[] | undefined {
+    const start = this.executionStartSeq(token);
+    if (start === undefined) return;
+    const open = new Map<string, OpenSubagent>();
+    const rows = this.db!.prepare(
+      `SELECT type, payload FROM events WHERE session_id=? AND seq>?
+       AND type IN ('subagent_start','subagent_end','subagent_cancelled') ORDER BY seq`,
+    ).all(token.sessionId, start) as Array<{ type: string; payload: string }>;
+    for (const row of rows) {
+      const event = JSON.parse(row.payload) as Record<string, unknown>;
+      const { parentToolId, parentBlockId, subagentMessageId, messageId } = event;
+      if (typeof parentToolId !== 'string') continue;
+      if (row.type !== 'subagent_start') open.delete(parentToolId);
+      else if (typeof parentBlockId === 'string' && typeof subagentMessageId === 'string')
+        open.set(parentToolId, {
+          parentToolId,
+          parentBlockId,
+          subagentMessageId,
+          ...(typeof messageId === 'string' ? { messageId } : {}),
+        });
+    }
+    return [...open.values()];
+  }
+
+  private executionStartSeq(token: ExecutionToken): number | undefined {
     const start = this.db!.prepare(
       `SELECT seq FROM events WHERE session_id=? AND type='execution_state_changed'
        AND json_extract(payload,'$.executionId')=? AND json_extract(payload,'$.generation')=?
        AND json_extract(payload,'$.phase')='RUNNING' ORDER BY seq LIMIT 1`,
     ).get(token.sessionId, token.executionId, token.generation) as { seq: number } | undefined;
-    if (!start) return;
+    return start?.seq;
+  }
+
+  /** Top-level tool calls of one execution with no recorded result, in call
+   * order. Undefined when the execution's start event is not retained. */
+  getUnsettledToolCalls(token: ExecutionToken): UnsettledToolCall[] | undefined {
+    const start = this.executionStartSeq(token);
+    if (start === undefined) return;
     const calls = new Map<string, UnsettledToolCall>();
     const rows = this.db!.prepare(
       `SELECT type, payload FROM events WHERE session_id=? AND seq>?
        AND type IN ('block_end','tool_result') ORDER BY seq`,
-    ).all(token.sessionId, start.seq) as Array<{ type: string; payload: string }>;
+    ).all(token.sessionId, start) as Array<{ type: string; payload: string }>;
     for (const row of rows) {
       const event = JSON.parse(row.payload) as Record<string, unknown>;
       const toolUseId = typeof event.toolId === 'string' ? event.toolId : undefined;
@@ -5301,6 +5340,16 @@ export class EventStore {
           : content,
       provenance: start.symposiumProvenance ?? null,
     };
+  }
+
+  /** One bounded chunk of (afterSeq, throughSeq], for incremental transcript reads. */
+  getSessionEventsInRange(
+    sessionId: string,
+    afterSeq: number,
+    throughSeq: number,
+    limit: number,
+  ): StoredEvent[] {
+    return this.conversationReplay.getSessionEventsInRange(sessionId, afterSeq, throughSeq, limit);
   }
 
   /** Read the immutable transcript prefix belonging to a reconnect boundary. */

@@ -19,7 +19,17 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
   renameSession: vi.fn(),
 }));
 
+type MockEvent = { seq: number };
 const mockEventStore = {
+  // Transcript reads use the append-only range API; derive it from the fixture.
+  getSessionEventCursor: vi.fn(
+    (id: string) => (mockEventStore.getSessionEvents(id) as MockEvent[]).at(-1)?.seq ?? 0,
+  ),
+  getSessionEventsInRange: vi.fn((id: string, after: number, through: number, limit: number) =>
+    (mockEventStore.getSessionEvents(id) as MockEvent[])
+      .filter((event) => event.seq > after && event.seq <= through)
+      .slice(0, limit),
+  ),
   upsertSession: mockUpsertSession,
   getInternalSdkExecution: vi.fn().mockReturnValue(null),
   isSessionHidden: vi.fn().mockReturnValue(false),
