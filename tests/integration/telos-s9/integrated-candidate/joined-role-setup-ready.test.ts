@@ -319,6 +319,36 @@ it('names ignored responses and the page that issued them when chooser readiness
     vi.useRealTimers();
   }
 });
+it('names API requests still in flight, with their age, when readiness misses its deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const work = actToReviewedRoleSetup(
+      f.page,
+      target,
+      async () => {
+        const answered = f.request(undefined, origin + '/api/auth/check', 'GET');
+        f.start(answered);
+        f.respond(answered, { body: {} });
+        setTimeout(
+          () => f.start(f.request(undefined, origin + '/api/chat/runtime/capabilities', 'GET')),
+          1500,
+        );
+      },
+      true,
+    );
+    const refused = expect(work).rejects.toThrow(
+      'GET /api/auth/check 200 not-matching (page /todos/studio?view=Chat&chooseChat=1); ' +
+        'in-flight requests: GET /api/chat/runtime/capabilities 8500ms ' +
+        '(page /todos/studio?view=Chat&chooseChat=1)',
+    );
+    await vi.advanceTimersByTimeAsync(10000);
+    await refused;
+    expect(f.events.listenerCount('requestfailed')).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it('labels pre-arming and non-matching responses and keeps the latest ones when many arrive', async () => {
   vi.useFakeTimers();
   try {
