@@ -5123,11 +5123,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/__tests__/github-read-quota.test.ts':
     '275b4d35b6dcf2f7fa1a5a7e1e7f9d1c1a87c10c9c7fd22647e2d95c063196fb',
   '../../packages/protocol/__tests__/pr-monitor-store.test.ts':
-    '73696882106453a346ad87c36703bd5e6fddf006fd82e05c36fec447d531cea4',
+    'c2b4cb69723d13ff77ec3fa154b0fcd760c7f409788cb74e00a75dc438979f00',
   '../../packages/protocol/src/github-read-quota.ts':
     'c2cb1a89a847d9c97d56419e67a9547b3c84b0ed12f0dca64d59f793dc02ffca',
   '../../packages/protocol/src/pr-monitor-store.ts':
-    '771d7252c92d9d10f8798c10ef0008cbd97147e86b6fe191f80b4bb9b7aa12bd',
+    'f58de8d2e0c3121b6bd538be94be8cc43cb221c09f78107c47d5048858f7b9ca',
   '../../packages/protocol/src/pr-monitor.ts':
     '62a7d22a882772b4839cc94aa1ffa5e2fc73ffbe64fda2d28836297f2f4de0c6',
   '../__tests__/pr-monitor-consent.test.ts':
