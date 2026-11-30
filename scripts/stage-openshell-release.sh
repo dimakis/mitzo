@@ -111,8 +111,16 @@ test ! -e "$seed_output/mgmt/.agents/skills/todo/SKILL.md" \
   echo 'Refusing staging: legacy todo skill survived in prepared seed' >&2
   exit 3
 }
+# Record the image's own Codex. build-mgmt-runtime.sh already required it to
+# equal the shared pin; observe it again from the staged image.
+codex_version="$(cat "$repo_root/docs/spikes/openshell-codex/runtime-codex-version")"
+test "$(podman run --rm --network none --entrypoint /usr/bin/codex "$image" --version)" = "codex-cli $codex_version" || {
+  echo "Refusing staging: runtime image Codex is not $codex_version" >&2
+  exit 3
+}
 node "$repo_root/scripts/update-openshell-release-lock.mjs" \
-  "$image" "$digest" "$mitzo_commit" "$mgmt_commit" "$policy_digest" "$attestation_dir/contract.json"
+  "$image" "$digest" "$mitzo_commit" "$mgmt_commit" "$policy_digest" "$attestation_dir/contract.json" \
+  "$codex_version"
 
 (
   cd "$repo_root"
@@ -129,5 +137,6 @@ printf 'MGMT_COMMIT=%s\n' "$mgmt_commit"
 printf 'RUNTIME_IMAGE=%s\n' "$image"
 printf 'RUNTIME_DIGEST=%s\n' "$digest"
 printf 'POLICY_DIGEST=%s\n' "$policy_digest"
+printf 'RUNTIME_CODEX_VERSION=%s\n' "$codex_version"
 printf 'DRAFT_KNOWLEDGE_SEED=%s/mgmt\n' "$seed_output"
 printf 'NEXT_STEP=merge the reviewed runtime lock, run the accepted MGMT publisher, and select its verified current/mgmt for release; this draft seed is not a publication\n'
