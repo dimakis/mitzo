@@ -31,6 +31,25 @@ import { Buffer } from 'node:buffer';
 import { nativeCiFailure, syntheticKernelCommandReport } from './ci-native-failure.mjs';
 
 assert.equal(process.platform, 'darwin', 'This fixture qualifies macOS Seatbelt only');
+// /usr/bin/git is the xcrun shim: inside Seatbelt it cannot create its xcrun
+// cache (no DARWIN_USER_TEMP_DIR, /tmp denied), so every sandboxed git spawn
+// re-ran xcodebuild discovery. That took seconds, varied run to run and
+// intermittently exceeded the 5 s command bound on a different git stage each
+// time (exitCode 124). Resolve the selected developer Git once outside the
+// sandbox, as server/read-only-git.ts does; the kernel grants under test are
+// unchanged. readableRoots ['/'] keeps the developer directory executable.
+const developerGit = (() => {
+  const found = spawnSync('/usr/bin/xcrun', ['--find', 'git'], {
+    encoding: 'utf8',
+    env: { PATH: '/usr/bin:/bin' },
+  });
+  const path = found.status === 0 ? found.stdout.trim() : '';
+  assert.ok(
+    isAbsolute(path) && path.endsWith('/git'),
+    'The selected developer Git must resolve outside the sandbox',
+  );
+  return path;
+})();
 const binary = process.argv[2];
 assert.ok(binary && isAbsolute(binary), 'Supply the pinned executable absolute path');
 const digest = createHash('sha256').update(readFileSync(binary)).digest('hex');
@@ -331,12 +350,12 @@ try {
     ['kernel-granted-mkdir', ['/bin/mkdir', '-p', join(grantedProject, 'src')]],
     [
       'kernel-granted-git-init',
-      ['/usr/bin/git', '-C', grantedProject, 'init', '--template=', '-q', '-b', 'main'],
+      [developerGit, '-C', grantedProject, 'init', '--template=', '-q', '-b', 'main'],
     ],
     [
       'kernel-granted-remote-add',
       [
-        '/usr/bin/git',
+        developerGit,
         '-C',
         grantedProject,
         'remote',
@@ -348,7 +367,7 @@ try {
     [
       'kernel-granted-remote-update',
       [
-        '/usr/bin/git',
+        developerGit,
         '-C',
         grantedProject,
         'remote',
