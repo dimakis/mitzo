@@ -304,6 +304,24 @@ export class ConversationReplayStore<Row> {
     return rows.map((row) => this.owner.eventFromRow(row));
   }
 
+  /** One bounded chunk of (afterSeq, throughSeq], so long histories can be read
+   * across several event-loop turns and extended without rereading their prefix. */
+  getSessionEventsInRange(
+    sessionId: string,
+    afterSeq: number,
+    throughSeq: number,
+    limit: number,
+  ): StoredEvent[] {
+    for (const value of [afterSeq, throughSeq, limit])
+      if (!Number.isSafeInteger(value) || value < 0)
+        throw new Error('Event range bounds must be non-negative safe integers');
+    const rows = this.db!.prepare(
+      `SELECT seq, session_id, type, payload, created_at, seat_id, symposium_provenance
+       FROM events WHERE session_id = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?`,
+    ).all(sessionId, afterSeq, throughSeq, limit) as Row[];
+    return rows.map((row) => this.owner.eventFromRow(row));
+  }
+
   /** Return only the bounded text projection needed to rebuild conversation
    * continuity. Images, tool I/O, reasoning and arbitrary event payload fields
    * never leave SQLite. Results are chronological. */
