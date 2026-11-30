@@ -20,6 +20,7 @@ export function updateReleasePins({
   mgmtCommit,
   policyDigest,
   knowledgeContract,
+  codexVersion,
 }) {
   invariant(
     /^[^\s:]+(?:\/[^\s:]+)*:[^\s:]+$/.test(image) && !/:(?:latest|dev)$/.test(image),
@@ -41,6 +42,12 @@ export function updateReleasePins({
     mitzoSourceCommit: mitzoCommit,
     mgmtSourceCommit: mgmtCommit,
   });
+  // The image's own Codex, observed by the staging script. A new image never
+  // inherits the previous image's declaration.
+  if (codexVersion !== undefined) {
+    invariant(/^\d+\.\d+\.\d+$/.test(codexVersion), 'runtime Codex version must be x.y.z');
+    nextManifest.runtime.codexVersion = codexVersion;
+  } else delete nextManifest.runtime.codexVersion;
   if (knowledgeContract !== undefined) {
     invariant(knowledgeContract.knowledgeSchemaVersion === 1, 'unsupported knowledge schema');
     invariant(
@@ -87,10 +94,10 @@ export function updateReleasePins({
 }
 
 export function main(argv = process.argv.slice(2)) {
-  const [image, digest, mitzoCommit, mgmtCommit, policyDigest, contractPath] = argv;
+  const [image, digest, mitzoCommit, mgmtCommit, policyDigest, contractPath, codexVersion] = argv;
   invariant(
     image && digest && mitzoCommit && mgmtCommit && policyDigest,
-    'usage: update-openshell-release-lock IMAGE DIGEST MITZO_COMMIT MGMT_COMMIT POLICY_SHA256',
+    'usage: update-openshell-release-lock IMAGE DIGEST MITZO_COMMIT MGMT_COMMIT POLICY_SHA256 [CONTRACT_JSON [CODEX_VERSION]]',
   );
   const manifestPath = resolve(repoRoot, 'infra/openshell/production-stack.lock.json');
   const environmentPath = resolve(repoRoot, 'infra/openshell/production.env.example');
@@ -105,6 +112,7 @@ export function main(argv = process.argv.slice(2)) {
     mgmtCommit,
     policyDigest,
     knowledgeContract: contractPath ? JSON.parse(readFileSync(contractPath, 'utf8')) : undefined,
+    codexVersion,
   });
   writeFileSync(manifestPath, `${JSON.stringify(updated.manifest, null, 2)}\n`);
   writeFileSync(environmentPath, updated.environment);

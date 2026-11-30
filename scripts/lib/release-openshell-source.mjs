@@ -54,6 +54,29 @@ export function readAcceptedOpenShellSource(root, selector) {
   return { revision: revision[1], artifacts, codexVersion, releaseRoot: dirname(directory) };
 }
 
+export const stackLockPath = 'infra/openshell/production-stack.lock.json';
+
+/** A candidate may adopt a new OpenShell image only through its accepted stack
+ * lock: the selected manifest must be the candidate checkout's own lock file,
+ * equal to the Git blob of an accepted main commit, and that lock must pin the
+ * configured image and declare the candidate's Codex pin. The deployment
+ * preflight separately proves the local image digest and its Codex version.
+ */
+export function assertAcceptedOpenShellImageAdoption(root, env, config, codexVersion) {
+  assert.equal(realpathSync(env.MITZO_OPENSHELL_STACK_MANIFEST), join(root, stackLockPath));
+  const git = (...args) =>
+    execFileSync('git', ['--no-replace-objects', '-C', root, ...args], {
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  git('merge-base', '--is-ancestor', 'HEAD', 'refs/remotes/origin/main');
+  const accepted = JSON.parse(git('show', `HEAD:${stackLockPath}`));
+  assert.deepEqual(config.seedStackManifest, accepted);
+  assert.equal(accepted.runtime?.image, config.image);
+  assert.equal(accepted.runtime?.codexVersion, codexVersion);
+}
+
 export function previousOpenShellContract(config, cliSha256, source) {
   return createHash('sha256')
     .update(

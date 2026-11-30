@@ -315,6 +315,97 @@ it.each(['binary', 'policy', 'stack', 'namespace', 'image'])(
     expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
   },
 );
+/** Simulates create-release.sh selecting a rebuilt image from the candidate's
+ * accepted stack lock while the prior release keeps the old image. */
+function adoptImage(
+  f: ReturnType<typeof fixture>,
+  options: {
+    codexVersion?: string;
+    image?: string;
+    lockImage?: string;
+    commit?: boolean;
+    dirtyAfterCommit?: boolean;
+    outsideCandidate?: boolean;
+  } = {},
+) {
+  const lockPath = join(f.candidate, 'infra/openshell/production-stack.lock.json');
+  mkdirSync(join(f.candidate, 'infra/openshell'), { recursive: true });
+  const lock = {
+    policy: { sha256: createHash('sha256').update(readFileSync(f.policy)).digest('hex') },
+    runtime: {
+      image: options.lockImage ?? 'rebuilt-image',
+      ...('codexVersion' in options
+        ? options.codexVersion === undefined
+          ? {}
+          : { codexVersion: options.codexVersion }
+        : { codexVersion: SUPPORTED_CODEX_CLI_VERSION }),
+    },
+  };
+  writeFileSync(lockPath, JSON.stringify(lock));
+  if (options.commit !== false) {
+    f.git('add', '.');
+    f.git(
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      'commit',
+      '--quiet',
+      '-m',
+      'accepted rebuilt runtime lock',
+    );
+    f.git('update-ref', 'refs/remotes/origin/main', f.git('rev-parse', 'HEAD'));
+  }
+  if (options.dirtyAfterCommit)
+    writeFileSync(lockPath, JSON.stringify({ ...lock, runtime: { ...lock.runtime, extra: 1 } }));
+  let manifest = lockPath;
+  if (options.outsideCandidate) {
+    manifest = join(f.previous, 'copied-lock.json');
+    writeFileSync(manifest, readFileSync(lockPath));
+  }
+  const source =
+    f.source +
+    `MITZO_OPENSHELL_IMAGE=${JSON.stringify(options.image ?? 'rebuilt-image')}\n` +
+    `MITZO_OPENSHELL_STACK_MANIFEST=${JSON.stringify(manifest)}\n`;
+  writeFileSync(join(f.candidate, '.env'), source, { mode: 0o600 });
+  return source;
+}
+it('adopts a rebuilt image pinned by the accepted stack lock and keeps the target identity', () => {
+  const f = fixture();
+  const original = ordinaryOpenShellCodexTarget({
+    ...f.declaration,
+    config: shell.openShellRuntimeConfig(f.env)!,
+  });
+  const source = adoptImage(f);
+  const result = prepareRuntimeDeclarations(f.candidate, source, runtime);
+  expect(result).toEqual({ changed: true, targets: [original] });
+  const renewed = parse(readPrivateEnvironment(join(f.candidate, '.env')));
+  const config = shell.openShellRuntimeConfig(renewed)!;
+  expect(config.image).toBe('rebuilt-image');
+  expect(
+    JSON.parse(readFileSync(renewed.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+  ).toEqual({
+    ...f.declaration,
+    runtimeContractRevision: openshell.ordinaryOpenShellCodexContractRevision(config, f.cliSha256),
+  });
+  expect(checkRuntimeDeclarations(renewed, runtime)).toEqual([original]);
+  expect(
+    JSON.parse(readFileSync(f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+  ).toEqual(f.declaration);
+});
+it.each([
+  ['an undeclared image Codex version', { codexVersion: undefined }],
+  ['an image Codex version other than the pin', { codexVersion: '0.160.0' }],
+  ['an image the lock does not pin', { lockImage: 'other-image' }],
+  ['an unaccepted lock', { commit: false }],
+  ['a lock edited after acceptance', { dirtyAfterCommit: true }],
+  ['a lock outside the candidate checkout', { outsideCandidate: true }],
+] as const)('refuses image adoption from %s', (_, options) => {
+  const f = fixture();
+  const source = adoptImage(f, options);
+  expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
+  expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
+});
 it('does not let a still-current contract bypass namespace preservation on a new release', () => {
   const f = fixture(false, true);
   expect(openshell.loadOrdinaryOpenShellCodexTarget(f.env)?.target.targetId).toBe('original-shell');

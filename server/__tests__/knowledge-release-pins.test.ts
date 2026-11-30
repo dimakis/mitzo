@@ -40,6 +40,15 @@ it('records actual runtime attestation without freezing evolving knowledge paylo
   expect(output.manifest.runtime).not.toHaveProperty('seedPayloadSha256');
   expect(input.manifest.runtime.seedPayloadSha256).toBe(hash);
 });
+it('records the staged image Codex version and never carries a previous image declaration', () => {
+  const output = updateReleasePins({ ...input, codexVersion: '0.171.0' });
+  expect(output.manifest.runtime.codexVersion).toBe('0.171.0');
+  const stale = { ...input.manifest, runtime: { codexVersion: '0.160.0' } };
+  expect(updateReleasePins({ ...input, manifest: stale }).manifest.runtime).not.toHaveProperty(
+    'codexVersion',
+  );
+  expect(() => updateReleasePins({ ...input, codexVersion: 'codex-cli 0.171.0' })).toThrow();
+});
 it('rejects incomplete or mismatched target attestations', () => {
   expect(() =>
     updateReleasePins({
