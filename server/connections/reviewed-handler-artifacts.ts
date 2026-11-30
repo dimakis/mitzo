@@ -2026,7 +2026,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/pr-landing.mjs':
     '7b5922e03edf1924fdeb0cf57eb486a128664f7414f2ce67f3e349238eeb7117',
   '../../scripts/qualify-codex-native-permissions.mjs':
-    '89430bf334f223f928e55c204c352ef06b558060e0939a577e1c6d5b351791ba',
+    'cdfef79b691d3771d16acd8f483fdd83261336a61b5ef97c7a7e50a00bd8e983',
   '../../scripts/qualify-development-offline.mjs':
     '6adc25351fb807c50092ee080c1dd3417114a35b752cdd1d3891f013ce361fc6',
   '../../scripts/reauthorize-host-codex-login.ts':
