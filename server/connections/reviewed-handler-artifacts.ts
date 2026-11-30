@@ -2241,7 +2241,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/integration/telos-s9/integrated-candidate/joined-repository-source.ts':
     'fb972ba40c5f0cc6f580066007148cd7a2abe692c43864a020b825e0f2dc506f',
   '../../tests/integration/telos-s9/integrated-candidate/joined-role-setup-ready.test.ts':
-    '51c6fa438e411eceb5d5073096add62ca04841a6fe2381fed215dd8c73e199f9',
+    'f514c842eed3f04ece160082607f8b4bb21ce0dc63608f1996b0aa2d7ce59ecc',
   '../../tests/integration/telos-s9/integrated-candidate/joined-role-setup-ready.ts':
     'c2f5d004b51cb38351bd19027699e059cee33dfca1f179d34a129799fb276634',
   '../../tests/integration/telos-s9/integrated-candidate/joined-shards.mjs':

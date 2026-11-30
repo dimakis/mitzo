@@ -384,7 +384,7 @@ it('labels pre-arming and non-matching responses and keeps the latest ones when 
     expect(message).not.toContain('/api/poll/5 ');
     expect(message).toContain('GET /api/poll/24 200 not-destination (page /chat/worker-chat)');
     expect(message).toMatch(
-      /GET \/api\/telos\/work\/items\/other 200 not-matching \(page \/todos\/studio\?view=Chat&chooseChat=1\)$/,
+      /GET \/api\/telos\/work\/items\/other 200 not-matching \(page \/todos\/studio\?view=Chat&chooseChat=1\); in-flight requests: none$/,
     );
     const early = fixture();
     const before = early.request(undefined, url, 'GET');
