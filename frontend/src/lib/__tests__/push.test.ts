@@ -36,6 +36,7 @@ import { Capacitor } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
 import { apiFetch } from '../api-fetch';
 import { initPushNotifications, _resetForTest } from '../push';
+import { registerAppNavigator } from '../app-navigation';
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -206,6 +207,52 @@ describe('initPushNotifications', () => {
       }),
     );
   });
+  it.each([
+    ['a notification link', { notificationId: 'turn:s1:42' }, undefined, '/notifications'],
+    ['a default tap', { sessionId: 's1' }, 'tap', '/chat/s1'],
+    ['the view action', { sessionId: 's1' }, 'VIEW_ACTION', '/chat/s1'],
+  ])(
+    'opens %s in the running app instead of reloading the WebView',
+    async (_label, data, actionId, target) => {
+      vi.mocked(Capacitor.isNativePlatform).mockReturnValue(true);
+      const navigate = vi.fn();
+      const unregister = registerAppNavigator(navigate);
+      const before = window.location.href;
+      await initPushNotifications();
+      pushListeners.pushNotificationActionPerformed({ actionId, notification: { data } });
+      expect(navigate).toHaveBeenCalledWith(target);
+      expect(window.location.href).toBe(before);
+      unregister();
+    },
+  );
+
+  it('keeps a cold-start notification tap until the router mounts', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(true);
+    await initPushNotifications();
+    pushListeners.pushNotificationActionPerformed({
+      actionId: 'tap',
+      notification: { data: { sessionId: 'cold' } },
+    });
+    const navigate = vi.fn();
+    const unregister = registerAppNavigator(navigate);
+    expect(navigate).toHaveBeenCalledExactlyOnceWith('/chat/cold');
+    unregister();
+  });
+
+  it('opens the chat after an inline reply in the running app', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(true);
+    const navigate = vi.fn();
+    const unregister = registerAppNavigator(navigate);
+    await initPushNotifications();
+    pushListeners.pushNotificationActionPerformed({
+      actionId: 'REPLY_ACTION',
+      inputValue: 'Continue',
+      notification: { data: { sessionId: 's1' } },
+    });
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledWith('/chat/s1'));
+    unregister();
+  });
+
   it('registers listeners for push events', async () => {
     vi.mocked(Capacitor.isNativePlatform).mockReturnValue(true);
     await initPushNotifications();

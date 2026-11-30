@@ -435,7 +435,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '917514fa50a9ec1feaf23b1aff8016296417ec0feafb8b1ce4d5754afaf074e3',
   '../../frontend/production-bundle-evidence.ts':
     'b6a57cad11c1b602605f2b1407965e10122218082f17dfc8510c38b3a54f6759',
-  '../../frontend/src/App.tsx': '9624eaf58bc2ee2f118976895044085f25c0ef8accd5b5bfabda49e69b38f5cb',
+  '../../frontend/src/App.tsx': '366ead8f07eabcb4c0ea6578fb011e6f5196ceff197ecd1a7ca1a840ac27fb11',
   '../../frontend/src/client-store.ts':
     'd750db865c657d9d956a9b225814bc2703b0c546c775204c92a5a8acd38fbe77',
   '../../frontend/src/components/AccountModelPicker.tsx':
@@ -1127,7 +1127,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/lib/__tests__/model-visibility.test.ts':
     '8b188e665125f89f2036cfab8cbe3941ad9ff3f8893d7834e1eca2f914167b30',
   '../../frontend/src/lib/__tests__/push.test.ts':
-    '3152186873887023167eaab1969aefd7e896a55f0725e0afaf3a9398507f0b66',
+    'b61e1c334241775e75ca3d01616619e9df0f4d1396496c1c9d15eb36718e89f4',
   '../../frontend/src/lib/__tests__/reviewed-outbox-storage.test.ts':
     'fe1636cbc7ba356dcd5833b77e8e6737b618518dce688356994a22753f46dc75',
   '../../frontend/src/lib/__tests__/session-activity.test.ts':
@@ -1261,7 +1261,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/lib/pdf-to-images.ts':
     'b14b7bdcd24e6c3e9059c2be1ad8cce4ca5456430332dabcb6eaa1f3f028a08c',
   '../../frontend/src/lib/push.ts':
-    'bb85c01103c7f5983d619e6bfbc79aa49cddea1cf9fc79bc17b4eff56c9c81e9',
+    'bb3dbd9c3648d64e8d9e1b6261e18003305bfb17170a7d9ce7251999efdf6bd4',
   '../../frontend/src/lib/quick-settings-context.ts':
     'd0fde0a0dedce0bc4e2977a49a9758f52be228d1491c4b864d27d6cdc42ee96d',
   '../../frontend/src/lib/repository-chat-preparation.ts':
