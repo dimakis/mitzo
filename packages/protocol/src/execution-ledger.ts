@@ -635,20 +635,20 @@ export class ExecutionLedger<Row extends ExecutionSessionRow> {
     token: ExecutionToken,
     reason: Extract<ExecutionTerminalReason, 'server_restart' | 'interrupted' | 'abandoned'>,
   ): boolean {
-    return this.db!.transaction(() => {
-      const current = this.stmts.getSession.get(token.sessionId) as Row | undefined;
-      if (
-        current?.execution_id !== token.executionId ||
-        current.execution_generation !== token.generation ||
-        !current.execution_phase ||
-        current.execution_phase === 'TERMINAL'
-      )
-        return false;
-      for (const attempt of this.owner.getProviderAttempts(token))
-        if (attempt.phase === 'RUNNING')
-          this.owner.transitionProviderAttempt(attempt.token, 'TERMINAL', 'ambiguous');
-      return this.owner.transitionExecution(token, 'TERMINAL', reason).applied;
-    }).immediate();
+    const current = this.stmts.getSession.get(token.sessionId) as Row | undefined;
+    if (
+      current?.execution_id !== token.executionId ||
+      current.execution_generation !== token.generation ||
+      !current.execution_phase ||
+      current.execution_phase === 'TERMINAL'
+    )
+      return false;
+    // Each settled attempt is durable on its own: a later write failure keeps
+    // that progress and a retry settles only what remains.
+    for (const attempt of this.owner.getProviderAttempts(token))
+      if (attempt.phase === 'RUNNING')
+        this.owner.transitionProviderAttempt(attempt.token, 'TERMINAL', 'ambiguous');
+    return this.owner.transitionExecution(token, 'TERMINAL', reason).applied;
   }
 
   private validateExecutionTransition(

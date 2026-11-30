@@ -1720,7 +1720,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/event-store.ts':
     '3a01aa091b290c876f892443162af6602c914a995404ad6d048c937e2a3280c4',
   '../../packages/protocol/src/execution-ledger.ts':
-    'e32bc54553bb702c739e1896d9d6eb7b7f5dafbec64ebcbf7cd3935662e00187',
+    '3ae11ccb85fb7c03f137bab9be3750e3e2ce12762948ec205f650aa0a89df637',
   '../../packages/protocol/src/index.ts':
     '1befea4a637cdedc11607608258e411b4e275790ec5f47bde618c09c1fa8b9f0',
   '../../packages/protocol/src/local-codex-first-command.ts':
