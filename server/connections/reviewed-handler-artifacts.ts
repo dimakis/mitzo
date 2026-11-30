@@ -4698,9 +4698,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../session-agent-task-tools.ts':
     '8991da765b8d2d5f63d8f7cdc2439680e5b98b6d153f5eca34d0952b4be9f385',
   '../session-capability-grants.ts':
-    'd2324c3da73f612ca356001df7cba86239110d554dbc96cc98a601600c09479e',
+    'e96a506acaee354dfe373110475890cfe8d5874c4dacf72175c384658b0d05c4',
   '../session-capability-router.ts':
-    'd2fdc53f7719552e921cfe4a67e67752b6a386f63e59ee50f537c32659eb26e9',
+    'ec86b0b794f02b4804c6639930e30c0fbbff578db1537c4bdedcfe7ced800c79',
   '../session-collaboration-router.ts':
     'b8a664532370c860c765e7a0779cbe922a28df88fe63b068959e6d979d226a9b',
   '../session-connection-tools.ts':
@@ -5148,11 +5148,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/pr-monitor-centaur.test.ts':
     'eac06590ecb659b4252235448d7a0e63899a6defec1437fd18b51617ee66e401',
   '../__tests__/pr-monitor-controller.test.ts':
-    '8e9bc14340aa3ff0ed7c12b3641438c815744cbb3520497c32cda3ec83c72ccf',
+    '2a710de40b4f9c5d3f074eeb221d7b75d43e43ac689093536d6400b73b999547',
   '../pr-monitor-application.ts':
     '1d6c7771a709a55bd49dbf8c2b9527d65443f6595913a9b7a03f26ca714cb8d8',
   '../pr-monitor-author-policy.ts':
     '933a790188920368ef2a48738c0dfa46a51fd6fc325223cc5815c694acdf3e7d',
   '../pr-monitor-centaur.ts': '2ae376ef41f1ff6f7c6f4dcd7e7029a6b1445145985fa544f21a1f1bf27e5e47',
-  '../pr-monitor-controller.ts': 'dbcf67fe70cc3c8fa5ef46194036f670d0e362ace2edc7662084392d2fbe2d22',
+  '../pr-monitor-controller.ts': '898496a4a4e1e2013a6742cbffc2405f88c11cb7325d0016736ddc21f8a7d82d',
 });

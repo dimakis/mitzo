@@ -154,6 +154,22 @@ export function createPrMonitorController(options: Options) {
     assertConversation(projection.subscription);
     return { projection, reviewedScope: scope(projection.subscription) };
   }
+  /** v008: registering a PR starts standing read-only Watch at once. The
+   * deterministic request ID makes a retried registration finish a start that
+   * did not complete, without restarting a Watch the operator has stopped. */
+  function startRegisteredWatch(auth: AuthSession, conversationId: string, id: string) {
+    const view = options.eventStore.prMonitor.read('ordinary:user', conversationId, id);
+    const s = view.subscription;
+    if (s.watch !== null || s.lifecycle !== 'paused') return;
+    runtime.consent.startStanding(auth, {
+      requestId: `pr-register-watch:${id}`,
+      conversationId,
+      subscriptionId: id,
+      expectedRevision: s.revision,
+      expectedAuthorityRevision: 0,
+      grantedBy: 'operator',
+    });
+  }
   const context = (auth: AuthSession, id: string) => {
     authorize(auth);
     try {
@@ -190,6 +206,7 @@ export function createPrMonitorController(options: Options) {
         !isDeepStrictEqual(s.execution, execution)
       )
         throw Error('request_conflict');
+      startRegisteredWatch(auth, conversationId, id);
       return registered(auth, conversationId, id);
     }
     const key = digest([auth.id, conversationId, input]);
@@ -266,6 +283,7 @@ export function createPrMonitorController(options: Options) {
         eligibilityRevision: 0,
         eligibilityDigest: digest([]),
       });
+      startRegisteredWatch(auth, conversationId, id);
       return registered(auth, conversationId, id);
     })().finally(() => {
       pending.delete(key);

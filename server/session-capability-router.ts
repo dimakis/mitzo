@@ -2,26 +2,16 @@ import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { PrMonitorRegisterSchema, type PrMonitorController } from './pr-monitor-controller.js';
 import { createLogger } from './logger.js';
-import {
-  recentAuthorizationSession,
-  requireRecentConnectionAuthorization,
-  requireSameOriginJson,
-} from './connections-router.js';
+import { recentAuthorizationSession, requireSameOriginJson } from './connections-router.js';
 import { z } from 'zod';
-import { PrMonitorAuthoritySchema } from '@mitzo/protocol';
+/** v008: reading PR status needs no approval. Start/resume and Stop take the
+ * same body: no passphrase capability, duration or reviewed scope. */
 const watchChange = z.strictObject({
   requestId: z.string().min(1).max(200),
   expectedRevision: z.number().int().positive(),
   expectedAuthorityRevision: z.number().int().nonnegative(),
-  durationMinutes: z.number().int().min(1).max(480),
-  reviewedScope: PrMonitorAuthoritySchema.shape.scope,
-  csrf: z.string().optional(),
 });
-const watchRevoke = watchChange.pick({
-  requestId: true,
-  expectedRevision: true,
-  expectedAuthorityRevision: true,
-});
+const watchRevoke = watchChange;
 const log = createLogger('session-capability-router');
 import {
   CreateSessionCapabilityGrant,
@@ -91,17 +81,14 @@ export function createSessionCapabilityRouter(options: {
       const auth = recentAuthorizationSession(res);
       if (!auth) return;
       if (!options.monitor) return res.status(503).json({ code: 'pr_watch_unavailable' });
-      const parsed = PrMonitorRegisterSchema.extend({ csrf: z.string().optional() }).safeParse(
-        req.body,
-      );
+      // Registration starts standing read-only Watch at once; it needs the
+      // Access session, same-origin JSON and the manage intent, not a passphrase.
+      const parsed = PrMonitorRegisterSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ code: 'invalid_watch_request' });
-      if (!requireRecentConnectionAuthorization(res, parsed.data.csrf ?? '')) return;
       try {
-        const input = { ...parsed.data };
-        delete input.csrf;
         return res
           .status(201)
-          .json(await options.monitor.register(auth, req.params.id as string, input));
+          .json(await options.monitor.register(auth, req.params.id as string, parsed.data));
       } catch {
         log.warn('PR registration could not retain verified scope', {
           stage: 'register',
@@ -147,26 +134,29 @@ export function createSessionCapabilityRouter(options: {
       const parsed = watchChange.safeParse(req.body);
       if (!parsed.success || !z.uuid().safeParse(req.params.subscriptionId).success)
         return res.status(400).json({ code: 'invalid_watch_request' });
-      if (!requireRecentConnectionAuthorization(res, parsed.data.csrf ?? '')) return;
-      const input = watchChange.omit({ csrf: true }).parse({
-        requestId: parsed.data.requestId,
-        expectedRevision: parsed.data.expectedRevision,
-        expectedAuthorityRevision: parsed.data.expectedAuthorityRevision,
-        durationMinutes: parsed.data.durationMinutes,
-        reviewedScope: parsed.data.reviewedScope,
-      });
       try {
         return res.status(201).json(
-          options.grants.issuePrWatch(auth, {
-            ...input,
+          options.grants.startPrWatch(auth, {
+            ...parsed.data,
             conversationId: req.params.id as string,
             subscriptionId: req.params.subscriptionId as string,
+            grantedBy: 'operator',
           }),
         );
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === 'owner_login_unavailable')
+          return res.status(403).json({
+            code: 'watch_login_unavailable',
+            error: 'Sign in again to start Watch.',
+          });
+        log.warn('Standing Watch start was not confirmed', {
+          stage: 'start',
+          code: 'watch_scope_changed',
+          conversationId: req.params.id,
+        });
         return res.status(409).json({
           code: 'watch_scope_changed',
-          error: 'Refresh the selected PR and review Watch access again.',
+          error: 'Refresh the selected PR and try Watch again.',
         });
       }
     });
