@@ -52,6 +52,26 @@ describe('describePrMonitor', () => {
     expect(status.needsYouReason).toMatch(/merge decision/);
   });
 
+  it('renders a wake cancelled by a revoked connection as an alert', () => {
+    const p = prProjectionFixture({ now });
+    p.delivery = {
+      id: 'wake-1',
+      commandId: null,
+      eventIds: ['evt-1'],
+      headSha: PR_FIXTURE_HEAD,
+      generation: 2,
+      state: 'cancelled',
+      reason: 'connection_unavailable',
+      createdAt: now - 1000,
+      updatedAt: now,
+    };
+    expect(describePrMonitor(p, now).delivery).toEqual({
+      state: 'cancelled',
+      label: 'Wake cancelled: the GitHub connection was revoked or changed',
+      alert: true,
+    });
+  });
+
   it('treats a standing v008 Watch without expiry as on, not expired', () => {
     const p = prProjectionFixture({ now });
     (p.subscription.watch as unknown as { expiresAt: number | null }).expiresAt = null;

@@ -250,6 +250,7 @@ const deliveryReason: Record<string, string> = {
   openshell_detached: 'the sandbox is detached',
   admission_refused: 'the chat refused the wake',
   stale_head: 'a newer push superseded it',
+  connection_unavailable: 'the GitHub connection was revoked or changed',
 };
 
 export function prMonitorKey(projection: Pick<PrMonitorProjection, 'subscription'>) {
