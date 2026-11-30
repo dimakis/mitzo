@@ -137,6 +137,11 @@ it('summarizes a large inventory into bounded counts and a capped non-routine sa
     truncated: true,
     diagnosticCount: 2,
     diagnosticsByReason: { 'inventory-unavailable': 1, 'invalid-claim-path': 1 },
+    // The operator can still see which root returned inventory-unavailable.
+    diagnosticSample: [
+      { directory: rootA, reason: 'inventory-unavailable' },
+      { directory: '', reason: 'invalid-claim-path' },
+    ],
     byDisposition: { protected: 4800, 'archive-required': 200 },
     byReason: {
       'physical-identity-unavailable': 500,
@@ -169,5 +174,11 @@ it('keeps a routine-only inventory summary free of sampled entries', () => {
     truncated: false,
     diagnostics: [],
   });
-  expect(summary).toMatchObject({ total: 1, nonRoutine: 0, sample: [], byRoot: { other: 1 } });
+  expect(summary).toMatchObject({
+    total: 1,
+    nonRoutine: 0,
+    sample: [],
+    diagnosticSample: [],
+    byRoot: { other: 1 },
+  });
 });

@@ -3870,7 +3870,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/web-search-adapters.test.ts':
     '8f0f6561d8474621e367117724634d468e333b598558f4f191ca92c6baee59f8',
   '../__tests__/workspace-lifecycle.test.ts':
-    '1fcf410f642f622aaa799bc879d0c8dca13dab2d3fb8258baa49cd2972b10cbc',
+    'd95daf1ce306ad019de3b9e55f7f703d8b6641de62127227caf9fa6d854bdc53',
   '../__tests__/workspace-preservation.test.ts':
     '0e6d9f3183fb2df0d75a783594e797540c66399dbf4776aefb219e46b4f6af95',
   '../__tests__/worktree-fetch-observation.test.ts':
@@ -5090,7 +5090,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../web-page-content.ts': '348452aa0875f774d67f8b3b9f65bc793683e0295123e2c63fbb6011e1fbe67c',
   '../web-search-adapters.ts': '19aa06df84966dc5e2fb25a120f558d8cf4ded5e3cd58922e050e86b4fa683f6',
   '../web-search-errors.ts': '8dee7ff8bfd26551b26c785b0d0597e941d4fd2f63fcd4a232a7118f71f1cd8c',
-  '../workspace-lifecycle.ts': '8d93ba938b120d67f7fbbf4b8549d28856f9f2d28d8973f286a93672bdaf3e23',
+  '../workspace-lifecycle.ts': '76d50d2cb6c62c94875280377f206b4b52b96e39bf76e199855253d8fbcca1be',
   '../workspace-preservation-helper.ts':
     '154b0a924bae1fb182467b3586a93549132f736e5d95c9c74a9299387cb0c0a4',
   '../workspace-preservation.ts':

@@ -162,6 +162,8 @@ const ROUTINE_REASONS: ReadonlySet<string> = new Set([
 ]);
 const MAX_SUMMARY_SAMPLE = 20;
 const MAX_SUMMARY_KEYS = 32;
+/** Diagnostics name only configured roots (or none), so a small sample stays bounded. */
+const MAX_DIAGNOSTIC_SAMPLE = 8;
 
 export interface WorkspaceLifecycleInventorySummary {
   total: number;
@@ -169,6 +171,9 @@ export interface WorkspaceLifecycleInventorySummary {
   nonRoutine: number;
   diagnosticCount: number;
   diagnosticsByReason: Record<string, number>;
+  /** Which root (if any) each of the first diagnostics concerns, so an operator can
+   * see where inventory was unavailable without logging every diagnostic. */
+  diagnosticSample: Array<{ directory: string; reason: string }>;
   byDisposition: Record<string, number>;
   byReason: Record<string, number>;
   byRoot: Record<string, number>;
@@ -198,6 +203,9 @@ export function summarizeWorkspaceLifecycleInventory(
     nonRoutine: 0,
     diagnosticCount: result.diagnostics.length,
     diagnosticsByReason: {},
+    diagnosticSample: result.diagnostics
+      .slice(0, MAX_DIAGNOSTIC_SAMPLE)
+      .map(({ directory, reason }) => ({ directory, reason })),
     byDisposition: {},
     byReason: {},
     byRoot: {},
