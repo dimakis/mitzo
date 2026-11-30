@@ -3,7 +3,11 @@ import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node
 import { join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { expect, it, vi } from 'vitest';
-import { isPrivateCodexPath, createCodexPathProtection } from '../codex-private-path.js';
+import {
+  isPrivateCodexPath,
+  createCodexPathProtection,
+  privateCodexPathSnapshot,
+} from '../codex-private-path.js';
 it('protects continuation directories, descendants, nonexistent writes and symlink aliases without blocking sibling names', () => {
   const root = mkdtempSync(join(tmpdir(), 'mitzo-private-'));
   const secret = join(root, 'private');
@@ -20,6 +24,42 @@ it('protects continuation directories, descendants, nonexistent writes and symli
     ])
       expect(isPrivateCodexPath(p, [secret])).toBe(true);
     expect(isPrivateCodexPath(join(root, 'private-copy'), [secret])).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('snapshot checks match the uncached guard for file, directory and dangling aliases', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mitzo-snapshot-'));
+  const secret = join(root, 'private');
+  const inbox = join(root, 'inbox');
+  mkdirSync(secret);
+  mkdirSync(inbox);
+  writeFileSync(join(secret, 'db'), 'private');
+  writeFileSync(join(inbox, 'public.md'), 'public');
+  symlinkSync(join(secret, 'db'), join(inbox, 'leak.md'));
+  symlinkSync(join(secret, 'gone'), join(inbox, 'dangling.md'));
+  symlinkSync(secret, join(root, 'alias'));
+  symlinkSync(join(root, 'loop'), join(root, 'loop'));
+  try {
+    const snapshot = privateCodexPathSnapshot([secret]);
+    const paths = [
+      join(inbox, 'public.md'),
+      join(inbox, 'missing.md'),
+      join(inbox, 'leak.md'),
+      join(inbox, 'dangling.md'),
+      join(root, 'alias', 'db'),
+      join(root, 'alias', 'new'),
+      secret,
+      root,
+      '/',
+    ];
+    // Repeat to exercise any per-snapshot reuse.
+    for (const p of [...paths, ...paths])
+      expect([p, snapshot.isPrivate(p)]).toEqual([p, isPrivateCodexPath(p, [secret])]);
+    expect(snapshot.isPrivate(join(inbox, 'leak.md'))).toBe(true);
+    expect(snapshot.isPrivate(join(inbox, 'public.md'))).toBe(false);
+    expect(() => snapshot.isPrivate(join(root, 'loop', 'file'))).toThrow();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

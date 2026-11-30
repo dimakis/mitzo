@@ -10,7 +10,9 @@ import type {
 const needs =
   "resolved_at IS NULL AND (kind IN ('approval','question') OR COALESCE(json_extract(data, '$.inbox.needsAttention'),0)=1)";
 
-const visible = 'inbox_visible(data,inbox_source_path)=1';
+const visible = `(CASE WHEN json_valid(data) THEN inbox_visible(
+  json_type(data,'$.inboxFilename'), json_extract(data,'$.inboxFilename'), inbox_source_path
+) ELSE 0 END)=1`;
 type InboxReadPolicy = (filename: string, sourcePath?: string) => boolean;
 
 type Input = Omit<
@@ -42,12 +44,31 @@ export class NotificationStore {
   setInboxReadPolicy(factory: () => InboxReadPolicy) {
     this.inboxPolicyFactory = factory;
   }
+  /** Capture current authority. One snapshot serves a single read: the page,
+   * total and attention count reuse each source's decision, while the next
+   * read captures policy and filesystem state afresh. */
   private refreshInboxPolicy() {
+    let policy: InboxReadPolicy | undefined;
     try {
-      this.inboxPolicy = this.inboxPolicyFactory?.();
+      policy = this.inboxPolicyFactory?.();
     } catch {
       this.inboxPolicy = () => false;
+      return;
     }
+    if (!policy) {
+      this.inboxPolicy = undefined;
+      return;
+    }
+    const decisions = new Map<string, boolean>();
+    this.inboxPolicy = (filename, sourcePath) => {
+      const key = `${filename}\0${sourcePath ?? ''}`;
+      let allowed = decisions.get(key);
+      if (allowed === undefined) {
+        allowed = policy(filename, sourcePath) !== false;
+        decisions.set(key, allowed);
+      }
+      return allowed;
+    };
   }
   constructor(path: string) {
     this.db = new Database(path);
@@ -82,16 +103,20 @@ export class NotificationStore {
       CREATE INDEX IF NOT EXISTS notifications_needs_attention ON notifications(created_at DESC, id)
         WHERE archived_at IS NULL AND (${needs});
     `);
-    this.db.function('inbox_visible', (data: string, source: string | null) => {
-      try {
-        const record = JSON.parse(data) as MitzoNotification;
-        if (record.inboxFilename === undefined) return 1;
-        if (typeof record.inboxFilename !== 'string') return 0;
-        return this.inboxPolicy?.(record.inboxFilename, source ?? undefined) === false ? 0 : 1;
-      } catch {
-        return 0;
-      }
-    });
+    // SQLite extracts only the filename: record bodies (inbox Markdown) never
+    // cross into JavaScript merely to decide visibility.
+    this.db.function(
+      'inbox_visible',
+      (type: string | null, filename: unknown, source: string | null) => {
+        if (type === null) return 1;
+        if (type !== 'text' || typeof filename !== 'string') return 0;
+        try {
+          return this.inboxPolicy?.(filename, source ?? undefined) === false ? 0 : 1;
+        } catch {
+          return 0;
+        }
+      },
+    );
   }
   record(input: Input, now = Date.now()): boolean {
     const data = { ...input, createdAt: now };
