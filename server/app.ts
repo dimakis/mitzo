@@ -84,6 +84,7 @@ import { ownedLocalCodexMetadata } from './ordinary-local-codex-metadata.js';
 import { repositoryPreparedCommandStatus } from './repository-prepared-command.js';
 import { ordinaryCodexContinuationStatus } from './ordinary-codex-continuation-status.js';
 import { createTelemetryRelay } from './telemetry-relay.js';
+import { createClientDiagnosticsRouter } from './client-diagnostics.js';
 import { traceAuthCheck } from './auth-check-tracing.js';
 import type {
   SymposiumReviewPhysicalHost,
@@ -800,6 +801,7 @@ app.post(
   operatorAuthMiddleware,
   express.json({ limit: '8mb' }),
 );
+mountObservedRouter(app, '/api/telemetry/client', authMiddleware, createClientDiagnosticsRouter());
 mountObservedRouter(
   app,
   '/api/telemetry',

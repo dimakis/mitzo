@@ -52,15 +52,42 @@ it('still opens the app when storage is unavailable, and reports why', async () 
   warn.mockRestore();
 });
 
+it('reports uncaught errors from the start and announces the build once the app renders', async () => {
+  const diagnostics = { install: vi.fn(), boot: vi.fn(), error: vi.fn() };
+  let hydrated!: () => void;
+  let boot!: Promise<void>;
+  await act(async () => {
+    boot = bootApp({
+      container: container(),
+      hydrate: () => new Promise<void>((resolve) => (hydrated = resolve)),
+      loadApp,
+      diagnostics,
+    });
+  });
+  expect(diagnostics.install).toHaveBeenCalledOnce();
+  expect(diagnostics.boot).not.toHaveBeenCalled();
+  await act(async () => {
+    hydrated();
+    await boot;
+  });
+  expect(diagnostics.boot).toHaveBeenCalledOnce();
+  expect(diagnostics.error).not.toHaveBeenCalled();
+});
+
 it('shows a recoverable failure instead of a black screen when the app cannot load', async () => {
   const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const diagnostics = { install: vi.fn(), boot: vi.fn(), error: vi.fn() };
+  const cause = new Error('chunk failed');
   await act(() =>
     bootApp({
       container: container(),
       hydrate: async () => {},
-      loadApp: () => Promise.reject(new Error('chunk failed')),
+      loadApp: () => Promise.reject(cause),
+      diagnostics,
     }),
   );
+  expect(diagnostics.error).toHaveBeenCalledWith('boot', cause);
+  expect(diagnostics.boot).not.toHaveBeenCalled();
   expect(screen.getByRole('alert').textContent).toContain('Mitzo could not start');
   expect(screen.getByRole('button', { name: 'Reload' })).toBeTruthy();
   expect(error).toHaveBeenCalledWith(

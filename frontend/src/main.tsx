@@ -22,6 +22,11 @@ import './styles/motion.css';
 
 import { initializeChatStorage } from './lib/large-chat-storage';
 import { bootApp } from './boot';
+import {
+  installClientErrorReporting,
+  reportClientBoot,
+  reportClientError,
+} from './lib/client-diagnostics';
 
 initTheme();
 
@@ -29,4 +34,9 @@ void bootApp({
   container: document.getElementById('root')!,
   hydrate: initializeChatStorage,
   loadApp: () => import('./render-app'),
+  diagnostics: {
+    install: installClientErrorReporting,
+    boot: reportClientBoot,
+    error: reportClientError,
+  },
 });

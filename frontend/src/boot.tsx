@@ -9,7 +9,13 @@ export async function bootApp(options: {
   container: HTMLElement;
   hydrate: () => Promise<void>;
   loadApp: () => Promise<{ renderApp: (root: Root) => void }>;
+  diagnostics?: {
+    install: () => void;
+    boot: () => void;
+    error: (source: 'boot', cause: unknown) => void;
+  };
 }): Promise<void> {
+  options.diagnostics?.install();
   const root = createRoot(options.container);
   root.render(<BootStatus />);
   try {
@@ -31,6 +37,9 @@ export async function bootApp(options: {
       code: 'app_bundle_load_failed',
       exceptionType: cause instanceof Error ? cause.name : 'Error',
     });
+    options.diagnostics?.error('boot', cause);
     root.render(<BootFailure />);
+    return;
   }
+  options.diagnostics?.boot();
 }
