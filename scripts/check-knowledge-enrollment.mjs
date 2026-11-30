@@ -40,7 +40,7 @@ e=p.get('EnvironmentVariables',{})
 if not isinstance(e,dict) or any(not isinstance(k,str) or not isinstance(v,str) for k,v in e.items()): raise ValueError()
 a=p.get('ProgramArguments')
 launcher=a[0] if isinstance(a,list) and len(a)==1 and isinstance(a[0],str) else None
-print(json.dumps({'launcher':launcher,'program':p.get('Program'),'directory':p.get('WorkingDirectory'),'enrollment':e.get('${key}'),'localEnabled':e.get('${localKey}')=='1','presence':{k:bool(v) for k,v in e.items()}}))
+print(json.dumps({'launcher':launcher,'program':p.get('Program'),'directory':p.get('WorkingDirectory'),'enrollment':e.get('${key}'),'localEnabled':e.get('${localKey}')!='0','presence':{k:bool(v) for k,v in e.items()}}))
 `,
         path,
       ],
@@ -102,7 +102,23 @@ function environment(path, overrides, missingIsEmpty = false) {
     name in (overrides?.presence ?? {}) ? overrides.presence[name] : !!env[name];
   return { env, present };
 }
-function enrollment({ env, present }) {
+// A release declares how it treats an unset MITZO_LOCAL_KNOWLEDGE_ENABLED. Releases
+// before default-on have no declaration and served Local Mac knowledge only for
+// '1', so the first default-on deploy is a visible enrollment change.
+const defaultsFile = join('infra', 'knowledge-enrollment-defaults.json');
+function localDefaultOn(root) {
+  let bytes;
+  try {
+    bytes = read(join(root, defaultsFile));
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  const declared = JSON.parse(bytes.toString('utf8'))?.localKnowledge;
+  if (declared !== 'on' && declared !== 'off') fail('knowledge_enrollment_metadata_unreadable');
+  return declared === 'on';
+}
+function enrollment({ env, present }, defaultOn) {
   if (!env[key]) return undefined;
   if (!isAbsolute(env[key])) fail('knowledge_enrollment_metadata_unreadable');
   const config = JSON.parse(read(env[key]).toString('utf8'));
@@ -121,7 +137,8 @@ function enrollment({ env, present }) {
     path: realpathSync(env[key]),
     config,
     credentialPresent: present(publisher.readTokenEnv),
-    localEnabled: env[localKey] === '1',
+    // Default-on releases serve Local Mac routes unless opted out with '0'.
+    localEnabled: defaultOn ? env[localKey] !== '0' : env[localKey] === '1',
   };
 }
 try {
@@ -144,10 +161,15 @@ try {
       realpathSync(dirname(resolve(values['candidate-env'])))
   )
     fail('knowledge_enrollment_launcher_unsupported');
-  const candidate = enrollment(environment(values['candidate-env'], nextPlist));
+  // This script ships with the candidate release, whose server is default-on.
+  const candidate = enrollment(environment(values['candidate-env'], nextPlist), true);
   let previous;
   if (active) {
-    previous = enrollment(environment(join(launcherDirectory(active), '.env'), active, true));
+    const activeRoot = launcherDirectory(active);
+    previous = enrollment(
+      environment(join(activeRoot, '.env'), active, true),
+      localDefaultOn(activeRoot),
+    );
   }
   const changed =
     previous &&
