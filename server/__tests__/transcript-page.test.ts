@@ -1,0 +1,156 @@
+import { describe, expect, it, vi } from 'vitest';
+import { parseTranscriptPage, selectTranscriptPage } from '../transcript-page.js';
+import { createSessionEventCache } from '../session-event-cache.js';
+import type { StoredEvent } from '../event-store.js';
+
+const row = (messageId: string, startedSeq?: number, extra: Record<string, unknown> = {}) => ({
+  messageId,
+  ...(startedSeq === undefined ? {} : { startedSeq }),
+  ...extra,
+});
+const ids = (page: { messages: Array<{ messageId: string }> }) =>
+  page.messages.map((m) => m.messageId);
+
+describe('selectTranscriptPage', () => {
+  const messages = [row('initial'), row('a', 2), row('b', 5), row('c', 9), row('d', 12)];
+
+  it('returns everything without an older boundary when the limit covers it', () => {
+    const page = selectTranscriptPage(messages, { limit: 50 });
+    expect(ids(page)).toEqual(['initial', 'a', 'b', 'c', 'd']);
+    expect(page).not.toHaveProperty('olderBefore');
+  });
+
+  it('pages back by start sequence until the unsequenced initial prompt', () => {
+    const tail = selectTranscriptPage(messages, { limit: 2 });
+    expect(ids(tail)).toEqual(['c', 'd']);
+    expect(tail.olderBefore).toBe(9);
+    const next = selectTranscriptPage(messages, { limit: 2, before: tail.olderBefore });
+    expect(ids(next)).toEqual(['a', 'b']);
+    expect(next.olderBefore).toBe(2);
+    const last = selectTranscriptPage(messages, { limit: 2, before: next.olderBefore });
+    expect(ids(last)).toEqual(['initial']);
+    expect(last).not.toHaveProperty('olderBefore');
+    // A page boundary never lands on an unsequenced row: it absorbs them.
+    const unsequenced = [row('x'), row('y'), row('z', 3)];
+    expect(selectTranscriptPage(unsequenced, { limit: 2 })).toEqual({ messages: unsequenced });
+  });
+
+  it('never splits rows that share the boundary sequence', () => {
+    const tied = [row('a', 1), row('b', 4), row('c', 4), row('d', 7)];
+    const page = selectTranscriptPage(tied, { limit: 2 });
+    expect(ids(page)).toEqual(['b', 'c', 'd']);
+    expect(page.olderBefore).toBe(4);
+    expect(ids(selectTranscriptPage(tied, { limit: 2, before: 4 }))).toEqual(['a']);
+  });
+
+  it('returns only unsequenced rows before the first sequence and handles empty history', () => {
+    expect(selectTranscriptPage(messages, { limit: 5, before: 1 }).messages).toEqual([messages[0]]);
+    expect(selectTranscriptPage([], { limit: 5 })).toEqual({ messages: [] });
+  });
+
+  it('returns reply originals outside the page without duplicating included ones', () => {
+    const replies = [
+      row('u1', 1),
+      row('agent-row', 2, { agentMessage: { message: { commandId: 'cmd-1' } } }),
+      row('seat', 3, { symposiumProvenance: { seatId: 's' } }),
+      row('u2', 4),
+      row('r1', 5, { replyToMessageId: 'u1' }),
+      row('r2', 6, { replyToMessageId: 'cmd-1' }),
+      row('r3', 7, { replyToMessageId: 'u2' }),
+      row('r4', 8, { replyToMessageId: 'seat', symposiumProvenance: { seatId: 's' } }),
+    ];
+    const page = selectTranscriptPage(replies, { limit: 5 });
+    expect(ids(page)).toEqual(['u2', 'r1', 'r2', 'r3', 'r4']);
+    expect(page.replySources?.map((m) => m.messageId)).toEqual(['u1', 'agent-row']);
+  });
+});
+
+describe('parseTranscriptPage', () => {
+  it.each([
+    [{}, undefined],
+    [{ limit: '40' }, { limit: 40 }],
+    [
+      { limit: '40', before: '17' },
+      { limit: 40, before: 17 },
+    ],
+    [{ limit: '0' }, 'invalid'],
+    [{ limit: '501' }, 'invalid'],
+    [{ limit: '01' }, 'invalid'],
+    [{ limit: ['1', '2'] }, 'invalid'],
+    [{ before: '17' }, 'invalid'],
+    [{ limit: '5', before: '0' }, 'invalid'],
+    [{ limit: '5', before: '-3' }, 'invalid'],
+  ])('%j -> %j', (query, expected) => {
+    expect(parseTranscriptPage(query)).toEqual(expected);
+  });
+});
+
+describe('createSessionEventCache', () => {
+  function source(count: number) {
+    const events: StoredEvent[] = Array.from({ length: count }, (_, i) => ({
+      seq: (i + 1) * 2,
+      sessionId: 's',
+      type: 'block_delta',
+      payload: {},
+      createdAt: 0,
+    }));
+    return {
+      events,
+      getSessionEventCursor: vi.fn(() => events.at(-1)?.seq ?? 0),
+      getSessionEventsInRange: vi.fn((_id: string, after: number, through: number, limit: number) =>
+        events.filter((e) => e.seq > after && e.seq <= through).slice(0, limit),
+      ),
+    };
+  }
+
+  it('reads in chunks, yielding between them, and extends with only new rows', async () => {
+    const store = source(10);
+    const yieldTurn = vi.fn(async () => {});
+    const cache = createSessionEventCache(store, { chunk: 4, yieldTurn });
+    expect((await cache.read('s')).length).toBe(10);
+    expect(store.getSessionEventsInRange).toHaveBeenCalledTimes(3);
+    expect(yieldTurn).toHaveBeenCalledTimes(2);
+    store.events.push({ ...store.events[0], seq: 100 });
+    expect((await cache.read('s')).map((e) => e.seq).at(-1)).toBe(100);
+    expect(store.getSessionEventsInRange).toHaveBeenLastCalledWith('s', 20, 100, 4);
+    expect((await cache.read('s', 7)).map((e) => e.seq)).toEqual([2, 4, 6]);
+  });
+
+  it('drops memoized projections when the prefix grows and coalesces concurrent reads', async () => {
+    const store = source(3);
+    const cache = createSessionEventCache(store);
+    await Promise.all([cache.read('s'), cache.read('s')]);
+    expect(store.getSessionEventsInRange).toHaveBeenCalledTimes(1);
+    const compute = vi.fn(() => ({}));
+    const value = cache.memo('s', 6, 'k', compute);
+    expect(cache.memo('s', 6, 'k', compute)).toBe(value);
+    store.events.push({ ...store.events[0], seq: 8 });
+    await cache.read('s');
+    expect(cache.memo('s', 8, 'k', compute)).not.toBe(value);
+    expect(compute).toHaveBeenCalledTimes(2);
+  });
+
+  it('rereads from scratch when the durable history shrinks', async () => {
+    const store = source(5);
+    const cache = createSessionEventCache(store);
+    await cache.read('s');
+    store.events.splice(2);
+    expect((await cache.read('s')).map((e) => e.seq)).toEqual([2, 4]);
+    expect(store.getSessionEventsInRange).toHaveBeenLastCalledWith('s', 0, 4, 4000);
+  });
+
+  it('evicts least recently read sessions and never retains an oversized one', async () => {
+    const store = source(5);
+    const cache = createSessionEventCache(store, { maxEvents: 8, maxSessions: 2 });
+    await cache.read('a');
+    await cache.read('b');
+    await cache.read('a');
+    expect(store.getSessionEventsInRange).toHaveBeenCalledTimes(3);
+    const big = createSessionEventCache(source(20), { maxEvents: 8 });
+    const memo = vi.fn(() => ({}));
+    await big.read('s');
+    big.memo('s', 40, 'k', memo);
+    big.memo('s', 40, 'k', memo);
+    expect(memo).toHaveBeenCalledTimes(2);
+  });
+});

@@ -5304,6 +5304,15 @@ export class EventStore {
   }
 
   /** Read the immutable transcript prefix belonging to a reconnect boundary. */
+  getSessionEventsInRange(
+    sessionId: string,
+    afterSeq: number,
+    throughSeq: number,
+    limit: number,
+  ): StoredEvent[] {
+    return this.conversationReplay.getSessionEventsInRange(sessionId, afterSeq, throughSeq, limit);
+  }
+
   getSessionEventsThroughCursor(sessionId: string, cursor: number): StoredEvent[] {
     return this.conversationReplay.getSessionEventsThroughCursor(sessionId, cursor);
   }
