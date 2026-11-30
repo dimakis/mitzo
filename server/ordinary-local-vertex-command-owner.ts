@@ -134,10 +134,11 @@ export class OrdinaryLocalVertexCommandOwner {
   }
   /** A shared Stop can address an admitted input before a native echo exists.
    * Yielded/foreign inputs keep the native target's existing uncertainty rules. */
-  /** A command has begun dispatch or is running: if the runtime ends now, its
-   * turn is settled by runtimeEnded() rather than reported as a startup failure. */
-  turnInFlight(): boolean {
-    return !!(this.#active ?? this.#dispatchingCommandId);
+  /** A command's execution has begun: if the runtime ends now, runtimeEnded()
+   * settles that turn with its own notice. A command still in preparation has
+   * no execution and keeps the visible startup failure path. */
+  turnRunning(): boolean {
+    return !!this.#active;
   }
   /** A user Stop is in progress for the exact active turn. The CLI then
    * cancels its in-flight hook and permission callbacks; that cancellation is

@@ -4037,13 +4037,13 @@ async function _startChatInner(
             : 'Codex',
         )
       : message;
-    // An owned Claude turn was already dispatched or running: this is a runtime
+    // An owned Claude turn's execution was running: this is a runtime
     // failure mid-turn (for example a store write refused on a full disk), not
     // a startup or configuration failure. The turn's settlement in `finally`
     // records it and shows its own notice, so none is sent here.
     const ownedTurnFailed =
       options.ordinarySdkAuthority instanceof OrdinaryLocalVertexSdkAuthority &&
-      !!liveOrdinarySdkOwner?.turnInFlight();
+      !!liveOrdinarySdkOwner?.turnRunning();
     try {
       // Admission rejection is also a client/span boundary. Never forward the
       // internal exception or its cause to a second, unsanitized error path.
@@ -4138,7 +4138,7 @@ async function _startChatInner(
  * continuation is checked. Startup recovery still settles it after a restart. */
 function settleEndedOwnedSdkTurn(
   owner: OrdinaryLocalVertexCommandOwner,
-  session: Pick<ManagedSession, 'transport' | 'observers'>,
+  session: Pick<ManagedSession, 'transport' | 'observers' | 'ordinaryRuntimeOwner'>,
   clientId: string,
   abortController: AbortController,
   connRegistry: ConnectionRegistry | null,
@@ -4170,7 +4170,12 @@ function settleEndedOwnedSdkTurn(
       });
     }
   };
-  const pending: PendingSdkSettlement = { ended, deliver, attempts: 0 };
+  const pending: PendingSdkSettlement = {
+    ended,
+    deliver,
+    attempts: 0,
+    authSessionId: session.ordinaryRuntimeOwner?.authSessionId,
+  };
   const failure = attemptSdkSettlement(pending);
   if (!failure) return;
   log.error('Interrupted SDK turn could not be settled', {
@@ -4219,6 +4224,8 @@ interface PendingSdkSettlement {
   deliver(event: Record<string, unknown>): void;
   attempts: number;
   timer?: NodeJS.Timeout;
+  /** The ended runtime's original operator. */
+  authSessionId?: string;
 }
 /** Ended owned SDK turns whose live settlement could not be recorded, by session. */
 const pendingSdkSettlements = new Map<string, PendingSdkSettlement>();
@@ -4250,18 +4257,22 @@ function attemptSdkSettlement(pending: PendingSdkSettlement): SessionRuntimeErro
 function retrySdkSettlement(pending: PendingSdkSettlement, trigger: 'timer' | 'continuation') {
   const { ended } = pending;
   if (pendingSdkSettlements.get(ended.sessionId) !== pending) return true;
-  let current: ReturnType<typeof eventStore.getSession> | undefined;
+  // Already settled elsewhere: with an execution, it is no longer this exact
+  // running execution; without one (claimed, never began), its command claim is
+  // no longer uncertain. A store that cannot be read leaves the attempt to report.
+  let settled: boolean;
   try {
-    current = eventStore.getSession(ended.sessionId);
+    const current = eventStore.getSession(ended.sessionId);
+    settled = ended.execution
+      ? !current ||
+        current.executionPhase === 'TERMINAL' ||
+        current.executionId !== ended.execution.executionId ||
+        current.executionGeneration !== ended.execution.generation
+      : !eventStore.hasUncertainOrdinaryCommand(ended.sessionId);
   } catch {
-    current = undefined; // The store is still unavailable; the attempt reports it.
+    settled = false;
   }
-  if (
-    registry.findBySessionId(ended.sessionId) ||
-    (current &&
-      (current.executionPhase === 'TERMINAL' ||
-        (ended.execution && current.executionId !== ended.execution.executionId)))
-  ) {
+  if (registry.findBySessionId(ended.sessionId) || settled) {
     pending.timer?.close();
     pendingSdkSettlements.delete(ended.sessionId);
     return true;
@@ -4330,9 +4341,14 @@ function scheduleSdkSettlementRetry(pending: PendingSdkSettlement) {
 
 /** Settle a retained ended turn for this chat now, if one is waiting for the
  * store. Called when the chat's continuation is checked (opened or refreshed). */
-export function retryPendingOwnedSdkSettlement(sessionId: string): boolean {
+export function retryPendingOwnedSdkSettlement(sessionId: string, authSessionId: string): boolean {
   const pending = pendingSdkSettlements.get(sessionId);
-  return !!pending && retrySdkSettlement(pending, 'continuation');
+  return (
+    !!pending &&
+    // Only the turn's original operator triggers the write; the timer covers others.
+    ordinaryOperatorOwnsConversation(pending.authSessionId, authSessionId) &&
+    retrySdkSettlement(pending, 'continuation')
+  );
 }
 
 /** Inspect only live ownership; cold sessions require separate native admission. */

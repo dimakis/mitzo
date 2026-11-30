@@ -365,7 +365,7 @@ it.skipIf(!claudeCliAvailable)(
 );
 
 it.skipIf(!claudeCliAvailable)(
-  'a server restart while sub-agents run ends the turn and shows each sub-agent stopped after restart',
+  'a server restart while sub-agents run ends the turn and no sub-agent stays shown as working',
   async () => {
     const x = await realCliClaudeChat(3, (n) => `sleep 20; echo child-${n}`);
     await x.start(PARENT);
@@ -388,15 +388,19 @@ it.skipIf(!claudeCliAvailable)(
       executionTerminalReason: 'server_restart',
     });
     expect(restarted.hasUncertainOrdinaryCommand(x.sessionId)).toBe(false);
-    // A reopened chat shows each sub-agent as stopped by the restart, never
-    // as still working.
+    // A reopened chat never shows a sub-agent as still working. Its outcome is
+    // unavailable, not a confirmed stop: the detached CLI group may outlive
+    // the killed server.
     const { replayEventsToMessages } = await import('../conversation-transcript.js');
     const restored = replayEventsToMessages(restarted.getSessionEvents(x.sessionId))
       .flatMap((message) => message.blocks)
       .flatMap((block) => ('subagent' in block && block.subagent ? [block.subagent] : []));
     expect(restored).toHaveLength(3);
     for (const subagent of restored)
-      expect(subagent).toMatchObject({ status: 'cancelled', stopReason: 'process_restart' });
+      expect(subagent).toMatchObject({
+        status: 'unavailable',
+        diagnostic: { code: 'claude_child_outcome_unavailable' },
+      });
     expect(restored.some((subagent) => 'running' in subagent)).toBe(false);
     // Recovery is idempotent: a second startup adds nothing.
     const events = restarted.getSessionEvents(x.sessionId).length;

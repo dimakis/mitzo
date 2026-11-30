@@ -117,30 +117,39 @@ function settleInterruptedTurn(
   return { commandId, unknownDelivery: false };
 }
 
-/** Sub-agents run inside the CLI process, so none outlives its interrupted
- * turn. Each one the turn started without a recorded end is ended here, so a
- * reopened chat never shows it as still working. A restart stopped it
- * ("Stopped after restart"); a live runtime end leaves its outcome
- * unavailable, as the live query loop reports it. Returns how many closed. */
+/** The interrupted turn can no longer report on its sub-agents, so each one it
+ * started without a recorded end is ended here with an unavailable outcome,
+ * the same state the live query loop uses: a reopened chat never shows it as
+ * still working. It is not claimed as stopped. The CLI runs in a detached
+ * process group that a killed server cannot stop, so a sub-agent's command may
+ * still be running; confirmed restart stops need producer evidence
+ * (docs/features/background-task-ui.md). Returns how many were ended. */
 function closeOpenSubagents(
   store: InterruptionStore,
   token: ExecutionToken,
   cause: OrdinarySdkInterruptionCause,
 ): number {
   const open = store.getOpenSubagents(token) ?? [];
-  for (const child of open)
+  for (const child of open) {
+    const diagnostic = {
+      code: 'claude_child_outcome_unavailable' as const,
+      correlationId: randomUUID(),
+    };
     store.append(token.sessionId, 'subagent_end', {
       type: 'subagent_end',
       v: 2,
       sessionId: token.sessionId,
       ...child,
-      ...(cause === 'server_restart'
-        ? { status: 'cancelled', stopReason: 'process_restart' }
-        : {
-            status: 'unavailable',
-            diagnostic: { code: 'claude_child_outcome_unavailable', correlationId: randomUUID() },
-          }),
+      status: 'unavailable',
+      diagnostic,
     });
+    log.warn('subagent outcome unavailable at turn settlement', {
+      stage: cause === 'server_restart' ? 'startup_recovery' : 'runtime_end_settlement',
+      sessionId: token.sessionId,
+      toolId: child.parentToolId,
+      ...diagnostic,
+    });
+  }
   return open.length;
 }
 

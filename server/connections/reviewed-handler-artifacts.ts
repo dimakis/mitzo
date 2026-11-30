@@ -73,7 +73,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '2f049bc2f472227d7a3ce2e52c56f010e8a77644d5d596d9278ab5fa166c5840',
   '../__tests__/frozen-host-codex-executable.test.ts':
     'f0a39ef956121f6a1b9d62a795c7566fbf37971fac8cca9c9adef5b58759b6f3',
-  '../restart-interruption.ts': 'b0aa7d07659dfbe4eb9205c92c862e867012300ebe470a7b69f1a3b35d9a6ce0',
+  '../restart-interruption.ts': 'eaf78260f659c97f78a1179f9a5da51899b6ab962a3372ff902c0de4cd1e89ca',
   '../../frontend/src/lib/conversation-agent-roster.ts':
     '85470d951160a1d802084784e2aa759d74bc9ec959f0f0747efc3d509d762a77',
   '../../frontend/src/lib/conversation-agents-panel.ts':
@@ -1720,7 +1720,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/deployment-store.ts':
     '06980f353fa11edc16a5e8f75fb8de4b4679853b979d71a1e3d819f76007e04a',
   '../../packages/protocol/src/event-store.ts':
-    'cc5a78cade868f7cc4cb54a22c83f3c9dc8f833c490cff5105417137f59b2460',
+    '79f5b215104170ce03a97ff6b022f1baf92921c9a3588a6c82959eac7650fd6f',
   '../../packages/protocol/src/execution-ledger.ts':
     '3ae11ccb85fb7c03f137bab9be3750e3e2ce12762948ec205f650aa0a89df637',
   '../../packages/protocol/src/index.ts':
@@ -3269,7 +3269,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/ordinary-local-responses-preparation.test.ts':
     '8f9c5d3b3ba18d05a4319769d731ece393fb2485035b7feac239f876c4c2695e',
   '../__tests__/ordinary-local-vertex-command-owner.test.ts':
-    'e36149fb7d9fbcbbe18211f0ec13388e413c2457ebe7b485bd8630fa59040cef',
+    'f0b6f7e23a7287f119bfecbb6deb26781c8949ee898245d0b6bdb173c4b60262',
   '../__tests__/ordinary-local-vertex-owned-runtime.test.ts':
     'f54b300c69668515af4ee5a8c2d43834f4f8e40341be9a078e97ab9b1c7f9e45',
   '../__tests__/ordinary-local-vertex-sdk-effects.test.ts':
@@ -3959,7 +3959,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../chat-event-stream.ts': 'a77fdefdccda2b8bb2c5e3c53d84c161cf145d43e3e014db1083ec40cf891037',
   '../chat-metadata.ts': 'eda5471752209730f7eda3da7f9f91dcee8d4fa7613f58e29b1b5f2cef783a43',
   '../chat-rest-handler.ts': '179119fc3d7019655b0fd7dacc94c4592ab62c24c3beaaf12b2b81f32bc9d957',
-  '../chat.ts': '132ba6b58f66800c5cc31edbe5fe84ad3ea34ad0f28f4320b42311e0336a7559',
+  '../chat.ts': 'd2699f2432e1c1dde70d5c800a3eac57d6a29aafe09dd63157707779e094537f',
   '../claude-turn-attribution.ts':
     'df91ef6cf912d7ba7e3405fce233ccf563bea53740041725b40783ee3b82b64d',
   '../__tests__/claude-turn-attribution.test.ts':
@@ -4439,7 +4439,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../ordinary-codex-command-execution.ts':
     'bcb84659b99e8334fd8b6b614f4a81aeb3d47c51741df1d94bbc650c76850463',
   '../ordinary-codex-continuation-status.ts':
-    'eada347a0f04ff7749bd15051a6a32bbf69b5caa60bee11149c7e160bf0749aa',
+    '1659cc88ae9d1a292f7ca7d70f0a52231b8c2f37e23e56557c744d79effd837d',
   '../ordinary-codex-contributor-admission.ts':
     '20b50e35d894f942181af17b0e1bfe8a1fba059d3562338e586ee68de16841ce',
   '../ordinary-command-historical-ack.ts':
@@ -4477,7 +4477,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../ordinary-local-vertex-capabilities.ts':
     'b52640a77edea3e89f3e131a8b60d70dd2d037749b91c0622bc6405d05e8ce82',
   '../ordinary-local-vertex-command-owner.ts':
-    '94894d1bdafa9a6521ff099e9b0ddeb762bf7b65e7794c31e459b34065d4706d',
+    'd88850861954e5e0e794f921a6c299833142f02e22fbbe87b272e3b167790520',
   '../ordinary-local-vertex-custody.ts':
     '7f1ce782be5190881004a63aacf58d8df69acb0fe46d9bfe952c436cf6c2aed9',
   '../ordinary-local-vertex-entry.ts':
@@ -4495,7 +4495,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../ordinary-local-vertex-sdk-process.ts':
     'fb9323a7fe3a55d6998dd70e0b6e16ff5f008ecb763bc8da9777b7f24514a30e',
   '../ordinary-local-vertex-sdk-query.ts':
-    'f77e91f9c7efe4a02fe04f72b2cf545c6d53bb2f56fa2198df42c7080602d63f',
+    '02adf95294e1295cd1a6c3f028e5f4baf4a231d8e84d9ef557df4f97b81b99e5',
   '../ordinary-local-workspace-owner.ts':
     'a3b3f0ffe8157de1a95f1bb490510baa5a7437750cf7f4a49713e514b827ec04',
   '../ordinary-openshell-codex-entry-owner.ts':

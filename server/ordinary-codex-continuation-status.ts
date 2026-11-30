@@ -39,17 +39,16 @@ import { getRepositoryWorkspaces, getOrdinaryWorkspaces } from './repository-wor
 import { reconcilableLocalCodexCommand } from './retained-local-codex-effects.js';
 import { canResumeUntransferredPreparedRepository } from './owned-prepared-repository-transition.js';
 
-/** Read-only action support; dispatch always requalifies the original authority. */
+/** Action support; dispatch always requalifies the original authority. The one
+ * write: for the original operator of a Claude SDK chat whose ended turn the
+ * store refused to settle (for example a full disk), that exact retained
+ * settlement is retried, so reopening the chat recovers it without a restart. */
 export function ordinaryCodexContinuationStatus(
   sessionId: string,
   authSessionId?: string,
 ): { available: boolean; reason?: string } {
   const blocked = (reason: string) => ({ available: false, reason });
   try {
-    // An ended turn whose settlement the store refused (for example a full
-    // disk) is settled now if the store accepts it, so reopening the chat
-    // recovers it without a restart. A no-op for every other conversation.
-    retryPendingOwnedSdkSettlement(sessionId);
     const meta = eventStore.getSession(sessionId);
     const binding = eventStore.getSessionRuntimeBinding(sessionId);
     if (
@@ -216,10 +215,15 @@ export function ordinaryCodexContinuationStatus(
         live.ordinaryRuntimeOwner?.location === location
         ? { available: true }
         : blocked('This conversation belongs to another login.');
+    const executionPhase =
+      binding.harness.implementation === 'claude-sdk' &&
+      retryPendingOwnedSdkSettlement(sessionId, authSessionId)
+        ? eventStore.getSession(sessionId)?.executionPhase
+        : meta.executionPhase;
     if (
       ['responses', 'claude-sdk', 'gemini'].includes(binding.harness.implementation) &&
-      meta.executionPhase &&
-      meta.executionPhase !== 'TERMINAL'
+      executionPhase &&
+      executionPhase !== 'TERMINAL'
     )
       return blocked(
         'The previous API turn has an unconfirmed outcome. Its original command and history are retained.',

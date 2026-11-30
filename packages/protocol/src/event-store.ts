@@ -3168,9 +3168,8 @@ export class EventStore {
     )?.client_msg_id;
   }
 
-  /** Top-level tool calls of one execution with no recorded result, in call
-   * order. Undefined when the execution's start event is not retained. */
-  /** Built-in sub-agents this execution started that have no recorded end. */
+  /** Built-in sub-agents this execution started with no recorded end (of any
+   * status). Undefined when the execution's start event is not retained. */
   getOpenSubagents(token: ExecutionToken): OpenSubagent[] | undefined {
     const start = this.executionStartSeq(token);
     if (start === undefined) return;
@@ -3204,6 +3203,8 @@ export class EventStore {
     return start?.seq;
   }
 
+  /** Top-level tool calls of one execution with no recorded result, in call
+   * order. Undefined when the execution's start event is not retained. */
   getUnsettledToolCalls(token: ExecutionToken): UnsettledToolCall[] | undefined {
     const start = this.executionStartSeq(token);
     if (start === undefined) return;

@@ -192,18 +192,14 @@ export function sdkCallbackOptions(
                     try {
                       return state.checkTool(data.tool_name) === 'allow';
                     } catch (error) {
-                      // The original command can no longer run tools (Stop,
-                      // retirement or lost authority). Deny explicitly: the tool
-                      // provably does not start, rather than ending on a hook
-                      // failure whose effect would be reported as unknown.
+                      // Any other authority failure keeps failing the callback.
+                      if (!signal.aborted) throw error;
+                      // The CLI already cancelled this callback (a requested
+                      // Stop), and the paused command can no longer run tools.
+                      // Deny explicitly: the tool provably does not start,
+                      // rather than ending on a failure reported as an unknown
+                      // tool effect.
                       deniedReason = 'The original command is no longer running tools.';
-                      if (!signal.aborted)
-                        log.warn('SDK tool authority unavailable before tool use', {
-                          code: 'sdk_pre_tool_authority_unavailable',
-                          stage: 'pre_tool_use',
-                          commandId: state.commandId(),
-                          ...runtimeFailureDiagnostics(error),
-                        });
                       return false;
                     }
                   };
