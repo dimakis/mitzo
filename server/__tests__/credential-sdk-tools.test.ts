@@ -336,6 +336,7 @@ it('exposes the same discovery, session approval and request tools to SDK sessio
     'ListRepositories',
     'PrepareRepositoryChat',
     'GetRepositoryChatPreparation',
+    'AttachRepositoryCheckout',
     'SymposiumConsult',
     'SymposiumProposeProfile',
     'SymposiumReadProfiles',

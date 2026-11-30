@@ -83,10 +83,20 @@ it('recovers and launches a durable tool handoff into a separate repository chat
         args[0] === 'clone' && arg === 'https://github.com/example/repo.git' ? upstream : arg,
       );
       return {
-        stdout: execFileSync('git', ['-c', 'commit.gpgsign=false', ...local], {
-          encoding: 'utf8',
-          env: gitEnv,
-        }),
+        stdout: execFileSync(
+          'git',
+          [
+            '-c',
+            'commit.gpgsign=false',
+            '-c',
+            `url.${upstream}.insteadOf=https://github.com/example/repo.git`,
+            ...local,
+          ],
+          {
+            encoding: 'utf8',
+            env: gitEnv,
+          },
+        ),
         stderr: '',
       };
     },
@@ -206,7 +216,12 @@ it('recovers and launches a durable tool handoff into a separate repository chat
     ].sort(),
   );
   expect(prepared!.content).not.toContain(root);
-  const clones = () => vi.mocked(run).mock.calls.filter(([, args]) => args[0] === 'clone').length;
+  // Each preparation seeds one private Git directory from the shared mirror; none clone.
+  expect(vi.mocked(run).mock.calls.some(([, args]) => args[0] === 'clone')).toBe(false);
+  const clones = () =>
+    vi
+      .mocked(run)
+      .mock.calls.filter(([, args]) => args[0] === 'init' && args.at(-1)!.endsWith('/.git')).length;
   expect(clones()).toBe(1);
   expect(inspect).toHaveBeenCalledOnce();
 

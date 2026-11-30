@@ -70,6 +70,10 @@ async function fixture() {
           ...process.env,
           GIT_CONFIG_GLOBAL: '/dev/null',
           GIT_CONFIG_NOSYSTEM: '1',
+          // The shared mirror fetches its configured GitHub remote from this source.
+          GIT_CONFIG_COUNT: '1',
+          GIT_CONFIG_KEY_0: `url.${source}.insteadOf`,
+          GIT_CONFIG_VALUE_0: 'https://github.com/example/repo.git',
         },
       }),
       stderr: '',
@@ -125,7 +129,7 @@ it('prepares a retained repository-chat draft with Mitzo-sized metadata and expa
         }
       : await (async () => {
           const result = await runGit(command, args);
-          if (args[0] === 'clone') {
+          if (args[0] === 'init' && args.at(-1)!.endsWith('/.git')) {
             const padding = join(args.at(-1)!, 'history-padding');
             await writeFile(padding, '');
             await truncate(padding, 40 * 1024 * 1024);
@@ -195,7 +199,7 @@ it.each(['storage', 'expanded source'])(
           stderr: '',
         };
       const result = await runGit(command, args);
-      if (kind === 'storage' && args[0] === 'clone') {
+      if (kind === 'storage' && args[0] === 'init' && args.at(-1)!.endsWith('/.git')) {
         const padding = join(args.at(-1)!, 'oversized-storage');
         await writeFile(padding, '');
         await truncate(padding, 512 * 1024 * 1024 + 1);

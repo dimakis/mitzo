@@ -31,6 +31,7 @@ const connectionHelpers: readonly string[] = Object.freeze([
   'DiscoverLocalRepository',
   'InspectLocalRepository',
   'PrepareLocalRepository',
+  'AttachRepositoryCheckout',
 ]);
 export const ordinarySdkConnectionHelperTools: readonly string[] = Object.freeze(
   connectionHelpers.map((name) => `${SDK_CONNECTION_PREFIX}${name}`),

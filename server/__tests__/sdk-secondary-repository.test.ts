@@ -349,10 +349,14 @@ it('requires a fresh approval for every source repository even after an Always a
   expect(registry.get('approvals')!.sessionAllowList.size).toBe(0);
 });
 
-it('guides Claude to native GitHub work in a workspace clone and keeps linked storage on the trusted commit route', () => {
-  const clone = 'gh repo clone OWNER/REPO .repository-tasks/<name>';
-  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain(clone);
-  expect(REPOSITORY_TASK_CLONE_HINT).toContain(clone);
+it('guides Claude to a mirror-seeded workspace checkout and keeps linked storage on the trusted commit route', () => {
+  for (const guidance of [SDK_REPOSITORY_INSTRUCTIONS, REPOSITORY_TASK_CLONE_HINT]) {
+    expect(guidance).toContain('AttachRepositoryCheckout');
+    expect(guidance).toContain('.repository-tasks/<name>');
+    // No route still instructs a private full clone.
+    expect(guidance).not.toMatch(/(?<!not run )gh repo clone OWNER/);
+  }
+  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('npm run setup:dev -- --install');
   expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('TaskExecution operation commit');
   expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('command approval is not publication consent');
   expect(SDK_REPOSITORY_INSTRUCTIONS).not.toContain('accepts existing local sources');

@@ -64,10 +64,20 @@ it('publishes native commits from a copied task after source release and control
       args[0] === 'clone' && arg === 'https://github.com/example/repo.git' ? upstream : arg,
     );
     return {
-      stdout: execFileSync('git', ['-c', 'commit.gpgsign=false', ...local], {
-        encoding: 'utf8',
-        env: gitEnv,
-      }),
+      stdout: execFileSync(
+        'git',
+        [
+          '-c',
+          'commit.gpgsign=false',
+          '-c',
+          `url.${upstream}.insteadOf=https://github.com/example/repo.git`,
+          ...local,
+        ],
+        {
+          encoding: 'utf8',
+          env: gitEnv,
+        },
+      ),
       stderr: '',
     };
   };

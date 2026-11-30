@@ -1,0 +1,224 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, realpath, rm, stat, writeFile, mkdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, expect, it, vi } from 'vitest';
+import {
+  attachRepositoryCheckout,
+  gitMirrorPath,
+  GitMirrorError,
+  seedGitDirectoryFromMirror,
+  type GitMirrorCommand,
+} from '../git-mirror-store.js';
+
+const roots: string[] = [];
+afterEach(async () => {
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+const baseEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: baseEnv }).trim();
+
+async function fixture() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'git-mirror-')));
+  roots.push(root);
+  // A local stand-in for github.com: https://github.com/example/repo.git → remote/example/repo.git
+  const work = join(root, 'work');
+  execFileSync('git', ['init', '-q', '-b', 'main', work], { env: baseEnv });
+  git(work, 'config', 'user.name', 'Test');
+  git(work, 'config', 'user.email', 'test@example.invalid');
+  await writeFile(join(work, 'file.txt'), 'original\n');
+  git(work, 'add', '.');
+  git(work, 'commit', '-qm', 'base');
+  git(work, 'branch', 'feature');
+  const remote = join(root, 'remote', 'example', 'repo.git');
+  await mkdir(join(root, 'remote', 'example'), { recursive: true });
+  execFileSync('git', ['clone', '-q', '--bare', work, remote], { env: baseEnv });
+  const env = {
+    ...baseEnv,
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: `url.${join(root, 'remote')}/.insteadOf`,
+    GIT_CONFIG_VALUE_0: 'https://github.com/',
+  };
+  const run = vi.fn<GitMirrorCommand>(async (command, args, signal) => {
+    const { stdout, stderr } = await promisify(execFile)(command, [...args], { env, signal });
+    return { stdout: String(stdout), stderr: String(stderr) };
+  });
+  const mirrors = join(root, 'mirrors');
+  const workspaces = join(root, 'workspaces');
+  await mkdir(workspaces);
+  const push = async (content: string) => {
+    await writeFile(join(work, 'file.txt'), content);
+    git(work, 'commit', '-qam', content.trim());
+    git(work, 'push', '-q', remote, 'main');
+    return git(work, 'rev-parse', 'HEAD');
+  };
+  const signal = new AbortController().signal;
+  const attach = (name: string, ref: string, branch?: string) =>
+    attachRepositoryCheckout({
+      repository: 'example/repo',
+      ref,
+      ...(branch ? { branch } : {}),
+      directory: join(workspaces, name),
+      run,
+      signal,
+      root: mirrors,
+    });
+  const fetches = () =>
+    run.mock.calls.filter(([, args]) => args.includes('fetch') && args.includes('origin')).length;
+  return { root, work, remote, run, mirrors, workspaces, push, signal, attach, fetches };
+}
+
+it('attaches self-contained checkouts that share one host mirror instead of cloning', async () => {
+  const f = await fixture();
+  const first = await f.attach('first', 'main');
+  const mirror = gitMirrorPath('example/repo', f.mirrors);
+  expect(first).toMatchObject({
+    repository: 'example/repo',
+    branch: 'main',
+    upstream: 'origin/main',
+    oid: git(f.work, 'rev-parse', 'HEAD'),
+  });
+  expect(first.sharedPacks).toBeGreaterThan(0);
+  expect(await readFile(join(first.directory, 'file.txt'), 'utf8')).toBe('original\n');
+  expect(git(first.directory, 'status', '--porcelain')).toBe('');
+  expect(git(first.directory, 'rev-parse', '--abbrev-ref', '@{upstream}')).toBe('origin/main');
+  expect(git(first.directory, 'remote', 'get-url', 'origin')).toBe(
+    'https://github.com/example/repo.git',
+  );
+  // No full clone: no network clone ran, and the checkout borrows nothing at runtime.
+  expect(f.run.mock.calls.some(([, args]) => args.includes('clone'))).toBe(false);
+  for (const name of ['objects/info/alternates', 'commondir', 'shallow'])
+    expect(existsSync(join(first.directory, '.git', name))).toBe(false);
+
+  const second = await f.attach('second', 'main');
+  // Pack files are private copies (copy-on-write on APFS), never hard links.
+  const packs = (await readdir(join(second.directory, '.git/objects/pack'))).filter((n) =>
+    n.endsWith('.pack'),
+  );
+  expect(packs.length).toBe(first.sharedPacks);
+  for (const pack of packs) {
+    const shared = await stat(join(mirror, 'objects/pack', pack));
+    const copy = await stat(join(second.directory, '.git/objects/pack', pack));
+    expect(copy.size).toBe(shared.size);
+    expect(copy.ino).not.toBe(shared.ino);
+    expect(copy.nlink).toBe(1);
+  }
+  // The second attach reuses the mirror: one incremental fetch, no new mirror.
+  expect(f.fetches()).toBe(2);
+});
+
+it('keeps workspaces and the mirror isolated from each other', async () => {
+  const f = await fixture();
+  const a = await f.attach('a', 'main');
+  const b = await f.attach('b', 'main');
+  await writeFile(join(a.directory, 'file.txt'), 'changed in a\n');
+  git(
+    a.directory,
+    '-c',
+    'user.name=A',
+    '-c',
+    'user.email=a@example.invalid',
+    'commit',
+    '-qam',
+    'a',
+  );
+  const commit = git(a.directory, 'rev-parse', 'HEAD');
+  expect(await readFile(join(b.directory, 'file.txt'), 'utf8')).toBe('original\n');
+  expect(() => git(b.directory, 'cat-file', '-e', commit)).toThrow();
+  const mirror = gitMirrorPath('example/repo', f.mirrors);
+  expect(() =>
+    execFileSync('git', ['--git-dir', mirror, 'cat-file', '-e', commit], { env: baseEnv }),
+  ).toThrow();
+  // Removing the mirror never breaks an existing checkout.
+  await rm(mirror, { recursive: true, force: true });
+  expect(git(b.directory, 'log', '--format=%s', '-1')).toBe('base');
+  expect(git(a.directory, 'fsck', '--connectivity-only', '--no-progress')).toBe('');
+});
+
+it('attaches a commit detached or on a new branch, and sees new upstream commits', async () => {
+  const f = await fixture();
+  const base = git(f.work, 'rev-parse', 'HEAD');
+  const latest = await f.push('second\n');
+  const detached = await f.attach('detached', base);
+  expect(detached).toMatchObject({ oid: base, branch: null, upstream: null });
+  expect(git(detached.directory, 'rev-parse', 'HEAD')).toBe(base);
+  expect(() => git(detached.directory, 'symbolic-ref', '-q', 'HEAD')).toThrow();
+  const feature = await f.attach('feature', 'main', 'mitzo/task-1');
+  expect(feature).toMatchObject({ oid: latest, branch: 'mitzo/task-1', upstream: null });
+  expect(git(feature.directory, 'symbolic-ref', 'HEAD')).toBe('refs/heads/mitzo/task-1');
+  expect(await readFile(join(feature.directory, 'file.txt'), 'utf8')).toBe('second\n');
+  expect(git(feature.directory, 'rev-parse', 'origin/feature')).toBe(base);
+});
+
+it('refuses unknown refs and existing destinations without leaving or touching files', async () => {
+  const f = await fixture();
+  await expect(f.attach('missing', 'no-such-branch')).rejects.toMatchObject({
+    code: 'ref_not_found',
+  });
+  expect(existsSync(join(f.workspaces, 'missing'))).toBe(false);
+  await expect(f.attach('bad', 'main', '../escape')).rejects.toMatchObject({
+    code: 'ref_invalid',
+  });
+  await mkdir(join(f.workspaces, 'taken'));
+  await writeFile(join(f.workspaces, 'taken', 'keep.txt'), 'mine');
+  await expect(f.attach('taken', 'main')).rejects.toBeInstanceOf(GitMirrorError);
+  expect(await readFile(join(f.workspaces, 'taken', 'keep.txt'), 'utf8')).toBe('mine');
+  await expect(
+    attachRepositoryCheckout({
+      repository: '../escape',
+      ref: 'main',
+      directory: join(f.workspaces, 'x'),
+      run: f.run,
+      signal: f.signal,
+      root: f.mirrors,
+    }),
+  ).rejects.toMatchObject({ code: 'repository_invalid' });
+});
+
+it('seeds a bare Git directory for server-prepared workspaces', async () => {
+  const f = await fixture();
+  const gitdir = join(f.workspaces, 'seeded.git');
+  const seeded = await seedGitDirectoryFromMirror({
+    repository: 'example/repo',
+    ref: 'feature',
+    gitdir,
+    run: f.run,
+    signal: f.signal,
+    root: f.mirrors,
+  });
+  expect(seeded.oid).toBe(git(f.work, 'rev-parse', 'feature'));
+  expect(
+    execFileSync('git', ['--git-dir', gitdir, 'rev-parse', 'refs/remotes/origin/feature'], {
+      env: baseEnv,
+    })
+      .toString()
+      .trim(),
+  ).toBe(seeded.oid);
+  await expect(
+    seedGitDirectoryFromMirror({
+      repository: 'example/repo',
+      ref: 'main',
+      gitdir,
+      run: f.run,
+      signal: f.signal,
+      root: f.mirrors,
+    }),
+  ).rejects.toMatchObject({ code: 'destination_exists' });
+});
+
+it('reclaims a mirror lock left by an exited process', async () => {
+  const f = await fixture();
+  const mirror = gitMirrorPath('example/repo', f.mirrors);
+  await mkdir(`${mirror}.lock`, { recursive: true });
+  // PIDs are bounded well below this value on macOS and Linux.
+  await writeFile(
+    join(`${mirror}.lock`, 'owner.json'),
+    JSON.stringify({ pid: 2 ** 22 + 7, createdAt: Date.now() }),
+  );
+  await expect(f.attach('after-crash', 'main')).resolves.toMatchObject({ branch: 'main' });
+  expect(existsSync(`${mirror}.lock`)).toBe(false);
+});

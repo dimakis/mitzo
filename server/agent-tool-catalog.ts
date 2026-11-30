@@ -17,6 +17,7 @@ import {
   nativeConnectionToolNames,
 } from './credential-connection-tools.js';
 import { repositoryChatToolDefinitions } from './repository-chat-tools.js';
+import { repositoryCheckoutDefinition } from './repository-checkout-tool.js';
 import { profileToolDefinitions } from './session-profile-tools.js';
 import { webAccessDefinition } from './request-web-access.js';
 import { githubPublishingDefinition } from './github-publishing-tool.js';
@@ -37,6 +38,7 @@ export function agentToolCatalog(): AgentToolCatalogEntry[] {
     { source: 'Google Workspace', definitions: [googleWorkspaceReadDefinition] },
     { source: 'Connections', definitions: credentialConnectionToolDefinitions },
     { source: 'Repositories', definitions: repositoryChatToolDefinitions },
+    { source: 'Repository checkouts', definitions: [repositoryCheckoutDefinition] },
     {
       source: 'Local repositories',
       definitions: [...localRepositoryToolDefinitions, localRepositoryPreparationDefinition],
@@ -86,7 +88,7 @@ export function agentToolCatalog(): AgentToolCatalogEntry[] {
         tool.name,
       )
         ? ['local-api', 'codex-owned-local', 'claude-sdk']
-        : source === 'Session learning'
+        : source === 'Session learning' || source === 'Repository checkouts'
           ? ['local-api', 'codex', 'codex-owned-local', 'claude-sdk']
           : tool.name === 'TelosCreateSession'
             ? ['local-api', 'codex', 'codex-owned-local', 'claude-sdk']
@@ -190,19 +192,21 @@ export function agentToolCatalog(): AgentToolCatalogEntry[] {
                             : 'Requires the current signed native call and qualified original base read scope, with current account, tool and skill gates. Reads do not prepare a task or grant filesystem access.'
                           : source === 'Repositories'
                             ? 'Requires an authorized repository connection for the selected account.'
-                            : tool.name === 'GitHubRead'
-                              ? 'Public reads use no credentials and follow current tool policy. Authenticated reads require approved repository access.'
-                              : source === 'GitHub publishing'
-                                ? 'Requires existing GitHub access and the usual action approval.'
-                                : tool.name === 'Bash'
-                                  ? 'Requires an available OS sandbox and existing workspace permissions; no network or credentials.'
-                                  : source === 'Web'
-                                    ? 'Requires supported provider web search and current approval.'
-                                    : source === 'Knowledge'
-                                      ? 'Requires host Knowledge Library enrollment and current interactive operator authorization. Draft saves do not submit review or change accepted knowledge.'
-                                      : source === 'History'
-                                        ? 'Requires the current signed operator and original owned-local native or guarded SDK call. Reads only registered visible durable history within current tool and skill scope; no provider transcript or credential discovery.'
-                                        : 'Existing session permissions, cancellation and runtime admission apply.',
+                            : source === 'Repository checkouts'
+                              ? 'Requires Agent or Auto mode and a host workspace. The host fetches the shared repository mirror with its GitHub login; the checkout is created only inside this chat workspace. OpenShell chats receive a named refusal because the mirror is not visible there.'
+                              : tool.name === 'GitHubRead'
+                                ? 'Public reads use no credentials and follow current tool policy. Authenticated reads require approved repository access.'
+                                : source === 'GitHub publishing'
+                                  ? 'Requires existing GitHub access and the usual action approval.'
+                                  : tool.name === 'Bash'
+                                    ? 'Requires an available OS sandbox and existing workspace permissions; no network or credentials.'
+                                    : source === 'Web'
+                                      ? 'Requires supported provider web search and current approval.'
+                                      : source === 'Knowledge'
+                                        ? 'Requires host Knowledge Library enrollment and current interactive operator authorization. Draft saves do not submit review or change accepted knowledge.'
+                                        : source === 'History'
+                                          ? 'Requires the current signed operator and original owned-local native or guarded SDK call. Reads only registered visible durable history within current tool and skill scope; no provider transcript or credential discovery.'
+                                          : 'Existing session permissions, cancellation and runtime admission apply.',
     })),
   );
   return [...taskMcpToolCatalog(), ...builtin];

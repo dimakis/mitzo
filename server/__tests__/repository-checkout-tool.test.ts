@@ -1,0 +1,167 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import type { ManagedSession } from '@mitzo/harness';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { GitMirrorCommand } from '../git-mirror-store.js';
+import {
+  executeRepositoryCheckout,
+  REPOSITORY_CHECKOUT_GUIDANCE,
+} from '../repository-checkout-tool.js';
+import { SESSION_TOOL_INSTRUCTIONS } from '../session-credential-tools.js';
+import { NATIVE_PROJECT_SETUP_INSTRUCTIONS } from '../native-project-instructions.js';
+
+const roots: string[] = [];
+afterEach(async () => {
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+
+async function fixture(mode: 'ask' | 'agent' | 'auto' = 'agent') {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'repository-checkout-')));
+  roots.push(root);
+  const work = join(root, 'work');
+  execFileSync('git', ['init', '-q', '-b', 'main', work], { env });
+  await writeFile(join(work, 'README.md'), 'tool\n');
+  execFileSync('git', ['-C', work, 'add', '.'], { env });
+  execFileSync(
+    'git',
+    [
+      '-C',
+      work,
+      '-c',
+      'user.name=T',
+      '-c',
+      'user.email=t@example.invalid',
+      'commit',
+      '-qm',
+      'base',
+    ],
+    { env },
+  );
+  const remote = join(root, 'remote', 'example', 'tool.git');
+  await mkdir(join(root, 'remote', 'example'), { recursive: true });
+  execFileSync('git', ['clone', '-q', '--bare', work, remote], { env });
+  const run = vi.fn<GitMirrorCommand>(async (command, args, signal) => {
+    const { stdout, stderr } = await promisify(execFile)(command, [...args], {
+      signal,
+      env: {
+        ...env,
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: `url.${join(root, 'remote')}/.insteadOf`,
+        GIT_CONFIG_VALUE_0: 'https://github.com/',
+      },
+    });
+    return { stdout: String(stdout), stderr: String(stderr) };
+  });
+  const workspace = join(root, 'chat-workspace');
+  await mkdir(workspace);
+  const session = {
+    mode,
+    cwd: workspace,
+    sessionId: 'chat-1',
+  } as unknown as ManagedSession;
+  const deps = { run, mirrorRoot: join(root, 'mirrors') };
+  const signal = new AbortController().signal;
+  return { root, workspace, session, deps, run, signal };
+}
+const parse = (result: { content: string }) => JSON.parse(result.content);
+
+it('attaches a checkout inside the chat workspace from the shared mirror', async () => {
+  const f = await fixture();
+  const result = await executeRepositoryCheckout(
+    f.session,
+    { repository: 'https://github.com/Example/Tool' },
+    f.signal,
+    f.deps,
+  );
+  expect(result.isError).toBe(false);
+  expect(parse(result)).toMatchObject({
+    state: 'attached',
+    directory: join(f.workspace, '.repository-tasks', 'tool'),
+    relativeDirectory: '.repository-tasks/tool',
+    repository: 'example/tool',
+    branch: 'main',
+    upstream: 'origin/main',
+  });
+  expect(await readFile(join(f.workspace, '.repository-tasks/tool/README.md'), 'utf8')).toBe(
+    'tool\n',
+  );
+  expect(f.run.mock.calls.some(([, args]) => args.includes('clone'))).toBe(false);
+
+  const again = await executeRepositoryCheckout(
+    f.session,
+    { repository: 'example/tool' },
+    f.signal,
+    f.deps,
+  );
+  expect(parse(again)).toMatchObject({ code: 'destination_exists', effectStatus: 'not_started' });
+  const named = await executeRepositoryCheckout(
+    f.session,
+    { repository: 'example/tool', name: 'tool-review', branch: 'mitzo/review' },
+    f.signal,
+    f.deps,
+  );
+  expect(parse(named)).toMatchObject({ branch: 'mitzo/review', upstream: null });
+});
+
+it('names refusals for Ask mode, OpenShell, bad input and redirected destinations', async () => {
+  const ask = await fixture('ask');
+  expect(
+    parse(
+      await executeRepositoryCheckout(
+        ask.session,
+        { repository: 'example/tool' },
+        ask.signal,
+        ask.deps,
+      ),
+    ),
+  ).toMatchObject({ code: 'ask_mode' });
+
+  const f = await fixture();
+  const openshell = {
+    ...f.session,
+    ordinaryRuntimeOwner: { location: 'openshell' },
+  } as unknown as ManagedSession;
+  expect(
+    parse(
+      await executeRepositoryCheckout(openshell, { repository: 'example/tool' }, f.signal, f.deps),
+    ),
+  ).toMatchObject({ code: 'route_unsupported' });
+  expect(
+    parse(
+      await executeRepositoryCheckout(
+        f.session,
+        { repository: 'example/tool', name: '../x' },
+        f.signal,
+        f.deps,
+      ),
+    ),
+  ).toMatchObject({ code: 'invalid_input' });
+  expect(
+    parse(
+      await executeRepositoryCheckout(f.session, { repository: 'not a repo' }, f.signal, f.deps),
+    ),
+  ).toMatchObject({ code: 'repository_invalid' });
+  expect(f.run).not.toHaveBeenCalled();
+
+  // A planted link must never send the checkout outside the chat workspace.
+  const outside = join(f.root, 'outside');
+  await mkdir(outside);
+  await symlink(outside, join(f.workspace, '.repository-tasks'));
+  expect(
+    parse(
+      await executeRepositoryCheckout(f.session, { repository: 'example/tool' }, f.signal, f.deps),
+    ),
+  ).toMatchObject({ code: 'destination_invalid' });
+  expect(existsSync(join(outside, 'tool'))).toBe(false);
+});
+
+it('replaces clone instructions on Codex and API routes with the checkout tool', () => {
+  expect(SESSION_TOOL_INSTRUCTIONS).toContain(REPOSITORY_CHECKOUT_GUIDANCE);
+  expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).toContain('AttachRepositoryCheckout');
+  expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).not.toMatch(/: mkdir, git init, git clone/);
+});
