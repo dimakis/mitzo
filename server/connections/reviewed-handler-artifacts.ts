@@ -225,7 +225,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../.github/workflows/ci-recovery.yml':
     '5d4e9a6560e549d2879ef776c2b4d321d420c25b22ec3a7741390e5bf617111a',
   '../../.github/workflows/ci.yml':
-    '825f2000491ff225d56be54e2f208315f42f23969d64ac94150906b17024cc0d',
+    '3dfe8686b7325a901a60c1682eb44057d156ba6302c6099fbe2bcf0433590054',
   '../../.github/workflows/pr-landing-reconcile.yml':
     'c4f43fcbd69bc4bbd657f2d89982b307c158bc7363d118f436eb2083a6daf91a',
   '../../.github/workflows/pr-landing-request.yml':
@@ -237,7 +237,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/design/telos-workspaces/s6-codex-peer-communication.md':
     'be26559bbb82e40dde63cc0669f88a174cf59d0c929e399d826e6489ed43e822',
   '../../docs/design/ui-design-system.md':
-    '764781bfcfd9e357b46dd14e0ddd81dfd0cac2541566a52ebaebb9eb97ce3243',
+    '3d269c8ec4e0702715df7f94649755eb8a02179aa48e6422f7aeaa5d9f107b53',
   '../../docs/evidence/symposium-forwarding-ui-2026-11-11.md':
     '160b7f429e0a507f6dd29acb5600541b098b1705d0aed781372c939f56977945',
   '../../docs/evidence/symposium-integration-acceptance.md':
@@ -649,7 +649,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/SessionOverview.tsx':
     '637fba0e538b0dfa03353eabc213cf5b13b942d0c0ccd70a58a7c5c675d8584f',
   '../../frontend/src/components/SessionPanel.tsx':
-    '6c0db8af760beab0026f3771b7ead5c19ab341d086b25fe198e44a92b64f9f13',
+    '25b59c44064610fbb503e775bb13f4ced566f3a7a300bcd9de21807c6b78140d',
   '../../frontend/src/components/SessionPreview.tsx':
     '5c7644b07141d50d2ae161696bb5ec62cc0ccda7d6f96c147b05ebb06c0beefc',
   '../../frontend/src/components/SessionRemovalDialog.tsx':
@@ -745,7 +745,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/ToolSetupCards.tsx':
     'e4ed9bd5d39d4e7bb8c9f84ff2e27982f290c15ffecea94436b1109287c32ea9',
   '../../frontend/src/components/UiIcon.tsx':
-    '3845838ffc2cdf94179c56ef4712dc1bc4f8b13e41dface4d8c85a9fbd87c30a',
+    '5664213c410353f25e0e832ec640a67230bb70e7d9e19040025f86ba5d9c70eb',
   '../../frontend/src/components/WorkOutputs.tsx':
     '47933708c3613e0815b1fae093eb0239b8e8905edcc09faddc409b7ee13d6140',
   '../../frontend/src/components/WorkspaceActionMenu.tsx':
@@ -1352,13 +1352,13 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/MockupsView.tsx':
     'fd7891f65bc8f64fd04d63c222425166e1bc05c5cffc69b67f035ddc36ba33f7',
   '../../frontend/src/pages/NotificationsView.tsx':
-    'c4fc2a4c2ad1273d0ff817c02092222ae57a58832a7d12b6f701869b8ca06f5a',
+    'cbd0cdb5d4d1a43951dec20b8b53d870b9bd61dd4d7ab059ed3221d9f5838f65',
   '../../frontend/src/pages/SandboxesView.css':
     'a130773778bd77fcc144c1ce67d30088d65398a29fd1676906ce99b273bfdd9f',
   '../../frontend/src/pages/SandboxesView.tsx':
     'd9804cbbcf7e42c58f64a37f401101ed347ca8286c8776d82f8220dbd348b95e',
   '../../frontend/src/pages/SessionList.tsx':
-    'cf25202510cdf3e9c17d8245fe8e65e00b341fd0f3cb554d6446cebeb9626561',
+    'f26cc2864b1524b276a794757528a5f339a17b73f679f0ba63468e81cb759869',
   '../../frontend/src/pages/TerminalView.tsx':
     '20348380c08df616845cb610553a70375f1e0af3f45c443021f758e0a38290aa',
   '../../frontend/src/pages/TodoDetailView.tsx':
