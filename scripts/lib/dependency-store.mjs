@@ -498,7 +498,9 @@ export function sandboxProtectedPath(name) {
   return parts.some(
     (part, index) =>
       sandboxProtectedNames.has(part) ||
-      sandboxProtectedPairs.some(([parent, child]) => part === parent && parts[index + 1] === child),
+      sandboxProtectedPairs.some(
+        ([parent, child]) => part === parent && parts[index + 1] === child,
+      ),
   );
 }
 
