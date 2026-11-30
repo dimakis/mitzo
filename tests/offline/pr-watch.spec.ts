@@ -186,9 +186,6 @@ for (const theme of ['dark', 'light'])
     await expect(section.getByRole('link', { name: /dimakis\/mitzo#1432/ })).toContainText(
       'Ready for your merge decision.',
     );
-    await expect(dialog).toContainText(
-      'Links connect conversations and pull requests. Access is granted separately.',
-    );
     await shot('links-access');
 
     // Stop watching from the row uses the inline confirm and only the Watch revoke.

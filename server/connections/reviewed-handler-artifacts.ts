@@ -2557,11 +2557,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/telos-role-recovery.spec.ts':
     'cbbf87830bab72019d1b312cf44ea974e4ab4806120a0ef6063c1af18c9d8429',
   '../../tests/offline/telos-role-setup.spec.ts':
-    '6333c7bd987364f87851d46d1d27b74d4994833e07d90c35f065ab8d82f1476a',
+    '4e18bb5bfdf27c6aa17623a77663ee181650dec9d2d1ee492a0720bccc465253',
   '../../tests/offline/telos-source-approval.spec.ts':
-    '43d15acf1f25aa35964ec2c8dde62a96dfda408645112806ae0a5411d2b61c90',
+    '5237bcb3b4486a2acbf602b1d5c1cdd4ee0809ce0e7d42323a8a84c29a114a8b',
   '../../tests/offline/telos-source-navigation.spec.ts':
-    'f30b0593aaf02e30ecac251d6951999727a367e3ef9cf461e1e9732602313441',
+    '44be7f2eb211a942067141add9cee742323c21a371b6f5d7460ddf2c9aa7f656',
   '../../tests/offline/terminal.spec.ts':
     'fba2f1b0dc639423617f94b88b01943eabe380b897ddd88a827a24c1cb333c8a',
   '../../tests/offline/tool-interrupted-display.spec.ts':

@@ -60,6 +60,8 @@ const STORAGE_KEY = 'mitzo.prWatch.operations.v1';
 const READ_TIMEOUT_MS = 15_000;
 const WRITE_TIMEOUT_MS = 25_000;
 const DELIVERED_RETENTION_MS = 120_000;
+const BACKGROUND_REFRESH_MIN_MS = 15_000;
+let overviewObservedAt: number | null = null;
 
 function loadOperations(): PrWatchOperation[] {
   try {
@@ -112,6 +114,7 @@ export function usePrWatchSnapshot(): Snapshot {
 }
 /** Test seam: reset module state between isolated tests. */
 export function resetPrWatchStore(operations: PrWatchOperation[] = []) {
+  overviewObservedAt = null;
   snapshot = {
     inventories: {},
     overview: { data: null, error: null, loading: false },
@@ -218,6 +221,7 @@ export function refreshPrWatchOverview(): Promise<void> {
           message: 'Pull requests could not be verified. Refresh to try again.',
         } satisfies PrReadError;
       const data = parsed.data as PrMonitorOverview;
+      overviewObservedAt = Date.now();
       commit({ overview: { data, error: null, loading: false } });
       const bySession = new Map<string, PrMonitorProjectionView[]>();
       for (const item of data.items)
@@ -462,21 +466,31 @@ export function usePrWatchRefresh(
   const { sessionId, overview } = target;
   useEffect(() => {
     if (!connected || (!sessionId && !overview)) return;
-    const refresh = () => {
+    // Several surfaces (badge, section, summary) share one read: skip a
+    // background refresh while the last successful read is still fresh.
+    // Explicit "Refresh PR status" and post-change reads bypass this.
+    const refresh = (force = false) => {
       if (document.visibilityState === 'hidden') return;
-      if (sessionId) void refreshSessionPrWatch(sessionId);
-      if (overview) void refreshPrWatchOverview();
+      const fresh = (at: number | null | undefined) =>
+        !force && at != null && Date.now() - at < BACKGROUND_REFRESH_MIN_MS;
+      if (sessionId && !fresh(snapshot.inventories[sessionId]?.observedAt))
+        void refreshSessionPrWatch(sessionId);
+      if (overview && !fresh(overviewObservedAt)) void refreshPrWatchOverview();
     };
+    // Mount (including `connected` returning true) reuses a read under 15 s
+    // old; network/auth restoration always reads through.
     refresh();
-    const timer = setInterval(refresh, 60_000);
-    window.addEventListener('online', refresh);
-    window.addEventListener(AUTH_RESTORED_EVENT, refresh);
-    document.addEventListener('visibilitychange', refresh);
+    const background = () => refresh();
+    const reconnect = () => refresh(true);
+    const timer = setInterval(background, 60_000);
+    window.addEventListener('online', reconnect);
+    window.addEventListener(AUTH_RESTORED_EVENT, reconnect);
+    document.addEventListener('visibilitychange', background);
     return () => {
       clearInterval(timer);
-      window.removeEventListener('online', refresh);
-      window.removeEventListener(AUTH_RESTORED_EVENT, refresh);
-      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', reconnect);
+      window.removeEventListener(AUTH_RESTORED_EVENT, reconnect);
+      document.removeEventListener('visibilitychange', background);
     };
   }, [sessionId, overview, connected]);
 }
