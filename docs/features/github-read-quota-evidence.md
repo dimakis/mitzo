@@ -1,9 +1,8 @@
 # Shared authenticated REST quota and reservation retention
 
-21 November 2026. Dependent implementation on PR #1432, exact head
-`7f4c572da48a918ebff189d33406a97b7b486fa0`. PR #1427
-`f9c4286135f0621ffd53474f70d7d300bef4f7e7` remains in its ancestry. This work uses an
-independent ordinary contributor checkout and does not change Telos assignments.
+Started 21 November 2026 as a dependent of PR #1432. #1432 landed on main on
+30 November (squash `95f99abb`), and this branch has merged main since, so it
+now applies directly to main. It does not change Telos assignments.
 
 ## Behavior
 
@@ -76,15 +75,22 @@ Event payload history and `pr_monitor_requests` authority receipts are untouched
 their replay and retention obligations are different. Multiple-controller leases
 and the initial revoke-checkpoint storage failure remain outside this work.
 
-## Validation and blocker
+## Validation
 
-Passed: **19 focused checks** using Node 24's SQLite implementation and the actual
-quota/admission/parser source, one worker and a 1 GiB heap. These cover shared
-foreground/background contention, concurrency/request/point/headroom/burst bounds,
-unfinished restart, exact/conflicting retry, one-use/expired dispatch, compaction
-at capacity, old-epoch replay, row/logical-byte bounds, SQL transaction rollback,
-transport failure/cancellation, changed authority/account, missing/stale metadata,
-HTTP-date Retry-After and bootstrap backoff across restart.
+Offline harness: **19 focused checks pass** (re-run 2026-11-30 on this branch
+after #1432 landed on main). They use Node 24's SQLite implementation and the
+actual quota/admission/parser source, with one worker and a 1 GiB heap. They
+cover:
+
+- shared foreground/background contention;
+- concurrency, request, point, headroom and burst bounds (the burst check
+  admits exactly `GITHUB_READ_BACKGROUND_BURST` requests and refuses the next);
+- unfinished restart, exact and conflicting retry, one-use and expired dispatch;
+- compaction at capacity, old-epoch replay, row and logical-byte bounds;
+- SQL transaction rollback;
+- transport failure and cancellation, changed authority or account;
+- missing or stale metadata, HTTP-date Retry-After and bootstrap backoff across
+  restart.
 
 Reproduce with:
 
@@ -93,22 +99,23 @@ NODE_OPTIONS=--max-old-space-size=1024 node --experimental-transform-types \
   --test --test-concurrency=1 scripts/verify-github-quota.offline.mts
 ```
 
-The fallback harness adapts Node SQLite's synchronous transaction boundary to the
-production owner's API. It **does not qualify better-sqlite3, the real controller,
-consent, runtime or native transport suites**. Those existing suites remain in the
-tree, with added Vitest registration/admission/transport/retention regressions;
-they have not been run in this checkout. TypeScript builds, ESLint and Prettier
-also remain unverified. The previous PR's 287 passing tests and targeted builds
-are baseline evidence, not a claim about this head.
+The harness adapts Node SQLite's synchronous transaction boundary to the
+production owner's API, so it does not qualify better-sqlite3 by itself. The
+Vitest suites do. Locally on this branch (2026-11-30), with a workspace-local
+dependency install:
 
-The qualified dependency installer lost the required proxy environment, hit npm
-registry `ENOTFOUND`, and timed out. Original TaskExecution request
-`2cbf791f-8454-420c-868f-c3a41659fdf0` remains uncertain. The supported receipt
-lookup has not proved its process group stopped; process inspection is blocked by
-the host fence. No installer retry, alternate installation or borrowed dependency
-tree was used. The coordinator supplied the corrected #1428 installer hashes for
-use only after that original operation is reconciled. This is a validation blocker.
+- github-read-quota and github-read-admission;
+- task-execution-log-consumer (fixture now meters through the shared quota);
+- trusted-native-operation, native-tool-executor and pr-monitor
+  github/controller/application;
+- related GitHubRead and TaskExecution consumers;
+- `npm run compile:server`, `npx tsc --noEmit`, ESLint on changed files and the
+  reviewed source artifact check.
 
-No paid/live model tests, browser tests, full builds, CI monitoring, live Watch,
-merge or deployment were performed. CI and exact-head Centaur final LGTM, merge
-recommendation and the valid App gate remain later landing requirements.
+Host-only suites (sandbox `listen`/git restrictions) were run through
+TaskExecution while its grant was valid. Full CI on the exact head is the
+authority for everything else.
+
+No paid or live model tests, live Watch, merge or deployment were performed by
+this validation. CI and the exact-head Centaur final LGTM and merge
+recommendation remain landing requirements.

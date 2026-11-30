@@ -6,7 +6,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { GitHubReadQuota } from '../packages/protocol/src/github-read-quota.ts';
+import {
+  GITHUB_READ_BACKGROUND_BURST,
+  GitHubReadQuota,
+} from '../packages/protocol/src/github-read-quota.ts';
 import { GitHubReadAdmission } from '../server/github-read-admission.ts';
 import { parseGitHubReadResponse } from '../server/github-read-response.ts';
 
@@ -127,11 +130,11 @@ test('headroom and half allocation survive foreground contention and duplicated 
     db.close();
   }
 });
-test('paced background burst admits sixteen and no seventeenth request', () => {
+test('paced background burst admits exactly GITHUB_READ_BACKGROUND_BURST requests', () => {
   const { db, q } = fixture();
   try {
     seed(q);
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < GITHUB_READ_BACKGROUND_BURST; i++) {
       q.finish(q.reserve(req(q, 1000, { background: true })).id);
     }
     assert.throws(() => q.reserve(req(q, 1000, { background: true })), /quota_delayed/);
