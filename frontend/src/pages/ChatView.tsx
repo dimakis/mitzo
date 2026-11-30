@@ -141,6 +141,11 @@ function ChatViewContent() {
   const messages = useMessages();
   const historyLoading = useMitzoStore((s) => s.historyLoading);
   const historyError = useMitzoStore((s) => s.historyError);
+  const historyWindow = useMitzoStore((s) => s.historyWindow);
+  const olderHistoryLoading = useMitzoStore((s) => s.olderHistoryLoading);
+  const olderHistoryError = useMitzoStore((s) => s.olderHistoryError);
+  const historyReplyOriginals = useMitzoStore((s) => s.historyReplyOriginals);
+  const loadOlderMessages = useMitzoStore((s) => s.loadOlderMessages);
   const connection = useConnection();
   const tokens = useTokens();
   const sendError = useMitzoStore((s) => s.sendError);
@@ -1979,6 +1984,17 @@ function ChatViewContent() {
                 ? (message) => setReplySelection({ session: activeSessionId, message })
                 : undefined,
             hideEmptyState: historyLoading || !!historyError,
+            earlierMessages:
+              !historyLoading &&
+              historyWindow?.sessionId === activeSessionId &&
+              historyWindow.olderBefore !== null
+                ? {
+                    loading: olderHistoryLoading,
+                    error: olderHistoryError,
+                    onLoad: () => void loadOlderMessages(),
+                  }
+                : undefined,
+            replyOriginals: historyReplyOriginals,
             beforeMessages: !isSymposium ? (
               <SessionLaunchOrigin origin={sessionLaunch.origin} />
             ) : undefined,

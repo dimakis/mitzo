@@ -237,7 +237,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/design/telos-workspaces/s6-codex-peer-communication.md':
     'be26559bbb82e40dde63cc0669f88a174cf59d0c929e399d826e6489ed43e822',
   '../../docs/design/ui-design-system.md':
-    '5ca481a85a9f68c0d73adf490e382d76300448b077583f6f4a00bdd90f6ba99b',
+    '764781bfcfd9e357b46dd14e0ddd81dfd0cac2541566a52ebaebb9eb97ce3243',
   '../../docs/evidence/symposium-forwarding-ui-2026-11-11.md':
     '160b7f429e0a507f6dd29acb5600541b098b1705d0aed781372c939f56977945',
   '../../docs/evidence/symposium-integration-acceptance.md':
@@ -473,7 +473,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/ChatAgentProfilePicker.tsx':
     'b49c839dd9e80f16d109a787e7de844fa8f8e662b13f0fbfa0c107b252cea1dc',
   '../../frontend/src/components/ChatArea.tsx':
-    '6ff26f265000605e3e761fd8e47b7193a000f1157baea5bd78a4106308db44cc',
+    '470fa3fe589796309ecf21bde1d3d304915292555b3a67e4e662be3381e94ca0',
   '../../frontend/src/components/ChatCommandMetadata.css':
     '6121f3dad00a885eee829f643209e5f0f4c9c3c1b8c3e31505f149bb449c4419',
   '../../frontend/src/components/ChatExecutionPicker.tsx':
@@ -675,7 +675,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/SlashPicker.tsx':
     '419685fc94e6236f49bf54029bac52a52a479d26cd2e3a6a22f4ec9b28df169b',
   '../../frontend/src/components/SymposiumConversation.tsx':
-    'eed3c3120c090dc702cd20cd22d7c41e51ccac22cd10a9d23980d8b15ed10195',
+    'dc90fbd982ed1db73bfc5d08168f599df1df83e584138f5f7012d757ad6f4bf4',
   '../../frontend/src/components/SymposiumProfilePicker.css':
     'fd2ab3e855f3cb1e1814de4e5c7206f1970fe9739efff7fb6e21a7df0390b310',
   '../../frontend/src/components/SymposiumProfileProposals.tsx':
@@ -1336,7 +1336,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/BackupsView.tsx':
     '12d153ee61c3c2e7e9fd1771369e49ba799a1530521c3db501f28d4eeee07dc2',
   '../../frontend/src/pages/ChatView.tsx':
-    'a9b288da90f34c783980642116650ab97edb54dd953fc225d9f7bf0134d3aa9b',
+    '45035ed44097bede9ba3582b4590fc0b5a542283d835fafb8754edc39c5bbcbb',
   '../../frontend/src/pages/ConnectionSetupView.tsx':
     'cbffe9d8e9bd438da3abf3118540310b6acedb635b61b1506b913ae374d18e43',
   '../../frontend/src/pages/ConnectionsRoute.tsx':
@@ -1456,7 +1456,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/styles/tool-result.css':
     'c232bf0777c08438666ae4fc154f2387b2cc8517a71ab004c808f71ad06a82ea',
   '../../frontend/src/styles/workspace-chat.css':
-    'e32e2c401abbd947bb052635c6de8da32fd85fde269b8ad16b4e946121c84bd6',
+    'b9c9853018d7352a4b4e7dc8910d428b1b3325531ded17b8b90aa509c29ffdc4',
   '../../frontend/src/styles/workspace.css':
     'b771e9b97b5c006092d67d592f765e0d5ac7659f13669ee0d109bfe8ac477d8f',
   '../../frontend/src/test-utils/multi-runtime-inventory-fixture.ts':
@@ -1494,7 +1494,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/client/__tests__/messages-slice.test.ts':
     'ae0160c176f993c8be41a4f22b2bc787fa10eb952c565189bfd08203e557f071',
   '../../packages/client/__tests__/store.test.ts':
-    'ae3fc0e94e09dcb93ec11e2fa72b468f983d3a21b196a31a5261890496152356',
+    '062867ddf8c6a36726a7fd2e332f281dc7557fd0395d1967e42f8e24cb698a96',
   '../../packages/client/src/__tests__/collaboration-conversation.test.ts':
     '91e1c75c1b6f27327fec21c1b8ea6a5d27b1438ab6dca873c45dc50403bb4fc5',
   '../../packages/client/src/__tests__/collaboration-source-setup.test.ts':
@@ -1506,7 +1506,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/client/src/__tests__/local-first-command-outbox.test.ts':
     '759757b781ff2ea363a7f2e34b87f9d9cb76076078630827303ddb46632ceb83',
   '../../packages/client/src/__tests__/local-first-command-store.test.ts':
-    '797a6ecff723be048c58ad75155ac5e68ae8410c99a7c1ab5aeabeabd82f471d',
+    '1d1fe58d70113fa9f79f43ee614bca8262f2a13add09bb4663eaeddaec693c79',
   '../../packages/client/src/__tests__/local-receipt-recheck.test.ts':
     '7256476a02bd9caf1c37c76bb1bb9ab83f87646a16e49e257b72881579908090',
   '../../packages/client/src/__tests__/session-metadata-revision.test.ts':
@@ -1516,7 +1516,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/client/src/__tests__/telos-work-team-api.test.ts':
     'f5f06b764f82313cbc7e27af74c82cafbed38b34aaa5da414d9c63026eff9fea',
   '../../packages/client/src/api-client.ts':
-    '96bc1a1686598612a11cb536a42ae4b0cf269c256f86e641498b9ebd980cd574',
+    '61fdfe10f747e46c3fc05504babcd3d3e849b25932a47f933b722a4ba7ecce8a',
   '../../packages/client/src/applied-delivery.ts':
     '2b882f48bb525eb3c7a0e880879efa8f4b54d5912de110c0e0d9b4984ef7997d',
   '../../packages/client/src/applied-event-acks.ts':
@@ -1544,7 +1544,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/client/src/sse-connection.ts':
     '8fca48e9da2c914ad276337ac3915fc20dafcf27630dabd15cb75284bc0f24fc',
   '../../packages/client/src/store.ts':
-    '5c713d81f0fe51f257815d26ac55f64ef4c223074d214c4730a09416f1d622a8',
+    'ee90b71b491d7e63a17b68d5ae79f990dbff06284dbeb8998c1b12d91a1c9ac4',
   '../../packages/client/src/telos-work-api.ts':
     '5424b9e9f0099c4855555788978b7848e2750b0287669c752f7b189f7508ae2c',
   '../../packages/harness/__tests__/approval-expiry.test.ts':

@@ -63,7 +63,7 @@ import type { ProgressState } from './slices/progress.js';
 import { parseServerMessage } from './protocol-parser.js';
 import type { ProtocolParserState, ProtocolCallbacks } from './protocol-parser.js';
 import type { WsMsg } from './server-messages.js';
-import { MitzoApiClient } from './api-client.js';
+import { MitzoApiClient, type TranscriptPage } from './api-client.js';
 import { MitzoConnection } from './connection.js';
 import type { MitzoConnectionConfig } from './connection.js';
 import { SseConnection } from './sse-connection.js';
@@ -90,6 +90,71 @@ const PREPARATION_TERMINAL_STATES = new Set([
 ]);
 /** How long after a completed foreground reconnect its snapshot may still arrive. */
 export const FOREGROUND_SNAPSHOT_GRACE_MS = 2000;
+/** Messages fetched when a chat opens and per older page: enough to fill a screen. */
+export const TRANSCRIPT_PAGE_SIZE = 40;
+const MAX_TRANSCRIPT_PAGE_SIZE = 500;
+
+type HistoryWindow = MitzoStoreState['historyWindow'];
+
+/** A recovery read covers at least everything already loaded, up to the server cap. */
+export function recoveryTranscriptPage(messages: FinishedMessage[]): TranscriptPage {
+  const loaded = messages.filter((message) => message.startedSeq !== undefined).length;
+  return { limit: Math.min(MAX_TRANSCRIPT_PAGE_SIZE, Math.max(TRANSCRIPT_PAGE_SIZE, loaded)) };
+}
+
+/**
+ * Whether locally loaded messages older than a newly installed page stay
+ * contiguous with it. The view holds every message that started in
+ * [window.olderBefore, localThrough]; the page holds every message from its
+ * boundary on. They join without a gap only when the page starts no later
+ * than one past the view's applied cursor. An unknown cursor (an
+ * authoritative replacement) never qualifies, so older rows are dropped and
+ * reloaded on demand rather than risking a hidden gap.
+ */
+export function retainsOlderHistory(
+  window: HistoryWindow,
+  sessionId: string,
+  olderBefore: number | undefined,
+  localThrough: number | undefined,
+): boolean {
+  if (olderBefore === undefined || localThrough === undefined) return false;
+  if (window?.sessionId !== sessionId || olderBefore > localThrough + 1) return false;
+  return window.olderBefore === null || window.olderBefore < olderBefore;
+}
+
+/** Install a page's boundary: drop non-contiguous older rows and record the loaded range. */
+export function applyHistoryPage(
+  messages: MessagesState,
+  window: HistoryWindow,
+  sessionId: string,
+  olderBefore: number | undefined,
+  localThrough: number | undefined,
+): { messages: MessagesState; historyWindow: NonNullable<HistoryWindow> } {
+  if (olderBefore === undefined)
+    return { messages, historyWindow: { sessionId, olderBefore: null } };
+  if (retainsOlderHistory(window, sessionId, olderBefore, localThrough))
+    return { messages, historyWindow: window! };
+  return {
+    messages: {
+      ...messages,
+      messages: messages.messages.filter(
+        (message) => message.startedSeq === undefined || message.startedSeq >= olderBefore,
+      ),
+    },
+    historyWindow: { sessionId, olderBefore },
+  };
+}
+
+/** Keep each reply original once; later pages supersede earlier copies. */
+export function mergeReplyOriginals(
+  current: FinishedMessage[],
+  incoming: FinishedMessage[] | undefined,
+): FinishedMessage[] {
+  if (!incoming?.length) return current;
+  const byId = new Map(current.map((message) => [message.messageId, message]));
+  for (const message of incoming) byId.set(message.messageId, message);
+  return [...byId.values()];
+}
 
 const STREAMING_OUTPUT_ACTIONS = new Set<MessagesAction['type']>([
   'MESSAGE_START',
@@ -166,6 +231,16 @@ export interface MitzoStoreState {
   sendStatus: string | null;
   historyLoading: boolean;
   historyError: string | null;
+  /**
+   * Loaded range of the active chat's durable history. `olderBefore: null`
+   * means everything is loaded; a number means messages that started before
+   * that sequence are on the server only. `null` window: not yet known.
+   */
+  historyWindow: { sessionId: string; olderBefore: number | null } | null;
+  olderHistoryLoading: boolean;
+  olderHistoryError: string | null;
+  /** Reply originals outside the loaded range, so reply quotes still resolve. */
+  historyReplyOriginals: FinishedMessage[];
 
   // Pending session (for "Start Session" from inbox/todo)
   pendingSession: PendingSession | null;
@@ -230,6 +305,8 @@ export interface MitzoStoreState {
   dispatchMessages(action: MessagesAction): void;
   getConnectionId(): string | null;
   switchSession(id: string): Promise<void>;
+  /** Fetch the next page of older messages for the active chat, if any. */
+  loadOlderMessages(): Promise<void>;
   newSession(): void;
   sendMessage(text: string, opts?: SendMessageOptions): void;
   interruptMessage(text: string, opts?: SendMessageOptions): void;
@@ -817,6 +894,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
   }
 
   let historyRequest = 0;
+  let olderHistoryRequest = 0;
   let historyAbort: AbortController | undefined;
   let recoveryInFlight = false;
   const backgroundSnapshotReads = new Map<string, { controller: AbortController }>();
@@ -1117,184 +1195,208 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
         .getState()
         .messages.messages.map((m) => [messageIdentity(m.messageId, m.symposiumProvenance), m]),
     );
+    // Cover everything already loaded so a recovery never shrinks the view.
+    const page = recoveryTranscriptPage(store.getState().messages.messages);
+    // What this view has applied when the read starts. A replacement is
+    // authoritative and assumes nothing about rows older than its page.
+    const localThrough = replace ? undefined : connection.getLastSeq(sessionId);
     const transcript =
       loadedTranscript ??
       (throughSeq === undefined
-        ? api.getSessionTranscript(sessionId)
-        : api.getReconnectTranscript(sessionId, throughSeq));
+        ? api.getSessionTranscript(sessionId, undefined, page)
+        : api.getReconnectTranscript(sessionId, throughSeq, undefined, page));
     transcript
-      .then(({ messages: msgs, current, currents = [], cursor, retractions = [] }) => {
+      .then(({ messages: msgs, current, currents = [], cursor, retractions = [], ...paging }) => {
         if (Array.isArray(msgs)) confirmPersistedDelivery(sessionId, msgs);
         if (request !== historyRequest || store.getState().sessions.active !== sessionId) return;
         if (Array.isArray(msgs)) {
           const appliedCursor = cursor ?? throughSeq;
-          store.setState((s) => {
-            const liveSuffix = currentBoundedRestore.liveActions.filter(
-              (item) => appliedCursor === undefined || item.seq > appliedCursor,
-            );
-            const liveActions = liveSuffix.map((item) => item.action);
-            const currentOwner = s.messages.current
-              ? messageIdentity(
-                  s.messages.current.messageId,
-                  s.messages.current.symposiumProvenance,
-                )
-              : undefined;
-            // Activity on an earlier reply cannot rebuild the actual newer
-            // streaming owner, whose unsequenced output is absent from replay.
-            const sequencedCurrentChanged =
-              currentOwner !== undefined &&
-              liveSuffix.some((item) => item.changedCurrentOwner === currentOwner);
-            // A projection receipt edits an observed turn; it does not rebuild
-            // that turn's tool activity or create a newer streaming owner.
-            const structuralActions = liveActions.filter(
-              (action) => action.type !== 'MESSAGE_RETRACTED',
-            );
-            // A completed canonical row seeds later incremental events even
-            // when the view still has an older streaming copy of that owner.
-            const hasCanonicalCurrent =
-              !!s.messages.current &&
-              msgs.some(
-                (message) =>
-                  messageIdentity(message.messageId, message.symposiumProvenance) ===
-                  messageIdentity(
-                    s.messages.current!.messageId,
-                    s.messages.current!.symposiumProvenance,
-                  ),
+          store.setState((original) => {
+            const next = ((s: MitzoStoreState): { messages: MessagesState } => {
+              const liveSuffix = currentBoundedRestore.liveActions.filter(
+                (item) => appliedCursor === undefined || item.seq > appliedCursor,
               );
-            const liveCurrentChanged =
-              !hasCanonicalCurrent &&
-              s.messages.current !== initialCurrent &&
-              (liveActions.length === 0 ||
-                sequencedCurrentChanged ||
-                currentBoundedRestore.unsequencedCurrentChanged);
-            // A live receipt may have been missed. Apply only explicit verified
-            // tombstones from this request's canonical prefix before merging;
-            // an empty legacy history is not authority to erase local output.
-            for (const target of retractions)
-              s = {
-                ...s,
-                messages: messagesReducer(s.messages, { type: 'MESSAGE_RETRACTED', ...target }),
-              };
-            const mergeInitialCurrent = liveCurrentChanged ? initialCurrent : s.messages.current;
-            const restoredContent = replace
-              ? {
-                  ...s.messages,
-                  messages: (() => {
-                    const live = s.messages.messages.filter(
-                      (m) =>
-                        (initialMessages.get(
-                          messageIdentity(m.messageId, m.symposiumProvenance),
-                        ) !== m &&
-                          (throughSeq === undefined ||
-                            m.startedSeq === undefined ||
-                            m.startedSeq > throughSeq)) ||
-                        pendingOptimisticMessageIds.has(m.messageId) ||
-                        currentBoundedRestore?.confirmedMessageIds.has(m.messageId),
-                    );
-                    const liveById = new Map(
-                      live.map((m) => [messageIdentity(m.messageId, m.symposiumProvenance), m]),
-                    );
-                    const savedIds = new Set(
-                      msgs.map((m) => messageIdentity(m.messageId, m.symposiumProvenance)),
-                    );
-                    return [
-                      ...msgs
-                        .filter(
-                          (m) =>
-                            !liveCurrentChanged ||
-                            !s.messages.current ||
-                            messageIdentity(m.messageId, m.symposiumProvenance) !==
-                              messageIdentity(
-                                s.messages.current.messageId,
-                                s.messages.current.symposiumProvenance,
-                              ),
-                        )
-                        .map((m) =>
-                          mergeLiveWithDurable(
-                            liveById.get(messageIdentity(m.messageId, m.symposiumProvenance)),
-                            m,
+              const liveActions = liveSuffix.map((item) => item.action);
+              const currentOwner = s.messages.current
+                ? messageIdentity(
+                    s.messages.current.messageId,
+                    s.messages.current.symposiumProvenance,
+                  )
+                : undefined;
+              // Activity on an earlier reply cannot rebuild the actual newer
+              // streaming owner, whose unsequenced output is absent from replay.
+              const sequencedCurrentChanged =
+                currentOwner !== undefined &&
+                liveSuffix.some((item) => item.changedCurrentOwner === currentOwner);
+              // A projection receipt edits an observed turn; it does not rebuild
+              // that turn's tool activity or create a newer streaming owner.
+              const structuralActions = liveActions.filter(
+                (action) => action.type !== 'MESSAGE_RETRACTED',
+              );
+              // A completed canonical row seeds later incremental events even
+              // when the view still has an older streaming copy of that owner.
+              const hasCanonicalCurrent =
+                !!s.messages.current &&
+                msgs.some(
+                  (message) =>
+                    messageIdentity(message.messageId, message.symposiumProvenance) ===
+                    messageIdentity(
+                      s.messages.current!.messageId,
+                      s.messages.current!.symposiumProvenance,
+                    ),
+                );
+              const liveCurrentChanged =
+                !hasCanonicalCurrent &&
+                s.messages.current !== initialCurrent &&
+                (liveActions.length === 0 ||
+                  sequencedCurrentChanged ||
+                  currentBoundedRestore.unsequencedCurrentChanged);
+              // A live receipt may have been missed. Apply only explicit verified
+              // tombstones from this request's canonical prefix before merging;
+              // an empty legacy history is not authority to erase local output.
+              for (const target of retractions)
+                s = {
+                  ...s,
+                  messages: messagesReducer(s.messages, { type: 'MESSAGE_RETRACTED', ...target }),
+                };
+              const mergeInitialCurrent = liveCurrentChanged ? initialCurrent : s.messages.current;
+              const restoredContent = replace
+                ? {
+                    ...s.messages,
+                    messages: (() => {
+                      const live = s.messages.messages.filter(
+                        (m) =>
+                          (initialMessages.get(
+                            messageIdentity(m.messageId, m.symposiumProvenance),
+                          ) !== m &&
+                            (throughSeq === undefined ||
+                              m.startedSeq === undefined ||
+                              m.startedSeq > throughSeq)) ||
+                          pendingOptimisticMessageIds.has(m.messageId) ||
+                          currentBoundedRestore?.confirmedMessageIds.has(m.messageId),
+                      );
+                      const liveById = new Map(
+                        live.map((m) => [messageIdentity(m.messageId, m.symposiumProvenance), m]),
+                      );
+                      const savedIds = new Set(
+                        msgs.map((m) => messageIdentity(m.messageId, m.symposiumProvenance)),
+                      );
+                      return [
+                        ...msgs
+                          .filter(
+                            (m) =>
+                              !liveCurrentChanged ||
+                              !s.messages.current ||
+                              messageIdentity(m.messageId, m.symposiumProvenance) !==
+                                messageIdentity(
+                                  s.messages.current.messageId,
+                                  s.messages.current.symposiumProvenance,
+                                ),
+                          )
+                          .map((m) =>
+                            mergeLiveWithDurable(
+                              liveById.get(messageIdentity(m.messageId, m.symposiumProvenance)),
+                              m,
+                            ),
                           ),
+                        ...live.filter(
+                          (m) => !savedIds.has(messageIdentity(m.messageId, m.symposiumProvenance)),
                         ),
-                      ...live.filter(
-                        (m) => !savedIds.has(messageIdentity(m.messageId, m.symposiumProvenance)),
-                      ),
-                    ];
-                  })(),
-                  current: liveCurrentChanged ? s.messages.current : null,
-                }
-              : msgs.length > 0
-                ? mergeHistory(s.messages, msgs, mergeInitialCurrent)
-                : s.messages;
-            const restored = replace
-              ? messagesReducer(
-                  { ...restoredContent, messages: [] },
-                  { type: 'RESTORE', messages: restoredContent.messages },
-                )
-              : restoredContent;
-            if (appliedCursor === undefined) return { messages: restored };
-            const preserveLiveCurrent = liveCurrentChanged && !sequencedCurrentChanged;
-            // Only a full-row constructor can replace its canonical seed.
-            // Tool/block/end deltas must update the known row, never erase it
-            // before an incremental action that cannot reconstruct its parent.
-            const replayedIds = new Set(
-              structuralActions.flatMap((action) => {
-                if (
-                  ['MESSAGE_START', 'MESSAGE_SNAPSHOT', 'USER_MESSAGE_RECEIVED'].includes(
-                    action.type,
-                  ) &&
-                  'messageId' in action &&
-                  typeof action.messageId === 'string'
-                )
-                  return [messageIdentity(action.messageId, action.symposiumProvenance)];
-                if (
-                  (action.type === 'ERROR' || action.type === 'CONTROL_REJECTED') &&
-                  action.retainedFailureSeq !== undefined
-                )
-                  return [messageIdentity(`runtime-error-${action.retainedFailureSeq}`)];
-                return [];
-              }),
-            );
-            const withoutStaleCurrent = {
-              ...restored,
-              messages: restored.messages.filter(
-                (message) =>
-                  messageIdentity(message.messageId, message.symposiumProvenance) !==
-                    (current ? messageIdentity(current.messageId) : undefined) &&
-                  !currents.some(
-                    (seat) =>
-                      messageIdentity(seat.messageId, seat.symposiumProvenance) ===
-                      messageIdentity(message.messageId, message.symposiumProvenance),
-                  ) &&
-                  !replayedIds.has(messageIdentity(message.messageId, message.symposiumProvenance)),
-              ),
-              current: preserveLiveCurrent ? s.messages.current : null,
-              currentByMessage: {},
-              resyncRequired: false,
-            };
-            const withSnapshot =
-              current && !preserveLiveCurrent
-                ? messagesReducer(withoutStaleCurrent, {
-                    type: 'MESSAGE_SNAPSHOT',
-                    messageId: current.messageId,
-                    replyToMessageId: current.replyToMessageId,
-                    startedSeq: current.startedSeq,
-                    blocks: current.blocks,
-                  })
-                : withoutStaleCurrent;
-            const withSeatSnapshots = currents.reduce(
-              (state, seat) =>
-                messagesReducer(state, {
-                  type: 'MESSAGE_SNAPSHOT',
-                  messageId: seat.messageId,
-                  startedSeq: seat.startedSeq,
-                  blocks: seat.blocks,
-                  symposiumProvenance: seat.symposiumProvenance,
+                      ];
+                    })(),
+                    current: liveCurrentChanged ? s.messages.current : null,
+                  }
+                : msgs.length > 0
+                  ? mergeHistory(s.messages, msgs, mergeInitialCurrent)
+                  : s.messages;
+              const restored = replace
+                ? messagesReducer(
+                    { ...restoredContent, messages: [] },
+                    { type: 'RESTORE', messages: restoredContent.messages },
+                  )
+                : restoredContent;
+              if (appliedCursor === undefined) return { messages: restored };
+              const preserveLiveCurrent = liveCurrentChanged && !sequencedCurrentChanged;
+              // Only a full-row constructor can replace its canonical seed.
+              // Tool/block/end deltas must update the known row, never erase it
+              // before an incremental action that cannot reconstruct its parent.
+              const replayedIds = new Set(
+                structuralActions.flatMap((action) => {
+                  if (
+                    ['MESSAGE_START', 'MESSAGE_SNAPSHOT', 'USER_MESSAGE_RECEIVED'].includes(
+                      action.type,
+                    ) &&
+                    'messageId' in action &&
+                    typeof action.messageId === 'string'
+                  )
+                    return [messageIdentity(action.messageId, action.symposiumProvenance)];
+                  if (
+                    (action.type === 'ERROR' || action.type === 'CONTROL_REJECTED') &&
+                    action.retainedFailureSeq !== undefined
+                  )
+                    return [messageIdentity(`runtime-error-${action.retainedFailureSeq}`)];
+                  return [];
                 }),
-              withSnapshot,
+              );
+              const withoutStaleCurrent = {
+                ...restored,
+                messages: restored.messages.filter(
+                  (message) =>
+                    messageIdentity(message.messageId, message.symposiumProvenance) !==
+                      (current ? messageIdentity(current.messageId) : undefined) &&
+                    !currents.some(
+                      (seat) =>
+                        messageIdentity(seat.messageId, seat.symposiumProvenance) ===
+                        messageIdentity(message.messageId, message.symposiumProvenance),
+                    ) &&
+                    !replayedIds.has(
+                      messageIdentity(message.messageId, message.symposiumProvenance),
+                    ),
+                ),
+                current: preserveLiveCurrent ? s.messages.current : null,
+                currentByMessage: {},
+                resyncRequired: false,
+              };
+              const withSnapshot =
+                current && !preserveLiveCurrent
+                  ? messagesReducer(withoutStaleCurrent, {
+                      type: 'MESSAGE_SNAPSHOT',
+                      messageId: current.messageId,
+                      replyToMessageId: current.replyToMessageId,
+                      startedSeq: current.startedSeq,
+                      blocks: current.blocks,
+                    })
+                  : withoutStaleCurrent;
+              const withSeatSnapshots = currents.reduce(
+                (state, seat) =>
+                  messagesReducer(state, {
+                    type: 'MESSAGE_SNAPSHOT',
+                    messageId: seat.messageId,
+                    startedSeq: seat.startedSeq,
+                    blocks: seat.blocks,
+                    symposiumProvenance: seat.symposiumProvenance,
+                  }),
+                withSnapshot,
+              );
+              const replayed = liveActions.reduce(messagesReducer, withSeatSnapshots);
+              if (replayed.resyncRequired) throw new Error('Unsafe reconnect seat transcript');
+              return { messages: replayed };
+            })(original);
+            const installed = applyHistoryPage(
+              next.messages,
+              original.historyWindow,
+              sessionId,
+              paging.olderBefore,
+              localThrough,
             );
-            const replayed = liveActions.reduce(messagesReducer, withSeatSnapshots);
-            if (replayed.resyncRequired) throw new Error('Unsafe reconnect seat transcript');
-            return { messages: replayed };
+            return {
+              messages: installed.messages,
+              historyWindow: installed.historyWindow,
+              historyReplyOriginals: mergeReplyOriginals(
+                original.historyReplyOriginals,
+                paging.replySources,
+              ),
+            };
           });
           if (
             restoredPreparationProgress(store.getState().messages, sessionId) &&
@@ -1448,6 +1550,10 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
     sendStatus: null,
     historyLoading: false,
     historyError: null,
+    historyWindow: null,
+    olderHistoryLoading: false,
+    olderHistoryError: null,
+    historyReplyOriginals: [],
     modeChangeReady: true,
     pendingSession: null,
     pendingSessionSending: false,
@@ -1508,6 +1614,10 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       set((s) => ({
         sessions: { ...s.sessions, active: id },
         messages: INITIAL_MESSAGES_STATE,
+        historyWindow: null,
+        olderHistoryLoading: false,
+        olderHistoryError: null,
+        historyReplyOriginals: [],
         sendError: null,
         sendStatus: null,
         permissions: INITIAL_PERMISSIONS_STATE,
@@ -1527,8 +1637,15 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           current,
           currents = [],
           cursor,
-        } = await api.getSessionTranscript(id, abort.signal);
+          olderBefore,
+          replySources,
+        } = await api.getSessionTranscript(id, abort.signal, { limit: TRANSCRIPT_PAGE_SIZE });
         if (request !== historyRequest || get().sessions.active !== id) return;
+        // Opening starts from an empty view, so the page alone defines the loaded range.
+        set((s) => ({
+          historyWindow: { sessionId: id, olderBefore: olderBefore ?? null },
+          historyReplyOriginals: mergeReplyOriginals(s.historyReplyOriginals, replySources),
+        }));
         if (cursor === undefined) {
           if (msgs.length > 0) set((s) => ({ messages: mergeHistory(s.messages, msgs, null) }));
         } else {
@@ -1620,6 +1737,66 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       }
     },
 
+    async loadOlderMessages() {
+      const { sessions, historyWindow, olderHistoryLoading } = get();
+      const sessionId = sessions.active;
+      if (
+        !sessionId ||
+        olderHistoryLoading ||
+        historyWindow?.sessionId !== sessionId ||
+        historyWindow.olderBefore === null
+      )
+        return;
+      const before = historyWindow.olderBefore;
+      const request = ++olderHistoryRequest;
+      set({ olderHistoryLoading: true, olderHistoryError: null });
+      // Any other history install supersedes this page; never apply it then.
+      const stillCurrent = () =>
+        request === olderHistoryRequest &&
+        get().sessions.active === sessionId &&
+        get().historyWindow?.sessionId === sessionId &&
+        get().historyWindow?.olderBefore === before;
+      try {
+        const page = await api.getSessionTranscript(sessionId, undefined, {
+          limit: TRANSCRIPT_PAGE_SIZE,
+          before,
+        });
+        if (!stillCurrent()) return;
+        set((s) => {
+          const known = new Set(
+            s.messages.messages.map((m) => messageIdentity(m.messageId, m.symposiumProvenance)),
+          );
+          const older = page.messages.filter(
+            (m) =>
+              (m.startedSeq === undefined || m.startedSeq < before) &&
+              !known.has(messageIdentity(m.messageId, m.symposiumProvenance)),
+          );
+          let messages = messagesReducer(s.messages, {
+            type: 'RESTORE',
+            messages: [...older, ...s.messages.messages],
+          });
+          for (const target of page.retractions ?? [])
+            messages = messagesReducer(messages, { type: 'MESSAGE_RETRACTED', ...target });
+          return {
+            messages,
+            historyWindow: { sessionId, olderBefore: page.olderBefore ?? null },
+            historyReplyOriginals: mergeReplyOriginals(s.historyReplyOriginals, page.replySources),
+          };
+        });
+      } catch (error) {
+        if (!stillCurrent()) return;
+        console.warn('[mitzo] earlier messages failed to load', {
+          sessionId,
+          code: 'older_history_load_failed',
+          before,
+          error,
+        });
+        set({ olderHistoryError: 'Could not load earlier messages. Please retry.' });
+      } finally {
+        if (request === olderHistoryRequest) set({ olderHistoryLoading: false });
+      }
+    },
+
     newSession() {
       unassignedPermissions.clear();
       localCommandScope = null;
@@ -1632,7 +1809,14 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       recoveryInFlight = false;
       historyAbort?.abort();
       historyAbort = undefined;
-      set({ historyLoading: false, historyError: null });
+      set({
+        historyLoading: false,
+        historyError: null,
+        historyWindow: null,
+        olderHistoryLoading: false,
+        olderHistoryError: null,
+        historyReplyOriginals: [],
+      });
       awaitingSessionId = false;
       awaitingModeHydration = undefined;
       set({ modeChangeReady: true });
@@ -2849,8 +3033,11 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           cursor,
           typeof msg.offerId === 'string' ? msg.offerId : undefined,
         );
+      // Delivery confirmation concerns recent commands; bound the background read.
       void api
-        .getReconnectTranscript(eventSessionId, cursor, read.controller.signal)
+        .getReconnectTranscript(eventSessionId, cursor, read.controller.signal, {
+          limit: MAX_TRANSCRIPT_PAGE_SIZE,
+        })
         .then((transcript) => {
           if (!isCurrent()) return;
           confirmPersistedDelivery(eventSessionId, transcript.messages);

@@ -926,6 +926,9 @@ export function SymposiumConversation({
       )}
       <ChatArea
         {...chat}
+        // This view pages its own durable source; the ordinary window does not apply.
+        earlierMessages={undefined}
+        replyOriginals={undefined}
         messages={shownMessages}
         current={current}
         currentByMessage={live}
