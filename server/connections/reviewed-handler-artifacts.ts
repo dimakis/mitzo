@@ -1091,7 +1091,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/hooks/useTodoData.ts':
     '54312cbf0f5503c5c252b2a4cf5105fb5c3d784df79ea3b55161929471885b1a',
   '../../frontend/src/hooks/useTurnSteering.ts':
-    '7d8c36abd5da3f8d9084a9eda6a85ea994f61b95b66f0725d5e70668a45f4480',
+    '31115d6619f015626d8ef55a2b25318ea6e7b0dcf955c7d88ed1441a161ff27e',
   '../../frontend/src/lib/__tests__/account-preference.test.ts':
     '4143a4f2c597cbc62160aa07c574e3a61cb10f70e0a989b5a8200dbe70d26675',
   '../../frontend/src/lib/__tests__/api-fetch.test.ts':
@@ -1336,7 +1336,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/BackupsView.tsx':
     '12d153ee61c3c2e7e9fd1771369e49ba799a1530521c3db501f28d4eeee07dc2',
   '../../frontend/src/pages/ChatView.tsx':
-    'e8c0e62ab15c716df039b9cf726bc08516e1f3922720c92de9c1675af1edbc7b',
+    'a9b288da90f34c783980642116650ab97edb54dd953fc225d9f7bf0134d3aa9b',
   '../../frontend/src/pages/ConnectionSetupView.tsx':
     'cbffe9d8e9bd438da3abf3118540310b6acedb635b61b1506b913ae374d18e43',
   '../../frontend/src/pages/ConnectionsRoute.tsx':
@@ -1344,7 +1344,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/ConnectionsView.tsx':
     'ff23af0f7f0c5c4e0388ee3e1f731b0a98079100d1a5ca86779748d9599d29b3',
   '../../frontend/src/pages/DesktopChatView.tsx':
-    '8a51ac963d1717d34aa5b5d96feac5a295028145c528f57af83669be418e4e6a',
+    '6fc1bb6df50781203588752fff0f873643f7c854e08df8989b390f26b6fcfba4',
   '../../frontend/src/pages/FileViewer.tsx':
     '0e00272198278445e891fcb707deabf5c1ce1dc5303262088e6ce1d695dd6a2c',
   '../../frontend/src/pages/MockupsView.css':
@@ -1943,7 +1943,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/__tests__/reauthorize-host-codex-login.test.ts':
     '777976c0b8f2a1283af2695aca3ebc615710cd37d09466051180bd2c8399d73e',
   '../../scripts/__tests__/release-runtime-declarations.test.ts':
-    '443b33753e255ffcf48522df4c1608cb24ed55f196e5bda204337d5d13116088',
+    '108920e883ad651310f2225f6beb87634c2777d85e232ffc755e58a2bda74666',
   '../../scripts/__tests__/reviewed-handler-artifacts-fix.test.ts':
     '1b0aea44622e5362152ad4b85b16fda9315cb9e7460ebf4caabc3d8ed0335c09',
   '../../scripts/lib/reviewed-handler-artifacts-fix.mjs':
@@ -1998,7 +1998,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '258e043afa0e4bc105387a928982620f4a1c1c66e2e190e3c9430b0702a48720',
   '../../scripts/create-release.sh':
     '19cfdc6759184886349bc77a503c353ccb221a07b42c3872e93f5d3d03e65f8c',
-  '../../scripts/deploy.sh': 'bed9a661abfd659e55d9e67792c3009215d10584efc98268c0dba98cb9472f4d',
+  '../../scripts/deploy.sh': 'f7d43f345f7c3838cecdcbfe66cad4c8f9d330bc94fe48b6a45f1fb39df43ff0',
   '../../scripts/deployment-maintenance-bootstrap.mjs':
     '9f6f6034dd5effc7cddee9f8243d410e54cf6269c87884ee235ffaa09893c869',
   '../../scripts/deployment-maintenance-guard.sh':
@@ -2028,7 +2028,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/pr-landing.mjs':
     '7b5922e03edf1924fdeb0cf57eb486a128664f7414f2ce67f3e349238eeb7117',
   '../../scripts/qualify-codex-native-permissions.mjs':
-    '89430bf334f223f928e55c204c352ef06b558060e0939a577e1c6d5b351791ba',
+    'cdfef79b691d3771d16acd8f483fdd83261336a61b5ef97c7a7e50a00bd8e983',
   '../../scripts/qualify-development-offline.mjs':
     '6adc25351fb807c50092ee080c1dd3417114a35b752cdd1d3891f013ce361fc6',
   '../../scripts/reauthorize-host-codex-login.ts':
