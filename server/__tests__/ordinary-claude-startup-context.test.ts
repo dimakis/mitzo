@@ -241,6 +241,7 @@ async function fixture(personal: boolean, consumeInput = false) {
             activeCommandId: () => currentCommand,
             peerTurnTarget: () => currentCommand,
             acceptsPeerMessages: () => true,
+            runtimeEnded: () => undefined,
           } as never;
         },
         onStartupAdmission: (error) => (error ? rejectAdmission(error) : resolveAdmission()),
