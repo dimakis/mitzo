@@ -2602,7 +2602,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/adviser-native-policy.test.ts':
     '90bb9c5eb3e68693d18a2c643458a657c17d8b8350401824798fe3efc9738fe7',
   '../__tests__/adviser-sdk-startup.test.ts':
-    'b4f8f787462053319994d34d18cf484e35da1226bcf3f8583a49577c65f21bc4',
+    '8f494021520a96531496c14906d7696464fefc05850f81c6350f6f48ecdd9618',
   '../__tests__/adviser-task-scope.test.ts':
     '9584230a5f559996fa5949ba24a773dbb917f2647f8515ce4e22798abca41226',
   '../__tests__/agent-communication-cross-runtime.test.ts':
@@ -2646,7 +2646,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/centaur-merge-status.test.ts':
     'b4fd0707f8cbc48a63bd1041f7c626be2c375b024ba8bfb9dceea496cde5307d',
   '../__tests__/chat-account-startup.test.ts':
-    'a98b0223594e95e6741109344c9e6d71d01508fbdf50ef858a1fe41b43ee7561',
+    'bc00c6a53c81178b02c3adaaf00768391b0d16b014600c344b3394605df19a66',
   '../__tests__/chat-agent-context-startup.test.ts':
     'e570fbda36ea3f324ac23b096724f6a01c3a99bad9646682519ca00e21f85fbf',
   '../__tests__/chat-command-json.test.ts':
@@ -3235,7 +3235,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/ordinary-claude-information.test.ts':
     '26ea3370d4b0fca7b18b6010ce24418459cf1a9f4adb2189cfc52ad70b485284',
   '../__tests__/ordinary-claude-startup-context.test.ts':
-    '090cad6a4d4378709097312eeeed27998c59572033ff13c188190bda0d14b213',
+    'b2596b1c3d52c9d7c9914a3f1e58aea92b70d2953c2255c270d21783a49799b1',
   '../__tests__/ordinary-claude-task-execution.test.ts':
     'd89a69fb23e1dd9b0ec918df9aaa25170a09e775bcee99812b5a32b586c00316',
   '../__tests__/ordinary-codex-agent-profile.test.ts':
@@ -3957,7 +3957,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../chat-event-stream.ts': 'a77fdefdccda2b8bb2c5e3c53d84c161cf145d43e3e014db1083ec40cf891037',
   '../chat-metadata.ts': 'eda5471752209730f7eda3da7f9f91dcee8d4fa7613f58e29b1b5f2cef783a43',
   '../chat-rest-handler.ts': '179119fc3d7019655b0fd7dacc94c4592ab62c24c3beaaf12b2b81f32bc9d957',
-  '../chat.ts': 'f44d9c4c165c92eed5c4b16a70e21d416b856f7f24649e8962bd32b4174a7bbc',
+  '../chat.ts': '63b22b802e58bb6e315e1acfd44b96816a9cc408af816551a796b64331bab7da',
   '../claude-turn-attribution.ts':
     'df91ef6cf912d7ba7e3405fce233ccf563bea53740041725b40783ee3b82b64d',
   '../__tests__/claude-turn-attribution.test.ts':
@@ -4227,7 +4227,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../inbox-reconciliation.ts': '75d1f9af6ae2dc05b6eb49fb9e147325099cbf3936ae889863ed3dbbe575566f',
   '../inbox-scanner.ts': 'ee00e0aa6dce28803d51d14ee85c3807d365a6ff1db6239913f05060fe0af161',
   '../inbox.ts': '06abae2a6e493924b18cfe44a5afd6b6ad9c5a6180b5af429aef05aa5d127ad2',
-  '../index.ts': '32cb54fe9e3bdf2e4942769de697701ce45613745919b5f60b15a3a0bf9eafa2',
+  '../index.ts': 'f3b02184ea2dd57635ac44b7ad5e0f7b7de1e4e24441716e2cdd476c6ca97a09',
   '../installed-custom-tools.ts':
     '103aa54c9df80d683bb0a8f58fa296970e5be0bad0a37acb3a7b2b7e32079af3',
   '../integration-tool-discovery.ts':
@@ -4250,9 +4250,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'b0192e3ff56deafaff5b506eb55c6c2325c712e825814de6d355b0fe1bbc3087',
   '../knowledge-prewarming.ts': 'd37faec60aa617052fc5db01466aee767e494b3f23ed23529754503d8d33dcdc',
   '../knowledge-publication-bridge.ts':
-    '79543edeacc9f8973130dcab7a80dcc26e0c32677fa5d3e73a3c75ef9a8e5cd7',
+    '7b1df7e15ebcef5c2b7b684893440f6ae080c980b16e9ac57e3f2b0c8e05b77f',
   '../knowledge-store-config.ts':
-    'd9b5b6066a5202b1d3e970dabb314e4ad35558d73ffbb7ba0b9f7bd4a0efc15e',
+    'c6df8bb965d986cb0471d64a48adb1487419e90e94e49756033d4ac36707cd14',
   '../knowledge-view.ts': '0582477ca1248067b1c10a97509f0a518343a8aa388f669d8297ef45e87b8559',
   '../lazy-mcp-source.ts': 'bd93f94687b160ad0df2fa761a4287a6d76d1186d6736811408c91b9dcf49dae',
   '../legacy-chat-delivery.ts': '30e041a7b8d1279cefae9198639444fa8e3dd4f76386598ec50ce66741f09f5c',
