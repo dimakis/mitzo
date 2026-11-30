@@ -1,0 +1,185 @@
+import type { MitzoNotification, NeedsYouItem } from '@mitzo/protocol';
+import { approvalPresentation } from './approval-presentation';
+import { inboxSource, inboxTitle } from './unified-inbox';
+
+/** Under this many milliseconds left, an expiring request is shown as urgent. */
+export const NEEDS_YOU_URGENT_MS = 2 * 60_000;
+
+export type NeedsYouDecision = 'once' | 'deny';
+
+export interface NeedsYouEntry {
+  /** Notification id; decisions go to its existing respond route. */
+  id: string;
+  kind: NeedsYouItem['kind'];
+  /** What is being asked, in the request's own words. */
+  asked: string;
+  /** Short context: the command, URL or path, or the request summary. */
+  excerpt?: string;
+  /** Readable name of the chat (or Inbox source) the request belongs to. */
+  where: string;
+  relation?: NeedsYouItem['relation'];
+  createdAt: number;
+  expiresAt?: number;
+  /** Where one tap takes the user to answer in context. */
+  target: string;
+  targetLabel: string;
+  /** Present only where the existing authority model allows answering outside the chat. */
+  respond: { sessionId: string; decisions: NeedsYouDecision[] } | null;
+}
+
+const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
+  approval: 'Approval',
+  question: 'Question',
+  inbox: 'Inbox',
+};
+export const needsYouType = (entry: NeedsYouEntry) => TYPE_LABELS[entry.kind];
+
+const DECISIONS: readonly NeedsYouDecision[] = ['once', 'deny'];
+
+/** From the seat store's Needs you view (slice 1), which owns in-place eligibility. */
+export function entryFromSeatItem(
+  item: NeedsYouItem,
+  chatTitles: ReadonlyMap<string, string>,
+): NeedsYouEntry {
+  const where =
+    item.chat?.title ||
+    (item.chat && chatTitles.get(item.chat.id)) ||
+    (item.kind === 'inbox' ? 'Inbox' : 'Untitled chat');
+  const decisions = (item.respond?.decisions ?? []).filter((d) => DECISIONS.includes(d));
+  // Only same-origin chat links are followed; anything else falls back to Inbox.
+  const chatHref = item.chat?.href.startsWith('/chat/') ? item.chat.href : null;
+  const inboxHref = item.inboxHref?.startsWith('/inbox') ? item.inboxHref : null;
+  return {
+    id: item.id,
+    kind: item.kind,
+    asked: item.title,
+    ...(item.detail.trim() ? { excerpt: item.detail } : {}),
+    where,
+    relation: item.relation,
+    createdAt: item.createdAt,
+    ...(item.expiresAt === null ? {} : { expiresAt: item.expiresAt }),
+    target: chatHref ?? inboxHref ?? `/inbox?notice=${encodeURIComponent(item.id)}`,
+    targetLabel: chatHref ? 'Open chat' : 'Open in Inbox',
+    respond:
+      item.respond && decisions.length ? { sessionId: item.respond.sessionId, decisions } : null,
+  };
+}
+
+const EXCERPT_FIELDS = ['command', 'url', 'file_path', 'path', 'query', 'description'] as const;
+const EXCERPT_LENGTH = 120;
+
+/** A one-line glance at the request input. The full input is reviewed before any decision. */
+export function inputExcerpt(item: MitzoNotification): string | undefined {
+  const request = item.request;
+  if (!request || request.questions?.length) return undefined;
+  let data: unknown;
+  try {
+    data = JSON.parse(request.toolInput);
+  } catch {
+    return undefined; // Non-JSON input has no field to excerpt; the review shows it in full.
+  }
+  if (!data || typeof data !== 'object') return undefined;
+  for (const field of EXCERPT_FIELDS) {
+    const value = (data as Record<string, unknown>)[field];
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const line = value.replace(/\s+/g, ' ').trim();
+    return line.length > EXCERPT_LENGTH ? `${line.slice(0, EXCERPT_LENGTH - 1)}…` : line;
+  }
+  return undefined;
+}
+
+/**
+ * Fallback while the seat store is unavailable: the same Inbox requests, with
+ * the seat contract's conservative rule. Only single-request approvals can be
+ * answered (Allow once or Deny); questions, conversation access and host
+ * reviews (Telos source, recovery-only saves) stay in their chat.
+ */
+export function entryFromNotification(
+  item: MitzoNotification,
+  chatTitles: ReadonlyMap<string, string>,
+): NeedsYouEntry {
+  if (item.inbox)
+    return {
+      id: item.id,
+      kind: 'inbox',
+      asked: inboxTitle(item),
+      where: inboxSource(item.inbox.agent),
+      createdAt: item.createdAt,
+      target: item.inboxFilename
+        ? `/inbox?item=${encodeURIComponent(item.inboxFilename)}`
+        : `/inbox?notice=${encodeURIComponent(item.id)}`,
+      targetLabel: 'Open in Inbox',
+      respond: null,
+    };
+  const request = item.request;
+  const question = item.kind === 'question' || !!request?.questions?.length;
+  const answerable =
+    !question &&
+    !!item.permId &&
+    !!item.sessionId &&
+    !!request &&
+    !request.reviewKind &&
+    !request.recoveryOnly &&
+    request.approvalScope !== 'conversation';
+  const excerpt = inputExcerpt(item);
+  return {
+    id: item.id,
+    kind: question ? 'question' : 'approval',
+    asked: question
+      ? request?.questions?.[0]?.question || item.title
+      : (request && approvalPresentation(request.toolInput, request.toolName).heading) ||
+        item.title,
+    ...(excerpt ? { excerpt } : {}),
+    where:
+      (item.sessionId && chatTitles.get(item.sessionId)) ||
+      // Session requests carry the chat title in their body when they are created.
+      (item.permId && item.body) ||
+      'Untitled chat',
+    createdAt: item.createdAt,
+    ...(item.expiresAt === undefined ? {} : { expiresAt: item.expiresAt }),
+    target: item.sessionId
+      ? `/chat/${encodeURIComponent(item.sessionId)}`
+      : `/inbox?notice=${encodeURIComponent(item.id)}`,
+    targetLabel: item.sessionId ? 'Open chat' : 'Open in Inbox',
+    respond: answerable ? { sessionId: item.sessionId!, decisions: [...DECISIONS] } : null,
+  };
+}
+
+/** Requests that time out come first, soonest deadline first; then oldest (matches the seat view). */
+export function sortNeedsYou(entries: NeedsYouEntry[]): NeedsYouEntry[] {
+  return [...entries].sort((a, b) => {
+    if (a.expiresAt !== undefined && b.expiresAt !== undefined) return a.expiresAt - b.expiresAt;
+    if (a.expiresAt !== undefined) return -1;
+    if (b.expiresAt !== undefined) return 1;
+    return a.createdAt - b.createdAt;
+  });
+}
+
+export function formatAge(at: number, now: number): string {
+  const minutes = Math.floor(Math.max(0, now - at) / 60_000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+export function formatExpiry(expiresAt: number, now: number): string {
+  const left = expiresAt - now;
+  if (left <= 0) return 'Expired';
+  if (left < 60_000) return 'Expires in under a minute';
+  const minutes = Math.floor(left / 60_000);
+  if (minutes < 60) return `Expires in ${minutes}m`;
+  return `Expires at ${new Date(expiresAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
+}
+
+/** Stable, user-facing copy for refused or failed in-place decisions. */
+export function respondFailureCopy(code: string | undefined, status: number): string {
+  if (code === 'approval_not_pending' || status === 409)
+    return 'This request is no longer waiting. It may have been answered in its chat or expired.';
+  if (status === 401 || status === 403) return 'Sign in again to answer this request.';
+  // No reply: the answer may or may not have reached Mitzo. Don't claim either outcome.
+  if (status === 0)
+    return 'Mitzo couldn’t confirm your answer arrived. Check the chat before answering again.';
+  return 'Mitzo couldn’t save your answer. Try again or open the chat.';
+}

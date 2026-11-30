@@ -1,0 +1,283 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import type { MitzoNotification, NeedsYouItem } from '@mitzo/protocol';
+import { CosSeatCard } from '../CosSeatCard';
+import {
+  approvalFixture,
+  seatItemFixture,
+  seatSummaryFixture,
+} from '../../test-utils/cos-seat-fixtures';
+import type { Session } from '../../types/chat';
+
+type Reply = { status: number; body?: unknown } | 'network';
+const api = vi.hoisted(() => ({
+  seats: [] as Reply[],
+  seatNeeds: [] as Reply[],
+  inbox: [] as Reply[],
+  respond: [] as Reply[],
+  calls: [] as { url: string; init?: RequestInit }[],
+}));
+function reply(queue: Reply[]) {
+  const next = queue.length > 1 ? queue.shift()! : queue[0];
+  if (!next || next === 'network') return Promise.reject(new TypeError('Failed to fetch'));
+  return Promise.resolve({
+    ok: next.status >= 200 && next.status < 300,
+    status: next.status,
+    json: async () => {
+      if (next.body === undefined) throw new SyntaxError('Unexpected end of JSON input');
+      return next.body;
+    },
+  });
+}
+vi.mock('../../lib/api-fetch', () => ({
+  AUTH_LOST_EVENT: 'mitzo:auth-lost',
+  AUTH_RESTORED_EVENT: 'mitzo:auth-restored',
+  apiFetch: (url: string, init?: RequestInit) => {
+    api.calls.push({ url, init });
+    if (url === '/api/seats') return reply(api.seats);
+    if (url === '/api/seats/chief-of-staff/needs-you?scope=all') return reply(api.seatNeeds);
+    if (url.startsWith('/api/notifications?filter=needs')) return reply(api.inbox);
+    if (url.endsWith('/respond')) return reply(api.respond);
+    return Promise.reject(new Error(`unexpected ${url}`));
+  },
+}));
+vi.mock('../../lib/event-bus-singleton', () => ({
+  eventBus: { on: () => () => {}, onConnectionChange: () => () => {} },
+}));
+
+const now = Date.now();
+const sessions = [
+  { id: 's1', summary: 'Deploy 2 worker', lastModified: 1 },
+  {
+    id: 'chat/16a7bade',
+    summary: 'Frank',
+    lastModified: 1,
+    contextUsage: {
+      used: 38_000,
+      limits: { contextWindow: 100_000, source: 'provider', stale: false },
+    },
+  },
+] as Session[];
+const inboxFeed = (items: MitzoNotification[], total = items.length) => ({
+  status: 200,
+  body: { items, total, needsYou: total },
+});
+const seatView = (items: NeedsYouItem[], count = items.length) => ({
+  status: 200,
+  body: {
+    ledger: 'needs_you',
+    seat: 'chief-of-staff',
+    scope: 'all',
+    generatedAt: now,
+    count,
+    items,
+  },
+});
+
+async function show() {
+  render(
+    <MemoryRouter>
+      <CosSeatCard sessions={sessions} />
+    </MemoryRouter>,
+  );
+  await act(async () => {});
+  await act(async () => {});
+}
+
+beforeEach(() => {
+  api.seats = [{ status: 200, body: { seats: [seatSummaryFixture] } }];
+  api.seatNeeds = [seatView([seatItemFixture(Date.now())])];
+  api.inbox = [inboxFeed([approvalFixture(Date.now())])];
+  api.respond = [{ status: 200, body: { ok: true } }];
+  api.calls = [];
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe('CosSeatCard seat state', () => {
+  it('shows the term, holder, context and links into the seat and its ledgers', async () => {
+    await show();
+    const card = screen.getByRole('region', { name: 'Chief of Staff' });
+    expect(within(card).getByText('Ready')).toBeTruthy();
+    expect(within(card).getByText('Term 3 · Frank · context 38%')).toBeTruthy();
+    expect(
+      within(card).getByRole('link', { name: 'Open Merge queue: 3' }).getAttribute('href'),
+    ).toBe('/chat/chat%2F16a7bade?ledgers=merge_queue');
+    expect(within(card).getByRole('link', { name: 'Open Incidents: 1' }).getAttribute('href')).toBe(
+      '/chat/chat%2F16a7bade?ledgers=incidents',
+    );
+    expect(within(card).getByRole('link', { name: 'Open seat' }).getAttribute('href')).toBe(
+      '/chat/chat%2F16a7bade',
+    );
+    expect(within(card).getByRole('link', { name: 'Ledgers' }).getAttribute('href')).toBe(
+      '/chat/chat%2F16a7bade?ledgers=needs_you',
+    );
+    fireEvent.click(within(card).getByRole('button', { name: 'Show Needs you: 1' }));
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Needs you' }));
+  });
+
+  it('is honestly unavailable without the seat store, while requests still load from Inbox', async () => {
+    api.seats = [{ status: 404 }];
+    await show();
+    const card = screen.getByRole('region', { name: 'Chief of Staff' });
+    expect(within(card).getByText('Unavailable')).toBeTruthy();
+    expect(within(card).queryByText('Ready')).toBeNull();
+    expect(within(card).getByText('This Mitzo doesn’t have the seat store yet.')).toBeTruthy();
+    expect(within(card).getByRole('img', { name: 'Merge queue: unavailable' })).toBeTruthy();
+    expect(within(card).getByRole('img', { name: 'Incidents: unavailable' })).toBeTruthy();
+    expect(within(card).queryByRole('link', { name: 'Open seat' })).toBeNull();
+    expect(within(card).getAllByRole('alert')[0].textContent).toMatch(
+      /Requests below still come from your chats/,
+    );
+    expect(api.calls.some((call) => call.url.includes('/needs-you'))).toBe(false);
+    expect(within(card).getByRole('button', { name: 'Show Needs you: 1' })).toBeTruthy();
+    expect(within(card).getByText('Allow Bash?')).toBeTruthy();
+  });
+
+  it('reports a seat that has not been set up, or has no term, without a green state', async () => {
+    api.seats = [{ status: 200, body: { seats: [] } }];
+    await show();
+    expect(screen.getByText('Not set up')).toBeTruthy();
+    expect(screen.getByText('No Chief of Staff seat has been set up yet.')).toBeTruthy();
+    cleanup();
+    const vacant = {
+      ...seatSummaryFixture,
+      seat: { ...seatSummaryFixture.seat, currentTerm: null },
+    };
+    api.seats = [{ status: 200, body: { seats: [vacant] } }];
+    await show();
+    expect(screen.getByText('No term')).toBeTruthy();
+    expect(screen.queryByText('Ready')).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Open seat' })).toBeNull();
+  });
+
+  it('keeps the last seat with a stale warning when a refresh fails', async () => {
+    api.seats = [{ status: 200, body: { seats: [seatSummaryFixture] } }, 'network'];
+    await show();
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(screen.getByText('Ready')).toBeTruthy();
+    expect(screen.getByText(/Couldn’t refresh the seat. Last updated/)).toBeTruthy();
+  });
+});
+
+describe('CosSeatCard Needs you', () => {
+  it('shows what is asked, the chat, age and expiry with a one-tap jump', async () => {
+    await show();
+    const list = screen.getByRole('region', { name: 'Needs you' });
+    const row = within(list).getAllByRole('listitem')[0];
+    expect(within(row).getByText('Approve Bash: npm test')).toBeTruthy();
+    expect(within(row).getByText('Deploy 2 worker')).toBeTruthy();
+    expect(row.textContent).toContain('Approval · 4m ago');
+    expect(within(row).getByText('Expires in 6m')).toBeTruthy();
+    expect(
+      within(row).getByRole('link', { name: 'Open chat: Deploy 2 worker' }).getAttribute('href'),
+    ).toBe('/chat/s1');
+  });
+
+  it('marks requests about to expire as urgent', async () => {
+    api.seatNeeds = [seatView([seatItemFixture(now, { expiresAt: Date.now() + 60_000 })])];
+    await show();
+    expect(screen.getAllByRole('listitem')[0].getAttribute('data-urgent')).toBe('true');
+  });
+
+  it('reviews the full request and offers only the seat view’s decisions', async () => {
+    await show();
+    fireEvent.click(screen.getByRole('button', { name: /Approve Bash: npm test/ }));
+    const detail = screen.getByRole('region', { name: 'Notification details' });
+    expect(within(detail).queryByRole('button', { name: 'Allow for session' })).toBeNull();
+    api.seatNeeds = [seatView([])];
+    await act(async () => {
+      fireEvent.click(within(detail).getByRole('button', { name: 'Allow once' }));
+    });
+    const call = api.calls.find((c) => c.url.endsWith('/respond'))!;
+    expect(call.url).toBe('/api/notifications/permission%3Ap1/respond');
+    expect(JSON.parse(String(call.init?.body))).toEqual({
+      sessionId: 's1',
+      decision: 'once',
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    });
+    expect(screen.getByRole('status').textContent).toBe(
+      'Allowed once: Approve Bash: npm test (Deploy 2 worker)',
+    );
+    expect(await screen.findByText('Nothing is waiting for you in any chat.')).toBeTruthy();
+  });
+
+  it('keeps a refused decision visible with a reason and a diagnostic', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.respond = [{ status: 409, body: { ok: false, code: 'approval_not_pending' } }];
+    await show();
+    fireEvent.click(screen.getByRole('button', { name: /Approve Bash/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Deny' }));
+    });
+    expect(screen.getByRole('alert').textContent).toMatch(/no longer waiting/);
+    expect(warn).toHaveBeenCalledWith(
+      'Needs you decision failed',
+      expect.objectContaining({
+        stage: 'today_needs_you_respond',
+        code: 'approval_not_pending',
+        notificationId: 'permission:p1',
+        sessionId: 's1',
+      }),
+    );
+  });
+
+  it('retries an unconfirmed answer with the same request id', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.respond = ['network', { status: 200, body: { ok: true } }];
+    await show();
+    fireEvent.click(screen.getByRole('button', { name: /Approve Bash/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+    });
+    expect(screen.getByRole('alert').textContent).toMatch(/couldn’t confirm/);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+    });
+    const ids = api.calls
+      .filter((c) => c.url.endsWith('/respond'))
+      .map((c) => JSON.parse(String(c.init?.body)).requestId);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toBe(ids[1]);
+  });
+
+  it('sends requests without in-place authority to their chat', async () => {
+    api.seatNeeds = [seatView([seatItemFixture(now, { kind: 'question', respond: null })])];
+    await show();
+    fireEvent.click(screen.getByRole('button', { name: /Approve Bash/ }));
+    expect(screen.queryByRole('button', { name: 'Allow once' })).toBeNull();
+    expect(screen.getByText('This request is answered in its own chat.')).toBeTruthy();
+  });
+
+  it('distinguishes empty, failed and partial request lists', async () => {
+    api.seatNeeds = [seatView([])];
+    await show();
+    expect(screen.getByText('Nothing is waiting for you in any chat.')).toBeTruthy();
+    cleanup();
+    api.seats = [{ status: 503, body: { code: 'seat_store_unavailable' } }];
+    api.inbox = ['network'];
+    await show();
+    expect(screen.getByText(/couldn’t load requests from your chats/)).toBeTruthy();
+    expect(screen.getByRole('img', { name: 'Needs you: unavailable' })).toBeTruthy();
+    cleanup();
+    api.seats = [{ status: 200, body: { seats: [seatSummaryFixture] } }];
+    const many = Array.from({ length: 7 }, (_, n) =>
+      seatItemFixture(now, {
+        id: `permission:p${n}`,
+        expiresAt: Date.now() + (n + 1) * 120_000,
+      }),
+    );
+    api.seatNeeds = [seatView(many, 130)];
+    await show();
+    expect(screen.getAllByRole('listitem')).toHaveLength(5);
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 more' }));
+    expect(screen.getAllByRole('listitem')).toHaveLength(7);
+    expect(screen.getByText(/Showing 7 of 130/)).toBeTruthy();
+  });
+});
