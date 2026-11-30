@@ -6,6 +6,8 @@ import {
   SessionMessageSendSchema,
   SessionTimerSchema,
   type SessionTimer,
+  type PrMonitorDeliveryReason,
+  type PrMonitorDeliveryReceipt,
 } from '@mitzo/protocol';
 import type { AuthSession } from './auth.js';
 
@@ -17,10 +19,18 @@ export class SessionPromptError extends Error {
     super(message);
   }
 }
+/** Canonical PR Watch wake target: exact event identities on one head generation. */
+export interface SessionPromptPrWake {
+  subscriptionId: string;
+  operatorId: string;
+  eventIds: string[];
+  headSha: string;
+  generation: number;
+}
 export interface SessionPromptDelivery {
   id: string;
   commandId: string;
-  kind: 'timer' | 'agent';
+  kind: 'timer' | 'agent' | 'pr-monitor';
   timerId: string | null;
   timerRevision: number | null;
   manual: boolean;
@@ -28,11 +38,30 @@ export interface SessionPromptDelivery {
   recipientSessionId: string;
   text: string;
   workId: string | null;
-  state: 'pending' | 'dispatching' | 'accepted' | 'failed' | 'uncertain' | 'cancelled';
+  /** 'blocked' is only recorded for PR wakes refused before admission. */
+  state: 'pending' | 'dispatching' | 'accepted' | 'failed' | 'uncertain' | 'cancelled' | 'blocked';
   error: string | null;
   createdAt: number;
   auth: AuthSession;
+  pr?: SessionPromptPrWake;
+  reason?: PrMonitorDeliveryReason | null;
+  updatedAt?: number;
 }
+export type SessionPromptPrWakeIntent = SessionPromptPrWake & {
+  recipientSessionId: string;
+  text: string;
+  auth: AuthSession;
+  blocked: PrMonitorDeliveryReason | null;
+};
+const PR_RECEIPT_STATE = {
+  pending: 'queued',
+  dispatching: 'uncertain',
+  accepted: 'delivered',
+  failed: 'failed',
+  uncertain: 'uncertain',
+  cancelled: 'cancelled',
+  blocked: 'blocked',
+} as const satisfies Record<SessionPromptDelivery['state'], PrMonitorDeliveryReceipt['state']>;
 interface TimerEnvelope {
   timer: SessionTimer;
   auth: AuthSession;
@@ -64,6 +93,12 @@ export class SessionPromptStore {
       CREATE TABLE IF NOT EXISTS session_prompt_closed_sessions (
         session_id TEXT PRIMARY KEY
       );
+      CREATE TABLE IF NOT EXISTS session_prompt_pr_wakes (
+        event_id TEXT NOT NULL, subscription_id TEXT NOT NULL, delivery_id TEXT NOT NULL,
+        PRIMARY KEY (subscription_id, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS session_prompt_pr_wake_delivery
+        ON session_prompt_pr_wakes(subscription_id, delivery_id);
       CREATE INDEX IF NOT EXISTS session_prompt_delivery_state
         ON session_prompt_deliveries(json_extract(data, '$.state'));
       CREATE INDEX IF NOT EXISTS session_prompt_timer_status
@@ -112,6 +147,10 @@ export class SessionPromptStore {
           if (delivery.recipientSessionId !== sessionId && delivery.senderSessionId !== sessionId)
             continue;
           delivery.state = 'cancelled';
+          if (delivery.kind === 'pr-monitor') {
+            delivery.reason = 'conversation_unavailable';
+            delivery.updatedAt = Date.now();
+          }
           this.saveDelivery(delivery);
         }
       })
@@ -402,6 +441,109 @@ export class SessionPromptStore {
       return delivery;
     });
   }
+  /** Record one PR Watch wake for event identities not already recorded for this
+   * subscription. Duplicate polls/webhooks and restarts find every identity
+   * mapped and record nothing. While an earlier wake is queued, dispatching or
+   * uncertain, nothing new is recorded: its receipt must be reconciled first. */
+  recordPrWake(intent: SessionPromptPrWakeIntent, now = Date.now()): SessionPromptDelivery | null {
+    return this.db
+      .transaction(() => {
+        if (
+          this.db
+            .prepare(
+              "SELECT 1 FROM session_prompt_deliveries WHERE json_extract(data,'$.pr.subscriptionId')=? AND json_extract(data,'$.state') IN ('pending','dispatching','uncertain') LIMIT 1",
+            )
+            .get(intent.subscriptionId)
+        )
+          return null;
+        const seen = this.db.prepare(
+          'SELECT 1 FROM session_prompt_pr_wakes WHERE subscription_id=? AND event_id=?',
+        );
+        const eventIds = [...new Set(intent.eventIds)]
+          .sort()
+          .filter((eventId) => !seen.get(intent.subscriptionId, eventId));
+        if (!eventIds.length) return null;
+        const closed = this.db
+          .prepare('SELECT 1 FROM session_prompt_closed_sessions WHERE session_id=?')
+          .get(intent.recipientSessionId);
+        const blocked = intent.blocked ?? (closed ? 'conversation_unavailable' : null);
+        const id = randomUUID();
+        const delivery: SessionPromptDelivery = {
+          id,
+          commandId: `session-prompt:${id}`,
+          kind: 'pr-monitor',
+          timerId: null,
+          timerRevision: null,
+          manual: false,
+          senderSessionId: null,
+          recipientSessionId: intent.recipientSessionId,
+          text: intent.text,
+          workId: null,
+          state: blocked ? 'blocked' : 'pending',
+          error: null,
+          createdAt: now,
+          updatedAt: now,
+          auth: { ...intent.auth },
+          reason: blocked,
+          pr: {
+            subscriptionId: intent.subscriptionId,
+            operatorId: intent.operatorId,
+            eventIds,
+            headSha: intent.headSha,
+            generation: intent.generation,
+          },
+        };
+        this.saveDelivery(delivery);
+        const map = this.db.prepare('INSERT INTO session_prompt_pr_wakes VALUES(?,?,?)');
+        for (const eventId of eventIds) map.run(eventId, intent.subscriptionId, id);
+        return delivery;
+      })
+      .immediate();
+  }
+  /** End unadmitted PR wake intent. Claimed/uncertain receipts are never rewritten. */
+  cancelPrWake(id: string, reason: PrMonitorDeliveryReason, now = Date.now()) {
+    this.db
+      .transaction(() => {
+        const delivery = this.delivery(id);
+        if (delivery.kind !== 'pr-monitor' || delivery.state !== 'pending') return;
+        delivery.state = 'cancelled';
+        delivery.reason = reason;
+        delivery.updatedAt = now;
+        this.saveDelivery(delivery);
+      })
+      .immediate();
+  }
+  prReceipt(subscriptionId: string): {
+    delivery: PrMonitorDeliveryReceipt | null;
+    wakes: number;
+  } {
+    const latest = this.db
+      .prepare(
+        "SELECT data FROM session_prompt_deliveries WHERE json_extract(data,'$.pr.subscriptionId')=? ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(subscriptionId) as JsonRow | undefined;
+    const { wakes } = this.db
+      .prepare(
+        "SELECT count(*) AS wakes FROM session_prompt_deliveries WHERE json_extract(data,'$.pr.subscriptionId')=? AND json_extract(data,'$.state')='accepted'",
+      )
+      .get(subscriptionId) as { wakes: number };
+    if (!latest) return { delivery: null, wakes };
+    const d = JSON.parse(latest.data) as SessionPromptDelivery;
+    return {
+      wakes,
+      delivery: {
+        id: d.id,
+        commandId: d.state === 'blocked' ? null : d.commandId,
+        eventIds: d.pr!.eventIds,
+        headSha: d.pr!.headSha,
+        generation: d.pr!.generation,
+        state: PR_RECEIPT_STATE[d.state],
+        reason: d.reason ?? null,
+        createdAt: d.createdAt,
+        updatedAt: d.updatedAt ?? d.createdAt,
+      },
+    };
+  }
   assertDeliveryCurrent(id: string): SessionPromptDelivery {
     const delivery = this.delivery(id);
     this.assertSessionOpen(delivery.recipientSessionId);
@@ -435,13 +577,18 @@ export class SessionPromptStore {
     state: 'accepted' | 'failed' | 'uncertain',
     error: string | null,
     now = Date.now(),
+    reason: PrMonitorDeliveryReason | null = null,
   ) {
     this.db
       .transaction(() => {
         const delivery = this.delivery(id);
-        if (delivery.state === 'accepted' || delivery.state === 'cancelled') return;
+        if (['accepted', 'cancelled', 'blocked'].includes(delivery.state)) return;
         delivery.state = state;
         delivery.error = error;
+        if (delivery.kind === 'pr-monitor') {
+          delivery.reason = state === 'accepted' ? null : (reason ?? delivery.reason ?? null);
+          delivery.updatedAt = now;
+        }
         this.saveDelivery(delivery);
         if (!delivery.timerId) return;
         const envelope = this.envelope(delivery.timerId),

@@ -1,6 +1,11 @@
-import { SessionTimerCreateSchema, SessionMessageSendSchema } from '@mitzo/protocol';
+import {
+  SessionTimerCreateSchema,
+  SessionMessageSendSchema,
+  type PrMonitorDeliveryReason,
+} from '@mitzo/protocol';
 import { createLogger } from './logger.js';
 import type { AuthSession } from './auth.js';
+import type { PrWakeSource } from './pr-monitor-delivery.js';
 import {
   SessionPromptError,
   type SessionPromptDelivery,
@@ -21,11 +26,18 @@ export interface SessionPromptPort {
   receipt(delivery: SessionPromptDelivery): 'absent' | 'accepted' | 'uncertain';
   close(): void;
 }
-/** Passive reads share the scheduler lifecycle but have no command admission port. */
+/** Passive reads share the scheduler lifecycle but have no command admission port.
+ * Optional wakes turn persisted actionable events into ordinary queued prompts. */
 export interface PassiveObservationLifecycle {
   reconcileDue(): Promise<void>;
   stopConversation(id: string, reason: 'deleted' | 'stopped'): void | Promise<void>;
   close(): Promise<void>;
+  wakes?: PrWakeSource;
+}
+class PrWakeCancelled extends Error {
+  constructor(readonly reason: PrMonitorDeliveryReason) {
+    super(reason);
+  }
 }
 export function sessionPromptReceipt(delivery: SessionPromptDelivery) {
   return {
@@ -135,7 +147,53 @@ export class SessionPromptService {
   private async run() {
     if (this.port.maintenanceHeld?.()) return;
     this.startPassive();
+    this.collectWakes();
     await this.runPrompts();
+  }
+  /** Synchronous SQLite reads/writes only: no provider call, no model turn. With
+   * nothing actionable this records nothing and dispatches nothing. */
+  private collectWakes() {
+    const wakes = this.passive?.wakes;
+    if (!wakes || this.closed) return;
+    let intents: ReturnType<PrWakeSource['collect']>;
+    try {
+      intents = wakes.collect(Date.now());
+    } catch (error) {
+      log.warn('PR Watch wake collection unavailable', {
+        stage: 'collect',
+        code: 'pr_wake_unavailable',
+        error: (error as Error).message,
+      });
+      return;
+    }
+    for (const intent of intents) {
+      try {
+        const recorded = this.store.recordPrWake(intent);
+        if (recorded)
+          log.info('PR Watch wake recorded', {
+            stage: 'collect',
+            code: recorded.state === 'blocked' ? 'pr_wake_blocked' : 'pr_wake_queued',
+            deliveryId: recorded.id,
+            subscriptionId: intent.subscriptionId,
+            sessionId: intent.recipientSessionId,
+            reason: recorded.reason ?? null,
+          });
+      } catch (error) {
+        log.warn('PR Watch wake could not be recorded', {
+          stage: 'collect',
+          code: 'pr_wake_record_failed',
+          subscriptionId: intent.subscriptionId,
+          sessionId: intent.recipientSessionId,
+          error: (error as Error).message,
+        });
+      }
+    }
+  }
+  /** Fresh PR wake verdict. Without a delivery source the wake stays queued. */
+  private prVerdict(delivery: SessionPromptDelivery) {
+    if (delivery.kind !== 'pr-monitor') return 'ready' as const;
+    const wakes = this.passive?.wakes;
+    return wakes ? wakes.check(delivery, Date.now()) : ('defer' as const);
   }
   /** Passive GitHub reads run in their own coalesced task so a slow or stalled
    * read never delays prompt/timer reconciliation. close()/drain() join it. */
@@ -224,8 +282,15 @@ export class SessionPromptService {
     this.controllers.set(delivery.id, controller);
     let claimed = false;
     try {
+      const pr = this.prVerdict(delivery);
+      if (pr === 'defer') return;
+      if (pr !== 'ready') throw new PrWakeCancelled(pr.cancel);
       const current = () => {
         controller.signal.throwIfAborted();
+        // Re-fence PR authority, head and binding across every await. Once
+        // claimed, a busy recipient is the native owner's queue to manage.
+        const verdict = this.prVerdict(delivery);
+        if (typeof verdict === 'object') throw new PrWakeCancelled(verdict.cancel);
         this.authorize(delivery.auth);
         this.store.assertDeliveryCurrent(delivery.id);
       };
@@ -240,18 +305,48 @@ export class SessionPromptService {
       // Acceptance is retained even if a simultaneous pause/cancel won the race.
       this.store.finish(delivery.id, 'accepted', null);
     } catch (error) {
+      if (error instanceof PrWakeCancelled && !claimed) {
+        this.store.cancelPrWake(delivery.id, error.reason);
+        log.info('PR Watch wake cancelled before admission', {
+          stage: 'dispatch',
+          code: 'pr_wake_cancelled',
+          deliveryId: delivery.id,
+          sessionId: delivery.recipientSessionId,
+          reason: error.reason,
+        });
+        return;
+      }
       const receipt = claimed ? this.receipt(delivery) : 'absent';
       const message =
         error instanceof SessionPromptError
           ? error.message
-          : controller.signal.aborted
-            ? 'Check cancelled before confirmed acceptance.'
-            : 'The session could not accept this prompt. Open the session and check its status before resuming.';
+          : error instanceof PrWakeCancelled
+            ? `PR Watch wake no longer current: ${error.reason}.`
+            : controller.signal.aborted
+              ? 'Check cancelled before confirmed acceptance.'
+              : 'The session could not accept this prompt. Open the session and check its status before resuming.';
+      const state =
+        receipt === 'accepted' ? 'accepted' : receipt === 'uncertain' ? 'uncertain' : 'failed';
       this.store.finish(
         delivery.id,
-        receipt === 'accepted' ? 'accepted' : receipt === 'uncertain' ? 'uncertain' : 'failed',
+        state,
         receipt === 'accepted' ? null : message,
+        Date.now(),
+        state === 'failed'
+          ? error instanceof PrWakeCancelled
+            ? error.reason
+            : 'admission_refused'
+          : null,
       );
+      if (delivery.kind === 'pr-monitor' && state !== 'accepted')
+        log.warn('PR Watch wake not confirmed', {
+          stage: 'dispatch',
+          code: state === 'uncertain' ? 'pr_wake_uncertain' : 'pr_wake_failed',
+          deliveryId: delivery.id,
+          commandId: delivery.commandId,
+          sessionId: delivery.recipientSessionId,
+          state,
+        });
     } finally {
       this.controllers.delete(delivery.id);
     }

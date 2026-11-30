@@ -5,6 +5,7 @@ import type { SessionRegistry } from '@mitzo/harness';
 import type { EventStore } from './event-store.js';
 import type { ConnectionStore } from './connections-store.js';
 import { createPrMonitorController } from './pr-monitor-controller.js';
+import { createPrMonitorDelivery } from './pr-monitor-delivery.js';
 
 class PrMonitorTransient extends Error {}
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -77,11 +78,14 @@ export function createApplicationPrMonitor(options: {
   auth: ControllerOptions['auth'];
   read: ControllerOptions['read'];
   eligibleAuthors: ControllerOptions['eligibleAuthors'];
+  /** Delivery receipts from the ordinary prompt queue, when it is running. */
+  deliveryReceipt?: ControllerOptions['deliveryReceipt'];
 }) {
-  return createPrMonitorController({
+  const execution = (id: string) =>
+    readPrMonitorExecution(options.eventStore, options.registry, options.accounts(), id);
+  const controller = createPrMonitorController({
     ...options,
-    execution: (id) =>
-      readPrMonitorExecution(options.eventStore, options.registry, options.accounts(), id),
+    execution,
     connection: (id) => {
       const runtime = options.connections();
       if (!runtime) return undefined;
@@ -95,5 +99,13 @@ export function createApplicationPrMonitor(options: {
         throw Error('connection_busy');
       return runtime.store.get(id) ?? undefined;
     },
+  });
+  return Object.assign(controller, {
+    wakes: createPrMonitorDelivery({
+      store: options.eventStore.prMonitor,
+      execution,
+      hasPersistentRevocationAuthority: () => options.auth.hasPersistentRevocationAuthority(),
+      isLoginCurrent: (auth) => options.auth.isLoginCurrent(auth),
+    }),
   });
 }

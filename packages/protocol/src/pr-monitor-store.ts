@@ -264,6 +264,17 @@ export class PrMonitorStore {
       PrMonitorSubscriptionSchema.parse((JSON.parse(r.data) as PrMonitorObservation).subscription),
     );
   }
+  /** Bounded read of current outboxes whose settle delay has elapsed. Delivery
+   * owns every authority/head fence; this grants nothing and never mutates. */
+  wakeCandidates(now: number, limit = 50): PrMonitorObservation[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT operator_id,conversation_id,id FROM pr_monitor_subscriptions WHERE json_extract(data,'$.outbox') IS NOT NULL AND json_extract(data,'$.outbox.availableAt')<=? ORDER BY json_extract(data,'$.outbox.availableAt'),id LIMIT ?",
+        )
+        .all(now, limit) as { operator_id: string; conversation_id: string; id: string }[]
+    ).map((r) => this.read(r.operator_id, r.conversation_id, r.id));
+  }
   stopConversation(conversationId: string, reason: 'deleted' | 'stopped') {
     this.db.transaction(() => {
       const rows = this.db
