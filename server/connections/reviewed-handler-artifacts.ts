@@ -2885,7 +2885,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/deployment-runtime.test.ts':
     'ab0f8da1a5e2b345cc35d62e76678dd7d0655f0b99b263829add569de9f3b7bb',
   '../__tests__/discover-session.test.ts':
-    'a9a0364bd8e06d1d6126a2d77eb95fef7860244e9b081227e56b3ff2a0c435e2',
+    'c2ab160245be9e54008574b81ff42e069b37c15514784febc37c51500b515c48',
   '../__tests__/enmaas-account-form.integration.test.tsx':
     'fbc69660df98e9403dae7cf5cd1271b789e2ec3500b01f127dfeb991a8232685',
   '../__tests__/existing-local-repository-workspaces.test.ts':
@@ -3495,7 +3495,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/retired-responses-execution.test.ts':
     '4ff934dd8b391b22402d1c0fb52ee0182eaf223f05b2c4da618a33535001caab',
   '../__tests__/retraction-refresh-consumer.test.ts':
-    'f8f41106347d6ba971cc1a2d5ca98a79b6a17fd0105dcc9750af3d6986edb22e',
+    'cf7e1df56bac371504bd8d4021135aa0e87cd7b69a68c4b95b00151d313119d2',
   '../__tests__/reusable-authority.test.ts':
     '85c3f9f0a7cbf941c3128312b41105e52985fe399e313fdf2d80cb2f8fd2d930',
   '../__tests__/routes.test.ts': '14d4e992b9db21fc872a8759341c81d29ea672538f27da729c9d528287bb380f',
@@ -3936,7 +3936,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../api-tool-router.ts': '2b95fa7fa918be7ea1b59e04293d7fbbd80e55ef719d1b0a90e65ffb2e0b3eef',
   '../api-tool-runtime.ts': 'b81ed9f222e6b6aea47425b4fa33511c26235e02e5c548221522bd2cae43ed6c',
   '../api-tool-template.ts': '32908a45ddeacada75dfb4a1d0e8d2370b3fe441fabf8dad3d2fd3edb8eb8c51',
-  '../app.ts': '667995a038370ac5e4d3b28b44e6ddc526e639f3bf3f852e8201dad4686dd339',
+  '../app.ts': '0b921191116d81ce143b84892b424545db7280d970d677439e008dec37b16e95',
   '../approved-url-fetch.ts': '523bbd692e74a9c16b7fd851b6b4b1cdc6be5581e083c04f9549662e11548ee3',
   '../auth-check-tracing.ts': '067dc344d8ee76ffe39739a99076f614711ca3d11f96682c842c596a7bbd112e',
   '../auth-route-boundary.ts': '9b853baf795f6c65a7cf956311787d049c961291cf4817ad53ad9e22ec62dd4c',
@@ -4785,7 +4785,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../session-specialist-tools.ts':
     '349ba8302e48f073e93d67e92c31870991d606694adc252a459f7f3f32cd3c89',
   '../session-transcript-reader.ts':
-    '17d681b389a8a3aef99cac55ec3e4b73e588977e31080ee2740ec176d14b33f2',
+    'e289790f3743601d8b62ee4bd071c5b8e357cb546cf6af8d75dc502bc17002a3',
   '../shared-authority-proof.ts':
     '2d5084153d44f4701d0cabda0ac5f3fbdff29278f0bed3e0e185b458dcd5fef9',
   '../single-flight-reconciliation.ts':

@@ -3739,9 +3739,12 @@ app.get(
     getRevision: (sessionId) => eventStore.getSessionEventCursor(sessionId),
     getDurableSessionTranscript: (sessionId) => eventStore.getDurableSessionTranscript(sessionId),
     getMessages: (sessionId) => getMessages(sessionId),
-    getSessionTranscript: (sessionId, page) => getSessionTranscript(sessionId, page),
+    getSessionTranscript: (sessionId, page) =>
+      page ? getSessionTranscript(sessionId, page) : getSessionTranscript(sessionId),
     getReconnectTranscript: (sessionId, cursor, page) =>
-      getReconnectTranscript(sessionId, cursor, page),
+      page
+        ? getReconnectTranscript(sessionId, cursor, page)
+        : getReconnectTranscript(sessionId, cursor),
   }),
 );
 

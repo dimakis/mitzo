@@ -17,6 +17,13 @@ import {
   observeTranscriptSync,
 } from './transcript-observation.js';
 
+/** Providers whose first command may be restored from retained custody. */
+const OWNED_REPLAY_PROVIDERS: readonly string[] = [
+  'anthropic-vertex',
+  'anthropic-claude',
+  'anthropic-api',
+];
+
 interface Dependencies {
   store: Pick<
     EventStore,
@@ -88,9 +95,7 @@ export function createSessionTranscriptReader(read: Dependencies) {
     const identified = initial?.messageId ? initial : undefined;
     if (
       !session?.accountBinding ||
-      !['anthropic-vertex', 'anthropic-claude', 'anthropic-api'].includes(
-        session.accountBinding.provider,
-      )
+      !OWNED_REPLAY_PROVIDERS.includes(session.accountBinding.provider)
     )
       return { events, initialPrompt: identified ?? initial?.text ?? undefined };
     const custody = store.getOrdinaryLocalVertexCustody(sessionId);
@@ -107,7 +112,10 @@ export function createSessionTranscriptReader(read: Dependencies) {
   /** Everything outside the event prefix that can change its projection. */
   const projectionInputs = (sessionId: string) => {
     const session = store.getSession(sessionId);
-    const custody = store.getOrdinaryLocalVertexCustody(sessionId);
+    // Only these providers consult custody during projection (see `projection`).
+    const custody = OWNED_REPLAY_PROVIDERS.includes(session?.accountBinding?.provider ?? '')
+      ? store.getOrdinaryLocalVertexCustody(sessionId)
+      : undefined;
     const command = custody ? store.getSendCommand(custody.initialCommandId) : undefined;
     return JSON.stringify([
       store.getInitialCommand(sessionId) ?? null,
