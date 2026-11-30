@@ -321,3 +321,42 @@ it.skipIf(!claudeCliAvailable).each([
     await x.nextTurnCompletes();
   },
 );
+
+it.skipIf(!claudeCliAvailable)(
+  'a full disk while sub-agents run does not block the chat once the store is writable again',
+  async () => {
+    const x = await realCliClaudeChat(3, (n) => `sleep 2; echo child-${n}`);
+    x.chat.ordinarySdkSettlementRetry.delaysMs = [200];
+    await x.start(PARENT);
+    await x.childrenAtTheirTool();
+    // The host disk fills: every durable write fails while the sub-agents
+    // finish and the CLI returns its result (chat 4db5a298, 28 Nov).
+    const full = vi.spyOn(x.store, 'append').mockImplementation(() => {
+      throw Error('SQLITE_FULL: database or disk is full');
+    });
+    await vi.waitFor(() => expect(x.chat.registry.findBySessionId(x.sessionId)).toBeFalsy(), {
+      timeout: 30_000,
+      interval: 25,
+    });
+    // Nothing could be recorded: the turn is not settled yet, and the chat
+    // says why without blaming its runtime or account configuration.
+    expect(x.session()?.executionPhase).not.toBe('TERMINAL');
+    const live = x.sent.mock.calls
+      .map(([event]) => event as Record<string, unknown>)
+      .filter((event) => event.type === 'error')
+      .map((event) => String(event.error));
+    expect(live).toEqual([expect.stringMatching(/could not record the outcome of this turn/)]);
+    expect(live.join('\n')).not.toMatch(/could not start this chat/);
+
+    // Space is freed. The retained settlement retries without a restart.
+    full.mockRestore();
+    await x.terminal(10_000);
+    expect(x.session()?.executionTerminalReason).toBe('interrupted');
+    expect(x.events('error')).toEqual([
+      expect.objectContaining({
+        interruption: expect.objectContaining({ reason: 'runtime_ended' }),
+      }),
+    ]);
+    await x.nextTurnCompletes();
+  },
+);

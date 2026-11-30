@@ -20,6 +20,7 @@ import {
   registry,
   canResumeOwnedLocalCodexDriver,
   canResumeOwnedLocalResponsesDriver,
+  retryPendingOwnedSdkSettlement,
 } from './chat.js';
 import {
   canResumeOwnedOpenShellCodexDriver,
@@ -45,6 +46,10 @@ export function ordinaryCodexContinuationStatus(
 ): { available: boolean; reason?: string } {
   const blocked = (reason: string) => ({ available: false, reason });
   try {
+    // An ended turn whose settlement the store refused (for example a full
+    // disk) is settled now if the store accepts it, so reopening the chat
+    // recovers it without a restart. A no-op for every other conversation.
+    retryPendingOwnedSdkSettlement(sessionId);
     const meta = eventStore.getSession(sessionId);
     const binding = eventStore.getSessionRuntimeBinding(sessionId);
     if (

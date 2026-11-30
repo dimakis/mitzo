@@ -3243,7 +3243,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/ordinary-codex-agent-profile.test.ts':
     '6bd5e6c8e285286e8ecf664a48955fccc8b0e99fcca9614369086dbe982c8bb0',
   '../__tests__/ordinary-codex-continuation-status.test.ts':
-    'c465a69c9d20207789878b3f5fbbb3ba860aded96fb4aa3ca9feb417683024c5',
+    'ee9c0c21dd0cac3b5b96d77f4b9b8b36d595ccbe53f1da6456beba29167285f6',
   '../__tests__/ordinary-composer-skills.test.ts':
     'c0b9b0bdc9225e81f2cd55ad7c74448390139c82e9892da9786323800fb8fb2b',
   '../__tests__/ordinary-context-event-read.test.ts':
@@ -3959,7 +3959,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../chat-event-stream.ts': 'a77fdefdccda2b8bb2c5e3c53d84c161cf145d43e3e014db1083ec40cf891037',
   '../chat-metadata.ts': 'eda5471752209730f7eda3da7f9f91dcee8d4fa7613f58e29b1b5f2cef783a43',
   '../chat-rest-handler.ts': '179119fc3d7019655b0fd7dacc94c4592ab62c24c3beaaf12b2b81f32bc9d957',
-  '../chat.ts': '754880a9b649128d52e8fd0275b17207eeff361f9e0ad96ea101a91979d57c12',
+  '../chat.ts': '132ba6b58f66800c5cc31edbe5fe84ad3ea34ad0f28f4320b42311e0336a7559',
   '../claude-turn-attribution.ts':
     'df91ef6cf912d7ba7e3405fce233ccf563bea53740041725b40783ee3b82b64d',
   '../__tests__/claude-turn-attribution.test.ts':
@@ -4439,7 +4439,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../ordinary-codex-command-execution.ts':
     'bcb84659b99e8334fd8b6b614f4a81aeb3d47c51741df1d94bbc650c76850463',
   '../ordinary-codex-continuation-status.ts':
-    '4616fc353d9de87862d8e32b29ba1c3c5719d7cbc2e1c481cc929b201d77c643',
+    'eada347a0f04ff7749bd15051a6a32bbf69b5caa60bee11149c7e160bf0749aa',
   '../ordinary-codex-contributor-admission.ts':
     '20b50e35d894f942181af17b0e1bfe8a1fba059d3562338e586ee68de16841ce',
   '../ordinary-command-historical-ack.ts':
@@ -4477,7 +4477,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../ordinary-local-vertex-capabilities.ts':
     'b52640a77edea3e89f3e131a8b60d70dd2d037749b91c0622bc6405d05e8ce82',
   '../ordinary-local-vertex-command-owner.ts':
-    'a6de3afcbb6fc22c26e8f38c7b2c0eb29f2ef5c0c30aad0de658b2c549726ec1',
+    '94894d1bdafa9a6521ff099e9b0ddeb762bf7b65e7794c31e459b34065d4706d',
   '../ordinary-local-vertex-custody.ts':
     '7f1ce782be5190881004a63aacf58d8df69acb0fe46d9bfe952c436cf6c2aed9',
   '../ordinary-local-vertex-entry.ts':

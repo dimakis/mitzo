@@ -4037,12 +4037,30 @@ async function _startChatInner(
             : 'Codex',
         )
       : message;
+    // An owned Claude turn was already dispatched or running: this is a runtime
+    // failure mid-turn (for example a store write refused on a full disk), not
+    // a startup or configuration failure. The turn's settlement in `finally`
+    // records it and shows its own notice, so none is sent here.
+    const ownedTurnFailed =
+      options.ordinarySdkAuthority instanceof OrdinaryLocalVertexSdkAuthority &&
+      !!liveOrdinarySdkOwner?.turnInFlight();
     try {
       // Admission rejection is also a client/span boundary. Never forward the
       // internal exception or its cause to a second, unsanitized error path.
       options.onStartupAdmission?.(native ? new Error(publicMessage) : err);
       terminalizeUndispatchedStartup(initialProviderAdmission);
-      if (message.includes('No conversation found') && options.resume) {
+      if (ownedTurnFailed) {
+        log.error('Owned SDK runtime failed during a turn', {
+          clientId,
+          sessionId: newSdkSessionId ?? session.sessionId,
+          code: 'ordinary_sdk_runtime_failed',
+          stage: 'sdk_turn',
+          commandId: liveOrdinarySdkOwner?.activeCommandId(),
+          storageUnavailable: isStorageUnavailable(err),
+          ...findSessionRuntimeError(err)?.telemetry(),
+          ...runtimeFailureDiagnostics(err),
+        });
+      } else if (message.includes('No conversation found') && options.resume) {
         log.warn('SDK rejected resume, session expired', { sessionId: options.resume, cwd });
         send(transport, {
           type: 'error',
@@ -4086,7 +4104,7 @@ async function _startChatInner(
           if (failedSessionId)
             eventStore.setSessionState(failedSessionId, 'ENDED', {
               clientId,
-              reason: 'startup_failed',
+              reason: ownedTurnFailed ? 'runtime_failed' : 'startup_failed',
             });
           cleanupSessionWorktrees(failedSession);
         } finally {
@@ -4113,9 +4131,11 @@ async function _startChatInner(
  * result, Stop or escalation) is settled now, while the server runs, with the
  * restart settlement: TERMINAL/interrupted, the command settled from durable
  * evidence and unconfirmed tool calls listed. Nothing is resent; the next
- * explicit message resumes through a fresh runtime. A settlement failure is
- * reported (log and live notice) rather than leaving the chat silently blocked;
- * startup recovery settles it after the next restart. */
+ * explicit message resumes through a fresh runtime. A settlement failure (for
+ * example a full disk) is reported (log and live notice) rather than leaving
+ * the chat silently blocked. The exact ended turn is retained and settled again
+ * once the store accepts it: on a bounded backoff, and whenever the chat's
+ * continuation is checked. Startup recovery still settles it after a restart. */
 function settleEndedOwnedSdkTurn(
   owner: OrdinaryLocalVertexCommandOwner,
   session: Pick<ManagedSession, 'transport' | 'observers'>,
@@ -4150,6 +4170,68 @@ function settleEndedOwnedSdkTurn(
       });
     }
   };
+  const pending: PendingSdkSettlement = { ended, deliver, attempts: 0 };
+  const failure = attemptSdkSettlement(pending);
+  if (!failure) return;
+  log.error('Interrupted SDK turn could not be settled', {
+    code: 'ordinary_sdk_interruption_settlement_failed',
+    stage: 'runtime_end_settlement',
+    sessionId: ended.sessionId,
+    commandId: ended.commandId,
+    executionId: ended.execution?.executionId,
+    ...failure.telemetry(),
+    ...runtimeFailureDiagnostics(failure.cause),
+  });
+  deliver({
+    v: 2,
+    type: 'error',
+    sessionId: ended.sessionId,
+    error: `The agent stopped unexpectedly and Mitzo could not record the outcome of this turn. Its history is retained; Mitzo settles it automatically once it can save again, or when you reopen this chat. Reference: ${failure.diagnosticId}`,
+    runtimeFailure: failure.telemetry(),
+  });
+  pendingSdkSettlements.get(ended.sessionId)?.timer?.close();
+  pendingSdkSettlements.delete(ended.sessionId);
+  // A closed store means shutdown: startup recovery settles the turn instead.
+  if (isStoreClosed(failure.cause)) return;
+  pendingSdkSettlements.set(ended.sessionId, pending);
+  scheduleSdkSettlementRetry(pending);
+}
+
+/** The failure chain shows the store refused a write (full disk or I/O error). */
+function isStorageUnavailable(error: unknown): boolean {
+  for (let current = error, depth = 0; current && depth < 8; depth++) {
+    const { code, message } = current as { code?: unknown; message?: unknown };
+    if (
+      /^(SQLITE_FULL|SQLITE_IOERR|ENOSPC)/.test(String(code ?? '')) ||
+      /SQLITE_FULL|SQLITE_IOERR|ENOSPC|disk is full/.test(String(message ?? ''))
+    )
+      return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+type EndedOrdinarySdkTurn = NonNullable<
+  ReturnType<OrdinaryLocalVertexCommandOwner['runtimeEnded']>
+>;
+interface PendingSdkSettlement {
+  ended: EndedOrdinarySdkTurn;
+  deliver(event: Record<string, unknown>): void;
+  attempts: number;
+  timer?: NodeJS.Timeout;
+}
+/** Ended owned SDK turns whose live settlement could not be recorded, by session. */
+const pendingSdkSettlements = new Map<string, PendingSdkSettlement>();
+/** Retry backoff for a live settlement the store refused; the last delay
+ * repeats until `maxAttempts`. Mutable so tests shorten it instead of faking timers. */
+export const ordinarySdkSettlementRetry = {
+  delaysMs: [1_000, 5_000, 15_000, 30_000, 60_000],
+  maxAttempts: 40,
+};
+
+/** Settle the retained turn and deliver its notices. Returns the failure, if any. */
+function attemptSdkSettlement(pending: PendingSdkSettlement): SessionRuntimeError | undefined {
+  const { ended, deliver } = pending;
   try {
     for (const notice of settleEndedOrdinarySdkTurn(eventStore, ended))
       deliver({
@@ -4157,25 +4239,100 @@ function settleEndedOwnedSdkTurn(
         seq: notice.seq,
         prevSessionSeq: eventStore.getSessionPredecessorSeq(ended.sessionId, notice.seq),
       });
+    return undefined;
   } catch (err) {
-    const failure = new SessionRuntimeError('recovery_unavailable', { cause: err });
-    log.error('Interrupted SDK turn could not be settled', {
-      code: 'ordinary_sdk_interruption_settlement_failed',
-      stage: 'runtime_end_settlement',
-      sessionId: ended.sessionId,
-      commandId: ended.commandId,
-      executionId: ended.execution?.executionId,
-      ...failure.telemetry(),
-      ...runtimeFailureDiagnostics(err),
-    });
-    deliver({
-      v: 2,
-      type: 'error',
-      sessionId: ended.sessionId,
-      error: `The agent stopped unexpectedly and Mitzo could not record the outcome of this turn. Its history is retained; restarting Mitzo settles it. Reference: ${failure.diagnosticId}`,
-      runtimeFailure: failure.telemetry(),
-    });
+    return new SessionRuntimeError('recovery_unavailable', { cause: err });
   }
+}
+
+/** One retry of a retained settlement. A successor runtime, or a turn that is
+ * no longer this exact execution, retires the record without writing. */
+function retrySdkSettlement(pending: PendingSdkSettlement, trigger: 'timer' | 'continuation') {
+  const { ended } = pending;
+  if (pendingSdkSettlements.get(ended.sessionId) !== pending) return true;
+  let current: ReturnType<typeof eventStore.getSession> | undefined;
+  try {
+    current = eventStore.getSession(ended.sessionId);
+  } catch {
+    current = undefined; // The store is still unavailable; the attempt reports it.
+  }
+  if (
+    registry.findBySessionId(ended.sessionId) ||
+    (current &&
+      (current.executionPhase === 'TERMINAL' ||
+        (ended.execution && current.executionId !== ended.execution.executionId)))
+  ) {
+    pending.timer?.close();
+    pendingSdkSettlements.delete(ended.sessionId);
+    return true;
+  }
+  pending.attempts++;
+  const failure = attemptSdkSettlement(pending);
+  const fields = {
+    stage: 'runtime_end_settlement',
+    sessionId: ended.sessionId,
+    commandId: ended.commandId,
+    executionId: ended.execution?.executionId,
+    attempt: pending.attempts,
+    trigger,
+  };
+  if (!failure) {
+    pending.timer?.close();
+    pendingSdkSettlements.delete(ended.sessionId);
+    log.info('Interrupted SDK turn settled on retry', {
+      code: 'ordinary_sdk_interruption_settled_on_retry',
+      ...fields,
+    });
+    return true;
+  }
+  if (isStoreClosed(failure.cause)) {
+    // Shutdown closed the store: startup recovery settles this turn next.
+    pending.timer?.close();
+    pendingSdkSettlements.delete(ended.sessionId);
+    log.info('Interrupted SDK turn left to startup recovery', {
+      code: 'ordinary_sdk_interruption_settlement_deferred',
+      ...fields,
+    });
+    return true;
+  }
+  log.warn('Interrupted SDK turn settlement retry failed', {
+    code: 'ordinary_sdk_interruption_settlement_retry_failed',
+    ...fields,
+    ...failure.telemetry(),
+    ...runtimeFailureDiagnostics(failure.cause),
+  });
+  return false;
+}
+
+/** The event store was closed (server shutdown), not merely refusing writes. */
+function isStoreClosed(error: unknown): boolean {
+  return /database connection is not open/.test(String((error as Error | undefined)?.message));
+}
+
+function scheduleSdkSettlementRetry(pending: PendingSdkSettlement) {
+  const { delaysMs, maxAttempts } = ordinarySdkSettlementRetry;
+  if (pending.attempts >= maxAttempts) {
+    log.error('Interrupted SDK turn settlement retries exhausted', {
+      code: 'ordinary_sdk_interruption_settlement_retry_exhausted',
+      stage: 'runtime_end_settlement',
+      sessionId: pending.ended.sessionId,
+      commandId: pending.ended.commandId,
+      attempts: pending.attempts,
+    });
+    return; // Reopening the chat still retries; a restart settles it.
+  }
+  const delay = delaysMs[Math.min(pending.attempts, delaysMs.length - 1)];
+  pending.timer = setTimeout(() => {
+    if (!retrySdkSettlement(pending, 'timer')) scheduleSdkSettlementRetry(pending);
+  }, delay);
+  pending.timer.unref?.();
+}
+
+/** Settle a retained ended turn for this chat now, if one is waiting for the
+ * store. Called when the chat's continuation is checked (opened or refreshed). */
+export function retryPendingOwnedSdkSettlement(sessionId: string): boolean {
+  const pending = pendingSdkSettlements.get(sessionId);
+  return !!pending && retrySdkSettlement(pending, 'continuation');
 }
 
 /** Inspect only live ownership; cold sessions require separate native admission. */
