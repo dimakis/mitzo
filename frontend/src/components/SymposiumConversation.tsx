@@ -926,6 +926,8 @@ export function SymposiumConversation({
       )}
       <ChatArea
         {...chat}
+        // 'All' shows the paged store messages directly, and seat rows are
+        // enriched from them, so older store pages load from here as well.
         messages={shownMessages}
         current={current}
         currentByMessage={live}
@@ -1322,6 +1324,8 @@ function RetainedPerspectivePreview({
       {state.more && <p>Showing the first 2,000 durable events.</p>}
       <ChatArea
         {...chat}
+        // A preview must not page the main chat's history from its own scroll.
+        earlierMessages={undefined}
         scrollRef={scroll}
         messages={richMessages(state.items, chat.messages)}
         contextItems={state.items.filter(

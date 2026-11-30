@@ -157,6 +157,33 @@ describe.each(['fresh', 'legacy'] as const)('%s notification polling', (schema) 
     }
   });
 
+  it('checks each record source once per feed snapshot and rechecks the next feed', () => {
+    const { store, close } = setup();
+    try {
+      seedHistory(store);
+      store.record(notice('private', { inbox: alert }), 4000);
+      store.record(notice('malformed', { inboxFilename: null as unknown as string }), 4000);
+      store.record({ id: 'approval', kind: 'approval', title: 'a', body: '' }, 4000);
+      let hidden = 'private.md';
+      const visible = vi.fn((filename: string) => filename !== hidden);
+      store.setInboxReadPolicy(() => visible);
+      const feed = store.feed('all', 5000);
+      const checked = visible.mock.calls.map(([filename]) => filename);
+      // Page, total and attention count share one decision per source.
+      expect(new Set(checked).size).toBe(checked.length);
+      expect(checked).toContain('private.md');
+      expect(feed.items.map((item) => item.id)).not.toContain('private');
+      expect(feed.items.map((item) => item.id)).not.toContain('malformed');
+      expect(feed.items.map((item) => item.id)).toContain('approval');
+      expect(feed.needsYou).toBe(1);
+      // A new snapshot must not reuse an earlier decision.
+      hidden = '';
+      expect(store.feed('needs', 5000).items.map((item) => item.id)).toContain('private');
+    } finally {
+      close();
+    }
+  });
+
   it('counts actionable visible records without materializing a feed and refreshes privacy', () => {
     const { store, close } = setup();
     try {
