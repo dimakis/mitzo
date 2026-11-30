@@ -69,6 +69,26 @@ export function ordinaryOpenShellCodexContractRevision(
     )
     .digest('hex');
 }
+/** Reviewed OpenShell Codex CLI pin upgrades, keyed by the current pin. A
+ * deployment may renew a declaration accepted under a listed earlier pin, with
+ * the same targetId, OpenShell CLI binary, image, policy and seed stack. The
+ * prior contract must still derive from accepted Git and the measured binary.
+ * Mirrors REVIEWED_V2_CLI_UPGRADES for Local Codex (PR #1420, Dimitri's
+ * 2026-11-26 decision). The image is not rebuilt by renewal: it keeps the
+ * Codex it was built with until an operator rebuilds and re-declares it.
+ * Unlisted versions stay refused; add an entry only with a new review.
+ */
+const REVIEWED_OPENSHELL_CODEX_CLI_UPGRADES: Readonly<Record<string, readonly string[]>> = {
+  '0.171.0': ['0.160.0'],
+};
+
+export function isReviewedOpenShellCodexCliUpgrade(from: string, to: string): boolean {
+  return (
+    to === SUPPORTED_CODEX_CLI_VERSION &&
+    (REVIEWED_OPENSHELL_CODEX_CLI_UPGRADES[to] ?? []).includes(from)
+  );
+}
+
 /** Operator-owned target declaration supplements the existing OpenShell config.
  * Neither clients nor agent files can choose a CLI, gateway or credential route.
  */
