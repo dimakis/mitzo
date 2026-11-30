@@ -1,5 +1,5 @@
 import type { StoredEvent } from '@mitzo/protocol';
-import { RESTARTED_SDK_COMMAND_ERRORS } from '@mitzo/protocol';
+import { sdkInterruptionCauseForNotice } from '@mitzo/protocol';
 import { publicProviderFailureMessage } from './provider-failure.js';
 
 /** Session and exact command echoes are scoped to one replay/provenance partition. */
@@ -40,8 +40,9 @@ function restartSettlementNotice(event: StoredEvent): string | undefined {
     (p.restartSettlement !== 'not_delivered' && p.restartSettlement !== 'unknown')
   )
     return;
-  const sanctioned = RESTARTED_SDK_COMMAND_ERRORS[p.restartSettlement];
-  return sanctioned && p.error === sanctioned ? sanctioned : undefined;
+  return sdkInterruptionCauseForNotice(p.restartSettlement, p.error)
+    ? (p.error as string)
+    : undefined;
 }
 
 export function replayError(
@@ -56,9 +57,10 @@ export function replayError(
   if (p.providerFailure) {
     return { prefix: 'provider-error', message: publicProviderFailureMessage(p.providerFailure) };
   }
-  // Startup restart settlement writes a fixed host notice for a command whose
-  // first input may never have been echoed (for example, a restart before the
-  // CLI started). Only that exact sanctioned text is authorized without an
+  // Interruption settlement (at startup, or live when a runtime ended) writes a
+  // fixed host notice for a command whose first input may never have been
+  // echoed (for example, before the CLI started). Only that exact sanctioned
+  // text is authorized without an
   // accepted echo; it discloses no diagnostics and names no other command.
   const restartNotice = restartSettlementNotice(event);
   if (restartNotice) return { prefix: 'runtime-error', message: restartNotice };
