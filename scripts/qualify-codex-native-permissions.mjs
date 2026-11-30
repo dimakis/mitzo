@@ -14,7 +14,6 @@ import {
   mkdirSync,
   writeFileSync,
   readFileSync,
-  rmSync,
   existsSync,
   chmodSync,
   symlinkSync,
@@ -29,6 +28,7 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import { nativeCiFailure, syntheticKernelCommandReport } from './ci-native-failure.mjs';
+import { stopNativeFixtureProcess } from './ci-native-fixture-process.mjs';
 
 assert.equal(process.platform, 'darwin', 'This fixture qualifies macOS Seatbelt only');
 // /usr/bin/git is the xcrun shim: inside Seatbelt it cannot create its xcrun
@@ -246,11 +246,10 @@ const request = (method, params) =>
 let qualificationStage = 'kernel-permissions';
 let primaryFailure = false;
 let lastCommand;
-const cleanup = () => {
-  child.kill('SIGTERM');
+const cleanup = async () => {
   lines.close();
   try {
-    rmSync(root, { recursive: true, force: true });
+    await stopNativeFixtureProcess(child, root);
   } catch (error) {
     console.error(nativeCiFailure('kernel-cleanup', error).annotation);
     if (!primaryFailure) throw error;
@@ -690,5 +689,5 @@ try {
   );
   throw error;
 } finally {
-  cleanup();
+  await cleanup();
 }

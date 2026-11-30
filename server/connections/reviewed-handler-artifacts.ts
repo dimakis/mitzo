@@ -59,10 +59,16 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '45cbfaad9bbeac2736001ce32aa8c5e2df420ff318850775b4d01dba2bf406c5',
   '../../scripts/__tests__/ci-native-failure.test.ts':
     'dacc6d43b07a723d848a34ec1f401be222bb5523072f83f5d46e077d9b2de577',
+  '../../scripts/__tests__/ci-native-fixture-process.test.ts':
+    '5ab6e70a6c68e41eb90faea569f48477990178b91b10a240db3e62b7aae7da93',
   '../../scripts/ci-native-failure.d.mts':
     '34c123d7dc8b3320fa8fefe4f92475ed94d87703538aac9513479f44e101f193',
   '../../scripts/ci-native-failure.mjs':
     'f102f1b701f2a823a6dab961bc6cbead0eac2f79b91fcf679e3c2c2f521f7fe7',
+  '../../scripts/ci-native-fixture-process.d.mts':
+    'ad0bb572af9a268911ea24fac6722284977fdfc3e544235b80e43554edf068e5',
+  '../../scripts/ci-native-fixture-process.mjs':
+    'e51d8f14472e74486bc6a29db757a6b603b08de32c40a660df373d9192373f8d',
   '../__tests__/claude-cli-restart-resume-offline.test.ts':
     '6d036d15be2e409f2e5addc207cab41304303b8e3dea5fba4d64f26347529356',
   '../__tests__/claude-restart-interrupted-turn.test.ts':
@@ -2028,7 +2034,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/pr-landing.mjs':
     '7b5922e03edf1924fdeb0cf57eb486a128664f7414f2ce67f3e349238eeb7117',
   '../../scripts/qualify-codex-native-permissions.mjs':
-    '77994475cf3d7a33b1d3e642c3761f9ac6d429ab2416b4a1b8e5d634836fac43',
+    'c4f33946b326ef39a249cd63fe206f3f208e719891f1c73615bcc6929ef6b7d5',
   '../../scripts/qualify-development-offline.mjs':
     '6adc25351fb807c50092ee080c1dd3417114a35b752cdd1d3891f013ce361fc6',
   '../../scripts/reauthorize-host-codex-login.ts':
@@ -2925,7 +2931,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/fixtures/native-provider-tool-call.ts':
     '4fec812e60bbb6cb649a7ee02e619dd7715f3483bae813366f834f7393a81e92',
   '../__tests__/fixtures/native-repository-registered-workflow.ts':
-    '4418c20dbb7285b2090b9ceb08523f92936a3a8e55910a7ba8e846835c6a37de',
+    '80ebace8467521557a469eceb190dabce834756eea51a75fe6f28fd4bb379d8a',
   '../__tests__/fixtures/native-repository-worker-sources.ts':
     '7ddb7ac5a894cad58e1342445cf92d6127ee1255ad796448b92ce50f49e089de',
   '../__tests__/fixtures/offline-user-home.ts':
