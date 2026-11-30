@@ -75,6 +75,38 @@ refused until separately reviewed. The v1 legacy bridge (release
 those v1 declarations need requalification/recovery. Saved proofs and receipts
 are never rewritten.
 
+## OpenShell declaration renewal (accepted temporary mismatch)
+
+The OpenShell Codex declaration's contract revision hashes the shared pin with
+`MITZO_OPENSHELL_IMAGE`. Deployment renewal formerly required the accepted
+prior release's pin to equal the candidate's, so every release containing this
+upgrade failed `release-runtime-declarations.mjs --prepare` with
+`local_runtime_declarations_invalid`. `REVIEWED_OPENSHELL_CODEX_CLI_UPGRADES`
+in `server/ordinary-openshell-codex-entry-owner.ts` now admits exactly the
+0.160.0 to 0.171.0 pair. Prior release selector equality, target equivalence,
+prior contract derivation from accepted Git and OpenShell CLI measurement are
+still verified; other pins and any image, binary, policy, stack or namespace
+change stay refused.
+
+Renewal does not rebuild the image. The deployed image
+`mitzo-mgmt-runtime:knowledge-5fad397b-0af5cff8-20261030` was built with the
+0.160.0 pin, and its launcher checks the image's own baked pin. Until it is
+rebuilt, new OpenShell chats' declaration and `targetRevision`, and server
+labels such as `nativeVersion`, say 0.171.0 while the sandbox app-server is
+0.160.0. No server check compares the sandbox Codex version with the pin. The
+known protocol difference is that 0.160.0 can still send `currentTime/read`.
+Retained OpenShell conversations keep their original `targetRevision`.
+Decision: Dimitri accepted this mismatch for Deploy 3 on 30 November 2026
+([PR #1491](https://github.com/dimakis/mitzo/pull/1491#issuecomment-7277414097)),
+on condition that rebuilding the image on 0.171.0 is an immediate follow-up.
+
+The rebuild is not a deployment renewal: a changed `MITZO_OPENSHELL_IMAGE`
+fails prior contract derivation by design. Adoption needs a reviewed operator
+path that permits only the image change, proves the old contract, verifies the
+new image's baked Codex version equals the pin, preserves the target identity
+and writes a fresh declaration. A server-side sandbox version check should
+prevent this mismatch from recurring silently.
+
 The source update does not install a production executable, rebuild a deployed
 OpenShell image, activate a release or prove consumer adoption. Those operations
 retain their separate review, CI and deployment authorization.

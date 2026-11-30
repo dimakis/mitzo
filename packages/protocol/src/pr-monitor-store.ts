@@ -18,6 +18,12 @@ import {
 export const prMonitorDigest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const row = (value: unknown) => value as { data: string } | undefined;
+/** Renewable subscriptions (including closed) per conversation and operator. */
+export const PR_MONITOR_CONVERSATION_CAP = 20;
+export const PR_MONITOR_OPERATOR_CAP = 100;
+/** Terminal rows listed after every renewable subscription. */
+export const PR_MONITOR_LIST_HISTORY = 20;
+const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
 function boundedEvents(events: PrMonitorEvent[]): PrMonitorEvent[] {
   const selected: PrMonitorEvent[] = [];
   let references = 0;
@@ -40,6 +46,7 @@ export class PrMonitorStore {
     db.exec(`CREATE TABLE IF NOT EXISTS pr_monitor_subscriptions (id TEXT PRIMARY KEY, operator_id TEXT NOT NULL, conversation_id TEXT NOT NULL, repository_id TEXT NOT NULL, pr_node_id TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(operator_id,conversation_id,repository_id,pr_node_id));
       CREATE TABLE IF NOT EXISTS pr_monitor_requests (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pr_monitor_authorities (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(subscription_id,kind));
+      CREATE TABLE IF NOT EXISTS pr_monitor_revocations (subscription_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS pr_monitor_conversation ON pr_monitor_subscriptions(operator_id,conversation_id);`);
   }
   create(requestId: string, input: PrMonitorSubscription): PrMonitorObservation {
@@ -79,16 +86,26 @@ export class PrMonitorStore {
           )
       )
         throw Error('subscription_exists');
+      // Only renewable subscriptions count toward the caps. Terminal (removed,
+      // merged) rows are retained history and are never compacted. Closed rows
+      // still count: Watch can be renewed on them to detect a reopen, so leaving
+      // them out would let renewals push active subscriptions past the caps.
       const count = this.db
         .prepare(
-          'SELECT count(*) total, sum(conversation_id=?) conversation FROM pr_monitor_subscriptions WHERE operator_id=?',
+          `SELECT count(*) total, coalesce(sum(conversation_id=?),0) conversation FROM pr_monitor_subscriptions
+           WHERE operator_id=? AND json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})`,
         )
         .get(subscription.conversationId, subscription.operatorId) as {
         total: number;
         conversation: number;
       };
-      if (count.total >= 100 || count.conversation >= 20) throw Error('subscription_limit');
+      if (
+        count.total >= PR_MONITOR_OPERATOR_CAP ||
+        count.conversation >= PR_MONITOR_CONVERSATION_CAP
+      )
+        throw Error('subscription_limit');
       const result: PrMonitorObservation = {
+        compactedEvents: 0,
         baselinePending: true,
         failureCount: 0,
         subscription: { ...subscription, eligibilityDigest: prMonitorDigest([]) },
@@ -125,17 +142,34 @@ export class PrMonitorStore {
     );
     if (!saved) throw Error('subscription_unavailable');
     const view = JSON.parse(saved.data) as PrMonitorObservation;
+    view.compactedEvents ??= 0;
     PrMonitorSubscriptionSchema.parse(view.subscription);
     return view;
   }
+  /** Every renewable subscription (at most the per-conversation cap), then up
+   * to PR_MONITOR_LIST_HISTORY terminal rows. A running Watch can therefore
+   * never be paged out of the projection its controls depend on. */
   list(operatorId: string, conversationId: string): PrMonitorObservation[] {
     return (
       this.db
         .prepare(
-          'SELECT id FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=? ORDER BY id LIMIT 20',
+          `SELECT id FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=?
+           ORDER BY json_extract(data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}), id
+           LIMIT ?`,
         )
-        .all(operatorId, conversationId) as { id: string }[]
+        .all(operatorId, conversationId, PR_MONITOR_CONVERSATION_CAP + PR_MONITOR_LIST_HISTORY) as {
+        id: string;
+      }[]
     ).map((r) => this.read(operatorId, conversationId, r.id));
+  }
+  /** Exact lookup that reports absence instead of throwing. */
+  find(operatorId: string, conversationId: string, id: string): PrMonitorObservation | undefined {
+    const exists = this.db
+      .prepare(
+        'SELECT 1 FROM pr_monitor_subscriptions WHERE id=? AND operator_id=? AND conversation_id=?',
+      )
+      .get(id, operatorId, conversationId);
+    return exists ? this.read(operatorId, conversationId, id) : undefined;
   }
   projection(operatorId: string, conversationId: string, id: string): PrMonitorProjection {
     const view = this.read(operatorId, conversationId, id);
@@ -143,7 +177,80 @@ export class PrMonitorStore {
     const events = boundedEvents(
       view.outbox ? view.outbox.eventIds.map((id) => byId.get(id)!) : [...view.events].reverse(),
     );
-    return { ...view, version: 1, events, hiddenEvents: view.events.length - events.length };
+    return {
+      ...view,
+      version: 1,
+      events,
+      hiddenEvents: view.events.length - events.length,
+      revocationPending: this.pendingWatchRevocation(id),
+    };
+  }
+  pendingWatchRevocation(id: string): PrMonitorProjection['revocationPending'] {
+    const saved = row(
+      this.db.prepare('SELECT data FROM pr_monitor_revocations WHERE subscription_id=?').get(id),
+    );
+    return saved
+      ? (JSON.parse(saved.data) as NonNullable<PrMonitorProjection['revocationPending']>)
+      : null;
+  }
+  /** Persist the fail-closed checkpoint separately before updating authority. A
+   * failed second write leaves this pause/intent available after process restart. */
+  beginWatchRevocation(input: {
+    requestId: string;
+    fingerprint: string;
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    expectedRevision: number;
+    expectedAuthorityRevision: number;
+    assertCurrent(): void;
+  }) {
+    this.db.transaction(() => {
+      input.assertCurrent();
+      const receipt = this.db
+        .prepare('SELECT fingerprint FROM pr_monitor_requests WHERE id=?')
+        .get(input.requestId) as { fingerprint: string } | undefined;
+      if (receipt) {
+        if (receipt.fingerprint !== input.fingerprint) throw Error('request_conflict');
+        return;
+      }
+      const previous = this.db
+        .prepare(
+          'SELECT request_id,fingerprint FROM pr_monitor_revocations WHERE subscription_id=?',
+        )
+        .get(input.subscriptionId) as { request_id: string; fingerprint: string } | undefined;
+      if (previous) {
+        if (previous.request_id !== input.requestId || previous.fingerprint !== input.fingerprint)
+          throw Error('revocation_pending');
+        return;
+      }
+      const view = this.read(input.operatorId, input.conversationId, input.subscriptionId);
+      const authority = this.authority(input.subscriptionId, 'pr-watch');
+      if (
+        view.subscription.revision !== input.expectedRevision ||
+        authority?.revision !== input.expectedAuthorityRevision
+      )
+        throw Error('revision_conflict');
+      const pending = {
+        requestId: input.requestId,
+        expectedRevision: input.expectedRevision,
+        expectedAuthorityRevision: input.expectedAuthorityRevision,
+      };
+      this.db
+        .prepare('INSERT INTO pr_monitor_revocations VALUES (?,?,?,?)')
+        .run(input.subscriptionId, input.requestId, input.fingerprint, JSON.stringify(pending));
+      // Removed and merged subscriptions stay terminal through revocation.
+      if (view.subscription.lifecycle !== 'removed' && view.subscription.lifecycle !== 'merged')
+        view.subscription.lifecycle = 'paused';
+      view.subscription.nextRefreshAt = null;
+      view.subscription.eligibilityRevision++;
+      view.subscription.eligibilityDigest = prMonitorDigest([]);
+      view.outbox = null;
+      view.refreshState = 'blocked';
+      view.diagnostic = { code: 'authority_unavailable', stage: 'reconcile', nextRefreshAt: null };
+      input.assertCurrent();
+      this.save(view);
+    })();
   }
   /** Bounded oldest-attempt rotation; caller invokes from the existing scheduler. */
   due(now: number): PrMonitorSubscription[] {
@@ -164,6 +271,14 @@ export class PrMonitorStore {
         .all(conversationId) as { operator_id: string; id: string }[];
       for (const r of rows) {
         const view = this.read(r.operator_id, conversationId, r.id);
+        // A reversible stop (removal preparation) must not revive finished rows:
+        // merged/removed stay terminal and closed keeps its renew-to-reopen state,
+        // so a kept removal cannot make them renewable or count against the caps.
+        if (
+          reason === 'stopped' &&
+          ['removed', 'merged', 'closed'].includes(view.subscription.lifecycle)
+        )
+          continue;
         view.subscription.revision++;
         view.subscription.lifecycle = reason === 'deleted' ? 'removed' : 'paused';
         view.subscription.nextRefreshAt = null;
@@ -222,6 +337,10 @@ export class PrMonitorStore {
       )
         throw Error('revision_conflict');
       const authority = PrMonitorAuthoritySchema.parse(input.change(previous));
+      const revocation =
+        input.kind === 'pr-watch' ? this.pendingWatchRevocation(input.subscriptionId) : null;
+      if (revocation && (authority.revokedAt === null || revocation.requestId !== input.requestId))
+        throw Error('revocation_pending');
       if (
         authority.subscriptionId !== input.subscriptionId ||
         authority.conversationId !== input.conversationId ||
@@ -264,6 +383,10 @@ export class PrMonitorStore {
       view.subscription.revision++;
       input.assertCurrent();
       this.save(view);
+      if (revocation)
+        this.db
+          .prepare('DELETE FROM pr_monitor_revocations WHERE subscription_id=?')
+          .run(input.subscriptionId);
       this.db
         .prepare('INSERT INTO pr_monitor_requests VALUES (?,?,?)')
         .run(input.requestId, input.fingerprint, JSON.stringify(authority));
@@ -315,7 +438,7 @@ export class PrMonitorStore {
           if (prior.evidenceDigest !== evidenceDigest) throw Error('event_conflict');
           if (input.baseline) prior.disposition = 'status_only';
           else if (prior.disposition === 'recovered') prior.disposition = 'actionable';
-        } else
+        } else {
           view.events.push({
             ...finding,
             sourceIds,
@@ -328,6 +451,8 @@ export class PrMonitorStore {
             observedAt: snapshot.observedAt,
             disposition: input.baseline ? 'status_only' : 'actionable',
           });
+          view.counters.distinctEvents++;
+        }
       }
       for (const event of view.events) {
         if (event.generation !== generation) event.disposition = 'superseded';
@@ -337,6 +462,23 @@ export class PrMonitorStore {
         )
           event.disposition = 'recovered';
       }
+      // Current-generation identities must never be forgotten: a recovered
+      // finding can recur. Superseded generations cannot become eligible again,
+      // even when a force-push returns to the same SHA (generation increases).
+      const currentEvents = view.events.filter((e) => e.generation === generation);
+      if (currentEvents.length > 1000 || Buffer.byteLength(JSON.stringify(currentEvents)) > 1048576)
+        throw Error('retention_limit');
+      const history: PrMonitorEvent[] = [];
+      let historyBytes = 2;
+      for (const event of [...view.events].reverse()) {
+        if (event.generation === generation) continue;
+        const bytes = Buffer.byteLength(JSON.stringify(event)) + 1;
+        if (history.length >= 100 || historyBytes + bytes > 131072) continue;
+        history.push(event);
+        historyBytes += bytes;
+      }
+      view.compactedEvents += view.events.length - currentEvents.length - history.length;
+      view.events = [...history.reverse(), ...currentEvents];
       const eligible = view.events
         .filter((e) => e.disposition === 'actionable')
         .map((e) => e.id)
@@ -375,7 +517,6 @@ export class PrMonitorStore {
       view.baselinePending = false;
       view.failureCount = 0;
       view.counters.observations++;
-      view.counters.distinctEvents = view.events.length;
       input.assertCurrent();
       this.save(view);
       return view;
@@ -401,13 +542,17 @@ export class PrMonitorStore {
       view.subscription.eligibilityDigest = emptyDigest;
       view.outbox = null;
       view.refreshState =
-        diagnostic.code === 'rate_limited'
-          ? 'backoff'
-          : diagnostic.code === 'quota_delayed'
-            ? 'quota_delayed'
-            : diagnostic.code.endsWith('unavailable')
-              ? 'blocked'
-              : 'partial';
+        diagnostic.code === 'retention_limit'
+          ? 'blocked'
+          : diagnostic.code === 'rate_limited' ||
+              diagnostic.code === 'conversation_busy' ||
+              diagnostic.code === 'connection_busy'
+            ? 'backoff'
+            : diagnostic.code === 'quota_delayed'
+              ? 'quota_delayed'
+              : diagnostic.code.endsWith('unavailable')
+                ? 'blocked'
+                : 'partial';
       view.subscription.lastAttemptAt = now;
       view.failureCount++;
       view.subscription.nextRefreshAt =
@@ -419,6 +564,11 @@ export class PrMonitorStore {
             );
       view.diagnostic.nextRefreshAt = view.subscription.nextRefreshAt;
       if (diagnostic.code.endsWith('unavailable')) view.subscription.lifecycle = 'unavailable';
+      if (diagnostic.code === 'retention_limit') {
+        view.subscription.lifecycle = 'paused';
+        view.subscription.nextRefreshAt = null;
+        view.diagnostic.nextRefreshAt = null;
+      }
       this.save(view);
       return view;
     })();

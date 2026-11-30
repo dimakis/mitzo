@@ -169,7 +169,12 @@ export function prepareRuntimeDeclarations(root, source, runtime) {
         join(root, 'docs/spikes/openshell-codex/runtime-codex-version'),
         'utf8',
       ).trim();
-      assert.equal(source.codexVersion, currentVersion);
+      // Only an explicitly reviewed (accepted, current) Codex pin pair may
+      // migrate; every other check above still applies to that renewal.
+      assert(
+        source.codexVersion === currentVersion ||
+          runtime.openshell.isReviewedOpenShellCodexCliUpgrade(source.codexVersion, currentVersion),
+      );
     }
     measurement.assertCurrent();
     assert.deepEqual(add(name, 'openshell.json', revision), previous);
