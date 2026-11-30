@@ -15,6 +15,27 @@ function observeFreshResponse(
   acceptsRequest: (request: Request) => boolean = () => true,
 ) {
   const fresh = new WeakSet<Request>();
+  const requestPages = new WeakMap<Request, string>();
+  // Bounded evidence for a missed deadline: which API responses arrived after
+  // arming, and why each one could not prove readiness. API paths are recorded
+  // without their query; the issuing page keeps its query (e.g. chooseChat=1).
+  // Keep the most recent entries: the late destination read is the one that
+  // matters, after background and departing-document reads.
+  const ignored: string[] = [];
+  let dropped = 0;
+  const note = (response: Response, reason: string) => {
+    const url = new URL(response.url());
+    if (!url.pathname.startsWith('/api/')) return;
+    const page = requestPages.get(response.request());
+    ignored.push(
+      `${response.request().method()} ${url.pathname} ${response.status()} ${reason}` +
+        (page === undefined ? '' : ` (page ${page})`),
+    );
+    if (ignored.length > 20) {
+      ignored.shift();
+      dropped++;
+    }
+  };
   let resolve!: () => void;
   let reject!: (error: unknown) => void;
   const ready = new Promise<void>((yes, no) => {
@@ -23,12 +44,18 @@ function observeFreshResponse(
   });
   void ready.catch(() => {});
   const onRequest = (request: Request) => {
+    const current = new URL(page.url());
+    requestPages.set(request, current.pathname + current.search);
     if (acceptsRequest(request)) fresh.add(request);
   };
   const onResponse = (response: Response) => {
-    if (!fresh.has(response.request())) return;
+    if (!fresh.has(response.request())) {
+      note(response, requestPages.has(response.request()) ? 'not-destination' : 'before-arming');
+      return;
+    }
     void accepts(response).then((accepted) => {
       if (accepted) resolve();
+      else note(response, 'not-matching');
     }, reject);
   };
   page.on('request', onRequest);
@@ -40,7 +67,17 @@ function observeFreshResponse(
         await Promise.race([
           ready,
           new Promise<void>((_, no) => {
-            timer = setTimeout(() => no(Error('Browser readiness response deadline')), 10_000);
+            timer = setTimeout(
+              () =>
+                no(
+                  Error(
+                    'Browser readiness response deadline; observed API responses: ' +
+                      (dropped ? `(${dropped} earlier omitted) ` : '') +
+                      (ignored.length ? ignored.join('; ') : 'none'),
+                  ),
+                ),
+              10_000,
+            );
           }),
         ]);
       } finally {

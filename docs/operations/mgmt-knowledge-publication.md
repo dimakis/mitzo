@@ -221,6 +221,49 @@ only the local HTTP publisher endpoint, checks the selected source configuration
 identity and exact revision, and verifies the complete physical snapshot and hashes.
 Credentials remain host-side and are excluded from publications and sandbox context.
 
+### Deploy-time adapter migration
+
+On 28 November 2026 the enrolled builder under `~/tools/mitzo-releases` was found
+deleted. Who deleted it is unproven, and publication had been blocked since 20
+November, about eight days. `scripts/deploy.sh` now runs
+`scripts/migrate-knowledge-adapter.mjs` immediately before restarting the server.
+The script reads the enrollment from the release `.env` and works as follows:
+
+1. It copies the pinned `builderCommit` into a private bare repository,
+   `~/.mitzo/private/knowledge/knowledge-builder-<sha12>.git`. It takes the commit
+   from the current builder, or fetches it from `builderSourceUrl` if that builder
+   is gone.
+2. It prepares a clean detached MGMT adapter release at the accepted commit in
+   `infra/knowledge-adapter-release.json`, with `uv sync --frozen --no-dev`.
+3. It runs that release's adapter `--once` against a temporary private state
+   root. It never writes the live adapter state or the published store.
+4. Only when the candidate is current does it write `mitzoRepo`,
+   `builderSourceUrl` and the release pin. It replaces `adapter.json` and
+   `knowledge-store.json` atomically after timestamped `.bak-*` copies.
+
+The script is idempotent, and the old builder directory is left in place. Any
+failure leaves the configuration unchanged and the deploy continues with a
+warning, because the current adapter keeps serving and Mitzo serves the last
+verified bundle. Only a started swap that cannot be restored stops the deploy;
+in that case, restore both files from their newest `.bak-*` copies. Each run
+appends one line, with a stage and a bounded reason, to
+`logs/deploy-checks.jsonl`. To repin later, change the pinned MGMT commit
+through a reviewed PR.
+
+The migration only moves enrollment forward, so it never undoes an operator's
+deliberate change:
+
+- It migrates the builder only while `builderSourceUrl` is absent, which is the
+  pre-migration layout. A builder it manages is still re-checked on every deploy.
+- It repins the release only when the enrolled `releaseCommit` is an ancestor
+  of the repository pin.
+- A newer or unrelated operator pin, or an operator's own builder, is left
+  unchanged and logged as `preserved`.
+
+Because the pin is reviewed in this repository, the migration does not use the
+`--allow-knowledge-enrollment-change` opt-out. That flag guards the choice of
+store, not the adapter release pinned here.
+
 The MGMT adapter configuration names private `root`, identical `sourceUrl`, pinned
 `mitzoRepo` and `builderCommit`. Its state directory must already exist, belong to
 the service user, have private permissions and stay outside all source/release
@@ -257,9 +300,11 @@ fresh selection. `knowledge.reuse_initial_selection` identifies the short reuse
 step without carrying private paths, prompts or credentials.
 Mitzo verifies actual runtime/compiler/recipe identities and sends compiled context
 on the existing native provider thread. An in-progress turn remains on its earlier
-selection. Reconciliation or compatibility failure blocks admission instead of
-silently accepting stale knowledge. The configuration is optional: unenrolled
-hosts retain their existing seed behavior.
+selection. If reconciliation fails, the host serves the last verified bundle and
+marks it stale (see [Availability when publication fails](#availability-when-publication-fails)).
+A compatibility failure, or having no retained verified bundle, still blocks
+admission. Stale knowledge is never accepted silently. The configuration is
+optional: unenrolled hosts retain their existing seed behavior.
 
 Retained-sandbox turns verify the selected host publication and the sandbox's
 protected runtime and complete knowledge view on every admission. A valid remote
@@ -330,6 +375,16 @@ presence checks for a still-enrolled candidate or runtime preflight. The deploym
 or candidate metadata are rejected before checks, builds or host actions. The
 option is per invocation and is not saved as a default.
 
+Local Mac knowledge is on by default for an enrolled store, and
+`MITZO_LOCAL_KNOWLEDGE_ENABLED=0` opts out. Each release declares this in
+`infra/knowledge-enrollment-defaults.json`. A running release without that file
+predates default-on and served Local Mac knowledge only for `=1`. The guard
+therefore reads an unset key on that side as off. The first default-on deploy
+over such a release is then reported as an enrollment change and needs
+`--allow-knowledge-enrollment-change` once. Before acknowledging it, check that
+publication is current: a host that has never recorded a verified bundle refuses
+Local Mac turns until publication succeeds.
+
 Keep enrollment configuration and credentials in private host configuration and
 copy the canonical active settings when staging subsequent releases. This guard
 compares installed settings currently on disk, not a historical snapshot of the
@@ -363,8 +418,11 @@ configuration or enroll additional runtimes.
 
 ## Local Mac Codex memory refresh
 
-`MITZO_LOCAL_KNOWLEDGE_ENABLED=1` explicitly enrolls Local Mac Codex in the
-existing host-selected knowledge store. It is independent of OpenShell enablement
+Local Mac routes (Claude SDK, Codex and Symposium seats on those engines) use the
+host-selected knowledge store **by default** whenever one is enrolled
+(`MITZO_KNOWLEDGE_STORE_CONFIG`). `MITZO_LOCAL_KNOWLEDGE_ENABLED=0` opts out.
+`=1` additionally makes a missing store a startup error. The deploy-time
+enrollment check treats unset and `1` as equivalent. It is independent of OpenShell enablement
 and reuses the same store owner when both are enabled. No credential source,
 publisher or compiler is introduced. Each turn reconciles once, verifies the
 selected baseline, and supplies the current shared MGMT entrypoint through
@@ -398,27 +456,50 @@ available. MGMT raw-collector policy integration and end-to-end Off enforcement
 remain unfinished; see [the foundation contract](../features/session-learning.md).
 This source integration is not enrollment, activation or a recall/adoption test.
 
+## Availability when publication fails
+
+Dimitri approved this policy on 28 November 2026 (option C). It applies to every route that uses the host store:
+
+| Situation                                                                                   | Served                                                      | Visible to                                                                                            |
+| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Fresh reconciliation verifies                                                               | Newest bundle (`freshness.status: current`)                 | —                                                                                                     |
+| Reconciliation fails; a bundle was verified before                                          | That bundle, re-verified completely first (`status: stale`) | Agent context notice (age, failing-for, bounded reason), `ReadKnowledge` `freshness`, prewarm warning |
+| Reconciliation fails; no bundle ever verified, or the retained bundle fails re-verification | Nothing: admission fails with the original cause            | Existing failure path, plus a `knowledge_retained_bundle_rejected` warning                            |
+| Caller cancelled                                                                            | Nothing                                                     | —                                                                                                     |
+
+How it works:
+
+- After each successful fresh reconciliation, Mitzo records `{sourceCommit, seed, baselineSha256, verifiedAt}` and the adapter enrollment (builder commit, source URL, policy mode) in `$MITZO_CODEX_PRIVATE_DIR/knowledge/<store>-last-verified.json`. The file is private (0600), outside every workspace, and survives restarts.
+- Prewarm skips the freshness barrier. Its failures mark freshness stale, but its successes never clear a failure or advance `verifiedAt`.
+- A record built under a different enrollment is never reused. The bundle's `publication.json` receipt must also match.
+- A retained seed must stay inside the adapter's private `publications/` directory.
+- Before reuse, the bundle's baseline digest, starting commit and every file's hash and mode are re-checked, and no extra files are allowed. OpenShell then applies its usual host and runtime verification.
+- Staleness notices and `ReadKnowledge` `freshness` use bounded categories: `builder_unavailable`, `conversion_failed`, `publisher_unavailable`, `publication_unverified` or `unexpected_failure`. The prewarm warning logs the finer stage `reason` listed below. Paths and messages are never included.
+- The failure start is held in memory, so after a restart the age reflects failures since that restart.
+
 ## Coverage by route
 
 Knowledge reaches a chat through the host publication, never through its
 workspace being an MGMT checkout. Ordinary-tasks chats and Symposium specialists
 use the route of their selected engine.
 
-| Route                                        | Published root per turn                    | `ReadKnowledge` published | Capture path                                                                                             |
-| -------------------------------------------- | ------------------------------------------ | ------------------------- | -------------------------------------------------------------------------------------------------------- |
-| Local Mac Claude SDK (Personal, Vertex, API) | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`; native auto-memory disabled for every Mitzo Claude query |
-| Local Mac Codex (including enMaaS)           | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
-| OpenShell Codex                              | Enrolled store, sandbox knowledge root     | Reads files in that root  | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
-| Gemini (Responses)                           | None                                       | Reports unavailable       | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
-| OpenShell Claude                             | Unsupported route                          | —                         | —                                                                                                        |
-| Terminal adviser features                    | Excluded by design (reviewed context only) | —                         | —                                                                                                        |
+| Route                                        | Published root per turn                                                       | `ReadKnowledge` published | Capture path                                                                                             |
+| -------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Local Mac Claude SDK (Personal, Vertex, API) | Default when a store is enrolled (`MITZO_LOCAL_KNOWLEDGE_ENABLED=0` opts out) | Same setting              | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`; native auto-memory disabled for every Mitzo Claude query |
+| Local Mac Codex (including enMaaS)           | Default when a store is enrolled (`MITZO_LOCAL_KNOWLEDGE_ENABLED=0` opts out) | Same setting              | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| OpenShell Codex                              | Enrolled store, sandbox knowledge root                                        | Reads files in that root  | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| Gemini (Responses)                           | None                                                                          | Reports unavailable       | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| OpenShell Claude                             | Unsupported route                                                             | —                         | —                                                                                                        |
+| Terminal adviser features                    | Excluded by design (reviewed context only)                                    | —                         | —                                                                                                        |
 
 Every Claude SDK query Mitzo starts (owned chats, legacy chats, Symposium seats
 and adviser runs) disables the CLI's native auto-memory and auto-dream. That
 store is keyed by account and checkout, so learning written there could not reach
 other accounts, engines or Symposium seats.
 
-Enrolled routes fail closed when the selected publication cannot be verified.
+When a fresh publication cannot be verified, enrolled routes serve the last
+verified bundle with a staleness notice, and refuse only when none was ever
+verified (see above). Unverified content is never served.
 `knowledgePublicationFailure` classifies a failure by the stage it escaped, and
 the prewarm warning logs that bounded `reason`, so a permanently failing
 publisher is distinguishable from a transient one:
@@ -440,8 +521,8 @@ When the original cause carries a system code, the warning also logs it as
 `TIMEOUT`). Only that allowlisted code shape is kept; messages, paths and
 addresses never are.
 
-Diagnose that reason before enabling Local Mac enrollment; an enrolled route
-blocks its turns while the publication fails.
+Diagnose a persistent reason promptly: while it lasts, every enrolled route
+serves an ageing bundle.
 
 ## Preparing conversions before chat sends
 
@@ -451,7 +532,8 @@ and prepares the pinned format conversion without creating a sandbox or a model
 turn. Warmup does not select knowledge for any future command. Each explicit
 command still runs the publisher freshness reconciliation and all source policy,
 runtime compatibility, ownership and delivery checks. Failed warmups are retried;
-a send never falls back to stale knowledge when reconciliation fails.
+a send falls back only to the last verified bundle, visibly marked stale, as
+described above.
 
 The MGMT adapter can reuse a matching conversion from private adapter state after
 checking its pinned clean release, configuration, exact source/builder identities,
