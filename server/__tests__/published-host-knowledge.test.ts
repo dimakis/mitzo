@@ -31,6 +31,33 @@ it('clears the prior view when preparing a later turn fails', async () => {
   expect(await readHostKnowledge(session)).toBeUndefined();
 });
 
+it('shows a retained stale bundle to the agent and in ReadKnowledge, and nothing when current', async () => {
+  const publication = hostKnowledgePublication(root, 'a', 'Accepted');
+  const now = Date.now();
+  const stale = {
+    status: 'stale' as const,
+    sourceCommit: publication.sourceCommit,
+    verifiedAt: now - 2 * 3_600_000,
+    failingSince: now - 45 * 60_000,
+    reason: 'builder_unavailable',
+  };
+  const reconcile = vi
+    .fn()
+    .mockResolvedValueOnce({ ...publication, freshness: stale })
+    .mockResolvedValueOnce({
+      ...publication,
+      freshness: { status: 'current', sourceCommit: publication.sourceCommit, verifiedAt: now },
+    });
+  disposals.push(installHostKnowledgeStore({ id: 'mgmt', reconcile }));
+  const session = {};
+  const view = await prepareHostKnowledge(session, false, new AbortController().signal);
+  expect(view?.context).toContain('Knowledge freshness: STALE');
+  expect(view?.context).toContain('reason: builder_unavailable');
+  expect(await readHostKnowledge(session)).toMatchObject({ freshness: stale });
+  const current = await prepareHostKnowledge(session, false, new AbortController().signal);
+  expect(current?.context).not.toContain('STALE');
+});
+
 it('does not deliver a selection after enrollment revocation or cancellation', async () => {
   const publication = hostKnowledgePublication(root, 'a', 'Accepted');
   let deliver!: (value: typeof publication) => void;

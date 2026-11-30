@@ -481,6 +481,7 @@ import { ExecutionAdmissionError } from '@mitzo/protocol/event-store';
 import { admitCloseout, type CloseoutAdmission } from './closeout-admission.js';
 import type { ProviderAttemptToken } from '@mitzo/protocol';
 import { getAccountUseStore } from './account-use-store.js';
+import { settleEndedOrdinarySdkTurn } from './restart-interruption.js';
 import { buildClientCapabilitiesPrompt } from '@mitzo/protocol';
 import { sessionLearningGuidance, parseSessionLearningPolicy } from '@mitzo/protocol';
 
@@ -2436,6 +2437,7 @@ async function _startChatInner(
 
   let newSdkSessionId: string | undefined;
   let unwatchSdkAgentMessages: (() => void) | undefined;
+  let liveOrdinarySdkOwner: OrdinaryLocalVertexCommandOwner | undefined;
   const stopSdkAgentMessageWatch = () => {
     unwatchSdkAgentMessages?.();
     unwatchSdkAgentMessages = undefined;
@@ -2815,7 +2817,6 @@ async function _startChatInner(
     }
 
     // Resolve SDK session UUID for resume — worktree IDs are not valid SDK session IDs
-    let liveOrdinarySdkOwner: OrdinaryLocalVertexCommandOwner | undefined;
     let sdkTurnAttribution: ClaudeTurnAttribution | undefined;
     let isCommandInputEcho:
       ReturnType<typeof createOrdinaryLocalVertexSdkQuery>['isCommandInputEcho'] | undefined;
@@ -4052,8 +4053,85 @@ async function _startChatInner(
     }
   } finally {
     stopSdkAgentMessageWatch();
+    if (liveOrdinarySdkOwner)
+      settleEndedOwnedSdkTurn(
+        liveOrdinarySdkOwner,
+        session,
+        clientId,
+        abortController,
+        _connRegistry,
+      );
     const current = registry.get(clientId);
     if (!current || current === session) _onSessionChange?.(clientId, 'end', session.sessionId);
+  }
+}
+
+/** An owned Claude SDK query has ended. A turn it left unsettled (no matched
+ * result, Stop or escalation) is settled now, while the server runs, with the
+ * restart settlement: TERMINAL/interrupted, the command settled from durable
+ * evidence and unconfirmed tool calls listed. Nothing is resent; the next
+ * explicit message resumes through a fresh runtime. A settlement failure is
+ * reported (log and live notice) rather than leaving the chat silently blocked;
+ * startup recovery settles it after the next restart. */
+function settleEndedOwnedSdkTurn(
+  owner: OrdinaryLocalVertexCommandOwner,
+  session: Pick<ManagedSession, 'transport' | 'observers'>,
+  clientId: string,
+  abortController: AbortController,
+  connRegistry: ConnectionRegistry | null,
+): void {
+  const ended = owner.runtimeEnded();
+  if (!ended) return;
+  // Release the ended native query before recording its outcome.
+  if (!abortController.signal.aborted)
+    abortController.abort(new SessionRuntimeError('runtime_unavailable'));
+  const deliver = (event: Record<string, unknown>) => {
+    try {
+      // Watchers and any successor driver receive it through the session path;
+      // otherwise the ended driver's own stream still shows it.
+      if (
+        registry.findBySessionId(ended.sessionId) ||
+        connRegistry?.hasOpenWatchers(ended.sessionId)
+      )
+        deliverRetainedSessionEvent(event, clientId, registry, connRegistry ?? undefined);
+      else
+        for (const transport of new Set([session.transport, ...session.observers]))
+          if (transport.isOpen()) transport.send(event);
+    } catch (err) {
+      log.warn('Interrupted SDK turn notice live delivery failed', {
+        err,
+        code: 'ordinary_sdk_interruption_delivery_failed',
+        stage: 'runtime_end_settlement',
+        sessionId: ended.sessionId,
+        commandId: ended.commandId,
+      });
+    }
+  };
+  try {
+    for (const notice of settleEndedOrdinarySdkTurn(eventStore, ended))
+      deliver({
+        ...notice.payload,
+        seq: notice.seq,
+        prevSessionSeq: eventStore.getSessionPredecessorSeq(ended.sessionId, notice.seq),
+      });
+  } catch (err) {
+    const failure = new SessionRuntimeError('recovery_unavailable', { cause: err });
+    log.error('Interrupted SDK turn could not be settled', {
+      code: 'ordinary_sdk_interruption_settlement_failed',
+      stage: 'runtime_end_settlement',
+      sessionId: ended.sessionId,
+      commandId: ended.commandId,
+      executionId: ended.execution?.executionId,
+      ...failure.telemetry(),
+      ...runtimeFailureDiagnostics(err),
+    });
+    deliver({
+      v: 2,
+      type: 'error',
+      sessionId: ended.sessionId,
+      error: `The agent stopped unexpectedly and Mitzo could not record the outcome of this turn. Its history is retained; restarting Mitzo settles it. Reference: ${failure.diagnosticId}`,
+      runtimeFailure: failure.telemetry(),
+    });
   }
 }
 
