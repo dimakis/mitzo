@@ -1141,7 +1141,7 @@ it.each([0, 60_000, 119_000])(
               complete = resolve;
             })
           : Promise.resolve(
-              path === '/api/sessions/owned-session/messages?transcript=1'
+              String(path).startsWith('/api/sessions/owned-session/messages?transcript=1&')
                 ? new Response(JSON.stringify({ messages: [output], current: null, cursor: 5 }))
                 : new Response('[]'),
             ),
@@ -1242,7 +1242,7 @@ it('recovers the reply and submitted input in the open chat after losing the HTT
         }),
         { status: 202 },
       );
-    if (path === '/api/sessions/owned-session/messages?transcript=1')
+    if (String(path).startsWith('/api/sessions/owned-session/messages?transcript=1&'))
       return new Response(JSON.stringify({ messages: [output], current: null, cursor: 8 }));
     return new Response('[]');
   });
@@ -1291,7 +1291,7 @@ it('does not import late receipt-driven history into a newer conversation draft'
   channel.id = 'live-sse';
   let restore!: (response: Response) => void;
   fetch.mockImplementation((path) =>
-    path === '/api/sessions/owned-session/messages?transcript=1'
+    String(path).startsWith('/api/sessions/owned-session/messages?transcript=1&')
       ? new Promise<Response>((resolve) => {
           restore = resolve;
         })
@@ -1403,7 +1403,7 @@ it.each(['session_id', 'user_message'])(
             complete = resolve;
           })
         : Promise.resolve(
-            path === '/api/sessions/actual-local/messages?transcript=1'
+            String(path).startsWith('/api/sessions/actual-local/messages?transcript=1&')
               ? new Response(JSON.stringify({ messages: [output], current: null, cursor: 7 }))
               : new Response('[]'),
           ),
@@ -1523,7 +1523,7 @@ it.each(['session_id', 'user_message'])(
             complete = resolve;
           })
         : Promise.resolve(
-            path === '/api/sessions/retained-local/messages?transcript=1'
+            String(path).startsWith('/api/sessions/retained-local/messages?transcript=1&')
               ? new Response(JSON.stringify({ messages: [], current: null, cursor: 0 }))
               : new Response('[]'),
           ),
@@ -2255,8 +2255,8 @@ it.each(['older', 'current'] as const)(
       expect(channel.acknowledgeSnapshot).toHaveBeenCalledWith(sessionId, seq, 'stable-replay'),
     );
     expect(
-      fetch.mock.calls.some(
-        ([url]) => url === `/api/sessions/${sessionId}/messages?throughSeq=${seq}`,
+      fetch.mock.calls.some(([url]) =>
+        String(url).startsWith(`/api/sessions/${sessionId}/messages?throughSeq=${seq}&`),
       ),
     ).toBe(true);
     const transcript = store.getState().messages.messages;

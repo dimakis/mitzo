@@ -61,7 +61,7 @@ async function fixture(hasTool: boolean) {
     url.includes('/messages')
       ? Response.json(
           new URL(url, 'http://offline.test').searchParams.has('throughSeq')
-            ? reader.getReconnectTranscript(
+            ? await reader.getReconnectTranscript(
                 sessionId,
                 Number(new URL(url, 'http://offline.test').searchParams.get('throughSeq')),
               )
@@ -125,10 +125,10 @@ it('returns only receipts inside the selected immutable reconnect prefix', async
   const { sessionId, append, events, reader } = await fixture(false);
   const before = events.getSessionEvents(sessionId).at(-1)!.seq;
   append('message_retracted', { sessionId, messageId: 'old' });
-  const earlier = reader.getReconnectTranscript(sessionId, before);
+  const earlier = await reader.getReconnectTranscript(sessionId, before);
   expect(JSON.stringify(earlier)).toContain('OLD_OUTPUT');
   expect(earlier).not.toHaveProperty('retractions');
-  const current = reader.getReconnectTranscript(
+  const current = await reader.getReconnectTranscript(
     sessionId,
     events.getSessionEvents(sessionId).at(-1)!.seq,
   );
