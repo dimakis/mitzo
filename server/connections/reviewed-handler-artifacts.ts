@@ -3997,7 +3997,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../codex-borrowed-search.ts': '9614d2109b5ee0d65d641ca6e743d3c22a3cd8d70c48178d1a0bdfefcbcf35e1',
   '../codex-chat-session.ts': 'b5f48c97f7e2620f338b2fdb6463131a824a951e934a359a23e83a321e82e7af',
   '../codex-conversation-store.ts':
-    '640aa060c1e44e436983c799abe491d7d2475b2dea3196d855434de98ba2adef',
+    'c593c68462fbdb9d5f4d0844af6d91da296a39e892a654ed9f4c37d868afdf0d',
   '../codex-conversation.ts': '60b362e357e04a980a475d7b0244e92e78401947b19d437ccceb63846418957c',
   '../codex-diagnostic-release.ts':
     '7faf950fb245060aaa22ae552480eaaee2bd80641dbf4ad738a9773a55b64c39',
@@ -4416,7 +4416,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../openshell-operator-transport.ts':
     '35d10b780021b5e29ec24c3834864978ddf4a17dbe807c07aa7327a7511a6939',
   '../openshell-runtime-migration-adapter.ts':
-    '80de415c99219bfa5f4b371ef3ab6b247f22211610418bce69e2980dae58e431',
+    'ce16aa0031c9298fa57162143cc06b859907d217af0fac891d9008bce7752dee',
   '../openshell-runtime-policy.ts':
     '9733d55cd1cb15dcf68dd844fd85861bf4fece6f3d46e1926ec9c416dd59d7f2',
   '../openshell-runtime.ts': '3d361779eae1fd5dc34e26d43b60e156cf11d63e5e7e078f4bf3f5c2f8544311',

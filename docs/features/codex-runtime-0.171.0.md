@@ -135,24 +135,22 @@ declaration:
 **Prerequisite: profile-path retained conversations.** Non-owned OpenShell
 conversations do not keep their retained sandbox across an image change. On
 resume, `prepareRetainedRuntimeMigration` migrates the sandbox to the lock's
-`runtime.digest`. With today's code, restaging the lock would make two groups
+`runtime.digest`. Restaging the lock would previously have made two groups
 unresumable:
 
-- sandboxes on the current image (`sha256:3339…`), because the reviewed
-  migration source list in `openshell-runtime-migration-adapter.ts` only
-  contains `sha256:b89016…`;
+- sandboxes on the current image (`sha256:3339…`), which was not a reviewed
+  migration source;
 - conversations whose committed migration targeted `sha256:3339…`, because a
-  changed target throws `Retained migration target changed` before the
-  committed path is reached.
+  changed target threw `Retained migration target changed` before the
+  committed path was reached.
 
-Before the restaged lock lands, a separate reviewed change must admit the
-current digest as a migration source and let a committed migration start a new
-generation toward the new target, retaining the original checkpoint history.
-Otherwise these conversations become unresumable. That change is not part of
-this source update.
+`reviewedRetainedMigrationSourceImages` now admits `sha256:3339…`, and a
+committed migration chains a new generation toward the new target while keeping
+its predecessor as immutable history (see
+[retained runtime migration](../operations/retained-runtime-migration.md)). An
+uncommitted migration still keeps its original target.
 
-Operator steps, from clean Mitzo and MGMT checkouts at current `origin/main`,
-after that prerequisite has landed:
+Operator steps, from clean Mitzo and MGMT checkouts at current `origin/main`:
 
 1. `scripts/stage-openshell-release.sh MGMT_REPO SEED_OUTPUT` and confirm it
    prints `RUNTIME_CODEX_VERSION=0.171.0`.
