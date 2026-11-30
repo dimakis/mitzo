@@ -193,12 +193,18 @@ export class OrdinaryLocalVertexCommandOwner {
   /** The SDK query ended without settling its active turn: the CLI exited or
    * crashed, this owner aborted after an identity, authority or store failure,
    * or the query loop stopped early. Retire this owner (it never dispatches
-   * again) and return the exact command, and its execution if one began, so
-   * the caller settles it from durable evidence. Undefined when no command
-   * was in flight: a matched result, Stop or escalation already settled it. */
-  runtimeEnded(): { sessionId: string; commandId: string; execution?: ExecutionToken } | undefined {
+   * again) and return the exact command, its execution if one began and
+   * whether its input was released to the CLI, so the caller settles it.
+   * Undefined when no command was in flight: a matched result, Stop or
+   * escalation already settled it. */
+  runtimeEnded():
+    | { sessionId: string; commandId: string; execution?: ExecutionToken; inputYielded: boolean }
+    | undefined {
     const active = this.#active;
     const commandId = active?.commandId ?? this.#dispatchingCommandId;
+    // The final input fence runs before the prompt is yielded to the CLI, so
+    // an input that never passed it is proven undelivered.
+    const inputYielded = !!active && (this.#inputYielded || !!this.#inputUuid);
     this.#failed = true;
     this.#paused = true;
     this.#active = undefined;
@@ -216,6 +222,7 @@ export class OrdinaryLocalVertexCommandOwner {
     return {
       sessionId: this.owners.sessionId,
       commandId,
+      inputYielded,
       ...(active ? { execution: active.execution } : {}),
     };
   }

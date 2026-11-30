@@ -633,7 +633,7 @@ export class ExecutionLedger<Row extends ExecutionSessionRow> {
    * execution generation was already terminal or is no longer current. */
   interruptExecution(
     token: ExecutionToken,
-    reason: Extract<ExecutionTerminalReason, 'server_restart' | 'interrupted'>,
+    reason: Extract<ExecutionTerminalReason, 'server_restart' | 'interrupted' | 'abandoned'>,
   ): boolean {
     return this.db!.transaction(() => {
       const current = this.stmts.getSession.get(token.sessionId) as Row | undefined;

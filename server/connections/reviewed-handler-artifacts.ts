@@ -57,7 +57,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '6d036d15be2e409f2e5addc207cab41304303b8e3dea5fba4d64f26347529356',
   '../__tests__/claude-restart-interrupted-turn.test.ts':
     'be6e5d026b6ca640bcfee40fc0c292edf3921e69e1e0df3a9d1878e943129cbe',
-  '../restart-interruption.ts': '57e38916b146b24a735c47bcfa7fc55c88b5e47dfa33a3cc09ef75b6c2fd9980',
+  '../restart-interruption.ts': '26068444e449841faf1b6641aaf9cd01d71bba87d537bdba0e5d4e9338a86c88',
   '../../frontend/src/lib/conversation-agent-roster.ts':
     '85470d951160a1d802084784e2aa759d74bc9ec959f0f0747efc3d509d762a77',
   '../../frontend/src/lib/conversation-agents-panel.ts':
@@ -1702,9 +1702,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/deployment-store.ts':
     '06980f353fa11edc16a5e8f75fb8de4b4679853b979d71a1e3d819f76007e04a',
   '../../packages/protocol/src/event-store.ts':
-    '78ed092dd04d0751c8b215c2b8dd77d6e39e4589ac73a84a902adcce3bf0b8e4',
+    '3a01aa091b290c876f892443162af6602c914a995404ad6d048c937e2a3280c4',
   '../../packages/protocol/src/execution-ledger.ts':
-    '0675be64518145148753305f3db951c73948070dcbe1ffbf3cbcea687b1d33a9',
+    'e32bc54553bb702c739e1896d9d6eb7b7f5dafbec64ebcbf7cd3935662e00187',
   '../../packages/protocol/src/index.ts':
     '1befea4a637cdedc11607608258e411b4e275790ec5f47bde618c09c1fa8b9f0',
   '../../packages/protocol/src/local-codex-first-command.ts':
@@ -2111,7 +2111,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/integration/native-subagent-visibility.test.tsx':
     '75cf48bc38aa942998df4e0ae0a409cf991a205c8bc7c7d60d8d9df5bbde6bdd',
   '../../tests/integration/ordinary-local-vertex-chat.test.ts':
-    '33cf77a5a30ffe7f1b338330ecfab282594bc943df4934fcd3a6bfa7a01033da',
+    '78bf8794611c9f8895a9a68d61d9bcd86d9d81ad0285a3517158f517b13169f5',
   '../../tests/integration/prepared-repository/composer-delivery.test.tsx':
     '6131e244eeb63a813e90f11e81ccc542eefbd66ae3f25df6472ca4218b252c35',
   '../../tests/integration/symposium-application-review-recovery.test.tsx':
@@ -4459,7 +4459,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../ordinary-local-vertex-capabilities.ts':
     'b52640a77edea3e89f3e131a8b60d70dd2d037749b91c0622bc6405d05e8ce82',
   '../ordinary-local-vertex-command-owner.ts':
-    '381932d3062b2409dc99b5fa5049cc8dd3d0d5821629ea6f315eea8d59635783',
+    '221fca6808b8a19b67fb9f018513e69146fd7cdd6936b640a7ff29783a041860',
   '../ordinary-local-vertex-custody.ts':
     '7f1ce782be5190881004a63aacf58d8df69acb0fe46d9bfe952c436cf6c2aed9',
   '../ordinary-local-vertex-entry.ts':

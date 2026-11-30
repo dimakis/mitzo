@@ -3052,6 +3052,48 @@ export class EventStore {
     }).immediate();
   }
 
+  /** A Claude SDK command whose execution began but whose input its owner
+   * proved was never yielded to the CLI before the runtime ended (for example,
+   * an input refused before release). It is cancelled positively, as a
+   * pre-input Stop is: the execution becomes TERMINAL/abandoned, the receipt
+   * is consumed and the send is marked cancelled before dispatch, so Retry
+   * and the next message are admitted. A not_delivered notice is written
+   * unless a retained failure already reported this command. Returns false
+   * when this exact execution was already terminal. */
+  cancelUndispatchedOrdinarySdkCommand(
+    token: ExecutionToken,
+    commandId: string,
+    cause: OrdinarySdkInterruptionCause,
+  ): boolean {
+    return this.db!.transaction(() => {
+      const command = this.getSendCommand(commandId);
+      if (
+        command?.sessionId !== token.sessionId ||
+        this.getExecutionCommandId(token) !== commandId ||
+        this.getOrdinarySdkTurnEvents(token.sessionId, commandId).length !== 0 ||
+        !this.interruptExecution(token, 'abandoned')
+      )
+        return false;
+      if (this.getOrdinaryLocalVertexCommandAdmission(commandId)?.state !== 'consumed')
+        this.completeOrdinaryLocalVertexCommand(commandId);
+      if (!command.error) this.failSendCommand(commandId, 'Cancelled before SDK dispatch');
+      if (
+        !this.db!.prepare(
+          `SELECT 1 FROM events WHERE session_id=? AND type='error'
+           AND json_extract(payload,'$.clientMsgId')=?
+           AND json_extract(payload,'$.retainedCommandFailure')=1 LIMIT 1`,
+        ).get(token.sessionId, commandId)
+      )
+        this.appendInterruptedSdkCommandNotice(
+          token.sessionId,
+          commandId,
+          'not_delivered',
+          INTERRUPTED_SDK_COMMAND_ERRORS[cause].not_delivered!,
+        );
+      return true;
+    }).immediate();
+  }
+
   /** Positive evidence that interruption settlement proved this SDK input
    * never reached the CLI: no execution began, the receipt was consumed by that
    * settlement, and its durable not_delivered notice is retained. */
@@ -4451,7 +4493,10 @@ export class EventStore {
 
   /** End one execution whose owner stopped without its terminal outcome; see
    * ExecutionLedger.interruptExecution. */
-  interruptExecution(token: ExecutionToken, reason: 'server_restart' | 'interrupted'): boolean {
+  interruptExecution(
+    token: ExecutionToken,
+    reason: 'server_restart' | 'interrupted' | 'abandoned',
+  ): boolean {
     return this.executionLedger.interruptExecution(token, reason);
   }
 
