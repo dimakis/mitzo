@@ -29,10 +29,12 @@ import { cachedKnowledgeConversion } from '../knowledge-adapter-cache.js';
 import {
   KnowledgeAdapterError,
   knowledgeAdapterDiagnostic,
+  knowledgePrewarmDiagnostic,
   knowledgeStoreFromEnvironment,
   mgmtKnowledgeAdapter,
 } from '../knowledge-store-config.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
+import { KnowledgePublicationUnavailableError } from '../knowledge-publication-bridge.js';
 const roots: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -476,4 +478,34 @@ print(json.dumps(output))
   await expect(adapter({ revision }, AbortSignal.timeout(5000))).rejects.toThrow(
     'clean pinned detached release',
   );
+});
+
+it('reports publication classification and adapter fields together in one prewarm diagnostic', () => {
+  const adapterFailure = new SessionRuntimeError('knowledge_unavailable', {
+    cause: new KnowledgeAdapterError('conversion_failed', { stage: 'publisher', exitStatus: 2 }),
+  });
+  expect(knowledgePrewarmDiagnostic(adapterFailure)).toEqual({
+    reason: 'adapter_failed',
+    adapterReason: 'conversion_failed',
+    adapterStage: 'publisher',
+    adapterExitStatus: 2,
+  });
+  expect(
+    knowledgePrewarmDiagnostic(
+      new SessionRuntimeError('knowledge_unavailable', {
+        cause: new KnowledgeAdapterError('builder_unavailable'),
+      }),
+    ),
+  ).toEqual({ reason: 'adapter_failed', adapterReason: 'builder_unavailable' });
+  // Transport failures carry no adapter fields.
+  expect(
+    knowledgePrewarmDiagnostic(new KnowledgePublicationUnavailableError('publisher_status', 503)),
+  ).toEqual({ reason: 'publisher_status', status: 503 });
+  // The diagnostic never overrides the log line's own stage/code or leaks messages.
+  for (const error of [adapterFailure, new Error('/private/var/mitzo secret-token')]) {
+    const fields = knowledgePrewarmDiagnostic(error);
+    expect(Object.keys(fields)).not.toContain('stage');
+    expect(Object.keys(fields)).not.toContain('code');
+    expect(JSON.stringify(fields)).not.toMatch(/private|secret|token/);
+  }
 });

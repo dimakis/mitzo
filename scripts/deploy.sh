@@ -74,6 +74,18 @@ for _ in {1..50}; do
 done
 launchctl bootstrap "gui/$(id -u)" "$PODMAN_PLIST_DEST"
 
+# Install the host dependency-store job: it seeds reviewed origin main and
+# prunes the store on a schedule, so task setup can clone verified dependencies.
+mkdir -p logs
+DEPENDENCY_STORE_PLIST_DEST="$HOME/Library/LaunchAgents/com.mitzo.dependency-store.plist"
+sed "s|__MITZO_HOME__|${MITZO_HOME}|g" infra/com.mitzo.dependency-store.plist > "$DEPENDENCY_STORE_PLIST_DEST"
+launchctl bootout "gui/$(id -u)/com.mitzo.dependency-store" 2>/dev/null || true
+for _ in {1..50}; do
+  if ! launchctl print "gui/$(id -u)/com.mitzo.dependency-store" >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+launchctl bootstrap "gui/$(id -u)" "$DEPENDENCY_STORE_PLIST_DEST"
+
 echo "Ensuring observability stack is running..."
 ./scripts/ensure-observability.sh
 
