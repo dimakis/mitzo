@@ -4401,6 +4401,8 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '77f66ceaffb019038fe06479459505dbb37480b7791c596c8e869bef14c2b456',
   '../openshell-codex-custody.ts':
     '7e08950de4b9e31af2aaa87e5bb8eb14a11322e893a4adc363e6c507fe6b323a',
+  '../openshell-codex-version.ts':
+    'a6539581ef1b71cfc8c9a66a7cd9e2d193097a785eacf21f7ccade5e75e17ce6',
   '../openshell-key-api-protocol.ts':
     '3ebca322e76e76771aaffbccabeda9ea1bb2945d672d9f9879d2665b584ca423',
   '../openshell-key-api.ts': '52f4350b353cbf4a7ce7b96c49dae139567958f24b96c34d753b5ea4b7a448d7',

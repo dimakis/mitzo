@@ -307,8 +307,8 @@ it.each(['binary', 'policy', 'stack', 'namespace', 'image'])(
     if (kind === 'stack')
       writeFileSync(f.stack, JSON.stringify({ policy: { sha256: 'b'.repeat(64) } }));
     if (kind === 'namespace') source += 'OPENSHELL_WORKSPACE="another-namespace"\n';
-    // A rebuilt image is a new runtime binary: it needs a fresh operator
-    // declaration, never a deployment-time renewal.
+    // A rebuilt image is adopted only through the candidate's accepted stack
+    // lock (see the adoption tests below); an image selected without one fails.
     if (kind === 'image') source += 'MITZO_OPENSHELL_IMAGE="rebuilt-image"\n';
     writeFileSync(join(f.candidate, '.env'), source, { mode: 0o600 });
     expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
@@ -326,13 +326,18 @@ function adoptImage(
     commit?: boolean;
     dirtyAfterCommit?: boolean;
     outsideCandidate?: boolean;
+    /** Extra top-level lock fields, outside what image staging rewrites. */
+    lockExtra?: Record<string, unknown>;
+    runtimeExtra?: Record<string, unknown>;
   } = {},
 ) {
   const lockPath = join(f.candidate, 'infra/openshell/production-stack.lock.json');
   mkdirSync(join(f.candidate, 'infra/openshell'), { recursive: true });
   const lock = {
+    ...options.lockExtra,
     policy: { sha256: createHash('sha256').update(readFileSync(f.policy)).digest('hex') },
     runtime: {
+      ...options.runtimeExtra,
       image: options.lockImage ?? 'rebuilt-image',
       ...('codexVersion' in options
         ? options.codexVersion === undefined
@@ -376,7 +381,14 @@ it('adopts a rebuilt image pinned by the accepted stack lock and keeps the targe
     ...f.declaration,
     config: shell.openShellRuntimeConfig(f.env)!,
   });
-  const source = adoptImage(f);
+  // Fields image staging rewrites may change together with the image.
+  const source = adoptImage(f, {
+    runtimeExtra: {
+      digest: `sha256:${'c'.repeat(64)}`,
+      mitzoSourceCommit: 'd'.repeat(40),
+      knowledgeRecipeSha256: 'e'.repeat(64),
+    },
+  });
   const result = prepareRuntimeDeclarations(f.candidate, source, runtime);
   expect(result).toEqual({ changed: true, targets: [original] });
   const renewed = parse(readPrivateEnvironment(join(f.candidate, '.env')));
@@ -400,6 +412,8 @@ it.each([
   ['an unaccepted lock', { commit: false }],
   ['a lock edited after acceptance', { dirtyAfterCommit: true }],
   ['a lock outside the candidate checkout', { outsideCandidate: true }],
+  ['a lock that also changes the supervisor', { lockExtra: { supervisor: { image: 'other' } } }],
+  ['a lock that also changes the base image', { runtimeExtra: { baseImage: 'other-base' } }],
 ] as const)('refuses image adoption from %s', (_, options) => {
   const f = fixture();
   const source = adoptImage(f, options);

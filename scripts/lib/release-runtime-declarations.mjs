@@ -91,9 +91,12 @@ export function checkRuntimeDeclarations(env, runtime) {
 
 /** Deployment-only renewal of existing operator declarations. Never adopts new
  * host binaries, accounts, host identity or continuity contracts. The one
- * exception is an OpenShell runtime image pinned by the candidate's accepted
- * stack lock; the deployment preflight then verifies that image's digest and
- * Codex version before activation. The caller must qualify accepted sources
+ * exception is a restaged OpenShell runtime image pinned by the candidate's
+ * accepted stack lock, which may differ from the prior lock only in the fields
+ * image staging rewrites (image and digest, source commits, knowledge
+ * attestation, codexVersion and policy sha256). The deployment preflight then
+ * verifies that image's digest and Codex version before activation. Any other
+ * stack change is refused. The caller must qualify accepted sources
  * and build the exact candidate before invoking this.
  */
 export function prepareRuntimeDeclarations(root, source, runtime) {
@@ -182,7 +185,7 @@ export function prepareRuntimeDeclarations(root, source, runtime) {
         priorConfig.image !== config.image ||
         !isDeepStrictEqual(priorConfig.seedStackManifest, config.seedStackManifest)
       )
-        assertAcceptedOpenShellImageAdoption(root, env, config, currentVersion);
+        assertAcceptedOpenShellImageAdoption(root, env, config, priorConfig, currentVersion);
       // Only an explicitly reviewed (accepted, current) Codex pin pair may
       // migrate; every other check above still applies to that renewal.
       assert(

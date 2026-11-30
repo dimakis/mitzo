@@ -114,9 +114,11 @@ declaration:
   including that release's image and lock. A changed image or lock is adopted
   only when the candidate selects its own lock file, that file equals the Git
   blob of an accepted main commit, the lock pins the configured image and its
-  `codexVersion` equals the candidate's pin. The target identity and every
-  other renewal check are unchanged; the renewed declaration attests the new
-  image.
+  `codexVersion` equals the candidate's pin. The lock may differ from the prior
+  release's lock only in fields image staging rewrites (image and digest,
+  source commits, knowledge attestation, `codexVersion` and policy `sha256`);
+  any other stack change is still refused. The target identity and every other
+  renewal check are unchanged; the renewed declaration attests the new image.
 - **Preflight** (`scripts/verify-openshell-production.mjs`) runs the pinned
   image under Podman. When the lock declares `codexVersion`, it must equal the
   pin and the image must report exactly that version. A lock staged before this
@@ -125,11 +127,32 @@ declaration:
 - **Sandbox connection**: the server reads the Codex version from the
   app-server `initialize` response and admits only the pin or a reviewed
   earlier version, closing the connection with
-  `codex_runtime_version_unsupported` otherwise. Sandboxes retained from the
-  0.160.0 image stay continuable until lifecycle cleanup removes them (Dimitri's
-  choice, 30 November 2026); new sandboxes come from the verified 0.171.0 image.
+  `codex_runtime_version_unsupported` otherwise. Owned (ordinary) OpenShell
+  sandboxes retained from the 0.160.0 image stay continuable until lifecycle
+  cleanup removes them (Dimitri's choice, 30 November 2026); new sandboxes come
+  from the verified 0.171.0 image.
 
-Operator steps, from clean Mitzo and MGMT checkouts at current `origin/main`:
+**Prerequisite: profile-path retained conversations.** Non-owned OpenShell
+conversations do not keep their retained sandbox across an image change. On
+resume, `prepareRetainedRuntimeMigration` migrates the sandbox to the lock's
+`runtime.digest`. With today's code, restaging the lock would make two groups
+unresumable:
+
+- sandboxes on the current image (`sha256:3339…`), because the reviewed
+  migration source list in `openshell-runtime-migration-adapter.ts` only
+  contains `sha256:b89016…`;
+- conversations whose committed migration targeted `sha256:3339…`, because a
+  changed target throws `Retained migration target changed` before the
+  committed path is reached.
+
+Before the restaged lock lands, a separate reviewed change must admit the
+current digest as a migration source and let a committed migration start a new
+generation toward the new target, retaining the original checkpoint history.
+Otherwise these conversations become unresumable. That change is not part of
+this source update.
+
+Operator steps, from clean Mitzo and MGMT checkouts at current `origin/main`,
+after that prerequisite has landed:
 
 1. `scripts/stage-openshell-release.sh MGMT_REPO SEED_OUTPUT` and confirm it
    prints `RUNTIME_CODEX_VERSION=0.171.0`.
