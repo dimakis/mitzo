@@ -55,12 +55,12 @@ export function observeOperationSync<T>(
 
 export async function observeOperationAsync<T>(
   name: string,
-  work: () => Promise<T>,
+  work: (observation: ReturnType<typeof beginOperationObservation>) => Promise<T>,
   attributes: Attributes = {},
 ): Promise<T> {
   const observation = beginOperationObservation(name, attributes);
   try {
-    const result = await observation.run(work);
+    const result = await observation.run(() => work(observation));
     observation.end();
     return result;
   } catch (error) {
