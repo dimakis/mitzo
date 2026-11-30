@@ -1943,7 +1943,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/__tests__/reauthorize-host-codex-login.test.ts':
     '777976c0b8f2a1283af2695aca3ebc615710cd37d09466051180bd2c8399d73e',
   '../../scripts/__tests__/release-runtime-declarations.test.ts':
-    '108920e883ad651310f2225f6beb87634c2777d85e232ffc755e58a2bda74666',
+    '1168984e69258ccacef3846fd70c5a3c344a8763fdcec37ac5ec6059cde62d39',
   '../../scripts/__tests__/reviewed-handler-artifacts-fix.test.ts':
     '1b0aea44622e5362152ad4b85b16fda9315cb9e7460ebf4caabc3d8ed0335c09',
   '../../scripts/lib/reviewed-handler-artifacts-fix.mjs':

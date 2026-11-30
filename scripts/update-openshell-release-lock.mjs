@@ -4,40 +4,13 @@ import { resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 import { validateRuntimeMarkerEnvironment } from './verify-openshell-production.mjs';
+import { knowledgeRuntimeFields } from './lib/openshell-stack-lock-fields.mjs';
 
 const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 function invariant(condition, message) {
   if (!condition) throw new Error(message);
 }
-
-const knowledgeRuntimeFields = Object.freeze([
-  'knowledgeSchemaVersion',
-  'knowledgeCompilerCommit',
-  'knowledgeCompilerSha256',
-  'knowledgeRecipeSha256',
-  'dependencyProjectionSha256',
-  'jiraRuntimeInputsSha256',
-  'runtimeInputsSha256',
-  'targetPlatform',
-  'targetMarkerEnvironmentB64',
-]);
-
-/** Every stack-lock field updateReleasePins may rewrite when an image is
- * restaged. Deployment adopts a changed lock only when all other fields equal
- * the prior release's lock. */
-export const restagedLockFields = Object.freeze({
-  runtime: Object.freeze([
-    'image',
-    'digest',
-    'mitzoSourceCommit',
-    'mgmtSourceCommit',
-    'codexVersion',
-    'seedPayloadSha256',
-    ...knowledgeRuntimeFields,
-  ]),
-  policy: Object.freeze(['sha256']),
-});
 
 export function updateReleasePins({
   manifest,

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import process from 'node:process';
-import { restagedLockFields } from '../update-openshell-release-lock.mjs';
+import { restagedLockFields } from './openshell-stack-lock-fields.mjs';
 
 /** Read data from accepted Git blobs, never import or execute a previous release.
  * The private selector identifies its declaring release; its receipt identifies
