@@ -63,8 +63,11 @@ export async function createJoinedRepositoryEffects(root: string, accountId: str
       throw Error('Unexpected remote GitHub operation');
     }
     if (command !== 'git') throw Error('Only actual local Git operations are allowed');
+    // The shared host mirror fetches the canonical URL explicitly; nothing else
+    // may reach GitHub.
+    const fetching = args.includes('fetch');
     const actual = args.map((arg) => {
-      if (args[0] === 'clone' && arg === 'https://github.com/example/acceptance.git') {
+      if (fetching && arg === 'https://github.com/example/acceptance.git') {
         externalCalls.push({
           command: 'remote-source-copy',
           args: ['example/acceptance', baseOid],

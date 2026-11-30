@@ -68,7 +68,9 @@ async function fixture() {
       root: mirrors,
     });
   const fetches = () =>
-    run.mock.calls.filter(([, args]) => args.includes('fetch') && args.includes('origin')).length;
+    run.mock.calls.filter(
+      ([, args]) => args.includes('fetch') && args.includes('https://github.com/example/repo.git'),
+    ).length;
   return { root, work, remote, run, mirrors, workspaces, push, signal, attach, fetches };
 }
 

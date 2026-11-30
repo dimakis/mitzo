@@ -169,8 +169,10 @@ async function withMirrorLock<T>(
   }
 }
 
+// No configured remote: every fetch names the canonical GitHub URL and refspec
+// explicitly, so the command line shows exactly what is transferred.
+const MIRROR_REFSPEC = '+refs/heads/*:refs/remotes/origin/*';
 const mirrorConfig: ReadonlyArray<readonly [string, string]> = [
-  ['remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*'],
   // Keep every fetch as a pack so checkouts can share it copy-on-write.
   ['fetch.unpackLimit', '1'],
   ['transfer.unpackLimit', '1'],
@@ -191,11 +193,7 @@ async function createMirror(
   const pending = `${mirror}.init-${randomUUID()}`;
   try {
     await run('git', ['init', '--quiet', '--bare', '--template=', pending], signal);
-    await run(
-      'git',
-      [`--git-dir=${pending}`, 'config', 'remote.origin.url', remoteUrl(repository)],
-      signal,
-    );
+    await run('git', [`--git-dir=${pending}`, 'config', 'mitzo.repository', repository], signal);
     for (const [key, value] of mirrorConfig)
       await run('git', [`--git-dir=${pending}`, 'config', key, value], signal);
     await rename(pending, mirror);
@@ -216,25 +214,38 @@ async function assertMirror(
   for (const name of ['commondir', 'objects/info/alternates', 'shallow'])
     if (await exists(join(mirror, name)))
       throw new GitMirrorError('mirror_invalid', 'Repository mirror has external objects');
-  const { stdout } = await run(
-    'git',
-    [`--git-dir=${mirror}`, 'config', '--get', 'remote.origin.url'],
-    signal,
-  );
-  if (stdout.trim() !== remoteUrl(repository))
-    throw new GitMirrorError('mirror_invalid', 'Repository mirror points at another remote');
+  let recorded = '';
+  try {
+    recorded = (
+      await run('git', [`--git-dir=${mirror}`, 'config', '--get', 'mitzo.repository'], signal)
+    ).stdout.trim();
+  } catch {
+    signal.throwIfAborted();
+  }
+  if (recorded !== repository)
+    throw new GitMirrorError('mirror_invalid', 'Repository mirror belongs to another repository');
 }
 
+/** Fetch all branches, or one commit by ID, from the repository's GitHub URL. */
 async function fetchMirror(
+  repository: string,
   mirror: string,
   run: GitMirrorCommand,
   signal: AbortSignal,
-  extra: readonly string[] = [],
+  commit?: string,
 ) {
   try {
     await run(
       'git',
-      [`--git-dir=${mirror}`, 'fetch', '--quiet', '--prune', '--no-tags', 'origin', ...extra],
+      [
+        `--git-dir=${mirror}`,
+        'fetch',
+        '--quiet',
+        '--no-tags',
+        ...(commit
+          ? [remoteUrl(repository), commit]
+          : ['--prune', remoteUrl(repository), MIRROR_REFSPEC]),
+      ],
       signal,
     );
   } catch (cause) {
@@ -280,11 +291,11 @@ async function withFreshMirror<T>(
       log.info('created repository mirror', { repository, mirror });
     }
     await assertMirror(repository, mirror, run, signal);
-    await fetchMirror(mirror, run, signal);
+    await fetchMirror(repository, mirror, run, signal);
     let oid: string;
     if (isCommit) {
       if (!(await hasCommit(mirror, target.ref, run, signal)))
-        await fetchMirror(mirror, run, signal, [target.ref]).catch((cause: unknown) => {
+        await fetchMirror(repository, mirror, run, signal, target.ref).catch((cause: unknown) => {
           throw new GitMirrorError('ref_not_found', 'Commit is not available from GitHub', {
             cause,
           });
