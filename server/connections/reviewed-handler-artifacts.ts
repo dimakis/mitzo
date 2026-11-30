@@ -2435,7 +2435,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/integration/telos-s9/worker-first-completion/vitest.config.ts':
     '006a4943ce2ace645b0121b661c1418a8c30e8ce817cd29cc9dc4be54fb449b7',
   '../../tests/offline/agent-library-builder.spec.ts':
-    'a473126e1e704cef155efd2ec48fd809ea11549ba4940b9ffd236af589b72b3a',
+    '9a9aa63b0efb4ea555321728b465ee49084897f4a175840912cebd73a0bd8a19',
   '../../tests/offline/agent-library.spec.ts':
     '85a10ab74b2bf2dbe743f077ccfa67d6b4733da0a7bc7283ef4d6eb5c102455f',
   '../../tests/offline/anthropic-account-enrollment.spec.ts':
@@ -2537,7 +2537,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/telos-chooser-hydration.spec.ts':
     '96c19b79da556cb4265757da1bcfed162e48bf350b72e8e994429f74c5256caa',
   '../../tests/offline/telos-coordinator-controls.spec.ts':
-    'e08343ea3afdc4f7108895c9f2569682c59c14a1969f5f037a19dfc37b0ddf54',
+    'a387308ab1e3c6b3f9cecd27f5ca73ab928666b041c3ef4cab6515f2edb858f1',
   '../../tests/offline/telos-first-use.spec.ts':
     'd549b279c3752f850ec02a8d47d451bb9c2980cc0f4fe84a09824a4a16863f45',
   '../../tests/offline/telos-ordinary-chat.spec.ts':
@@ -2549,7 +2549,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/telos-outcome-create.spec.ts':
     '4948cd9f0598dbfc91717bee67a4e194b583fdf9a42f9771889c8626b2171881',
   '../../tests/offline/telos-outcomes-workspace.spec.ts':
-    '46d17fa7f6540ff2d89332cf1e898a9154766cbf38a037e09932aca69a46a830',
+    '1927c5993d657fc400a08c9a47e51bf87bd19182cd22c342b3c6046764f5abae',
   '../../tests/offline/telos-readable-context.spec.ts':
     'e7bbf614af40c6e07e14957193ab0a08492908914fa3a8bf2fb516e4160d98b1',
   '../../tests/offline/telos-reviewed-context.spec.ts':
@@ -2557,11 +2557,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/telos-role-recovery.spec.ts':
     'cbbf87830bab72019d1b312cf44ea974e4ab4806120a0ef6063c1af18c9d8429',
   '../../tests/offline/telos-role-setup.spec.ts':
-    '6333c7bd987364f87851d46d1d27b74d4994833e07d90c35f065ab8d82f1476a',
+    'dbe96b71ecaac2a53c04d7695799d9735d859fe488a6cbf7d5f2731e3c6c293d',
   '../../tests/offline/telos-source-approval.spec.ts':
-    '43d15acf1f25aa35964ec2c8dde62a96dfda408645112806ae0a5411d2b61c90',
+    '2e5ace05440c9e735eb8c9e46dfb89510ac63b62672adcd18cff5a609ee4efb9',
   '../../tests/offline/telos-source-navigation.spec.ts':
-    'f30b0593aaf02e30ecac251d6951999727a367e3ef9cf461e1e9732602313441',
+    'a0ed29d470b97d7e45a24cb8630fb3212146815a0148729b7a3814e90ada7b95',
   '../../tests/offline/terminal.spec.ts':
     'fba2f1b0dc639423617f94b88b01943eabe380b897ddd88a827a24c1cb333c8a',
   '../../tests/offline/tool-interrupted-display.spec.ts':
