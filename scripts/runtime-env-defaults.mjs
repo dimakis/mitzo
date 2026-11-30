@@ -4,17 +4,23 @@
  * operator has not set it. Any existing assignment wins, including `report`,
  * `off` or an empty value, so an explicit operator choice is never overridden.
  *
- *   node scripts/runtime-env-defaults.mjs --env-file .env
+ *   node scripts/runtime-env-defaults.mjs --runtime-env .env
+ *
+ * (Not `--env-file`: Node intercepts that flag even after the script name and
+ * loads or rejects the file itself.)
  *
  * Prints one JSON line naming each managed key, its effective value and whether
- * the default was applied.
+ * the default was applied, and appends it to logs/deploy-checks.jsonl beside
+ * the .env (the release's deploy-check journal).
  */
 import console from 'node:console';
 import process from 'node:process';
-import { chmod, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const CHECK = 'runtime-env-defaults';
 
 /** Managed keys and their deploy defaults. Values are policy modes, never secrets. */
 export const RUNTIME_ENV_DEFAULTS = Object.freeze({
@@ -66,17 +72,34 @@ export async function applyRuntimeEnvDefaultsToFile(envFile, defaults = RUNTIME_
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const args = process.argv.slice(2);
-  if (args.length !== 2 || args[0] !== '--env-file') {
-    console.error('Usage: node scripts/runtime-env-defaults.mjs --env-file FILE');
+  if (args.length !== 2 || args[0] !== '--runtime-env') {
+    console.error('Usage: node scripts/runtime-env-defaults.mjs --runtime-env FILE');
     process.exitCode = 2;
   } else {
+    const envFile = resolve(args[1]);
+    let outcome;
     try {
-      const decisions = await applyRuntimeEnvDefaultsToFile(args[1]);
-      console.log(JSON.stringify({ check: 'runtime-env-defaults', decisions }));
+      outcome = { status: 'pass', decisions: await applyRuntimeEnvDefaultsToFile(envFile) };
     } catch (error) {
       const code = /^[A-Za-z0-9_]{1,64}$/.test(error?.code ?? '') ? error.code : 'defaults_failed';
-      console.error(JSON.stringify({ check: 'runtime-env-defaults', status: 'fail', code }));
-      process.exitCode = 1;
+      outcome = { status: 'fail', state: 'defaults', reason: code };
     }
+    // Same line format and journal as the other deploy checks.
+    const line = JSON.stringify({ at: new Date().toISOString(), check: CHECK, ...outcome });
+    console.log(line);
+    try {
+      const logs = join(dirname(envFile), 'logs');
+      await mkdir(logs, { recursive: true });
+      await appendFile(join(logs, 'deploy-checks.jsonl'), `${line}\n`);
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          check: CHECK,
+          warning: 'log_write_failed',
+          code: error?.code ?? 'unknown',
+        }),
+      );
+    }
+    process.exitCode = outcome.status === 'pass' ? 0 : 1;
   }
 }

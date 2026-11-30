@@ -221,6 +221,49 @@ only the local HTTP publisher endpoint, checks the selected source configuration
 identity and exact revision, and verifies the complete physical snapshot and hashes.
 Credentials remain host-side and are excluded from publications and sandbox context.
 
+### Deploy-time adapter migration
+
+On 28 November 2026 the enrolled builder under `~/tools/mitzo-releases` was found
+deleted. Who deleted it is unproven, and publication had been blocked since 20
+November, about eight days. `scripts/deploy.sh` now runs
+`scripts/migrate-knowledge-adapter.mjs` immediately before restarting the server.
+The script reads the enrollment from the release `.env` and works as follows:
+
+1. It copies the pinned `builderCommit` into a private bare repository,
+   `~/.mitzo/private/knowledge/knowledge-builder-<sha12>.git`. It takes the commit
+   from the current builder, or fetches it from `builderSourceUrl` if that builder
+   is gone.
+2. It prepares a clean detached MGMT adapter release at the accepted commit in
+   `infra/knowledge-adapter-release.json`, with `uv sync --frozen --no-dev`.
+3. It runs that release's adapter `--once` against a temporary private state
+   root. It never writes the live adapter state or the published store.
+4. Only when the candidate is current does it write `mitzoRepo`,
+   `builderSourceUrl` and the release pin. It replaces `adapter.json` and
+   `knowledge-store.json` atomically after timestamped `.bak-*` copies.
+
+The script is idempotent, and the old builder directory is left in place. Any
+failure leaves the configuration unchanged and the deploy continues with a
+warning, because the current adapter keeps serving and Mitzo serves the last
+verified bundle. Only a started swap that cannot be restored stops the deploy;
+in that case, restore both files from their newest `.bak-*` copies. Each run
+appends one line, with a stage and a bounded reason, to
+`logs/deploy-checks.jsonl`. To repin later, change the pinned MGMT commit
+through a reviewed PR.
+
+The migration only moves enrollment forward, so it never undoes an operator's
+deliberate change:
+
+- It migrates the builder only while `builderSourceUrl` is absent, which is the
+  pre-migration layout. A builder it manages is still re-checked on every deploy.
+- It repins the release only when the enrolled `releaseCommit` is an ancestor
+  of the repository pin.
+- A newer or unrelated operator pin, or an operator's own builder, is left
+  unchanged and logged as `preserved`.
+
+Because the pin is reviewed in this repository, the migration does not use the
+`--allow-knowledge-enrollment-change` opt-out. That flag guards the choice of
+store, not the adapter release pinned here.
+
 The MGMT adapter configuration names private `root`, identical `sourceUrl`, pinned
 `mitzoRepo` and `builderCommit`. Its state directory must already exist, belong to
 the service user, have private permissions and stay outside all source/release
@@ -280,8 +323,9 @@ image digest. The provider's successful `turn/start` acknowledgement records the
 receipt, which survives a Mitzo restart. Acknowledgement proves delivery through the
 provider interface; it does not prove every fact influenced the model's answer.
 
-Ordinary OpenShell Codex and opt-in Local Mac Codex are implemented enrollment scopes. Responses,
-Claude and Symposium still require their own delivery paths, and compatible
+Ordinary OpenShell Codex, opt-in Local Mac Codex and opt-in Local Mac Claude SDK
+are implemented enrollment scopes; see [Coverage by route](#coverage-by-route).
+Gemini (Responses) and OpenShell Claude still require their own delivery paths, and compatible
 production runtime release plus supervised publisher/adapter configuration remain
 activation prerequisites. Task Git roots, dirty worktrees, old branches and
 checkpoint artifacts are preserved; their age cannot prevent enrolled chats from
@@ -396,6 +440,51 @@ suppresses that guidance and controller capture while accepted-memory reads rema
 available. MGMT raw-collector policy integration and end-to-end Off enforcement
 remain unfinished; see [the foundation contract](../features/session-learning.md).
 This source integration is not enrollment, activation or a recall/adoption test.
+
+## Coverage by route
+
+Knowledge reaches a chat through the host publication, never through its
+workspace being an MGMT checkout. Ordinary-tasks chats and Symposium specialists
+use the route of their selected engine.
+
+| Route                                        | Published root per turn                    | `ReadKnowledge` published | Capture path                                                                                             |
+| -------------------------------------------- | ------------------------------------------ | ------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Local Mac Claude SDK (Personal, Vertex, API) | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`; native auto-memory disabled for every Mitzo Claude query |
+| Local Mac Codex (including enMaaS)           | `MITZO_LOCAL_KNOWLEDGE_ENABLED=1`          | Same flag                 | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| OpenShell Codex                              | Enrolled store, sandbox knowledge root     | Reads files in that root  | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| Gemini (Responses)                           | None                                       | Reports unavailable       | `CaptureMemoryCandidate`, `SaveKnowledgeDraft`                                                           |
+| OpenShell Claude                             | Unsupported route                          | —                         | —                                                                                                        |
+| Terminal adviser features                    | Excluded by design (reviewed context only) | —                         | —                                                                                                        |
+
+Every Claude SDK query Mitzo starts (owned chats, legacy chats, Symposium seats
+and adviser runs) disables the CLI's native auto-memory and auto-dream. That
+store is keyed by account and checkout, so learning written there could not reach
+other accounts, engines or Symposium seats.
+
+Enrolled routes fail closed when the selected publication cannot be verified.
+`knowledgePublicationFailure` classifies a failure by the stage it escaped, and
+the prewarm warning logs that bounded `reason`, so a permanently failing
+publisher is distinguishable from a transient one:
+
+| Reason                         | Stage                                                         |
+| ------------------------------ | ------------------------------------------------------------- |
+| `publisher_unreachable`        | The publisher request did not complete                        |
+| `publisher_status`             | The publisher answered with a non-success HTTP `status`       |
+| `publisher_stream_failed`      | The response body failed while streaming                      |
+| `publisher_response_invalid`   | Missing, oversized or malformed selection response            |
+| `publication_rejected`         | The published files failed verification                       |
+| `publication_file_unavailable` | A published file could not be read during verification        |
+| `adapter_failed`               | Conversion failed, or its bundle differs from the publication |
+| `aborted`                      | The caller cancelled                                          |
+| `unexpected_failure`           | Any error not raised at a known stage                         |
+
+When the original cause carries a system code, the warning also logs it as
+`errorCode` (for example `ECONNREFUSED`, `ENOENT`, an undici `UND_ERR_*` code or
+`TIMEOUT`). Only that allowlisted code shape is kept; messages, paths and
+addresses never are.
+
+Diagnose that reason before enabling Local Mac enrollment; an enrolled route
+blocks its turns while the publication fails.
 
 ## Preparing conversions before chat sends
 

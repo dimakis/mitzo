@@ -67,14 +67,50 @@ it('reports its decisions as one JSON line from the deploy command', async () =>
   await writeFile(env, 'MITZO_DISK_RETENTION=report\n', { mode: 0o600 });
   const output = execFileSync(
     process.execPath,
-    [resolve(__dirname, '../runtime-env-defaults.mjs'), '--env-file', env],
+    [resolve(__dirname, '../runtime-env-defaults.mjs'), '--runtime-env', env],
     { encoding: 'utf8' },
   );
-  expect(JSON.parse(output)).toEqual({
+  const expected = {
+    at: expect.any(String),
     check: 'runtime-env-defaults',
+    status: 'pass',
     decisions: [
       { key: 'MITZO_DISK_RETENTION', value: 'report', source: 'operator', applied: false },
     ],
-  });
+  };
+  expect(JSON.parse(output)).toEqual(expected);
   expect(await readFile(env, 'utf8')).toBe('MITZO_DISK_RETENTION=report\n');
+  // The same line is journaled with the other deploy checks.
+  const journal = (await readFile(join(root, 'logs', 'deploy-checks.jsonl'), 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  expect(journal).toEqual([expected]);
+});
+
+it('reports a missing .env as a failed deploy check', async () => {
+  root = await mkdtemp(join(tmpdir(), 'mitzo-env-defaults-'));
+  let failure: { status?: number; stdout?: string; stderr?: string } = {};
+  try {
+    execFileSync(
+      process.execPath,
+      [resolve(__dirname, '../runtime-env-defaults.mjs'), '--runtime-env', join(root, '.env')],
+      { encoding: 'utf8', stdio: 'pipe' },
+    );
+  } catch (error) {
+    failure = error as typeof failure;
+  }
+  expect(failure.stderr ?? '').toBe('');
+  expect(failure.status).toBe(1);
+  const journal = await readFile(join(root, 'logs', 'deploy-checks.jsonl'), 'utf8');
+  expect(JSON.parse(journal.trim())).toMatchObject({
+    check: 'runtime-env-defaults',
+    status: 'fail',
+  });
+  expect(JSON.parse(String(failure.stdout).trim())).toMatchObject({
+    check: 'runtime-env-defaults',
+    status: 'fail',
+    state: 'defaults',
+    reason: 'ENOENT',
+  });
 });

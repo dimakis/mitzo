@@ -432,6 +432,9 @@ it.each([false, true])(
     expect(append(0)).toContain('ReadKnowledge with action published');
     expect(append(0)).toContain('PrepareLocalRepository');
     expect(x.calls[0].settingSources).toEqual([]);
+    // Native per-account/per-checkout memory would strand learning where other
+    // accounts and engines cannot reach it; CaptureMemoryCandidate is the path.
+    expect(x.calls[0].settings).toEqual({ autoMemoryEnabled: false, autoDreamEnabled: false });
     const session = x.chat.registry.get('startup-context')!;
     const server = x.calls[0].mcpServers!['mitzo-connections'];
     if (server.type !== 'sdk') throw Error('Expected in-process SDK tools');
@@ -445,6 +448,9 @@ it.each([false, true])(
           'DiscoverLocalRepository',
           'InspectLocalRepository',
           'PrepareLocalRepository',
+          'ReadKnowledge',
+          'SaveKnowledgeDraft',
+          'CaptureMemoryCandidate',
         ]),
       );
       const read = await client.callTool({
