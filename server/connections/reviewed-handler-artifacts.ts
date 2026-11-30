@@ -3453,7 +3453,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/repository-chat-tools.test.ts':
     '26c1d61a3dafd72b372881fea037654b45dc3ed2947c7c1d52dd7327cc34f4b0',
   '../__tests__/repository-maintenance.test.ts':
-    '4b786effc257e9f65cc2914884aa68eca784d44d2ad172ef79ab1887a5621877',
+    'cdc3c640a6b51b8415bf3e56cee2349fb26cb3600e916bf56eee4b3226b37d7b',
   '../__tests__/repository-materialization.test.ts':
     '130ac86bcbcb9f4b76cf145c7bbd38ca2c4775527e5a2d7c7de89a8fbe44137a',
   '../__tests__/repository-other-route-metadata.test.ts':
@@ -3870,7 +3870,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/web-search-adapters.test.ts':
     '8f0f6561d8474621e367117724634d468e333b598558f4f191ca92c6baee59f8',
   '../__tests__/workspace-lifecycle.test.ts':
-    '28927d01170c3796e3b3f2b771bcfa89b817daafd99e931c0a3d87596af7e7a9',
+    'd95daf1ce306ad019de3b9e55f7f703d8b6641de62127227caf9fa6d854bdc53',
   '../__tests__/workspace-preservation.test.ts':
     '0e6d9f3183fb2df0d75a783594e797540c66399dbf4776aefb219e46b4f6af95',
   '../__tests__/worktree-fetch-observation.test.ts':
@@ -3957,7 +3957,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../chat-event-stream.ts': 'a77fdefdccda2b8bb2c5e3c53d84c161cf145d43e3e014db1083ec40cf891037',
   '../chat-metadata.ts': 'eda5471752209730f7eda3da7f9f91dcee8d4fa7613f58e29b1b5f2cef783a43',
   '../chat-rest-handler.ts': '179119fc3d7019655b0fd7dacc94c4592ab62c24c3beaaf12b2b81f32bc9d957',
-  '../chat.ts': '63b22b802e58bb6e315e1acfd44b96816a9cc408af816551a796b64331bab7da',
+  '../chat.ts': '44e0aa038eabda1d6a70247deaf22db0b94c10aa2a8372570ab3b767117d5275',
   '../claude-turn-attribution.ts':
     'df91ef6cf912d7ba7e3405fce233ccf563bea53740041725b40783ee3b82b64d',
   '../__tests__/claude-turn-attribution.test.ts':
@@ -4227,7 +4227,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../inbox-reconciliation.ts': '75d1f9af6ae2dc05b6eb49fb9e147325099cbf3936ae889863ed3dbbe575566f',
   '../inbox-scanner.ts': 'ee00e0aa6dce28803d51d14ee85c3807d365a6ff1db6239913f05060fe0af161',
   '../inbox.ts': '06abae2a6e493924b18cfe44a5afd6b6ad9c5a6180b5af429aef05aa5d127ad2',
-  '../index.ts': 'f3b02184ea2dd57635ac44b7ad5e0f7b7de1e4e24441716e2cdd476c6ca97a09',
+  '../index.ts': '56a2294974977c8c5c1eedfdadeacc9b3044897bf8b07e5a13eb1fe4ec936e4f',
   '../installed-custom-tools.ts':
     '103aa54c9df80d683bb0a8f58fa296970e5be0bad0a37acb3a7b2b7e32079af3',
   '../integration-tool-discovery.ts':
@@ -4605,7 +4605,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../repository-git-container-policy.ts':
     'd6ba281d04e29552e89817f1ff899c77584c8b539a38c2bde58d764070a7d18b',
   '../repository-maintenance.ts':
-    '69be6770fe07e474effe786c93ab7f929cc41ad261807887b1ff07067cce4e9b',
+    'bf3e05084afd8d54e219911d150938951a36e45d5bbd0138880327a7874282d9',
   '../repository-materialization.ts':
     'ca683b2af791304bd3045f5a83eaeb423a6c3bf44a418cd9f1a91f8b91e70a13',
   '../repository-preparation-capacity.ts':
@@ -5090,7 +5090,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../web-page-content.ts': '348452aa0875f774d67f8b3b9f65bc793683e0295123e2c63fbb6011e1fbe67c',
   '../web-search-adapters.ts': '19aa06df84966dc5e2fb25a120f558d8cf4ded5e3cd58922e050e86b4fa683f6',
   '../web-search-errors.ts': '8dee7ff8bfd26551b26c785b0d0597e941d4fd2f63fcd4a232a7118f71f1cd8c',
-  '../workspace-lifecycle.ts': '1a625f3de61cc275214332e0de509673c00a0f5fc951bea1e95941f06aba1a21',
+  '../workspace-lifecycle.ts': '76d50d2cb6c62c94875280377f206b4b52b96e39bf76e199855253d8fbcca1be',
   '../workspace-preservation-helper.ts':
     '154b0a924bae1fb182467b3586a93549132f736e5d95c9c74a9299387cb0c0a4',
   '../workspace-preservation.ts':
