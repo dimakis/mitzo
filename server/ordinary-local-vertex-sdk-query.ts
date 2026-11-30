@@ -186,15 +186,32 @@ export function sdkCallbackOptions(
               }
               return state.runCallback(async () => {
                 try {
-                  const allowed = () =>
-                    data.hook_event_name !== 'PreToolUse' ||
-                    state.checkTool(data.tool_name) === 'allow';
+                  let deniedReason = 'Tool not allowed by the frozen command skill ceiling';
+                  const allowed = () => {
+                    if (data.hook_event_name !== 'PreToolUse') return true;
+                    try {
+                      return state.checkTool(data.tool_name) === 'allow';
+                    } catch (error) {
+                      // The original command can no longer run tools (Stop,
+                      // retirement or lost authority). Deny explicitly: the tool
+                      // provably does not start, rather than ending on a hook
+                      // failure whose effect would be reported as unknown.
+                      deniedReason = 'The original command is no longer running tools.';
+                      if (!signal.aborted)
+                        log.warn('SDK tool authority unavailable before tool use', {
+                          code: 'sdk_pre_tool_authority_unavailable',
+                          stage: 'pre_tool_use',
+                          commandId: state.commandId(),
+                          ...runtimeFailureDiagnostics(error),
+                        });
+                      return false;
+                    }
+                  };
                   const denied = () => ({
                     hookSpecificOutput: {
                       hookEventName: 'PreToolUse' as const,
                       permissionDecision: 'deny' as const,
-                      permissionDecisionReason:
-                        'Tool not allowed by the frozen command skill ceiling',
+                      permissionDecisionReason: deniedReason,
                     },
                   });
                   if (!allowed()) return denied();

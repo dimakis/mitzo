@@ -3152,6 +3152,34 @@ async function _startChatInner(
       const packBoundSdk = agentContext?.source === 'packs' || !!options.ordinarySdkAuthority;
       const contextStopReason = 'Accepted agent context is no longer authorized; start a new chat.';
       const sdkHookLifetime = new SdkHookLifetime();
+      // A user Stop makes the CLI cancel its in-flight hook and permission
+      // callbacks, for example a sub-agent's pending approval card. That is the
+      // requested interrupt, not lost authority: the runtime stays alive so the
+      // interrupt's own result settles the turn as stopped. Only the CLI's
+      // callback signal may have ended; any other failure still fails closed.
+      let stopCancellationReported: string | undefined;
+      const cancelledByStop = (signal: AbortSignal, failure?: unknown) => {
+        if (
+          !signal.aborted ||
+          abortController.signal.aborted ||
+          (failure !== undefined &&
+            failure !== signal.reason &&
+            (failure as Error | undefined)?.name !== 'AbortError') ||
+          !liveOrdinarySdkOwner?.stopRequested()
+        )
+          return false;
+        const commandId = liveOrdinarySdkOwner.activeCommandId();
+        if (stopCancellationReported !== commandId) {
+          stopCancellationReported = commandId;
+          log.info('SDK callbacks cancelled by the requested Stop', {
+            code: 'sdk_callback_cancelled_by_stop',
+            stage: 'turn_stop',
+            sessionId: session.sessionId,
+            commandId,
+          });
+        }
+        return true;
+      };
       // Hooks, permission decisions and in-process MCP handlers are per-tool
       // callbacks: they use the reviewed Codex per-tool check. Startup, command
       // setup, prompt release and turn results keep the deep proof.
@@ -3182,7 +3210,7 @@ async function _startChatInner(
           const failure = annotateAuthorityFailure(error, check);
           // SDK hook failures can be recoverable diagnostics. Abort the owning
           // provider process too, so a denied continuation cannot be retried.
-          if (packBoundSdk && !sdkHookLifetime.retired(signal)) {
+          if (packBoundSdk && !sdkHookLifetime.retired(signal) && !cancelledByStop(joined, error)) {
             try {
               // An input owner must retain its actionable refusal while the
               // original viewer is still attached. Explicit cancellation has
@@ -3195,7 +3223,23 @@ async function _startChatInner(
           throw failure;
         }
       };
+      // A decision the requested Stop cancelled (for example an approval card
+      // still awaiting the user) allowed nothing: it settles as a denial, not
+      // as an unknown tool effect.
       const decide: ReturnType<typeof buildPermissionHandler> = async (name, input, opts) => {
+        try {
+          return await decideCurrent(name, input, opts);
+        } catch (error) {
+          if (cancelledByStop(opts.signal, error))
+            return { behavior: 'deny', message: 'Stopped by the user.' };
+          throw error;
+        }
+      };
+      const decideCurrent: ReturnType<typeof buildPermissionHandler> = async (
+        name,
+        input,
+        opts,
+      ) => {
         if (packBoundSdk) await authorizeSdkContext(opts.signal, undefined, 'decide');
         if (sdkCredentialBoundary && name === 'Bash' && input.dangerouslyDisableSandbox === true)
           return {
@@ -3244,7 +3288,7 @@ async function _startChatInner(
           const signal = AbortSignal.any([abortController.signal, opts.signal]);
           sdkHookLifetime.propagate(opts.signal, signal);
           const abortOwner = () => {
-            if (!sdkHookLifetime.retired(signal))
+            if (!sdkHookLifetime.retired(signal) && !cancelledByStop(opts.signal))
               abortController.abort(new Error(contextStopReason));
           };
           signal.addEventListener('abort', abortOwner, { once: true });
@@ -3260,6 +3304,8 @@ async function _startChatInner(
           } catch (error) {
             if (abortController.signal.aborted)
               return { continue: false, stopReason: contextStopReason };
+            if (cancelledByStop(signal, error))
+              return { continue: false, stopReason: 'Stopped by the user.' };
             throw error;
           } finally {
             signal.removeEventListener('abort', abortOwner);

@@ -134,6 +134,12 @@ export class OrdinaryLocalVertexCommandOwner {
   }
   /** A shared Stop can address an admitted input before a native echo exists.
    * Yielded/foreign inputs keep the native target's existing uncertainty rules. */
+  /** A user Stop is in progress for the exact active turn. The CLI then
+   * cancels its in-flight hook and permission callbacks; that cancellation is
+   * the requested interrupt, not lost authority. */
+  stopRequested(): boolean {
+    return !this.#failed && this.#stoppingActive();
+  }
   /** True only while the exact active execution is STOPPING. */
   #stoppingActive(): boolean {
     const session = this.owners.store.getSession(this.owners.sessionId);
