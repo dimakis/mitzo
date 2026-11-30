@@ -14,7 +14,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
-import { migrateKnowledgeAdapter, type MigrationPin } from '../migrate-knowledge-adapter.mjs';
+import {
+  childEnv,
+  migrateKnowledgeAdapter,
+  type MigrationPin,
+} from '../migrate-knowledge-adapter.mjs';
 
 const directories: string[] = [];
 afterEach(() => {
@@ -78,7 +82,7 @@ console.log(JSON.stringify(current
 process.exit(current ? 0 : 1);
 `;
 
-function fixture() {
+function fixture(options: { stateInPrivateRoot?: string } = {}) {
   const top = mkdtempSync(join(tmpdir(), 'mitzo-adapter-migration-'));
   directories.push(top);
   // Mitzo source: the enrolled builder commit is not the branch tip.
@@ -91,16 +95,22 @@ function fixture() {
   // The enrolled builder lives in a release directory, as on the host.
   const oldBuilder = join(top, 'mitzo-releases', 'knowledge-builder-old');
   git(top, 'clone', '-q', '--bare', mitzo, oldBuilder);
-  // MGMT source: the adapter release commit is on accepted main.
+  // MGMT source: the enrolled release is an older accepted commit and the
+  // repository pin a newer one, both on main.
   const mgmt = join(top, 'mgmt-src');
   mkdirSync(mgmt);
   git(mgmt, 'init', '-q', '-b', 'main');
   writeFileSync(join(mgmt, '.gitignore'), '.venv/\n');
   git(mgmt, 'add', '.gitignore');
-  git(mgmt, 'commit', '-q', '-m', 'adapter');
+  git(mgmt, 'commit', '-q', '-m', 'enrolled adapter');
+  const oldReleaseCommit = git(mgmt, 'rev-parse', 'HEAD');
+  git(mgmt, 'commit', '-q', '--allow-empty', '-m', 'adapter');
   const mgmtCommit = git(mgmt, 'rev-parse', 'HEAD');
+  const privateRoot = join(top, 'private', 'knowledge');
   // Live adapter state and publications, private as Mitzo requires.
-  const liveRoot = join(top, 'live-state');
+  const liveRoot = options.stateInPrivateRoot
+    ? join(privateRoot, options.stateInPrivateRoot)
+    : join(top, 'live-state');
   mkdirSync(join(liveRoot, 'publications'), { recursive: true, mode: 0o700 });
   writeFileSync(join(liveRoot, 'state.json'), '{"status":"current"}');
   writeFileSync(join(liveRoot, 'publications', 'bundle.txt'), 'verified bundle');
@@ -130,7 +140,7 @@ function fixture() {
           adapter: {
             kind: 'mgmt-v1',
             release: join(top, 'old-adapter-release'),
-            releaseCommit: 'a'.repeat(40),
+            releaseCommit: oldReleaseCommit,
             python: join(top, 'old-adapter-release', '.venv', 'bin', 'python'),
             config: adapterPath,
           },
@@ -141,7 +151,6 @@ function fixture() {
     2,
   )}\n`;
   writeFileSync(storePath, storeText, { mode: 0o600 });
-  const privateRoot = join(top, 'private', 'knowledge');
   const log = join(top, 'adapter-calls.jsonl');
   writeFileSync(log, '');
   const pin: MigrationPin = {
@@ -178,6 +187,8 @@ function fixture() {
     mgmt,
     builderCommit,
     mgmtCommit,
+    oldReleaseCommit,
+    configDir,
     liveRoot,
     liveDigest,
     adapterPath,
@@ -388,4 +399,85 @@ it('refuses when the live configuration changes during the check', async () => {
   });
   expect(readFileSync(f.adapterPath, 'utf8')).toBe(changed);
   expect(f.backups()).toEqual([]);
+});
+
+it("keeps an operator's newer release pin and still moves the builder", async () => {
+  const f = fixture();
+  // The operator repinned to a newer accepted commit than this repository's pin.
+  git(f.mgmt, 'commit', '-q', '--allow-empty', '-m', 'newer adapter');
+  const newer = git(f.mgmt, 'rev-parse', 'HEAD');
+  const operatorRelease = join(f.top, 'operator-release');
+  git(f.top, 'clone', '-q', '--no-checkout', f.mgmt, operatorRelease);
+  git(operatorRelease, 'checkout', '-q', '--detach', newer);
+  await f.sync(operatorRelease);
+  const store = JSON.parse(f.storeText);
+  Object.assign(store.stores[0].adapter, {
+    release: operatorRelease,
+    releaseCommit: newer,
+    python: join(operatorRelease, '.venv', 'bin', 'python'),
+  });
+  const storeText = `${JSON.stringify(store, null, 2)}\n`;
+  writeFileSync(f.storePath, storeText);
+
+  await expect(f.run()).resolves.toEqual({
+    status: 'pass',
+    state: 'migrated',
+    preserved: ['release'],
+  });
+  expect(readFileSync(f.storePath, 'utf8')).toBe(storeText);
+  const adapter = JSON.parse(readFileSync(f.adapterPath, 'utf8'));
+  expect(adapter.builderSourceUrl).toBe(f.pin.builderSourceUrl);
+  // The candidate was checked with the release that stays enrolled.
+  expect(realpathSync(f.calls()[0].cwd)).toBe(realpathSync(operatorRelease));
+  await expect(f.run()).resolves.toEqual({
+    status: 'pass',
+    state: 'current',
+    preserved: ['release'],
+  });
+  expect(f.calls()).toHaveLength(1);
+});
+
+it("keeps an operator's own builder configuration", async () => {
+  const f = fixture();
+  await f.run();
+  const adapter = JSON.parse(readFileSync(f.adapterPath, 'utf8'));
+  const operator = { ...adapter, mitzoRepo: f.oldBuilder, builderSourceUrl: f.mitzo };
+  const operatorText = `${JSON.stringify(operator, null, 2)}\n`;
+  writeFileSync(f.adapterPath, operatorText);
+  await expect(f.run()).resolves.toEqual({
+    status: 'pass',
+    state: 'current',
+    preserved: ['builder'],
+  });
+  expect(readFileSync(f.adapterPath, 'utf8')).toBe(operatorText);
+  expect(f.calls()).toHaveLength(1);
+});
+
+it('accepts live state beside the managed directories and refuses it inside them', async () => {
+  const sibling = fixture({ stateInPrivateRoot: 'mgmt-state' });
+  await expect(sibling.run()).resolves.toEqual({ status: 'pass', state: 'migrated' });
+  expect(treeDigest(sibling.liveRoot)).toBe(sibling.liveDigest);
+
+  const nested = fixture({ stateInPrivateRoot: 'placeholder' });
+  const builder = join(
+    realpathSync(nested.privateRoot),
+    `knowledge-builder-${nested.builderCommit.slice(0, 12)}.git`,
+    'state',
+  );
+  mkdirSync(builder, { recursive: true, mode: 0o700 });
+  const adapter = JSON.parse(nested.adapterText);
+  const nestedText = `${JSON.stringify({ ...adapter, root: builder }, null, 2)}\n`;
+  writeFileSync(nested.adapterPath, nestedText);
+  await expect(nested.run()).resolves.toEqual({
+    status: 'fail',
+    state: 'enrollment',
+    reason: 'private_root_overlaps_state',
+  });
+  expect(readFileSync(nested.adapterPath, 'utf8')).toBe(nestedText);
+});
+
+it('never lets Git prompt or inherit repository redirection', () => {
+  expect(
+    childEnv({ PATH: '/bin', GIT_DIR: '/elsewhere', GIT_TERMINAL_PROMPT: '1', PYTHONPATH: 'x' }),
+  ).toEqual({ PATH: '/bin', GIT_TERMINAL_PROMPT: '0' });
 });

@@ -4,10 +4,16 @@
  *
  *   node scripts/migrate-knowledge-adapter.mjs --release DIR [--private-root DIR]
  *
- * Release cleanup once deleted the enrolled builder under ~/tools/mitzo-releases
- * and blocked publication for two weeks. This moves the pinned builder commit
- * into a private bare repository, enables MGMT's self-restoring builder source
- * and repins the adapter release named in infra/knowledge-adapter-release.json.
+ * The enrolled builder under ~/tools/mitzo-releases was found deleted on 28
+ * November 2026; publication had been blocked since 20 November. This moves the
+ * pinned builder commit into a private bare repository, enables MGMT's
+ * self-restoring builder source and repins the adapter release named in
+ * infra/knowledge-adapter-release.json.
+ *
+ * It only moves enrollment forward. A builder that already has a source, and a
+ * release pin that is not an ancestor of the repository pin (an operator's newer
+ * or unrelated pin), are preserved and reported as `preserved`. The pin is
+ * reviewed in this repository, so it does not use the enrollment opt-out flag.
  *
  * The candidate is checked first with `--once` against a temporary private state
  * root, so the live adapter state and published store are never written. Only a
@@ -70,11 +76,17 @@ export function defaultPrivateRoot() {
   return join(homedir(), '.mitzo', 'private', 'knowledge');
 }
 
-function childEnv(env) {
+/** Child environment: no inherited Git or Python redirection, and Git never
+ * prompts, so a credential failure ends as a bounded failure instead of hanging
+ * the deploy until its timeout. */
+export function childEnv(env) {
   const excluded = new Set(['PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', 'UV_PROJECT_ENVIRONMENT']);
-  return Object.fromEntries(
-    Object.entries(env).filter(([key]) => !key.startsWith('GIT_') && !excluded.has(key)),
-  );
+  return {
+    ...Object.fromEntries(
+      Object.entries(env).filter(([key]) => !key.startsWith('GIT_') && !excluded.has(key)),
+    ),
+    GIT_TERMINAL_PROMPT: '0',
+  };
 }
 
 async function git(env, args, timeout = 30_000) {
@@ -160,7 +172,7 @@ function inside(child, parent) {
   return child === parent || child.startsWith(parent + sep);
 }
 
-async function privateRootPath(requested, adapterRoot) {
+async function privateRootPath(requested) {
   await mkdir(requested, { recursive: true, mode: 0o700 });
   await chmod(requested, 0o700);
   const root = await realpath(requested);
@@ -168,10 +180,26 @@ async function privateRootPath(requested, adapterRoot) {
     if (existsSync(join(ancestor, '.git'))) fail('enrollment', 'private_root_in_checkout');
     if (dirname(ancestor) === ancestor) break;
   }
-  // Mitzo refuses adapter state that overlaps the release or builder.
-  const state = existsSync(adapterRoot) ? await realpath(adapterRoot) : resolve(adapterRoot);
-  if (inside(state, root) || inside(root, state)) fail('enrollment', 'private_root_overlaps_state');
   return root;
+}
+
+/** Candidate scratch roots must stay outside the live state, and Mitzo refuses
+ * state inside the release or builder. A sibling under the private root is fine. */
+async function checkStateOverlap(adapterRoot, root, managed) {
+  const state = existsSync(adapterRoot) ? await realpath(adapterRoot) : resolve(adapterRoot);
+  if (inside(root, state) || managed.some((path) => inside(state, path)))
+    fail('enrollment', 'private_root_overlaps_state');
+}
+
+async function isStrictAncestor(env, repo, older, newer) {
+  if (!commitPattern.test(older ?? '') || older === newer) return false;
+  try {
+    await git(env, ['-C', repo, 'merge-base', '--is-ancestor', older, newer]);
+    return true;
+  } catch {
+    // Not an ancestor, or unknown to accepted history: an operator's own pin.
+    return false;
+  }
 }
 
 function readEnrollment(storeText, adapterText) {
@@ -431,38 +459,59 @@ export async function migrateKnowledgeAdapter({
     }
     const { store, selected, adapter } = readEnrollment(storeText, adapterText);
     if (selected.adapter?.kind !== 'mgmt-v1') fail('enrollment', 'adapter_unsupported');
-    const root = await privateRootPath(privateRoot, adapter.root);
+    const root = await privateRootPath(privateRoot);
     const builder = join(root, `knowledge-builder-${adapter.builderCommit.slice(0, 12)}.git`);
     const release = join(root, `mgmt-adapter-${pin.mgmtCommit.slice(0, 12)}`);
     const python = join(release, '.venv', 'bin', 'python');
+    await checkStateOverlap(adapter.root, root, [builder, release]);
+    const current = selected.adapter;
+    const preserved = [];
 
+    // Builder: migrate only the pre-migration layout (no source). Afterwards the
+    // operator owns it; a builder we manage is still kept healthy.
     stage = 'builder';
-    await ensureBuilder({ env, builder, adapter, pin, privateRoot: root });
+    const migrateBuilder = !adapter.builderSourceUrl;
+    if (migrateBuilder || adapter.mitzoRepo === builder)
+      await ensureBuilder({ env, builder, adapter, pin, privateRoot: root });
+    if (!migrateBuilder && adapter.mitzoRepo !== builder) preserved.push('builder');
+    const nextAdapter = migrateBuilder
+      ? { ...adapter, mitzoRepo: builder, builderSourceUrl: pin.builderSourceUrl }
+      : adapter;
+
+    // Release: repin only forward, from an ancestor of the reviewed pin.
     stage = 'release';
-    await ensureRelease({ env, release, pin, liveRelease: selected.adapter.release, sync });
-    if (
-      adapter.mitzoRepo === builder &&
-      adapter.builderSourceUrl === pin.builderSourceUrl &&
-      selected.adapter.release === release &&
-      selected.adapter.releaseCommit === pin.mgmtCommit &&
-      selected.adapter.python === python
-    )
-      return { status: 'pass', state: 'current' };
+    let repin = false;
+    if (current.releaseCommit !== pin.mgmtCommit) {
+      await ensureRelease({ env, release, pin, liveRelease: current.release, sync });
+      repin = await isStrictAncestor(env, release, current.releaseCommit, pin.mgmtCommit);
+      if (!repin) preserved.push('release');
+    } else if (current.release === release) {
+      await ensureRelease({ env, release, pin, liveRelease: current.release, sync });
+    }
+    const nextRelease = repin
+      ? { release, releaseCommit: pin.mgmtCommit, python }
+      : { release: current.release, python: current.python };
+    const outcome = (state) => ({
+      status: 'pass',
+      state,
+      ...(preserved.length ? { preserved } : {}),
+    });
+    if (nextAdapter === adapter && !repin) return outcome('current');
 
     stage = 'verify';
-    const candidate = { ...adapter, mitzoRepo: builder, builderSourceUrl: pin.builderSourceUrl };
-    await verifyCandidate({ env, privateRoot: root, release, python, candidate });
+    await verifyCandidate({
+      env,
+      privateRoot: root,
+      release: nextRelease.release,
+      python: nextRelease.python,
+      candidate: nextAdapter,
+    });
 
     stage = 'swap';
     const nextStore = {
       ...store,
       stores: store.stores.map((entry) =>
-        entry === selected
-          ? {
-              ...entry,
-              adapter: { ...entry.adapter, release, releaseCommit: pin.mgmtCommit, python },
-            }
-          : entry,
+        entry === selected ? { ...entry, adapter: { ...entry.adapter, ...nextRelease } } : entry,
       ),
     };
     await swap({
@@ -471,13 +520,14 @@ export async function migrateKnowledgeAdapter({
       adapterText,
       storeText,
       next: {
-        adapterText: `${JSON.stringify(candidate, null, 2)}\n`,
-        storeText: `${JSON.stringify(nextStore, null, 2)}\n`,
+        adapterText:
+          nextAdapter === adapter ? adapterText : `${JSON.stringify(nextAdapter, null, 2)}\n`,
+        storeText: repin ? `${JSON.stringify(nextStore, null, 2)}\n` : storeText,
       },
       writeConfig,
       now,
     });
-    return { status: 'pass', state: 'migrated' };
+    return outcome('migrated');
   } catch (error) {
     if (error instanceof MigrationError) {
       const { fatal, ...extra } = error.extra ?? {};

@@ -5,7 +5,12 @@ export interface MigrationPin {
   builderSourceUrl: string;
 }
 export type MigrationOutcome =
-  | { status: 'pass'; state: 'unenrolled' | 'current' | 'migrated' }
+  | {
+      status: 'pass';
+      state: 'unenrolled' | 'current' | 'migrated';
+      /** Operator-owned settings the migration deliberately left unchanged. */
+      preserved?: Array<'builder' | 'release'>;
+    }
   | {
       status: 'fail' | 'fatal';
       state: 'enrollment' | 'builder' | 'release' | 'verify' | 'swap';
@@ -14,6 +19,9 @@ export type MigrationOutcome =
       code?: string;
     };
 export function defaultPrivateRoot(): string;
+export function childEnv(
+  env: Record<string, string | undefined>,
+): Record<string, string | undefined>;
 export function syncRelease(release: string, env?: NodeJS.ProcessEnv): Promise<void>;
 export function atomicWrite(path: string, text: string): Promise<void>;
 export function migrateKnowledgeAdapter(options: {
