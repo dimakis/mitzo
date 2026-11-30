@@ -16,14 +16,21 @@ interface Options {
   /** Retained rows across all sessions; a larger session is read but not kept. */
   maxEvents?: number;
   maxSessions?: number;
+  /** Release a session not read for this long (the server is long-lived). */
+  idleMs?: number;
   yieldTurn?: () => Promise<void>;
+  now?: () => number;
 }
 
 interface Entry {
   through: number;
   events: StoredEvent[];
   memo: Map<string, unknown>;
+  usedAt: number;
 }
+
+/** Recent projections kept per session: the open view and one reconnect cursor. */
+const MAX_MEMOS = 2;
 
 /**
  * Session events are append-only with increasing global sequence numbers, so a
@@ -34,11 +41,30 @@ interface Entry {
  */
 export function createSessionEventCache(source: SessionEventSource, options: Options = {}) {
   const chunk = options.chunk ?? 4000;
-  const maxEvents = options.maxEvents ?? 400_000;
-  const maxSessions = options.maxSessions ?? 6;
+  const maxEvents = options.maxEvents ?? 250_000;
+  const maxSessions = options.maxSessions ?? 4;
+  const idleMs = options.idleMs ?? 10 * 60_000;
+  const now = options.now ?? Date.now;
   const yieldTurn = options.yieldTurn ?? (() => new Promise<void>((done) => setImmediate(done)));
   const entries = new Map<string, Entry>();
   const pending = new Map<string, Promise<Entry>>();
+
+  // Retention is a convenience for repeated opens and reconnects, never a
+  // reason to hold memory: idle sessions are released by an unreferenced sweep.
+  let sweep: ReturnType<typeof setInterval> | undefined;
+  const expireIdle = () => {
+    const cutoff = now() - idleMs;
+    for (const [sessionId, entry] of entries) if (entry.usedAt < cutoff) entries.delete(sessionId);
+    if (!entries.size && sweep) {
+      clearInterval(sweep);
+      sweep = undefined;
+    }
+  };
+  const scheduleSweep = () => {
+    if (sweep || !entries.size) return;
+    sweep = setInterval(expireIdle, Math.max(1000, Math.min(idleMs, 60_000)));
+    sweep.unref?.();
+  };
 
   const retained = () => [...entries.values()].reduce((sum, entry) => sum + entry.events.length, 0);
   const evict = (keep: string) => {
@@ -55,7 +81,8 @@ export function createSessionEventCache(source: SessionEventSource, options: Opt
     let entry = entries.get(sessionId);
     // A shorter durable history means the prefix was removed or replaced.
     if (entry && entry.through > head) entry = undefined;
-    const next: Entry = entry ?? { through: 0, events: [], memo: new Map() };
+    const next: Entry = entry ?? { through: 0, events: [], memo: new Map(), usedAt: now() };
+    next.usedAt = now();
     if (next.through < head) {
       const events = next.events.slice();
       let through = next.through;
@@ -66,16 +93,18 @@ export function createSessionEventCache(source: SessionEventSource, options: Opt
         through = rows[rows.length - 1].seq;
         await yieldTurn();
       }
-      const updated: Entry = { through: head, events, memo: new Map() };
+      const updated: Entry = { through: head, events, memo: new Map(), usedAt: now() };
       entries.delete(sessionId);
       // A removal between chunks leaves this read consistent but unretained.
       if (source.getSessionEventCursor(sessionId) < head) return updated;
       entries.set(sessionId, updated);
       evict(sessionId);
+      scheduleSweep();
       return updated;
     }
     entries.delete(sessionId);
     entries.set(sessionId, next);
+    scheduleSweep();
     return next;
   };
 
@@ -108,8 +137,8 @@ export function createSessionEventCache(source: SessionEventSource, options: Opt
       if (entry?.memo.has(memoKey)) return entry.memo.get(memoKey) as T;
       const value = compute();
       if (entry && entry.through >= through) {
-        // Reconnect cursors vary; keep only the most recent few projections.
-        if (entry.memo.size >= 4) entry.memo.delete(entry.memo.keys().next().value!);
+        // Reconnect cursors vary; keep only the most recent projections.
+        if (entry.memo.size >= MAX_MEMOS) entry.memo.delete(entry.memo.keys().next().value!);
         entry.memo.set(memoKey, value);
       }
       return value;
@@ -117,6 +146,11 @@ export function createSessionEventCache(source: SessionEventSource, options: Opt
     clear(sessionId?: string) {
       if (sessionId === undefined) entries.clear();
       else entries.delete(sessionId);
+    },
+    /** Run the idle sweep now (the timer runs it periodically). */
+    expireIdle,
+    get retainedSessions() {
+      return entries.size;
     },
   };
 }

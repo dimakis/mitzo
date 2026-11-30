@@ -4425,11 +4425,14 @@ describe('history pages', () => {
     });
     return transport;
   }
+  // Array order matters: the transcript keeps unsequenced rows at their index.
   const ids = (store: StoreApi<MitzoStoreState>) =>
-    store
-      .getState()
-      .messages.messages.map((m) => m.messageId)
-      .sort();
+    store.getState().messages.messages.map((m) => m.messageId);
+  const hoisted = {
+    messageId: 'initial',
+    role: 'user' as const,
+    blocks: [{ blockId: 'initial-b', blockType: 'text' as const, content: 'first prompt' }],
+  };
 
   it('opens with the newest page and prepends older pages until the history is complete', async () => {
     const transport = serve([
@@ -4464,10 +4467,13 @@ describe('history pages', () => {
     expect((transport.fetch as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(calls);
   });
 
-  it('keeps the loaded range when a recovery page is newer, and covers what is loaded', async () => {
+  it('keeps the loaded range, hoisted prompt first, when a recovery page is newer', async () => {
     let recovery: Record<string, unknown> = {};
     const transport = serve([
-      [/before=10/, { messages: [message('a', 2), message('b', 6)], current: null, cursor: 30 }],
+      [
+        /before=10/,
+        { messages: [hoisted, message('a', 2), message('b', 6)], current: null, cursor: 30 },
+      ],
       [/throughSeq=40/, () => recovery],
       [
         /transcript=1&limit=40$/,
@@ -4501,7 +4507,7 @@ describe('history pages', () => {
       '/api/sessions/s/messages?throughSeq=40&limit=40',
       expect.anything(),
     );
-    expect(ids(store)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(ids(store)).toEqual(['initial', 'a', 'b', 'c', 'd', 'e']);
     expect(store.getState().historyWindow).toEqual({ sessionId: 's', olderBefore: null });
   });
 
@@ -4514,6 +4520,7 @@ describe('history pages', () => {
         /throughSeq=40/,
         { messages: [message('e', 35)], current: null, cursor: 40, olderBefore: 35 },
       ],
+      [/before=10/, { messages: [hoisted, message('a', 2)], current: null, cursor: 30 }],
       [
         /transcript=1&limit=40$/,
         {
@@ -4526,6 +4533,8 @@ describe('history pages', () => {
     ]);
     const store = createReadyStore(transport);
     await store.getState().switchSession('s');
+    await store.getState().loadOlderMessages();
+    expect(ids(store)).toEqual(['initial', 'a', 'c', 'd']);
     lastWs.simulateMessage({
       type: 'session_reconnect_snapshot',
       sessionId: 's',

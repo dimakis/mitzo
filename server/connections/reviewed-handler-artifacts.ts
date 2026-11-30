@@ -675,7 +675,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/SlashPicker.tsx':
     '419685fc94e6236f49bf54029bac52a52a479d26cd2e3a6a22f4ec9b28df169b',
   '../../frontend/src/components/SymposiumConversation.tsx':
-    'dc90fbd982ed1db73bfc5d08168f599df1df83e584138f5f7012d757ad6f4bf4',
+    'a454e71790ff32218dee102e9e734cba18661eb3e0cfb95fa0d08c9c44cafa6e',
   '../../frontend/src/components/SymposiumProfilePicker.css':
     'fd2ab3e855f3cb1e1814de4e5c7206f1970fe9739efff7fb6e21a7df0390b310',
   '../../frontend/src/components/SymposiumProfileProposals.tsx':
@@ -1336,7 +1336,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/BackupsView.tsx':
     '12d153ee61c3c2e7e9fd1771369e49ba799a1530521c3db501f28d4eeee07dc2',
   '../../frontend/src/pages/ChatView.tsx':
-    '45035ed44097bede9ba3582b4590fc0b5a542283d835fafb8754edc39c5bbcbb',
+    '0adde5a152268b0f235212ee1c871aa579a92f183f81a9ef55f15b66d780cf15',
   '../../frontend/src/pages/ConnectionSetupView.tsx':
     'cbffe9d8e9bd438da3abf3118540310b6acedb635b61b1506b913ae374d18e43',
   '../../frontend/src/pages/ConnectionsRoute.tsx':
@@ -1344,7 +1344,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/ConnectionsView.tsx':
     'ff23af0f7f0c5c4e0388ee3e1f731b0a98079100d1a5ca86779748d9599d29b3',
   '../../frontend/src/pages/DesktopChatView.tsx':
-    '6fc1bb6df50781203588752fff0f873643f7c854e08df8989b390f26b6fcfba4',
+    '110f4018ec4cc0bb8075ba1d780a62d0d1a991db56f513f1542d332615702805',
   '../../frontend/src/pages/FileViewer.tsx':
     '0e00272198278445e891fcb707deabf5c1ce1dc5303262088e6ce1d695dd6a2c',
   '../../frontend/src/pages/MockupsView.css':
@@ -1380,7 +1380,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/__tests__/ConnectionsRoute.claude.test.tsx':
     '28d23b2e9da80244c23b9b5d4325b9fc50a66a007d521c63bea7048b04487440',
   '../../frontend/src/pages/__tests__/DesktopChatView.test.tsx':
-    'eb7697e4c4880a81d83c9167eb76a286a4b94e3b66868f5292a8eb9084a83619',
+    '1eb0787ab5e015e2f2a8d479b4934036484c6e2af4a07094e0e735d8d1901b44',
   '../../frontend/src/pages/__tests__/SecretRelaySetupView.test.tsx':
     '875bf9d65cb4d9dfd9616330d60f47aa134bdbc7caab39a4e1aa838a315c9bc9',
   '../../frontend/src/pages/__tests__/SessionLibraryDesktop.test.tsx':
@@ -1494,7 +1494,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/client/__tests__/messages-slice.test.ts':
     'ae0160c176f993c8be41a4f22b2bc787fa10eb952c565189bfd08203e557f071',
   '../../packages/client/__tests__/store.test.ts':
-    '062867ddf8c6a36726a7fd2e332f281dc7557fd0395d1967e42f8e24cb698a96',
+    'debf4b689dfb6c79fbfaca83445eb5099e5ccd97ef7fc1e483da1b0b3f06de51',
   '../../packages/client/src/__tests__/collaboration-conversation.test.ts':
     '91e1c75c1b6f27327fec21c1b8ea6a5d27b1438ab6dca873c45dc50403bb4fc5',
   '../../packages/client/src/__tests__/collaboration-source-setup.test.ts':
@@ -1544,7 +1544,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/client/src/sse-connection.ts':
     '8fca48e9da2c914ad276337ac3915fc20dafcf27630dabd15cb75284bc0f24fc',
   '../../packages/client/src/store.ts':
-    'ee90b71b491d7e63a17b68d5ae79f990dbff06284dbeb8998c1b12d91a1c9ac4',
+    '833748437627a682d73f294b57f48d242515e71160f8707a96f46a0e9d869b6f',
   '../../packages/client/src/telos-work-api.ts':
     '5424b9e9f0099c4855555788978b7848e2750b0287669c752f7b189f7508ae2c',
   '../../packages/harness/__tests__/approval-expiry.test.ts':
@@ -1720,7 +1720,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/deployment-store.ts':
     '06980f353fa11edc16a5e8f75fb8de4b4679853b979d71a1e3d819f76007e04a',
   '../../packages/protocol/src/event-store.ts':
-    '7d827774588569294cc8ec9970c7c710857f26998acf2a29dab12ab8f60b6b8c',
+    '7906cab58d34e2f3e111af1c4f24fad5f083309957ba2e6e73f218abc633315b',
   '../../packages/protocol/src/execution-ledger.ts':
     '3ae11ccb85fb7c03f137bab9be3750e3e2ce12762948ec205f650aa0a89df637',
   '../../packages/protocol/src/index.ts':

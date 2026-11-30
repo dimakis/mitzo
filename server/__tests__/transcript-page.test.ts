@@ -139,6 +139,34 @@ describe('createSessionEventCache', () => {
     expect(store.getSessionEventsInRange).toHaveBeenLastCalledWith('s', 0, 4, 4000);
   });
 
+  it('releases sessions that have not been read within the idle window', async () => {
+    let clock = 0;
+    const store = source(3);
+    const cache = createSessionEventCache(store, { idleMs: 1000, now: () => clock });
+    await cache.read('a');
+    clock = 600;
+    await cache.read('b');
+    clock = 1200;
+    cache.expireIdle();
+    expect(cache.retainedSessions).toBe(1);
+    await cache.read('b');
+    expect(store.getSessionEventsInRange).toHaveBeenCalledTimes(2);
+    clock = 5000;
+    cache.expireIdle();
+    expect(cache.retainedSessions).toBe(0);
+  });
+
+  it('keeps at most two memoized projections per session', async () => {
+    const store = source(3);
+    const cache = createSessionEventCache(store);
+    await cache.read('s');
+    const compute = vi.fn(() => ({}));
+    for (const through of [2, 4, 6]) cache.memo('s', through, 'k', compute);
+    cache.memo('s', 6, 'k', compute);
+    cache.memo('s', 2, 'k', compute);
+    expect(compute).toHaveBeenCalledTimes(4);
+  });
+
   it('evicts least recently read sessions and never retains an oversized one', async () => {
     const store = source(5);
     const cache = createSessionEventCache(store, { maxEvents: 8, maxSessions: 2 });

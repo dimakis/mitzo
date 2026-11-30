@@ -122,25 +122,58 @@ export function retainsOlderHistory(
   return window.olderBefore === null || window.olderBefore < olderBefore;
 }
 
-/** Install a page's boundary: drop non-contiguous older rows and record the loaded range. */
+/**
+ * Install a page's boundary and record the loaded range. Rows older than the
+ * page (sequenced before its boundary, plus unsequenced rows such as a hoisted
+ * initial prompt that preceded them in the view) either move ahead of the page
+ * when contiguous or are dropped together; they never land inside or after it.
+ * Pending optimistic rows and later local rows keep their place.
+ */
 export function applyHistoryPage(
   messages: MessagesState,
   window: HistoryWindow,
   sessionId: string,
   olderBefore: number | undefined,
   localThrough: number | undefined,
+  previous: readonly FinishedMessage[] = [],
+  isPending: (messageId: string) => boolean = () => false,
 ): { messages: MessagesState; historyWindow: NonNullable<HistoryWindow> } {
   if (olderBefore === undefined)
     return { messages, historyWindow: { sessionId, olderBefore: null } };
-  if (retainsOlderHistory(window, sessionId, olderBefore, localThrough))
-    return { messages, historyWindow: window! };
+  const identity = (message: FinishedMessage) =>
+    messageIdentity(message.messageId, message.symposiumProvenance);
+  let lastOlder = -1;
+  previous.forEach((message, index) => {
+    if (message.startedSeq !== undefined && message.startedSeq < olderBefore) lastOlder = index;
+  });
+  const olderOrder = new Map<string, number>();
+  previous.forEach((message, index) => {
+    if (
+      !isPending(message.messageId) &&
+      (message.startedSeq === undefined ? index < lastOlder : message.startedSeq < olderBefore)
+    )
+      olderOrder.set(identity(message), index);
+  });
+  const isOlder = (message: FinishedMessage) =>
+    message.startedSeq !== undefined
+      ? message.startedSeq < olderBefore
+      : olderOrder.has(identity(message));
+  const newer = messages.messages.filter((message) => !isOlder(message));
+  if (retainsOlderHistory(window, sessionId, olderBefore, localThrough)) {
+    const older = messages.messages
+      .filter(isOlder)
+      .sort(
+        (a, b) =>
+          (olderOrder.get(identity(a)) ?? a.startedSeq ?? -1) -
+          (olderOrder.get(identity(b)) ?? b.startedSeq ?? -1),
+      );
+    return {
+      messages: { ...messages, messages: [...older, ...newer] },
+      historyWindow: window!,
+    };
+  }
   return {
-    messages: {
-      ...messages,
-      messages: messages.messages.filter(
-        (message) => message.startedSeq === undefined || message.startedSeq >= olderBefore,
-      ),
-    },
+    messages: { ...messages, messages: newer },
     historyWindow: { sessionId, olderBefore },
   };
 }
@@ -1388,6 +1421,8 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
               sessionId,
               paging.olderBefore,
               localThrough,
+              original.messages.messages,
+              (messageId) => pendingOptimisticMessageIds.has(messageId),
             );
             return {
               messages: installed.messages,

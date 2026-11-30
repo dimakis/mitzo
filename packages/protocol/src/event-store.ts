@@ -5303,7 +5303,7 @@ export class EventStore {
     };
   }
 
-  /** Read the immutable transcript prefix belonging to a reconnect boundary. */
+  /** One bounded chunk of (afterSeq, throughSeq], for incremental transcript reads. */
   getSessionEventsInRange(
     sessionId: string,
     afterSeq: number,
@@ -5313,6 +5313,7 @@ export class EventStore {
     return this.conversationReplay.getSessionEventsInRange(sessionId, afterSeq, throughSeq, limit);
   }
 
+  /** Read the immutable transcript prefix belonging to a reconnect boundary. */
   getSessionEventsThroughCursor(sessionId: string, cursor: number): StoredEvent[] {
     return this.conversationReplay.getSessionEventsThroughCursor(sessionId, cursor);
   }

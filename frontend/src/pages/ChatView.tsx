@@ -103,6 +103,7 @@ import { SymposiumDirectorPanel } from '../components/SymposiumDirectorPanel';
 import { ChatInput, type ChatInputDraftControl } from '../components/ChatInput';
 import { VoiceSettings } from '../components/VoiceSettings';
 import { useMessages, useConnection, useTokens, useMitzoStore } from '@mitzo/client/hooks';
+import { useHistoryPages } from '../hooks/useHistoryPages';
 import { LAST_SESSION_KEY } from '../lib/constants';
 import { getPreferredModel, setPreferredModel } from '../lib/model-preference';
 import { useVoice } from '../hooks/useVoice';
@@ -141,16 +142,12 @@ function ChatViewContent() {
   const messages = useMessages();
   const historyLoading = useMitzoStore((s) => s.historyLoading);
   const historyError = useMitzoStore((s) => s.historyError);
-  const historyWindow = useMitzoStore((s) => s.historyWindow);
-  const olderHistoryLoading = useMitzoStore((s) => s.olderHistoryLoading);
-  const olderHistoryError = useMitzoStore((s) => s.olderHistoryError);
-  const historyReplyOriginals = useMitzoStore((s) => s.historyReplyOriginals);
-  const loadOlderMessages = useMitzoStore((s) => s.loadOlderMessages);
   const connection = useConnection();
   const tokens = useTokens();
   const sendError = useMitzoStore((s) => s.sendError);
   const sendStatus = useMitzoStore((s) => s.sendStatus);
   const activeSessionId = useMitzoStore((s) => s.sessions.active);
+  const historyPages = useHistoryPages(activeSessionId);
   const sessionMetadataRevision = useMitzoStore((s) => s.sessionMetadataRevision);
   const isSessionMetadataCurrent = useMitzoStore((s) => s.isSessionMetadataCurrent);
   const telosRoute = useTelosChatRoute(activeSessionId);
@@ -1984,17 +1981,7 @@ function ChatViewContent() {
                 ? (message) => setReplySelection({ session: activeSessionId, message })
                 : undefined,
             hideEmptyState: historyLoading || !!historyError,
-            earlierMessages:
-              !historyLoading &&
-              historyWindow?.sessionId === activeSessionId &&
-              historyWindow.olderBefore !== null
-                ? {
-                    loading: olderHistoryLoading,
-                    error: olderHistoryError,
-                    onLoad: () => void loadOlderMessages(),
-                  }
-                : undefined,
-            replyOriginals: historyReplyOriginals,
+            ...historyPages,
             beforeMessages: !isSymposium ? (
               <SessionLaunchOrigin origin={sessionLaunch.origin} />
             ) : undefined,
