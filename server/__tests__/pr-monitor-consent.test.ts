@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { EventStore } from '../../packages/protocol/src/event-store.js';
 import { createInteractiveAuth } from '../interactive-auth-core.js';
 import { PrMonitorConsent } from '../pr-monitor-consent.js';
@@ -180,6 +180,21 @@ it('starts standing auto-Watch without reauth or expiry, bound to the owner logi
       grantedBy: 'operator',
     }),
   ).toThrow('owner_login_unavailable');
+});
+it('resolves the agent-publish owner login only while it is current and unrevoked', async () => {
+  const f = await fixture();
+  expect(f.auth.authenticatedOperatorSession(f.login.id)).toEqual({
+    id: f.login.id,
+    expiresAt: f.login.expiresAt,
+  });
+  expect(f.auth.authenticatedOperatorSession('unknown-login')).toBeUndefined();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(f.login.expiresAt + 1);
+  expect(f.auth.authenticatedOperatorSession(f.login.id)).toBeUndefined();
+  clock.mockReturnValue(now);
+  f.store.revokeAuthSession(f.login);
+  expect(f.auth.authenticatedOperatorSession(f.login.id)).toBeUndefined();
+  clock.mockRestore();
 });
 it('stops standing Watch in one step and resumes it with bumped revisions', async () => {
   const f = await fixture();

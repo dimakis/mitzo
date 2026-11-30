@@ -4700,7 +4700,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../session-capability-grants.ts':
     'e96a506acaee354dfe373110475890cfe8d5874c4dacf72175c384658b0d05c4',
   '../session-capability-router.ts':
-    'ec86b0b794f02b4804c6639930e30c0fbbff578db1537c4bdedcfe7ced800c79',
+    'a9f83255c412062655fbf5a61a872401b3faa16ded06a7b2116dae8d551a8295',
   '../session-collaboration-router.ts':
     'b8a664532370c860c765e7a0779cbe922a28df88fe63b068959e6d979d226a9b',
   '../session-connection-tools.ts':
@@ -5131,7 +5131,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/pr-monitor.ts':
     '28f1c9e1d6ea79aaffb92fe6bdf043ddafb6208af270ff6d771bb6e2b8c1bfd7',
   '../__tests__/pr-monitor-consent.test.ts':
-    'bd9995c11f294d84a106a027495e44da2dbf444732575c88608910654bd9c130',
+    '405501b8232020b3783c9760b6e5061307016cc5622e31049ce701cf2d7fa3e6',
   '../__tests__/pr-monitor-github.test.ts':
     'b85c576c251a2719ffeb4c44871dadf1fdb87473cf60999bcf7636e7177c9c1b',
   '../__tests__/pr-monitor-observer.test.ts':
@@ -5144,17 +5144,17 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../pr-monitor-observer.ts': 'd3c0fd91d845a2ea986b367184f48ed37942e8022da0c26b88cdabe0b228e041',
   '../pr-monitor-runtime.ts': 'cb340e94d1c0cd10ff2556ea7f75a70ab7fc9888423c621ce6046910077c7bf3',
   '../__tests__/pr-monitor-application.test.ts':
-    'fa9d322c1568c722a368cd5903d0d70bff8b79e95cabb4f2d443138d0ba25535',
+    '98874888abc64e1d4d0f989a51f53e2490f723624e754823fe8d0dc82bd60dd5',
   '../__tests__/pr-monitor-centaur.test.ts':
     'eac06590ecb659b4252235448d7a0e63899a6defec1437fd18b51617ee66e401',
   '../__tests__/pr-monitor-controller.test.ts':
-    '6729dbae87ba0b9a1032ca6dbfb845b1dced9dd4fdeb6f891620dd3840415186',
+    '13d532463ddb310b183ecc5f61f0651ae4d02ac0d2ab4e44691cab5db5d39163',
   '../pr-monitor-application.ts':
     '41d6b1f3c6a2826390d0ab448442e72bdd7e47c0a75fdc223535d2e658d10e31',
   '../pr-monitor-author-policy.ts':
     '933a790188920368ef2a48738c0dfa46a51fd6fc325223cc5815c694acdf3e7d',
   '../pr-monitor-centaur.ts': '2ae376ef41f1ff6f7c6f4dcd7e7029a6b1445145985fa544f21a1f1bf27e5e47',
-  '../pr-monitor-controller.ts': 'f29332ac652f6175c9fe69044533d2ea608d156345f4d5800c5372692e410212',
+  '../pr-monitor-controller.ts': '9fc0b159c8cc41a83319fa75e8f326cc6655b2d78666d0f5dd882bd791f175b3',
   '../../packages/protocol/src/pr-monitor-lease.ts':
     'b5628c942d33c8662807327f088082868639a137c32a94faf38633a404143662',
   '../../packages/protocol/__tests__/pr-monitor-lease.test.ts':

@@ -294,6 +294,54 @@ it('auto-watches a PR the chat agent published under its owner login, once acros
   );
   await f.controller.close();
 });
+it('finishes an auto-Watch start that failed after the PR was registered', async () => {
+  const f = await fixture();
+  // A registration whose standing start failed (e.g. connection_busy) is left
+  // paused with no Watch. The next push must finish it, not skip it.
+  const stranded = randomUUID();
+  f.store.prMonitor.create('stranded', {
+    version: 1,
+    id: stranded,
+    revision: 1,
+    operatorId: 'ordinary:user',
+    conversationId: 'chat',
+    github: {
+      connectionId,
+      identityRevision: '1',
+      principalId: 'github:42',
+      repositoryId: 'repo-node',
+      prNodeId: 'pr-node',
+      owner: 'owner',
+      name: 'repo',
+      pr: 7,
+    },
+    execution: f.execution,
+    head: null,
+    watch: null,
+    autoFix: null,
+    merge: null,
+    lifecycle: 'paused',
+    lastAttemptAt: null,
+    lastSuccessfulRefreshAt: null,
+    nextRefreshAt: null,
+    snapshotRevision: 0,
+    eligibilityRevision: 0,
+    eligibilityDigest: 'a'.repeat(64),
+  });
+  f.read.mockClear();
+  expect(
+    await f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 }),
+  ).toEqual({ subscriptionId: stranded, started: true });
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.store.prMonitor.read('ordinary:user', 'chat', stranded).subscription).toMatchObject({
+    lifecycle: 'watching',
+    watch: { revision: 1, expiresAt: null },
+  });
+  expect(f.store.prMonitor.authority(stranded, 'pr-watch')).toMatchObject({
+    issuer: { realm: 'standing', grantedBy: 'agent-publish' },
+  });
+  await f.controller.close();
+});
 it('does not auto-watch without the owner login or exactly one matching read-only connection', async () => {
   const f = await fixture();
   const publish = () =>

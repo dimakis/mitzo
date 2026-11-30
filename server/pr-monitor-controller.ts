@@ -333,7 +333,16 @@ export function createPrMonitorController(options: Options) {
           v.subscription.github.name.toLowerCase() === name.toLowerCase() &&
           v.subscription.github.pr === input.pr,
       );
-    if (existing) return { subscriptionId: existing.subscription.id, started: false };
+    if (existing) {
+      const s = existing.subscription;
+      // Finish a start that did not complete (paused with no Watch yet). A Watch
+      // the operator stopped has a reference and stays stopped.
+      if (s.watch !== null || s.lifecycle !== 'paused')
+        return { subscriptionId: s.id, started: false };
+      authorize(owner);
+      startRegisteredWatch(owner, input.conversationId, s.id, 'agent-publish');
+      return { subscriptionId: s.id, started: true };
+    }
     const execution = options.execution(input.conversationId);
     const candidates = (options.connectionIds?.() ?? []).flatMap((id) => {
       try {
