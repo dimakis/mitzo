@@ -442,4 +442,39 @@ describe('PR monitor event-store owner', () => {
       .map((v) => v.subscription.lifecycle);
     expect(renewable.filter((l) => l === 'removed' || l === 'merged')).toEqual([]);
   });
+  it('keeps finished subscriptions finished through a reversible stop', () => {
+    const s = open();
+    const db = (s as unknown as { db: import('better-sqlite3').Database }).db;
+    const create = (n: number, lifecycle?: string) => {
+      const subscriptionId = randomUUID();
+      s.prMonitor.create(`request-${n}`, {
+        ...input(),
+        id: subscriptionId,
+        github: { ...input().github, pr: n, prNodeId: `pr-node-${n}` },
+      });
+      if (lifecycle)
+        db.prepare(
+          `UPDATE pr_monitor_subscriptions SET data=json_set(data,'$.subscription.lifecycle',?) WHERE id=?`,
+        ).run(lifecycle, subscriptionId);
+      return subscriptionId;
+    };
+    const merged = create(1, 'merged');
+    const removed = create(2, 'removed');
+    const closed = create(3, 'closed');
+    const active = create(4);
+    const before = (id: string) => s.prMonitor.read('ordinary:user', 'chat', id).subscription;
+    const revisions = [merged, removed, closed].map((id) => before(id).revision);
+    // Removal preparation stops the conversation; the operator then keeps it.
+    s.prMonitor.stopConversation('chat', 'stopped');
+    expect([merged, removed, closed].map((id) => before(id).lifecycle)).toEqual([
+      'merged',
+      'removed',
+      'closed',
+    ]);
+    expect([merged, removed, closed].map((id) => before(id).revision)).toEqual(revisions);
+    expect(before(active).lifecycle).toBe('paused');
+    // Finished rows still don't count: 2 renewable (closed + active) of 20.
+    for (let n = 10; n < 28; n++) create(n);
+    expect(() => create(28)).toThrow('subscription_limit');
+  });
 });
