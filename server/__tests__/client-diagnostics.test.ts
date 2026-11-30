@@ -12,6 +12,10 @@ const context = { build, platform: 'ios', route: 'chat', uptimeMs: 1830 };
 
 function app(limit?: number) {
   const server = express();
+  server.use((req, res, next) => {
+    res.locals.authSession = { id: req.header('x-test-login') ?? 'login-a' };
+    next();
+  });
   server.use('/api/telemetry/client', createClientDiagnosticsRouter({ maxEventsPerMinute: limit }));
   return server;
 }
@@ -85,5 +89,12 @@ describe('client diagnostics beacon', () => {
     expect(log.warn).toHaveBeenCalledWith('Client diagnostics rate limited', {
       code: 'client_diagnostics_rate_limited',
     });
+    // Another device's boot evidence is not lost to one client's error loop.
+    await request(server)
+      .post('/api/telemetry/client/events')
+      .set('x-test-login', 'login-b')
+      .send({ kind: 'boot', ...context })
+      .expect(204);
+    expect(log.info).toHaveBeenCalledTimes(3);
   });
 });

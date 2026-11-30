@@ -3,9 +3,12 @@ import { it, expect, afterEach } from 'vitest';
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { AppNavigationBridge } from '../AppNavigationBridge';
-import { requestAppNavigation } from '../../lib/app-navigation';
+import { requestAppNavigation, _resetForTest } from '../../lib/app-navigation';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  _resetForTest();
+});
 
 function renderApp() {
   render(

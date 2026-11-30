@@ -1127,7 +1127,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/lib/__tests__/model-visibility.test.ts':
     '8b188e665125f89f2036cfab8cbe3941ad9ff3f8893d7834e1eca2f914167b30',
   '../../frontend/src/lib/__tests__/push.test.ts':
-    'b61e1c334241775e75ca3d01616619e9df0f4d1396496c1c9d15eb36718e89f4',
+    '77e5881fe2370e79921b44b9410f9063e5f8c6719edd1868456e6142f0604f7c',
   '../../frontend/src/lib/__tests__/reviewed-outbox-storage.test.ts':
     'fe1636cbc7ba356dcd5833b77e8e6737b618518dce688356994a22753f46dc75',
   '../../frontend/src/lib/__tests__/session-activity.test.ts':

@@ -31,20 +31,24 @@ const withoutQuery = (frame: string) => frame.replace(/\?[^:)\s]*/g, '');
 
 export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: number } = {}) {
   const limit = options.maxEventsPerMinute ?? 60;
+  // One budget per login, so one device's error loop cannot hide another's boot.
+  // The window resets every minute, which also bounds the map to recent logins.
   let windowStart = 0;
-  let accepted = 0;
-  let limitReported = false;
+  const accepted = new Map<string, number>();
+  const limited = new Set<string>();
   const router = express.Router();
   router.post('/events', express.json({ limit: '16kb' }), (req, res) => {
     const now = Date.now();
     if (now - windowStart >= 60_000) {
       windowStart = now;
-      accepted = 0;
-      limitReported = false;
+      accepted.clear();
+      limited.clear();
     }
-    if (accepted >= limit) {
-      if (!limitReported) {
-        limitReported = true;
+    const login = String(res.locals.authSession?.id ?? 'unidentified');
+    const count = accepted.get(login) ?? 0;
+    if (count >= limit) {
+      if (!limited.has(login)) {
+        limited.add(login);
         log.warn('Client diagnostics rate limited', { code: 'client_diagnostics_rate_limited' });
       }
       res.sendStatus(429);
@@ -55,7 +59,7 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
       res.sendStatus(400);
       return;
     }
-    accepted += 1;
+    accepted.set(login, count + 1);
     const event = parsed.data;
     const context = {
       clientBuild: event.build.sha,

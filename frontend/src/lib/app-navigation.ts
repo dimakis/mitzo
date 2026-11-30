@@ -8,6 +8,12 @@ type Navigator = (path: string) => void;
 let navigator: Navigator | undefined;
 let pendingPath: string | undefined;
 
+/** @internal test-only — forget the registered router and any held path */
+export function _resetForTest(): void {
+  navigator = undefined;
+  pendingPath = undefined;
+}
+
 export function requestAppNavigation(path: string): void {
   if (navigator) navigator(path);
   else pendingPath = path;

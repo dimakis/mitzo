@@ -36,11 +36,15 @@ import { Capacitor } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
 import { apiFetch } from '../api-fetch';
 import { initPushNotifications, _resetForTest } from '../push';
-import { registerAppNavigator } from '../app-navigation';
+import {
+  registerAppNavigator,
+  _resetForTest as _resetAppNavigationForTest,
+} from '../app-navigation';
 
 beforeEach(() => {
   vi.clearAllMocks();
   _resetForTest();
+  _resetAppNavigationForTest();
   Object.keys(pushListeners).forEach((k) => delete pushListeners[k]);
   // Restore default mock returns after clearAllMocks resets them
   vi.mocked(PushNotifications.requestPermissions).mockResolvedValue({ receive: 'granted' });
