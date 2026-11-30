@@ -3838,7 +3838,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/terminal-plan-adviser.test.ts':
     'e657b5709800d2f3c769e76ede818a8c5336f36a5184be315d06e28550bee459',
   '../__tests__/terminal-router.test.ts':
-    '50bfe235f375d6ab4456917f44c4c02bcac66680247e9eef168b378f8c8dec22',
+    'a9edfe5e5d96f2975ce1f15fde1f8b2ccb5979a1ccc00c16cdec782f527f44cd',
   '../__tests__/terminal-targets.test.ts':
     '84f916210a672a8f4b4ab96c93c1bbfe02f856590cb1a5f843a8561f4fc10294',
   '../__tests__/tool-builder-responses.test.ts':
@@ -5049,7 +5049,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '8b7ab6e3a4ae1ec5106bba34cc8fd7809597e6d22093b4cc3f6e29b7124c5116',
   '../terminal-adviser.ts': 'c4a57e13f28b04f01b6dc2a71c2ccd357a6e469a46d7ad9a0a559e0c9ee54760',
   '../terminal-plan-adviser.ts': '61208a378b3dcba9730b30f175afb2f7e91f8864b04be096c3ebf63d5e1f2663',
-  '../terminal-router.ts': 'f813b15b6d88269b9ddac30e1a1dc883164ec6c41fa3589e51019bcd4680d852',
+  '../terminal-router.ts': '0aa9571becaf61b1ea20c9a69f41df30f13d11b3a152eba34e42a1e5431eb0f9',
   '../terminal-service.ts': '31154a0174ba723a6bc55e0947cdb06911c87248de2a40b207c024dff340d3e4',
   '../tool-builder-router.ts': '098b60cbc463a81cb3a43fa45a6fcd0ddba309ae6c4ef1ba3b69a26c2c916bd5',
   '../tool-builder-runtime.ts': 'b854fbfa534a8d47f249e1ba8edf65009719ece8c2718d213f29589001e47f05',

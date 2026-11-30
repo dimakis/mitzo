@@ -226,6 +226,63 @@ it('binds output transport to operator logout and expiry', async () => {
   expect(release).toHaveBeenCalled();
 });
 
+it('closes a stalled output stream once and never writes after ending it', async () => {
+  const release = vi.fn();
+  let emit: (event: unknown) => void = () => {};
+  let backlog = 0;
+  const writesAfterEnd: string[] = [];
+  let serverResponse: express.Response | undefined;
+  const app = express();
+  app.use((_req, res, next) => {
+    serverResponse = res;
+    // A client that stopped reading (a suspended phone) leaves output buffered.
+    Object.defineProperty(res, 'writableLength', { get: () => backlog });
+    const write = res.write.bind(res) as (chunk: string) => boolean;
+    res.write = ((chunk: string) => {
+      if (res.writableEnded) writesAfterEnd.push(chunk);
+      return write(chunk);
+    }) as typeof res.write;
+    next();
+  });
+  app.use(
+    '/api/terminals',
+    createTerminalRouter({
+      authorize: (_req, res, next) => {
+        res.locals.authSession = { id: 'stalled-login', expiresAt: Date.now() + 60000 };
+        next();
+      },
+      service: {
+        bindOwner: vi.fn(),
+        get: () => ({}),
+        subscribe: async (_owner: string, _id: string, listener: (event: unknown) => void) => {
+          emit = listener;
+          listener({ type: 'snapshot', data: 'first', seq: 1 });
+          return release;
+        },
+      } as never,
+      observeAuth: () => () => {},
+    }),
+  );
+  diagnostics.warn.mockClear();
+  const response = request(app).get('/api/terminals/term-stalled/events').buffer(false);
+  await new Promise<void>((resolve, reject) => {
+    response.end((error) => (error ? reject(error) : resolve()));
+    response.on('response', () => {
+      backlog = 300 * 1024;
+      emit({ type: 'output', data: 'stalled', seq: 2 });
+      emit({ type: 'output', data: 'after-end', seq: 3 });
+    });
+  });
+  // A late transport error is reported, not left to crash the process.
+  expect(serverResponse?.listenerCount('error')).toBeGreaterThan(0);
+  expect(writesAfterEnd).toEqual([]);
+  expect(release).toHaveBeenCalledTimes(1);
+  expect(diagnostics.warn).toHaveBeenCalledWith(
+    'Terminal output stream closed',
+    expect.objectContaining({ code: 'terminal_stream_backpressure', terminalId: 'term-stalled' }),
+  );
+});
+
 it('exposes only server supplied adviser accounts and explicit reviewed context', async () => {
   const ask = vi.fn(async () => ({ text: 'Try pwd', commands: ['pwd'] }));
   const app = express();
