@@ -42,7 +42,7 @@ it('records actual runtime attestation without freezing evolving knowledge paylo
 });
 it('records the staged image Codex version and never carries a previous image declaration', () => {
   const output = updateReleasePins({ ...input, codexVersion: '0.171.0' });
-  expect(output.manifest.runtime.codexVersion).toBe('0.171.0');
+  expect(output.manifest.runtime).toMatchObject({ codexVersion: '0.171.0' });
   const stale = { ...input.manifest, runtime: { codexVersion: '0.160.0' } };
   expect(updateReleasePins({ ...input, manifest: stale }).manifest.runtime).not.toHaveProperty(
     'codexVersion',
