@@ -185,6 +185,8 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/logger.test.ts': '85d7949fc6644fe3bb65071e258fad21251623bd6e2c791eaa647f14d8703252',
   '../__tests__/observability-config.test.ts':
     'fa39ed82f927a0900ee382a24612c2c24a911c844d95163fc4dfa43a821a3e2c',
+  '../../infra/knowledge-enrollment-defaults.json':
+    '26f0f9735a6ef515ea498b619a0a890af9fd26c00640f82823159ea6631c6d37',
   '../../infra/grafana/provisioning/dashboards/json/mitzo-observability.json':
     '66726c8d132555d62821e320b339584e9f77d1f310b7dd68e7c574492194b353',
   '../../infra/grafana/provisioning/datasources/datasources.yaml':
@@ -1875,7 +1877,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/__tests__/browser-failure-evidence.test.ts':
     'ef26c2c00f317546828abca53c51492cd55b50c6f9d70a6f3143691065081cc1',
   '../../scripts/__tests__/check-knowledge-enrollment.test.mjs':
-    'c3c5877ceb70f54f9b342fb91943d222b12340ed9754274a5ad219866deea3a9',
+    'ae613084b81cd843c3829d0efecea60d664fc53cc2e224c3380c880490f2a18d',
   '../../scripts/__tests__/ci-browser-batches.test.ts':
     'a478253583610123b02e6de95f8b9697bf17d76fd26b9c69320a4f9867c6c56e',
   '../../scripts/__tests__/ci-browser-container.test.ts':
@@ -1953,7 +1955,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/build-zod3-security-backport.mjs':
     '3136d80c7b8d4b3c1a62c04b62d144a0fee2c3363d560e1c7d39432d624aadb8',
   '../../scripts/check-knowledge-enrollment.mjs':
-    '42c6047138f3ecf3f6c4a06c682dfc122c83e3a142851f9cbc5ccf442220aee7',
+    'ecfa208702deb23e7a4043b75544f03b3137cf287c3d3cf9f0b5a9c368aa8090',
   '../../scripts/check-reviewed-handler-artifacts.mjs':
     'aac8740d65571744f34bfb74262c9f257bb1d52fc39214ca7db51a05e0f30755',
   '../../scripts/ci-browser-batch-reporter.mjs':
@@ -4244,6 +4246,8 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../knowledge-adapter-cache.ts':
     'f09f340f2b8e112b30f24b085d1a34c332dd317a409f86870cc9177a26fefa8f',
   '../knowledge-draft-store.ts': '1d412689921f7a04a10f7f4842486321bc970d9b9ea6f6a983ff2a948094b639',
+  '../knowledge-last-known-good.ts':
+    '1d504885bb74f019bd93b34d497282097469e80c3d6a111f88fa37ee881fcf2a',
   '../knowledge-library-runtime.ts':
     'e0ad96249c276bf5b640197adda676f14121be592abd88f99d5002fc37838c93',
   '../knowledge-library-source.ts':

@@ -21,6 +21,7 @@ function fixture({
   candidate = true,
   changed = false,
   token = 'candidate-token',
+  legacyActive = false,
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'enrollment-guard-'));
   roots.push(root);
@@ -30,6 +31,14 @@ function fixture({
   mkdirSync(next);
   mkdirSync(join(current, 'scripts'));
   writeFileSync(join(current, 'scripts/start.sh'), '#!/bin/bash\n');
+  // The active release already declares default-on unless it predates it.
+  if (!legacyActive) {
+    mkdirSync(join(current, 'infra'));
+    copyFileSync(
+      'infra/knowledge-enrollment-defaults.json',
+      join(current, 'infra/knowledge-enrollment-defaults.json'),
+    );
+  }
   const config = join(root, 'store.json');
   const other = join(root, 'other.json');
   const publisher = join(root, 'publisher.json');
@@ -104,6 +113,37 @@ it.each([{ candidate: false }, { changed: true }])(
   },
 );
 it('allows the same parsed enrollment', () => expect(fixture().run().status).toBe(0));
+it('makes the first default-on deploy an explicit enrollment change', () => {
+  // The running release predates default-on: with the key unset it served no
+  // Local Mac knowledge, so enabling it needs the operator's acknowledgement.
+  const f = fixture({ legacyActive: true });
+  const unacknowledged = f.run();
+  expect(unacknowledged.status).toBe(1);
+  expect(unacknowledged.stderr).toContain('knowledge_enrollment_change_requires_opt_out');
+  const acknowledged = f.run(['--allow-knowledge-enrollment-change']);
+  expect(acknowledged.status).toBe(0);
+  expect(acknowledged.stdout).toContain('explicit-change');
+  // Explicit settings mean the same thing before and after default-on.
+  for (const value of ['1', '0']) {
+    for (const dir of [f.current, f.next])
+      writeFileSync(
+        join(dir, '.env'),
+        readFileSync(join(dir, '.env'), 'utf8').replace(/MITZO_LOCAL_KNOWLEDGE_ENABLED=.\n/, '') +
+          `MITZO_LOCAL_KNOWLEDGE_ENABLED=${value}\n`,
+      );
+    expect(f.run().status).toBe(0);
+  }
+});
+it('rejects an unreadable release default declaration', () => {
+  const f = fixture();
+  writeFileSync(
+    join(f.current, 'infra/knowledge-enrollment-defaults.json'),
+    '{"localKnowledge":1}',
+  );
+  const result = f.run();
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('knowledge_enrollment_metadata_unreadable');
+});
 it.each(['dotenv', 'plist'])(
   'preserves effective Local Mac knowledge enrollment from %s settings',
   (source) => {

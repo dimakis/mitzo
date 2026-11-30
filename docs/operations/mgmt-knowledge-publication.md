@@ -332,6 +332,16 @@ presence checks for a still-enrolled candidate or runtime preflight. The deploym
 or candidate metadata are rejected before checks, builds or host actions. The
 option is per invocation and is not saved as a default.
 
+Local Mac knowledge is on by default for an enrolled store, and
+`MITZO_LOCAL_KNOWLEDGE_ENABLED=0` opts out. Each release declares this in
+`infra/knowledge-enrollment-defaults.json`. A running release without that file
+predates default-on and served Local Mac knowledge only for `=1`. The guard
+therefore reads an unset key on that side as off. The first default-on deploy
+over such a release is then reported as an enrollment change and needs
+`--allow-knowledge-enrollment-change` once. Before acknowledging it, check that
+publication is current: a host that has never recorded a verified bundle refuses
+Local Mac turns until publication succeeds.
+
 Keep enrollment configuration and credentials in private host configuration and
 copy the canonical active settings when staging subsequent releases. This guard
 compares installed settings currently on disk, not a historical snapshot of the
