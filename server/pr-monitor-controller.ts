@@ -47,7 +47,12 @@ type Options = {
     assertCurrent: () => void,
   ): Promise<GitHubReadResponse>;
   eligibleAuthors: PrMonitorAuthorPolicy;
+  /** Agent-publish auto-start: the chat's current operator login, if any. */
+  ownerLogin?(conversationId: string): AuthSession | undefined;
+  /** Agent-publish auto-start: candidate operator connection IDs. */
+  connectionIds?(): string[];
 };
+type GrantedBy = 'agent-publish' | 'operator';
 /** Application-owned registration/observation only. No browser attachment, model
  * process or command is created to reconcile a retained explicit Watch. */
 export function createPrMonitorController(options: Options) {
@@ -157,7 +162,12 @@ export function createPrMonitorController(options: Options) {
   /** v008: registering a PR starts standing read-only Watch at once. The
    * deterministic request ID makes a retried registration finish a start that
    * did not complete, without restarting a Watch the operator has stopped. */
-  function startRegisteredWatch(auth: AuthSession, conversationId: string, id: string) {
+  function startRegisteredWatch(
+    auth: AuthSession,
+    conversationId: string,
+    id: string,
+    grantedBy: GrantedBy,
+  ) {
     const view = options.eventStore.prMonitor.read('ordinary:user', conversationId, id);
     const s = view.subscription;
     if (s.watch !== null || s.lifecycle !== 'paused') return;
@@ -167,7 +177,7 @@ export function createPrMonitorController(options: Options) {
       subscriptionId: id,
       expectedRevision: s.revision,
       expectedAuthorityRevision: 0,
-      grantedBy: 'operator',
+      grantedBy,
     });
   }
   const context = (auth: AuthSession, id: string) => {
@@ -178,7 +188,12 @@ export function createPrMonitorController(options: Options) {
       return { executionAvailable: false, executionDigest: null };
     }
   };
-  async function register(auth: AuthSession, conversationId: string, raw: unknown) {
+  async function register(
+    auth: AuthSession,
+    conversationId: string,
+    raw: unknown,
+    grantedBy: GrantedBy = 'operator',
+  ) {
     const input = PrMonitorRegisterSchema.parse(raw);
     authorize(auth);
     const execution = structuredClone(options.execution(conversationId));
@@ -206,7 +221,7 @@ export function createPrMonitorController(options: Options) {
         !isDeepStrictEqual(s.execution, execution)
       )
         throw Error('request_conflict');
-      startRegisteredWatch(auth, conversationId, id);
+      startRegisteredWatch(auth, conversationId, id, grantedBy);
       return registered(auth, conversationId, id);
     }
     const key = digest([auth.id, conversationId, input]);
@@ -283,7 +298,7 @@ export function createPrMonitorController(options: Options) {
         eligibilityRevision: 0,
         eligibilityDigest: digest([]),
       });
-      startRegisteredWatch(auth, conversationId, id);
+      startRegisteredWatch(auth, conversationId, id, grantedBy);
       return registered(auth, conversationId, id);
     })().finally(() => {
       pending.delete(key);
@@ -292,10 +307,73 @@ export function createPrMonitorController(options: Options) {
     pending.set(key, operation);
     return operation;
   }
+  /** v008: after the chat's agent publishes or pushes a PR through the managed
+   * publisher, watch it under the chat's operator login and its single
+   * configured read-only GitHub connection for that repository. A PR already
+   * registered in this chat, including one the operator stopped, is left as
+   * it is; repeated pushes reuse one deterministic registration. */
+  async function autoRegister(input: { conversationId: string; repository: string; pr: number }) {
+    const owner = options.ownerLogin?.(input.conversationId);
+    if (!owner) throw Error('owner_login_unavailable');
+    const parts = input.repository.split('/');
+    const [repoOwner, name] = parts;
+    if (
+      parts.length !== 2 ||
+      !repoOwner ||
+      !name ||
+      !Number.isSafeInteger(input.pr) ||
+      input.pr < 1
+    )
+      throw Error('invalid_pull_request');
+    const existing = options.eventStore.prMonitor
+      .list('ordinary:user', input.conversationId)
+      .find(
+        (v) =>
+          v.subscription.github.owner.toLowerCase() === repoOwner.toLowerCase() &&
+          v.subscription.github.name.toLowerCase() === name.toLowerCase() &&
+          v.subscription.github.pr === input.pr,
+      );
+    if (existing) return { subscriptionId: existing.subscription.id, started: false };
+    const execution = options.execution(input.conversationId);
+    const candidates = (options.connectionIds?.() ?? []).flatMap((id) => {
+      try {
+        const c = options.connection(id);
+        if (!c) return [];
+        return [
+          selectedConnection(
+            id,
+            String(c.revision),
+            `${repoOwner}/${name}`,
+            execution.binding.account.accountId,
+          ),
+        ];
+      } catch {
+        return [];
+      }
+    });
+    if (candidates.length !== 1)
+      throw Error(candidates.length ? 'connection_ambiguous' : 'connection_unavailable');
+    const registeredPr = await register(
+      owner,
+      input.conversationId,
+      {
+        requestId: `agent-publish:${repoOwner.toLowerCase()}/${name.toLowerCase()}#${input.pr}`,
+        connectionId: candidates[0].id,
+        connectionRevision: candidates[0].revision,
+        owner: repoOwner,
+        name,
+        pr: input.pr,
+        expectedExecutionDigest: digest(execution),
+      },
+      'agent-publish',
+    );
+    return { subscriptionId: registeredPr.projection.subscription.id, started: true };
+  }
   return {
     consent: runtime.consent,
     context,
     register,
+    autoRegister,
     list: (auth: AuthSession, id: string) => {
       authorize(auth);
       return options.eventStore.prMonitor

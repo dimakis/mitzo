@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
 import { EventStore } from '../../packages/protocol/src/event-store.js';
 import { createPrMonitorController } from '../pr-monitor-controller.js';
 import { createInteractiveAuth } from '../interactive-auth-core.js';
@@ -105,7 +106,10 @@ async function fixture(path = ':memory:') {
         if (!executionAvailable) throw Error('conversation_unavailable');
         return execution;
       },
-      connection: () => connection,
+      // The registered connection, plus a second identical one under its own ID
+      // so auto-start can see an ambiguous repository match.
+      connection: (id) =>
+        id === secondConnectionId ? { ...connection, id: secondConnectionId } : connection,
       auth: {
         hasPersistentRevocationAuthority: auth.hasPersistentRevocationAuthority,
         isInteractive: auth.isAuthenticatedOperatorSessionId,
@@ -113,7 +117,12 @@ async function fixture(path = ':memory:') {
       },
       read,
       eligibleAuthors: ['owner'],
+      ownerLogin: (conversationId) => (conversationId === 'chat' && ownerKnown ? login : undefined),
+      connectionIds: () => connectionIds,
     });
+  const secondConnectionId = randomUUID();
+  let ownerKnown = true;
+  let connectionIds = [connectionId];
   let controller = makeController();
   const input = {
     requestId: 'register',
@@ -157,6 +166,13 @@ async function fixture(path = ':memory:') {
     loseConnection: () => {
       connection = { ...connection, revision: 2 };
     },
+    forgetOwner: () => {
+      ownerKnown = false;
+    },
+    setConnectionIds: (ids: string[]) => {
+      connectionIds = ids;
+    },
+    secondConnectionId,
   };
 }
 it('reconciles a missed push after a cold SQLite/auth restart and keeps standing observation through logout without a browser or model turn', async () => {
@@ -239,6 +255,64 @@ it('does not restart a stopped Watch when the same registration is retried', asy
     lifecycle: 'paused',
     watch: { revision: 2 },
   });
+  await f.controller.close();
+});
+it('auto-watches a PR the chat agent published under its owner login, once across pushes', async () => {
+  const f = await fixture();
+  const first = await f.controller.autoRegister({
+    conversationId: 'chat',
+    repository: 'owner/repo',
+    pr: 7,
+  });
+  expect(first.started).toBe(true);
+  const s = f.store.prMonitor.read('ordinary:user', 'chat', first.subscriptionId).subscription;
+  expect(s).toMatchObject({
+    lifecycle: 'watching',
+    github: { owner: 'owner', name: 'repo', pr: 7 },
+  });
+  expect(f.store.prMonitor.authority(s.id, 'pr-watch')).toMatchObject({
+    expiresAt: null,
+    issuer: { realm: 'standing', grantedBy: 'agent-publish', authSessionId: f.login.id },
+  });
+  // A later push reuses the same subscription without new GitHub reads.
+  f.read.mockClear();
+  expect(
+    await f.controller.autoRegister({ conversationId: 'chat', repository: 'Owner/Repo', pr: 7 }),
+  ).toEqual({ subscriptionId: s.id, started: false });
+  expect(f.read).not.toHaveBeenCalled();
+  // A Watch the operator stopped stays stopped on the next push.
+  f.controller.consent.revoke(f.login, {
+    requestId: 'stop',
+    conversationId: 'chat',
+    subscriptionId: s.id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: 1,
+  });
+  await f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 });
+  expect(f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription.lifecycle).toBe(
+    'paused',
+  );
+  await f.controller.close();
+});
+it('does not auto-watch without the owner login or exactly one matching read-only connection', async () => {
+  const f = await fixture();
+  const publish = () =>
+    f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 });
+  f.setConnectionIds([]);
+  await expect(publish()).rejects.toThrow('connection_unavailable');
+  // An unknown ID never matches.
+  f.setConnectionIds([randomUUID()]);
+  await expect(publish()).rejects.toThrow('connection_unavailable');
+  // Two read-only connections allow the repository: refuse rather than guess.
+  f.setConnectionIds([connectionId, f.secondConnectionId]);
+  await expect(publish()).rejects.toThrow('connection_ambiguous');
+  f.forgetOwner();
+  await expect(publish()).rejects.toThrow('owner_login_unavailable');
+  await expect(
+    f.controller.autoRegister({ conversationId: 'chat', repository: 'not-a-repo', pr: 7 }),
+  ).rejects.toThrow();
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.store.prMonitor.list('ordinary:user', 'chat')).toEqual([]);
   await f.controller.close();
 });
 it('fences mutable connection/execution state and durable logout before background reads', async () => {
