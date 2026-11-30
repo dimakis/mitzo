@@ -36,7 +36,11 @@ const runtime = { codex, responses, vertex, openshell, shell, shellRoute, native
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((p) => rmSync(p, { recursive: true, force: true })));
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-function fixture(wrappedRevision = false, currentSource = false) {
+function fixture(
+  wrappedRevision = false,
+  currentSource = false,
+  acceptedCodexVersion = SUPPORTED_CODEX_CLI_VERSION,
+) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'release-shell-')));
   roots.push(root);
   const previous = join(root, 'previous'),
@@ -69,10 +73,8 @@ function fixture(wrappedRevision = false, currentSource = false) {
       .join('\n') +
     '\n});\n';
   writeFileSync(join(candidate, 'server/connections/reviewed-handler-artifacts.ts'), manifest);
-  writeFileSync(
-    join(candidate, 'docs/spikes/openshell-codex/runtime-codex-version'),
-    SUPPORTED_CODEX_CLI_VERSION,
-  );
+  const pin = join(candidate, 'docs/spikes/openshell-codex/runtime-codex-version');
+  writeFileSync(pin, acceptedCodexVersion);
   git('add', '.');
   git(
     '-c',
@@ -86,6 +88,9 @@ function fixture(wrappedRevision = false, currentSource = false) {
   );
   const commit = git('rev-parse', 'HEAD');
   git('update-ref', 'refs/remotes/origin/main', commit);
+  // The candidate checkout carries the current pin. The accepted prior
+  // release's pin is read only from its Git blob.
+  writeFileSync(pin, SUPPORTED_CODEX_CLI_VERSION + '\n');
   writeFileSync(
     join(previous, 'release.txt'),
     `source_commit=${commit}\nsource_tree=${git('rev-parse', 'HEAD^{tree}')}\n`,
@@ -125,7 +130,7 @@ function fixture(wrappedRevision = false, currentSource = false) {
       'ordinary-openshell-codex-owner-v1',
       revision,
       Object.entries(artifacts).sort(([a], [b]) => a.localeCompare(b)),
-      SUPPORTED_CODEX_CLI_VERSION,
+      acceptedCodexVersion,
       cliSha256,
       env.MITZO_OPENSHELL_IMAGE,
       seedStackManifest,
@@ -140,7 +145,19 @@ function fixture(wrappedRevision = false, currentSource = false) {
       .join('\n') + '\nSECRET=synthetic-only\n';
   writeFileSync(join(candidate, '.env'), source, { mode: 0o600 });
   writeFileSync(join(previous, '.env'), source, { mode: 0o600 });
-  return { candidate, previous, env, source, declaration, cli, policy, stack, commit, git };
+  return {
+    candidate,
+    previous,
+    env,
+    source,
+    declaration,
+    cli,
+    cliSha256,
+    policy,
+    stack,
+    commit,
+    git,
+  };
 }
 it('renews an OpenShell-only release after proving its original accepted CLI contract and preserves its target identity', () => {
   const f = fixture();
@@ -231,6 +248,73 @@ it('accepts the wrapped revision literal used by previous accepted releases', ()
       .revision,
   ).toBe('previous-reviewed-release');
 });
+it('renews the OpenShell declaration across the reviewed 0.160.0 to 0.171.0 Codex CLI upgrade', () => {
+  // Deploy 3 regression: the accepted prior release pinned 0.160.0 and the
+  // candidate pins 0.171.0. Update this case with the reviewed upgrade table.
+  expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.171.0');
+  const f = fixture(false, false, '0.160.0');
+  const config = shell.openShellRuntimeConfig(f.env)!;
+  const target = ordinaryOpenShellCodexTarget({ ...f.declaration, config });
+  const result = prepareRuntimeDeclarations(f.candidate, f.source, runtime);
+  expect(result).toEqual({ changed: true, targets: [target] });
+  const renewed = parse(readPrivateEnvironment(join(f.candidate, '.env')));
+  expect(
+    JSON.parse(readFileSync(renewed.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+  ).toEqual({
+    ...f.declaration,
+    runtimeContractRevision: openshell.ordinaryOpenShellCodexContractRevision(config, f.cliSha256),
+  });
+  // start.sh's check and the server's target loader both accept the renewed
+  // declaration, with the original target id, namespace and API route.
+  expect(checkRuntimeDeclarations(renewed, runtime)).toEqual([target]);
+  expect(openshell.loadOrdinaryOpenShellCodexTarget(renewed)?.target).toEqual(target);
+  expect({
+    ...renewed,
+    MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE: f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE,
+  }).toEqual({ ...f.env, SECRET: 'synthetic-only' });
+  // The prior release's selected declaration is never rewritten.
+  expect(
+    JSON.parse(readFileSync(f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+  ).toEqual(f.declaration);
+  const unchanged = readPrivateEnvironment(join(f.candidate, '.env'));
+  expect(prepareRuntimeDeclarations(f.candidate, unchanged, runtime).changed).toBe(false);
+});
+it('admits only the exact reviewed (accepted, current) Codex pin pair', () => {
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.160.0', '0.171.0')).toBe(true);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.171.0', '0.160.0')).toBe(false);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.160.0', '0.172.0')).toBe(false);
+  expect(openshell.isReviewedOpenShellCodexCliUpgrade('0.159.0', '0.171.0')).toBe(false);
+});
+it.each(['0.159.0', '0.170.0', '0.172.0'])(
+  'refuses an unreviewed Codex CLI change from %s without rewriting the environment',
+  (accepted) => {
+    const f = fixture(false, false, accepted);
+    expect(() => prepareRuntimeDeclarations(f.candidate, f.source, runtime)).toThrow();
+    expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(f.source);
+  },
+);
+it.each(['binary', 'policy', 'stack', 'namespace', 'image'])(
+  'still refuses %s drift across the reviewed Codex CLI upgrade',
+  (kind) => {
+    const f = fixture(false, false, '0.160.0');
+    let source = f.source;
+    if (kind === 'binary')
+      writeFileSync(
+        f.cli,
+        Buffer.concat([Buffer.from('cffaedfe', 'hex'), Buffer.from('changed CLI')]),
+      );
+    if (kind === 'policy') writeFileSync(f.policy, 'version: 2\n');
+    if (kind === 'stack')
+      writeFileSync(f.stack, JSON.stringify({ policy: { sha256: 'b'.repeat(64) } }));
+    if (kind === 'namespace') source += 'OPENSHELL_WORKSPACE="another-namespace"\n';
+    // A rebuilt image is a new runtime binary: it needs a fresh operator
+    // declaration, never a deployment-time renewal.
+    if (kind === 'image') source += 'MITZO_OPENSHELL_IMAGE="rebuilt-image"\n';
+    writeFileSync(join(f.candidate, '.env'), source, { mode: 0o600 });
+    expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
+    expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
+  },
+);
 it('does not let a still-current contract bypass namespace preservation on a new release', () => {
   const f = fixture(false, true);
   expect(openshell.loadOrdinaryOpenShellCodexTarget(f.env)?.target.targetId).toBe('original-shell');

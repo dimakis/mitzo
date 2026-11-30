@@ -828,3 +828,25 @@ it('escalates a turn still STOPPING by closing its query and settling it stopped
   expect(f.owner.escalateStop()).toBeUndefined();
   await expect(f.owner.resultObserved('input')).rejects.toThrow();
 });
+
+it('never claims or begins a dispatch that resumes after its runtime ended', async () => {
+  const f = setup();
+  // Dispatch is suspended in its authority fence when the runtime ends.
+  let proceed!: () => void;
+  f.assertCurrent
+    .mockImplementationOnce(() => {}) // admission fence
+    .mockImplementationOnce(() => new Promise<void>((resolve) => (proceed = resolve)));
+  const dispatching = f.owner.enqueue('first');
+  await vi.waitFor(() => expect(proceed).toBeTypeOf('function'));
+  expect(f.owner.runtimeEnded()).toEqual({
+    sessionId: 'session',
+    commandId: 'first',
+    inputYielded: false,
+  });
+  proceed();
+  await expect(dispatching).rejects.toThrow('Original SDK owner unavailable');
+  // Nothing that cleanup settlement already ran past was created.
+  expect(f.store.getOrdinaryLocalVertexCommandAdmission('first')?.state).toBe('reserved');
+  expect(f.store.getExecutionAdmission('session', 'first')).toBeUndefined();
+  expect(f.query.push).not.toHaveBeenCalled();
+});

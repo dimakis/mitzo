@@ -1,0 +1,437 @@
+import { resetOfflineUserEnvironment } from './fixtures/offline-user-home.js';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { AsyncQueue } from '../async-queue.js';
+import { sdkFixtureBoundary, sdkInputReplay, sdkQueryPeer } from './fixtures/sdk-query-peer.js';
+import { hostKnowledgePublication } from './fixtures/host-knowledge-publication.js';
+
+// Chat 4db5a298 (Ronald): an owned Claude SDK turn ended without a result while
+// the server kept running. Its execution stayed RUNNING, so every later
+// message was refused with "The previous API turn has an unconfirmed
+// outcome". These cases drive the real owned entry, startChat, command owner,
+// owned SDK query and query loop against an offline SDK protocol peer.
+
+vi.mock('../auth.js', async (original) => ({
+  ...(await original<object>()),
+  hasPersistentRevocationAuthority: () => true,
+}));
+vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
+  ...(await original<object>()),
+  query: vi.fn(),
+  getSessionInfo: vi.fn(async (sessionId: string, options: { dir: string }) => ({
+    sessionId,
+    cwd: options.dir,
+  })),
+  getSessionMessages: vi.fn(async () => [{ uuid: 'retained-input' }]),
+}));
+vi.mock('../mcp-config.js', () => ({ loadMcpServers: () => ({}) }));
+vi.mock('../session-index.js', async (original) => ({
+  ...(await original<object>()),
+  registerSession: vi.fn(),
+}));
+vi.mock('../prompt-compare.js', () => ({ capturePromptComparison: vi.fn(async () => {}) }));
+vi.mock('../auto-rename.js', async (original) => ({
+  ...(await original<object>()),
+  shouldAutoRename: () => false,
+}));
+vi.mock('../hook-bridge.js', async (original) => ({
+  ...(await original<object>()),
+  loadProjectHooks: vi.fn(),
+}));
+
+// Each case builds a real repository workspace and owned SDK route; bound it
+// like the sibling owned-runtime suites rather than the 5s default.
+vi.setConfig({ testTimeout: 20_000 });
+const cleanups: Array<() => void | Promise<void>> = [];
+beforeEach(() => {
+  resetOfflineUserEnvironment();
+  vi.resetModules();
+});
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
+
+/** One offline SDK process per native query. */
+type Peer = {
+  events: AsyncQueue<Record<string, unknown>>;
+  inputs: SDKUserMessage[];
+  /** The process exits cleanly: its stream ends with no result. */
+  exit(): void;
+  /** The process crashes: its stream fails with no result. */
+  crash(): void;
+};
+
+async function ownedClaudeChat() {
+  const { ownedVertexRuntimeFixture } = await import('./fixtures/owned-local-vertex-runtime.js');
+  const f = await ownedVertexRuntimeFixture(cleanups, { chatRoute: true });
+  vi.stubEnv('WORKTREE_ENABLED', 'false');
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => new Response(JSON.stringify({ boot: { content: '', sources: [] } }))),
+  );
+  const repositories = await import('../repository-workspace-runtime.js');
+  vi.spyOn(repositories, 'getRepositoryWorkspaces').mockReturnValue(f.workspace);
+  const library = await import('../agent-library-runtime.js');
+  vi.spyOn(library, 'getAgentLibrary').mockReturnValue(f.library);
+  const boundary = await import('../credential-sdk-boundary.js');
+  vi.spyOn(boundary, 'credentialSdkBoundary').mockReturnValue({
+    ...sdkFixtureBoundary(),
+    credentialIsolation: true,
+  } as never);
+  const knowledge = await import('../published-host-knowledge.js');
+  const publication = hostKnowledgePublication(f.root, 'a', 'Accepted shared memory');
+  cleanups.push(
+    knowledge.installHostKnowledgeStore({ id: 'mgmt', reconcile: async () => publication }),
+  );
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const peers: Peer[] = [];
+  vi.mocked(query).mockImplementation((request) => {
+    const events = new AsyncQueue<Record<string, unknown>>();
+    let failure: Error | undefined;
+    const peer: Peer = {
+      events,
+      inputs: [],
+      exit: () => events.close(),
+      crash: () => {
+        failure = Error('Claude Code process exited with code 1');
+        events.close();
+      },
+    };
+    peers.push(peer);
+    if (typeof request.prompt === 'string') throw Error('Expected guarded SDK input');
+    const input = request.prompt[Symbol.asyncIterator]();
+    void (async () => {
+      for (let next = await input.next(); !next.done; next = await input.next())
+        peer.inputs.push(next.value);
+    })().catch(() => events.close());
+    const native = sdkQueryPeer(
+      request,
+      (async function* () {
+        for await (const event of events) yield event;
+        if (failure) throw failure;
+      })(),
+    );
+    const close = native.close;
+    native.close = () => {
+      events.close();
+      close();
+    };
+    return native;
+  });
+  const chat = await import('../chat.js');
+  const entry = await import('../ordinary-local-vertex-entry.js');
+  const { ordinaryCodexContinuationStatus } =
+    await import('../ordinary-codex-continuation-status.js');
+  const sessionId = f.reservation.conversationId;
+  cleanups.push(async () => {
+    chat.registry.findBySessionId(sessionId)?.session.ordinaryRuntimeOwner?.close();
+    chat.registry.dispose();
+    chat.eventStore.close();
+  });
+  const sent = vi.fn();
+  const store = chat.eventStore;
+  const start = (clientMsgId: string, resume = false) =>
+    entry.startOwnedLocalVertexCommand(
+      { send: sent, isOpen: () => true },
+      `client-${clientMsgId}`,
+      {
+        command: { ...f.request, clientMsgId },
+        reservation: f.reservation,
+        operatorConnectionId: f.dependencies.operatorConnectionId,
+        ownerConnectionId: `conn-${clientMsgId}`,
+        ownerAuthSessionId: f.auth.id,
+        resume,
+      },
+    );
+  const stream = (peer: Peer, event: Record<string, unknown>) =>
+    peer.events.push({ session_id: sessionId, parent_tool_use_id: null, ...event });
+  /** The first turn is running: its input reached the CLI process. */
+  const firstTurn = async () => {
+    await expect(start(f.request.clientMsgId)).resolves.toMatchObject({ dispatched: true });
+    const peer = peers[0]!;
+    await vi.waitFor(() => expect(peer.inputs).toHaveLength(1), { timeout: 10_000 });
+    stream(peer, { type: 'system', subtype: 'init', uuid: 'init' });
+    return peer;
+  };
+  /** The CLI acknowledges the submitted input and starts its reply. */
+  const acknowledge = (peer: Peer) => {
+    peer.events.push(sdkInputReplay(peer.inputs[0]!, sessionId));
+    stream(peer, {
+      type: 'stream_event',
+      event: { type: 'message_start', message: { id: 'reply', usage: {} } },
+    });
+  };
+  let index = 0;
+  /** A streamed top-level tool call; it gets a result only when one is given. */
+  const toolCall = (peer: Peer, id: string, name: string, input: object, result?: string) => {
+    const at = index++;
+    stream(peer, {
+      type: 'stream_event',
+      event: {
+        type: 'content_block_start',
+        index: at,
+        content_block: { type: 'tool_use', id, name, input: {} },
+      },
+    });
+    stream(peer, {
+      type: 'stream_event',
+      event: {
+        type: 'content_block_delta',
+        index: at,
+        delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) },
+      },
+    });
+    stream(peer, { type: 'stream_event', event: { type: 'content_block_stop', index: at } });
+    if (result !== undefined)
+      stream(peer, {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: id, content: result }],
+        },
+      });
+  };
+  const errors = () =>
+    store
+      .getSessionEvents(sessionId)
+      .filter((event) => event.type === 'error')
+      .map((event) => event.payload as Record<string, unknown>);
+  const notices = () => errors().filter((error) => error.interruption || error.restartSettlement);
+  /** The runtime released the conversation and its turn settled as interrupted. */
+  const settled = () =>
+    vi.waitFor(
+      () => {
+        expect(chat.registry.findBySessionId(sessionId)).toBeFalsy();
+        expect(store.getSession(sessionId)).toMatchObject({
+          executionPhase: 'TERMINAL',
+          executionTerminalReason: 'interrupted',
+        });
+      },
+      { timeout: 10_000 },
+    );
+  /** The next explicit message dispatches through a fresh runtime, nothing is
+   * replayed, and settlement is not repeated. */
+  const nextMessageDispatches = async () => {
+    const before = notices().length;
+    expect(store.hasUncertainOrdinaryCommand(sessionId)).toBe(false);
+    expect(ordinaryCodexContinuationStatus(sessionId, f.auth.id)).toEqual({ available: true });
+    await expect(start('next', true)).resolves.toMatchObject({ dispatched: true });
+    await vi.waitFor(() => expect(peers[1]?.inputs).toHaveLength(1), { timeout: 10_000 });
+    // The interrupted command was delivered once, to the first process only.
+    expect(peers.flatMap((peer) => peer.inputs)).toHaveLength(2);
+    expect(peers[1]!.inputs[0]!.uuid).not.toBe(peers[0]!.inputs[0]!.uuid);
+    expect(store.getSendCommand('next')?.error ?? null).toBeNull();
+    expect(notices()).toHaveLength(before);
+  };
+  const { replayEventsToMessages } = await import('../conversation-transcript.js');
+  /** What a reopened chat shows, through the public replay contract. */
+  const restoredText = () =>
+    replayEventsToMessages(store.getSessionEvents(sessionId))
+      .flatMap((message) =>
+        message.blocks.map((block) => ('content' in block ? block.content : '')),
+      )
+      .join('\n');
+  return {
+    f,
+    store,
+    chat,
+    sessionId,
+    sent,
+    firstTurn,
+    acknowledge,
+    toolCall,
+    notices,
+    settled,
+    nextMessageDispatches,
+    continuation: () => ordinaryCodexContinuationStatus(sessionId, f.auth.id),
+    restoredText,
+  };
+}
+
+it.each([
+  ['crashes', (peer: Peer) => peer.crash()],
+  ['exits cleanly', (peer: Peer) => peer.exit()],
+] as const)(
+  'settles a turn whose CLI %s mid tool call and dispatches the next message',
+  async (_label, end) => {
+    const x = await ownedClaudeChat();
+    const peer = await x.firstTurn();
+    x.acknowledge(peer);
+    x.toolCall(peer, 'toolu_read', 'Read', { file_path: 'README.md' }, 'contents');
+    x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
+    // The CLI process ends while Bash is running: no result ever arrives.
+    end(peer);
+
+    await x.settled();
+    expect(x.notices()).toEqual([
+      expect.objectContaining({
+        interruption: {
+          reason: 'runtime_ended',
+          commandId: x.f.request.clientMsgId,
+          uncertainOperations: [
+            expect.objectContaining({ toolUseId: 'toolu_bash', toolName: 'Bash' }),
+          ],
+        },
+        error: expect.stringMatching(/stopped unexpectedly.*Nothing was re-run.*Bash/),
+      }),
+    ]);
+    // The notice reached the live client too.
+    expect(x.sent).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'error', interruption: expect.anything() }),
+    );
+    await x.nextMessageDispatches();
+  },
+);
+
+it('settles a turn interrupted while built-in Agent sub-agents are running', async () => {
+  const x = await ownedClaudeChat();
+  const peer = await x.firstTurn();
+  x.acknowledge(peer);
+  x.toolCall(peer, 'toolu_agent_a', 'Agent', { description: 'Survey disk', prompt: 'a' });
+  x.toolCall(peer, 'toolu_agent_b', 'Agent', { description: 'Survey logs', prompt: 'b' });
+  for (const [task, tool] of [
+    ['task-a', 'toolu_agent_a'],
+    ['task-b', 'toolu_agent_b'],
+  ] as const) {
+    peer.events.push({
+      type: 'system',
+      subtype: 'task_started',
+      session_id: x.sessionId,
+      task_id: task,
+      tool_use_id: tool,
+      description: `Run ${task}`,
+    });
+    // Each sub-agent is mid-turn, running its own tool.
+    peer.events.push({
+      type: 'stream_event',
+      session_id: x.sessionId,
+      parent_tool_use_id: tool,
+      event: { type: 'message_start', message: { id: `child-${task}`, usage: {} } },
+    });
+  }
+  peer.crash();
+
+  await x.settled();
+  const [notice, ...others] = x.notices();
+  expect(others).toEqual([]);
+  // Both parent Agent calls are unconfirmed; sub-agent internals are not listed.
+  expect(notice!.interruption).toMatchObject({
+    reason: 'runtime_ended',
+    uncertainOperations: [
+      expect.objectContaining({ toolUseId: 'toolu_agent_a', toolName: 'Agent' }),
+      expect.objectContaining({ toolUseId: 'toolu_agent_b', toolName: 'Agent' }),
+    ],
+  });
+  await x.nextMessageDispatches();
+});
+
+it('settles a turn whose owner aborted on a result identity failure', async () => {
+  const x = await ownedClaudeChat();
+  const peer = await x.firstTurn();
+  // A result arrives without the CLI ever echoing this input, so the owner
+  // cannot correlate it and aborts the runtime.
+  x.toolCall(peer, 'toolu_write', 'Write', { file_path: 'notes.md' });
+  peer.events.push({
+    type: 'result',
+    subtype: 'success',
+    session_id: x.sessionId,
+    is_error: false,
+    num_turns: 1,
+    result: 'done',
+  });
+
+  await x.settled();
+  // The input was pushed but never acknowledged: delivery is unknown, and no
+  // turn notice claims any tool ran.
+  expect(x.notices()).toEqual([
+    expect.objectContaining({
+      restartCommandId: x.f.request.clientMsgId,
+      restartSettlement: 'unknown',
+      error: expect.stringMatching(/agent stopped while this message was being delivered/),
+    }),
+  ]);
+  expect(x.restoredText()).toMatch(/agent stopped while this message was being delivered/);
+  await x.nextMessageDispatches();
+});
+
+it('settles a turn whose owner failed to record its input acknowledgement', async () => {
+  const x = await ownedClaudeChat();
+  const peer = await x.firstTurn();
+  // The store refuses the durable acknowledgement, as on a full disk.
+  const append = x.store.append.bind(x.store);
+  vi.spyOn(x.store, 'append').mockImplementation((sessionId, type, payload) => {
+    if (type === 'ordinary_sdk_turn_accepted') throw Error('SQLITE_FULL: database or disk is full');
+    return append(sessionId, type, payload);
+  });
+  x.acknowledge(peer);
+
+  await x.settled();
+  expect(x.notices()).toEqual([
+    expect.objectContaining({
+      restartCommandId: x.f.request.clientMsgId,
+      restartSettlement: 'unknown',
+    }),
+  ]);
+  vi.mocked(x.store.append).mockRestore();
+  await x.nextMessageDispatches();
+});
+
+it.each([
+  ['the execution transition', 'interruptExecution'],
+  ['the turn notice', 'append'],
+] as const)(
+  'reports a settlement failure at %s visibly and leaves it to restart settlement, never silently',
+  async (_label, failing) => {
+    const x = await ownedClaudeChat();
+    const peer = await x.firstTurn();
+    x.acknowledge(peer);
+    x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
+    const original = (x.store[failing] as (...args: unknown[]) => unknown).bind(x.store);
+    const interrupt = vi.spyOn(x.store, failing).mockImplementation(((...args: unknown[]) => {
+      // Fail only the settlement write: the transition itself, or the notice
+      // written after it (which must roll that transition back).
+      if (failing === 'interruptExecution' || (args[2] as { interruption?: unknown })?.interruption)
+        throw Error('SQLITE_FULL: database or disk is full');
+      return original(...args);
+    }) as never);
+    peer.crash();
+
+    await vi.waitFor(() => expect(x.chat.registry.findBySessionId(x.sessionId)).toBeFalsy(), {
+      timeout: 10_000,
+    });
+    // The live stream names the failure with a stable code and reference...
+    await vi.waitFor(() =>
+      expect(x.sent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'error',
+          error: expect.stringMatching(/could not record the outcome of this turn.*Reference: /),
+          runtimeFailure: expect.objectContaining({ runtimeFailureCode: 'recovery_unavailable' }),
+        }),
+      ),
+    );
+    // ...nothing was half-settled, and the chat explains why it is blocked
+    // rather than failing silently.
+    expect(x.store.getSession(x.sessionId)?.executionPhase).toBe('RUNNING');
+    expect(x.notices()).toEqual([]);
+    expect(x.continuation()).toEqual({
+      available: false,
+      reason: expect.stringMatching(/unconfirmed outcome/),
+    });
+    // Startup settlement (the same settlement path) recovers it after a restart.
+    interrupt.mockRestore();
+    const { recoverAfterRestart } = await import('../restart-interruption.js');
+    recoverAfterRestart(x.store);
+    expect(x.notices()).toEqual([
+      expect.objectContaining({
+        interruption: expect.objectContaining({
+          reason: 'server_restart',
+          uncertainOperations: [expect.objectContaining({ toolName: 'Bash' })],
+        }),
+      }),
+    ]);
+    await x.nextMessageDispatches();
+  },
+);
