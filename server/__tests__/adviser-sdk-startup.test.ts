@@ -104,6 +104,7 @@ it('uses the production shared SDK query with exact feature instructions and enf
       tools: [],
       allowedTools: [],
       settingSources: [],
+      settings: { autoMemoryEnabled: false, autoDreamEnabled: false },
       mcpServers: {},
       hooks: {},
       strictMcpConfig: true,
