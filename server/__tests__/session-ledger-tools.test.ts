@@ -1,0 +1,240 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { SessionRegistry, type ManagedSession } from '@mitzo/harness';
+import { bindAgentLibraryTransport } from '../agent-library-transport.js';
+import { sessionCredentialTools } from '../session-credential-tools.js';
+import { installSeatLedgerRuntime } from '../session-ledger-tools.js';
+import { credentialSdkPermission } from '../credential-sdk-tools.js';
+import { ordinarySdkConnectionHelperTools } from '../ordinary-sdk-helper-registration.js';
+import { agentToolCatalog } from '../agent-tool-catalog.js';
+import { isReadOnlyBuiltinToolCall } from '../builtin-tool-behavior.js';
+import { SeatStore } from '../seat-store.js';
+
+let dir: string;
+let seats: SeatStore;
+let registry: SessionRegistry;
+let release: () => void;
+let unbind: () => void;
+let changes: string[];
+const sessions: Record<string, ManagedSession> = {};
+
+function register(chatId: string) {
+  registry.register(`client-${chatId}`, {
+    sessionId: chatId,
+    cwd: '/offline',
+    mode: 'auto',
+    abortController: new AbortController(),
+    sessionAllowList: new Set(),
+    ownerConnectionId: 'operator',
+    transport: { send: () => {}, isOpen: () => true },
+  });
+  sessions[chatId] = registry.get(`client-${chatId}`)!;
+}
+async function ledger(chatId: string, input: Record<string, unknown>) {
+  const session = sessions[chatId];
+  const result = await sessionCredentialTools(chatId, session, registry).execute(
+    'Ledger',
+    input,
+    session.abortController.signal,
+  );
+  return { isError: result?.isError, body: JSON.parse(String(result?.content)) };
+}
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'ledger-tool-'));
+  seats = new SeatStore(join(dir, 'seats.db'));
+  seats.createSeat({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' });
+  seats.startTerm({ seatId: 'cos', chatId: 'term-1', reason: 'first', expectedTerm: 0 });
+  registry = new SessionRegistry();
+  for (const chat of ['term-1', 'worker-a', 'stranger']) register(chat);
+  unbind = bindAgentLibraryTransport('operator', { id: 'login', expiresAt: Date.now() + 60000 });
+  changes = [];
+  release = installSeatLedgerRuntime({
+    seats,
+    needsYou: (seat, scope) => ({
+      ledger: 'needs_you',
+      seat,
+      scope,
+      generatedAt: 1,
+      count: 0,
+      items: [],
+    }),
+    changed: (seat) => changes.push(seat),
+  });
+});
+afterEach(() => {
+  release();
+  unbind();
+  registry.dispose();
+  seats.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+it('is registered as an ordinary helper, in the catalog and as a read-only call only for read', () => {
+  expect(ordinarySdkConnectionHelperTools).toContain('mcp__mitzo-connections__Ledger');
+  expect(agentToolCatalog().find((tool) => tool.name === 'Ledger')).toMatchObject({
+    source: 'Chief of Staff seat',
+    behavior: 'mixed',
+  });
+  expect(isReadOnlyBuiltinToolCall('Ledger', { action: 'read' })).toBe(true);
+  expect(isReadOnlyBuiltinToolCall('Ledger', { action: 'append' })).toBe(false);
+});
+
+it('lets the seat term append with attribution and read every ledger plus Needs you', async () => {
+  const append = await ledger('term-1', {
+    action: 'append',
+    ledger: 'workers',
+    expectedRevision: 0,
+    requestId: '11111111-1111-4111-8111-111111111111',
+    source: 'roster',
+    entries: [{ key: 'worker-a', data: { chatId: 'worker-a', role: 'slice 2', state: 'busy' } }],
+  });
+  expect(append).toEqual({
+    isError: false,
+    body: expect.objectContaining({
+      status: 'appended',
+      seat: 'cos',
+      ledger: 'workers',
+      revision: 1,
+      updatedBy: 'term-1',
+      term: 1,
+    }),
+  });
+  expect(changes).toEqual(['cos']);
+  const read = await ledger('term-1', { action: 'read' });
+  expect(read.isError).toBe(false);
+  expect(read.body.role).toBe('term');
+  expect(Object.keys(read.body.ledgers)).toEqual([
+    'merge_queue',
+    'workers',
+    'decisions',
+    'incidents',
+  ]);
+  expect(read.body.ledgers.workers.entries[0]).toMatchObject({
+    key: 'worker-a',
+    updatedBy: 'term-1',
+    source: 'roster',
+  });
+  expect(read.body.needsYou).toMatchObject({ ledger: 'needs_you', count: 0 });
+  const history = await ledger('term-1', {
+    action: 'read',
+    ledger: 'workers',
+    historyAfterRevision: 0,
+  });
+  expect(history.body.history.writes).toHaveLength(1);
+});
+
+it('returns the structured conflict and authorization diagnostics', async () => {
+  await ledger('term-1', {
+    action: 'append',
+    ledger: 'workers',
+    expectedRevision: 0,
+    requestId: '22222222-2222-4222-8222-222222222222',
+    source: 'roster',
+    entries: [{ key: 'worker-a', data: { chatId: 'worker-a', role: 'slice 2', state: 'busy' } }],
+  });
+  const stale = await ledger('term-1', {
+    action: 'append',
+    ledger: 'workers',
+    expectedRevision: 0,
+    requestId: '33333333-3333-4333-8333-333333333333',
+    source: 'stale',
+    entries: [{ key: 'worker-a', op: 'close' }],
+  });
+  expect(stale).toEqual({
+    isError: true,
+    body: expect.objectContaining({
+      status: 'refused',
+      code: 'ledger_revision_conflict',
+      currentRevision: 1,
+    }),
+  });
+  const own = await ledger('worker-a', {
+    action: 'append',
+    ledger: 'workers',
+    expectedRevision: 1,
+    requestId: '44444444-4444-4444-8444-444444444444',
+    source: 'worker report',
+    entries: [
+      {
+        key: 'worker-a',
+        data: { chatId: 'worker-a', role: 'slice 2', state: 'idle', lastReport: 'PR #1 open' },
+      },
+    ],
+  });
+  expect(own.body).toMatchObject({ status: 'appended', updatedBy: 'worker-a', revision: 2 });
+  const foreign = await ledger('worker-a', {
+    action: 'append',
+    ledger: 'decisions',
+    expectedRevision: 0,
+    requestId: '55555555-5555-4555-8555-555555555555',
+    source: 'x',
+    entries: [
+      {
+        key: 'd',
+        data: { decision: 'x', by: 'me', at: '2026-11-30T10:00:00Z', source: { chatId: 'c' } },
+      },
+    ],
+  });
+  expect(foreign.body).toMatchObject({
+    status: 'refused',
+    code: 'ledger_writer_unauthorized',
+    role: 'worker',
+  });
+  const stranger = await ledger('stranger', { action: 'read' });
+  expect(stranger).toEqual({
+    isError: true,
+    body: expect.objectContaining({
+      status: 'refused',
+      code: 'seat_membership_missing',
+      chatId: 'stranger',
+    }),
+  });
+  const derived = await ledger('term-1', {
+    action: 'append',
+    ledger: 'needs_you',
+    expectedRevision: 0,
+    requestId: '66666666-6666-4666-8666-666666666666',
+    source: 'x',
+    entries: [{ key: 'x' }],
+  });
+  expect(derived.body).toMatchObject({ code: 'ledger_input_invalid' });
+});
+
+it('keeps Ask mode read-only at SDK admission and inside the handler', async () => {
+  const session = sessions['term-1'];
+  session.mode = 'ask';
+  const permission = (input: Record<string, unknown>) =>
+    credentialSdkPermission(
+      'mcp__mitzo-connections__Ledger',
+      input,
+      'client-term-1',
+      registry,
+      session,
+    );
+  const append = {
+    action: 'append',
+    ledger: 'incidents',
+    expectedRevision: 0,
+    requestId: '77777777-7777-4777-8777-777777777777',
+    source: 'x',
+    entries: [{ key: 'disk', data: { incident: 'Disk full', status: 'open' } }],
+  };
+  expect(permission({ action: 'read' })?.behavior).toBe('allow');
+  expect(permission(append)?.behavior).toBe('deny');
+  const result = await ledger('term-1', append);
+  expect(result.body).toMatchObject({ status: 'failed', code: 'ledger_read_only' });
+  expect(seats.ledger('cos', 'incidents').revision).toBe(0);
+});
+
+it('reports an unavailable store rather than an empty ledger', async () => {
+  release();
+  const result = await ledger('term-1', { action: 'read' });
+  expect(result).toEqual({
+    isError: true,
+    body: expect.objectContaining({ status: 'failed', code: 'seat_store_unavailable' }),
+  });
+  release = () => {};
+});

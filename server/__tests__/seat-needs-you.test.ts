@@ -1,0 +1,171 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { PermissionRequest } from '@mitzo/protocol';
+import { NotificationStore } from '../notification-store.js';
+import { SeatStore } from '../seat-store.js';
+import { needsYouView } from '../seat-needs-you.js';
+
+let dir: string;
+let notifications: NotificationStore;
+let seats: SeatStore;
+let reconciled = 0;
+const NOW = 10_000_000;
+
+const approval = (
+  id: string,
+  sessionId: string,
+  request: Partial<PermissionRequest> = {},
+  at = NOW - 60_000,
+) =>
+  notifications.record(
+    {
+      id: `permission:${id}`,
+      kind: request.questions ? 'question' : 'approval',
+      title: request.title ?? `Allow Bash?`,
+      body: 'worker chat',
+      sessionId,
+      permId: id,
+      expiresAt: request.expiresAt,
+      request: {
+        permId: id,
+        sessionId,
+        toolName: 'Bash',
+        toolInput: 'gh pr merge 1496',
+        ...request,
+      },
+    },
+    at,
+  );
+const view = (scope: 'all' | 'seat' = 'all') =>
+  needsYouView({
+    seatId: 'cos',
+    seats,
+    inbox: { reconcile: () => void reconciled++, store: notifications },
+    sessionTitle: (id) => ({ 'worker-a': 'Slice 2 worker', e109a6fa: 'Merge train' })[id],
+    scope,
+    now: NOW,
+  });
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'seat-needs-you-'));
+  notifications = new NotificationStore(join(dir, 'notifications.db'));
+  seats = new SeatStore(join(dir, 'seats.db'));
+  seats.createSeat({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' });
+  seats.startTerm({ seatId: 'cos', chatId: 'term-1', reason: 'first', expectedTerm: 0 });
+  seats.append({
+    seatId: 'cos',
+    ledger: 'workers',
+    chatId: 'term-1',
+    expectedRevision: 0,
+    requestId: '11111111-1111-4111-8111-111111111111',
+    source: 'roster',
+    entries: [{ key: 'worker-a', data: { chatId: 'worker-a', role: 'slice 2', state: 'busy' } }],
+  });
+});
+afterEach(() => {
+  notifications.close();
+  seats.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+it('aggregates pending approvals across chats with title, ask, age, expiry, deep link and in-place respond', () => {
+  approval('merge', 'e109a6fa', { title: 'Merge #1496', expiresAt: NOW + 120_000 }, NOW - 600_000);
+  approval('report', 'worker-a', {}, NOW - 30_000);
+  approval('scoped', 'term-1', { approvalScope: 'conversation' }, NOW - 10_000);
+  approval(
+    'question',
+    'worker-a',
+    {
+      questions: [
+        { id: 'q', question: 'Ship to main?', header: 'Ship', options: [], multiSelect: false },
+      ],
+    },
+    NOW - 5_000,
+  );
+  const result = view();
+  expect(reconciled).toBe(1);
+  expect(result).toMatchObject({ ledger: 'needs_you', seat: 'cos', scope: 'all', count: 4 });
+  const merge = result.items[0];
+  expect(merge).toEqual({
+    id: 'permission:merge',
+    kind: 'approval',
+    title: 'Merge #1496',
+    detail: 'gh pr merge 1496',
+    relation: 'unlinked',
+    chat: { id: 'e109a6fa', title: 'Merge train', href: '/chat/e109a6fa' },
+    createdAt: NOW - 600_000,
+    ageMs: 600_000,
+    expiresAt: NOW + 120_000,
+    expiresInMs: 120_000,
+    respond: {
+      method: 'POST',
+      path: '/api/notifications/permission%3Amerge/respond',
+      sessionId: 'e109a6fa',
+      decisions: ['once', 'deny'],
+    },
+    inboxHref: null,
+  });
+  const byId = Object.fromEntries(result.items.map((item) => [item.id, item]));
+  expect(byId['permission:report'].relation).toBe('worker');
+  expect(byId['permission:scoped']).toMatchObject({ relation: 'seat', respond: null });
+  expect(byId['permission:question']).toMatchObject({
+    kind: 'question',
+    detail: 'Ship to main?',
+    respond: null,
+  });
+  // Soonest expiry first, then oldest first.
+  expect(result.items.map((item) => item.id)).toEqual([
+    'permission:merge',
+    'permission:report',
+    'permission:scoped',
+    'permission:question',
+  ]);
+  expect(view('seat').items.map((item) => item.id)).toEqual([
+    'permission:report',
+    'permission:scoped',
+    'permission:question',
+  ]);
+});
+
+it('is a view of Inbox: resolving or expiring the Inbox item removes it, and nothing is copied', () => {
+  notifications.syncInbox(
+    {
+      id: 'inbox:proposal.md',
+      kind: 'update',
+      inboxFilename: 'proposal.md',
+      title: 'Approve the dream proposal',
+      body: 'preview',
+      inbox: {
+        agent: 'dream',
+        tags: [],
+        category: 'proposal',
+        severity: 'info',
+        needsAttention: true,
+        status: 'pending',
+      },
+    },
+    NOW - 1000,
+  );
+  approval('merge', 'e109a6fa', { expiresAt: NOW - 1 });
+  approval('live', 'worker-a');
+  let result = view();
+  expect(result.items.map((item) => item.id)).toEqual(['permission:live', 'inbox:proposal.md']);
+  expect(result.items[1]).toMatchObject({
+    kind: 'inbox',
+    chat: null,
+    inboxHref: '/inbox?item=proposal.md',
+  });
+
+  notifications.resolveInbox('inbox:proposal.md');
+  notifications.resolvePermission('live', 'allowed');
+  result = view();
+  expect(result.count).toBe(0);
+  expect(seats.ledgerRevisions('cos')).toEqual({
+    merge_queue: 0,
+    workers: 1,
+    decisions: 0,
+    incidents: 0,
+  });
+});
