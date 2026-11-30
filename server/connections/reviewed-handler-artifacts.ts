@@ -3221,7 +3221,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/openai-account-enrollment.test.ts':
     'beb3e0d26c973f84bd69e1bb03d0d831bf5a1e34b2a6ceef739b3cb9bc0a9f1a',
   '../__tests__/openshell-chat-continuity.test.ts':
-    '9c087188e1bc5d7e367a045cd723ba4c47d16fb9f9b122890bc9c358e0c57bac',
+    'b7135ad3e2113ac27cfdf3ed330dee00fb0ffaaa3d087c334b3c4c0f37b6dd10',
   '../__tests__/openshell-runtime-policy-observation.test.ts':
     '216505dbc1135ce4dcda2b00dde6529670f90dc6929ca54555191afe72484566',
   '../__tests__/openshell-secret-protocol.test.ts':
@@ -4499,7 +4499,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../ordinary-local-workspace-owner.ts':
     'a3b3f0ffe8157de1a95f1bb490510baa5a7437750cf7f4a49713e514b827ec04',
   '../ordinary-openshell-codex-entry-owner.ts':
-    'afa4868dcb236c1317e1cc496f47bee719bea5c9750cb19741f5093c5ca3f4d9',
+    '51843cae716142aec3de1df1435bed842d2d4c047859aebee0faf7ab62140f93',
   '../ordinary-openshell-codex-entry.ts':
     'd6c03c8acf4ddd29712c9ac2daa48e42d3db18ee258340872e78a079d969f977',
   '../ordinary-openshell-codex-owned-runtime.ts':
