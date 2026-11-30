@@ -162,6 +162,23 @@ export class PrMonitorStore {
       }[]
     ).map((r) => this.read(operatorId, conversationId, r.id));
   }
+  /** Operator-wide read model for All pull requests: renewable rows first, then
+   * recent terminal rows, bounded by `limit`. Reports whether rows were omitted. */
+  listOperator(
+    operatorId: string,
+    limit: number,
+  ): { conversationId: string; id: string; truncated: boolean }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, conversation_id AS conversationId FROM pr_monitor_subscriptions WHERE operator_id=?
+         ORDER BY json_extract(data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}),
+           json_extract(data,'$.subscription.lastSuccessfulRefreshAt') DESC, id
+         LIMIT ?`,
+      )
+      .all(operatorId, limit + 1) as { id: string; conversationId: string }[];
+    const truncated = rows.length > limit;
+    return rows.slice(0, limit).map((r) => ({ ...r, truncated }));
+  }
   /** Exact lookup that reports absence instead of throwing. */
   find(operatorId: string, conversationId: string, id: string): PrMonitorObservation | undefined {
     const exists = this.db

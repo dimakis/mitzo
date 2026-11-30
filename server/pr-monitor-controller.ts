@@ -286,6 +286,24 @@ export function createPrMonitorController(options: Options) {
           options.eventStore.prMonitor.projection('ordinary:user', id, v.subscription.id),
         );
     },
+    /** Read-only cross-chat view. Grants nothing; controls stay per conversation. */
+    overview: (auth: AuthSession, visible: (conversationId: string) => boolean, limit = 200) => {
+      authorize(auth);
+      const rows = options.eventStore.prMonitor.listOperator('ordinary:user', limit);
+      return {
+        truncated: rows[0]?.truncated ?? false,
+        items: rows
+          .filter((r) => visible(r.conversationId))
+          .map((r) => ({
+            conversationId: r.conversationId,
+            projection: options.eventStore.prMonitor.projection(
+              'ordinary:user',
+              r.conversationId,
+              r.id,
+            ),
+          })),
+      };
+    },
     reconcileDue: runtime.reconcileDue,
     stopConversation: runtime.stopConversation,
     close: async () => {
