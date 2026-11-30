@@ -73,7 +73,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '2f049bc2f472227d7a3ce2e52c56f010e8a77644d5d596d9278ab5fa166c5840',
   '../__tests__/frozen-host-codex-executable.test.ts':
     'f0a39ef956121f6a1b9d62a795c7566fbf37971fac8cca9c9adef5b58759b6f3',
-  '../restart-interruption.ts': 'e909839737e48629b884b80b172cac4ca829b0d60d6d1712ad4237d4e6e4a0fb',
+  '../restart-interruption.ts': 'b0aa7d07659dfbe4eb9205c92c862e867012300ebe470a7b69f1a3b35d9a6ce0',
   '../../frontend/src/lib/conversation-agent-roster.ts':
     '85470d951160a1d802084784e2aa759d74bc9ec959f0f0747efc3d509d762a77',
   '../../frontend/src/lib/conversation-agents-panel.ts':
@@ -1720,7 +1720,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/deployment-store.ts':
     '06980f353fa11edc16a5e8f75fb8de4b4679853b979d71a1e3d819f76007e04a',
   '../../packages/protocol/src/event-store.ts':
-    '45bf563fcacabc48d1451f86c049a82f88db40c5007deea53bcc48c7b42ffe3a',
+    'cc5a78cade868f7cc4cb54a22c83f3c9dc8f833c490cff5105417137f59b2460',
   '../../packages/protocol/src/execution-ledger.ts':
     '3ae11ccb85fb7c03f137bab9be3750e3e2ce12762948ec205f650aa0a89df637',
   '../../packages/protocol/src/index.ts':

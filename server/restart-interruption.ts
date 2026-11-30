@@ -1,6 +1,7 @@
 import type { ExecutionToken, OrdinarySdkInterruptionCause, StoredEvent } from '@mitzo/protocol';
 import type { UnsettledToolCall } from '@mitzo/protocol/event-store';
 import type { EventStore } from './event-store.js';
+import { randomUUID } from 'node:crypto';
 import { createLogger } from './logger.js';
 
 const log = createLogger('restart-interruption');
@@ -12,6 +13,7 @@ type InterruptionStore = Pick<
   | 'getOrdinaryLocalVertexCommandAdmission'
   | 'getOrdinarySdkTurnEvents'
   | 'getUnsettledToolCalls'
+  | 'getOpenSubagents'
   | 'append'
 >;
 type RestartStore = InterruptionStore &
@@ -101,6 +103,7 @@ function settleInterruptedTurn(
       ...(calls ? { uncertainOperations: calls } : {}),
     },
   });
+  const children = closeOpenSubagents(store, token, cause);
   log.info(
     cause === 'server_restart' ? 'Turn interrupted by server restart' : 'Turn interrupted live',
     {
@@ -108,9 +111,37 @@ function settleInterruptedTurn(
       commandId,
       cause,
       uncertainOperations: calls?.length ?? 'unknown',
+      closedSubagents: children,
     },
   );
   return { commandId, unknownDelivery: false };
+}
+
+/** Sub-agents run inside the CLI process, so none outlives its interrupted
+ * turn. Each one the turn started without a recorded end is ended here, so a
+ * reopened chat never shows it as still working. A restart stopped it
+ * ("Stopped after restart"); a live runtime end leaves its outcome
+ * unavailable, as the live query loop reports it. Returns how many closed. */
+function closeOpenSubagents(
+  store: InterruptionStore,
+  token: ExecutionToken,
+  cause: OrdinarySdkInterruptionCause,
+): number {
+  const open = store.getOpenSubagents(token) ?? [];
+  for (const child of open)
+    store.append(token.sessionId, 'subagent_end', {
+      type: 'subagent_end',
+      v: 2,
+      sessionId: token.sessionId,
+      ...child,
+      ...(cause === 'server_restart'
+        ? { status: 'cancelled', stopReason: 'process_restart' }
+        : {
+            status: 'unavailable',
+            diagnostic: { code: 'claude_child_outcome_unavailable', correlationId: randomUUID() },
+          }),
+    });
+  return open.length;
 }
 
 /** Startup recovery for work a previous server process left in flight.
@@ -209,5 +240,7 @@ export function settleEndedOrdinarySdkTurn(
       settlement: cancelled ? 'cancelled_before_dispatch' : interrupted ? 'interrupted' : 'command',
       ...(outcome ? { commandOutcome: outcome } : {}),
     });
-  return store.getEventsAfter(ended.sessionId, before).filter((event) => event.type === 'error');
+  return store
+    .getEventsAfter(ended.sessionId, before)
+    .filter((event) => event.type === 'error' || event.type === 'subagent_end');
 }

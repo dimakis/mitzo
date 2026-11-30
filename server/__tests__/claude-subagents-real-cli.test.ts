@@ -357,6 +357,50 @@ it.skipIf(!claudeCliAvailable)(
         interruption: expect.objectContaining({ reason: 'runtime_ended' }),
       }),
     ]);
+    // The sub-agents' own ends were lost with the refused writes; the
+    // settlement ends each one, so none is left showing as working.
+    expect(x.childOutcomes()).toEqual(allThree('unavailable'));
     await x.nextTurnCompletes();
+  },
+);
+
+it.skipIf(!claudeCliAvailable)(
+  'a server restart while sub-agents run ends the turn and shows each sub-agent stopped after restart',
+  async () => {
+    const x = await realCliClaudeChat(3, (n) => `sleep 20; echo child-${n}`);
+    await x.start(PARENT);
+    await x.childrenAtTheirTool();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    // The server process dies mid-turn: it writes nothing more, and the CLI
+    // it owned goes with it.
+    const dbPath = join(process.env.REPO_PATH ?? '.', '.mitzo', 'events.db');
+    x.store.close();
+    process.kill(-x.children[0]!.pid!, 'SIGKILL');
+    // The next server process opens the same store and runs startup recovery.
+    const { EventStore } = await import('@mitzo/protocol/event-store');
+    const restarted = new EventStore(dbPath);
+    cleanups.push(() => restarted.close());
+    const { recoverAfterRestart } = await import('../restart-interruption.js');
+    recoverAfterRestart(restarted);
+
+    expect(restarted.getSession(x.sessionId)).toMatchObject({
+      executionPhase: 'TERMINAL',
+      executionTerminalReason: 'server_restart',
+    });
+    expect(restarted.hasUncertainOrdinaryCommand(x.sessionId)).toBe(false);
+    // A reopened chat shows each sub-agent as stopped by the restart, never
+    // as still working.
+    const { replayEventsToMessages } = await import('../conversation-transcript.js');
+    const restored = replayEventsToMessages(restarted.getSessionEvents(x.sessionId))
+      .flatMap((message) => message.blocks)
+      .flatMap((block) => ('subagent' in block && block.subagent ? [block.subagent] : []));
+    expect(restored).toHaveLength(3);
+    for (const subagent of restored)
+      expect(subagent).toMatchObject({ status: 'cancelled', stopReason: 'process_restart' });
+    expect(restored.some((subagent) => 'running' in subagent)).toBe(false);
+    // Recovery is idempotent: a second startup adds nothing.
+    const events = restarted.getSessionEvents(x.sessionId).length;
+    recoverAfterRestart(restarted);
+    expect(restarted.getSessionEvents(x.sessionId)).toHaveLength(events);
   },
 );
