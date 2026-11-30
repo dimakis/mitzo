@@ -21,7 +21,10 @@ import './pages/TerminalView.css';
 import './styles/motion.css';
 
 import { initializeChatStorage } from './lib/large-chat-storage';
+import { recordClientBuild } from './lib/build-identity';
 
+// The entry chunk's hashed URL identifies this client's release.
+recordClientBuild(import.meta.url);
 initTheme();
 
 // Missing payloads retain the existing fail-closed draft/outbox recovery behavior.

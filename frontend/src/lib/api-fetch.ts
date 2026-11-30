@@ -11,6 +11,7 @@ import { SharedReadRequests } from './shared-read-requests';
 
 import { traceAuthenticationCheck } from './auth-check-tracing';
 import { getApiBaseUrl } from './api-base-url';
+import { CLIENT_BUILD_HEADER, observeServerBuild } from './build-identity';
 export { getApiBaseUrl } from './api-base-url';
 
 const AUTH_TOKEN_KEY = 'mitzo_auth_token';
@@ -264,6 +265,8 @@ export async function apiFetch(
     // uncertain/failed response. This is request sharing, never authority caching.
     if (metadataBoundary) retireSessionMetadataReads();
   }
+  // Test doubles may omit headers; real responses always carry them.
+  observeServerBuild(response.headers?.get(CLIENT_BUILD_HEADER) ?? null);
   if (
     response.ok &&
     (path === '/api/todos' || path.startsWith('/api/todos/')) &&
