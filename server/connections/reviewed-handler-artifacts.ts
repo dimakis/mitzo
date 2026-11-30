@@ -5129,9 +5129,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/pr-monitor-store.ts':
     'f58de8d2e0c3121b6bd538be94be8cc43cb221c09f78107c47d5048858f7b9ca',
   '../../packages/protocol/src/pr-monitor.ts':
-    '62a7d22a882772b4839cc94aa1ffa5e2fc73ffbe64fda2d28836297f2f4de0c6',
+    '28f1c9e1d6ea79aaffb92fe6bdf043ddafb6208af270ff6d771bb6e2b8c1bfd7',
   '../__tests__/pr-monitor-consent.test.ts':
-    'd284787e503cbb1175b0335582735ecb57a27ee4fd886a81e74ad3999848cd6f',
+    'bd9995c11f294d84a106a027495e44da2dbf444732575c88608910654bd9c130',
   '../__tests__/pr-monitor-github.test.ts':
     'b85c576c251a2719ffeb4c44871dadf1fdb87473cf60999bcf7636e7177c9c1b',
   '../__tests__/pr-monitor-observer.test.ts':
@@ -5139,7 +5139,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/pr-monitor-runtime.test.ts':
     '8edbf58e43cfa8dcdc82998fd504aaf56cbb8c7e9220c4ee520cee765dac4d81',
   '../github-read-response.ts': 'f4cd0cdf394a46b54e6589cfb035249529d02d7adc5fd36d72ab4448b00773d8',
-  '../pr-monitor-consent.ts': '29964af7bde14f20f206678ec3247bcd938234eddbfade9712481f4f88a5568e',
+  '../pr-monitor-consent.ts': 'be3af320d277df84b7c36f678ae8a6fd9ae490bc85a3e04c24373fce0b189e31',
   '../pr-monitor-github.ts': '707d184d95623d269de0cc0aaea42e59faecf5d803d45e1e1d92f35eb1e03fad',
   '../pr-monitor-observer.ts': '14130340c685a436786c45339d53ed68710470eb721080405181a8b1103dcca6',
   '../pr-monitor-runtime.ts': 'cb340e94d1c0cd10ff2556ea7f75a70ab7fc9888423c621ce6046910077c7bf3',
