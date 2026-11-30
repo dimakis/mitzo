@@ -19,9 +19,12 @@ temporary root unless they pass one explicitly.
 
 ## How a checkout is made
 
-1. Under the mirror lock, the server creates the mirror if needed and runs
-   `git fetch --prune --no-tags origin` with its GitHub login. A commit that is
-   not on a branch is fetched by ID.
+1. Under the mirror lock, the server creates the mirror if needed (recording
+   `mitzo.repository`; no remote is configured). It then fetches every branch
+   from `https://github.com/<owner>/<repo>.git` into `refs/remotes/origin/*`
+   with `--prune --no-tags`, using its GitHub login; the URL and refspec are
+   explicit arguments. A commit that is not on a branch is fetched by ID from
+   the same URL.
 2. A new `.git` receives copy-on-write clones of every complete mirror pack
    (APFS `clonefile`; a plain copy elsewhere), then a ref-only local fetch.
 3. The checkout is configured with `origin = https://github.com/<owner>/<repo>.git`
