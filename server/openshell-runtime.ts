@@ -33,6 +33,7 @@ import {
 } from './openshell-runtime-policy.js';
 import { load } from 'js-yaml';
 import { knowledgeStoreFromEnvironment, type KnowledgeStore } from './knowledge-store-config.js';
+import { withPublicationFreshness, type KnowledgeFreshness } from './knowledge-last-known-good.js';
 import type { KnowledgeBundleSelection } from './knowledge-publication-bridge.js';
 import type { KnowledgeAdoptionSelection } from './codex-conversation-store.js';
 import { verifyPreparedSeed } from '../scripts/verify-openshell-production.mjs';
@@ -136,6 +137,8 @@ export interface OpenShellKnowledgeSelection {
   knowledgeRoot: string;
   manifestSha256: string;
   context: OpenShellBootContext;
+  /** Present when the host served a retained bundle because fresh publication failed. */
+  freshness?: KnowledgeFreshness;
 }
 
 export interface OpenShellRuntime {
@@ -2981,7 +2984,8 @@ export class OpenShellRuntimeManager {
         throw new Error('Knowledge sandbox changed during verification');
       signal.throwIfAborted();
       const adopted: OpenShellKnowledgeSelection = {
-        ...selection,
+        // A cached view may carry an earlier turn's STALE marker; use this turn's.
+        ...withPublicationFreshness(selection, publication),
         context: BootContext.parse(context),
         adoption: {
           storeId: this.config.knowledgeStore?.id ?? 'mgmt',
@@ -2998,9 +3002,11 @@ export class OpenShellRuntimeManager {
           recipeSha256: String(contract.knowledgeRecipeSha256),
         },
       };
+      // The cache holds verified content only; freshness is per turn.
+      const cached = withPublicationFreshness(adopted, undefined);
       this.knowledgeViews.set(
         runtime.sandboxId,
-        profileContext ? { ...adopted, context: selection.context } : adopted,
+        profileContext ? { ...cached, context: selection.context } : cached,
       );
       return adopted;
     } finally {
