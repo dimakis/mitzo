@@ -3,7 +3,7 @@ import './deployment-maintenance-entry.js';
 import { bindTelosWorkUpdateBroadcast } from './telos-work-updates.js';
 import { installHostKnowledgeStore } from './published-host-knowledge.js';
 import {
-  knowledgeAdapterDiagnostic,
+  knowledgePrewarmDiagnostic,
   knowledgeStoreFromEnvironment,
 } from './knowledge-store-config.js';
 import { createDeploymentRuntime } from './deployment-runtime.js';
@@ -313,13 +313,13 @@ if (process.env.MITZO_LOCAL_KNOWLEDGE_ENABLED === '1') {
   installHostKnowledgeStore(store);
 }
 const knowledgePrewarming = startKnowledgePrewarming(configuredOpenShellRuntime?.knowledgeStore, {
-  // A persistent cause (such as a deleted builder) must be distinguishable from a
-  // transient one; only bounded adapter fields are logged.
+  // A persistent cause (a failing publisher stage or a deleted builder) must be
+  // distinguishable from a transient one; only bounded, allowlisted fields are logged.
   onError: (error) =>
     log.warn('Knowledge conversion prewarming unavailable; commands retain fresh admission', {
       stage: 'knowledge_prewarm',
       code: 'knowledge_publication_unavailable',
-      ...knowledgeAdapterDiagnostic(error),
+      ...knowledgePrewarmDiagnostic(error),
     }),
 });
 const warmPoolHost = startWarmPoolHost(configuredOpenShellRuntime, {

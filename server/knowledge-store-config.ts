@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
   KnowledgePublicationBridge,
+  knowledgePublicationFailure,
   type KnowledgeBundleSelection,
   type PublishedKnowledgeSource,
 } from './knowledge-publication-bridge.js';
@@ -105,6 +106,17 @@ export function knowledgeAdapterDiagnostic(error: unknown): {
     error = error.cause;
   }
   return {};
+}
+
+/**
+ * Bounded prewarm failure fields: the publication stage classification and, when an
+ * adapter failed, its reason/stage/exit status. Neither contributes `stage` or `code`,
+ * so the caller's own log fields are never overridden.
+ */
+export function knowledgePrewarmDiagnostic(
+  error: unknown,
+): ReturnType<typeof knowledgePublicationFailure> & ReturnType<typeof knowledgeAdapterDiagnostic> {
+  return { ...knowledgePublicationFailure(error), ...knowledgeAdapterDiagnostic(error) };
 }
 
 export interface KnowledgeStore {
