@@ -3435,6 +3435,10 @@ async function _startChatInner(
         ...(sdkCredentialIsolation || options.ordinarySdkAuthority
           ? { strictMcpConfig: true }
           : {}),
+        // Native auto-memory is keyed by account and checkout, so other accounts,
+        // engines and Symposium seats cannot reach it. Every Mitzo-started query
+        // captures through CaptureMemoryCandidate and reads published memory.
+        settings: { autoMemoryEnabled: false, autoDreamEnabled: false },
         // Replacement queries must read the controller's current learning mode.
         get systemPrompt() {
           return {
