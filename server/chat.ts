@@ -2749,8 +2749,8 @@ async function _startChatInner(
             : '') +
           '- Read operations are fine without asking.\n' +
           '- Keep responses concise — small screen.\n' +
-          // Boot or compiled project context already carries these instructions.
-          (agentContext || bootContextAppend || sdkStartupContext
+          // Injected boot or project/publication context already carries these instructions.
+          (agentContext || bootContextAppend || sdkStartupContext?.text()
             ? ''
             : '- Read CLAUDE.md and .cursor/rules/ for project context before doing substantive work.') +
           buildClientCapabilitiesPrompt() +

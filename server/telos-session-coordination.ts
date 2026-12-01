@@ -18,6 +18,8 @@ export function observeTelosSessionCoordination(
 ) {
   if (!conversationId) return undefined;
   let work: TelosWorkStore | undefined;
+  // Kept for the failure report: a selected lead still holds its lead tools.
+  let selectedRole: 'lead' | 'worker' | undefined;
   try {
     const meta = events.getSession(conversationId);
     const selected = resolveTelosWorkRoleContext(
@@ -25,7 +27,8 @@ export function observeTelosSessionCoordination(
       conversationId,
       meta?.accountBinding ?? undefined,
     );
-    if (!selected || !['lead', 'worker'].includes(selected.role)) return undefined;
+    if (!selected || (selected.role !== 'lead' && selected.role !== 'worker')) return undefined;
+    selectedRole = selected.role;
     const reader =
       owner ??
       (work = new TelosWorkStore(
@@ -89,7 +92,10 @@ export function observeTelosSessionCoordination(
       conversationId,
       ...sessionMetadataDiagnostic(cause),
     });
-    return { diagnostic: 'coordination_unavailable' as const };
+    return {
+      diagnostic: 'coordination_unavailable' as const,
+      ...(selectedRole ? { role: selectedRole } : {}),
+    };
   } finally {
     work?.close();
   }

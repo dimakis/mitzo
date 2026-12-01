@@ -143,7 +143,8 @@ it('keeps current classification, reporting and discoverable children across rea
     expect(observe('worker')).toMatchObject({
       reportingTo: { conversationId: 'new-lead', assignmentRevision: 2 },
     });
-    expect(observe('lead')).toMatchObject({ diagnostic: 'coordination_unavailable' });
+    // The selected lead keeps its role (and lead guidance) when observation fails.
+    expect(observe('lead')).toEqual({ diagnostic: 'coordination_unavailable', role: 'lead' });
     expect(resolveTelosWorkRoleContext(f.events, 'worker', binding)?.leadConversationId).toBe(
       'lead',
     );
@@ -181,6 +182,11 @@ it.each([
   {
     role: 'lead',
     observation: { itemId: 'feature', role: 'lead', assignment: 'current' },
+    lead: true,
+  },
+  {
+    role: 'lead, coordination unavailable',
+    observation: { diagnostic: 'coordination_unavailable', role: 'lead' },
     lead: true,
   },
 ])('sends lead-only Telos progress guidance only to leads: $role', ({ observation, lead }) => {
