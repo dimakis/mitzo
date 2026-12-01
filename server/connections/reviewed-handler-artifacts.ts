@@ -275,7 +275,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/features/session-timers.md':
     '9a535ca6b0db6b7fa9b85d3096e686f7497de1a034208dbe2dea419f5cf4a087',
   '../../docs/features/symposium.md':
-    '0255b259f408022b0993f068671e4ae0e8db59c124818e204c3817c1ac4eabcb',
+    '7e0ad15bd7183c02f9aa6a1d36d4e16098a5aeb38c3dc3bec7d33ffa6c21838e',
   '../../docs/features/task-execution-authorization.md':
     '7a0556e78a83a9b823aab2ad9bb9d9131e2be2e520a09864b320547242fc9d5e',
   '../../docs/features/telos-agent-session-creation-handoff.md':
@@ -591,7 +591,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/PdfPreview.tsx':
     '70b075dd56e42eb4f16c31170460912e94eaab9da3cb563f1bb1daaa5dfbf0b2',
   '../../frontend/src/components/PermissionBanner.tsx':
-    '630942feac073fcc74c84e17496186e8cbb5e8abdfe6139020d1b5909c29916c',
+    'f5b8495327f9e0c6c7e360da3f7f006cab3382beb39d7a7f411e255f29803f39',
   '../../frontend/src/components/ProtectedRoute.tsx':
     '26e43aa23bf531d1a59408817019e9e43c6e12d6594a0bf6342ba63c4d494fd0',
   '../../frontend/src/components/QueuedDraftTray.css':
@@ -677,7 +677,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/ShareButton.tsx':
     '3f43fa3098cd0fd83b80bab6c42877ccfddeeef80b9ab0a8ec4e058240a94411',
   '../../frontend/src/components/SharedConversation.tsx':
-    'cbfda21ddba056c6303b8207d429ba96777282837887ca8df4e53f44b542dc38',
+    'ee57e57cc3f356dd97440b98d515a1a053f4466e2a899017ce74bdc6cf06cdfc',
   '../../frontend/src/components/SlashPicker.tsx':
     '419685fc94e6236f49bf54029bac52a52a479d26cd2e3a6a22f4ec9b28df169b',
   '../../frontend/src/components/SymposiumConversation.tsx':
@@ -865,7 +865,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/__tests__/OpenAIAccountEnrollment.test.tsx':
     '27109f9f68f9e9ed93e3d6688d86aaca5ffdf6c77b4a4bdae5a5a30563cc3a29',
   '../../frontend/src/components/__tests__/OrdinarySharedConversation.test.tsx':
-    '6ce06ef37740b7d4ee5db8eef34632111a30339640336aa00db2e274114d66f2',
+    '51677483d3fa637233597ccbfadc5e0edf52b458cdac22a53eb4dd9cab815d67',
   '../../frontend/src/components/__tests__/PdfPreview.test.tsx':
     '562983c238a0ea219d9bd2bec359531bcf35073405a362fe0e2a5ade4f2f9485',
   '../../frontend/src/components/__tests__/QueuedDraftTray.compact.test.tsx':
