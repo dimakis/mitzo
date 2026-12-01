@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
+import { posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import {
@@ -16,7 +17,7 @@ import { reviewedHandlerSourceArtifacts } from '../../server/connections/reviewe
  * reproduce those committed values exactly, so releases keep binding the same
  * contracts. CI unit shards check out full history (fetch-depth: 0).
  */
-const LAST_COMMITTED_FINGERPRINTS = 'b4cd0ffd6ca5ee7d299762a0a20b36b735f6d349';
+const LAST_COMMITTED_FINGERPRINTS = '203d7fe7831bb76c5e7498af87ce7afd0b4e74b4';
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const git = (...args: string[]) =>
   execFileSync('git', ['--no-replace-objects', '-C', root, ...args], {
@@ -62,19 +63,20 @@ it('reads the same fingerprints from accepted HEAD blobs as the runtime derives 
   const source = git('show', `HEAD:${reviewedHandlerManifestPath}`);
   const accepted = readAcceptedReviewedHandlerArtifacts(root, 'HEAD', source);
   const runtime = Object.entries(reviewedHandlerSourceArtifacts);
-  // Local edits legitimately differ from HEAD; CI checkouts are clean.
-  const dirty = new Set(
-    git('status', '--porcelain', '--', 'server', 'packages', 'frontend', 'scripts', 'docs', 'tests')
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => line.slice(3)),
+  // Registered sources that differ from HEAD in this checkout (staged, unstaged,
+  // either side of a rename, or untracked) legitimately differ; CI checkouts
+  // must have none. Paths come from the registration itself, not a fixed list.
+  const repoPath = (file: string) => posix.normalize(posix.join('server/connections', file));
+  const changed = new Set(
+    [
+      ...git('diff', '--name-only', '--no-renames', '-z', 'HEAD').split('\0'),
+      ...git('ls-files', '--others', '--exclude-standard', '-z').split('\0'),
+    ].filter(Boolean),
   );
-  if (process.env.CI) expect([...dirty]).toEqual([]);
+  const dirty = runtime.map(([file]) => file).filter((file) => changed.has(repoPath(file)));
+  if (process.env.CI) expect(dirty).toEqual([]);
   const clean = (entries: Array<[string, string]>) =>
-    entries.filter(([file]) => {
-      const path = new URL(`../../server/connections/${file}`, import.meta.url).pathname;
-      return ![...dirty].some((changed) => path.endsWith(`/${changed}`));
-    });
+    entries.filter(([file]) => !dirty.includes(file));
   expect(accepted.map(([file]) => file)).toEqual(runtime.map(([file]) => file));
   expect(clean(accepted)).toEqual(clean(runtime));
   expect(clean(accepted).length).toBeGreaterThan(2000);

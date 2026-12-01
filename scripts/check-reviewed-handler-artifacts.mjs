@@ -77,7 +77,8 @@ if (process.argv.includes('--print')) {
   process.stdout.write(`${JSON.stringify(current, null, 2)}\n`);
 } else if (write) {
   await writeFile(snapshotPath, `${JSON.stringify(current, null, 2)}\n`);
-  process.stdout.write(
+  // stderr: compile:server output is piped by print:* scripts and must stay clean.
+  process.stderr.write(
     `Wrote ${files.length} reviewed handler fingerprints to ${relative(root, snapshotPath)}.\n`,
   );
 } else {

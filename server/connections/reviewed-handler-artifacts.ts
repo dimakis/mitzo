@@ -2796,12 +2796,11 @@ export type ReviewedHandlerSourceFile = (typeof reviewedHandlerSourceFiles)[numb
 export const reviewedHandlerFingerprintSnapshot = 'reviewed-handler-fingerprints.json';
 
 // Compiled output is .js; Vitest and tsx load this module as .ts from source.
-const compiled = import.meta.url.endsWith('.js');
+const compiled = new URL(import.meta.url).pathname.endsWith('.js');
 // Registered paths are relative to server/connections in both layouts
 // (server/connections/ and dist/connections/ share the repository root).
 const sourceDirectory = new URL('../../server/connections/', import.meta.url);
 const sourceFingerprints = new Map<string, string>();
-let compiledFingerprints: Readonly<Record<string, string>> | undefined;
 
 function readCompiledFingerprints(): Readonly<Record<string, string>> {
   const location = new URL(reviewedHandlerFingerprintSnapshot, import.meta.url);
@@ -2832,8 +2831,27 @@ function readCompiledFingerprints(): Readonly<Record<string, string>> {
   return Object.freeze(Object.fromEntries(entries as Array<[string, string]>));
 }
 
+// Compiled builds read and validate their snapshot once, when the module loads,
+// so a running process stays bound to the build it started from even if dist/
+// is rebuilt in place before it restarts. A missing or invalid snapshot is
+// retained and reported on first use (fail closed) rather than at import, so
+// bundles that never read fingerprints still load.
+const compiledSnapshot:
+  { fingerprints: Readonly<Record<string, string>> } | { error: Error } | null = compiled
+  ? (() => {
+      try {
+        return { fingerprints: readCompiledFingerprints() };
+      } catch (error) {
+        return { error: error as Error };
+      }
+    })()
+  : null;
+
 function fingerprintOf(file: string): string {
-  if (compiled) return (compiledFingerprints ??= readCompiledFingerprints())[file];
+  if (compiledSnapshot) {
+    if ('error' in compiledSnapshot) throw compiledSnapshot.error;
+    return compiledSnapshot.fingerprints[file];
+  }
   let fingerprint = sourceFingerprints.get(file);
   if (fingerprint === undefined) {
     let source: string;
