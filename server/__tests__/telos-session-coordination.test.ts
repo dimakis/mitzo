@@ -12,6 +12,8 @@ import {
   renderTelosSessionCoordination,
 } from '../telos-session-coordination.js';
 import { sessionConversationNavigation } from '../session-list-metadata.js';
+import { telosArtifactInstructions } from '../telos-artifact-tools.js';
+import { TELOS_LEAD_PROGRESS_INSTRUCTIONS } from '../telos-item-tools.js';
 
 it('keeps current classification, reporting and discoverable children across reassignment and reconnect without adopting takeover prose', () => {
   const f = createTelosCanonicalData();
@@ -168,4 +170,31 @@ it('reports canonical observation failure explicitly without inventing or repair
     'coordination_unavailable',
   );
   expect(renderTelosSessionCoordination(undefined)).toBe('');
+});
+
+// Prompt snapshot per role: the Telos text an ordinary, worker or lead chat
+// receives. Shared progress rules reach everyone; lead-tool guidance only leads.
+it.each([
+  { role: 'ordinary', observation: undefined, lead: false },
+  { role: 'coordination unavailable', observation: { diagnostic: 'coordination_unavailable' } },
+  { role: 'worker', observation: { itemId: 'slice', role: 'worker', assignment: 'current' } },
+  {
+    role: 'lead',
+    observation: { itemId: 'feature', role: 'lead', assignment: 'current' },
+    lead: true,
+  },
+])('sends lead-only Telos progress guidance only to leads: $role', ({ observation, lead }) => {
+  const prompt =
+    telosArtifactInstructions(false) + renderTelosSessionCoordination(observation as never);
+  const occurrences = (part: string) => prompt.split(part).length - 1;
+  for (const shared of [
+    'Keep live Telos current during authorized task work and before handover',
+    'Ordinary chats use TelosManageItem read/update.',
+    'inspect the criteria, milestones, recent updates',
+    'with a concrete evidence note and its fresh',
+    'complete the parent only when all its',
+  ])
+    expect(occurrences(shared)).toBe(1);
+  expect(occurrences(TELOS_LEAD_PROGRESS_INSTRUCTIONS)).toBe(lead ? 1 : 0);
+  expect(/[Uu]se TelosGetItem|[Uu]se TelosUpdateItem/.test(prompt)).toBe(!!lead);
 });

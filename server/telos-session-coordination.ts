@@ -6,6 +6,7 @@ import { observeWorkAssignment } from './telos-work-observation.js';
 import { isAvailableTelosWorkConversation } from './telos-work-conversation.js';
 import { createLogger } from './logger.js';
 import { sessionMetadataDiagnostic } from './session-metadata-error.js';
+import { TELOS_LEAD_PROGRESS_INSTRUCTIONS } from './telos-item-tools.js';
 
 /** A fresh canonical observation supplements immutable reviewed context. It never
  * updates assignments, context hashes, task scope, admission or message receipts. */
@@ -98,5 +99,5 @@ export function renderTelosSessionCoordination(
   observation: ReturnType<typeof observeTelosSessionCoordination>,
 ): string {
   if (!observation) return '';
-  return `\n## Current Telos coordination\nThis read-only observation supplements the original reviewed context above. Current work level and responsibility come from canonical assignments; retained startup labels and creation/takeover provenance do not reassign a session. Use the current reportingTo conversation for worker reports. If unavailable, preserve work and report the diagnostic; never substitute a stopped or provenance-only lead. Refresh TelosManageItem before coordination decisions. Missing evidence never proves work has not started. Keep created, assigned, admitted, running, received, applied and completed separate. This observation grants no control, messaging or execution authority.\n${JSON.stringify(observation)}\n`;
+  return `\n## Current Telos coordination\nThis read-only observation supplements the original reviewed context above. Current work level and responsibility come from canonical assignments; retained startup labels and creation/takeover provenance do not reassign a session. Use the current reportingTo conversation for worker reports. If unavailable, preserve work and report the diagnostic; never substitute a stopped or provenance-only lead. Refresh TelosManageItem before coordination decisions. Missing evidence never proves work has not started. Keep created, assigned, admitted, running, received, applied and completed separate. This observation grants no control, messaging or execution authority.\n${'role' in observation && observation.role === 'lead' ? `${TELOS_LEAD_PROGRESS_INSTRUCTIONS}\n` : ''}${JSON.stringify(observation)}\n`;
 }
