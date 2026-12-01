@@ -469,7 +469,7 @@ import {
   finalizeCloseout,
   getSessionSdkId,
 } from './session-index.js';
-import { subagentDiskAdmission } from './disk-guard.js';
+import { DiskSpaceFloorError, subagentDiskAdmission } from './disk-guard.js';
 import { createLogger } from './logger.js';
 import { withSpan, withSpanAsync } from './tracing.js';
 import {
@@ -1067,6 +1067,7 @@ function buildOnDemandCreate(
         log.error('on-demand worktree creation failed', {
           repo: name,
           wtId,
+          code: err instanceof DiskSpaceFloorError ? err.code : 'worktree_creation_failed',
           error: err instanceof Error ? err.message : String(err),
         });
         return null;
@@ -1125,7 +1126,10 @@ export async function createSessionWorktrees(
   } catch (err: unknown) {
     signal?.throwIfAborted();
     const message = err instanceof Error ? err.message : String(err);
-    log.error('primary worktree creation failed', { error: message });
+    log.error('primary worktree creation failed', {
+      code: err instanceof DiskSpaceFloorError ? err.code : 'worktree_creation_failed',
+      error: message,
+    });
     send(transport, {
       type: 'error',
       error: `Worktree creation failed: ${message}`,
