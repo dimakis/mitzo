@@ -130,6 +130,9 @@ function fixture(
     }
     if (url.includes('/telos/work/links') || url.includes('/symposium/profile-proposals'))
       return Response.json([]);
+    // Seat approvals are read from Inbox; none are waiting in these journeys.
+    if (url.startsWith('/api/notifications?'))
+      return Response.json({ items: [], needsYou: 0, total: 0, sources: [] });
     if (url.includes('/symposium/status'))
       return delayedStatus ?? Response.json({ sessionId: 'architect', config: null, seats: [] });
     if (url.includes('source-setup'))
