@@ -5,6 +5,35 @@ Existing Telos item: `c0851ba23fcc5d04`; reuse it rather than create another par
 or a task for every document. Tracker closure and source landing do not prove
 runtime acceptance or authorize deployment.
 
+## Seat approvals in the shared conversation — 1 December 2026
+
+Dimitri reported that a seat's tool or command approval never appeared in the
+Symposium, so the seat stalled until the two-minute approval expiry refused it.
+Cause: each seat is a separate ordinary session. Its live `permission_request`
+goes only to devices watching that seat's session, and the client store drops
+events for any session other than the one on screen. The server already records
+every pending approval as an Inbox `approval`/`question` notification
+(`permission:<permId>`), the same record Inbox and Needs you read.
+
+The shared conversation now reads that Inbox record for every other participant
+(`useSeatApprovals`) and shows it with the ordinary `PermissionBanner`, labelled
+with the seat's name (`Approval required · Reviewer`). Answers go through the
+existing `POST /api/notifications/:id/respond` with the seat's own session ID;
+the server re-checks that the exact request is still pending for that seat, so
+no new authority is introduced. The source chat's own banner keeps precedence;
+other waiting seats stay named in the composer status with a Review action.
+Requests the route does not answer in place (conversation-scoped grants, Telos
+source reviews, recovery) are named with an Open chat action. A failed Inbox
+read, a refused or unconfirmed response, and a request answered elsewhere each
+produce a named status instead of a silent stall. Refresh follows
+`notifications_changed`, reconnection, visibility and a 20-second fallback.
+
+Evidence: `server/__tests__/symposium-seat-approval-inbox.test.ts` (unwatched
+seat → Inbox record → exact-seat response; wrong participant refused) and
+`frontend/src/components/__tests__/SharedConversationSeatApprovals.test.tsx`.
+Rendered mobile/desktop screenshots come from `tests/offline/symposium-seat-approvals.spec.ts`
+in CI. This is source work; deployment and phone acceptance remain separate.
+
 ## Account-scoped repository source reasons — 19 November 2026
 
 A Symposium catalog offered no repositories to the Claude subscription and

@@ -2,26 +2,16 @@ import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { PrMonitorRegisterSchema, type PrMonitorController } from './pr-monitor-controller.js';
 import { createLogger } from './logger.js';
-import {
-  recentAuthorizationSession,
-  requireRecentConnectionAuthorization,
-  requireSameOriginJson,
-} from './connections-router.js';
+import { recentAuthorizationSession, requireSameOriginJson } from './connections-router.js';
 import { z } from 'zod';
-import { PrMonitorAuthoritySchema } from '@mitzo/protocol';
+/** v008: reading PR status needs no approval. Start/resume and Stop take the
+ * same body: no passphrase capability, duration or reviewed scope. */
 const watchChange = z.strictObject({
   requestId: z.string().min(1).max(200),
   expectedRevision: z.number().int().positive(),
   expectedAuthorityRevision: z.number().int().nonnegative(),
-  durationMinutes: z.number().int().min(1).max(480),
-  reviewedScope: PrMonitorAuthoritySchema.shape.scope,
-  csrf: z.string().optional(),
 });
-const watchRevoke = watchChange.pick({
-  requestId: true,
-  expectedRevision: true,
-  expectedAuthorityRevision: true,
-});
+const watchRevoke = watchChange;
 const log = createLogger('session-capability-router');
 import {
   CreateSessionCapabilityGrant,
@@ -38,6 +28,14 @@ export function createSessionCapabilityRouter(options: {
   title?(id: string): string | undefined;
 }) {
   const router = Router({ mergeParams: true });
+  // Start/stop needs no reauthorisation, and each start resets the baseline
+  // (an immediate GitHub read), so bound churn the way registration is bounded.
+  const watchChangeLimit = rateLimit({
+    windowMs: 60000,
+    limit: 20,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+  });
   router.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
     const auth = recentAuthorizationSession(res);
@@ -91,17 +89,14 @@ export function createSessionCapabilityRouter(options: {
       const auth = recentAuthorizationSession(res);
       if (!auth) return;
       if (!options.monitor) return res.status(503).json({ code: 'pr_watch_unavailable' });
-      const parsed = PrMonitorRegisterSchema.extend({ csrf: z.string().optional() }).safeParse(
-        req.body,
-      );
+      // Registration starts standing read-only Watch at once; it needs the
+      // Access session, same-origin JSON and the manage intent, not a passphrase.
+      const parsed = PrMonitorRegisterSchema.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ code: 'invalid_watch_request' });
-      if (!requireRecentConnectionAuthorization(res, parsed.data.csrf ?? '')) return;
       try {
-        const input = { ...parsed.data };
-        delete input.csrf;
         return res
           .status(201)
-          .json(await options.monitor.register(auth, req.params.id as string, input));
+          .json(await options.monitor.register(auth, req.params.id as string, parsed.data));
       } catch (error) {
         const quotaBlocked =
           error instanceof Error &&
@@ -139,65 +134,77 @@ export function createSessionCapabilityRouter(options: {
       },
     } satisfies SessionCapabilityInventory);
   });
-  router.post<{ id: string; subscriptionId: string }>('/pr-watch/:subscriptionId', (req, res) => {
-    if (!options.grants.prWatchAvailable)
-      return res.status(503).json({
-        code: 'pr_watch_unavailable',
-        error: 'Durable Watch consent and authenticated connection adapters are not installed.',
+  router.post<{ id: string; subscriptionId: string }>(
+    '/pr-watch/:subscriptionId',
+    watchChangeLimit,
+    (req, res) => {
+      if (!options.grants.prWatchAvailable)
+        return res.status(503).json({
+          code: 'pr_watch_unavailable',
+          error: 'Durable Watch consent and authenticated connection adapters are not installed.',
+        });
+      return requireSameOriginJson(req, res, () => {
+        const auth = recentAuthorizationSession(res);
+        if (!auth) return;
+        const parsed = watchChange.safeParse(req.body);
+        if (!parsed.success || !z.uuid().safeParse(req.params.subscriptionId).success)
+          return res.status(400).json({ code: 'invalid_watch_request' });
+        try {
+          return res.status(201).json(
+            options.grants.startPrWatch(auth, {
+              ...parsed.data,
+              conversationId: req.params.id as string,
+              subscriptionId: req.params.subscriptionId as string,
+              grantedBy: 'operator',
+            }),
+          );
+        } catch (error) {
+          if (error instanceof Error && error.message === 'owner_login_unavailable')
+            return res.status(403).json({
+              code: 'watch_login_unavailable',
+              error: 'Sign in again to start Watch.',
+            });
+          log.warn('Standing Watch start was not confirmed', {
+            stage: 'start',
+            code: 'watch_scope_changed',
+            conversationId: req.params.id,
+          });
+          return res.status(409).json({
+            code: 'watch_scope_changed',
+            error: 'Refresh the selected PR and try Watch again.',
+          });
+        }
       });
-    return requireSameOriginJson(req, res, () => {
+    },
+  );
+  router.post(
+    '/pr-watch/:subscriptionId/revoke',
+    watchChangeLimit,
+    requireSameOriginJson,
+    (req, res) => {
       const auth = recentAuthorizationSession(res);
       if (!auth) return;
-      const parsed = watchChange.safeParse(req.body);
+      if (!options.grants.prWatchAvailable)
+        return res.status(503).json({ code: 'pr_watch_unavailable' });
+      const parsed = watchRevoke.safeParse(req.body);
       if (!parsed.success || !z.uuid().safeParse(req.params.subscriptionId).success)
         return res.status(400).json({ code: 'invalid_watch_request' });
-      if (!requireRecentConnectionAuthorization(res, parsed.data.csrf ?? '')) return;
-      const input = watchChange.omit({ csrf: true }).parse({
-        requestId: parsed.data.requestId,
-        expectedRevision: parsed.data.expectedRevision,
-        expectedAuthorityRevision: parsed.data.expectedAuthorityRevision,
-        durationMinutes: parsed.data.durationMinutes,
-        reviewedScope: parsed.data.reviewedScope,
-      });
       try {
-        return res.status(201).json(
-          options.grants.issuePrWatch(auth, {
-            ...input,
+        return res.json(
+          options.grants.revokePrWatch(auth, {
+            ...parsed.data,
             conversationId: req.params.id as string,
             subscriptionId: req.params.subscriptionId as string,
           }),
         );
       } catch {
         return res.status(409).json({
-          code: 'watch_scope_changed',
-          error: 'Refresh the selected PR and review Watch access again.',
+          code: 'watch_revoke_unconfirmed',
+          error: 'Watch revocation was not confirmed. Refresh and retry the same request.',
         });
       }
-    });
-  });
-  router.post('/pr-watch/:subscriptionId/revoke', requireSameOriginJson, (req, res) => {
-    const auth = recentAuthorizationSession(res);
-    if (!auth) return;
-    if (!options.grants.prWatchAvailable)
-      return res.status(503).json({ code: 'pr_watch_unavailable' });
-    const parsed = watchRevoke.safeParse(req.body);
-    if (!parsed.success || !z.uuid().safeParse(req.params.subscriptionId).success)
-      return res.status(400).json({ code: 'invalid_watch_request' });
-    try {
-      return res.json(
-        options.grants.revokePrWatch(auth, {
-          ...parsed.data,
-          conversationId: req.params.id as string,
-          subscriptionId: req.params.subscriptionId as string,
-        }),
-      );
-    } catch {
-      return res.status(409).json({
-        code: 'watch_revoke_unconfirmed',
-        error: 'Watch revocation was not confirmed. Refresh and retry the same request.',
-      });
-    }
-  });
+    },
+  );
   router.post<{ id: string }>('/', (req, res) => {
     const auth = recentAuthorizationSession(res);
     if (!auth) return;

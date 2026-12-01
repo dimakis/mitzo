@@ -9,7 +9,25 @@ const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const PrMonitorAuthorityReferenceSchema = z.strictObject({
   id: z.uuid(),
   revision: revision.min(1),
-  expiresAt: timestamp,
+  /** Null only for a standing (auto-Watch) authority, which is bounded by its
+   * connection scope, the subscription lifecycle and Stop rather than a time. */
+  expiresAt: timestamp.nullable(),
+});
+const OrdinaryIssuerSchema = z.strictObject({
+  realm: z.literal('ordinary'),
+  subject: z.literal('user'),
+  authSessionId: reference,
+  authExpiresAt: timestamp,
+});
+/** Auto-Watch: reading PR status needs no approval. The owning chat's operator
+ * login is carried so wakes are admitted under it, as scheduled timers are. */
+const StandingIssuerSchema = z.strictObject({
+  realm: z.literal('standing'),
+  subject: z.literal('pr-owner-chat'),
+  grantedBy: z.enum(['agent-publish', 'operator']),
+  grantedAt: timestamp,
+  authSessionId: reference,
+  authExpiresAt: timestamp,
 });
 export const PrMonitorSubscriptionSchema = z.strictObject({
   version: z.literal(1),
@@ -60,12 +78,7 @@ export const PrMonitorAuthoritySchema = z
     kind: z.enum(['pr-watch', 'pr-auto-fix']),
     subscriptionId: z.uuid(),
     conversationId: reference,
-    issuer: z.strictObject({
-      realm: z.literal('ordinary'),
-      subject: z.literal('user'),
-      authSessionId: reference,
-      authExpiresAt: timestamp,
-    }),
+    issuer: z.discriminatedUnion('realm', [OrdinaryIssuerSchema, StandingIssuerSchema]),
     scope: z.strictObject({
       connectionId: z.uuid(),
       connectionRevision: reference,
@@ -76,12 +89,16 @@ export const PrMonitorAuthoritySchema = z
     settingsDigest: digest.nullable(),
     maxAttemptsPerBatch: z.number().int().positive().nullable(),
     maxCommandsPerHour: z.number().int().positive().nullable(),
-    expiresAt: timestamp,
+    expiresAt: timestamp.nullable(),
     revokedAt: timestamp.nullable(),
   })
   .superRefine((value, ctx) => {
+    const standing = value.issuer.realm === 'standing';
     if (
-      value.expiresAt > value.issuer.authExpiresAt ||
+      // Ordinary consent is time-boxed within its login; standing Watch has no
+      // expiry and may only be a read-only pr-watch authority.
+      (!standing && (value.expiresAt === null || value.expiresAt > value.issuer.authExpiresAt)) ||
+      (standing && (value.expiresAt !== null || value.kind !== 'pr-watch')) ||
       (value.kind === 'pr-watch' &&
         (value.settingsDigest !== null ||
           value.maxAttemptsPerBatch !== null ||
@@ -177,11 +194,49 @@ export type PrMonitorObservation = {
   diagnostic: PrMonitorDiagnostic | null;
   counters: { observations: number; distinctEvents: number; modelTurns: 0 };
 };
+/** Durable wake receipt, keyed to canonical event identities on one head
+ * generation. Owned by the ordinary prompt queue, not by observation. */
+export const PrMonitorDeliveryStateSchema = z.enum([
+  'queued',
+  'delivered',
+  'blocked',
+  'failed',
+  'uncertain',
+  'cancelled',
+]);
+export const PrMonitorDeliveryReasonSchema = z.enum([
+  'authority_required',
+  'authority_expired',
+  'authority_revoked',
+  'runtime_unsupported',
+  'conversation_unavailable',
+  'connection_unavailable',
+  'permission_lost',
+  'openshell_detached',
+  'admission_refused',
+  'stale_head',
+]);
+export type PrMonitorDeliveryReason = z.infer<typeof PrMonitorDeliveryReasonSchema>;
+export const PrMonitorDeliveryReceiptSchema = z.strictObject({
+  id: z.string().min(1).max(200),
+  commandId: z.string().min(1).max(200).nullable(),
+  eventIds: z.array(digest).min(1).max(20),
+  headSha: sha,
+  generation: revision.min(1),
+  state: PrMonitorDeliveryStateSchema,
+  reason: PrMonitorDeliveryReasonSchema.nullable(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export type PrMonitorDeliveryReceipt = z.infer<typeof PrMonitorDeliveryReceiptSchema>;
 /** Bounded shared view; event history stays with the persistence owner. Consumers
  * must check refreshState, eligibility revision and authority before delivery. */
-export type PrMonitorProjection = PrMonitorObservation & {
+export type PrMonitorProjection = Omit<PrMonitorObservation, 'counters'> & {
   version: 1;
   hiddenEvents: number;
+  /** Optional until every server exposes delivery: absent means unavailable. */
+  delivery?: PrMonitorDeliveryReceipt | null;
+  counters: PrMonitorObservation['counters'] & { wakes?: number };
   revocationPending: {
     requestId: string;
     expectedRevision: number;

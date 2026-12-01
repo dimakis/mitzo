@@ -484,12 +484,54 @@ export async function recordDependencySetUse({
   return withWriter(store, () => recordLedgerUse(store, key, now));
 }
 
+// The Claude Code OS sandbox refuses writes to these names anywhere in a task,
+// including inside node_modules (for example a package's .idea or .gitmodules).
+// They are editor and VCS metadata that no installed package loads at runtime.
+const sandboxProtectedNames = new Set(['.vscode', '.idea', '.gitmodules', '.mcp.json']);
+const sandboxProtectedPairs = [
+  ['.claude', 'commands'],
+  ['.claude', 'agents'],
+  ['.git', 'hooks'],
+];
+export function sandboxProtectedPath(name) {
+  const parts = name.split('/');
+  return parts.some(
+    (part, index) =>
+      sandboxProtectedNames.has(part) ||
+      sandboxProtectedPairs.some(
+        ([parent, child]) => part === parent && parts[index + 1] === child,
+      ),
+  );
+}
+
+/** Clone a published payload. A task sandbox may refuse only the protected
+ * metadata paths above; the caller verifies everything else that was cloned. */
+async function clonePayload(source, target, cloneTree) {
+  try {
+    await cloneTree(source, target);
+    return false;
+  } catch (cause) {
+    if (cause.code === 'ENOENT' || !(await exists(target))) throw cause;
+    return cause;
+  }
+}
+
+/** The clone must equal the entry, except that sandbox-refused protected paths
+ * may be absent. Any other missing, extra or changed row is a mismatch. */
+function verifiedInventory(actual, expected, partial) {
+  if (!partial) return JSON.stringify(actual) === JSON.stringify(expected);
+  const present = new Set(actual.map(([name]) => name));
+  const required = expected.filter(([name]) => present.has(name) || !sandboxProtectedPath(name));
+  return JSON.stringify(actual) === JSON.stringify(required);
+}
+
 /** Read-only store access. Stage and hash the private clone before any install
  * path is replaced. A missing or damaged entry falls back to isolated setup. */
 export async function restoreDependencySet({
   store = dependencyStoreRoot(),
   cwd,
   platform = process.platform,
+  cloneTree = clone,
 }) {
   const entries = join(store, 'entries');
   if (!(await exists(entries)))
@@ -544,11 +586,18 @@ export async function restoreDependencySet({
         throw error('invalid_entry');
       const scratch = await ownedDirectory(cwd, join(cwd, '.mitzo-devtools', 'tmp'));
       temporary = await mkdtemp(join(scratch, 'dependency-clone-'));
-      await clone(join(entry, 'payload'), join(temporary, 'payload'));
+      const partial = await clonePayload(
+        join(entry, 'payload'),
+        join(temporary, 'payload'),
+        cloneTree,
+      );
       const payload = join(temporary, 'payload');
       const rows = await inventory(payload);
-      if (JSON.stringify(rows) !== JSON.stringify(metadata.inventory))
+      if (!verifiedInventory(rows, metadata.inventory, partial)) {
+        // A clone failure that is not explained by protected paths stays explicit.
+        if (partial) throw partial;
         throw error('integrity_mismatch');
+      }
       await permissions(payload, rows, true, metadata.modes);
       for (const part of metadata.parts) {
         const target = join(cwd, part);

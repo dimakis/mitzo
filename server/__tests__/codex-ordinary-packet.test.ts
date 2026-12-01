@@ -247,14 +247,12 @@ it('publishes admitted current workspace in each native turn without a preparati
     thread.developerInstructions,
     result.additionalContext!['mitzo.active-workspace'].value,
   ]) {
-    for (const operation of [
-      'mkdir',
-      'git init',
-      'git clone',
-      'git remote add',
-      'git remote set-url',
-    ])
+    for (const operation of ['mkdir', 'git init', 'git remote add', 'git remote set-url'])
       expect(guidance).toContain(operation);
+    // Existing GitHub repositories attach from the shared mirror, not a clone.
+    expect(guidance).toContain('call AttachRepositoryCheckout when it is listed');
+    // Profiles that do not select the tool keep a native clone route.
+    expect(guidance).toContain('only without it, git clone into .repository-tasks/<name>');
     expect(guidance).toContain('requested directory');
     expect(guidance).toContain('exact native filesystem permission');
     expect(guidance).toContain('optional');

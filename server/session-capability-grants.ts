@@ -121,6 +121,12 @@ export class SessionCapabilityGrants {
     if (!this.prMonitor) throw Error('authority_unavailable');
     return this.prMonitor.issue(auth, input);
   }
+  /** v008 start/resume: standing read-only Watch under the current Access
+   * login, with no recent reauthorisation, duration or reviewed scope. */
+  startPrWatch(auth: AuthSession, input: Parameters<PrMonitorConsent['startStanding']>[1]) {
+    if (!this.prMonitor) throw Error('authority_unavailable');
+    return this.prMonitor.startStanding(auth, input);
+  }
   get prWatchAvailable() {
     return this.prMonitor !== undefined;
   }

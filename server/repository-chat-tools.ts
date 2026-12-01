@@ -19,6 +19,11 @@ import {
   repositoryWorkspacesEnabled,
 } from './repository-workspace-runtime.js';
 import type { RepositoryChatPreparation } from './repository-workspaces.js';
+import {
+  executeRepositoryCheckout,
+  REPOSITORY_CHECKOUT_TOOL,
+  repositoryCheckoutDefinition,
+} from './repository-checkout-tool.js';
 
 export const REPOSITORY_CHAT_INSTRUCTIONS =
   '\nRepository work: ListRepositories then PrepareRepositoryChat; user reviews a separate chat draft. On input validation rejection, correct and retry once. Otherwise use GetRepositoryChatPreparation once for a missing ID; omit preparationId. Do not repeat execution or poll.\n';
@@ -128,11 +133,21 @@ export function sessionRepositoryTools(
   });
   return {
     definitions: repositoryChatToolDefinitions,
+    /** Listed separately: every route offers it, unlike repository chat drafts. */
+    checkoutDefinition: repositoryCheckoutDefinition,
     async execute(
       name: string,
       input: Record<string, unknown>,
       signal: AbortSignal,
     ): Promise<{ content: string; isError: boolean } | undefined> {
+      if (name === REPOSITORY_CHECKOUT_TOOL) {
+        if (signal.aborted || !allowed(name)) return unavailable();
+        await assertRuntimeCurrent?.();
+        const combined = AbortSignal.any([signal, session.abortController.signal]);
+        // A completed checkout is reported even if the owner changes meanwhile:
+        // hiding a finished effect would invite a duplicate attempt.
+        return executeRepositoryCheckout(session, input, combined);
+      }
       if (!Object.hasOwn(repositoryChatSchemas, name)) return undefined;
       if (signal.aborted || !allowed(name)) return unavailable();
       const parsed =
