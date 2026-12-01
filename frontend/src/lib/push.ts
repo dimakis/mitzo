@@ -4,6 +4,7 @@ import { notificationTarget, NOTIFICATIONS_REFRESH_EVENT } from './notification-
 import { Capacitor } from '@capacitor/core';
 import { PushNotifications, type ActionPerformed } from '@capacitor/push-notifications';
 import { apiFetch, AUTH_RESTORED_EVENT } from './api-fetch';
+import { requestAppNavigation } from './app-navigation';
 
 let initialized = false;
 let initialization: Promise<void> | undefined;
@@ -119,7 +120,7 @@ async function initializePush(): Promise<void> {
       const data = action.notification.data as Record<string, string> | undefined;
       const sessionId = data?.sessionId;
       if (data?.notificationId && actionId !== 'REPLY_ACTION' && actionId !== 'LATER_ACTION') {
-        window.location.href = notificationTarget(data);
+        requestAppNavigation(notificationTarget(data));
         return;
       }
 
@@ -130,23 +131,21 @@ async function initializePush(): Promise<void> {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId, actionId, userText: inputValue }),
         })
-          .then(() => {
-            window.location.href = `/chat/${sessionId}`;
-          })
-          .catch(() => {
+          .catch((error: unknown) => {
             // Still navigate — user can resend from chat view
-            window.location.href = `/chat/${sessionId}`;
-          });
+            console.warn('Notification reply failed:', error);
+          })
+          .finally(() => requestAppNavigation(`/chat/${sessionId}`));
       } else if (sessionId) {
         if (actionId === 'LATER_ACTION') {
           apiFetch('/api/push/notification-action', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ sessionId, actionId }),
-          });
+          }).catch((error: unknown) => console.warn('Notification snooze failed:', error));
         } else {
           // VIEW_ACTION or default tap — just navigate
-          window.location.href = `/chat/${sessionId}`;
+          requestAppNavigation(`/chat/${sessionId}`);
         }
       }
     }),

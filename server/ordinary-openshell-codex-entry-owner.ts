@@ -10,6 +10,7 @@ import {
   reviewedHandlerSourceArtifacts,
 } from './connections/reviewed-handler-artifacts.js';
 import { SUPPORTED_CODEX_CLI_VERSION } from './codex-app-server-client.js';
+import { reviewedOpenShellCodexPriorVersions } from './openshell-codex-version.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -69,27 +70,13 @@ export function ordinaryOpenShellCodexContractRevision(
     )
     .digest('hex');
 }
-/** Reviewed OpenShell Codex CLI pin upgrades, keyed by the current pin. A
- * deployment may renew a declaration accepted under a listed earlier pin, with
- * the same targetId, OpenShell CLI binary, image, policy and seed stack. The
- * prior contract must still derive from accepted Git and the measured binary.
- * Shaped like Local Codex's REVIEWED_V2_CLI_UPGRADES, but a separate review.
- * Renewal does not rebuild the image: until an operator rebuilds and
- * re-declares it, the deployed sandbox keeps the Codex it was built with
- * (0.160.0) while this declaration and new chat identities attest 0.171.0.
- * Dimitri accepted that mismatch for Deploy 3 on 2026-11-30 (PR #1491), with
- * the image rebuild as an immediate follow-up. See
- * docs/features/codex-runtime-0.171.0.md. Unlisted versions stay refused;
- * add an entry only with a new review.
+/** Deployment renewal across a reviewed OpenShell Codex pin upgrade. The table
+ * and its decision record live in openshell-codex-version.ts. The prior
+ * contract must still derive from accepted Git and the measured binary.
  */
-const REVIEWED_OPENSHELL_CODEX_CLI_UPGRADES: Readonly<Record<string, readonly string[]>> = {
-  '0.171.0': ['0.160.0'],
-};
-
 export function isReviewedOpenShellCodexCliUpgrade(from: string, to: string): boolean {
   return (
-    to === SUPPORTED_CODEX_CLI_VERSION &&
-    (REVIEWED_OPENSHELL_CODEX_CLI_UPGRADES[to] ?? []).includes(from)
+    to === SUPPORTED_CODEX_CLI_VERSION && reviewedOpenShellCodexPriorVersions(to).includes(from)
   );
 }
 

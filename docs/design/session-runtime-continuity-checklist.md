@@ -119,7 +119,11 @@ ends without a result while the server runs (CLI exit or crash, an owner abort o
 an identity or store failure, or an early query-loop end) is settled at once with
 the restart settlement: TERMINAL/interrupted, the command settled from durable
 evidence, unconfirmed tool calls listed and nothing resent. A failed settlement
-is reported live and left to startup settlement. Active nonterminal work
+(for example a full disk) is reported live; the exact ended turn is retried on
+a bounded backoff and whenever the chat's continuation is checked, so it settles
+once the store accepts writes, and startup settlement remains the fallback. A
+runtime failure after dispatch is logged as `ordinary_sdk_runtime_failed`, not
+reported as a startup or configuration failure. Active nonterminal work
 cannot cold replay; no live credential renewal, native sandbox or provider
 qualification is claimed. Claude context recipes/packs and Vertex OpenShell
 remain unavailable. Gemini uses its separately gated NativeResponses adapter with
