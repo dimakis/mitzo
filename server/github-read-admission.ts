@@ -73,6 +73,9 @@ export class GitHubReadAdmission {
         principalId = `github:${id}`;
         this.quota.attest(reservation.id, principalId);
       }
+      // A conditional read GitHub answered with 304 Not Modified is not counted
+      // against its REST limit; settle it uncharged before observing metadata.
+      if (response.status === 304 && principalId) this.quota.settleNotModified(reservation.id);
       // Account for the completed I/O even when authority changed while awaiting
       // it. Authority still fences data delivery and every subsequent dispatch.
       let metadataError: unknown;

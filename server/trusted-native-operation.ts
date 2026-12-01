@@ -5,6 +5,7 @@ import {
   type GitHubReadResponse,
 } from './github-read-response.js';
 import { GitHubReadAdmission } from './github-read-admission.js';
+import { GitHubReadBroker, isGitHubEtag } from './github-read-broker.js';
 import type { EventStore } from './event-store.js';
 import { githubReadProjection, githubReadSummary } from './github-read-summary.js';
 import {
@@ -99,7 +100,8 @@ async function run(
             typeof error.code === 'number' &&
             error.code > 0 &&
             error.code < 128 &&
-            /^HTTP\/\d(?:\.\d)? [45]\d\d(?: |\r?\n)/.test(stdout)
+            // gh exits non-zero for 304 Not Modified, the answer to a conditional read.
+            /^HTTP\/\d(?:\.\d)? (?:304|[45]\d\d)(?: |\r?\n)/.test(stdout)
           ) {
             resolveRun(stdout);
             return;
@@ -223,10 +225,55 @@ export async function executeTrustedGitHubRead(
 }
 
 let trustedGitHubAdmission: GitHubReadAdmission | undefined;
+let trustedGitHubBroker: GitHubReadBroker | undefined;
 /** Application composition supplies the existing EventStore lifetime once.
  * Missing composition fails closed; there is no fallback quota database. */
 export function installTrustedGitHubReadQuota(quota: EventStore['githubReadQuota']) {
   trustedGitHubAdmission = new GitHubReadAdmission(quota);
+  // Agents' reads get their own connection, so a burst of chat polling cannot
+  // take both of GitHubRead/TaskExecution's per-connection in-flight slots.
+  trustedGitHubBroker = new GitHubReadBroker(
+    trustedGitHubAdmission,
+    quota,
+    executeTrustedGitHubConditionalRead,
+    'trusted-native-github-agents',
+  );
+}
+
+/** The shared agent read broker, when application composition installed it. */
+export function trustedGitHubReadBroker() {
+  return trustedGitHubBroker;
+}
+
+/** Raw authenticated REST read through the fixed trusted reader. With an ETag it
+ * is conditional; gh's non-zero exit for 304 is accepted as a response. */
+export async function executeTrustedGitHubConditionalRead(
+  endpoint: string,
+  etag: string | undefined,
+  signal: AbortSignal,
+  assertCurrent?: () => void,
+  maxBodyBytes = 2 * 1024 * 1024,
+) {
+  const home = process.env.HOME;
+  if (!home) throw Error('connection_unavailable');
+  if (etag !== undefined && !isGitHubEtag(etag)) throw Error('github_response_invalid');
+  const request = trustedGitHubReadRequest(endpoint, 'full');
+  const raw = await run(
+    request.file,
+    [...request.args, '--include', ...(etag ? ['--header', `If-None-Match: ${etag}`] : [])],
+    {
+      signal,
+      timeoutMs: 20000,
+      maxOutputBytes: maxBodyBytes + 16384,
+      env: { HOME: home, GH_HOST: 'github.com' },
+      readOnly: true,
+      preserveWhitespace: true,
+      acceptHttpErrorResponse: true,
+      assertRuntimeCurrent: assertCurrent,
+    },
+  );
+  signal.throwIfAborted();
+  return parseGitHubReadEnvelope(raw, maxBodyBytes + 16384);
 }
 
 /** All ordinary authenticated GitHubRead/TaskExecution reads enter here after
@@ -243,15 +290,15 @@ export async function executeAdmittedGitHubRead(
   if (logOptions) validateGithubLogRead(endpoint, logOptions);
   if (!isTrustedGitHubEndpoint(endpoint)) throw Error('Invalid trusted GitHub endpoint');
   const admission = trustedGitHubAdmission;
-  if (!admission) throw Error('quota_unavailable');
+  const broker = trustedGitHubBroker;
+  if (!admission || !broker) throw Error('quota_unavailable');
   const scope = { connectionId: 'trusted-native-github', background: false, signal, assertCurrent };
-  const identity = await admission.read('/user', scope, () =>
-    executeTrustedGitHubReadResponse('/user', signal, assertCurrent),
-  );
-  if (identity.status !== 200) throw Error('connection_unavailable');
-  const principalId = `github:${(identity.data as { id: number }).id}`;
+  // Still one trusted /user round trip per read, now conditional: an unchanged
+  // identity answers 304, which GitHub and the quota owner do not charge.
+  const identity = await broker.attest(signal, assertCurrent, scope.connectionId);
+  const principalId = identity.principalId;
   if (endpoint === '/user') {
-    const body = JSON.stringify(identity.data);
+    const body = JSON.stringify(JSON.parse(identity.body));
     if (Buffer.byteLength(body) > maxOutputBytes)
       throw Error('GitHub response exceeds the source byte limit; request a narrower read');
     return body;
