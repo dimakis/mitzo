@@ -40,6 +40,11 @@ import type { ConnectionBoundary } from './session-connection-tools.js';
 import { knowledgeToolSchemas, knowledgeToolDefinitions } from './session-knowledge-tools.js';
 import { profileToolSchemas, profileToolDefinitions } from './session-profile-tools.js';
 import { repositoryChatSchemas, repositoryChatToolDefinitions } from './repository-chat-tools.js';
+import {
+  REPOSITORY_CHECKOUT_TOOL,
+  repositoryCheckoutDefinition,
+  repositoryCheckoutSchema,
+} from './repository-checkout-tool.js';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import {
   checkSkillPolicy,
@@ -93,6 +98,7 @@ const schemas = {
   ...sessionPromptSchemas,
   ...credentialConnectionSchemas,
   ...repositoryChatSchemas,
+  [REPOSITORY_CHECKOUT_TOOL]: repositoryCheckoutSchema,
   ...profileToolSchemas,
   ...knowledgeToolSchemas,
   ...learningToolSchemas,
@@ -101,6 +107,7 @@ const schemas = {
 const definitions = [
   ...credentialConnectionToolDefinitions,
   ...repositoryChatToolDefinitions,
+  repositoryCheckoutDefinition,
   ...profileToolDefinitions,
   ...knowledgeToolDefinitions,
   ...learningToolDefinitions,
@@ -184,6 +191,7 @@ export function credentialSdkPermission(
       short === 'ConnectionWebSocket' ||
       short === 'ApplySecretRelay' ||
       short === 'PrepareRepositoryChat' ||
+      short === REPOSITORY_CHECKOUT_TOOL ||
       (short === 'CaptureMemoryCandidate' && input.action === 'capture') ||
       (short === 'Ledger' && input.action === 'append') ||
       short === 'SaveKnowledgeDraft')
@@ -250,6 +258,8 @@ export function createCredentialSdkServer(
             ...ledgerToolDefinitions,
             ...knowledgeToolDefinitions,
             ...agentTaskToolDefinitions,
+            // Ordinary Claude chats attach other repositories from the host mirror.
+            repositoryCheckoutDefinition,
           ]
         : definitions),
       ...(boundary?.agentCommunication ? agentCommunicationDefinitions : []),
