@@ -5,6 +5,7 @@ import { useSessionList } from '../hooks/useSessionList';
 import { useSessionSearch } from '../hooks/useSessionSearch';
 import { useHomePreferences } from '../hooks/useHomePreferences';
 import { HomePins } from '../components/HomePins';
+import { CosSeatCard } from '../components/CosSeatCard';
 import { DailyQuoteLink } from '../components/DailyQuoteLink';
 import { recordTitle } from '../lib/record-title';
 import '../styles/home.css';
@@ -51,8 +52,13 @@ export function Today() {
       apiFetch(`/api/briefings/latest?date=${today}`)
         .then((response) => (response.ok ? response.json() : null))
         .then((result: Briefing | null) => {
+          // Only a dated briefing counts; a malformed reply must not print "Invalid Date".
+          const valid =
+            !!result &&
+            typeof result.path === 'string' &&
+            Number.isFinite(Date.parse(result.generatedAt));
           if (!cancelled && request === briefingRequest.current)
-            setBriefing({ date: today, result });
+            setBriefing({ date: today, result: valid ? result : null });
         })
         .catch(() => {
           if (!cancelled && request === briefingRequest.current)
@@ -130,6 +136,7 @@ export function Today() {
       ) : (
         <div className="today-home-grid">
           <div>
+            <CosSeatCard sessions={sessions} />
             <HomePins sessions={sessions} />
             <section className="today-section" aria-labelledby="recent-title">
               <div className="workspace-section-heading">

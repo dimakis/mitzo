@@ -400,6 +400,8 @@ for (const theme of ['dark', 'light'])
         return route.fulfill({ json: {} });
       if (url.pathname === '/api/sessions')
         return route.fulfill({ json: { sessions: [], hasMore: false } });
+      // No Chief of Staff seat: the pinned seat row stays hidden (cos-seat.spec covers it).
+      if (url.pathname === '/api/seats') return route.fulfill({ json: { seats: [] } });
       if (url.pathname === '/api/repository-workspaces/catalog')
         return route.fulfill({ json: { available: true, repositories: [] } });
       if (url.pathname === '/api/home/preferences')

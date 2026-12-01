@@ -1,4 +1,5 @@
 import { ConversationPins } from '../components/ConversationPins';
+import { CosSeatPinnedRow } from '../components/CosSeatPinnedRow';
 import { SharedConversationMarker } from '../components/SharedConversationMarker';
 import { SessionTimersDialog } from '../components/SessionTimersDialog';
 import { SessionRemovalDialog } from '../components/SessionRemovalDialog';
@@ -667,6 +668,7 @@ export function SessionList() {
               </button>
             </div>
           )}
+          <CosSeatPinnedRow onOpen={openSession} />
           <ConversationPins
             sessions={all}
             activities={displayById}

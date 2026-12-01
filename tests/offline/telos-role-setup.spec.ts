@@ -476,6 +476,8 @@ for (const journey of ['lead', 'refine', 'child', 'leaf', 'coordinator'] as cons
             },
           });
         if (path === '/api/accounts') return route.fulfill({ json: [account] });
+        // No Chief of Staff seat: the pinned seat row stays hidden (cos-seat.spec covers it).
+        if (path === '/api/seats') return route.fulfill({ json: { seats: [] } });
         if (path === '/api/sessions')
           return route.fulfill({
             json: {

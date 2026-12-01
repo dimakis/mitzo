@@ -1,0 +1,163 @@
+import { describe, expect, it } from 'vitest';
+import type { MitzoNotification } from '@mitzo/protocol';
+import {
+  entryFromNotification,
+  entryFromSeatItem,
+  formatAge,
+  formatExpiry,
+  respondFailureCopy,
+  sortNeedsYou,
+} from '../needs-you';
+import { approvalFixture as fixture, seatItemFixture } from '../../test-utils/cos-seat-fixtures';
+
+const now = 1_000_000_000;
+const approvalFixture = (overrides: Partial<MitzoNotification> = {}) => fixture(now, overrides);
+
+describe('entryFromSeatItem', () => {
+  it('keeps the seat view’s wording, chat link and in-place decisions', () => {
+    expect(entryFromSeatItem(seatItemFixture(now), new Map())).toMatchObject({
+      id: 'permission:p1',
+      asked: 'Approve Bash: npm test',
+      excerpt: 'npm test',
+      where: 'Deploy 2 worker',
+      relation: 'worker',
+      target: '/chat/s1',
+      targetLabel: 'Open chat',
+      respond: { sessionId: 's1', decisions: ['once', 'deny'] },
+    });
+  });
+
+  it('falls back to the session title and never follows off-app links', () => {
+    const entry = entryFromSeatItem(
+      seatItemFixture(now, {
+        chat: { id: 's1', title: null, href: 'https://example.invalid/phish' },
+        respond: null,
+      }),
+      new Map([['s1', 'Telos worker']]),
+    );
+    expect(entry).toMatchObject({
+      where: 'Telos worker',
+      target: '/inbox?notice=permission%3Ap1',
+      respond: null,
+    });
+  });
+});
+
+describe('entryFromNotification (seat store unavailable)', () => {
+  it('names the chat from the session list, falling back to the request body', () => {
+    expect(
+      entryFromNotification(approvalFixture(), new Map([['s1', 'Deploy 2 worker']])),
+    ).toMatchObject({
+      where: 'Deploy 2 worker',
+      kind: 'approval',
+      excerpt: 'npm test',
+      target: '/chat/s1',
+      respond: { sessionId: 's1', decisions: ['once', 'deny'] },
+    });
+    expect(entryFromNotification(approvalFixture(), new Map()).where).toBe('Symposium PRs');
+  });
+
+  it('applies the seat contract: questions, conversation access and host reviews stay in chat', () => {
+    const base = approvalFixture();
+    for (const item of [
+      approvalFixture({ request: { ...base.request!, reviewKind: 'telos_source' } }),
+      approvalFixture({ request: { ...base.request!, recoveryOnly: true } }),
+      approvalFixture({ request: { ...base.request!, approvalScope: 'conversation' } }),
+      approvalFixture({ permId: undefined, request: undefined }),
+      approvalFixture({
+        kind: 'question',
+        request: {
+          ...base.request!,
+          questions: [
+            { id: 'q', question: 'Ship it?', header: '', options: [], multiSelect: false },
+          ],
+        },
+      }),
+    ])
+      expect(entryFromNotification(item, new Map()).respond).toBeNull();
+  });
+
+  it('shows the question itself and routes Inbox files to Inbox', () => {
+    const base = approvalFixture();
+    expect(
+      entryFromNotification(
+        approvalFixture({
+          kind: 'question',
+          request: {
+            ...base.request!,
+            questions: [
+              { id: 'q', question: 'Ship Deploy 2?', header: '', options: [], multiSelect: false },
+            ],
+          },
+        }),
+        new Map(),
+      ),
+    ).toMatchObject({ kind: 'question', asked: 'Ship Deploy 2?' });
+    const proposal = approvalFixture({
+      id: 'inbox:proposal.md',
+      kind: 'update',
+      permId: undefined,
+      request: undefined,
+      sessionId: undefined,
+      expiresAt: undefined,
+      inboxFilename: 'proposal.md',
+      inbox: {
+        agent: 'health_monitor',
+        tags: [],
+        category: 'alert',
+        severity: 'warning',
+        needsAttention: true,
+        status: 'pending',
+      },
+    });
+    expect(entryFromNotification(proposal, new Map())).toMatchObject({
+      kind: 'inbox',
+      where: 'Workspace health',
+      target: '/inbox?item=proposal.md',
+      respond: null,
+    });
+  });
+
+  it('excerpts the request input on one bounded line', () => {
+    const base = approvalFixture();
+    const long = approvalFixture({
+      request: { ...base.request!, toolInput: JSON.stringify({ url: 'x'.repeat(200) }) },
+    });
+    expect(entryFromNotification(long, new Map()).excerpt).toHaveLength(120);
+    const opaque = approvalFixture({ request: { ...base.request!, toolInput: 'not json' } });
+    expect(entryFromNotification(opaque, new Map()).excerpt).toBeUndefined();
+  });
+});
+
+describe('ordering and time copy', () => {
+  it('puts the soonest deadline first, then the oldest open request', () => {
+    const entries = [
+      approvalFixture({ id: 'late', expiresAt: now + 600_000 }),
+      approvalFixture({ id: 'open-new', expiresAt: undefined, createdAt: 2 }),
+      approvalFixture({ id: 'soon', expiresAt: now + 60_000 }),
+      approvalFixture({ id: 'open-old', expiresAt: undefined, createdAt: 1 }),
+    ].map((item) => entryFromNotification(item, new Map()));
+    expect(sortNeedsYou(entries).map((entry) => entry.id)).toEqual([
+      'soon',
+      'late',
+      'open-old',
+      'open-new',
+    ]);
+  });
+
+  it('formats age and expiry for a glance', () => {
+    expect(formatAge(now - 30_000, now)).toBe('just now');
+    expect(formatAge(now - 4 * 60_000, now)).toBe('4m ago');
+    expect(formatAge(now - 3 * 3_600_000, now)).toBe('3h ago');
+    expect(formatExpiry(now - 1, now)).toBe('Expired');
+    expect(formatExpiry(now + 30_000, now)).toBe('Expires in under a minute');
+    expect(formatExpiry(now + 6 * 60_000, now)).toBe('Expires in 6m');
+    expect(formatExpiry(now + 2 * 3_600_000, now)).toMatch(/^Expires at /);
+  });
+
+  it('never claims an unconfirmed decision did or did not happen', () => {
+    expect(respondFailureCopy('approval_not_pending', 409)).toMatch(/no longer waiting/);
+    expect(respondFailureCopy(undefined, 0)).toMatch(/couldn’t confirm/);
+    expect(respondFailureCopy(undefined, 500)).toMatch(/couldn’t save/);
+  });
+});

@@ -91,3 +91,22 @@ export interface NotificationFeed {
   preferences: NotificationPreferences;
   delivery: { configured: boolean; registeredDevices: number };
 }
+
+/**
+ * The interactive in-place decision request (Today's Needs you), the same one
+ * Inbox sends: `{sessionId, decision}`. The respond route accepts `requestId`
+ * only together with `nativeAction` and `reviewed`, which belong to the native
+ * push-action path, so this request never sends them. Server route tests
+ * import this builder to prove the real route accepts exactly what the UI sends.
+ */
+export type InteractiveRespondDecision = 'once' | 'deny';
+export function interactiveRespondRequest(
+  notificationId: string,
+  sessionId: string,
+  decision: InteractiveRespondDecision,
+): { path: string; body: { sessionId: string; decision: InteractiveRespondDecision } } {
+  return {
+    path: `/api/notifications/${encodeURIComponent(notificationId)}/respond`,
+    body: { sessionId, decision },
+  };
+}
