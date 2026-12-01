@@ -26,7 +26,10 @@ afterEach(() => {
   stores.splice(0).forEach((store) => store.close());
   directories.splice(0).forEach((path) => rmSync(path, { recursive: true, force: true }));
 });
-async function fixture(path = ':memory:') {
+async function fixture(
+  path = ':memory:',
+  extra: Partial<Parameters<typeof createPrMonitorController>[0]> = {},
+) {
   let store = new EventStore(path);
   stores.push(store);
   store.upsertSession({ sessionId: 'chat' });
@@ -119,6 +122,7 @@ async function fixture(path = ':memory:') {
       eligibleAuthors: ['owner'],
       ownerLogin: (conversationId) => (conversationId === 'chat' && ownerKnown ? login : undefined),
       connectionIds: () => connectionIds,
+      ...extra,
     });
   const secondConnectionId = randomUUID();
   let ownerKnown = true;
@@ -596,4 +600,33 @@ it('connects the real Access registration/consent routes to the existing schedul
     await service.drain();
     prompts.close();
   }
+});
+it('attaches the queue-owned wake receipt to list and registration projections, and omits it when the queue is absent', async () => {
+  const receipt = {
+    id: 'delivery',
+    commandId: 'session-prompt:delivery',
+    eventIds: ['e'.repeat(64)],
+    headSha: head,
+    generation: 1,
+    state: 'delivered' as const,
+    reason: null,
+    createdAt: 1,
+    updatedAt: 2,
+  };
+  let available = true;
+  const deliveryReceipt = vi.fn(() => (available ? { delivery: receipt, wakes: 3 } : undefined));
+  const f = await fixture(':memory:', { deliveryReceipt });
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const id = registered.projection.subscription.id;
+  expect(registered.projection).toMatchObject({ delivery: receipt, counters: { wakes: 3 } });
+  expect(f.controller.list(f.login, 'chat')[0]).toMatchObject({
+    delivery: receipt,
+    counters: { wakes: 3, modelTurns: 0 },
+  });
+  expect(deliveryReceipt).toHaveBeenCalledWith(id);
+  available = false;
+  const absent = f.controller.list(f.login, 'chat')[0]!;
+  expect(absent).not.toHaveProperty('delivery');
+  expect(absent.counters).not.toHaveProperty('wakes');
+  await f.controller.close();
 });

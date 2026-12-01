@@ -3954,7 +3954,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../api-tool-router.ts': '2b95fa7fa918be7ea1b59e04293d7fbbd80e55ef719d1b0a90e65ffb2e0b3eef',
   '../api-tool-runtime.ts': 'b81ed9f222e6b6aea47425b4fa33511c26235e02e5c548221522bd2cae43ed6c',
   '../api-tool-template.ts': '32908a45ddeacada75dfb4a1d0e8d2370b3fe441fabf8dad3d2fd3edb8eb8c51',
-  '../app.ts': '5e94e9bd14b59f52ed7aaf9d954581e30eba18f9d64c820c79fea8a27cdf3f8f',
+  '../app.ts': '71a484b4636c7c5c6c0cf3d4395e7d04eb69a0eb57ea398dad6e647e5bdc66ea',
   '../approved-url-fetch.ts': '523bbd692e74a9c16b7fd851b6b4b1cdc6be5581e083c04f9549662e11548ee3',
   '../auth-check-tracing.ts': '067dc344d8ee76ffe39739a99076f614711ca3d11f96682c842c596a7bbd112e',
   '../auth-route-boundary.ts': '9b853baf795f6c65a7cf956311787d049c961291cf4817ad53ad9e22ec62dd4c',
@@ -4792,13 +4792,13 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../session-prompt-definitions.ts':
     '6ee1ad79a9c33a04c33ee89fd7e17df60fa5ae591f21d135f441d9339c05ac90',
   '../session-prompt-dispatch.ts':
-    'bcf92e698a8ac943d2797369b4240047e7916e15f478d5755e7cbfc6e12323d4',
+    '7e8bfee806b0ca5d532e89032855db79bebac4d9da3317b53435f1774e905d56',
   '../session-prompt-router.ts': '4d11907d907fb6fe0df41cbdd9ecd25336c2e647be761f55cba7e01539aebb7a',
   '../session-prompt-runtime.ts':
-    'b8b30b9774e875b423e518bfbf9ce88733f5b2d2d53043f803e3a30e218079f8',
+    '7dbb885d8fcfb57a009f03c708a8244c8bb73ab4b3943a63393d23b82d6c4ad8',
   '../session-prompt-service.ts':
-    '541351889d8fa2f1a7f262b2f88f046700d468206d219b1547630e68dc864687',
-  '../session-prompt-store.ts': '4129fc1f635a963638f2d5faa9786bf67e0e2b865a1409449639abbe8403bea4',
+    '8358f29abd6960b0eeafa4c0b322e91af5a1f88ae46fd55a281aaa4676a6adc9',
+  '../session-prompt-store.ts': '3ce80166ec2093d7c6af335853870f3ac385831b6adc9d2c79bdb2d88a54b364',
   '../session-prompt-tools.ts': 'fe14a13d9c93c43d5d4782ed18743038e1ca290ff631a5235b860318e7771928',
   '../session-registry.ts': 'd91b89354926d0ec7355e73fcae4f41066008d63097ca00077f37022fc554ccf',
   '../session-removal-runtime.ts':
@@ -5152,9 +5152,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/github-read-quota.ts':
     '53ebe678b8cbff254b186a4ceaa931a804c94e072a97bc0611c7374c1e572755',
   '../../packages/protocol/src/pr-monitor-store.ts':
-    '20a6783f9d876aad68926f162f6ab0a34e13d8c9b7a4f31900d01f567a121bc5',
+    'ab74b497411d4ace0db4fd040d6178cf83db3bf26add8df346166f0103901037',
   '../../packages/protocol/src/pr-monitor.ts':
-    '28f1c9e1d6ea79aaffb92fe6bdf043ddafb6208af270ff6d771bb6e2b8c1bfd7',
+    '9eabec7a5e18ed5ee4b8355ed6b511a5939ccc6a598c71c01b5806a972ee18b1',
   '../__tests__/pr-monitor-consent.test.ts':
     '405501b8232020b3783c9760b6e5061307016cc5622e31049ce701cf2d7fa3e6',
   '../__tests__/pr-monitor-github.test.ts':
@@ -5173,13 +5173,13 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/pr-monitor-centaur.test.ts':
     'eac06590ecb659b4252235448d7a0e63899a6defec1437fd18b51617ee66e401',
   '../__tests__/pr-monitor-controller.test.ts':
-    '2a486af9916f84b73efc05f75fc586a18c7e9b587e55ee6a30d831fec469a92d',
+    '85c59c5ab5b5a7d6333bf241793c65ebeb1e6b92c9332ab9a485108b17835464',
   '../pr-monitor-application.ts':
-    '41d6b1f3c6a2826390d0ab448442e72bdd7e47c0a75fdc223535d2e658d10e31',
+    '59a29940271da83f3e9e0912864fea33a3f78eb1e2d2a61de71e1dec25b8bde5',
   '../pr-monitor-author-policy.ts':
     '933a790188920368ef2a48738c0dfa46a51fd6fc325223cc5815c694acdf3e7d',
   '../pr-monitor-centaur.ts': '2ae376ef41f1ff6f7c6f4dcd7e7029a6b1445145985fa544f21a1f1bf27e5e47',
-  '../pr-monitor-controller.ts': 'd90f0e53ffed7a3876d43853b3d470ff549d26d5b289c15ffddc1233d2da58a4',
+  '../pr-monitor-controller.ts': '933cf75a1b9fb18bbbac4c0220a785267875e597db8291f52dcc8ad6e0ca728b',
   '../../packages/protocol/src/pr-monitor-lease.ts':
     'b5628c942d33c8662807327f088082868639a137c32a94faf38633a404143662',
   '../../packages/protocol/__tests__/pr-monitor-lease.test.ts':
