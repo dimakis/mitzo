@@ -7,6 +7,7 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import time
 
 root = pathlib.Path(__file__).resolve().parent.parent
 shared = root / "frontend/ios/MitzoShared/Sources/MitzoShared"
@@ -42,9 +43,16 @@ with tempfile.TemporaryDirectory(prefix="mitzo-watch-receipts-") as folder:
     legacy = root / "server/__tests__/fixtures/watch-startup-legacy-wire.json"
     run([str(binary), str(fixture), str(legacy)])
 
+    # The first lookup of an SDK on a fresh host runs Xcode's SDK discovery.
+    # On hosted macos-26 runners, while the overlapped simulator boots, it took
+    # over 10 s (job 142198582356); the identical lookup in watch-approval, a
+    # minute later with no bound, passed. Use the same toolchain bound as
+    # run() and report the time so a slow lookup stays visible.
+    started = time.monotonic()
     sdk = subprocess.check_output(
-        ["xcrun", "--sdk", "watchsimulator", "--show-sdk-path"], text=True, timeout=10,
+        ["xcrun", "--sdk", "watchsimulator", "--show-sdk-path"], text=True, timeout=120,
     ).strip()
+    print(f"Watch simulator SDK lookup took {time.monotonic() - started:.1f}s", flush=True)
     watch = temp / "watch"
     watch.mkdir()
     target = "arm64-apple-watchos10.0-simulator"
