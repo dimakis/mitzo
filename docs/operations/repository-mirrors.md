@@ -7,26 +7,32 @@ tree plus the objects it creates.
 
 ## Layout
 
-| Item            | Location                                                                                |
-| --------------- | --------------------------------------------------------------------------------------- |
-| Mirror          | `~/.local/share/mitzo-git-mirrors/v1/github.com/<owner>/<repo>.git` (bare)              |
-| Mirror lock     | `<mirror>.lock/owner.json` (pid, createdAt); dead or 15-minute-old owners are reclaimed |
-| Agent checkout  | `<chat workspace>/.repository-tasks/<name>`                                             |
-| Server checkout | Ordinary, Symposium specialist and repository-chat workspaces (unchanged paths)         |
+| Item            | Location                                                                                                 |
+| --------------- | -------------------------------------------------------------------------------------------------------- |
+| Mirror          | `~/.local/share/mitzo-git-mirrors/v1/github.com/<owner>/<repo>.git` (bare)                               |
+| Mirror lock     | `<mirror>.lock/owner.json` (pid, unique token); owners that exited or are over an hour old are reclaimed |
+| Staging         | `<root>/.staging/checkout-*` (host-only; holds an agent checkout until it is placed)                     |
+| Agent checkout  | `<chat workspace>/.repository-tasks/<name>`                                                              |
+| Server checkout | Ordinary, Symposium specialist and repository-chat workspaces (unchanged paths)                          |
 
-`MITZO_GIT_MIRROR_ROOT` overrides the versioned root. Tests use a per-process
-temporary root unless they pass one explicitly.
+`MITZO_GIT_MIRROR_ROOT` overrides the versioned root. Tests pass a per-test root;
+under Vitest a per-process temporary root is only the safety net.
 
 ## How a checkout is made
 
 1. Under the mirror lock, the server creates the mirror if needed (recording
    `mitzo.repository`; no remote is configured). It then fetches every branch
    from `https://github.com/<owner>/<repo>.git` into `refs/remotes/origin/*`
-   with `--prune --no-tags`, using its GitHub login; the URL and refspec are
-   explicit arguments. A commit that is not on a branch is fetched by ID from
-   the same URL.
-2. A new `.git` receives copy-on-write clones of every complete mirror pack
-   (APFS `clonefile`; a plain copy elsewhere), then a ref-only local fetch.
+   with `--prune --no-tags`; the URL and refspec are explicit arguments. A
+   commit that is not on a branch is fetched by ID from the same URL. Once
+   fetches leave more than 16 packs the mirror is repacked; existing checkouts
+   keep their own copies.
+2. Agent checkouts (`AttachRepositoryCheckout`): a new `.git` receives
+   copy-on-write clones of every complete mirror pack (APFS `clonefile`; a plain
+   copy elsewhere), then a ref-only local fetch. Server-prepared workspaces use a
+   single-branch seed instead: only the selected branch's ref and the objects it
+   reaches are transferred locally, so their `.git` stays within the existing
+   512 MiB source bound and archives never grow with other branches.
 3. The checkout is configured with `origin = https://github.com/<owner>/<repo>.git`
    and checked out at the selected branch (tracking `origin/<branch>`), a new
    branch, or a detached commit.
@@ -36,6 +42,22 @@ shared refs or index. Branch, commit, fetch, rebase and push work natively in it
 Workspaces cannot modify each other, and repacking or deleting a mirror never
 breaks an existing checkout. Mirrors set `gc.auto=0` and keep every fetch as a
 pack so later checkouts keep sharing blocks.
+
+### Agent checkout boundaries
+
+The tool runs on the host, outside any OS sandbox, so it keeps two boundaries:
+
+- **Credentials.** Its fetches carry no GitHub login, credential helper or
+  prompt, so only public repositories can be attached. A private repository
+  fails with `mirror_fetch_failed` before any seeding, even if the mirror holds
+  it from an authorized server preparation. Private repositories keep their
+  existing approved routes (repository chats, or a chat's own login).
+- **Placement.** The checkout is built in host-only staging, then moved into the
+  workspace with directory-relative, no-follow operations
+  (`open(O_NOFOLLOW|O_DIRECTORY)` and `renameat`): `.repository-tasks` must be
+  a real directory inside the realpath'd workspace when the move happens. A link
+  swapped in during the call yields `destination_invalid`; nothing is written
+  outside the workspace and the staged copy is removed.
 
 A Git linked worktree (`git worktree add`) was not used for agent workspaces. It
 shares refs and the object store through `commondir`, which would require each
@@ -48,12 +70,13 @@ fetches into it.
 
 ## Routes
 
-| Route                                              | Behaviour                                                                            |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Local Mac Claude SDK                               | `AttachRepositoryCheckout` creates `.repository-tasks/<name>` in the chat workspace. |
-| Local Mac Codex, Responses/API chats               | Same tool through the shared session tools.                                          |
-| OpenShell Codex                                    | Named refusal `route_unsupported`: the container cannot see the host mirror.         |
-| Ordinary, Symposium and repository-chat workspaces | `prepareGithubRepositorySource` seeds from the mirror instead of `git clone --bare`. |
+| Route                                              | Behaviour                                                                                                                    |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Local Mac Claude SDK                               | `AttachRepositoryCheckout` creates `.repository-tasks/<name>` in the chat workspace.                                         |
+| Local Mac Codex                                    | Same tool through its local service tools.                                                                                   |
+| Responses/API and other Codex chats                | Same tool through the shared session tools.                                                                                  |
+| OpenShell Codex                                    | Not listed; instructions state the named refusal `route_unsupported` (the container cannot see the host mirror).             |
+| Ordinary, Symposium and repository-chat workspaces | `prepareGithubRepositorySource` single-branch seeds from the mirror (authorized server login) instead of `git clone --bare`. |
 
 Refusals carry `code` and `effectStatus: "not_started"`: `invalid_input`,
 `ask_mode`, `route_unsupported`, `workspace_unavailable`, `repository_invalid`,

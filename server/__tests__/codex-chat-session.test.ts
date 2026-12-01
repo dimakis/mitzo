@@ -4155,6 +4155,8 @@ it('qualifies owned native, MCP, profile and publishing tools and rejects other 
         ...nativeConnectionToolNames,
         ...knowledgeToolDefinitions.map((tool) => tool.name),
         'CaptureMemoryCandidate',
+        // Local Mac Codex attaches other repositories from the shared mirror.
+        'AttachRepositoryCheckout',
         'AgentReadTasks',
         'AgentProposeTask',
         'AgentCommunication',

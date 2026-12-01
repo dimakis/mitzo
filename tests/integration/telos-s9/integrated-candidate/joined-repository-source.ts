@@ -10,6 +10,9 @@ import type { GithubRepositoryCommand } from '../../../../server/github-reposito
  */
 export async function createJoinedRepositoryEffects(root: string, accountId: string) {
   const upstream = join(root, 'synthetic-upstream');
+  // The journey's shared Git mirror lives with its other fixture state.
+  const previousMirrorRoot = process.env.MITZO_GIT_MIRROR_ROOT;
+  process.env.MITZO_GIT_MIRROR_ROOT = join(root, 'git-mirrors');
   const env = {
     PATH: process.env.PATH,
     GIT_CONFIG_NOSYSTEM: '1',
@@ -145,6 +148,8 @@ export async function createJoinedRepositoryEffects(root: string, accountId: str
       await closeCapabilityOperationStores(new AbortController().signal);
       runtime.store.close();
       identity.mockRestore();
+      if (previousMirrorRoot === undefined) delete process.env.MITZO_GIT_MIRROR_ROOT;
+      else process.env.MITZO_GIT_MIRROR_ROOT = previousMirrorRoot;
     },
   };
 }

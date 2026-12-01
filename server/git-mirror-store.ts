@@ -71,7 +71,8 @@ const repositoryPattern =
 const commitPattern = /^[a-f0-9]{40}$/;
 const packPattern = /^pack-[a-f0-9]{40,64}\.(?:pack|idx|rev)$/;
 const LOCK_WAIT_MS = 60_000;
-const LOCK_STALE_MS = 15 * 60_000;
+// Longer than any bounded Git command sequence under the lock (each has a timeout).
+const LOCK_STALE_MS = 60 * 60_000;
 
 /** Fixed host namespace, outside Mitzo's private data, like the dependency store. */
 export function gitMirrorNamespace(home = userInfo().homedir): string {
@@ -82,8 +83,10 @@ export function gitMirrorNamespace(home = userInfo().homedir): string {
 export function gitMirrorRoot(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.MITZO_GIT_MIRROR_ROOT;
   if (configured && isAbsolute(configured)) return resolve(configured);
-  // Tests never fetch into the operator's real mirrors by default.
-  if (env.NODE_ENV === 'test') return join(tmpdir(), `mitzo-test-git-mirrors-${process.pid}`);
+  // Safety net only: tests pass an explicit per-test root, and never fetch into
+  // the operator's real mirrors even when one forgets.
+  if (env.NODE_ENV === 'test' || env.VITEST)
+    return join(tmpdir(), `mitzo-test-git-mirrors-${process.pid}`);
   return join(gitMirrorNamespace(), 'v1');
 }
 
@@ -118,7 +121,31 @@ function alive(pid: number): boolean {
   }
 }
 
-/** Host-wide exclusive lock per mirror; a dead or expired owner is reclaimed. */
+interface LockOwner {
+  pid?: unknown;
+  token?: unknown;
+  createdAt?: unknown;
+}
+async function readOwner(lock: string): Promise<LockOwner | null> {
+  try {
+    return JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8')) as LockOwner;
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT' || cause instanceof SyntaxError)
+      return null;
+    throw cause;
+  }
+}
+const isDirectoryTaken = (cause: unknown) =>
+  ['EEXIST', 'ENOTEMPTY'].includes((cause as NodeJS.ErrnoException).code ?? '');
+
+/**
+ * Host-wide exclusive lock per mirror. The lock directory always contains its
+ * owner (pid, unique token) because it appears by an atomic rename of a fully
+ * written directory. Only an owner whose process has exited, or one older than
+ * LOCK_STALE_MS, is reclaimed, again by atomic rename; a reclaimer that finds it
+ * moved a different, newer owner puts that lock back. Release removes the lock
+ * only while it still carries this holder's token.
+ */
 async function withMirrorLock<T>(
   mirror: string,
   signal: AbortSignal,
@@ -126,46 +153,69 @@ async function withMirrorLock<T>(
   waitMs = LOCK_WAIT_MS,
 ): Promise<T> {
   const lock = `${mirror}.lock`;
+  const token = randomUUID();
   const deadline = Date.now() + waitMs;
   for (;;) {
     signal.throwIfAborted();
+    const pending = `${lock}.pending-${token}`;
+    await mkdir(pending, { mode: 0o700 });
+    await writeFile(
+      join(pending, 'owner.json'),
+      JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }),
+    );
     try {
-      await mkdir(lock, { mode: 0o700 });
-      await writeFile(
-        join(lock, 'owner.json'),
-        JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
-      );
+      await rename(pending, lock);
       break;
     } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
-      let owner: { pid?: unknown; createdAt?: unknown } = {};
+      await rm(pending, { recursive: true, force: true });
+      if (!isDirectoryTaken(cause)) throw cause;
+    }
+    const owner = await readOwner(lock);
+    const createdAt = typeof owner?.createdAt === 'number' ? owner.createdAt : Date.now();
+    const dead = typeof owner?.pid === 'number' && owner.pid !== process.pid && !alive(owner.pid);
+    if (owner && (dead || Date.now() - createdAt > LOCK_STALE_MS)) {
+      const stale = `${lock}.stale-${randomUUID()}`;
       try {
-        owner = JSON.parse(await readFile(join(lock, 'owner.json'), 'utf8'));
-      } catch {
-        // Owner file not written yet or damaged; the age check below decides.
+        await rename(lock, stale);
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
+        continue; // Another waiter reclaimed it first.
       }
-      const info = await exists(lock);
-      const createdAt =
-        typeof owner.createdAt === 'number' ? owner.createdAt : (info?.mtimeMs ?? Date.now());
-      const dead = typeof owner.pid === 'number' && owner.pid !== process.pid && !alive(owner.pid);
-      if (dead || Date.now() - createdAt > LOCK_STALE_MS) {
-        log.warn('reclaimed repository mirror lock', {
-          mirror,
-          ownerPid: owner.pid,
-          code: 'mirror_lock_reclaimed',
+      const moved = await readOwner(stale);
+      if (moved?.token !== owner.token) {
+        // A newer owner took the lock between our read and rename: restore it.
+        await rename(stale, lock).catch((cause: unknown) => {
+          if (!isDirectoryTaken(cause)) throw cause;
         });
-        await rm(lock, { recursive: true, force: true });
         continue;
       }
-      if (Date.now() >= deadline)
-        throw new GitMirrorError('mirror_busy', 'Repository mirror is busy; retry shortly');
-      await new Promise((done) => setTimeout(done, 250));
+      log.warn('reclaimed repository mirror lock', {
+        mirror,
+        ownerPid: owner.pid,
+        code: 'mirror_lock_reclaimed',
+        reason: dead ? 'owner_exited' : 'owner_expired',
+      });
+      await rm(stale, { recursive: true, force: true });
+      continue;
     }
+    if (Date.now() >= deadline)
+      throw new GitMirrorError('mirror_busy', 'Repository mirror is busy; retry shortly');
+    await new Promise((done) => setTimeout(done, 250));
   }
   try {
     return await work();
   } finally {
-    await rm(lock, { recursive: true, force: true });
+    const owner = await readOwner(lock).catch(() => null);
+    if (owner?.token === token) {
+      const released = `${lock}.released-${token}`;
+      await rename(lock, released);
+      await rm(released, { recursive: true, force: true });
+    } else {
+      log.warn('repository mirror lock was reclaimed before release', {
+        mirror,
+        code: 'mirror_lock_lost',
+      });
+    }
   }
 }
 
@@ -292,6 +342,7 @@ async function withFreshMirror<T>(
     }
     await assertMirror(repository, mirror, run, signal);
     await fetchMirror(repository, mirror, run, signal);
+    await consolidateMirror(mirror, run, signal);
     let oid: string;
     if (isCommit) {
       if (!(await hasCommit(mirror, target.ref, run, signal)))
@@ -359,14 +410,33 @@ export interface SeedGitDirectoryInput extends MirrorTarget {
   run: GitMirrorCommand;
   signal: AbortSignal;
   root?: string;
-  /** Copy only the selected branch's remote-tracking ref (single-branch layout). */
+  /**
+   * Single-branch layout: copy only the selected branch's ref and the objects
+   * it reaches (a local transfer, no shared packs). Used where the checkout's
+   * `.git` is size-bounded or archived byte for byte, so it never grows with
+   * other branches or the mirror's history.
+   */
   selectedRefOnly?: boolean;
 }
 
+// Consolidate once fetches have left this many packs: lookups stay fast and new
+// checkouts copy one pack. Existing checkouts keep their own copies.
+const MAX_MIRROR_PACKS = 16;
+async function consolidateMirror(mirror: string, run: GitMirrorCommand, signal: AbortSignal) {
+  const directory = join(mirror, 'objects', 'pack');
+  const packs = (await exists(directory))
+    ? (await readdir(directory)).filter((name) => /^pack-[a-f0-9]+\.pack$/.test(name)).length
+    : 0;
+  if (packs <= MAX_MIRROR_PACKS) return;
+  await run('git', [`--git-dir=${mirror}`, 'repack', '-a', '-d', '-q'], signal);
+  log.info('consolidated repository mirror packs', { mirror, packs });
+}
+
 /**
- * Create a bare Git directory holding every mirror pack copy-on-write and the
- * mirror's remote-tracking refs, at the freshly fetched state of GitHub.
- * Callers configure HEAD, branches and the work tree themselves.
+ * Create a bare Git directory at the freshly fetched state of GitHub. By default
+ * it holds every mirror pack copy-on-write and all remote-tracking refs; with
+ * `selectedRefOnly` it holds just the selected branch (see above). Callers
+ * configure HEAD, branches and the work tree themselves.
  */
 export async function seedGitDirectoryFromMirror(input: SeedGitDirectoryInput) {
   const { gitdir, run, signal } = input;
@@ -376,8 +446,8 @@ export async function seedGitDirectoryFromMirror(input: SeedGitDirectoryInput) {
     throw new GitMirrorError('destination_exists', 'Git directory already exists');
   return withFreshMirror(input, input, async (mirror, oid) => {
     await run('git', ['init', '--quiet', '--bare', '--template=', gitdir], signal);
-    const packs = await clonePacks(mirror, gitdir);
-    // All objects are already present, so this transfers refs only.
+    const packs = input.selectedRefOnly ? 0 : await clonePacks(mirror, gitdir);
+    // With shared packs every object is present and this transfers refs only.
     await run(
       'git',
       [

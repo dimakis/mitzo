@@ -212,6 +212,38 @@ it('seeds a bare Git directory for server-prepared workspaces', async () => {
   ).rejects.toMatchObject({ code: 'destination_exists' });
 });
 
+it('keeps a single-branch seed bounded to that branch instead of the whole mirror', async () => {
+  const f = await fixture();
+  // Another branch carries a large object the selected branch never reaches.
+  git(f.work, 'checkout', '-q', '-b', 'large');
+  await writeFile(join(f.work, 'large.bin'), Buffer.alloc(4 * 1024 * 1024, 7));
+  git(f.work, 'add', 'large.bin');
+  git(f.work, 'commit', '-qm', 'large');
+  git(f.work, 'push', '-q', f.remote, 'large');
+  const large = git(f.work, 'rev-parse', 'HEAD:large.bin');
+  await f.attach('warm', 'main'); // The mirror now holds every branch.
+  const gitdir = join(f.workspaces, 'single.git');
+  const seeded = await seedGitDirectoryFromMirror({
+    repository: 'example/repo',
+    ref: 'main',
+    selectedRefOnly: true,
+    gitdir,
+    run: f.run,
+    signal: f.signal,
+    root: f.mirrors,
+  });
+  expect(seeded.packs).toBe(0);
+  const refs = execFileSync('git', ['--git-dir', gitdir, 'for-each-ref', '--format=%(refname)'], {
+    env: baseEnv,
+  })
+    .toString()
+    .trim();
+  expect(refs).toBe('refs/remotes/origin/main');
+  expect(() =>
+    execFileSync('git', ['--git-dir', gitdir, 'cat-file', '-e', large], { env: baseEnv }),
+  ).toThrow();
+});
+
 it('reclaims a mirror lock left by an exited process', async () => {
   const f = await fixture();
   const mirror = gitMirrorPath('example/repo', f.mirrors);

@@ -28,12 +28,15 @@ import {
 const roots: string[] = [];
 const services: RepositoryWorkspaces[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   services.splice(0).forEach((service) => service.close());
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 async function fixture() {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-repository-source-')));
   roots.push(root);
+  // Each test owns its shared-mirror root; nothing leaks or is shared across tests.
+  vi.stubEnv('MITZO_GIT_MIRROR_ROOT', join(root, 'git-mirrors'));
   const source = join(root, 'upstream');
   const git = (directory: string, ...args: string[]) =>
     execFileSync('git', ['-C', directory, '-c', 'core.hooksPath=/dev/null', ...args], {

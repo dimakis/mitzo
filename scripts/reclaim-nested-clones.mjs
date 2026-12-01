@@ -19,8 +19,10 @@
  * Git, its node_modules is a link or already a store clone, or it is not idle.
  */
 import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { lstat, readdir, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import console from 'node:console';
 import process from 'node:process';
 import { promisify } from 'node:util';
@@ -243,7 +245,7 @@ async function main() {
   console.log(JSON.stringify(summary));
 }
 
-if (import.meta.url === `file://${process.argv[1]}`)
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href)
   main().catch((error) => {
     console.error(error.message);
     process.exitCode = 1;

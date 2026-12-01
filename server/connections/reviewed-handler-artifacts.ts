@@ -2069,7 +2069,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/fixtures/agent-library-builder.tsx':
     '3182f33a70edf28862c55c5dc5462ecf3618351f179cfed4f7b7cf85ddd07d82',
   '../../tests/fixtures/agent-tool-catalog.json':
-    'd1db83bb7f8ba2dc76d008c77fd1532e7d607ce417fd05864e3f988d7fb28ae1',
+    '55f261bb2254d8c986222fd78e2fd665c1820355a773024c30334a6114f403b8',
   '../../tests/fixtures/anthropic-account-enrollment.tsx':
     '31331fa4a056600c2e3bba9a7c0ee28f8b1c0616eb81f0954de68424741033e0',
   '../../tests/fixtures/chat-claude-retractions.tsx':
@@ -2233,7 +2233,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/integration/telos-s9/integrated-candidate/joined-repository-source-abort.test.ts':
     '4cab570a694d6c53e3c221aef2e116bd27880f22e40b931d026531e12172618c',
   '../../tests/integration/telos-s9/integrated-candidate/joined-repository-source.ts':
-    '50c31cc6c834ee99bf410a48a4a9660ff6de648908e18b3efd454abd2fe067bb',
+    'a6896da6829edb2f5e473534c92e6e15129d632723243b4bb20699fc0a3c331e',
   '../../tests/integration/telos-s9/integrated-candidate/joined-role-setup-ready.test.ts':
     '86e0687910679b84c874f2f05d9001d4c93fd2b3b2bd4837b19b69f692339a71',
   '../../tests/integration/telos-s9/integrated-candidate/joined-role-setup-ready.ts':
@@ -2727,7 +2727,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/codex-chat-selected-tools.test.ts':
     '84fb2d8174e2ac7c69554c66a03cee713a360edd2eddf23b54ebc4d1cb839c29',
   '../__tests__/codex-chat-session.test.ts':
-    '62117f72c5efca90ef680162a27ddc455d1ae86a091d62b8fd3067904ef91262',
+    '0d0eccb02d1e3b54d0742409cde3f11597fe8b13a6e4fe9abe263111d3c82820',
   '../__tests__/codex-conversation-rpc-cleanup.integration.test.ts':
     '25267beedb7c3a0e08eaa7c78b68e2c8adb595fd9cabe1c1b0691115283da6e9',
   '../__tests__/codex-conversation-store-statements.test.ts':
@@ -3451,7 +3451,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/repository-capability-identity.test.ts':
     '0791b9e017595a996dc106ac450053e089127b178899cf84c46017b3d3110366',
   '../__tests__/repository-chat-handoff.integration.test.ts':
-    '90da94eb90569e92bcff2c3d2fedfe56dce77ee61eb5b6f2b937e6a4b09d1ec8',
+    '8915eedd6b5805d2d2f48d0ba6ff40d07d1bf76a4d72944af3e36e1e0a180d6f',
   '../__tests__/repository-chat-tools.test.ts':
     '26c1d61a3dafd72b372881fea037654b45dc3ed2947c7c1d52dd7327cc34f4b0',
   '../__tests__/repository-maintenance.test.ts':
@@ -4748,7 +4748,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../session-local-repository-tools.ts':
     '9addbe23dbd5815506e1012e98f0b44abc9f9cabea85db2fc90c96452a429e2d',
   '../session-local-service-tools.ts':
-    'ca62e5f6d16122403aaaec4cb441bb7e22a42da5ac8181e7472899bdcdfdcc9b',
+    'fbc89872134103c5da32f7440c0e46e11fdbd08433ad5e9fc65c7b1ad5e426c3',
   '../session-messages-route.ts':
     'f52dedc41337c50a896844bbcd6b696c05a1521a81295c45570dedc3f6032a89',
   '../session-metadata-error.ts':

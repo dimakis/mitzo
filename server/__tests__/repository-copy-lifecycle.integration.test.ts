@@ -3,7 +3,7 @@ import { access, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AccountBinding } from '@mitzo/protocol';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import {
   inspectGithubRepositorySource,
   prepareGithubRepositorySource,
@@ -16,6 +16,7 @@ import { executeTrustedGitCommit } from '../trusted-native-operation.js';
 const roots: string[] = [];
 const services = new Set<RepositoryWorkspaces>();
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const service of services) service.close();
   services.clear();
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -37,6 +38,7 @@ const git = (directory: string, ...args: string[]) =>
 it('publishes native commits from a copied task after source release and controller restart', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-copy-lifecycle-')));
   roots.push(root);
+  vi.stubEnv('MITZO_GIT_MIRROR_ROOT', join(root, 'git-mirrors'));
   const upstream = join(root, 'upstream');
   execFileSync('git', ['init', '-q', '--template=', '-b', 'main', upstream], { env: gitEnv });
   git(upstream, 'config', 'user.name', 'Offline fixture');

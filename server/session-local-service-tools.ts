@@ -17,11 +17,19 @@ import {
   knowledgeToolDefinitions,
   KNOWLEDGE_TOOL_INSTRUCTIONS,
 } from './session-knowledge-tools.js';
+import {
+  executeRepositoryCheckout,
+  REPOSITORY_CHECKOUT_GUIDANCE,
+  REPOSITORY_CHECKOUT_TOOL,
+  repositoryCheckoutDefinition,
+} from './repository-checkout-tool.js';
 
 const definitions = [
   ...credentialConnectionToolDefinitions.filter((tool) => nativeConnectionToolNames.has(tool.name)),
   ...knowledgeToolDefinitions,
   ...learningToolDefinitions,
+  // Local Mac Codex attaches other repositories from the shared host mirror.
+  repositoryCheckoutDefinition,
 ];
 const knowledgeNames = new Set(knowledgeToolDefinitions.map((tool) => tool.name));
 
@@ -39,9 +47,10 @@ export function sessionLocalServiceTools(options: {
   const pendingByService = new WeakMap<CredentialConnections, ConnectionAccessPending>();
   return {
     definitions: selected,
-    instructions: selected.length
-      ? CONNECTION_ACCESS_INSTRUCTIONS + KNOWLEDGE_TOOL_INSTRUCTIONS
-      : '',
+    instructions:
+      (selected.some((tool) => tool.name !== REPOSITORY_CHECKOUT_TOOL)
+        ? CONNECTION_ACCESS_INSTRUCTIONS + KNOWLEDGE_TOOL_INSTRUCTIONS
+        : '') + (names.has(REPOSITORY_CHECKOUT_TOOL) ? `\n${REPOSITORY_CHECKOUT_GUIDANCE}\n` : ''),
     handles: (name: string) => names.has(name),
     async execute(
       name: string,
@@ -63,7 +72,9 @@ export function sessionLocalServiceTools(options: {
       };
       assertCurrentSync();
       let result;
-      if (name === 'CaptureMemoryCandidate') {
+      if (name === REPOSITORY_CHECKOUT_TOOL) {
+        result = await executeRepositoryCheckout(options.session, input, signal);
+      } else if (name === 'CaptureMemoryCandidate') {
         result = await sessionLearningTools(
           options.sessionId,
           options.session,

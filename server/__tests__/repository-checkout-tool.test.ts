@@ -1,6 +1,15 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -10,7 +19,9 @@ import type { GitMirrorCommand } from '../git-mirror-store.js';
 import {
   executeRepositoryCheckout,
   REPOSITORY_CHECKOUT_GUIDANCE,
+  runPublicGitCommand,
 } from '../repository-checkout-tool.js';
+import { sessionLocalServiceTools } from '../session-local-service-tools.js';
 import { SESSION_TOOL_INSTRUCTIONS } from '../session-credential-tools.js';
 import { NATIVE_PROJECT_SETUP_INSTRUCTIONS } from '../native-project-instructions.js';
 
@@ -158,6 +169,61 @@ it('names refusals for Ask mode, OpenShell, bad input and redirected destination
     ),
   ).toMatchObject({ code: 'destination_invalid' });
   expect(existsSync(join(outside, 'tool'))).toBe(false);
+});
+
+it('never writes outside the workspace when a link is swapped in during the attach', async () => {
+  const f = await fixture();
+  const outside = join(f.root, 'outside');
+  await mkdir(outside);
+  await mkdir(join(f.workspace, '.repository-tasks'));
+  const original = f.run.getMockImplementation()!;
+  f.run.mockImplementation(async (command, args, signal) => {
+    const result = await original(command, args, signal);
+    // After the checkout is written (last Git step), swap the container for a link.
+    if (args.includes('read-tree')) {
+      await rm(join(f.workspace, '.repository-tasks'), { recursive: true });
+      await symlink(outside, join(f.workspace, '.repository-tasks'));
+    }
+    return result;
+  });
+  const result = await executeRepositoryCheckout(
+    f.session,
+    { repository: 'example/tool' },
+    f.signal,
+    f.deps,
+  );
+  expect(parse(result)).toMatchObject({ code: 'destination_invalid' });
+  expect(await readdir(outside)).toEqual([]);
+  // The staged checkout was removed, not left in the host namespace.
+  expect(await readdir(join(f.deps.mirrorRoot, '.staging'))).toEqual([]);
+});
+
+it('fetches without any GitHub credentials', async () => {
+  const signal = new AbortController().signal;
+  // The production runner refuses non-Git commands and configures no helper,
+  // so a private repository fails instead of using the operator's login.
+  await expect(runPublicGitCommand('gh', ['auth', 'token'], signal)).rejects.toThrow(
+    'Only Git is permitted',
+  );
+  const { stdout } = await runPublicGitCommand(
+    'git',
+    ['config', '--get-all', 'credential.helper'],
+    signal,
+  );
+  expect(stdout.trim()).toBe('');
+});
+
+it('lists the checkout tool for Local Mac Codex with its guidance', () => {
+  const tools = sessionLocalServiceTools({
+    sessionId: 'local-codex',
+    session: {} as ManagedSession,
+    registry: {} as never,
+    assertCurrent: async () => {},
+    assertCurrentSync: () => {},
+  });
+  expect(tools.definitions.map((tool) => tool.name)).toContain('AttachRepositoryCheckout');
+  expect(tools.handles('AttachRepositoryCheckout')).toBe(true);
+  expect(tools.instructions).toContain(REPOSITORY_CHECKOUT_GUIDANCE);
 });
 
 it('replaces clone instructions on Codex and API routes with the checkout tool', () => {

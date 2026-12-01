@@ -2,24 +2,33 @@
  * AttachRepositoryCheckout: give a chat a checkout of another GitHub repository
  * inside its own workspace, seeded from the host's shared mirror (see
  * git-mirror-store.ts) instead of a private full clone.
+ *
+ * Two host-side boundaries matter here because this runs outside any OS sandbox:
+ * - Credentials: fetches carry no GitHub login, so only public repositories can
+ *   be attached. Private repositories keep their existing approved routes.
+ * - Placement: the checkout is built in a host-private staging directory and
+ *   moved into `<workspace>/.repository-tasks/<name>` with directory-relative,
+ *   no-follow operations, so a link planted in the workspace mid-call cannot
+ *   redirect host writes outside it.
  */
 import type { ManagedSession, ToolDefinition } from '@mitzo/harness';
 import { effectivePermissionMode } from '@mitzo/harness';
-import { lstat, mkdir, realpath } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { promisify } from 'node:util';
 import { z } from 'zod';
-import {
-  canonicalRepositorySelection,
-  runGithubRepositoryCommand,
-} from './github-repository-source.js';
+import { canonicalRepositorySelection } from './github-repository-source.js';
 import {
   attachRepositoryCheckout,
+  gitMirrorRoot,
   GitMirrorError,
   type GitMirrorCommand,
 } from './git-mirror-store.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('repository-checkout');
+const exec = promisify(execFile);
 
 export const REPOSITORY_CHECKOUT_TOOL = 'AttachRepositoryCheckout';
 /** Checkouts live here, inside the chat's own writable workspace. */
@@ -36,7 +45,7 @@ export const repositoryCheckoutSchema = z.strictObject({
 export const repositoryCheckoutDefinition: ToolDefinition = {
   name: REPOSITORY_CHECKOUT_TOOL,
   description:
-    'Attach a checkout of a GitHub repository inside this chat workspace at .repository-tasks/<name>. Supply repository (OWNER/REPO or https://github.com URL), optional ref (branch, default main, or a full 40-character commit), optional new branch to create at that commit, and optional name (default: the repository name). Mitzo fetches its shared host mirror and seeds the checkout copy-on-write, so no full clone or download is made. The checkout is self-contained: branch, commit, fetch, rebase, push and gh work natively in it. Run npm run setup:dev -- --install there for node_modules from the shared dependency store. Requires Agent or Auto mode.',
+    'Attach a checkout of a public GitHub repository inside this chat workspace at .repository-tasks/<name>. Supply repository (OWNER/REPO or https://github.com URL), optional ref (branch, default main, or a full 40-character commit), optional new branch to create at that commit, and optional name (default: the repository name). Mitzo fetches its shared host mirror without credentials and seeds the checkout copy-on-write, so no full clone is made. The checkout is self-contained: branch, commit, fetch, rebase, push and gh work natively in it with this chat’s own access. Run npm run setup:dev -- --install there for node_modules from the shared dependency store. Requires Agent or Auto mode.',
   input_schema: z.toJSONSchema(repositoryCheckoutSchema),
 };
 
@@ -67,13 +76,14 @@ const refusalMessages: Record<RepositoryCheckoutRefusal, string> = {
   ref_not_found: 'That branch or commit does not exist on GitHub. Nothing was created.',
   destination_exists:
     'A checkout with that name already exists in this workspace. Continue in it, or choose another name. It was not changed.',
-  destination_invalid: 'The checkout destination is invalid. Nothing was created.',
+  destination_invalid:
+    'The checkout could not be placed: .repository-tasks is not a plain directory inside this workspace (for example a link), or the workspace is on another volume. Nothing was placed there.',
   mirror_busy:
     'The shared repository mirror is busy with another fetch. Retry once shortly. Nothing was created.',
   mirror_invalid:
     'The shared repository mirror failed validation. Report this to the operator. Nothing was created.',
   mirror_fetch_failed:
-    'Fetching the repository from GitHub failed (access or network). Check the repository name and access. Nothing was created.',
+    'Fetching the repository from GitHub without credentials failed: it is private, missing or unreachable. This tool attaches public repositories only; a private repository needs an approved repository chat or the operator. Nothing was created.',
 };
 
 function refusal(code: RepositoryCheckoutRefusal) {
@@ -81,6 +91,123 @@ function refusal(code: RepositoryCheckoutRefusal) {
     content: JSON.stringify({ code, effectStatus: 'not_started', message: refusalMessages[code] }),
     isError: true,
   };
+}
+
+/** Credential-free Git: no GitHub token, credential helper, prompts or hooks. */
+export const runPublicGitCommand: GitMirrorCommand = async (command, args, signal) => {
+  if (command !== 'git') throw Error('Only Git is permitted for public repository checkouts');
+  const { stdout, stderr } = await exec('git', [...args], {
+    signal,
+    timeout: 512_000,
+    maxBuffer: 2 * 1024 * 1024,
+    env: {
+      PATH: process.env.PATH ?? '/usr/bin:/bin',
+      HOME: process.env.HOME ?? '',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_ASKPASS: '/usr/bin/false',
+      GIT_CONFIG_COUNT: '4',
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '/dev/null',
+      GIT_CONFIG_KEY_1: 'core.fsmonitor',
+      GIT_CONFIG_VALUE_1: 'false',
+      GIT_CONFIG_KEY_2: 'credential.helper',
+      GIT_CONFIG_VALUE_2: '',
+      GIT_CONFIG_KEY_3: 'http.followRedirects',
+      GIT_CONFIG_VALUE_3: 'false',
+    },
+  });
+  return { stdout: String(stdout), stderr: String(stderr) };
+};
+
+// Directory-relative, no-follow placement (Node has no openat/renameat). Paths
+// travel over stdin, never in source or argv. Exit code 3 carries a refusal.
+const placementHelper = String.raw`
+import errno, json, os, sys
+request = json.loads(sys.stdin.read())
+def done(code):
+    sys.stdout.write(json.dumps({'code': code}))
+    sys.exit(0 if code == 'placed' else 3)
+if not hasattr(os, 'O_NOFOLLOW') or any(f not in os.supports_dir_fd for f in (os.open, os.mkdir, os.stat, os.rename)):
+    done('destination_invalid')
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+try:
+    workspace = os.open(request['workspace'], flags)
+except OSError:
+    done('workspace_unavailable')
+try:
+    os.mkdir(request['container'], 0o755, dir_fd=workspace)
+except FileExistsError:
+    pass
+except OSError:
+    done('destination_invalid')
+try:
+    container = os.open(request['container'], flags, dir_fd=workspace)
+except OSError:
+    done('destination_invalid')
+try:
+    os.stat(request['name'], dir_fd=container, follow_symlinks=False)
+    done('destination_exists')
+except FileNotFoundError:
+    pass
+stage = os.open(request['stage'], flags)
+try:
+    os.rename(request['name'], request['name'], src_dir_fd=stage, dst_dir_fd=container)
+except OSError as error:
+    done('destination_exists' if error.errno in (errno.EEXIST, errno.ENOTEMPTY) else 'destination_invalid')
+done('placed')
+`;
+
+type PlacementCode =
+  'placed' | 'workspace_unavailable' | 'destination_exists' | 'destination_invalid';
+
+async function placeCheckout(request: {
+  workspace: string;
+  container: string;
+  stage: string;
+  name: string;
+  signal: AbortSignal;
+}): Promise<PlacementCode> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      'python3',
+      ['-I', '-c', placementHelper],
+      {
+        env: { PATH: '/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin' },
+        signal: request.signal,
+        timeout: 30_000,
+        maxBuffer: 64 * 1024,
+      },
+      (error, stdout) => {
+        let code: unknown;
+        try {
+          code = (JSON.parse(String(stdout)) as { code?: unknown }).code;
+        } catch {
+          code = undefined;
+        }
+        if (
+          code === 'placed' ||
+          code === 'workspace_unavailable' ||
+          code === 'destination_exists' ||
+          code === 'destination_invalid'
+        )
+          return resolve(code);
+        reject(new Error('Checkout placement helper failed', { cause: error ?? undefined }));
+      },
+    );
+    child.stdin?.on('error', () => {
+      /* execFile reports the process failure. */
+    });
+    child.stdin?.end(
+      JSON.stringify({
+        workspace: request.workspace,
+        container: request.container,
+        stage: request.stage,
+        name: request.name,
+      }),
+    );
+  });
 }
 
 export interface RepositoryCheckoutDependencies {
@@ -117,36 +244,48 @@ export async function executeRepositoryCheckout(
   } catch {
     return refusal('workspace_unavailable');
   }
-  const parent = join(workspace, REPOSITORY_CHECKOUT_DIRECTORY);
   const name = parsed.data.name ?? repository.split('/')[1]!;
   if (!checkoutName.test(name)) return refusal('invalid_input');
-  try {
-    await mkdir(parent, { mode: 0o755 });
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
-  }
-  const parentInfo = await lstat(parent);
-  // Never follow a planted link out of the chat workspace.
-  if (
-    !parentInfo.isDirectory() ||
-    parentInfo.isSymbolicLink() ||
-    (await realpath(parent)) !== parent
-  )
-    return refusal('destination_invalid');
+  // Early, advisory answer for an existing checkout; placement re-checks it.
+  const existing = await lstat(join(workspace, REPOSITORY_CHECKOUT_DIRECTORY, name)).catch(
+    () => null,
+  );
+  if (existing) return refusal('destination_exists');
+
+  const root = deps.mirrorRoot ?? gitMirrorRoot();
+  const staging = join(root, '.staging');
+  await mkdir(staging, { recursive: true, mode: 0o700 });
+  const stage = await mkdtemp(join(staging, 'checkout-'));
   try {
     const attached = await attachRepositoryCheckout({
       repository,
       ref: parsed.data.ref ?? 'main',
       ...(parsed.data.branch ? { branch: parsed.data.branch } : {}),
-      directory: join(parent, name),
-      run: deps.run ?? runGithubRepositoryCommand,
+      directory: join(stage, name),
+      run: deps.run ?? runPublicGitCommand,
       signal,
-      ...(deps.mirrorRoot ? { root: deps.mirrorRoot } : {}),
+      root,
     });
+    const placed = await placeCheckout({
+      workspace,
+      container: REPOSITORY_CHECKOUT_DIRECTORY,
+      stage,
+      name,
+      signal,
+    });
+    if (placed !== 'placed') {
+      log.warn('repository checkout placement refused', {
+        code: placed,
+        repository,
+        sessionId: session.sessionId,
+      });
+      return refusal(placed);
+    }
+    const directory = join(workspace, REPOSITORY_CHECKOUT_DIRECTORY, name);
     return {
       content: JSON.stringify({
         state: 'attached',
-        directory: attached.directory,
+        directory,
         relativeDirectory: `${REPOSITORY_CHECKOUT_DIRECTORY}/${name}`,
         repository: attached.repository,
         ref: attached.ref,
@@ -175,5 +314,14 @@ export async function executeRepositoryCheckout(
       error: error instanceof Error ? error.message : String(error),
     });
     throw error;
+  } finally {
+    // Holds the staged checkout only when placement did not happen.
+    await rm(stage, { recursive: true, force: true }).catch((cleanup: unknown) =>
+      log.error('failed to remove checkout staging', {
+        code: 'checkout_staging_cleanup_failed',
+        stage,
+        error: cleanup instanceof Error ? cleanup.message : String(cleanup),
+      }),
+    );
   }
 }

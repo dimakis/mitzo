@@ -30,6 +30,7 @@ const roots: string[] = [];
 const services = new Set<RepositoryWorkspaces>();
 const registries: SessionRegistry[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   registries.splice(0).forEach((registry) => registry.dispose());
   services.forEach((service) => service.close());
   services.clear();
@@ -53,6 +54,7 @@ const git = (directory: string, ...args: string[]) =>
 it('recovers and launches a durable tool handoff into a separate repository chat without changing its source chat', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-chat-handoff-')));
   roots.push(root);
+  vi.stubEnv('MITZO_GIT_MIRROR_ROOT', join(root, 'git-mirrors'));
   const origin = join(root, 'original-workspace');
   const upstream = join(root, 'upstream');
   for (const directory of [origin, upstream]) {

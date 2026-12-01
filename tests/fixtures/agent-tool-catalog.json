@@ -289,7 +289,7 @@
     "id": "mitzo:AttachRepositoryCheckout",
     "version": 1,
     "name": "AttachRepositoryCheckout",
-    "description": "Attach a checkout of a GitHub repository inside this chat workspace at .repository-tasks/<name>. Supply repository (OWNER/REPO or https://github.com URL), optional ref (branch, default main, or a full 40-character commit), optional new branch to create at that commit, and optional name (default: the repository name). Mitzo fetches its shared host mirror and seeds the checkout copy-on-write, so no full clone or download is made. The checkout is self-contained: branch, commit, fetch, rebase, push and gh work natively in it. Run npm run setup:dev -- --install there for node_modules from the shared dependency store. Requires Agent or Auto mode.",
+    "description": "Attach a checkout of a public GitHub repository inside this chat workspace at .repository-tasks/<name>. Supply repository (OWNER/REPO or https://github.com URL), optional ref (branch, default main, or a full 40-character commit), optional new branch to create at that commit, and optional name (default: the repository name). Mitzo fetches its shared host mirror without credentials and seeds the checkout copy-on-write, so no full clone is made. The checkout is self-contained: branch, commit, fetch, rebase, push and gh work natively in it with this chat’s own access. Run npm run setup:dev -- --install there for node_modules from the shared dependency store. Requires Agent or Auto mode.",
     "source": "Repository checkouts",
     "required": false,
     "behavior": "write",
