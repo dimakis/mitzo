@@ -206,11 +206,16 @@ export async function prepareGithubRepositorySource(
       )
     ).stdout.trim();
   try {
-    // Seed from the host's shared mirror instead of a private network clone:
-    // pack files are copy-on-write copies, so the checkout costs its own tree.
+    // Seed from the host's shared mirror instead of a private network clone.
+    // Single-branch seed: only this branch's objects, within the source bound.
+    // Queued preparations of the same repository reuse a just-finished fetch
+    // (this path is authorized for the repository) unless it is behind the
+    // previewed commit.
     const seeded = await seedGitDirectoryFromMirror({
       repository: preview.repository,
       ref: preview.baseBranch,
+      expectedOid: preview.baseOid,
+      reuseRecentFetch: true,
       selectedRefOnly: true,
       gitdir,
       run,

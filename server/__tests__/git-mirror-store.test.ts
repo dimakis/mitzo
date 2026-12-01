@@ -244,6 +244,71 @@ it('keeps a single-branch seed bounded to that branch instead of the whole mirro
   ).toThrow();
 });
 
+it('queues concurrent preparations behind a slow fetch and lets authorized ones reuse it', async () => {
+  const f = await fixture();
+  const original = f.run.getMockImplementation()!;
+  let slowed = false;
+  f.run.mockImplementation(async (command, args, signal) => {
+    // The first network fetch holds the lock well beyond a queued waiter's start.
+    if (!slowed && args.includes('fetch') && args.includes('https://github.com/example/repo.git')) {
+      slowed = true;
+      await new Promise((done) => setTimeout(done, 1500));
+    }
+    return original(command, args, signal);
+  });
+  const seed = (name: string, extra: Record<string, unknown> = {}) =>
+    seedGitDirectoryFromMirror({
+      repository: 'example/repo',
+      ref: 'main',
+      selectedRefOnly: true,
+      reuseRecentFetch: true,
+      gitdir: join(f.workspaces, name),
+      run: f.run,
+      signal: f.signal,
+      root: f.mirrors,
+      ...extra,
+    });
+  const [first, second] = await Promise.all([seed('first.git'), seed('second.git')]);
+  expect(first.oid).toBe(second.oid);
+  // The queued preparation reused the fetch that finished while it waited.
+  expect(f.fetches()).toBe(1);
+
+  // A caller that observed a newer commit never accepts a stale reuse.
+  const newer = await f.push('newer\n');
+  const third = await seed('third.git', { expectedOid: newer });
+  expect(third.oid).toBe(newer);
+  expect(f.fetches()).toBe(2);
+
+  // The credential-free attach never reuses another caller's fetch.
+  await f.attach('attached', 'main');
+  expect(f.fetches()).toBe(3);
+}, 30_000);
+
+it('stops waiting for a busy mirror when the caller cancels', async () => {
+  const f = await fixture();
+  const mirror = gitMirrorPath('example/repo', f.mirrors);
+  await mkdir(`${mirror}.lock`, { recursive: true });
+  await writeFile(
+    join(`${mirror}.lock`, 'owner.json'),
+    JSON.stringify({ pid: process.pid, token: 'live-owner', createdAt: Date.now() }),
+  );
+  const controller = new AbortController();
+  const waiting = seedGitDirectoryFromMirror({
+    repository: 'example/repo',
+    ref: 'main',
+    gitdir: join(f.workspaces, 'cancelled.git'),
+    run: f.run,
+    signal: controller.signal,
+    root: f.mirrors,
+  });
+  setTimeout(() => controller.abort(new Error('caller cancelled')), 400);
+  await expect(waiting).rejects.toThrow('caller cancelled');
+  // The live owner's lock is untouched.
+  expect(JSON.parse(await readFile(join(`${mirror}.lock`, 'owner.json'), 'utf8')).token).toBe(
+    'live-owner',
+  );
+});
+
 it('reclaims a mirror lock left by an exited process', async () => {
   const f = await fixture();
   const mirror = gitMirrorPath('example/repo', f.mirrors);

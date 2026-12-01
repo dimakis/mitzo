@@ -70,9 +70,14 @@ const repositoryPattern =
   /^[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?\/[a-z0-9](?:[a-z0-9._-]{0,98}[a-z0-9])?$/;
 const commitPattern = /^[a-f0-9]{40}$/;
 const packPattern = /^pack-[a-f0-9]{40,64}\.(?:pack|idx|rev)$/;
-const LOCK_WAIT_MS = 60_000;
 // Longer than any bounded Git command sequence under the lock (each has a timeout).
 const LOCK_STALE_MS = 60 * 60_000;
+// Waiters queue behind a long first fetch instead of failing: the caller's
+// signal bounds the wait, and the stale-owner bound caps it.
+const LOCK_WAIT_MS = LOCK_STALE_MS;
+// A fetch this recent may serve queued authorized preparations (see below).
+const FETCH_REUSE_MS = 2 * 60_000;
+const FETCH_STAMP = 'mitzo-fetched-at';
 
 /** Fixed host namespace, outside Mitzo's private data, like the dependency store. */
 export function gitMirrorNamespace(home = userInfo().homedir): string {
@@ -319,13 +324,57 @@ export interface MirrorTarget {
   repository: string;
   /** A branch name or a full 40-character commit ID. */
   ref: string;
+  /** Commit the caller already observed for `ref`; a mirror behind it refetches. */
+  expectedOid?: string;
+}
+
+export interface MirrorAccess {
+  run: GitMirrorCommand;
+  signal: AbortSignal;
+  root?: string;
+  /**
+   * Accept a fetch that finished within FETCH_REUSE_MS instead of fetching
+   * again, so queued preparations do not each repeat it. Only for callers
+   * already authorized for the repository: a credential-free caller must always
+   * fetch itself, or it could seed a private repository fetched by someone else.
+   */
+  reuseRecentFetch?: boolean;
+}
+
+async function recentlyFetched(mirror: string): Promise<boolean> {
+  try {
+    const at = Number(await readFile(join(mirror, FETCH_STAMP), 'utf8'));
+    return Number.isFinite(at) && Date.now() - at >= 0 && Date.now() - at < FETCH_REUSE_MS;
+  } catch {
+    return false;
+  }
+}
+
+async function branchTip(
+  mirror: string,
+  ref: string,
+  run: GitMirrorCommand,
+  signal: AbortSignal,
+): Promise<string | null> {
+  try {
+    return (
+      await run(
+        'git',
+        [`--git-dir=${mirror}`, 'rev-parse', '--verify', `refs/remotes/origin/${ref}^{commit}`],
+        signal,
+      )
+    ).stdout.trim();
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
 }
 
 /** Ensure the mirror exists, fetch it, and resolve `ref` to a commit. Runs `work`
  * while still holding the mirror lock so pack files cannot change mid-copy. */
 async function withFreshMirror<T>(
   target: MirrorTarget,
-  options: { run: GitMirrorCommand; signal: AbortSignal; root?: string },
+  options: MirrorAccess,
   work: (mirror: string, oid: string) => Promise<T>,
 ): Promise<T> {
   const repository = canonicalRepository(target.repository);
@@ -341,8 +390,20 @@ async function withFreshMirror<T>(
       log.info('created repository mirror', { repository, mirror });
     }
     await assertMirror(repository, mirror, run, signal);
-    await fetchMirror(repository, mirror, run, signal);
-    await consolidateMirror(mirror, run, signal);
+    const reuse =
+      options.reuseRecentFetch === true &&
+      !isCommit &&
+      (await recentlyFetched(mirror)) &&
+      (await branchTip(mirror, target.ref, run, signal)) !== null &&
+      (target.expectedOid === undefined ||
+        (await branchTip(mirror, target.ref, run, signal)) === target.expectedOid);
+    if (reuse) {
+      log.info('reused recent repository mirror fetch', { repository, mirror });
+    } else {
+      await fetchMirror(repository, mirror, run, signal);
+      await writeFile(join(mirror, FETCH_STAMP), String(Date.now()));
+      await consolidateMirror(mirror, run, signal);
+    }
     let oid: string;
     if (isCommit) {
       if (!(await hasCommit(mirror, target.ref, run, signal)))
@@ -404,12 +465,9 @@ async function clonePacks(mirror: string, gitdir: string): Promise<number> {
   return count;
 }
 
-export interface SeedGitDirectoryInput extends MirrorTarget {
+export interface SeedGitDirectoryInput extends MirrorTarget, MirrorAccess {
   /** New, absent Git directory; its parent must exist. */
   gitdir: string;
-  run: GitMirrorCommand;
-  signal: AbortSignal;
-  root?: string;
   /**
    * Single-branch layout: copy only the selected branch's ref and the objects
    * it reaches (a local transfer, no shared packs). Used where the checkout's

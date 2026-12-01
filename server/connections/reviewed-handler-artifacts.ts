@@ -4204,7 +4204,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../github-repository-connections.ts':
     'b279f141bf79ad648f88baadf53495304f1bafb21d98dd71855acaeed5db99de',
   '../github-repository-source.ts':
-    '4273f531c93ba58c4cba08d088ba9696d9ef13838b1d77857fc37f3d4a62c493',
+    '2adff6a22e1f9f116bdcd6c5ca6908c37fe601739079f4e1ab61bba6f8b2068e',
   '../github-seed-baselines.ts': 'bb64d20a4a422de8e0c88979ee9dc8101d51fc2c63d8660eb5d991d08d496d2e',
   '../github-seeded-publication.ts':
     'e1b28d1262d90468e283ba36333febb0e40148065b4241703a8b1ce5fe08609c',

@@ -26,7 +26,12 @@ under Vitest a per-process temporary root is only the safety net.
    with `--prune --no-tags`; the URL and refspec are explicit arguments. A
    commit that is not on a branch is fetched by ID from the same URL. Once
    fetches leave more than 16 packs the mirror is repacked; existing checkouts
-   keep their own copies.
+   keep their own copies. Concurrent callers queue for the lock for as long as
+   their own cancellation allows (capped at the one-hour stale bound) rather
+   than failing behind a long first fetch. Server preparations, which are
+   already authorized for the repository, reuse a fetch that finished in the
+   last two minutes unless it is behind their previewed commit; the
+   credential-free agent tool always fetches for itself.
 2. Agent checkouts (`AttachRepositoryCheckout`): a new `.git` receives
    copy-on-write clones of every complete mirror pack (APFS `clonefile`; a plain
    copy elsewhere), then a ref-only local fetch. Server-prepared workspaces use a
