@@ -125,6 +125,70 @@ it('GitHubRead identity attestation and agent reads draw on the same principal b
   expect(quota.inspect('github:42').charged).toBe(2);
 });
 
+it('answers /user from the conditional attestation without a second identity dispatch', async () => {
+  const { github, quota, broker } = fixture();
+  const first = await broker.read('/user', { signal: signal() });
+  expect(first).toMatchObject({ status: 200 });
+  expect(JSON.parse(first.body)).toEqual({ id: 42, login: 'owner' });
+  expect(github.state.calls).toEqual(['/user']);
+  await broker.read('/user', { signal: signal() });
+  expect(github.state).toMatchObject({ charged: 1, notModified: 1 });
+  expect(quota.inspect('github:42').charged).toBe(1);
+});
+
+it('keeps the cache byte bound exact when a revalidated entry was evicted in flight', async () => {
+  let now = Date.now();
+  const { broker } = fixture({ now: () => now, maxEntries: 1 });
+  const bytes = () => (broker as unknown as { bytes: number }).bytes;
+  await broker.read('/repos/o/r/pulls/1', { signal: signal() });
+  const size = bytes();
+  now += 11_000;
+  // Pull 1 revalidates while pull 2 is stored and evicts it.
+  const [revalidated] = await Promise.all([
+    broker.read('/repos/o/r/pulls/1', { signal: signal() }),
+    broker.read('/repos/o/r/pulls/2', { signal: signal() }),
+  ]);
+  expect(revalidated.source).toBe('revalidated');
+  expect(bytes()).toBe(size);
+  const entries = (broker as unknown as { entries: Map<string, { body: string }> }).entries;
+  expect(entries.size).toBe(1);
+  expect(bytes()).toBe([...entries.values()].reduce((n, e) => n + Buffer.byteLength(e.body), 0));
+});
+
+it('reports the minute window opening from charged reads only', () => {
+  const { quota } = fixture();
+  const now = Date.now();
+  quota.observe('github:42', { limit: 5000, remaining: 4000, resetAt: now + 3600000 }, now);
+  const reserve = (at: number, connectionId: string) => {
+    const id = quota.requestId(at);
+    quota.reserve({
+      requestId: id,
+      principalId: 'github:42',
+      connectionId,
+      background: false,
+      cost: 1,
+      now: at,
+      probe: true,
+    });
+    quota.start(id, at);
+    return id;
+  };
+  // An early 304 revalidation, then 60 charged reads 20 s later.
+  const early = reserve(now - 40000, 'early');
+  quota.settleNotModified(early);
+  quota.finish(early);
+  for (let i = 0; i < 60; i++) quota.finish(reserve(now - 20000, `c${i}`));
+  const refused = (() => {
+    try {
+      reserve(now, 'next');
+    } catch (error) {
+      return error as Error & { retryAt?: number };
+    }
+  })();
+  expect(refused?.message).toBe('quota_delayed');
+  expect(refused?.retryAt).toBe(now - 20000 + 60001);
+});
+
 it('settles a confirmed 304 uncharged exactly once and never refunds uncertain outcomes', () => {
   const { quota } = fixture();
   const now = Date.now();
@@ -310,6 +374,12 @@ it('routes concurrent chat gh api reads through the shared broker and passes wri
   );
   expect((await gh(['api', 'graphql', '-f', 'query=x'])).stdout).toMatch(/^real gh: api graphql/);
   expect(github.state.calls).toHaveLength(2);
+  // The recommended auth check is answered by the conditional attestation:
+  // no notice, no fallback, no extra charge.
+  const user = await gh(['api', 'user']);
+  expect(user).toMatchObject({ code: 0, stderr: '' });
+  expect(JSON.parse(user.stdout)).toEqual({ id: 42, login: 'owner' });
+  expect(github.state).toMatchObject({ charged: 2, notModified: 1 });
 });
 
 it('names the quota wait in the chat and falls back visibly when the broker is unreachable', async () => {

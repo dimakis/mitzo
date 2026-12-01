@@ -306,7 +306,10 @@ export class GitHubReadQuota {
   /** The oldest reservation in the one-minute window leaves it first. */
   private windowOpensAt(principalId: string, now: number) {
     const { oldest } = this.db
-      .prepare('SELECT min(at) oldest FROM github_read_reservations WHERE principal_id=? AND at>?')
+      .prepare(
+        // Same rows as the window count: uncharged 304s never hold a slot.
+        'SELECT min(at) oldest FROM github_read_reservations WHERE principal_id=? AND at>? AND uncharged=0',
+      )
       .get(principalId, now - 60000) as { oldest: number | null };
     return (oldest ?? now) + 60001;
   }

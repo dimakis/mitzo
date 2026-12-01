@@ -250,7 +250,15 @@ export class GitHubReadBroker {
   private async upstream(endpoint: string) {
     const signal = AbortSignal.timeout(45_000);
     // Inside the caller's single bounded loop: one wait bound per read.
-    const { principalId } = await this.attest(signal, assertCurrent, this.connectionId);
+    const identity = await this.attest(signal, assertCurrent, this.connectionId);
+    const { principalId } = identity;
+    // `/user` is the attestation itself (conditional, so normally an uncharged
+    // 304). The admission owner treats a `/user` read as identity discovery,
+    // so it is never dispatched a second time as an ordinary endpoint.
+    if (endpoint === '/user') {
+      this.stats.network++;
+      return { status: 200, body: identity.body, source: 'network' as const };
+    }
     const prior = this.entries.get(endpoint);
     const response = await this.admission.read(
       endpoint,
@@ -264,8 +272,12 @@ export class GitHubReadBroker {
     const now = this.now();
     if (response.status === 304 && prior) {
       this.stats.revalidated++;
-      prior.validatedAt = now;
-      this.touch(endpoint, prior);
+      // Another read may have evicted the entry while this one was in flight;
+      // re-admit it through store() so the byte and entry bounds stay exact.
+      if (this.entries.get(endpoint) === prior) {
+        prior.validatedAt = now;
+        this.touch(endpoint, prior);
+      } else this.store(endpoint, prior.etag, prior.body, prior.link, now);
       return { status: 200, body: prior.body, link: prior.link, source: 'revalidated' as const };
     }
     this.stats.network++;

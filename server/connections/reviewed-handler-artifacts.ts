@@ -5150,7 +5150,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/__tests__/pr-monitor-store.test.ts':
     '0ef8197abd09a359e201b52f997d6f8c8dbac4ca792ff4412572431616c2748d',
   '../../packages/protocol/src/github-read-quota.ts':
-    '93b1556c562d444b1044de55812808a7bc81ed528f9faa54966591994c7dbea2',
+    '4cc49efd2f0e166efce17491663435a36a4f344a3643e9a29c874863300b30cb',
   '../../packages/protocol/src/pr-monitor-store.ts':
     '20a6783f9d876aad68926f162f6ab0a34e13d8c9b7a4f31900d01f567a121bc5',
   '../../packages/protocol/src/pr-monitor.ts':
