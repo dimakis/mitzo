@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import {
   PrMonitorAuthoritySchema,
+  PrMonitorDeliveryReceiptSchema,
+  type PrMonitorDeliveryReceipt,
   PrMonitorFindingSchema,
   PrMonitorSnapshotSchema,
   PrMonitorSubscriptionSchema,
@@ -33,20 +35,10 @@ export const PR_MONITOR_DIAGNOSTIC_CODES = [
   'quota_delayed',
 ] as const;
 
-/** Wake delivery receipt proposed by the delivery slice. Optional on the wire
- * until that owner lands, so older servers stay valid and render "unknown". */
-export const PrMonitorDeliveryViewSchema = z.object({
-  id: reference,
-  commandId: reference.nullable(),
-  eventIds: z.array(reference).max(100),
-  headSha: sha,
-  generation: count,
-  state: z.enum(['queued', 'delivered', 'blocked', 'failed', 'uncertain', 'cancelled']),
-  reason: z.string().max(100).nullable(),
-  createdAt: timestamp,
-  updatedAt: timestamp,
-});
-export type PrMonitorDeliveryView = z.infer<typeof PrMonitorDeliveryViewSchema>;
+/** Wake delivery receipt, owned by the delivery slice (#1493). Optional on the
+ * projection, so a server without delivery renders "unavailable". */
+export const PrMonitorDeliveryViewSchema = PrMonitorDeliveryReceiptSchema;
+export type PrMonitorDeliveryView = PrMonitorDeliveryReceipt;
 
 export const PrMonitorProjectionWireSchema = z
   .object({
@@ -111,12 +103,8 @@ export const PrMonitorProjectionWireSchema = z
     if (value.events.some((event) => event.subscriptionId !== value.subscription.id))
       ctx.addIssue({ code: 'custom', message: 'Evidence belongs to another subscription' });
   });
-export type PrMonitorProjectionView = PrMonitorProjection & {
-  counters: PrMonitorProjection['counters'] & { wakes?: number };
-  delivery?: PrMonitorDeliveryView | null;
-  /** revokedAt of the current Watch authority; distinguishes Stop from a paused chat. */
-  watchRevokedAt?: number | null;
-};
+/** The shared projection now carries delivery, wakes and watchRevokedAt. */
+export type PrMonitorProjectionView = PrMonitorProjection;
 
 export const PrMonitorInventorySchema = z.object({
   executionAvailable: z.boolean(),
@@ -236,7 +224,8 @@ const dependencyCodes = new Set([
   'conversation_unavailable',
 ]);
 const deliveryText: Record<PrMonitorDeliveryView['state'], string> = {
-  queued: 'Waiting for the chat to go idle',
+  // Includes wakes held by the per-chat hourly wake limit.
+  queued: 'Queued: waiting for the chat to go idle or the hourly wake limit',
   delivered: 'Woke this chat',
   uncertain: 'Checking delivery',
   blocked: 'Wake blocked',

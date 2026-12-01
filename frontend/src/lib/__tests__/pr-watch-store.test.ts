@@ -58,7 +58,7 @@ describe('describePrMonitor', () => {
     p.delivery = {
       id: 'wake-1',
       commandId: null,
-      eventIds: ['evt-1'],
+      eventIds: ['a'.repeat(64)],
       headSha: PR_FIXTURE_HEAD,
       generation: 2,
       state: 'cancelled',
