@@ -254,6 +254,31 @@ describe('PR Watch client state', () => {
     expect(snapshot().operations.at(-1)?.state).toBe('delivered');
   });
 
+  it('sends changes from an insecure (plain HTTP) context without crypto.randomUUID', async () => {
+    const original = globalThis.crypto.randomUUID;
+    Object.defineProperty(globalThis.crypto, 'randomUUID', {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      const projection = prProjectionFixture({ now });
+      vi.mocked(apiFetch)
+        .mockResolvedValueOnce(json(200, prWatchAuthorityFixture(projection, true, now)))
+        .mockResolvedValue(json(503, {}));
+      await stopWatch(projection);
+      const body = JSON.parse(String(vi.mocked(apiFetch).mock.calls[0][1]?.body));
+      expect(body.requestId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      expect(snapshot().operations.at(-1)?.state).toBe('delivered');
+    } finally {
+      Object.defineProperty(globalThis.crypto, 'randomUUID', {
+        value: original,
+        configurable: true,
+      });
+    }
+  });
+
   it('a stale-revision 409 fails (not retryable); only retry-same codes are uncertain', async () => {
     const projection = prProjectionFixture({ now });
     vi.mocked(apiFetch)

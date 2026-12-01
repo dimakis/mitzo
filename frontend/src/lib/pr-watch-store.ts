@@ -410,9 +410,39 @@ async function send(op: PrWatchOperation): Promise<Outcome> {
   };
 }
 
+/** crypto.randomUUID exists only in secure contexts (HTTPS or localhost);
+ * plain-HTTP LAN and offline fixture origins still have getRandomValues. */
+export function newRequestId(): string {
+  const c = globalThis.crypto;
+  if (typeof c?.randomUUID === 'function') return c.randomUUID();
+  const b = c.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
 async function execute(op: PrWatchOperation): Promise<Outcome> {
   upsert({ ...op, state: 'queued', message: 'Sending…', updatedAt: Date.now() });
-  const outcome = await send(op);
+  let outcome: Outcome;
+  try {
+    outcome = await send(op);
+  } catch (cause) {
+    // Never leave a change silently stuck in "Sending…": anything thrown before
+    // or while sending is reported, and the request is not known to have run.
+    console.error('PR Watch change failed unexpectedly', {
+      code: `pr_watch_${op.kind}_exception`,
+      stage: op.kind,
+      sessionId: op.sessionId,
+      subscriptionId: op.subscriptionId,
+      requestId: op.requestId,
+      cause: cause instanceof Error ? cause.name : 'UnknownError',
+    });
+    outcome = {
+      state: 'uncertain',
+      message: 'The change could not be confirmed because of an unexpected error. Checking status.',
+    };
+  }
   if (outcome.state !== 'delivered')
     console.warn('PR Watch change was not confirmed', {
       code: `pr_watch_${op.kind}_${outcome.state}`,
@@ -444,7 +474,7 @@ const reference = (p: PrMonitorProjectionView) =>
   `${p.subscription.github.owner}/${p.subscription.github.name}#${p.subscription.github.pr}`;
 
 function authorityChange(p: PrMonitorProjectionView, kind: 'watch' | 'stop') {
-  const requestId = crypto.randomUUID();
+  const requestId = newRequestId();
   return execute({
     requestId,
     kind,
@@ -468,7 +498,7 @@ export const startWatch = (p: PrMonitorProjectionView) => authorityChange(p, 'wa
 export const stopWatch = (p: PrMonitorProjectionView) => authorityChange(p, 'stop');
 /** Add a PR; the server starts read-only Watch with the registration. */
 export async function watchNewPr(sessionId: string, input: PrRegistrationInput) {
-  const requestId = crypto.randomUUID();
+  const requestId = newRequestId();
   await execute({
     requestId,
     kind: 'register',
