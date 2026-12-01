@@ -34,6 +34,7 @@ const mixed = new Set([
   'HomeAssistantDashboard',
   'AgentCommunication',
   'SessionTimers',
+  'Ledger',
 ]);
 export function builtinToolBehavior(name: string) {
   return name === 'AskUserQuestion'
@@ -63,6 +64,7 @@ export function isReadOnlyBuiltinToolCall(name: string, input: Record<string, un
     return input.operation === 'status' || input.operation === 'github_read';
   if (name === 'ConnectionRequest') return input.method === 'GET' || input.method === 'HEAD';
   if (name === 'TelosManageItem' || name === 'TelosManageTeam') return input.operation === 'read';
+  if (name === 'Ledger') return input.action === 'read';
   return false;
 }
 

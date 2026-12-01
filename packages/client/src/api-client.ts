@@ -43,8 +43,23 @@ export interface GitInfo {
   worktrees: Array<{ path: string; branch: string }>;
 }
 
+function pageQuery(page?: TranscriptPage): string {
+  if (!page) return '';
+  return `&limit=${page.limit}${page.before === undefined ? '' : `&before=${page.before}`}`;
+}
+
+/** Newest `limit` messages, or those that started before `before`. */
+export interface TranscriptPage {
+  limit: number;
+  before?: number;
+}
+
 export interface ReconnectTranscript {
   cursor?: number;
+  /** Present on a page that omits older messages: they started before this sequence. */
+  olderBefore?: number;
+  /** Reply originals referenced by this page but outside it. */
+  replySources?: FinishedMessage[];
   /** Verified ordinary projection receipts from this exact durable prefix. */
   retractions?: MessageRetraction[];
   messages: FinishedMessage[];
@@ -161,9 +176,10 @@ export class MitzoApiClient {
     sessionId: string,
     throughSeq: number,
     signal?: AbortSignal,
+    page?: TranscriptPage,
   ): Promise<ReconnectTranscript> {
     return this.readTranscript(
-      `/api/sessions/${sessionId}/messages?throughSeq=${throughSeq}`,
+      `/api/sessions/${sessionId}/messages?throughSeq=${throughSeq}${pageQuery(page)}`,
       signal,
     );
   }
@@ -171,8 +187,12 @@ export class MitzoApiClient {
   async getSessionTranscript(
     sessionId: string,
     signal?: AbortSignal,
+    page?: TranscriptPage,
   ): Promise<ReconnectTranscript> {
-    return this.readTranscript(`/api/sessions/${sessionId}/messages?transcript=1`, signal);
+    return this.readTranscript(
+      `/api/sessions/${sessionId}/messages?transcript=1${pageQuery(page)}`,
+      signal,
+    );
   }
 
   /** Retained completed ordinary text only. Old arrays/SDK restore are not source proof. */
@@ -270,7 +290,14 @@ export class MitzoApiClient {
     const transcript = body as ReconnectTranscript;
     const currents = transcript.currents ?? [];
     if (!Array.isArray(currents)) throw new Error('Invalid reconnect seat currents');
-    for (const message of transcript.messages) {
+    if (
+      transcript.olderBefore !== undefined &&
+      (!Number.isSafeInteger(transcript.olderBefore) || transcript.olderBefore < 1)
+    )
+      throw new Error('Invalid transcript page boundary');
+    if (transcript.replySources !== undefined && !Array.isArray(transcript.replySources))
+      throw new Error('Invalid transcript reply sources');
+    for (const message of [...transcript.messages, ...(transcript.replySources ?? [])]) {
       if (
         !message ||
         typeof message.messageId !== 'string' ||

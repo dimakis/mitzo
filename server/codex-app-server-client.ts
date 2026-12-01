@@ -38,6 +38,10 @@ import { createLogger } from './logger.js';
 import { tracer } from './tracing.js';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { findSessionRuntimeError } from './session-runtime-error.js';
+import {
+  codexVersionFromUserAgent,
+  reviewedOpenShellCodexPriorVersions,
+} from './openshell-codex-version.js';
 
 export const SUPPORTED_CODEX_CLI_VERSION = readFileSync(
   new URL('../docs/spikes/openshell-codex/runtime-codex-version', import.meta.url),
@@ -50,6 +54,17 @@ export function assertSupportedCodexCliVersion(output: string): void {
   const version = /^codex-cli\s+(\S+)\s*$/.exec(output)?.[1];
   if (version !== SUPPORTED_CODEX_CLI_VERSION)
     throw new Error(`Unsupported Codex CLI version; expected ${SUPPORTED_CODEX_CLI_VERSION}`);
+}
+
+/** The sandbox image launcher checks only its own baked pin. OpenShell
+ * connections admit the current pin and reviewed earlier versions, which only
+ * retained sandboxes can run once the deployment preflight has verified the
+ * pinned image. Everything else is refused at initialize. */
+export function openShellAcceptedCodexVersions(): readonly string[] {
+  return [
+    SUPPORTED_CODEX_CLI_VERSION,
+    ...reviewedOpenShellCodexPriorVersions(SUPPORTED_CODEX_CLI_VERSION),
+  ];
 }
 
 function assertHostCodexRuntimeVersion(base: NodeJS.ProcessEnv, executable = 'codex'): void {
@@ -86,6 +101,19 @@ export class CodexHostToolRequestError extends Error {
   constructor(readonly category: keyof typeof hostToolFailureMessages) {
     super(hostToolFailureMessages[category]);
     this.name = 'CodexHostToolRequestError';
+  }
+}
+
+/** The launched app-server reported a Codex version outside the trusted launcher
+ * policy. No thread or turn request was sent on this connection. */
+export class CodexRuntimeVersionError extends Error {
+  readonly code = 'codex_runtime_version_unsupported';
+  constructor(
+    readonly observed: string | undefined,
+    readonly accepted: readonly string[],
+  ) {
+    super(`Unsupported Codex runtime version; expected ${accepted.join(' or ')}`);
+    this.name = 'CodexRuntimeVersionError';
   }
 }
 
@@ -500,6 +528,7 @@ export class CodexAppServerClient {
   private readonly observeTurnStartWrite?: TurnInputWriteObserver;
   readonly modelProvider?: string;
   private readonly apiProvider?: CodexApiProvider;
+  private readonly acceptedRuntimeVersions?: readonly string[];
 
   constructor(
     private child: RpcProcess,
@@ -515,8 +544,11 @@ export class CodexAppServerClient {
       /** Trusted launcher selection; never read from provider notifications. */
       modelProvider?: string;
       apiProvider?: CodexApiProvider;
+      /** Trusted launcher policy: initialize must report one of these versions. */
+      acceptedRuntimeVersions?: readonly string[];
     } = {},
   ) {
+    this.acceptedRuntimeVersions = options.acceptedRuntimeVersions;
     this.lifecycle = options.lifecycle;
     this.modelProvider = options.modelProvider;
     this.apiProvider = options.apiProvider;
@@ -827,6 +859,7 @@ export class CodexAppServerClient {
     };
     return new CodexAppServerClient(create(), {
       lifecycle,
+      acceptedRuntimeVersions: openShellAcceptedCodexVersions(),
       ...(options.requiredProviderEnvironment?.length ? { environmentLaunch: { create } } : {}),
     });
   }
@@ -839,7 +872,32 @@ export class CodexAppServerClient {
     this.initializing ??= this.sendRequest('initialize', {
       clientInfo: { name: 'mitzo', version: applicationVersion },
       capabilities: { experimentalApi: true },
-    }).then(() => {
+    }).then((result) => {
+      if (this.acceptedRuntimeVersions) {
+        const observed = codexVersionFromUserAgent(
+          result && typeof result === 'object' ? (result as JsonObject).userAgent : undefined,
+        );
+        if (!observed || !this.acceptedRuntimeVersions.includes(observed)) {
+          const error = new CodexRuntimeVersionError(observed, this.acceptedRuntimeVersions);
+          createLogger('codex-app-server-client').warn('Codex runtime version refused', {
+            stage: 'initialize',
+            errorCode: error.code,
+            observedVersion: observed ?? null,
+            acceptedVersions: this.acceptedRuntimeVersions,
+          });
+          try {
+            this.close(error);
+          } catch (cause) {
+            // Cleanup failure must not replace the version refusal.
+            createLogger('codex-app-server-client').warn('Codex client cleanup failed', {
+              stage: 'initialize_cleanup',
+              errorCode: 'codex_client_cleanup_failed',
+              causeType: cause instanceof Error ? cause.name : typeof cause,
+            });
+          }
+          throw error;
+        }
+      }
       this.write({ method: 'initialized', params: {} });
       this.ready = true;
       this.waitingForEnvironment = false;

@@ -22,8 +22,10 @@ function fixture(events: StoredEvent[] = []) {
       cwd: '/private/workspace',
       accountBinding: { provider: 'openai-codex' },
     })),
-    getSessionEvents: vi.fn(() => events),
-    getSessionEventsThroughCursor: vi.fn(() => events),
+    getSessionEventCursor: vi.fn(() => events.at(-1)?.seq ?? 0),
+    getSessionEventsInRange: vi.fn((_id: string, after: number, through: number, limit: number) =>
+      events.filter((event) => event.seq > after && event.seq <= through).slice(0, limit),
+    ),
     getOrdinaryLocalVertexCustody: vi.fn(() => null),
     getSendCommand: vi.fn(() => null),
     getInitialCommand: vi.fn(() => null),
@@ -69,7 +71,8 @@ it('reads an empty native event prefix once before the existing legacy fallback'
     currents: [],
     cursor: 0,
   });
-  expect(f.store.getSessionEvents).toHaveBeenCalledTimes(1);
+  expect(f.store.getSessionEventCursor).toHaveBeenCalledTimes(1);
+  expect(f.store.getSessionEventsInRange).not.toHaveBeenCalled();
   expect(f.getLegacyMessages).toHaveBeenCalledTimes(1);
 });
 
@@ -107,15 +110,11 @@ it.each(['getMessages', 'getSessionTranscript'] as const)(
   },
 );
 
-it('keeps reconnect reads synchronous and bounded, without metadata recovery or legacy discovery', () => {
+it('keeps reconnect reads bounded to their cursor, without metadata recovery or legacy discovery', async () => {
   const f = fixture(history());
-  const result = f.reader.getReconnectTranscript('private-session', 5);
-  expect(result.messages[0].blocks[0].content).toBe('private-message-content');
-  expect(f.store.getSessionEventsThroughCursor).toHaveBeenCalledExactlyOnceWith(
-    'private-session',
-    5,
-  );
-  expect(f.store.getSessionEvents).not.toHaveBeenCalled();
+  const result = await f.reader.getReconnectTranscript('private-session', 3);
+  expect(result.messages).toEqual([]);
+  expect(result.current?.blocks[0].content).toBe('private-message-content');
   expect(f.getSessionDirs).not.toHaveBeenCalled();
   expect(f.getLegacyMessages).not.toHaveBeenCalled();
 });
@@ -146,7 +145,8 @@ it('separates row decoding/read from projection and records counts without trans
 it('preserves the original read error without placing its message in telemetry', async () => {
   const f = fixture();
   const failure = Error('secret-database-detail');
-  f.store.getSessionEvents.mockImplementation(() => {
+  f.store.getSessionEventCursor.mockReturnValue(1);
+  f.store.getSessionEventsInRange.mockImplementation(() => {
     throw failure;
   });
   await expect(f.reader.getMessages('private-session')).rejects.toBe(failure);
@@ -182,17 +182,89 @@ it('preserves a newer workspace while legacy metadata lookup awaits and retains 
   complete({ cwd: '/older/workspace' });
   const result = await pending;
   expect(f.store.upsertSession).not.toHaveBeenCalled();
-  expect(f.store.getSessionEvents).toHaveBeenCalledTimes(1);
+  expect(f.store.getSessionEventsInRange).toHaveBeenCalledTimes(1);
   expect(result.cursor).toBe(5);
 });
 
 it('never searches mutable legacy history for an empty cursor-bounded request', async () => {
   const f = fixture();
   expect(await f.reader.getMessages('private-session', 5)).toEqual([]);
-  expect(f.store.getSessionEventsThroughCursor).toHaveBeenCalledExactlyOnceWith(
-    'private-session',
-    5,
-  );
   expect(f.getSessionDirs).not.toHaveBeenCalled();
   expect(f.getLegacyMessages).not.toHaveBeenCalled();
+});
+
+type Row = readonly [string, Record<string, unknown>];
+function stored(rows: readonly Row[], firstSeq: number): StoredEvent[] {
+  return rows.map(([type, payload], index) => ({
+    type,
+    payload,
+    seq: firstSeq + index,
+    sessionId: 'private-session',
+    createdAt: firstSeq + index,
+  })) as StoredEvent[];
+}
+function turn(id: string): Row[] {
+  return [
+    ['user_message', { messageId: `u${id}`, text: `q${id}` }],
+    ['message_start', { messageId: `a${id}` }],
+    ['block_start', { messageId: `a${id}`, blockId: 'b', blockType: 'text' }],
+    ['block_delta', { messageId: `a${id}`, blockId: 'b', delta: `r${id}` }],
+    ['block_end', { messageId: `a${id}`, blockId: 'b' }],
+    ['message_end', { messageId: `a${id}` }],
+  ];
+}
+
+it('reuses one projection for an unchanged prefix and reads only new rows after an append', async () => {
+  const events = history();
+  const f = fixture(events);
+  const first = await f.reader.getSessionTranscript('private-session');
+  const second = await f.reader.getSessionTranscript('private-session');
+  expect(second.messages).toBe(first.messages);
+  expect(f.store.getSessionEventsInRange).toHaveBeenCalledTimes(1);
+  const cached = exporter
+    .getFinishedSpans()
+    .filter((span) => span.name === 'transcript.projection')
+    .map((span) => span.attributes['transcript.projection_cached']);
+  expect(cached).toEqual([false, true]);
+
+  events.push(...stored(turn('2'), 6));
+  const third = await f.reader.getSessionTranscript('private-session');
+  expect(third.cursor).toBe(11);
+  expect(third.messages.map((m) => m.messageId)).toEqual(['m', 'u2', 'a2']);
+  expect(f.store.getSessionEventsInRange).toHaveBeenLastCalledWith('private-session', 5, 11, 4000);
+});
+
+it('reprojects an unchanged prefix when the canonical initial command changes', async () => {
+  const f = fixture(history());
+  const first = await f.reader.getSessionTranscript('private-session');
+  f.store.getInitialCommand.mockReturnValue({ text: 'first prompt' } as never);
+  const second = await f.reader.getSessionTranscript('private-session');
+  expect(second.messages).not.toBe(first.messages);
+  expect(second.messages[0]).toMatchObject({ role: 'user' });
+});
+
+it('pages newest-first with a stable boundary that survives new turns', async () => {
+  const events = stored(['0', '1', '2', '3'].flatMap(turn), 1);
+  const f = fixture(events);
+  const tail = await f.reader.getSessionTranscript('private-session', { limit: 3 });
+  expect(tail.messages.map((m) => m.messageId)).toEqual(['a2', 'u3', 'a3']);
+  expect(tail.cursor).toBe(24);
+  const before = (tail as { olderBefore?: number }).olderBefore;
+  // A turn arriving between page reads must not shift the older page.
+  events.push(...stored(turn('4'), 25));
+  const older = await f.reader.getSessionTranscript('private-session', { limit: 3, before });
+  expect(older.messages.map((m) => m.messageId)).toEqual(['u1', 'a1', 'u2']);
+  const oldest = await f.reader.getSessionTranscript('private-session', {
+    limit: 3,
+    before: (older as { olderBefore?: number }).olderBefore,
+  });
+  expect(oldest.messages.map((m) => m.messageId)).toEqual(['u0', 'a0']);
+  expect(oldest).not.toHaveProperty('olderBefore');
+});
+
+it('pages a reconnect prefix through its own cursor only', async () => {
+  const f = fixture(stored(['0', '1', '2'].flatMap(turn), 1));
+  const page = await f.reader.getReconnectTranscript('private-session', 12, { limit: 2 });
+  expect(page.messages.map((m) => m.messageId)).toEqual(['u1', 'a1']);
+  expect((page as { olderBefore?: number }).olderBefore).toBe(7);
 });

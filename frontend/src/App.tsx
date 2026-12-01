@@ -35,6 +35,7 @@ import { ProtectedRoute } from './components/ProtectedRoute';
 import { AttentionFeed } from './components/AttentionFeed';
 import { WorkspacePageHeading } from './components/WorkspacePageHeading';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AppNavigationBridge } from './components/AppNavigationBridge';
 import { MobileShell } from './components/MobileShell';
 import { DesktopShell } from './components/DesktopShell';
 import { useIsDesktop } from './hooks/useMediaQuery';
@@ -103,6 +104,7 @@ export function App() {
     <ErrorBoundary>
       <div onClickCapture={dismissKeyboard}>
         <BrowserRouter>
+          <AppNavigationBridge />
           <NotificationProvider>
             <MobileShell>
               <SuspenseRoutes>

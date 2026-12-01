@@ -47,6 +47,7 @@ vi.mock('../chat.js', () => ({
   },
   registry: { findBySessionId: () => f.live },
   canResumeOwnedLocalCodexDriver: f.resume,
+  retryPendingOwnedSdkSettlement: () => false,
 }));
 vi.mock('../ordinary-openshell-codex-entry.js', () => ({
   canResumeOwnedOpenShellCodexDriver: f.openshellResume,

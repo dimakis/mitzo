@@ -307,14 +307,119 @@ it.each(['binary', 'policy', 'stack', 'namespace', 'image'])(
     if (kind === 'stack')
       writeFileSync(f.stack, JSON.stringify({ policy: { sha256: 'b'.repeat(64) } }));
     if (kind === 'namespace') source += 'OPENSHELL_WORKSPACE="another-namespace"\n';
-    // A rebuilt image is a new runtime binary: it needs a fresh operator
-    // declaration, never a deployment-time renewal.
+    // A rebuilt image is adopted only through the candidate's accepted stack
+    // lock (see the adoption tests below); an image selected without one fails.
     if (kind === 'image') source += 'MITZO_OPENSHELL_IMAGE="rebuilt-image"\n';
     writeFileSync(join(f.candidate, '.env'), source, { mode: 0o600 });
     expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
     expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
   },
 );
+/** Simulates create-release.sh selecting a rebuilt image from the candidate's
+ * accepted stack lock while the prior release keeps the old image. */
+function adoptImage(
+  f: ReturnType<typeof fixture>,
+  options: {
+    codexVersion?: string;
+    image?: string;
+    lockImage?: string;
+    commit?: boolean;
+    dirtyAfterCommit?: boolean;
+    outsideCandidate?: boolean;
+    /** Extra top-level lock fields, outside what image staging rewrites. */
+    lockExtra?: Record<string, unknown>;
+    runtimeExtra?: Record<string, unknown>;
+  } = {},
+) {
+  const lockPath = join(f.candidate, 'infra/openshell/production-stack.lock.json');
+  mkdirSync(join(f.candidate, 'infra/openshell'), { recursive: true });
+  const lock = {
+    ...options.lockExtra,
+    policy: { sha256: createHash('sha256').update(readFileSync(f.policy)).digest('hex') },
+    runtime: {
+      ...options.runtimeExtra,
+      image: options.lockImage ?? 'rebuilt-image',
+      ...('codexVersion' in options
+        ? options.codexVersion === undefined
+          ? {}
+          : { codexVersion: options.codexVersion }
+        : { codexVersion: SUPPORTED_CODEX_CLI_VERSION }),
+    },
+  };
+  writeFileSync(lockPath, JSON.stringify(lock));
+  if (options.commit !== false) {
+    f.git('add', '.');
+    f.git(
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.test',
+      'commit',
+      '--quiet',
+      '-m',
+      'accepted rebuilt runtime lock',
+    );
+    f.git('update-ref', 'refs/remotes/origin/main', f.git('rev-parse', 'HEAD'));
+  }
+  if (options.dirtyAfterCommit)
+    writeFileSync(lockPath, JSON.stringify({ ...lock, runtime: { ...lock.runtime, extra: 1 } }));
+  let manifest = lockPath;
+  if (options.outsideCandidate) {
+    manifest = join(f.previous, 'copied-lock.json');
+    writeFileSync(manifest, readFileSync(lockPath));
+  }
+  const source =
+    f.source +
+    `MITZO_OPENSHELL_IMAGE=${JSON.stringify(options.image ?? 'rebuilt-image')}\n` +
+    `MITZO_OPENSHELL_STACK_MANIFEST=${JSON.stringify(manifest)}\n`;
+  writeFileSync(join(f.candidate, '.env'), source, { mode: 0o600 });
+  return source;
+}
+it('adopts a rebuilt image pinned by the accepted stack lock and keeps the target identity', () => {
+  const f = fixture();
+  const original = ordinaryOpenShellCodexTarget({
+    ...f.declaration,
+    config: shell.openShellRuntimeConfig(f.env)!,
+  });
+  // Fields image staging rewrites may change together with the image.
+  const source = adoptImage(f, {
+    runtimeExtra: {
+      digest: `sha256:${'c'.repeat(64)}`,
+      mitzoSourceCommit: 'd'.repeat(40),
+      knowledgeRecipeSha256: 'e'.repeat(64),
+    },
+  });
+  const result = prepareRuntimeDeclarations(f.candidate, source, runtime);
+  expect(result).toEqual({ changed: true, targets: [original] });
+  const renewed = parse(readPrivateEnvironment(join(f.candidate, '.env')));
+  const config = shell.openShellRuntimeConfig(renewed)!;
+  expect(config.image).toBe('rebuilt-image');
+  expect(
+    JSON.parse(readFileSync(renewed.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+  ).toEqual({
+    ...f.declaration,
+    runtimeContractRevision: openshell.ordinaryOpenShellCodexContractRevision(config, f.cliSha256),
+  });
+  expect(checkRuntimeDeclarations(renewed, runtime)).toEqual([original]);
+  expect(
+    JSON.parse(readFileSync(f.env.MITZO_ORDINARY_OPENSHELL_CODEX_TARGET_FILE, 'utf8')),
+  ).toEqual(f.declaration);
+});
+it.each([
+  ['an undeclared image Codex version', { codexVersion: undefined }],
+  ['an image Codex version other than the pin', { codexVersion: '0.160.0' }],
+  ['an image the lock does not pin', { lockImage: 'other-image' }],
+  ['an unaccepted lock', { commit: false }],
+  ['a lock edited after acceptance', { dirtyAfterCommit: true }],
+  ['a lock outside the candidate checkout', { outsideCandidate: true }],
+  ['a lock that also changes the supervisor', { lockExtra: { supervisor: { image: 'other' } } }],
+  ['a lock that also changes the base image', { runtimeExtra: { baseImage: 'other-base' } }],
+] as const)('refuses image adoption from %s', (_, options) => {
+  const f = fixture();
+  const source = adoptImage(f, options);
+  expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
+  expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
+});
 it('does not let a still-current contract bypass namespace preservation on a new release', () => {
   const f = fixture(false, true);
   expect(openshell.loadOrdinaryOpenShellCodexTarget(f.env)?.target.targetId).toBe('original-shell');
