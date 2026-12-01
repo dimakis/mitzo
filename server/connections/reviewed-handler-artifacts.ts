@@ -1724,7 +1724,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/execution-ledger.ts':
     '3ae11ccb85fb7c03f137bab9be3750e3e2ce12762948ec205f650aa0a89df637',
   '../../packages/protocol/src/index.ts':
-    'e391f5226a6a045b6f3057ced2380ae7c50cd2197289a6d7baccd9c1a395c9b5',
+    '782e5ea99e053ce6e01b8e383b62a0590e96b03583ac75949edb9fbbf18c901f',
   '../../packages/protocol/src/local-codex-first-command.ts':
     'dce160cff162ec58adac0e98208b93b8f332bc822654914ddf85220084405b4e',
   '../../packages/protocol/src/local-vertex-command.ts':
@@ -3217,7 +3217,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/notification-center.test.ts':
     'ff5627352ea837237c19ae7a37779b8c60be1b887da6f64871ecd29ba7585b15',
   '../__tests__/notification-routes.test.ts':
-    '86c3b14bde7e3346287e14117042575fe84f9c509ca6c88c6453973c39d0a025',
+    'ec7fa44788ee23f5caab86c9e1037134e53925bac100dd43998cbfeeed29900c',
   '../__tests__/openai-account-enrollment.test.ts':
     'beb3e0d26c973f84bd69e1bb03d0d831bf5a1e34b2a6ceef739b3cb9bc0a9f1a',
   '../__tests__/openshell-chat-continuity.test.ts':

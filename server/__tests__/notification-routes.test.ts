@@ -14,7 +14,7 @@ import { UnifiedInbox } from '../unified-inbox.js';
 import { notificationRouter } from '../notification-routes.js';
 import { INTERNAL_TOKEN } from '../internal-token.js';
 import { registerPending, removePending } from '../permissions.js';
-import { needsYouRespondRequest } from '../../frontend/src/lib/needs-you-respond.js';
+import { interactiveRespondRequest } from '@mitzo/protocol';
 
 async function setup(path = ':memory:') {
   const store = new NotificationStore(path);
@@ -647,7 +647,7 @@ describe('Today Needs you in-place decisions', () => {
         sessionId: 's1',
       });
       try {
-        const { path, body } = needsYouRespondRequest(`permission:${permId}`, 's1', decision);
+        const { path, body } = interactiveRespondRequest(`permission:${permId}`, 's1', decision);
         const settled = await request(s.app)
           .post(path)
           .set('Authorization', `Bearer ${s.token}`)
@@ -681,7 +681,7 @@ describe('Today Needs you in-place decisions', () => {
       sessionId: 's1',
     });
     try {
-      const { path, body } = needsYouRespondRequest(`permission:${permId}`, 's1', 'once');
+      const { path, body } = interactiveRespondRequest(`permission:${permId}`, 's1', 'once');
       expect(Object.keys(body).sort()).toEqual(['decision', 'sessionId']);
       const refused = await request(s.app)
         .post(path)

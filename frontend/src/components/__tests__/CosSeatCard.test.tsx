@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import type { MitzoNotification, NeedsYouItem } from '@mitzo/protocol';
 import { CosSeatCard } from '../CosSeatCard';
-import { needsYouRespondRequest } from '../../lib/needs-you-respond';
+import { interactiveRespondRequest } from '@mitzo/protocol';
 import {
   approvalFixture,
   seatItemFixture,
@@ -205,7 +205,7 @@ describe('CosSeatCard Needs you', () => {
     });
     // The same request the real route test (server notification-routes) settles.
     const call = api.calls.find((c) => c.url.endsWith('/respond'))!;
-    const expected = needsYouRespondRequest('permission:p1', 's1', 'once');
+    const expected = interactiveRespondRequest('permission:p1', 's1', 'once');
     expect(call.url).toBe(expected.path);
     expect(JSON.parse(String(call.init?.body))).toEqual(expected.body);
     expect(expected.body).toEqual({ sessionId: 's1', decision: 'once' });

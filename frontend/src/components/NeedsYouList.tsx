@@ -5,7 +5,7 @@ import { UiIcon } from './UiIcon';
 import { useNotifications } from './NotificationProvider';
 import { RequestDetail } from '../pages/NotificationsView';
 import { apiFetch } from '../lib/api-fetch';
-import { needsYouRespondRequest } from '../lib/needs-you-respond';
+import { interactiveRespondRequest } from '@mitzo/protocol';
 import {
   NEEDS_YOU_URGENT_MS,
   entryFromNotification,
@@ -170,7 +170,7 @@ export const NeedsYouList = forwardRef<
     if (busy || !entry.respond) return;
     const { id } = entry;
     const { sessionId } = entry.respond;
-    const request = needsYouRespondRequest(id, sessionId, decision);
+    const request = interactiveRespondRequest(id, sessionId, decision);
     setBusy(id);
     setNotice('');
     setErrors(({ [id]: _cleared, ...rest }) => rest);

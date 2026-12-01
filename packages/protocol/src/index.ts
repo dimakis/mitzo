@@ -269,12 +269,14 @@ export {
   NotificationFilter,
   NotificationPreferences,
   InboxQuery,
+  interactiveRespondRequest,
 } from './notifications.js';
 export type {
   MitzoNotification,
   NotificationResolution,
   NotificationFeed,
   InboxFeed,
+  InteractiveRespondDecision,
 } from './notifications.js';
 
 export type { BackupRunStatus, BackupRun, BackupOverview } from './backup.js';
