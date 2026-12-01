@@ -51,6 +51,7 @@ export const {
   setRevocationStore: setAuthRevocationStore,
   hasPersistentRevocationAuthority,
   isAuthenticatedOperatorSessionId,
+  authenticatedOperatorSession,
 } = interactive;
 const { isSessionRevoked } = interactive;
 export type { AuthSession } from './interactive-auth-core.js';

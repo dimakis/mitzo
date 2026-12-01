@@ -77,9 +77,23 @@ export function createApplicationPrMonitor(options: {
   auth: ControllerOptions['auth'];
   read: ControllerOptions['read'];
   eligibleAuthors: ControllerOptions['eligibleAuthors'];
+  /** Current authenticated operator login by ID (agent-publish auto-start). */
+  operatorSession?(id: string): ReturnType<NonNullable<ControllerOptions['ownerLogin']>>;
 }) {
   return createPrMonitorController({
     ...options,
+    // The chat's own operator login: the live ordinary runtime owner, else the
+    // login that owns the local session. Never a new identity.
+    ownerLogin: (conversationId) => {
+      const session = options.registry.findBySessionId(conversationId)?.session;
+      const id = session?.ordinaryRuntimeOwner?.authSessionId ?? session?.ownedLocalAuthSessionId;
+      return id ? options.operatorSession?.(id) : undefined;
+    },
+    connectionIds: () =>
+      options
+        .connections()
+        ?.store.list('operator')
+        .map((c) => c.id) ?? [],
     execution: (id) =>
       readPrMonitorExecution(options.eventStore, options.registry, options.accounts(), id),
     connection: (id) => {

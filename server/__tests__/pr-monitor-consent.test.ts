@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { EventStore } from '../../packages/protocol/src/event-store.js';
 import { createInteractiveAuth } from '../interactive-auth-core.js';
 import { PrMonitorConsent } from '../pr-monitor-consent.js';
@@ -127,6 +127,113 @@ it('issues only through current interactive provenance and retains exact read-on
     ),
   ).toThrow('interactive_authority_required');
   expect(f.store.prMonitor.read('ordinary:user', 'one', id).subscription.autoFix).toBeNull();
+});
+it('starts standing auto-Watch without reauth or expiry, bound to the owner login and live scope', async () => {
+  const f = await fixture();
+  const standing = (
+    requestId: string,
+    expectedRevision: number,
+    expectedAuthorityRevision: number,
+  ) =>
+    f.consent.startStanding(f.login, {
+      requestId,
+      conversationId: 'one',
+      subscriptionId: id,
+      expectedRevision,
+      expectedAuthorityRevision,
+      grantedBy: 'agent-publish',
+    });
+  const grant = standing('standing', 1, 0);
+  expect(grant).toMatchObject({
+    kind: 'pr-watch',
+    revision: 1,
+    expiresAt: null,
+    revokedAt: null,
+    scope: f.ports.connection(),
+    issuer: {
+      realm: 'standing',
+      subject: 'pr-owner-chat',
+      grantedBy: 'agent-publish',
+      authSessionId: f.login.id,
+      authExpiresAt: f.login.expiresAt,
+    },
+  });
+  // An identical retry returns the same authority.
+  expect(standing('standing', 1, 0)).toEqual(grant);
+  const watched = f.store.prMonitor.read('ordinary:user', 'one', id).subscription;
+  expect(watched).toMatchObject({
+    lifecycle: 'watching',
+    watch: { id: grant.id, expiresAt: null },
+  });
+  expect(() => f.consent.capture('one', id)()).not.toThrow();
+  // Observation continues after the owner login lapses (wakes are the delivery
+  // owner's concern); a lapsed login cannot start a new standing Watch.
+  f.store.revokeAuthSession(f.login);
+  expect(() => f.consent.capture('one', id)()).not.toThrow();
+  expect(() =>
+    f.consent.startStanding(f.login, {
+      requestId: 'after-logout',
+      conversationId: 'one',
+      subscriptionId: id,
+      expectedRevision: watched.revision,
+      expectedAuthorityRevision: grant.revision,
+      grantedBy: 'operator',
+    }),
+  ).toThrow('owner_login_unavailable');
+});
+it('resolves the agent-publish owner login only while it is current and unrevoked', async () => {
+  const f = await fixture();
+  expect(f.auth.authenticatedOperatorSession(f.login.id)).toEqual({
+    id: f.login.id,
+    expiresAt: f.login.expiresAt,
+  });
+  expect(f.auth.authenticatedOperatorSession('unknown-login')).toBeUndefined();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(f.login.expiresAt + 1);
+  expect(f.auth.authenticatedOperatorSession(f.login.id)).toBeUndefined();
+  clock.mockReturnValue(now);
+  f.store.revokeAuthSession(f.login);
+  expect(f.auth.authenticatedOperatorSession(f.login.id)).toBeUndefined();
+  clock.mockRestore();
+});
+it('stops standing Watch in one step and resumes it with bumped revisions', async () => {
+  const f = await fixture();
+  const grant = f.consent.startStanding(f.login, {
+    requestId: 'standing',
+    conversationId: 'one',
+    subscriptionId: id,
+    expectedRevision: 1,
+    expectedAuthorityRevision: 0,
+    grantedBy: 'operator',
+  });
+  const watching = f.store.prMonitor.read('ordinary:user', 'one', id).subscription;
+  const stopped = f.consent.revoke(f.login, {
+    requestId: 'stop',
+    conversationId: 'one',
+    subscriptionId: id,
+    expectedRevision: watching.revision,
+    expectedAuthorityRevision: grant.revision,
+  });
+  expect(stopped).toMatchObject({ revision: grant.revision + 1, expiresAt: null });
+  expect(stopped.revokedAt).not.toBeNull();
+  const paused = f.store.prMonitor.read('ordinary:user', 'one', id).subscription;
+  expect(paused).toMatchObject({
+    lifecycle: 'paused',
+    watch: { id: grant.id, revision: grant.revision + 1 },
+  });
+  expect(() => f.consent.capture('one', id)).toThrow('authority_unavailable');
+  const resumed = f.consent.startStanding(f.login, {
+    requestId: 'resume',
+    conversationId: 'one',
+    subscriptionId: id,
+    expectedRevision: paused.revision,
+    expectedAuthorityRevision: stopped.revision,
+    grantedBy: 'operator',
+  });
+  expect(resumed).toMatchObject({ id: grant.id, revision: grant.revision + 2, revokedAt: null });
+  expect(f.store.prMonitor.read('ordinary:user', 'one', id).subscription.lifecycle).toBe(
+    'watching',
+  );
 });
 it('reconciles retained consent without live Maps but blocks durable offline logout and missing revocation owner', async () => {
   const f = await fixture();
