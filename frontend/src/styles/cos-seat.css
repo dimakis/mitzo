@@ -71,7 +71,8 @@
   gap: var(--space-2);
   margin-top: var(--space-3);
 }
-.cos-seat-count {
+/* Card-scoped so `.workspace-page a` (accent link text) cannot recolor the tiles. */
+.cos-seat-card .cos-seat-count {
   display: flex;
   flex-direction: column;
   justify-content: center;
@@ -86,19 +87,19 @@
   text-decoration: none;
   font: inherit;
 }
-span.cos-seat-count {
+.cos-seat-card span.cos-seat-count {
   color: var(--color-muted);
 }
 .cos-seat-count b {
   font-size: var(--text-lg);
   font-variant-numeric: tabular-nums;
 }
+/* Labels wrap at narrow phone widths rather than truncating ("Merge queue"). */
 .cos-seat-count small {
-  overflow: hidden;
   color: var(--color-muted);
   font-size: var(--text-xs);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
 }
 .cos-seat-count:focus-visible,
 .cos-seat-row-select:focus-visible,
@@ -114,7 +115,8 @@ span.cos-seat-count {
   gap: var(--space-2);
   margin-top: var(--space-3);
 }
-.cos-seat-primary {
+/* Card-scoped: `.workspace-page a` otherwise paints accent text on the accent fill. */
+.cos-seat-card .cos-seat-primary {
   display: inline-flex;
   align-items: center;
   justify-content: center;

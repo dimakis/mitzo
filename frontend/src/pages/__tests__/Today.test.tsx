@@ -112,6 +112,14 @@ describe('Today', () => {
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
+  it('treats a malformed briefing reply as no briefing instead of an invalid date', async () => {
+    data.fetchBriefing = async () => ({});
+    show();
+    await act(async () => {});
+    expect(screen.queryByText(/Invalid Date/)).toBeNull();
+    expect(screen.getByText('No saved briefing for today yet.')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Read briefing' })).toBeNull();
+  });
   it('opens the saved dated reader and named minion without regenerating', async () => {
     data.briefing = {
       path: '/workspace/briefings/morning.md',

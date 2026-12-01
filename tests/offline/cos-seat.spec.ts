@@ -212,6 +212,8 @@ async function serve(page: Page, scenario: Scenario) {
           },
         });
       }
+      // No saved briefing today (the server's real "none" reply).
+      if (path === '/api/briefings/latest') return route.fulfill({ json: null });
       return route.fulfill({ json: {} });
     }
     const root = resolve('frontend/dist');
@@ -231,6 +233,18 @@ async function serve(page: Page, scenario: Scenario) {
     }
   });
   return responses;
+}
+
+/** The tile labels wrap rather than clip ("Merge queue" at phone width). */
+async function countLabelsFit(page: Page) {
+  const clipped = await page
+    .locator('.cos-seat-count small')
+    .evaluateAll((labels) =>
+      labels
+        .filter((label) => label.scrollWidth > label.clientWidth + 1)
+        .map((label) => label.textContent),
+    );
+  expect(clipped).toEqual([]);
 }
 
 async function noHorizontalOverflow(page: Page) {
@@ -262,10 +276,17 @@ test('Today seat card gathers every waiting request with age, expiry and a one-t
     'href',
     '/chat/seat-term-3?ledgers=merge_queue',
   );
-  await expect(card.getByRole('link', { name: 'Open seat' })).toHaveAttribute(
-    'href',
-    '/chat/seat-term-3',
-  );
+  const openSeat = card.getByRole('link', { name: 'Open seat', exact: true });
+  await expect(openSeat).toHaveAttribute('href', '/chat/seat-term-3');
+  // The primary label must be legible: page link color must not match its fill.
+  await expect(openSeat).toHaveText('Open seat');
+  const { color, background } = await openSeat.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return { color: style.color, background: style.backgroundColor };
+  });
+  expect(color).not.toBe(background);
+  await countLabelsFit(page);
+  await expect(page.getByText(/Invalid Date/)).toHaveCount(0);
   const rows = card.getByRole('listitem');
   await expect(rows).toHaveCount(3);
   // Soonest deadline first, urgent when under two minutes.
@@ -321,6 +342,8 @@ test('Today seat card stays honest when the seat store and request feed are unav
   await expect(card.getByRole('img', { name: 'Needs you: unavailable' })).toBeVisible();
   await expect(card.getByText(/couldn’t load requests from your chats/)).toBeVisible();
   await expect(card.getByRole('link', { name: 'Open seat' })).toHaveCount(0);
+  // 320px: "Merge queue" wraps inside its tile instead of truncating.
+  await countLabelsFit(page);
   await noHorizontalOverflow(page);
   await page.screenshot({ path: testInfo.outputPath('cos-seat-unavailable.png'), fullPage: true });
 });

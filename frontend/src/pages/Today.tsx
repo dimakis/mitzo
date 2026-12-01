@@ -52,8 +52,13 @@ export function Today() {
       apiFetch(`/api/briefings/latest?date=${today}`)
         .then((response) => (response.ok ? response.json() : null))
         .then((result: Briefing | null) => {
+          // Only a dated briefing counts; a malformed reply must not print "Invalid Date".
+          const valid =
+            !!result &&
+            typeof result.path === 'string' &&
+            Number.isFinite(Date.parse(result.generatedAt));
           if (!cancelled && request === briefingRequest.current)
-            setBriefing({ date: today, result });
+            setBriefing({ date: today, result: valid ? result : null });
         })
         .catch(() => {
           if (!cancelled && request === briefingRequest.current)

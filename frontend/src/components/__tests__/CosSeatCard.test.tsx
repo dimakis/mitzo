@@ -110,9 +110,11 @@ describe('CosSeatCard seat state', () => {
     expect(within(card).getByRole('link', { name: 'Open Incidents: 1' }).getAttribute('href')).toBe(
       '/chat/chat%2F16a7bade?ledgers=incidents',
     );
-    expect(within(card).getByRole('link', { name: 'Open seat' }).getAttribute('href')).toBe(
-      '/chat/chat%2F16a7bade',
-    );
+    // The primary action carries a visible text label and the matching accessible name.
+    const openSeat = within(card).getByRole('link', { name: 'Open seat' });
+    expect(openSeat.textContent).toBe('Open seat');
+    expect(openSeat.className).toBe('cos-seat-primary');
+    expect(openSeat.getAttribute('href')).toBe('/chat/chat%2F16a7bade');
     expect(within(card).getByRole('link', { name: 'Ledgers' }).getAttribute('href')).toBe(
       '/chat/chat%2F16a7bade?ledgers=needs_you',
     );
