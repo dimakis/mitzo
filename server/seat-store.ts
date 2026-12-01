@@ -21,6 +21,7 @@ export type SeatErrorCode =
   | 'seat_ambiguous'
   | 'seat_membership_missing'
   | 'seat_term_conflict'
+  | 'seat_term_request_conflict'
   | 'ledger_reader_unauthorized'
   | 'ledger_writer_unauthorized'
   | 'ledger_derived'
@@ -130,8 +131,9 @@ export class SeatStore {
       CREATE TABLE IF NOT EXISTS seat_terms (
         seat_id TEXT NOT NULL REFERENCES seats(id), term INTEGER NOT NULL,
         chat_id TEXT NOT NULL, started_at INTEGER NOT NULL, ended_at INTEGER,
-        reason TEXT NOT NULL, ledger_revisions TEXT, snapshot TEXT,
-        PRIMARY KEY (seat_id, term)
+        reason TEXT NOT NULL, ledger_revisions TEXT, snapshot TEXT, request_id TEXT,
+        PRIMARY KEY (seat_id, term),
+        UNIQUE (seat_id, request_id)
       );
       CREATE INDEX IF NOT EXISTS seat_terms_chat ON seat_terms(chat_id);
       CREATE TABLE IF NOT EXISTS seat_ledger_writes (
@@ -213,23 +215,52 @@ export class SeatStore {
   }
 
   /**
+   * The term a start request created, with the term it replaced. Used to replay
+   * an exact retry; a different chat under the same requestId is refused.
+   */
+  termRequest(
+    seatId: string,
+    requestId: string,
+    chatId: string,
+  ): { term: SeatTerm; previous: SeatTerm | null } | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM seat_terms WHERE seat_id=? AND request_id=?')
+      .get(seatId, requestId) as TermRow | undefined;
+    if (!row) return undefined;
+    if (row.chat_id !== chatId)
+      throw new SeatError(
+        'seat_term_request_conflict',
+        'requestId was already used to start a different term',
+        { seat: seatId, requestId },
+      );
+    const previous = this.db
+      .prepare('SELECT * FROM seat_terms WHERE seat_id=? AND term=?')
+      .get(seatId, row.term - 1) as TermRow | undefined;
+    return { term: term(row), previous: previous ? term(previous) : null };
+  }
+
+  /**
    * Start a new term. `expectedTerm` is the term the caller believes is current
    * (0 for none); a mismatch is rejected so two rotations cannot both win. The
    * ending term records the ledger revisions it handed over and, when given,
    * the snapshot receipt. `expectedRevisions` (from the snapshot) must still be
    * current, otherwise the snapshot would not describe the handed-over state.
+   * `requestId` makes the start idempotent: an exact retry returns the same term.
    */
   startTerm(input: {
     seatId: string;
     chatId: string;
     reason: string;
     expectedTerm: number;
+    requestId: string;
     expectedRevisions?: LedgerRevisions;
     snapshot?: SeatSnapshotReceipt;
   }): SeatTerm {
     return this.db
       .transaction(() => {
         const seat = this.seat(input.seatId);
+        const replay = this.termRequest(seat.id, input.requestId, input.chatId);
+        if (replay) return replay.term;
         const current = seat.currentTerm?.term ?? 0;
         if (current !== input.expectedTerm)
           throw new SeatError('seat_term_conflict', 'The seat term changed; reread the seat', {
@@ -261,9 +292,16 @@ export class SeatStore {
             );
         this.db
           .prepare(
-            'INSERT INTO seat_terms (seat_id, term, chat_id, started_at, reason) VALUES (?,?,?,?,?)',
+            'INSERT INTO seat_terms (seat_id, term, chat_id, started_at, reason, request_id) VALUES (?,?,?,?,?,?)',
           )
-          .run(seat.id, current + 1, input.chatId, at, input.reason.trim().slice(0, 500));
+          .run(
+            seat.id,
+            current + 1,
+            input.chatId,
+            at,
+            input.reason.trim().slice(0, 500),
+            input.requestId,
+          );
         return this.seat(seat.id).currentTerm!;
       })
       .immediate();
@@ -421,6 +459,13 @@ export class SeatStore {
           index,
           path: parsed.error.issues[0]?.path.join('.') ?? '',
           issue: parsed.error.issues[0]?.message ?? 'invalid',
+        });
+      // One worker identity: membership, own-report checks and Needs you all read it.
+      if (ledger === 'workers' && (parsed.data as { chatId: string }).chatId !== entry.key)
+        throw new SeatError('ledger_entry_invalid', 'A workers row key must equal its chatId', {
+          ledger,
+          index,
+          path: 'chatId',
         });
       return { key: entry.key, op, data: parsed.data as unknown };
     });

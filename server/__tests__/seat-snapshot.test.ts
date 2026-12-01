@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { NeedsYouView } from '@mitzo/protocol';
 import { SeatError, SeatStore } from '../seat-store.js';
 import {
   handoverSeat,
@@ -32,7 +33,13 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'seat-snapshot-'));
   seats = new SeatStore(join(dir, 'seats.db'));
   seats.createSeat({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' });
-  seats.startTerm({ seatId: 'cos', chatId: 'term-1', reason: 'first', expectedTerm: 0 });
+  seats.startTerm({
+    seatId: 'cos',
+    chatId: 'term-1',
+    reason: 'first',
+    expectedTerm: 0,
+    requestId: crypto.randomUUID(),
+  });
   seats.append({
     seatId: 'cos',
     ledger: 'merge_queue',
@@ -84,6 +91,85 @@ it('saves every ledger at its revision as one Telos artifact on the seat item', 
     key: 'dimakis/mitzo#1496',
     data: { ci: 'green' },
   });
+});
+
+it('keeps only Needs you counts in the retained artifact, never request content', () => {
+  const needsYou: NeedsYouView = {
+    ledger: 'needs_you',
+    seat: 'cos',
+    scope: 'all',
+    generatedAt: 1,
+    count: 2,
+    items: [
+      {
+        id: 'permission:secret',
+        kind: 'approval',
+        title: 'Allow Bash?',
+        detail: 'curl -H "token: SECRET-INPUT" https://example.invalid',
+        relation: 'unlinked',
+        chat: { id: 'other-chat', title: 'Private chat title', href: '/chat/other-chat' },
+        createdAt: 0,
+        ageMs: 1,
+        expiresAt: null,
+        expiresInMs: null,
+        respond: null,
+        inboxHref: null,
+      },
+      {
+        id: 'inbox:proposal.md',
+        kind: 'inbox',
+        title: 'Private proposal',
+        detail: 'Private preview',
+        relation: 'unlinked',
+        chat: null,
+        createdAt: 0,
+        ageMs: 1,
+        expiresAt: null,
+        expiresInMs: null,
+        respond: null,
+        inboxHref: '/inbox?item=proposal.md',
+      },
+    ],
+  };
+  snapshotSeat({
+    seats,
+    seatId: 'cos',
+    sink,
+    sessionId: 'term-1',
+    requestId: '12121212-1212-4212-8212-121212121212',
+    reason: 'manual',
+    needsYou,
+  });
+  const markdown = saved[0].bytes.toString('utf8');
+  for (const secret of ['SECRET-INPUT', 'Private', 'other-chat', 'permission:secret', 'Allow Bash'])
+    expect(markdown).not.toContain(secret);
+  const state = JSON.parse(markdown.split('```json\n')[1].split('\n```')[0]);
+  expect(state.needsYou).toEqual({
+    scope: 'all',
+    count: 2,
+    byKind: { approval: 1, question: 0, inbox: 1 },
+    byRelation: { seat: 0, worker: 0, unlinked: 2 },
+  });
+});
+
+it('refuses a stale term before writing any snapshot, and replays an exact retry', () => {
+  const handover = (expectedTerm: number, requestId: string) =>
+    handoverSeat({
+      seats,
+      seatId: 'cos',
+      sink,
+      newChatId: 'term-2',
+      expectedTerm,
+      reason: 'rotate',
+      requestId,
+    });
+  expect(() => handover(0, '13131313-1313-4313-8313-131313131313')).toThrow(SeatError);
+  expect(saved).toHaveLength(0);
+  const first = handover(1, '14141414-1414-4414-8414-141414141414');
+  expect(first).toMatchObject({ replayed: false, term: { term: 2 }, snapshot: { revision: 1 } });
+  const retry = handover(1, '14141414-1414-4414-8414-141414141414');
+  expect(retry).toEqual({ ...first, replayed: true });
+  expect(saved).toHaveLength(1);
 });
 
 it('reports a failed save and keeps the old term as holder during handover', () => {

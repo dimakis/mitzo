@@ -631,6 +631,54 @@ it('skips schema 1 entries on restore and retention removes them', async () => {
   assert.equal((await restoreDependencySet({ store: f.store, cwd: f.target })).status, 'miss');
   assert.deepEqual(await pruneDependencyStore({ store: f.store }), [entry.key]);
 });
+
+it('restores in a sandbox that refuses protected editor metadata inside packages', async () => {
+  const f = await fixture();
+  await mkdir(join(f.cwd, 'node_modules/pkg/.idea'), { recursive: true });
+  await writeFile(join(f.cwd, 'node_modules/pkg/.idea/vcs.xml'), 'editor');
+  await writeFile(join(f.cwd, 'node_modules/pkg/.gitmodules'), 'vcs');
+  await writeFile(join(f.cwd, 'node_modules/pkg/index.js'), 'module.exports = 1');
+  const entry = await f.publish();
+  const { cp } = await import('node:fs/promises');
+  // Like the Claude Code sandbox: everything else is cloned, protected paths are refused.
+  const refused = (path) => path.includes('/.idea/') || path.endsWith('/.gitmodules');
+  const sandboxClone = async (source, target) => {
+    await cp(source, target, {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: (path) => !refused(path),
+    });
+    throw Object.assign(new Error('clonefile failed: Operation not permitted'), { code: 1 });
+  };
+  const restored = await restoreDependencySet({
+    store: f.store,
+    cwd: f.target,
+    cloneTree: sandboxClone,
+  });
+  assert.equal(restored.status, 'hit');
+  assert.equal(restored.key, entry.key);
+  assert.equal(
+    await readFile(join(f.target, 'node_modules/pkg/index.js'), 'utf8'),
+    'module.exports = 1',
+  );
+
+  // Anything else missing stays an explicit failure, never a silent partial install.
+  const other = join(f.root, 'other');
+  await f.source(other);
+  const lossyClone = async (source, target) => {
+    await cp(source, target, {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: (path) => !path.endsWith('pkg/index.js'),
+    });
+    throw Object.assign(new Error('copy failed'), { code: 1 });
+  };
+  await assert.rejects(
+    restoreDependencySet({ store: f.store, cwd: other, cloneTree: lossyClone }),
+    /copy failed/,
+  );
+  await assert.rejects(readFile(join(other, 'node_modules/pkg/index.js')), { code: 'ENOENT' });
+});
 import process from 'node:process';
 import { performance } from 'node:perf_hooks';
 import { execFile } from 'node:child_process';

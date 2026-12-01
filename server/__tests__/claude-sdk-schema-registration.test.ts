@@ -29,6 +29,7 @@ import { googleReadFixture } from './fixtures/google-workspace-read.js';
 import { localEfficiencyToolDefinitions } from '../local-agent-efficiency.js';
 import { localRepositoryToolDefinitions } from '../session-local-repository-tools.js';
 import { localRepositoryPreparationDefinition } from '../local-repository-preparation-tool.js';
+import { repositoryCheckoutDefinition } from '../repository-checkout-tool.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -123,6 +124,7 @@ it.each([false, true])(
       ...localEfficiencyToolDefinitions.filter((tool) => tool.name === 'ReadToolOutput'),
       ...localRepositoryToolDefinitions,
       localRepositoryPreparationDefinition,
+      repositoryCheckoutDefinition,
       googleWorkspaceReadDefinition,
       ...telosSdkDefinitions,
       webAccessDefinition,

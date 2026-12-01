@@ -217,7 +217,9 @@ export const LedgerToolInput = z.strictObject({
     .union([SeatLedgerName, z.literal('all')])
     .optional()
     .describe('read: a ledger or all (default). append: a stored ledger (not needs_you).'),
-  scope: NeedsYouScope.optional().describe('read needs_you: all (default) or seat-linked chats.'),
+  scope: NeedsYouScope.optional().describe(
+    'Needs you (current term only): seat (default, seat-linked chats) or all chats.',
+  ),
   historyAfterRevision: z
     .number()
     .int()
@@ -246,7 +248,8 @@ export type LedgerReadRequest = {
   action: 'read';
   seatId?: string;
   ledger: SeatLedgerName | 'all';
-  scope: NeedsYouScope;
+  /** Omitted means the tool's default (seat-linked chats for agents). */
+  scope?: NeedsYouScope;
   historyAfterRevision?: number;
 };
 export type LedgerAppendRequest = {
@@ -274,7 +277,7 @@ export function parseLedgerToolInput(
         action: 'read',
         seatId: value.seatId,
         ledger: value.ledger ?? 'all',
-        scope: value.scope ?? 'all',
+        scope: value.scope,
         historyAfterRevision: value.historyAfterRevision,
       },
     };

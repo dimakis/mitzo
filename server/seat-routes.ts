@@ -39,6 +39,8 @@ export interface SeatRouteDeps {
   needsYou(seatId: string, scope: NeedsYouScope): NeedsYouView;
   /** Operator-only authority for every route (ledgers include approval content). */
   operatorAuth: RequestHandler;
+  /** The snapshot destination must exist before a seat can rely on it at handover. */
+  telosItemExists(itemId: string): boolean;
   changed?(seatId: string): void;
 }
 
@@ -98,6 +100,13 @@ export function seatRouter(deps: SeatRouteDeps) {
     const body = createBody.safeParse(req.body);
     if (!body.success) return res.status(400).json({ status: 'refused', code: 'seat_invalid' });
     try {
+      if (!deps.telosItemExists(body.data.telosItemId))
+        return res.status(400).json({
+          status: 'refused',
+          code: 'telos_item_not_found',
+          message: 'Handover snapshots need an existing Telos item',
+          telosItemId: body.data.telosItemId,
+        });
       res.status(201).json(deps.seats.createSeat(body.data));
     } catch (error) {
       fail(res, error, 'seat_create', body.data.id);
@@ -149,28 +158,18 @@ export function seatRouter(deps: SeatRouteDeps) {
     if (!body.success) return res.status(400).json({ status: 'refused', code: 'term_invalid' });
     try {
       const seat = deps.seats.seat(id);
-      const result = seat.currentTerm
-        ? handoverSeat({
-            seats: deps.seats,
-            seatId: id,
-            sink: deps.sink,
-            newChatId: body.data.chatId,
-            expectedTerm: body.data.expectedTerm,
-            reason: body.data.reason,
-            requestId: body.data.requestId,
-            needsYou: deps.needsYou(id, 'all'),
-          })
-        : {
-            term: deps.seats.startTerm({
-              seatId: id,
-              chatId: body.data.chatId,
-              reason: body.data.reason,
-              expectedTerm: body.data.expectedTerm,
-            }),
-            snapshot: null,
-          };
-      deps.changed?.(id);
-      res.status(201).json(result);
+      const result = handoverSeat({
+        seats: deps.seats,
+        seatId: id,
+        sink: deps.sink,
+        newChatId: body.data.chatId,
+        expectedTerm: body.data.expectedTerm,
+        reason: body.data.reason,
+        requestId: body.data.requestId,
+        ...(seat.currentTerm ? { needsYou: deps.needsYou(id, 'all') } : {}),
+      });
+      if (!result.replayed) deps.changed?.(id);
+      res.status(result.replayed ? 200 : 201).json(result);
     } catch (error) {
       fail(res, error, 'seat_term_start', id);
     }

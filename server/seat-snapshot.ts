@@ -1,5 +1,10 @@
-import { STORED_SEAT_LEDGERS, type NeedsYouView, type SeatSnapshotReceipt } from '@mitzo/protocol';
-import type { LedgerRevisions, SeatStore } from './seat-store.js';
+import {
+  STORED_SEAT_LEDGERS,
+  type NeedsYouView,
+  type SeatSnapshotReceipt,
+  type SeatTerm,
+} from '@mitzo/protocol';
+import { SeatError, type LedgerRevisions, type SeatStore } from './seat-store.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('seat-snapshot');
@@ -40,6 +45,16 @@ export function seatSnapshotFilename(seatId: string) {
   return `cos-seat-${seatId}-ledgers.md`;
 }
 
+function needsYouCounts(view: NeedsYouView) {
+  const byKind = { approval: 0, question: 0, inbox: 0 };
+  const byRelation = { seat: 0, worker: 0, unlinked: 0 };
+  for (const item of view.items) {
+    byKind[item.kind] += 1;
+    byRelation[item.relation] += 1;
+  }
+  return { scope: view.scope, count: view.count, byKind, byRelation };
+}
+
 /** Human-readable record with the complete structured state embedded as JSON. */
 export function renderSeatSnapshot(input: {
   seats: SeatStore;
@@ -63,14 +78,16 @@ export function renderSeatSnapshot(input: {
     `- Ledger revisions: ${STORED_SEAT_LEDGERS.map((name) => `${name} r${ledgerRevisions[name]}`).join(', ')}`,
     '',
   ];
-  if (input.needsYou) {
-    lines.push(`## Needs you (derived from Inbox, ${input.needsYou.count} pending)`, '');
-    for (const item of input.needsYou.items)
-      lines.push(
-        `- ${item.kind}: ${item.title}${item.chat ? ` (chat ${item.chat.title ?? item.chat.id})` : ''}`,
-      );
-    lines.push('');
-  }
+  // Needs you is a live Inbox view of other chats' requests. A retained artifact
+  // keeps only counts; titles, tool inputs and previews are never copied.
+  const needsYou = input.needsYou ? needsYouCounts(input.needsYou) : null;
+  if (needsYou)
+    lines.push(
+      `## Needs you (live Inbox view; counts only)`,
+      '',
+      `- ${needsYou.count} pending: ${needsYou.byKind.approval} approvals, ${needsYou.byKind.question} questions, ${needsYou.byKind.inbox} Inbox items`,
+      '',
+    );
   for (const name of STORED_SEAT_LEDGERS) {
     const view = ledgers[name];
     lines.push(
@@ -89,7 +106,7 @@ export function renderSeatSnapshot(input: {
     reason: input.reason,
     ledgerRevisions,
     ledgers,
-    needsYou: input.needsYou ?? null,
+    needsYou,
   };
   lines.push('## Structured state', '', '```json', JSON.stringify(state, null, 2), '```', '');
   return { markdown: lines.join('\n'), ledgerRevisions };
@@ -157,9 +174,14 @@ export function snapshotSeat(input: {
 }
 
 /**
- * Handover primitive for term rotation: snapshot first; the old term stays the
- * holder unless the snapshot is saved and the term commit succeeds against the
- * same ledger revisions.
+ * Start a term; with a current term this is a handover.
+ *
+ * 1. An exact retry (same requestId and chat) replays the original result
+ *    without another snapshot.
+ * 2. A stale `expectedTerm` is refused before any snapshot is written.
+ * 3. Snapshot first; the old term stays the holder unless the snapshot is
+ *    saved and the term commit succeeds against the same ledger revisions.
+ *    After `handover_ledgers_changed`, retry with a new requestId.
  */
 export function handoverSeat(input: {
   seats: SeatStore;
@@ -171,20 +193,49 @@ export function handoverSeat(input: {
   requestId: string;
   needsYou?: NeedsYouView;
   now?: number;
-}) {
+}): {
+  term: SeatTerm;
+  snapshot: SeatSnapshotReceipt | null;
+  ledgerRevisions: LedgerRevisions | null;
+  replayed: boolean;
+} {
+  const prior = input.seats.termRequest(input.seatId, input.requestId, input.newChatId);
+  if (prior)
+    return {
+      term: prior.term,
+      snapshot: prior.previous?.snapshot ?? null,
+      ledgerRevisions: prior.previous?.ledgerRevisions ?? null,
+      replayed: true,
+    };
   const seat = input.seats.seat(input.seatId);
-  const snapshot = snapshotSeat({
-    ...input,
-    sessionId: seat.currentTerm?.chatId ?? input.newChatId,
-  });
-  const { ledgerRevisions, ...receipt } = snapshot;
-  const term = input.seats.startTerm({
+  const current = seat.currentTerm?.term ?? 0;
+  if (current !== input.expectedTerm)
+    throw new SeatError('seat_term_conflict', 'The seat term changed; reread the seat', {
+      seat: seat.id,
+      currentTerm: current,
+    });
+  const start = {
     seatId: input.seatId,
     chatId: input.newChatId,
     reason: input.reason,
     expectedTerm: input.expectedTerm,
+    requestId: input.requestId,
+  };
+  if (!seat.currentTerm)
+    return {
+      term: input.seats.startTerm(start),
+      snapshot: null,
+      ledgerRevisions: null,
+      replayed: false,
+    };
+  const { ledgerRevisions, ...receipt } = snapshotSeat({
+    ...input,
+    sessionId: seat.currentTerm.chatId,
+  });
+  const term = input.seats.startTerm({
+    ...start,
     expectedRevisions: ledgerRevisions,
     snapshot: receipt,
   });
-  return { term, snapshot: receipt, ledgerRevisions };
+  return { term, snapshot: receipt, ledgerRevisions, replayed: false };
 }

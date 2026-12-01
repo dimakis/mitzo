@@ -69,7 +69,9 @@ export class DevelopmentSetupError extends Error {
 function failure(phase, cause, message, effectStatus = 'not_started') {
   if (cause instanceof DevelopmentSetupError) return cause;
   const detail = `${cause?.code ?? ''} ${cause?.message ?? ''} ${cause?.stderr ?? ''}`;
-  const reason = /\b(?:EPERM|EACCES)\b/.test(detail)
+  // cp(1) and similar tools report a sandbox refusal only as strerror text
+  // ("clonefile failed: Operation not permitted"), without an errno code.
+  const reason = /\b(?:EPERM|EACCES)\b|Operation not permitted/.test(detail)
     ? 'filesystem_denied'
     : /\bENOSPC\b/.test(detail)
       ? 'insufficient_space'

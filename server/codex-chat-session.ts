@@ -175,6 +175,10 @@ import { authorizeNativeLocalRepositoryRemote } from './native-local-repository-
 import { toolInputError } from './tool-input-error.js';
 import { sessionCredentialTools, SESSION_TOOL_INSTRUCTIONS } from './session-credential-tools.js';
 import {
+  OPENSHELL_REPOSITORY_CHECKOUT_REFUSAL,
+  REPOSITORY_CHECKOUT_TOOL,
+} from './repository-checkout-tool.js';
+import {
   createGithubPublishingTool,
   githubPublishingDefinition,
   GITHUB_PUBLISHING_INSTRUCTIONS,
@@ -2443,6 +2447,7 @@ async function openCodexChatBound(
         SESSION_TOOL_INSTRUCTIONS +
         WEB_ACCESS_INSTRUCTIONS +
         GITHUB_PUBLISHING_INSTRUCTIONS +
+        (connectedOpenShell ? `\n${OPENSHELL_REPOSITORY_CHECKOUT_REFUSAL}\n` : '') +
         (connectedOpenShell
           ? `\nOpenShell contains the provider loop and its built-in tools. Use those tools directly inside the supplied sandbox workspace. Current Mitzo mode: ${options.session.mode}. In Agent or Auto mode, a user request to edit that workspace is the required approval: execute it without asking again. ${options.contributorGuidance === undefined ? `${telosArtifactInstructions(!!agentContext)} Use ${TELOS_CREATE_OUTCOME_TOOL} for durable Telos capture; never use a sandbox-local todo script for persistent Telos work.` : ''}${integrationTools.length ? ` Mitzo preflights explicit requests for grantable integrations before the turn begins. If you discover that you need a grantable service which the user did not request explicitly, call ${GRANT_INTEGRATION_TOOL} before using it. A CLI being installed does not mean its provider is attached, and a tunnel error from an unattached provider is not evidence of a gateway outage.` : ''}\n`
           : HOST_TOOL_INSTRUCTIONS) +
@@ -2599,7 +2604,8 @@ async function openCodexChatBound(
             ...(launchTools
               ? sessionLaunchDefinitions.filter((tool) => tool.name === 'TelosCreateSession')
               : []),
-            ...connectionTools.definitions,
+            // The host repository mirror is not visible inside the OpenShell sandbox.
+            ...connectionTools.definitions.filter((tool) => tool.name !== REPOSITORY_CHECKOUT_TOOL),
             ...openShellHostTools,
             ...capabilityTools.definitions,
             webAccessDefinition,

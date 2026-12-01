@@ -25,7 +25,13 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'seat-store-'));
   store = new SeatStore(join(dir, 'seats.db'), () => ++clock);
   store.createSeat({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' });
-  store.startTerm({ seatId: 'cos', chatId: 'term-1', reason: 'first term', expectedTerm: 0 });
+  store.startTerm({
+    seatId: 'cos',
+    chatId: 'term-1',
+    reason: 'first term',
+    expectedTerm: 0,
+    requestId: crypto.randomUUID(),
+  });
 });
 afterEach(() => {
   store.close();
@@ -214,7 +220,13 @@ describe('SeatStore', () => {
       source: 's',
       entries: [{ key: 'disk', data: { incident: 'Disk full', status: 'open' } }],
     });
-    store.startTerm({ seatId: 'cos', chatId: 'term-2', reason: '75% context', expectedTerm: 1 });
+    store.startTerm({
+      seatId: 'cos',
+      chatId: 'term-2',
+      reason: '75% context',
+      expectedTerm: 1,
+      requestId: crypto.randomUUID(),
+    });
     store.close();
     store = new SeatStore(join(dir, 'seats.db'));
     expect(store.seat('cos')).toMatchObject({
@@ -249,7 +261,15 @@ describe('SeatStore', () => {
 
   it('rejects a term start against a stale term or changed ledgers', () => {
     expect(
-      refusal(() => store.startTerm({ seatId: 'cos', chatId: 'x', reason: 'r', expectedTerm: 0 })),
+      refusal(() =>
+        store.startTerm({
+          seatId: 'cos',
+          chatId: 'x',
+          reason: 'r',
+          expectedTerm: 0,
+          requestId: crypto.randomUUID(),
+        }),
+      ),
     ).toMatchObject({ code: 'seat_term_conflict', currentTerm: 1 });
     expect(
       refusal(() =>
@@ -258,11 +278,46 @@ describe('SeatStore', () => {
           chatId: 'x',
           reason: 'r',
           expectedTerm: 1,
+          requestId: crypto.randomUUID(),
           expectedRevisions: { merge_queue: 3, workers: 0, decisions: 0, incidents: 0 },
         }),
       ).code,
     ).toBe('handover_ledgers_changed');
     expect(store.seat('cos').currentTerm?.chatId).toBe('term-1');
+  });
+
+  it('replays an exact term-start retry and refuses its requestId for another chat', () => {
+    const requestId = 'abababab-abab-4bab-8bab-abababababab';
+    const start = { seatId: 'cos', chatId: 'term-2', reason: 'rotate', expectedTerm: 1, requestId };
+    const first = store.startTerm(start);
+    expect(store.startTerm(start)).toEqual(first);
+    expect(store.terms('cos')).toHaveLength(2);
+    expect(store.termRequest('cos', requestId, 'term-2')).toMatchObject({
+      term: { term: 2 },
+      previous: { term: 1, chatId: 'term-1' },
+    });
+    expect(refusal(() => store.startTerm({ ...start, chatId: 'other' })).code).toBe(
+      'seat_term_request_conflict',
+    );
+  });
+
+  it('requires a workers row key to equal its chatId', () => {
+    const write = (key: string, chatId: string) =>
+      store.append({
+        seatId: 'cos',
+        ledger: 'workers',
+        chatId: 'term-1',
+        expectedRevision: 0,
+        requestId: crypto.randomUUID(),
+        source: 'roster',
+        entries: [{ key, data: { chatId, role: 'r', state: 'idle' } }],
+      });
+    expect(refusal(() => write('a', 'b'))).toMatchObject({
+      code: 'ledger_entry_invalid',
+      path: 'chatId',
+    });
+    expect(store.memberships('a')).toEqual([]);
+    expect(write('a', 'a').status).toBe('appended');
   });
 
   it('resolves membership and refuses non-members with a structured diagnostic', () => {

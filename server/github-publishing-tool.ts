@@ -20,6 +20,46 @@ import {
   githubPublicationReviewFailureMessage,
 } from './github-publication-review-failure.js';
 const publicationLog = createLogger('github-publication');
+/** A pull request the conversation's agent created or updated through the
+ * managed publisher. */
+export type PublishedGithubPullRequest = {
+  conversationId: string;
+  repository: string;
+  pullRequestNumber: number;
+};
+let publishedListener: ((published: PublishedGithubPullRequest) => Promise<unknown>) | undefined;
+/** Application composition installs one listener (PR Watch auto-start). It
+ * runs after the publication result is settled and can never change it. */
+export function onGithubPullRequestPublished(
+  listener: ((published: PublishedGithubPullRequest) => Promise<unknown>) | undefined,
+) {
+  publishedListener = listener;
+}
+/** Exported for tests; production calls it only after a succeeded operation. */
+export function notifyPullRequestPublished(
+  conversationId: string,
+  operationId: string,
+  result: unknown,
+) {
+  const listener = publishedListener;
+  if (!listener || !result || typeof result !== 'object') return;
+  const { repository, pullRequestId } = result as { repository?: unknown; pullRequestId?: unknown };
+  const pullRequestNumber = Number(pullRequestId);
+  if (typeof repository !== 'string' || !Number.isSafeInteger(pullRequestNumber)) return;
+  void Promise.resolve()
+    .then(() => listener({ conversationId, repository, pullRequestNumber }))
+    .catch((error: unknown) => {
+      publicationLog.warn('PR Watch auto-start after publication did not complete', {
+        stage: 'pr_watch_autostart',
+        code:
+          error instanceof Error && /^[a-z_]+$/.test(error.message)
+            ? error.message
+            : 'pr_watch_autostart_failed',
+        conversationId,
+        operationId,
+      });
+    });
+}
 import {
   buildPermissionHandler,
   permissionRefusalContent,
@@ -614,6 +654,8 @@ export function createGithubPublishingTool(
         capabilityApprovalForConversation(registry, conversationId),
         assertCurrent,
       );
+      if (operation.status === 'succeeded')
+        notifyPullRequestPublished(conversationId, operation.id, operation.result);
       return {
         content: JSON.stringify({
           operationId: operation.id,
