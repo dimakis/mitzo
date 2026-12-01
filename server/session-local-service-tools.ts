@@ -1,4 +1,4 @@
-import type { ManagedSession, SessionRegistry } from '@mitzo/harness';
+import { checkSkillPolicy, type ManagedSession, type SessionRegistry } from '@mitzo/harness';
 import { sessionLearningTools, learningToolDefinitions } from './session-learning-tools.js';
 import { sessionLedgerTools, ledgerToolDefinitions } from './session-ledger-tools.js';
 import { agentToolAllowed, filterAgentTools } from './agent-tool-selection.js';
@@ -79,6 +79,23 @@ export function sessionLocalServiceTools(options: {
       assertCurrentSync();
       let result;
       if (name === REPOSITORY_CHECKOUT_TOOL) {
+        // The same authority as the shared repository tools: the original owner
+        // must still hold this conversation, and the active skill ceiling applies.
+        const owner = options.registry.findBySessionId(options.sessionId);
+        if (
+          !owner ||
+          owner.session !== options.session ||
+          checkSkillPolicy(options.registry, owner.clientId, name) === 'deny'
+        )
+          return {
+            content: JSON.stringify({
+              code: 'tool_unavailable',
+              effectStatus: 'not_started',
+              message:
+                'AttachRepositoryCheckout is not permitted under this conversation’s current owner or skill policy. Nothing was created.',
+            }),
+            isError: true,
+          };
         result = await executeRepositoryCheckout(options.session, input, signal);
       } else if (name === 'CaptureMemoryCandidate') {
         result = await sessionLearningTools(

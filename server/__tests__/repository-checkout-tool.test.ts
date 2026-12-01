@@ -229,6 +229,48 @@ it('lists the checkout tool for Local Mac Codex with its guidance', () => {
   expect(tools.instructions).toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
 });
 
+it('applies the skill ceiling and current owner before a Local Mac Codex attach', async () => {
+  const f = await fixture();
+  const owner = { clientId: 'local-client', session: f.session };
+  const registry = {
+    findBySessionId: (id: string) => (id === 'local-codex' ? owner : undefined),
+    get: (clientId: string) => (clientId === 'local-client' ? f.session : undefined),
+  };
+  const tools = sessionLocalServiceTools({
+    sessionId: 'local-codex',
+    session: f.session,
+    registry: registry as never,
+    assertCurrent: async () => {},
+    assertCurrentSync: () => {},
+  });
+  const call = { assertCurrentSync: () => {} };
+  // An active skill whose ceiling omits the tool denies it before any effect.
+  (f.session as { activeSkillPolicy?: Set<string> }).activeSkillPolicy = new Set(['Read']);
+  const denied = await tools.execute(
+    'AttachRepositoryCheckout',
+    { repository: 'example/tool' },
+    f.signal,
+    call,
+  );
+  expect(denied.isError).toBe(true);
+  expect(JSON.parse(denied.content as string)).toMatchObject({
+    code: 'tool_unavailable',
+    effectStatus: 'not_started',
+  });
+  // A conversation now owned by another session is refused the same way.
+  (f.session as { activeSkillPolicy?: Set<string> }).activeSkillPolicy = undefined;
+  owner.session = {} as ManagedSession;
+  const foreign = await tools.execute(
+    'AttachRepositoryCheckout',
+    { repository: 'example/tool' },
+    f.signal,
+    call,
+  );
+  expect(JSON.parse(foreign.content as string)).toMatchObject({ code: 'tool_unavailable' });
+  expect(f.run).not.toHaveBeenCalled();
+  expect(existsSync(join(f.workspace, '.repository-tasks'))).toBe(false);
+});
+
 it('replaces clone instructions on Codex and API routes with the checkout tool', () => {
   expect(SESSION_TOOL_INSTRUCTIONS).toContain(REPOSITORY_CHECKOUT_GUIDANCE);
   // API and plain Codex shells have no GitHub login, so no clone fallback there.
