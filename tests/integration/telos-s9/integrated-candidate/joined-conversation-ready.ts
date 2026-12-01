@@ -56,9 +56,13 @@ export async function waitForPreparedConversation(
   await browserExpect
     .poll(() => page.evaluate((key) => localStorage.getItem(key), LAST_SESSION_KEY))
     .toBe(sessionId);
+  // The label clears once the conversation's metadata read lands. On hosted
+  // macOS those reads took 0.8-3.5 s each, completing in bursts (job
+  // 142741394458), which missed Playwright's implicit 5 s default. Use this
+  // helper's own readiness bound instead.
   await browserExpect(
     page.getByText('Loading conversation settings…', { exact: true }).filter({ visible: true }),
-  ).toHaveCount(0);
+  ).toHaveCount(0, { timeout: options.timeout });
 }
 
 /** Install before a process-hosted journey navigates to its first conversation. */
