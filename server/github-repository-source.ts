@@ -1,4 +1,5 @@
 import { isGitBranchName } from './git-branch.js';
+import { seedGitDirectoryFromMirror } from './git-mirror-store.js';
 import { execFile } from 'node:child_process';
 import { mkdir, readdir, rm, stat, statfs, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -172,6 +173,7 @@ export async function prepareGithubRepositorySource(
   featureBranch: string,
   signal: AbortSignal,
   run = runGithubRepositoryCommand,
+  mirrorRoot?: string,
 ) {
   const preview = GithubRepositoryPreviewSchema.parse(input);
   if (canonicalRepositorySelection(preview.repository) !== preview.repository)
@@ -204,20 +206,24 @@ export async function prepareGithubRepositorySource(
       )
     ).stdout.trim();
   try {
-    await run(
-      'git',
-      [
-        'clone',
-        '--bare',
-        '--no-hardlinks',
-        '--single-branch',
-        '--template=',
-        `--branch=${preview.baseBranch}`,
-        `https://github.com/${preview.repository}.git`,
-        gitdir,
-      ],
+    // Seed from the host's shared mirror instead of a private network clone.
+    // Single-branch seed: only this branch's objects, within the source bound.
+    // Queued preparations of the same repository reuse a just-finished fetch
+    // (this path is authorized for the repository) unless it is behind the
+    // previewed commit.
+    const seeded = await seedGitDirectoryFromMirror({
+      repository: preview.repository,
+      ref: preview.baseBranch,
+      expectedOid: preview.baseOid,
+      reuseRecentFetch: true,
+      selectedRefOnly: true,
+      gitdir,
+      run,
       signal,
-    );
+      ...(mirrorRoot ? { root: mirrorRoot } : {}),
+    });
+    await git('update-ref', `refs/heads/${preview.baseBranch}`, seeded.oid);
+    await git('symbolic-ref', 'HEAD', `refs/heads/${preview.baseBranch}`);
     await boundedDirectory(gitdir);
     if ((await git('rev-parse', 'HEAD')) !== preview.baseOid)
       throw new Error('Starting commit changed; preview the repository again');
