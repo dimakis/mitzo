@@ -78,3 +78,49 @@ it.each(['workspace', 'mode', 'account', 'stopped', 'removed'] as const)(
     expect(() => f.read()).toThrow('conversation_unavailable');
   },
 );
+
+it('binds agent-publish auto-Watch to the chat owner login, live runtime owner first', async () => {
+  const { createApplicationPrMonitor } = await import('../pr-monitor-application.js');
+  const { EventStore } = await import('../../packages/protocol/src/event-store.js');
+  const eventStore = new EventStore(':memory:');
+  let session: {
+    ordinaryRuntimeOwner?: { authSessionId: string };
+    ownedLocalAuthSessionId?: string;
+  } = {};
+  const operatorSession = vi.fn((id: string) =>
+    id === 'unknown' ? undefined : { id, expiresAt: Date.now() + 60000 },
+  );
+  const monitor = createApplicationPrMonitor({
+    eventStore,
+    registry: { findBySessionId: () => ({ session }) } as never,
+    accounts: () => ({ resume: (b) => b }),
+    // No connection runtime: once a login resolves, auto-start stops at the
+    // connection lookup without any GitHub read.
+    connections: () => null,
+    auth: {
+      hasPersistentRevocationAuthority: () => true,
+      isLoginCurrent: () => true,
+      isInteractive: () => true,
+    },
+    read: vi.fn(),
+    eligibleAuthors: ['owner'],
+    operatorSession,
+  });
+  const publish = () =>
+    monitor.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 });
+  try {
+    await expect(publish()).rejects.toThrow('owner_login_unavailable');
+    expect(operatorSession).not.toHaveBeenCalled();
+    session = { ordinaryRuntimeOwner: { authSessionId: 'live' }, ownedLocalAuthSessionId: 'local' };
+    await expect(publish()).rejects.not.toThrow('owner_login_unavailable');
+    expect(operatorSession).toHaveBeenLastCalledWith('live');
+    session = { ownedLocalAuthSessionId: 'local' };
+    await expect(publish()).rejects.not.toThrow('owner_login_unavailable');
+    expect(operatorSession).toHaveBeenLastCalledWith('local');
+    session = { ownedLocalAuthSessionId: 'unknown' };
+    await expect(publish()).rejects.toThrow('owner_login_unavailable');
+  } finally {
+    await monitor.close();
+    eventStore.close();
+  }
+});
