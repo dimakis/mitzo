@@ -32,7 +32,12 @@ import { createApplicationPrMonitor } from './pr-monitor-application.js';
 import {
   executeTrustedGitHubReadResponse,
   installTrustedGitHubReadQuota,
+  isTrustedGitHubEndpoint,
+  trustedGitHubReadBroker,
 } from './trusted-native-operation.js';
+import { startGitHubReadAgentChannel } from './github-read-agent-channel.js';
+import { installGitHubReadAgentLaunch } from './github-read-agent-launch.js';
+import { hostGhExecutable } from './host-github-credential.js';
 import { createOrdinaryWorkspacePreparationRouter } from './ordinary-workspace-router.js';
 import { ordinaryWorkspaceTaskRoot } from './ordinary-workspace-runtime.js';
 import {
@@ -845,6 +850,29 @@ installContextPackRuntime(getKnowledgeLibraryRuntime);
 installKnowledgeDraftRuntime(getKnowledgeLibraryRuntime);
 installSessionLearningRuntime(eventStore);
 installTrustedGitHubReadQuota(eventStore.githubReadQuota);
+// Agents' native `gh api` reads reach the same quota owner through a shared
+// broker. Absent (tests, non-macOS, opt-out or no host gh), chats keep running
+// gh directly exactly as before.
+{
+  const broker = trustedGitHubReadBroker();
+  const gh = hostGhExecutable();
+  if (
+    broker &&
+    gh &&
+    process.platform === 'darwin' &&
+    !process.env.VITEST &&
+    process.env.MITZO_GITHUB_READ_BROKER !== 'off'
+  )
+    startGitHubReadAgentChannel({ broker, gh, isEndpoint: isTrustedGitHubEndpoint }).then(
+      installGitHubReadAgentLaunch,
+      (error: unknown) =>
+        log.warn('Shared GitHub read channel unavailable; agent gh reads stay direct', {
+          stage: 'github_read_channel_start',
+          code: 'github_read_channel_unavailable',
+          err: error,
+        }),
+    );
+}
 mountObservedRouter(
   app,
   '/api/knowledge',

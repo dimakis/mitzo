@@ -109,7 +109,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '18680dba3c57e02ebe098204902838eb5e44144f731e0f8aa55b32d32078baf7',
   '../terminal-output-text.ts': '0c6807fa18211ff56299ea80c211d3c536c8b5b7e003b331deba978dc00ac537',
   '../host-github-credential.ts':
-    '4caa2e872d96736951a5153224b8c0b52441e6c8e22f7064f8eaa1057953c1ba',
+    '09fd26498c6d2d56805555cd0325fad8b09c6d0b7e2f630ef45e6bbfdd2585ef',
   '../__tests__/host-github-credential.test.ts':
     'a918a65489d97ab36222404eddf2bcb62259b54fb0f044699618749c2ca50b83',
   '../codex-lifecycle-failure.ts':
@@ -3954,7 +3954,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../api-tool-router.ts': '2b95fa7fa918be7ea1b59e04293d7fbbd80e55ef719d1b0a90e65ffb2e0b3eef',
   '../api-tool-runtime.ts': 'b81ed9f222e6b6aea47425b4fa33511c26235e02e5c548221522bd2cae43ed6c',
   '../api-tool-template.ts': '32908a45ddeacada75dfb4a1d0e8d2370b3fe441fabf8dad3d2fd3edb8eb8c51',
-  '../app.ts': '27efd27ed4fa9e627a3ca32d2d59c9fd087c2f636b63a2c65da4bdbf4d07e86e',
+  '../app.ts': '70b4c88f620fe5f367e8bb3b6e75bf5f87c95e607a2d55d738b698507e47c853',
   '../approved-url-fetch.ts': '523bbd692e74a9c16b7fd851b6b4b1cdc6be5581e083c04f9549662e11548ee3',
   '../auth-check-tracing.ts': '067dc344d8ee76ffe39739a99076f614711ca3d11f96682c842c596a7bbd112e',
   '../auth-route-boundary.ts': '9b853baf795f6c65a7cf956311787d049c961291cf4817ad53ad9e22ec62dd4c',
@@ -4016,7 +4016,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../codex-chat-session.ts': 'b5f48c97f7e2620f338b2fdb6463131a824a951e934a359a23e83a321e82e7af',
   '../codex-conversation-store.ts':
     '640aa060c1e44e436983c799abe491d7d2475b2dea3196d855434de98ba2adef',
-  '../codex-conversation.ts': '60b362e357e04a980a475d7b0244e92e78401947b19d437ccceb63846418957c',
+  '../codex-conversation.ts': '36e50e603e1db488e2ec39c23aa928b81a836a96fccb478c805cfa1b114d7d7f',
   '../codex-diagnostic-release.ts':
     '7faf950fb245060aaa22ae552480eaaee2bd80641dbf4ad738a9773a55b64c39',
   '../codex-effect-settlements.ts':
@@ -4137,7 +4137,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'cb9c76245fc67059e248a9622ea36192dfac54da98377f66cf5b9112f82601b9',
   '../credential-redaction.ts': '817dda948c419deb064bc4c5298e034e5a0343972b4bf724fb6aaa869cf34403',
   '../credential-sdk-boundary.ts':
-    'a91fda3e868e020304722e2a78488ef41de421cc9635790a19a8e0a75c75edda',
+    '8eb83bc365b214e30a8c679930108bf3c38d8884a2868533e9e46339c073826d',
   '../credential-sdk-tools.ts': '74ecb4c493122538607b3888eb40e346465600b5d4df7ee1d4842be71c06006f',
   '../credential-setup-application.ts':
     '6882cdc7036ec0c019392a5bf398aca9f196579d013c15f209815d0430cebd41',
@@ -4573,7 +4573,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../owned-local-codex-control.ts':
     'be05130ecc793d936268ef9052a447fb0b80c408d4c826cca3627c4c31e6a5b8',
   '../owned-local-codex-native-policy.ts':
-    '2d749199b67d8832476f159578c576af4a30aed381e885581bdf262e529798ea',
+    '034e8d12cd521ebb188f58be562c33f65c0d1c5f27658f8d2e7c08d9336a7d92',
   '../owned-openshell-codex-chat-admission.ts':
     '59d97ceb71b2585f4086c808976d6404091f9bb4ae38ab30497b27b1b3d0b01a',
   '../owned-prepared-repository-transition.ts':
@@ -4685,7 +4685,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'a5be44c87dc13b4d8622b1ce0b880bbe0ca5172f8f8da19384ba99c3fb11898d',
   '../sdk-late-steer-hold.ts': '88117dc1e75988131bd7c3d76a07dce377e4461a6804c6343a46586afd2e850c',
   '../sdk-local-repository-tools.ts':
-    'a0ce78091ecbe6dd19be6f68da81de068cde3b2607bbae805d54967dd2fc50df',
+    '72cb1d273de23293adb54fad91ba4cc0b028280ad907684a4f89b1d519842b08',
   '../sdk-persistence-diagnostics.ts':
     'a55a64d3ecdce52ca6664cbfae1f874d41a99c5f6c19646d76b03e27d92b95d9',
   '../sdk-query-retirement.ts': 'a4f82c8f91373d89da95cf52c7e107914118b0cc755116c9817365b71d9b1bc9',
@@ -5102,7 +5102,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../transport-auth-ownership.ts':
     '13dfc57cdb92169726414c809b566625d9ee92c5975c62819794789779fb9922',
   '../trusted-native-operation.ts':
-    '00406458e172d55eb07085110b4d74bfc696db26f5e8cbfe264e22dc0885f774',
+    'de6f7e596805582b380eab61a10752b9e425bc000ca0e523264651a748797bf3',
   '../turn-callbacks.ts': '0a0b3ad8eab31aede7181bd1c3617c1997710c86425c6dbf800e97aa06d6d055',
   '../uncertain-operations-notice.ts':
     'e4c0dcda0d851d12f9c71eaadffb4d4ce675003d7bf8d40cbe961aa922a9d448',
@@ -5150,7 +5150,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/__tests__/pr-monitor-store.test.ts':
     '0ef8197abd09a359e201b52f997d6f8c8dbac4ca792ff4412572431616c2748d',
   '../../packages/protocol/src/github-read-quota.ts':
-    '53ebe678b8cbff254b186a4ceaa931a804c94e072a97bc0611c7374c1e572755',
+    '93b1556c562d444b1044de55812808a7bc81ed528f9faa54966591994c7dbea2',
   '../../packages/protocol/src/pr-monitor-store.ts':
     '20a6783f9d876aad68926f162f6ab0a34e13d8c9b7a4f31900d01f567a121bc5',
   '../../packages/protocol/src/pr-monitor.ts':
@@ -5163,7 +5163,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '6aa62ac6f9610f2e9b53fe71bdf82c4fda2ef10c2cfaadb3d405c4401475b4a1',
   '../__tests__/pr-monitor-runtime.test.ts':
     '8edbf58e43cfa8dcdc82998fd504aaf56cbb8c7e9220c4ee520cee765dac4d81',
-  '../github-read-response.ts': 'dc11f3e2a606bac5fcadaa2121a45b42bcb12e03e6abe2b5e6ef5ced08646f0f',
+  '../github-read-response.ts': 'e70809020a1485c918c6bf1c0acb1906d11513b68b28222b04abf32b8bd68b7f',
   '../pr-monitor-consent.ts': '29964af7bde14f20f206678ec3247bcd938234eddbfade9712481f4f88a5568e',
   '../pr-monitor-github.ts': '707d184d95623d269de0cc0aaea42e59faecf5d803d45e1e1d92f35eb1e03fad',
   '../pr-monitor-observer.ts': 'c4da17893f6f509b0906818e5c9ffd18c493a1d4462d02cbf5d779c8564c64d9',
@@ -5188,7 +5188,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'f1c4ef092cc7ac553b3c83d827a991d023be1665256ca9edf949d2b6f8fa5b51',
   '../__tests__/fixtures/pr-monitor.ts':
     'd3b1cdb02be58f931387a884f923bbbee641f4094569d44db7b723f5068f83f6',
-  '../github-read-admission.ts': 'a9970647be88cac541302ae2e61010b9c19f6e550108c4acfec5a81866136c22',
+  '../github-read-admission.ts': '4da7801e446f2e6fe6e5f4780bd03e629a6cbedbf234186ffc322b494bcd664d',
   '../__tests__/github-read-admission.test.ts':
     'bf642fdd1ed67551a2991f8e90e4f906e28d17b1d9adfec9a1f7b1665c636d31',
 });

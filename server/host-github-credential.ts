@@ -51,7 +51,7 @@ export function hostGithubEnvironment(gh: string, env: NodeJS.ProcessEnv): NodeJ
   return out;
 }
 
-function hostGhExecutable(): string | undefined {
+export function hostGhExecutable(): string | undefined {
   for (const candidate of HOST_GH_EXECUTABLES) {
     try {
       accessSync(candidate, constants.X_OK);
