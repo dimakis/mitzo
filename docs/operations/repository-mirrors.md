@@ -57,9 +57,15 @@ The tool runs on the host, outside any OS sandbox, so it keeps two boundaries:
   fails with `mirror_fetch_failed` before any seeding, even if the mirror holds
   it from an authorized server preparation. Private repositories keep their
   existing approved routes: repository chats, or, on routes whose shell carries
-  the operator's GitHub login (Local Mac Claude SDK and Local Mac Codex), a
-  native clone into `.repository-tasks/<name>` after that named refusal. API
-  and other Codex routes have no login and report the refusal instead.
+  the operator's GitHub login (Claude SDK chats and Local Mac Codex), a native
+  clone into `.repository-tasks/<name>` after that named refusal. Routes without
+  a login report the refusal instead.
+- **Profiles without the tool.** The tool is optional in published agent
+  profiles. Every guidance text (SDK repository instructions, the sandboxed
+  out-of-root hint, native Codex setup and the shared session instructions)
+  tells a chat whose tools do not include it to clone natively into
+  `.repository-tasks/<name>`, as before this change; repositories the tool can
+  attach are never cloned.
 - **Placement.** The checkout is built in host-only staging, then moved into the
   workspace with directory-relative, no-follow operations
   (`open(O_NOFOLLOW|O_DIRECTORY)` and `renameat`): `.repository-tasks` must be
@@ -83,7 +89,7 @@ fetches into it.
 | Local Mac Claude SDK                               | `AttachRepositoryCheckout` creates `.repository-tasks/<name>` in the chat workspace.                                         |
 | Local Mac Codex                                    | Same tool through its local service tools.                                                                                   |
 | Responses/API and other Codex chats                | Same tool through the shared session tools.                                                                                  |
-| OpenShell Codex                                    | Not listed; instructions state the named refusal `route_unsupported` (the container cannot see the host mirror).             |
+| OpenShell Codex                                    | Not listed; instructions state `route_unsupported` (the container cannot see the host mirror) and use the sandbox's own git. |
 | Ordinary, Symposium and repository-chat workspaces | `prepareGithubRepositorySource` single-branch seeds from the mirror (authorized server login) instead of `git clone --bare`. |
 
 Refusals carry `code` and `effectStatus: "not_started"`: `invalid_input`,

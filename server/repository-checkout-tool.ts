@@ -51,14 +51,14 @@ export const repositoryCheckoutDefinition: ToolDefinition = {
 };
 
 export const REPOSITORY_CHECKOUT_GUIDANCE =
-  'To work on another GitHub repository, call AttachRepositoryCheckout (repository, optional ref, branch and name) when it is listed. It creates .repository-tasks/<name> inside this workspace from the shared host mirror. Do not run gh repo clone or git clone for an existing GitHub repository: each full clone costs its own object store and node_modules. In a Mitzo repository checkout run npm run setup:dev -- --install, never plain npm install or npm ci, so node_modules comes from the shared dependency store. If AttachRepositoryCheckout is unavailable or reports a named refusal, report it rather than cloning. Never git add the .repository-tasks directory to the parent repository.';
+  "To work on another GitHub repository, call AttachRepositoryCheckout (repository, optional ref, branch and name) when it is listed. It creates .repository-tasks/<name> inside this workspace from the shared host mirror. Do not clone a repository the tool can attach: each full clone costs its own object store and node_modules. Clone natively into .repository-tasks/<name> only when this chat's tools do not include AttachRepositoryCheckout, or when it refuses a private repository with mirror_fetch_failed and this chat's shell has the operator's GitHub login; otherwise report the refusal. In a Mitzo repository checkout run npm run setup:dev -- --install, never plain npm install or npm ci, so node_modules comes from the shared dependency store. Never git add the .repository-tasks directory to the parent repository.";
 
 // Defined in the dependency-free instructions module that native runtimes load.
 export { PRIVATE_REPOSITORY_CLONE_FALLBACK } from './native-project-instructions.js';
 
 /** OpenShell sandboxes cannot see the host mirror, so the tool is not listed there. */
 export const OPENSHELL_REPOSITORY_CHECKOUT_REFUSAL =
-  'AttachRepositoryCheckout is unavailable in this OpenShell sandbox (route_unsupported): the host repository mirror is not visible here. For work in another repository, tell the user and suggest a Local Mac chat.';
+  "AttachRepositoryCheckout is unavailable in this OpenShell sandbox (route_unsupported): the host repository mirror is not visible here. Use this sandbox's own git for another repository; the clone stays inside the sandbox.";
 
 export type RepositoryCheckoutRefusal =
   | 'invalid_input'
@@ -72,7 +72,7 @@ const refusalMessages: Record<RepositoryCheckoutRefusal, string> = {
     'Supply repository as OWNER/REPO or a https://github.com URL, optional ref (branch or full commit), optional branch and name (letters, digits, . _ -). Nothing was created.',
   ask_mode: 'Attaching a repository checkout requires Agent or Auto mode. Nothing was created.',
   route_unsupported:
-    'This chat runs in an OpenShell sandbox, which cannot see the host repository mirror. Attaching a checkout is unavailable on this route; report this rather than cloning. Use a Local Mac chat, or ask the user to start one, for work in another repository.',
+    "This chat runs in an OpenShell sandbox, which cannot see the host repository mirror, so attaching a checkout is unavailable on this route. Use this sandbox's own git for another repository; the clone stays inside the sandbox. Nothing was created.",
   workspace_unavailable:
     'This chat has no host workspace directory to attach a checkout into. Nothing was created.',
   repository_invalid: 'Select a GitHub OWNER/REPO. Nothing was created.',

@@ -18,6 +18,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { GitMirrorCommand } from '../git-mirror-store.js';
 import {
   executeRepositoryCheckout,
+  OPENSHELL_REPOSITORY_CHECKOUT_REFUSAL,
   PRIVATE_REPOSITORY_CLONE_FALLBACK,
   REPOSITORY_CHECKOUT_GUIDANCE,
   runPublicGitCommand,
@@ -290,8 +291,14 @@ it('applies the skill ceiling and current owner before a Local Mac Codex attach'
 
 it('replaces clone instructions on Codex and API routes with the checkout tool', () => {
   expect(SESSION_TOOL_INSTRUCTIONS).toContain(REPOSITORY_CHECKOUT_GUIDANCE);
-  // API and plain Codex shells have no GitHub login, so no clone fallback there.
-  expect(SESSION_TOOL_INSTRUCTIONS).not.toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
+  // Shared by Codex, Responses/API and full Claude SDK chats: a session whose
+  // profile does not list the tool keeps a native route, and so does a private
+  // repository where the shell carries the operator's login. Nothing else clones.
+  expect(REPOSITORY_CHECKOUT_GUIDANCE).toContain(
+    "Clone natively into .repository-tasks/<name> only when this chat's tools do not include AttachRepositoryCheckout, or when it refuses a private repository with mirror_fetch_failed and this chat's shell has the operator's GitHub login",
+  );
+  expect(REPOSITORY_CHECKOUT_GUIDANCE).not.toMatch(/report it rather than cloning|Do not run gh/);
+  expect(OPENSHELL_REPOSITORY_CHECKOUT_REFUSAL).toContain("Use this sandbox's own git");
   expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).toContain('AttachRepositoryCheckout');
   // Budgeted tool text: Local Mac Codex gets the fallback via its service tools.
   expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).not.toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
