@@ -114,6 +114,25 @@ export function validateStaticConfig(config, manifest) {
   return { enabled: true, image, configuredProviders, grantableProviders };
 }
 
+/** The image launcher checks only its own baked pin, so the deployment proves
+ * the pinned image's Codex here. A stack lock that declares `codexVersion`
+ * must declare the shared pin, and the image must report exactly that.
+ * Locks staged before `codexVersion` existed are observed and reported; the
+ * server still refuses unreviewed versions when each sandbox initializes. */
+export function verifyRuntimeImageCodex(manifest, versionOutput, pinFile) {
+  const pin = pinFile.trim();
+  const observed = /^codex-cli (\d+\.\d+\.\d+)$/.exec(versionOutput.trim())?.[1];
+  invariant(observed, 'runtime image Codex version is unreadable');
+  if (manifest.runtime.codexVersion !== undefined) {
+    invariant(
+      manifest.runtime.codexVersion === pin,
+      'stack lock Codex version does not match the runtime pin',
+    );
+    invariant(observed === pin, 'runtime image Codex version does not match the stack lock');
+  }
+  return observed;
+}
+
 function run(command, args) {
   return execFileSync(command, args, {
     encoding: 'utf8',
@@ -918,11 +937,30 @@ export function main(argv = process.argv.slice(2), inheritedEnv = process.env) {
   for (const binary of manifest.runtime.requiredBinaries ?? []) {
     run(podman, ['run', '--rm', '--entrypoint', '/usr/bin/test', staticResult.image, '-x', binary]);
   }
+  const imageCodexVersion = verifyRuntimeImageCodex(
+    manifest,
+    run(podman, [
+      'run',
+      '--rm',
+      '--network',
+      'none',
+      '--entrypoint',
+      '/usr/bin/codex',
+      staticResult.image,
+      '--version',
+    ]),
+    readFileSync(resolve(repoRoot, 'docs/spikes/openshell-codex/runtime-codex-version'), 'utf8'),
+  );
   console.log(`OPENSHELL_PRODUCTION_GATEWAY=${gatewayInfo.version}`);
   console.log(
     `OPENSHELL_PRODUCTION_DRIVER=${manifest.gateway.driver}@${manifest.gateway.driverVersion}`,
   );
   console.log(`OPENSHELL_PRODUCTION_IMAGE=${manifest.runtime.image}`);
+  console.log(`OPENSHELL_PRODUCTION_IMAGE_CODEX=${imageCodexVersion}`);
+  if (manifest.runtime.codexVersion === undefined)
+    console.log(
+      'OPENSHELL_PRODUCTION_IMAGE_CODEX_UNDECLARED=the stack lock predates codexVersion; restage the runtime image to enforce the pin',
+    );
   console.log(`OPENSHELL_PRODUCTION_SUPERVISOR=${manifest.supervisor.image}`);
   console.log(`OPENSHELL_PRODUCTION_PROVIDERS=${staticResult.configuredProviders.join(',')}`);
   console.log(
