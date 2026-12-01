@@ -55,7 +55,11 @@ export async function stopNativeFixtureProcess(
   { graceMs = 5000, removeRetries = 10, retryDelayMs = 100 } = {},
 ) {
   let graceful = true;
-  if (child.exitCode === null && child.signalCode === null) {
+  // Signal only a process that started and has not been reaped: a failed spawn
+  // has no pid, and a long-exited leader's pid/group id may have been reused.
+  const owned =
+    Number.isSafeInteger(child.pid) && child.exitCode === null && child.signalCode === null;
+  if (owned) {
     const exited = new Promise((resolve) => child.once('exit', resolve));
     signal(child, 'SIGTERM');
     let timer;
@@ -70,12 +74,13 @@ export async function stopNativeFixtureProcess(
       signal(child, 'SIGKILL');
       await exited;
     }
-  }
-  // The leader has exited; retire any descendant still in its group.
-  try {
-    process.kill(-child.pid, 'SIGKILL');
-  } catch (error) {
-    if (error?.code !== 'ESRCH' && error?.code !== 'EPERM') throw error;
+    // The leader we just stopped has exited; retire any descendant still in
+    // its group before that group id can be reused.
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch (error) {
+      if (error?.code !== 'ESRCH' && error?.code !== 'EPERM') throw error;
+    }
   }
   try {
     rmSync(root, {

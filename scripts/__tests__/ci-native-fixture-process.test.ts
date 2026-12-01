@@ -83,7 +83,9 @@ it('retires descendants that keep writing the root after the group leader exits'
   roots.push(root);
   // The leader starts a command that writes the fixture home every 20 ms, then
   // exits promptly on SIGTERM, as the app-server does with a running command.
+  // The command ignores SIGTERM, so only the final group SIGKILL retires it.
   const writer = `const { mkdirSync, writeFileSync } = require('node:fs');
+    process.on('SIGTERM', () => {});
     setInterval(() => {
       mkdirSync(process.argv[1] + '/home/sessions', { recursive: true });
       writeFileSync(process.argv[1] + '/home/sessions/' + Date.now(), 'x');
@@ -102,6 +104,17 @@ it('retires descendants that keep writing the root after the group leader exits'
   await expect(stopNativeFixtureProcess(child, root)).resolves.toEqual({ graceful: true });
   // Waiting for the leader alone leaves the command writing: the root reappears.
   await delay(300);
+  expect(existsSync(root)).toBe(false);
+});
+
+it('removes the root without signalling when the spawn never produced a process', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'mitzo-native-cleanup-'));
+  roots.push(root);
+  const child = spawn(join(root, 'missing-executable'), [], { stdio: 'ignore', detached: true });
+  children.push(child);
+  await once(child, 'error');
+  expect(child.pid).toBeUndefined();
+  await expect(stopNativeFixtureProcess(child, root)).resolves.toEqual({ graceful: true });
   expect(existsSync(root)).toBe(false);
 });
 
