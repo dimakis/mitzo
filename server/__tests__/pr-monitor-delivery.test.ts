@@ -658,3 +658,73 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
     expect(f.port.deliver.mock.calls[1]![0].pr!.subscriptionId).toBe(fresh);
   });
 });
+
+describe('standing (auto) Watch wakes', () => {
+  const standing = () => ({
+    issuer: {
+      realm: 'standing',
+      subject: 'pr-owner-chat',
+      grantedBy: 'agent-publish',
+      grantedAt: Date.now(),
+      authSessionId: LOGIN.id,
+      authExpiresAt: LOGIN.expiresAt,
+    },
+    expiresAt: null,
+  });
+  /** `count` PRs in one chat, each with one actionable failure on HEAD. */
+  function chat(count: number, issuer: () => object) {
+    const f = fixture();
+    const ids = [f.id, ...Array.from({ length: count - 1 }, (_, i) => f.create(20 + i))];
+    for (const sid of ids) {
+      f.watch(issuer, sid);
+      f.publish([], HEAD, true, sid);
+      f.publish([failure()], HEAD, false, sid);
+    }
+    return { f, ids };
+  }
+  afterEach(() => vi.restoreAllMocks());
+
+  it('wakes under the owning login with no expiry, and blocks while that login is lapsed', async () => {
+    const { f } = chat(1, standing);
+    expect(f.s.authority(f.id, 'pr-watch')).toMatchObject({
+      expiresAt: null,
+      issuer: { realm: 'standing' },
+    });
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(1);
+    expect(f.port.deliver.mock.calls[0]![0].auth).toEqual({
+      id: LOGIN.id,
+      expiresAt: LOGIN.expiresAt,
+    });
+    const lapsed = chat(1, standing).f;
+    lapsed.ports.loginCurrent.mockReturnValue(false);
+    await lapsed.service.tick();
+    expect(lapsed.port.deliver).not.toHaveBeenCalled();
+    expect(lapsed.receipt().delivery).toMatchObject({
+      state: 'blocked',
+      reason: 'authority_expired',
+    });
+  });
+
+  it('admits at most 3 standing wakes per chat per rolling hour and queues the rest', async () => {
+    const { f, ids } = chat(4, standing);
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.service.tick();
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(3);
+    // Candidate order follows (availableAt, id); exactly one wake is held.
+    const states = () => ids.map((sid) => f.prompts.prReceipt(sid).delivery?.state).sort();
+    expect(states()).toEqual(['delivered', 'delivered', 'delivered', 'queued']);
+    now += 3_600_001;
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(4);
+    expect(states()).toEqual(['delivered', 'delivered', 'delivered', 'delivered']);
+  });
+
+  it('keeps ordinary login-bound Watch uncapped, exactly as before', async () => {
+    const { f } = chat(4, () => ({}));
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(4);
+  });
+});

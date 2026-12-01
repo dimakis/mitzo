@@ -517,6 +517,16 @@ export class SessionPromptStore {
       })
       .immediate();
   }
+  /** PR wakes admitted to a chat since `since` (rolling hourly cap input). */
+  prWakesSince(recipientSessionId: string, since: number): number {
+    return (
+      this.db
+        .prepare(
+          "SELECT count(*) AS n FROM session_prompt_deliveries WHERE json_extract(data,'$.kind')='pr-monitor' AND json_extract(data,'$.recipientSessionId')=? AND json_extract(data,'$.state') IN ('accepted','dispatching','uncertain') AND coalesce(json_extract(data,'$.updatedAt'),json_extract(data,'$.createdAt'))>=?",
+        )
+        .get(recipientSessionId, since) as { n: number }
+    ).n;
+  }
   /** End unadmitted PR wake intent. Claimed/uncertain receipts are never rewritten. */
   cancelPrWake(id: string, reason: PrMonitorDeliveryReason, now = Date.now()) {
     this.db

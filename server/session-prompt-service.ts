@@ -194,7 +194,9 @@ export class SessionPromptService {
   private prVerdict(delivery: SessionPromptDelivery) {
     if (delivery.kind !== 'pr-monitor') return 'ready' as const;
     const wakes = this.passive?.wakes;
-    return wakes ? wakes.check(delivery, Date.now()) : ('defer' as const);
+    return wakes
+      ? wakes.check(delivery, Date.now(), (id, since) => this.store.prWakesSince(id, since))
+      : ('defer' as const);
   }
   /** Passive GitHub reads run in their own coalesced task so a slow or stalled
    * read never delays prompt/timer reconciliation. close()/drain() join it. */

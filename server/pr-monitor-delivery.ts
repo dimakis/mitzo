@@ -18,8 +18,16 @@ export interface PrWakeSource {
    * recorded for this subscription, or none while an earlier wake for the same
    * generation and Watch revision is unreconciled. */
   collect(now: number, unrecorded: PrWakeUnrecorded): SessionPromptPrWakeIntent[];
-  check(delivery: SessionPromptDelivery, now: number): PrWakeVerdict;
+  /** `recentWakes` counts PR wakes admitted to a chat since a time (queue-owned). */
+  check(
+    delivery: SessionPromptDelivery,
+    now: number,
+    recentWakes?: (conversationId: string, since: number) => number,
+  ): PrWakeVerdict;
 }
+/** Standing (auto) Watch may admit at most this many wakes per chat per hour;
+ * further wakes stay queued until the rolling window frees. */
+export const PR_WAKE_STANDING_HOURLY_CAP = 3;
 export type PrWakeUnrecorded = (
   key: { subscriptionId: string; generation: number; watchRevision: number },
   eventIds: string[],
@@ -77,7 +85,7 @@ export function createPrMonitorDelivery(options: {
   const authority = (
     view: PrMonitorObservation,
     now: number,
-  ): { auth: AuthSession } | { refuse: PrMonitorDeliveryReason } => {
+  ): { auth: AuthSession; standing: boolean } | { refuse: PrMonitorDeliveryReason } => {
     const s = view.subscription;
     if (!options.hasPersistentRevocationAuthority()) return { refuse: 'permission_lost' };
     if (options.store.pendingWatchRevocation(s.id)) return { refuse: 'authority_revoked' };
@@ -85,11 +93,18 @@ export function createPrMonitorDelivery(options: {
     if (!watch || !s.watch || s.watch.id !== watch.id || s.watch.revision !== watch.revision)
       return { refuse: 'authority_required' };
     if (watch.revokedAt !== null) return { refuse: 'authority_revoked' };
+    // Both realms carry the owning operator's login; wakes are admitted under
+    // it and pause while it is lapsed. Only standing Watch has no expiry; its
+    // bounds are Stop, the subscription lifecycle and the hourly wake cap.
+    const standing = watch.issuer.realm === 'standing';
     const auth = { id: watch.issuer.authSessionId, expiresAt: watch.issuer.authExpiresAt };
-    if (watch.expiresAt <= now || !options.isLoginCurrent(auth))
+    if (
+      (watch.expiresAt === null ? !standing : watch.expiresAt <= now) ||
+      !options.isLoginCurrent(auth)
+    )
       return { refuse: 'authority_expired' };
     if (s.conversationId !== watch.conversationId) return { refuse: 'authority_required' };
-    return { auth };
+    return { auth, standing };
   };
   // conversation_busy/connection_busy are normal: the wake stays queued.
   const BUSY = new Set(['conversation_busy', 'connection_busy']);
@@ -182,7 +197,7 @@ export function createPrMonitorDelivery(options: {
       }
       return intents;
     },
-    check(delivery, now) {
+    check(delivery, now, recentWakes) {
       const pr = delivery.pr;
       if (delivery.kind !== 'pr-monitor' || !pr) return { cancel: 'conversation_unavailable' };
       let view: PrMonitorObservation;
@@ -204,7 +219,15 @@ export function createPrMonitorDelivery(options: {
       if (view.refreshState !== 'current') return 'defer';
       const runtime = execution(view.subscription);
       if (runtime === 'busy') return 'defer';
-      return runtime === 'ready' ? 'ready' : { cancel: runtime };
+      if (runtime !== 'ready') return { cancel: runtime };
+      // Without the queue's count a standing wake cannot prove the cap: hold it.
+      if (
+        granted.standing &&
+        (!recentWakes ||
+          recentWakes(delivery.recipientSessionId, now - 3_600_000) >= PR_WAKE_STANDING_HOURLY_CAP)
+      )
+        return 'defer';
+      return 'ready';
     },
   };
 }
