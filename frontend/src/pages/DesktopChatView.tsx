@@ -1163,7 +1163,10 @@ function DesktopChatViewContent() {
       );
       return;
     }
-    if (repositoryHandoff.present) return;
+    if (repositoryHandoff.present) {
+      onDelivery?.('failed');
+      return;
+    }
     voice.stopSpeaking();
     storeInterruptMessage(text, {
       images,
@@ -2230,6 +2233,7 @@ function DesktopChatViewContent() {
                           extraToolsReason ??
                           defaultContextReason ??
                           builderSourceReason ??
+                          briefingLaunchReason ??
                           localRuntime.reason ??
                           defaultWorkspaceReason ??
                           (controlsBlocked ? 'Loading conversation settings…' : undefined) ??
