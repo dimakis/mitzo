@@ -47,7 +47,7 @@ import { createSessionRemovalRouter, sessionNeedsSandboxReview } from './session
 import { createSessionRemovalRuntime } from './session-removal-runtime.js';
 import { SessionResourceRemovalService } from './session-resource-removal.js';
 import { createLocalSessionRemoval } from './local-session-removal.js';
-import { getSessionPrompts } from './session-prompt-runtime.js';
+import { getSessionPrompts, peekSessionPrompts } from './session-prompt-runtime.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
 import { summarizeSandboxInventory } from './sandbox-inventory.js';
 import {
@@ -3973,6 +3973,8 @@ export const prMonitorController = createApplicationPrMonitor({
   read: (endpoint, signal, assertCurrent) =>
     executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent),
   eligibleAuthors: (subscription) => [prMonitorReviewer || subscription.github.owner],
+  // Absent before the prompt queue starts: clients show wake status unavailable.
+  deliveryReceipt: (id) => peekSessionPrompts()?.store.prReceipt(id),
   operatorSession: (id) => authenticatedOperatorSession(id),
 });
 // v008: a PR the chat's agent publishes or pushes through the managed GitHub

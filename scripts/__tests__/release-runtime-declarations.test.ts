@@ -286,6 +286,7 @@ it.each(['disabled', 'plist-selector', 'shell-selector', 'dotenv-override', 'pri
       'lib/release-runtime-declarations.mjs',
       'lib/release-openshell-source.mjs',
       'lib/openshell-stack-lock-fields.mjs',
+      'lib/reviewed-handler-registration.mjs',
     ])
       writeFileSync(join(f.next, 'scripts', file), readFileSync(join('scripts', file)));
     symlinkSync(realpathSync('node_modules'), join(f.next, 'node_modules'));

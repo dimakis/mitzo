@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import type { PrMonitorSubscription } from '@mitzo/protocol';
+import type {
+  PrMonitorDeliveryReceipt,
+  PrMonitorProjection,
+  PrMonitorSubscription,
+} from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import type { Connection } from './connections-store.js';
@@ -48,6 +52,11 @@ type Options = {
     assertCurrent: () => void,
   ): Promise<GitHubReadResponse>;
   eligibleAuthors: PrMonitorAuthorPolicy;
+  /** Latest wake receipt owned by the ordinary prompt queue; undefined when
+   * that owner is unavailable, so clients report wake status as unavailable. */
+  deliveryReceipt?(
+    subscriptionId: string,
+  ): { delivery: PrMonitorDeliveryReceipt | null; wakes: number } | undefined;
   /** Agent-publish auto-start: the chat's current operator login, if any. */
   ownerLogin?(conversationId: string): AuthSession | undefined;
   /** Agent-publish auto-start: candidate operator connection IDs. */
@@ -177,9 +186,21 @@ export function createPrMonitorController(options: Options) {
     transport: (endpoint, signal, current, request) =>
       read(endpoint, signal, current, connectionFor(request.subscription).identity!),
   });
+  const withDelivery = (projection: PrMonitorProjection): PrMonitorProjection => {
+    const receipt = options.deliveryReceipt?.(projection.subscription.id);
+    return receipt
+      ? {
+          ...projection,
+          delivery: receipt.delivery,
+          counters: { ...projection.counters, wakes: receipt.wakes },
+        }
+      : projection;
+  };
   function registered(auth: AuthSession, conversationId: string, id: string) {
     authorize(auth);
-    const projection = options.eventStore.prMonitor.projection('ordinary:user', conversationId, id);
+    const projection = withDelivery(
+      options.eventStore.prMonitor.projection('ordinary:user', conversationId, id),
+    );
     assertConversation(projection.subscription);
     return { projection, reviewedScope: scope(projection.subscription) };
   }
@@ -420,7 +441,9 @@ export function createPrMonitorController(options: Options) {
       return options.eventStore.prMonitor
         .list('ordinary:user', id)
         .map((v) =>
-          options.eventStore.prMonitor.projection('ordinary:user', id, v.subscription.id),
+          withDelivery(
+            options.eventStore.prMonitor.projection('ordinary:user', id, v.subscription.id),
+          ),
         );
     },
     reconcileDue: runtime.reconcileDue,
