@@ -52,6 +52,11 @@ export const repositoryCheckoutDefinition: ToolDefinition = {
 export const REPOSITORY_CHECKOUT_GUIDANCE =
   'To work on another GitHub repository, call AttachRepositoryCheckout (repository, optional ref, branch and name) when it is listed. It creates .repository-tasks/<name> inside this workspace from the shared host mirror. Do not run gh repo clone or git clone for an existing GitHub repository: each full clone costs its own object store and node_modules. In a Mitzo repository checkout run npm run setup:dev -- --install, never plain npm install or npm ci, so node_modules comes from the shared dependency store. If AttachRepositoryCheckout is unavailable or reports a named refusal, report it rather than cloning. Never git add the .repository-tasks directory to the parent repository.';
 
+/** Only for routes whose own shell carries the operator's GitHub login (Local Mac
+ * Claude SDK and Local Mac Codex). The tool itself never uses that login. */
+export const PRIVATE_REPOSITORY_CLONE_FALLBACK =
+  'Private repositories only: if AttachRepositoryCheckout reports mirror_fetch_failed for a private repository and this chat has the operator’s GitHub login, clone it natively into this workspace instead (gh repo clone OWNER/REPO .repository-tasks/<name>), then run npm run setup:dev -- --install there for a Mitzo checkout. Use the tool for every public repository.';
+
 /** OpenShell sandboxes cannot see the host mirror, so the tool is not listed there. */
 export const OPENSHELL_REPOSITORY_CHECKOUT_REFUSAL =
   'AttachRepositoryCheckout is unavailable in this OpenShell sandbox (route_unsupported): the host repository mirror is not visible here. For work in another repository, tell the user and suggest a Local Mac chat.';
@@ -83,7 +88,7 @@ const refusalMessages: Record<RepositoryCheckoutRefusal, string> = {
   mirror_invalid:
     'The shared repository mirror failed validation. Report this to the operator. Nothing was created.',
   mirror_fetch_failed:
-    'Fetching the repository from GitHub without credentials failed: it is private, missing or unreachable. This tool attaches public repositories only; a private repository needs an approved repository chat or the operator. Nothing was created.',
+    'Fetching the repository from GitHub without credentials failed: it is private, missing or unreachable. This tool attaches public repositories only. For a private repository, a chat whose shell has the operator’s GitHub login may clone it natively into .repository-tasks/<name>; otherwise use an approved repository chat or ask the operator. Nothing was created.',
 };
 
 function refusal(code: RepositoryCheckoutRefusal) {

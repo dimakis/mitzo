@@ -18,6 +18,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { GitMirrorCommand } from '../git-mirror-store.js';
 import {
   executeRepositoryCheckout,
+  PRIVATE_REPOSITORY_CLONE_FALLBACK,
   REPOSITORY_CHECKOUT_GUIDANCE,
   runPublicGitCommand,
 } from '../repository-checkout-tool.js';
@@ -224,10 +225,18 @@ it('lists the checkout tool for Local Mac Codex with its guidance', () => {
   expect(tools.definitions.map((tool) => tool.name)).toContain('AttachRepositoryCheckout');
   expect(tools.handles('AttachRepositoryCheckout')).toBe(true);
   expect(tools.instructions).toContain(REPOSITORY_CHECKOUT_GUIDANCE);
+  // Its shell carries the operator's login: private repositories may fall back.
+  expect(tools.instructions).toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
 });
 
 it('replaces clone instructions on Codex and API routes with the checkout tool', () => {
   expect(SESSION_TOOL_INSTRUCTIONS).toContain(REPOSITORY_CHECKOUT_GUIDANCE);
+  // API and plain Codex shells have no GitHub login, so no clone fallback there.
+  expect(SESSION_TOOL_INSTRUCTIONS).not.toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
   expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).toContain('AttachRepositoryCheckout');
+  expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
   expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).not.toMatch(/: mkdir, git init, git clone/);
+  expect(PRIVATE_REPOSITORY_CLONE_FALLBACK).toMatch(
+    /^Private repositories only: .*mirror_fetch_failed/,
+  );
 });

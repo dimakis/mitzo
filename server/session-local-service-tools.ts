@@ -20,6 +20,7 @@ import {
 } from './session-knowledge-tools.js';
 import {
   executeRepositoryCheckout,
+  PRIVATE_REPOSITORY_CLONE_FALLBACK,
   REPOSITORY_CHECKOUT_GUIDANCE,
   REPOSITORY_CHECKOUT_TOOL,
   repositoryCheckoutDefinition,
@@ -52,7 +53,10 @@ export function sessionLocalServiceTools(options: {
     instructions:
       (selected.some((tool) => tool.name !== REPOSITORY_CHECKOUT_TOOL)
         ? CONNECTION_ACCESS_INSTRUCTIONS + KNOWLEDGE_TOOL_INSTRUCTIONS
-        : '') + (names.has(REPOSITORY_CHECKOUT_TOOL) ? `\n${REPOSITORY_CHECKOUT_GUIDANCE}\n` : ''),
+        : '') +
+      (names.has(REPOSITORY_CHECKOUT_TOOL)
+        ? `\n${REPOSITORY_CHECKOUT_GUIDANCE} ${PRIVATE_REPOSITORY_CLONE_FALLBACK}\n`
+        : ''),
     handles: (name: string) => names.has(name),
     async execute(
       name: string,

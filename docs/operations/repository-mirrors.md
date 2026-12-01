@@ -51,7 +51,10 @@ The tool runs on the host, outside any OS sandbox, so it keeps two boundaries:
   prompt, so only public repositories can be attached. A private repository
   fails with `mirror_fetch_failed` before any seeding, even if the mirror holds
   it from an authorized server preparation. Private repositories keep their
-  existing approved routes (repository chats, or a chat's own login).
+  existing approved routes: repository chats, or, on routes whose shell carries
+  the operator's GitHub login (Local Mac Claude SDK and Local Mac Codex), a
+  native clone into `.repository-tasks/<name>` after that named refusal. API
+  and other Codex routes have no login and report the refusal instead.
 - **Placement.** The checkout is built in host-only staging, then moved into the
   workspace with directory-relative, no-follow operations
   (`open(O_NOFOLLOW|O_DIRECTORY)` and `renameat`): `.repository-tasks` must be

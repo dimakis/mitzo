@@ -41,6 +41,7 @@ import {
   sdkRepositoryPreparationApproval,
 } from '../sdk-local-repository-tools.js';
 import { REPOSITORY_TASK_CLONE_HINT } from '../sdk-worktree-routing.js';
+import { PRIVATE_REPOSITORY_CLONE_FALLBACK } from '../repository-checkout-tool.js';
 import { executeTaskOperation } from '../task-execution-operation.js';
 import { TaskExecutionStore } from '../task-execution-store.js';
 import {
@@ -353,9 +354,17 @@ it('guides Claude to a mirror-seeded workspace checkout and keeps linked storage
   for (const guidance of [SDK_REPOSITORY_INSTRUCTIONS, REPOSITORY_TASK_CLONE_HINT]) {
     expect(guidance).toContain('AttachRepositoryCheckout');
     expect(guidance).toContain('.repository-tasks/<name>');
-    // No route still instructs a private full clone.
-    expect(guidance).not.toMatch(/(?<!not run )gh repo clone OWNER/);
   }
+  // Public repositories always use the mirror. The chat's own login may clone
+  // only a private repository, and only after the tool's named refusal.
+  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain(
+    'Do not run gh repo clone or git clone for an existing GitHub repository',
+  );
+  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
+  expect(SDK_REPOSITORY_INSTRUCTIONS.replace(PRIVATE_REPOSITORY_CLONE_FALLBACK, '')).not.toMatch(
+    /(?<!not run )gh repo clone OWNER/,
+  );
+  expect(REPOSITORY_TASK_CLONE_HINT).not.toContain('gh repo clone');
   expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('npm run setup:dev -- --install');
   expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('TaskExecution operation commit');
   expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('command approval is not publication consent');

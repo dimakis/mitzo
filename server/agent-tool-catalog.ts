@@ -197,7 +197,7 @@ export function agentToolCatalog(): AgentToolCatalogEntry[] {
                           : source === 'Repositories'
                             ? 'Requires an authorized repository connection for the selected account.'
                             : source === 'Repository checkouts'
-                              ? 'Requires Agent or Auto mode and a host workspace. The host fetches the shared repository mirror with its GitHub login; the checkout is created only inside this chat workspace. OpenShell chats receive a named refusal because the mirror is not visible there.'
+                              ? 'Requires Agent or Auto mode and a host workspace. Public repositories only: the host fetches the shared repository mirror without any GitHub credentials, and the checkout is created only inside this chat workspace. OpenShell chats receive a named refusal because the mirror is not visible there.'
                               : tool.name === 'GitHubRead'
                                 ? 'Public reads use no credentials and follow current tool policy. Authenticated reads require approved repository access.'
                                 : source === 'GitHub publishing'
