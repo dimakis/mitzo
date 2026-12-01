@@ -53,6 +53,8 @@ import { ChatInput } from './ChatInput';
 import { ChatStatusMessage } from './ChatStatusMessage';
 import { ChatArea, type ChatAreaProps } from './ChatArea';
 import { useConversationAgentRoster } from '../hooks/useConversationAgentRoster';
+import { useSeatApprovals, type ApprovalFetch } from '../hooks/useSeatApprovals';
+import { SeatApprovals } from './SeatApprovals';
 import { ConversationAgentsPanelContext } from '../lib/conversation-agents-panel';
 import {
   SharedConversationComposerContext,
@@ -61,7 +63,7 @@ import {
 
 const applicationApi = new MitzoApiClient(apiFetch);
 const EMPTY_CONTEXT: string[] = [];
-type Host = ReturnType<typeof useSharedConversation>;
+type Host = ReturnType<typeof useSharedConversation> & { approvalFetch?: ApprovalFetch };
 const Context = createContext<Host | null>(null);
 /**
  * A new chat is selected before its durable session row exists, so source setup
@@ -122,9 +124,14 @@ export function OrdinarySharedConversationHost({
 }
 export function SharedConversationHost({
   children,
+  approvalFetch,
   ...options
-}: Parameters<typeof useSharedConversation>[0] & { children: ReactNode }) {
-  const value = useSharedConversation(options);
+}: Parameters<typeof useSharedConversation>[0] & {
+  children: ReactNode;
+  /** Inbox reads/responses for seat approvals; defaults to the authenticated API. */
+  approvalFetch?: ApprovalFetch;
+}) {
+  const value: Host = { ...useSharedConversation(options), approvalFetch };
   const owner = useMemo(
     () => ({ source: options.sourceConversationId, auth: options.authScope, api: options.api }),
     [options.sourceConversationId, options.authScope, options.api],
@@ -718,6 +725,17 @@ function SharedConversationBodyContent({
     memberIds: view?.participantSessionIds ?? [],
     targets: selectedIds.flatMap((id) => (stopTargets.get(id) ? [stopTargets.get(id)!] : [])),
   });
+  // Seats are separate sessions this device is not watching, so their live
+  // approval events never reach this view. Their Inbox records do.
+  const ownsDiscussion =
+    !!host?.active && !host.historySource && host.sourceConversationId === sourceConversationId;
+  const seatApprovals = useSeatApprovals({
+    seatIds: ownsDiscussion
+      ? (view?.participantSessionIds ?? []).filter((id) => id !== sourceConversationId)
+      : [],
+    names: host?.names ?? {},
+    fetcher: host?.approvalFetch,
+  });
   if (!host || host.sourceConversationId !== sourceConversationId) return children;
   const { presentation, sending, progress, promptContext, forwarding, names } = host;
   const { draft, projection, composerResponders } = presentation;
@@ -963,6 +981,9 @@ function SharedConversationBodyContent({
         children
       )}
       {ordinaryTools}
+      {ownsDiscussion && (
+        <SeatApprovals state={seatApprovals} sourceApprovalOpen={!!originalHistory.permission} />
+      )}
       {!host.active && (
         <ChatStatusMessage
           error={

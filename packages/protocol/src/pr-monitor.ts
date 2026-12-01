@@ -194,13 +194,51 @@ export type PrMonitorObservation = {
   diagnostic: PrMonitorDiagnostic | null;
   counters: { observations: number; distinctEvents: number; modelTurns: 0 };
 };
+/** Durable wake receipt, keyed to canonical event identities on one head
+ * generation. Owned by the ordinary prompt queue, not by observation. */
+export const PrMonitorDeliveryStateSchema = z.enum([
+  'queued',
+  'delivered',
+  'blocked',
+  'failed',
+  'uncertain',
+  'cancelled',
+]);
+export const PrMonitorDeliveryReasonSchema = z.enum([
+  'authority_required',
+  'authority_expired',
+  'authority_revoked',
+  'runtime_unsupported',
+  'conversation_unavailable',
+  'connection_unavailable',
+  'permission_lost',
+  'openshell_detached',
+  'admission_refused',
+  'stale_head',
+]);
+export type PrMonitorDeliveryReason = z.infer<typeof PrMonitorDeliveryReasonSchema>;
+export const PrMonitorDeliveryReceiptSchema = z.strictObject({
+  id: z.string().min(1).max(200),
+  commandId: z.string().min(1).max(200).nullable(),
+  eventIds: z.array(digest).min(1).max(20),
+  headSha: sha,
+  generation: revision.min(1),
+  state: PrMonitorDeliveryStateSchema,
+  reason: PrMonitorDeliveryReasonSchema.nullable(),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export type PrMonitorDeliveryReceipt = z.infer<typeof PrMonitorDeliveryReceiptSchema>;
 /** Bounded shared view; event history stays with the persistence owner. Consumers
  * must check refreshState, eligibility revision and authority before delivery. */
-export type PrMonitorProjection = PrMonitorObservation & {
+export type PrMonitorProjection = Omit<PrMonitorObservation, 'counters'> & {
   version: 1;
   hiddenEvents: number;
   /** revokedAt of the current Watch authority (null when unrevoked or absent). */
   watchRevokedAt?: number | null;
+  /** Optional until every server exposes delivery: absent means unavailable. */
+  delivery?: PrMonitorDeliveryReceipt | null;
+  counters: PrMonitorObservation['counters'] & { wakes?: number };
   revocationPending: {
     requestId: string;
     expectedRevision: number;

@@ -157,8 +157,11 @@ export function registerWorkspaceRuntimeAuthorityPaths(
 export function workspaceRuntimeAuthorityPaths(): string[] {
   // Public verified dependency bytes remain readable. The fixed host namespace
   // is write authority even before the first seed, including future versions.
+  // The shared Git mirrors follow the same rule: checkouts copy their packs, and
+  // only the host server fetches into them.
   registerWorkspaceRuntimeAuthorityPaths([
     join(userInfo().homedir, '.local', 'share', 'mitzo-dependency-store'),
+    join(userInfo().homedir, '.local', 'share', 'mitzo-git-mirrors'),
   ]);
   const configured = configuredWorkspaceRuntimePrivatePaths();
   registerWorkspaceRuntimeAuthorityPaths(configured, configured.slice(0, 2));
