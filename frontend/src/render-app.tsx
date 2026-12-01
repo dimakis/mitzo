@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
+import type { Root } from 'react-dom/client';
 import { MitzoStoreProvider } from '@mitzo/client/hooks';
 import { App } from './App';
 import { startAuthentication } from './lib/startup-auth';
@@ -19,10 +19,13 @@ if ('serviceWorker' in navigator) {
   });
 }
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <MitzoStoreProvider value={clientStore}>
-      <App />
-    </MitzoStoreProvider>
-  </StrictMode>,
-);
+/** Replaces the boot shell already painted into the root by `boot.tsx`. */
+export function renderApp(root: Root): void {
+  root.render(
+    <StrictMode>
+      <MitzoStoreProvider value={clientStore}>
+        <App />
+      </MitzoStoreProvider>
+    </StrictMode>,
+  );
+}

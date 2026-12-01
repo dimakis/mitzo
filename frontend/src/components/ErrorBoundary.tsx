@@ -1,5 +1,6 @@
 import { Component, type ReactNode, type ErrorInfo } from 'react';
 import { RouteLoadError } from '../lib/lazy-route';
+import { reportClientError } from '../lib/client-diagnostics';
 
 interface Props {
   children: ReactNode;
@@ -20,6 +21,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[ErrorBoundary]', error, info.componentStack);
+    reportClientError('error_boundary', error);
   }
 
   handleReset = () => {
