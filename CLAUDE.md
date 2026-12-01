@@ -28,6 +28,8 @@ npm run format:check # Prettier (check only)
 npm test             # Vitest — full suite
 ```
 
+Vitest (`tests/support/isolated-test-environment.ts`) and `npm run dev`, `dev:server` and `start:dev` (`scripts/run-isolated.mjs`) never inherit the caller's service environment. They drop `MITZO_*`, `TELOS_*`, `LOKI_*`, provider, telemetry and credential variables, and point `REPO_PATH` and `HOME` at per-run temporary directories. A test that needs such a variable sets its own fake. The only inherited exceptions are the test switches in `TEST_CONTROL_VARIABLES` (`scripts/lib/test-environment.mjs`), which production code never reads.
+
 **Deployment:** Mitzo runs as a launchd service (`com.mitzo.server`). The server is compiled to JS via `tsc` (not live-transpiled). Run `npm run deploy` to build and restart. Logs in `logs/server-{stdout,stderr}.log`.
 
 Pre-commit hooks (husky + lint-staged) run lint and format on staged files. Conventional commit messages enforced via commitlint. **Pre-commit hooks are not a substitute for CI** — they only check staged files of specific types. Always verify CI passes after pushing (see `.cursor/rules/ci-discipline.mdc`).
