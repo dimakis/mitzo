@@ -12,16 +12,23 @@ import {
 } from '../chat-websocket.js';
 
 function fakeSocketPair() {
+  // bytesWritten includes queued bytes, as on net.Socket; writableLength is the queue.
+  const socket = Object.assign(new EventEmitter(), { bytesWritten: 0, writableLength: 0 });
   const ws = Object.assign(new EventEmitter(), {
     OPEN: 1,
     readyState: 1,
-    ping: vi.fn(),
+    // An idle dead peer's kernel buffer still accepts each small ping;
+    // behind a backlog the ping queues like any other write.
+    ping: vi.fn(() => {
+      socket.bytesWritten += 2;
+      if (socket.writableLength > 0) socket.writableLength += 2;
+    }),
     terminate: vi.fn(() => {
       ws.readyState = 3;
       ws.emit('close', 1006, Buffer.alloc(0));
     }),
   });
-  return { ws, socket: new EventEmitter() };
+  return { ws, socket };
 }
 
 describe('chat socket liveness', () => {
@@ -77,6 +84,30 @@ describe('chat socket liveness', () => {
     }
     expect(ws.terminate).not.toHaveBeenCalled();
     expect(ws.ping).toHaveBeenCalledTimes(10);
+  });
+
+  it('keeps a socket whose large download is still draining, but not a stalled backlog', () => {
+    vi.useFakeTimers();
+    const { ws, socket } = fakeSocketPair();
+    const log = { info: vi.fn(), warn: vi.fn() };
+    superviseChatSocket(ws as never, socket as never, {
+      connectionId: 'conn-3',
+      intervalMs: 1_000,
+      log,
+    });
+    // A restore with images is queued; pings wait behind it and the phone sends nothing.
+    socket.bytesWritten = 8_000_000;
+    socket.writableLength = 8_000_000;
+    for (let tick = 0; tick < 6; tick++) {
+      vi.advanceTimersByTime(1_000);
+      socket.writableLength -= 500_000; // the kernel accepted more: the peer is acking
+    }
+    expect(ws.terminate).not.toHaveBeenCalled();
+
+    // The peer vanishes mid-download: the backlog stops draining.
+    vi.advanceTimersByTime(3_000);
+    expect(ws.terminate).toHaveBeenCalledOnce();
+    expect(log.info).toHaveBeenCalledOnce();
   });
 });
 
