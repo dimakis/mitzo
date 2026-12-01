@@ -378,7 +378,61 @@ it('does not let a superseded success clear a newer publication failure', async 
   const newer = f.store.reconcile(f.signal);
   f.settle[2](new KnowledgeAdapterError('builder_unavailable'));
   expect((await newer).freshness).toMatchObject({ status: 'stale' });
-  f.settle[1](a);
-  await older;
+  const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+  f.settle[1](b);
+  // The superseded turn is served the host's retained bundle, visibly stale.
+  expect(await older).toMatchObject({
+    sourceCommit: a.sourceCommit,
+    seed: a.seed,
+    freshness: { status: 'stale', reason: 'builder_unavailable' },
+  });
   expect(f.store.freshness()).toMatchObject({ status: 'stale', reason: 'builder_unavailable' });
+});
+
+it('keeps its own verified bundle when a newer reconciliation failed with nothing retained', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const older = f.store.reconcile(f.signal);
+  const newer = f.store.reconcile(f.signal);
+  const original = new KnowledgeAdapterError('builder_unavailable');
+  f.settle[1](original);
+  await expect(newer).rejects.toBe(original);
+  f.settle[0](a);
+  expect(await older).toMatchObject({
+    sourceCommit: a.sourceCommit,
+    seed: a.seed,
+    freshness: { status: 'current', sourceCommit: a.sourceCommit },
+  });
+});
+
+it('never serves a superseded turn a bundle that failed re-verification', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+  const first = f.store.reconcile(f.signal);
+  f.settle[0](a);
+  await first;
+  const older = f.store.reconcile(f.signal);
+  const newer = f.store.reconcile(f.signal);
+  writeFileSync(join(a.seed, 'AGENTS.md'), 'unaccepted');
+  const original = new KnowledgeAdapterError('builder_unavailable');
+  f.settle[2](original);
+  // The newer turn refuses: its retained bundle was rejected.
+  await expect(newer).rejects.toBe(original);
+  f.settle[1](b);
+  // The older turn keeps the bundle it verified, never the rejected one.
+  expect(await older).toMatchObject({ sourceCommit: b.sourceCommit, seed: b.seed });
+});
+
+it('re-verifies the host selection before serving it to a superseded turn', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+  const older = f.store.reconcile(f.signal);
+  const newer = f.store.reconcile(f.signal);
+  f.settle[1](b);
+  await newer;
+  writeFileSync(join(b.seed, 'AGENTS.md'), 'unaccepted');
+  f.settle[0](a);
+  expect(await older).toMatchObject({ sourceCommit: a.sourceCommit, seed: a.seed });
 });

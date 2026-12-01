@@ -132,12 +132,26 @@ export function lastKnownGoodKnowledgeStore(
   // Only a fresh reconciliation passes the publisher's freshness barrier, so only
   // it clears a failure or advances verifiedAt. Prewarm observes an existing
   // snapshot and must not make a failing publication look current.
-  const remember = (selection: KnowledgeBundleSelection, attempt: number) => {
+  const remember = (selection: KnowledgeBundleSelection, attempt: number, signal: AbortSignal) => {
     if (!newestReconcile(attempt)) {
       // A newer reconciliation already decided: serve the host's selection with its
-      // true freshness, so this turn never reports an older commit as current.
-      if (served && latest) return { ...served, freshness: latest };
-      // No newer selection exists; this verified bundle is the newest available.
+      // true freshness, so this turn never reports an older commit as current. Like
+      // any retained bundle, it is re-verified completely before this use.
+      if (served && latest) {
+        try {
+          reverifiedKnowledgeBundle(served, options.enrollment, signal);
+          return { ...served, freshness: latest };
+        } catch (error) {
+          signal.throwIfAborted();
+          served = undefined;
+          options.log?.warn('Host knowledge selection failed re-verification', {
+            stage: 'knowledge_last_known_good',
+            code: 'knowledge_served_bundle_rejected',
+            errorName: error instanceof Error ? error.name : 'unknown',
+          });
+        }
+      }
+      // No verified newer selection exists; this turn keeps the bundle it verified.
       return {
         ...selection,
         freshness: {
@@ -235,6 +249,8 @@ export function lastKnownGoodKnowledgeStore(
           record = retained(signal);
         } catch (retainedError) {
           signal.throwIfAborted();
+          // The rejected bundle can no longer be served to any turn.
+          if (current.applied) served = undefined;
           // A damaged or tampered bundle is never served; refuse with the original cause.
           options.log?.warn('Retained knowledge bundle failed re-verification', {
             stage: 'knowledge_last_known_good',
@@ -270,7 +286,7 @@ export function lastKnownGoodKnowledgeStore(
           freshness: stale,
         };
       }
-      return remember(fresh, attempt);
+      return remember(fresh, attempt, signal);
     },
     ...(store.prewarm
       ? {
