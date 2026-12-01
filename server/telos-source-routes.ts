@@ -201,6 +201,25 @@ export function createTelosSourceRouter(options: {
       );
     },
   );
+  /** Content-free reconciled status of one started save, by its original permId. */
+  router.get(
+    '/api/telos/work/source/permissions/:permId/status',
+    options.operatorAuth,
+    async (req, res) => {
+      const actor = authority(res);
+      if (!actor) return;
+      const input = z
+        .strictObject({ permId: TelosWorkIdSchema, sessionId: TelosWorkIdSchema })
+        .safeParse({ permId: req.params.permId, ...req.query });
+      if (!input.success) {
+        res.status(400).json({ code: 'invalid', error: 'Invalid source permission' });
+        return;
+      }
+      await run(res, actor, (_capture, approval) =>
+        approval.saveStatus(input.data.permId, input.data.sessionId, actor),
+      );
+    },
+  );
   router.get(
     '/api/telos/work/source/permissions/:permId/materials',
     options.operatorAuth,

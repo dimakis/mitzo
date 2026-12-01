@@ -386,9 +386,8 @@ export function dismissReviewedTelosSourcePermission(
   if (canonicalCreation && itemId !== canonicalCreation.item.id) return false;
   if (knownItemId && itemId !== knownItemId) return false;
   // Without the owner's reconciliation, only a retained receipt proves completion.
-  const saveStatus =
-    reconciled?.saveStatus ??
-    (saved?.receipt ? 'completed' : canonicalCreation ? 'outcome_created' : 'unconfirmed');
+  // A known canonical item alone does not prove whether its source was attached.
+  const saveStatus = reconciled?.saveStatus ?? (saved?.receipt ? 'completed' : 'unconfirmed');
   if (saveStatus === 'not_created' && itemId !== undefined) return false;
   const message = JSON.stringify(
     TelosSourceRecoveryDismissalSchema.parse({

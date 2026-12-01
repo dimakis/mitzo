@@ -20,6 +20,7 @@ import {
   TelosOutcomeProposalSchema,
   type TelosOutcomeRevisionRequest,
   type TelosOutcomeRevisionReceipt,
+  TELOS_DISMISSED_SAVE_CONFLICT,
 } from '@mitzo/protocol';
 import { TelosWorkError } from './telos-work-store.js';
 
@@ -360,10 +361,6 @@ export class TelosSourceApprovalStore {
     return row.dismissed === 1;
   }
   assertActive(id: string) {
-    if (this.dismissed(id))
-      throw new TelosWorkError(
-        'conflict',
-        'This reviewed save was dismissed and can no longer write. A new request needs fresh approval.',
-      );
+    if (this.dismissed(id)) throw new TelosWorkError('conflict', TELOS_DISMISSED_SAVE_CONFLICT);
   }
 }

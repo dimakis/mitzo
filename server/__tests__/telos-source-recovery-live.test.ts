@@ -13,6 +13,7 @@ import { handlePermissionResponseV2 } from '../ws-handler-v2.js';
 import { NativeCommandRegistry } from '../native-commands.js';
 import { formatTelosPermissionDenial } from '../telos-tool.js';
 import { TelosSourceSaveUncertainError } from '../telos-source-approval.js';
+import { TelosWorkStore } from '../telos-work-store.js';
 import {
   claimTransportConnection,
   releaseTransportConnection,
@@ -57,8 +58,12 @@ function fixture() {
 }
 
 /** Review, preview and approve one native outcome proposal through the real owner. */
-async function reviewedSave(f: Fixture, arrange: () => void = () => {}) {
-  const permission = await f.request({ kind: 'create', marker: 'native' });
+async function reviewedSave(
+  f: Fixture,
+  arrange: () => void = () => {},
+  kind: 'create' | 'adopt' = 'create',
+) {
+  const permission = await f.request({ kind, marker: 'native' });
   const permId = String(permission.permId);
   const review = await f.service.review(permId, 'planning', f.actor);
   const message = review.messages[1];
@@ -206,12 +211,18 @@ it('reconciles a dismissed save whose canonical write committed but whose acknow
     itemId: 'created-1',
     nextAction: expect.stringContaining('read itemId'),
   });
-  // The permId stays a queryable recovery identity after dismissal.
-  expect((await f.service.review(permId, 'planning', f.actor)).recovery).toMatchObject({
+  // The permId stays a queryable, content-free recovery identity after dismissal.
+  expect(f.service.saveStatus(permId, 'planning', f.actor)).toEqual({
+    permId,
+    sessionId: 'planning',
+    toolUseId: expect.any(String),
+    operation: 'create',
     dismissed: true,
-    receipt: null,
     reconciliation: { saveStatus: 'outcome_created', itemId: 'created-1' },
   });
+  expect(() => f.service.saveStatus(permId, 'planning', { kind: 'operator', id: 'other' })).toThrow(
+    /another operator/,
+  );
   await expect(f.service.approve(permId, approval, f.actor)).rejects.toThrow(/dismissed/);
   expect(f.retainedOwnerCounts()).toMatchObject({
     canonicalCalls: 1,
@@ -237,7 +248,7 @@ it('proves a dismissed save that never wrote was not created and fences any late
   expect(result).not.toHaveProperty('itemId');
   expect(result.nextAction).toContain('No outcome was created');
   await expect(f.service.approve(permId, approval, f.actor)).rejects.toThrow(/dismissed/);
-  expect((await f.service.review(permId, 'planning', f.actor)).recovery?.reconciliation).toEqual({
+  expect(f.service.saveStatus(permId, 'planning', f.actor).reconciliation).toEqual({
     saveStatus: 'not_created',
   });
   expect(f.retainedOwnerCounts()).toMatchObject({
@@ -261,6 +272,62 @@ it('fences a canonical write that races its dismissal inside the creator authori
   expect(String(failure)).toMatch(/dismissed/);
   expect(await agentResult(f)).toMatchObject({ permId, saveStatus: 'not_created' });
   expect(f.retainedOwnerCounts()).toMatchObject({ canonicalCreates: 0 });
+});
+
+it('reports unconfirmed with the known item when reconciliation is unavailable after the fence', async () => {
+  const f = fixture();
+  const { permId, approval } = await reviewedSave(f, () => f.loseNextSaveResponse());
+  const outcome = vi
+    .spyOn(TelosWorkStore.prototype, 'sourceCreationOutcome')
+    .mockImplementationOnce(() => {
+      throw Error('Offline fixture reconciliation read failed');
+    });
+  cleanup.push(() => outcome.mockRestore());
+  expect(transportDismissal(f).dismiss(permId)).toBe(true);
+  expect(outcome).toHaveBeenCalledTimes(1);
+  // A known canonical item alone does not prove its source was attached.
+  const result = await agentResult(f);
+  expect(result).toMatchObject({ permId, saveStatus: 'unconfirmed', itemId: 'created-1' });
+  expect(result.nextAction).toContain('Dismissal does not prove the save failed');
+  // The fence still committed. This save had in fact completed, so a later
+  // read only reconciles its existing receipt; it performs no new write.
+  const before = f.retainedOwnerCounts();
+  await expect(f.service.approve(permId, approval, f.actor)).resolves.toMatchObject({
+    receipt: { work: { itemId: 'created-1' } },
+  });
+  expect(f.retainedOwnerCounts()).toEqual(before);
+  expect(f.retainedOwnerCounts()).toMatchObject({ canonicalCalls: 1, canonicalCreates: 1 });
+});
+
+it('labels an uncertain adoption as attaching to the existing item and keeps its target on dismissal', async () => {
+  const f = fixture();
+  const { permId, failure } = await reviewedSave(
+    f,
+    () => {
+      f.service.capture.adopt = async () => {
+        throw Error('Offline fixture lost the adoption response');
+      };
+    },
+    'adopt',
+  );
+  expect(failure).toBeInstanceOf(TelosSourceSaveUncertainError);
+  expect((failure as TelosSourceSaveUncertainError).stage).toBe('source_attach');
+  expect((failure as Error).message).toContain(
+    'attaching the reviewed source to the existing item',
+  );
+  expect((failure as Error).message).not.toMatch(/created/);
+  expect(transportDismissal(f).dismiss(permId)).toBe(true);
+  expect(await agentResult(f)).toMatchObject({
+    permId,
+    saveStatus: 'unconfirmed',
+    itemId: 'studio',
+  });
+  expect(f.service.saveStatus(permId, 'planning', f.actor)).toMatchObject({
+    operation: 'adopt',
+    dismissed: true,
+    reconciliation: { saveStatus: 'unconfirmed', itemId: 'studio' },
+  });
+  expect(f.retainedOwnerCounts()).toMatchObject({ canonicalCalls: 0 });
 });
 
 it('keeps pre-save cancellation distinct from dismissing a started save', async () => {

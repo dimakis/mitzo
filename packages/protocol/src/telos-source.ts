@@ -245,6 +245,21 @@ export const TelosReviewedSaveReconciliationSchema = z
     'Reconciled save identity is inconsistent',
   );
 export type TelosReviewedSaveReconciliation = z.infer<typeof TelosReviewedSaveReconciliationSchema>;
+/** Status-only read of one retained save by its original permId. It carries no
+ * reviewed source content, so it stays available after dismissal or after the
+ * original invocation's authority has ended. */
+export const TelosReviewedSaveStatusViewSchema = z.strictObject({
+  permId: TelosWorkIdSchema,
+  sessionId: TelosWorkIdSchema,
+  toolUseId: z.string().min(1).max(1000),
+  operation: z.enum(['create', 'adopt']),
+  dismissed: z.boolean(),
+  reconciliation: TelosReviewedSaveReconciliationSchema,
+});
+export type TelosReviewedSaveStatusView = z.infer<typeof TelosReviewedSaveStatusViewSchema>;
+/** Fixed conflict text for any write attempt on a dismissed save. */
+export const TELOS_DISMISSED_SAVE_CONFLICT =
+  'This reviewed save was dismissed and can no longer write. A new request needs fresh approval.';
 export const TELOS_DISMISSED_SAVE_NEXT_ACTION = {
   completed:
     'Do not create another outcome or retry creation. The original save completed; read itemId to continue. Further creation requires a new explicit operator request.',

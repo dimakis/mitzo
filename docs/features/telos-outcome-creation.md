@@ -142,16 +142,26 @@ The agent receives one of these statuses:
 | `not_created`     | The fence preceded any canonical write; none can follow    | no         |
 | `unconfirmed`     | Reconciliation was unavailable (logged with a stable code) | when known |
 
+An unfinished adoption is also `unconfirmed` with its existing target `itemId`;
+adoption never creates an item. Without the owner's reconciliation, a known
+canonical item alone is reported as `unconfirmed`, not `outcome_created`.
+
 Each status has a fixed `nextAction`. Before dismissal, a retained save that has
 not written is reported as `unconfirmed`, because a retry could still create it.
-The original `permId` and conversation remain the recovery identity: the
-operator's retained review read returns `recovery.reconciliation` and `dismissed`
-after dismissal too. Pre-save cancellation still returns
-`telos_proposal_cancelled` and retains no approval, so it cannot be confused
-with a started save.
+The original `permId` and conversation remain the recovery identity.
+`GET /api/telos/work/source/permissions/:permId/status?sessionId=…` returns the
+content-free reconciled status to the owning operator, including after dismissal
+and after the original invocation's authority ended. The content-bearing retained
+review keeps its original native-invocation and material-scope checks. A stale
+card that retries a dismissed save receives a fixed conflict and is blocked.
+Reconciliation reads the work store read-only after the fence commits.
+Pre-save cancellation still returns `telos_proposal_cancelled` and retains no
+approval, so it cannot be confused with a started save.
 
-Uncertain save responses now carry a fixed stage (`prepare`, `canonical_create`
-or `source_capture`) and a stage-specific sanitized message, which the review
-card shows with the operation. A recovery card whose outcome exists but whose
-source attachment did not finish names the created item. Recovery listing and
-dismissal failures are now logged with stable codes instead of being discarded.
+Uncertain save responses now carry a fixed stage and a stage-specific sanitized
+message, which the review card shows with the operation: `prepare` (no item yet),
+`canonical_create`, `source_capture` (the item exists, including one created by
+an earlier attempt whose acknowledgement was lost) or `source_attach`
+(adoption). A recovery card whose outcome exists but whose source attachment did
+not finish names the created item. Recovery listing and dismissal failures are
+now logged with stable codes instead of being discarded.

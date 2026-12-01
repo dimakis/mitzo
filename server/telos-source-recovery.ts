@@ -43,7 +43,8 @@ export function createTelosSourcePermissionRecovery(dbPath: () => string) {
         let reconciliation: TelosReviewedSaveReconciliation | undefined;
         let work: TelosWorkStore | undefined;
         try {
-          work = new TelosWorkStore(dbPath(), { ordinaryConversation: () => false });
+          // Read-only: no write lock or schema initialization after the fence.
+          work = TelosWorkStore.openReadOnly(dbPath(), { ordinaryConversation: () => false });
           reconciliation = reconcileReviewedSave(
             record,
             { store, work },

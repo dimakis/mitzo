@@ -10,6 +10,7 @@ import type {
   TelosSourcePacket,
   TelosOutcomeRevisionRequest,
 } from '@mitzo/protocol';
+import { TELOS_DISMISSED_SAVE_CONFLICT } from '@mitzo/protocol';
 import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
 import { createBrowserId } from '../lib/browser-crypto';
 import { UiIcon } from './UiIcon';
@@ -759,6 +760,16 @@ export function useTelosSourceReview({
           setPreviewInput(null);
           setBlocked(true);
           setError('Sign in again before reviewing this request.');
+        } else if (
+          code === 'conflict' &&
+          failure instanceof Error &&
+          failure.message === TELOS_DISMISSED_SAVE_CONFLICT
+        ) {
+          // A dismissed save can never write again; retrying cannot succeed.
+          setBlocked(true);
+          setError(
+            'This save was dismissed and can no longer write. Anything already saved is kept. A new request needs fresh approval.',
+          );
         } else if (code && !['save_uncertain', 'unavailable'].includes(code)) {
           const retrySameSave = (recoveryOnly || prepared.knownDurable) && code === 'conflict';
           setBlocked(!retrySameSave);

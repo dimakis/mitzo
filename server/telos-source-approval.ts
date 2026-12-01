@@ -23,6 +23,7 @@ import {
   TelosOutcomeRevisionRequestSchema,
   TelosOutcomeRevisionReceiptSchema,
   type TelosReviewedSaveReconciliation,
+  TelosReviewedSaveStatusViewSchema,
 } from '@mitzo/protocol';
 import { TelosWorkError, type TelosWorkActor, type TelosWorkStore } from './telos-work-store.js';
 import { TelosSourceCapture, reviewedCreationIdentity } from './telos-source-capture.js';
@@ -66,8 +67,12 @@ function latestExchange(
 }
 /** Where an unexpected save failure stopped. The visible message is fixed per
  * stage; the private cause stays on the error for the route's sanitized log. */
-export type TelosSourceSaveStage = 'prepare' | 'canonical_create' | 'source_capture';
+export type TelosSourceSaveStage =
+  'prepare' | 'canonical_create' | 'source_capture' | 'source_attach';
 const SAVE_UNCERTAIN_MESSAGE: Record<TelosSourceSaveStage, string> = {
+  /** Adoption: the item already existed; nothing is created. */
+  source_attach:
+    'Source save uncertain: attaching the reviewed source to the existing item is unconfirmed. Retry the exact original reviewed request to finish it.',
   prepare:
     'Source save uncertain: it stopped before creating the outcome. Retry the exact original reviewed request, or dismiss it.',
   canonical_create:
@@ -353,6 +358,40 @@ export class TelosSourceApproval {
     this.options.store.revisionDelivered(permId);
     return record.receipt;
   }
+  /** The stage a failure would interrupt before this attempt reaches the creator.
+   * A prior attempt may already have created the item without its acknowledgement
+   * being observed, so the capture owner is consulted, not only the observed receipt.
+   * If that read fails, use the neutral canonical_create wording. */
+  private initialSaveStage(
+    record: RetainedTelosSourceApproval,
+    actor: TelosWorkActor,
+  ): TelosSourceSaveStage {
+    if (record.operation.kind === 'adopt') return 'source_attach';
+    try {
+      return reconcileReviewedSave(record, this.options, actor).itemId
+        ? 'source_capture'
+        : 'prepare';
+    } catch {
+      // Expected fallback: the actual save attempt below reports any store failure.
+      return 'canonical_create';
+    }
+  }
+  /** Content-free status of one retained save by its original permId. It needs
+   * only the owning operator, so it remains available after dismissal and after
+   * the original invocation's authority ended. It never writes or resumes. */
+  saveStatus(permId: string, sessionId: string, actor: TelosWorkActor) {
+    const actorId = this.operator(actor);
+    const retained = this.options.store.lookup(permId, sessionId, actorId);
+    if (!retained) throw new TelosWorkError('not_found', 'No reviewed save was started');
+    return TelosReviewedSaveStatusViewSchema.parse({
+      permId,
+      sessionId,
+      toolUseId: retained.proof.toolUseId,
+      operation: retained.operation.kind,
+      dismissed: this.options.store.dismissed(retained.id),
+      reconciliation: reconcileReviewedSave(retained, this.options, actor),
+    });
+  }
   async review(
     permId: string,
     sessionId: string,
@@ -364,10 +403,10 @@ export class TelosSourceApproval {
       retained = this.options.store.lookup(permId, sessionId, actorId);
     if (retained) {
       this.reconcileCompletedCreation(retained, actor);
-      // A dismissed save stays queryable by permId; it cannot write, so it
-      // needs no current native invocation or material scope.
+      // Retained source content keeps its original read checks, dismissed or
+      // not. saveStatus() is the content-free read for a dismissed save.
+      this.preparedMaterialCurrent(retained, actor)?.();
       const dismissed = this.options.store.dismissed(retained.id);
-      if (!dismissed) this.preparedMaterialCurrent(retained, actor)?.();
       const reconciliation = reconcileReviewedSave(retained, this.options, actor);
       const { preview, input, proof, operation, receipt } = retained;
       return TelosSourcePermissionReviewSchema.parse({
@@ -693,10 +732,7 @@ export class TelosSourceApproval {
       preparedCurrent?.();
     };
     assertFreshWrite();
-    let stage: TelosSourceSaveStage =
-      record.operation.kind === 'adopt' || this.options.store.canonical(approvalId)
-        ? 'source_capture'
-        : 'prepare';
+    let stage = this.initialSaveStage(record, actor);
     try {
       const operation = record.operation;
       const captureInput = reviewedCaptureInput(record);
