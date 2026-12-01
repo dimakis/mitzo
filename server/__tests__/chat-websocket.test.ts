@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { createServer, type Server } from 'node:http';
-import { connect, type AddressInfo } from 'node:net';
+import { connect, type AddressInfo, type Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
@@ -12,17 +13,13 @@ import {
 } from '../chat-websocket.js';
 
 function fakeSocketPair() {
-  // bytesWritten includes queued bytes, as on net.Socket; writableLength is the queue.
-  const socket = Object.assign(new EventEmitter(), { bytesWritten: 0, writableLength: 0 });
+  // As on net.Socket: one in-flight write stays in libuv's queue until the
+  // kernel has taken all of it; a small ping to an idle peer never queues.
+  const socket = Object.assign(new EventEmitter(), { _handle: { writeQueueSize: 0 } });
   const ws = Object.assign(new EventEmitter(), {
     OPEN: 1,
     readyState: 1,
-    // An idle dead peer's kernel buffer still accepts each small ping;
-    // behind a backlog the ping queues like any other write.
-    ping: vi.fn(() => {
-      socket.bytesWritten += 2;
-      if (socket.writableLength > 0) socket.writableLength += 2;
-    }),
+    ping: vi.fn(),
     terminate: vi.fn(() => {
       ws.readyState = 3;
       ws.emit('close', 1006, Buffer.alloc(0));
@@ -86,7 +83,7 @@ describe('chat socket liveness', () => {
     expect(ws.ping).toHaveBeenCalledTimes(10);
   });
 
-  it('keeps a socket whose large download is still draining, but not a stalled backlog', () => {
+  it('keeps one large frame that is still draining, but not a stalled one', () => {
     vi.useFakeTimers();
     const { ws, socket } = fakeSocketPair();
     const log = { info: vi.fn(), warn: vi.fn() };
@@ -95,16 +92,15 @@ describe('chat socket liveness', () => {
       intervalMs: 1_000,
       log,
     });
-    // A restore with images is queued; pings wait behind it and the phone sends nothing.
-    socket.bytesWritten = 8_000_000;
-    socket.writableLength = 8_000_000;
+    // One 13 MiB restore frame is a single write request; the phone sends nothing.
+    socket._handle.writeQueueSize = 13 * 1024 * 1024;
     for (let tick = 0; tick < 6; tick++) {
       vi.advanceTimersByTime(1_000);
-      socket.writableLength -= 500_000; // the kernel accepted more: the peer is acking
+      socket._handle.writeQueueSize -= 500_000; // the kernel took more: the peer is acking
     }
     expect(ws.terminate).not.toHaveBeenCalled();
 
-    // The peer vanishes mid-download: the backlog stops draining.
+    // The peer vanishes mid-frame: the queue stops shrinking.
     vi.advanceTimersByTime(3_000);
     expect(ws.terminate).toHaveBeenCalledOnce();
     expect(log.info).toHaveBeenCalledOnce();
@@ -119,20 +115,37 @@ describe('chat WebSocket server', () => {
     server = undefined;
   });
 
-  async function listen(intervalMs: number) {
+  async function listen(intervalMs: number, sendOnOpen?: Buffer) {
     const wss = createChatWebSocketServer();
     const log = { info: vi.fn(), warn: vi.fn() };
     const serverClosed = vi.fn();
+    const sockets: Array<Duplex & { _handle?: { writeQueueSize?: number } | null }> = [];
     server = createServer();
     server.on('upgrade', (req, socket, head) => {
       wss.handleUpgrade(req, socket, head, (ws) => {
+        sockets.push(socket);
         ws.on('close', serverClosed);
         // As during the hello handshake: no protocol handler is attached yet.
         superviseChatSocket(ws, socket, { connectionId: 'conn-loop', intervalMs, log });
+        if (sendOnOpen) ws.send(sendOnOpen);
       });
     });
     await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
-    return { port: (server.address() as AddressInfo).port, log, serverClosed };
+    return { port: (server.address() as AddressInfo).port, log, serverClosed, sockets };
+  }
+
+  /** A raw client that never answers pings, so only the transport shows it is alive. */
+  function rawUpgrade(port: number): Promise<Socket> {
+    const client = connect(port, '127.0.0.1');
+    client.write(
+      'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\n` +
+        'Sec-WebSocket-Version: 13\r\n\r\n',
+    );
+    return new Promise((resolve, reject) => {
+      client.once('error', reject);
+      client.once('data', () => resolve(client));
+    });
   }
 
   it('accepts the same encoded command size as the REST chat routes', () => {
@@ -142,31 +155,20 @@ describe('chat WebSocket server', () => {
 
   it('closes an oversize frame with 1009 and logs it instead of crashing', async () => {
     const { port, log } = await listen(60_000);
-    const client = connect(port, '127.0.0.1');
-    const closeCode = await new Promise<number>((resolve, reject) => {
-      let upgraded = false;
-      client.on('error', reject);
-      client.write(
-        'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
-          `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\n` +
-          'Sec-WebSocket-Version: 13\r\n\r\n',
-      );
+    const client = await rawUpgrade(port);
+    const closeCode = new Promise<number>((resolve) =>
       client.on('data', (chunk) => {
-        if (!upgraded) {
-          upgraded = true;
-          // A masked text frame header only: the length alone must be refused.
-          const header = Buffer.alloc(14);
-          header[0] = 0x81;
-          header[1] = 0x80 | 127;
-          header.writeBigUInt64BE(BigInt(CHAT_WS_MAX_PAYLOAD_BYTES + 1), 2);
-          client.write(header);
-          return;
-        }
         if (chunk[0] === 0x88) resolve(chunk.readUInt16BE(2));
-      });
-    });
+      }),
+    );
+    // A masked text frame header only: the length alone must be refused.
+    const header = Buffer.alloc(14);
+    header[0] = 0x81;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(CHAT_WS_MAX_PAYLOAD_BYTES + 1), 2);
+    client.write(header);
+    expect(await closeCode).toBe(1009);
     client.destroy();
-    expect(closeCode).toBe(1009);
     expect(log.warn).toHaveBeenCalledWith(
       'chat socket error',
       expect.objectContaining({
@@ -187,5 +189,39 @@ describe('chat WebSocket server', () => {
     expect(answering.readyState).toBe(WebSocket.OPEN);
     silent.terminate();
     answering.terminate();
+  });
+
+  it('keeps a slow download of one large frame alive and closes a stalled one', async () => {
+    // Larger than loopback socket buffers, so most of the frame waits in libuv.
+    const frame = Buffer.alloc(24 * 1024 * 1024);
+    const slow = await listen(20, frame);
+    let queuedAtTermination: number | undefined;
+    slow.log.info.mockImplementation(() => {
+      queuedAtTermination = slow.sockets[0]._handle?.writeQueueSize;
+    });
+    const reader = await rawUpgrade(slow.port);
+    const startedAt = Date.now();
+    reader.on('data', () => {
+      reader.pause();
+      setTimeout(() => reader.resume(), 2); // a slow reader spanning many intervals
+    });
+    await vi.waitFor(() => expect(slow.serverClosed).toHaveBeenCalledOnce(), { timeout: 10_000 });
+    // The silent reader is closed only after the whole frame left libuv, which
+    // took many silence windows. (Its last bytes may still sit in kernel
+    // buffers: the window after hand-off covers those, measured separately.)
+    expect(queuedAtTermination).toBe(0);
+    expect(Date.now() - startedAt).toBeGreaterThan(200);
+    reader.destroy();
+    server!.closeAllConnections();
+    await new Promise((resolve) => server!.close(resolve));
+
+    const stalled = await listen(20, frame);
+    const parked = await rawUpgrade(stalled.port);
+    parked.pause();
+    await vi.waitFor(() => expect(stalled.serverClosed).toHaveBeenCalledOnce(), {
+      timeout: 2_000,
+    });
+    expect(stalled.log.info).toHaveBeenCalledOnce();
+    parked.destroy();
   });
 });

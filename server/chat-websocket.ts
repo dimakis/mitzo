@@ -29,9 +29,11 @@ export function createChatWebSocketServer(): WebSocketServer {
  * Any inbound bytes count as liveness as well as pongs: a phone uploading a
  * large frame cannot send its pong until that frame has been written.
  * Outbound progress counts too: a ping queued behind a large restore reaches a
- * slow phone late, but the kernel only accepts more of a backlog once the peer
- * acknowledges it. Writes into an empty buffer (such as our own pings to an
- * idle dead peer) are not counted.
+ * slow phone late, but the kernel only accepts more of a stuck write once the
+ * peer acknowledges data. A whole frame is one write request, so progress is
+ * read from the handle's libuv write queue, which shrinks as the kernel takes
+ * part of it; Node's own socket idle timeout uses the same signal. Writes that
+ * never queue (such as our own pings to an idle dead peer) are not counted.
  */
 export function superviseChatSocket(
   ws: WebSocket,
@@ -53,17 +55,15 @@ export function superviseChatSocket(
       error: error.message,
     });
   });
-  // net.Socket#bytesWritten includes queued bytes; subtract the queue.
-  const acceptedBytes = () =>
-    ((socket as Duplex & { bytesWritten?: number }).bytesWritten ?? 0) - socket.writableLength;
-  let acceptedAtLastTick = acceptedBytes();
-  let backlogAtLastTick = false;
+  const writeQueueSize = () =>
+    (socket as Duplex & { _handle?: { writeQueueSize?: number } | null })._handle?.writeQueueSize ??
+    0;
+  let queuedAtLastTick = 0;
   const heartbeat = setInterval(() => {
     if (ws.readyState !== ws.OPEN) return;
-    const accepted = acceptedBytes();
-    if (backlogAtLastTick && accepted > acceptedAtLastTick) heard();
-    acceptedAtLastTick = accepted;
-    backlogAtLastTick = socket.writableLength > 0;
+    const queued = writeQueueSize();
+    if (queuedAtLastTick > 0 && queued !== queuedAtLastTick) heard();
+    queuedAtLastTick = queued;
     if (silentIntervals >= SILENT_INTERVALS_LIMIT) {
       log.info('chat socket silent, terminating', {
         stage: 'ws_liveness',
