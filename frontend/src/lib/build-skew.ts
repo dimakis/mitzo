@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import { onResponseValidationFailure } from '@mitzo/client';
 import { buildSkew, builds } from './build-identity';
+import { reportResponseInvalid } from './client-diagnostics';
 
 const RELOAD_KEY = 'mitzo-build-reload:';
 const MAX_REPORTS = 20;
@@ -36,35 +37,30 @@ export function reloadStaleWebClientOnReturn({
   return () => document.removeEventListener('visibilitychange', onVisibility);
 }
 
-type DiagnosticPost = (body: Record<string, unknown>) => Promise<unknown>;
-
-/** Send each distinct response-validation failure to the server log once. */
+/**
+ * Log every response-validation failure locally and send each distinct one to
+ * the server once, through the client diagnostics beacon (which owns delivery
+ * failure reporting).
+ */
 export function reportResponseValidationFailures(
-  post: DiagnosticPost,
-  platform: string = Capacitor.getPlatform(),
+  send: typeof reportResponseInvalid = reportResponseInvalid,
 ): () => void {
   const reported = new Set<string>();
   return onResponseValidationFailure((error) => {
     const { client, server } = builds();
     const report = {
-      code: 'response_validation_failed',
-      stage: 'response_parse',
-      route: error.route,
+      apiRoute: error.route,
       issues: error.issues,
-      clientBuild: client,
-      serverBuild: server,
-      platform,
+      clientBundle: client,
+      serverBundle: server,
     };
-    console.warn('[mitzo] Server response could not be read', report);
+    console.warn('[mitzo] Server response could not be read', {
+      code: 'client_response_invalid',
+      ...report,
+    });
     const signature = JSON.stringify([error.route, error.issues]);
     if (reported.has(signature) || reported.size >= MAX_REPORTS) return;
     reported.add(signature);
-    void post(report).catch((cause: unknown) => {
-      console.warn('[mitzo] Client diagnostic not delivered', {
-        code: 'client_diagnostic_unavailable',
-        route: error.route,
-        exceptionType: cause instanceof Error ? cause.name : typeof cause,
-      });
-    });
+    send(report);
   });
 }

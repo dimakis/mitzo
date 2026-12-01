@@ -31,3 +31,7 @@ playwright-report/
 .cursor/worktrees/
 frontend/ios/App/App.xcworkspace/
 **/xcshareddata/swiftpm/Package.resolved
+
+# Python bytecode caches
+__pycache__/
+*.pyc

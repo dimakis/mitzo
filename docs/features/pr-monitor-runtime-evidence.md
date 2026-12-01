@@ -120,12 +120,15 @@ Additional cold-restart and exact-budget tests qualify already implemented paths
 - UI controls/reconnect rendering and delivery/Auto-fix/merge are other slices.
   This delivers the passive backend path and shared projection, not a completed
   end-user feature or any native execution authority.
-- Other authenticated GitHub consumers do not yet share this quota owner. Initial
-  explicit registration uses three bounded foreground reads outside its principal
-  quota. Cross-consumer fairness and aggregate quota integration remain open.
-- Event payload retention is bounded; request receipts and quota reservation
-  ledgers still need replay-safe compaction. Multiple-controller leases are not
-  implemented. A single application scheduler is assumed.
+- Registration, background observation and ordinary authenticated
+  GitHubRead/TaskExecution reads share one EventStore quota owner, including
+  registration's three foreground reads (see
+  [shared quota evidence](github-read-quota-evidence.md)). Reads made outside
+  Mitzo (Centaur, agents' native `gh`) still draw on the same account budget
+  without coordination.
+- Event payload retention is bounded, and quota reservation receipts use durable
+  epochs with replay-safe compaction. Multiple-controller leases are a separate
+  slice; a single application scheduler is assumed here.
 - The revocation test proves failure after the initial pause checkpoint commits.
   Storage rejecting that first checkpoint cannot be claimed durable; the in-process
   consent owner blocks capture and returns unconfirmed revocation.

@@ -107,6 +107,7 @@ import { ScrollFab } from '../components/ScrollFab';
 import { StatusBar } from '../components/StatusBar';
 import { VoiceSettings } from '../components/VoiceSettings';
 import { useMessages, useConnection, useTokens, useMitzoStore } from '@mitzo/client/hooks';
+import { useHistoryPages } from '../hooks/useHistoryPages';
 import { LAST_SESSION_KEY } from '../lib/constants';
 import { getPreferredModel, setPreferredModel } from '../lib/model-preference';
 import { useVoice } from '../hooks/useVoice';
@@ -145,6 +146,7 @@ function DesktopChatViewContent() {
   const connection = useConnection();
   const tokens = useTokens();
   const activeSessionId = useMitzoStore((s) => s.sessions.active);
+  const historyPages = useHistoryPages(activeSessionId);
   const sessionMetadataRevision = useMitzoStore((s) => s.sessionMetadataRevision);
   const isSessionMetadataCurrent = useMitzoStore((s) => s.isSessionMetadataCurrent);
   const telosRoute = useTelosChatRoute(activeSessionId);
@@ -1943,6 +1945,7 @@ function DesktopChatViewContent() {
                     ? (message) => setReplySelection({ session: activeSessionId, message })
                     : undefined,
                 hideEmptyState: historyLoading || !!historyError,
+                ...historyPages,
                 beforeMessages: !isSymposium ? (
                   <SessionLaunchOrigin origin={sessionLaunch.origin} />
                 ) : undefined,

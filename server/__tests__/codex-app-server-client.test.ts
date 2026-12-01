@@ -19,6 +19,8 @@ import {
   CodexRequestError,
   CodexTransportError,
   CodexHostToolRequestError,
+  CodexRuntimeVersionError,
+  openShellAcceptedCodexVersions,
   SUPPORTED_CODEX_CLI_VERSION,
   assertSupportedCodexCliVersion,
   type OpenShellCodexOptions,
@@ -28,6 +30,7 @@ import {
   openShellSshProcessSpec,
   terminateOpenShellProcess,
 } from '../codex-app-server-client.js';
+import { codexVersionFromUserAgent } from '../openshell-codex-version.js';
 
 vi.mock('../application-version.js', () => ({ applicationVersion: '9.8.7-test' }));
 
@@ -249,6 +252,57 @@ describe('Codex app-server transport', () => {
     expect(sent).toHaveLength(2);
     client.close();
   });
+  it('admits OpenShell sandboxes on the pin or a reviewed earlier Codex version', async () => {
+    expect(SUPPORTED_CODEX_CLI_VERSION).toBe('0.171.0');
+    expect(openShellAcceptedCodexVersions()).toEqual(['0.171.0', '0.160.0']);
+    for (const version of openShellAcceptedCodexVersions()) {
+      const { child, sent, reply } = processStub();
+      const client = new CodexAppServerClient(child, {
+        acceptedRuntimeVersions: openShellAcceptedCodexVersions(),
+      });
+      const ready = client.initialize();
+      reply({
+        id: sent[0].id,
+        result: { userAgent: `mitzo/${version} (Ubuntu 24.4.0; x86_64) unknown (mitzo; 9.8.7)` },
+      });
+      await ready;
+      expect(sent[1]).toMatchObject({ method: 'initialized' });
+      client.close();
+    }
+  });
+
+  it.each([
+    ['an unreviewed version', { userAgent: 'mitzo/0.159.0 (Ubuntu 24.4.0; x86_64) unknown' }],
+    ['a missing user agent', {}],
+    ['an unparseable user agent', { userAgent: 'codex' }],
+  ])('refuses an OpenShell sandbox reporting %s before any request', async (_, result) => {
+    const { child, sent, reply } = processStub();
+    const onClose = vi.fn();
+    const client = new CodexAppServerClient(child, {
+      acceptedRuntimeVersions: openShellAcceptedCodexVersions(),
+      lifecycle: { onNotification: vi.fn(), onRequest: vi.fn(), onClose },
+    });
+    const ready = client.initialize();
+    reply({ id: sent[0].id, result });
+    const error = await ready.catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(CodexRuntimeVersionError);
+    expect(error).toMatchObject({ code: 'codex_runtime_version_unsupported' });
+    expect(onClose).toHaveBeenCalledWith(error);
+    expect(child.kill).toHaveBeenCalled();
+    expect(sent.map((frame) => frame.method)).toEqual(['initialize']);
+    await expect(client.request('account/read', { refreshToken: false })).rejects.toThrow();
+  });
+
+  it('parses only the leading originator version from a Codex user agent', () => {
+    expect(codexVersionFromUserAgent('mitzo/0.171.0 (Mac OS 27.2.1; arm64) unknown')).toBe(
+      '0.171.0',
+    );
+    expect(codexVersionFromUserAgent('mitzo/0.171.0')).toBe('0.171.0');
+    expect(codexVersionFromUserAgent('x (mitzo/0.171.0)')).toBeUndefined();
+    expect(codexVersionFromUserAgent('mitzo/0.171.0-alpha (x)')).toBeUndefined();
+    expect(codexVersionFromUserAgent(171)).toBeUndefined();
+  });
+
   it('initializes before requests and correlates fragmented, out-of-order responses', async () => {
     const { child, sent, reply } = processStub();
     const client = new CodexAppServerClient(child);

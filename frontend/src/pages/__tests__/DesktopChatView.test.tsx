@@ -91,15 +91,25 @@ vi.mock('../../components/ChatArea', () => ({
   ChatArea: ({
     messages,
     currentByMessage,
+    earlierMessages,
+    replyOriginals,
   }: {
     messages: unknown[];
     currentByMessage?: Record<string, unknown>;
+    earlierMessages?: { onLoad(): void };
+    replyOriginals?: unknown[];
   }) => (
     <div data-testid="chat-area">
       <span>Messages: {messages.length}</span>
       <span data-testid="active-seats">
         Active seats: {Object.keys(currentByMessage ?? {}).length}
       </span>
+      <span data-testid="reply-originals">{replyOriginals?.length ?? 0}</span>
+      {earlierMessages && (
+        <button type="button" onClick={earlierMessages.onLoad}>
+          Show earlier messages
+        </button>
+      )}
     </div>
   ),
 }));
@@ -433,6 +443,30 @@ describe('DesktopChatView', () => {
     );
     expect(screen.getByTestId('active-seats').textContent).toContain('Active seats: 2');
   });
+  it('offers older history and reply originals for a partially loaded chat', () => {
+    const store = createMockStore();
+    const loadOlderMessages = vi.fn(async () => {});
+    store.setState((state) => ({
+      sessions: { ...state.sessions, active: 'paged' },
+      historyWindow: { sessionId: 'paged', olderBefore: 10 },
+      historyReplyOriginals: [{ messageId: 'origin', role: 'user', blocks: [] }],
+      loadOlderMessages,
+    }));
+    render(
+      <MemoryRouter>
+        <MitzoStoreProvider value={store}>
+          <DesktopChatView />
+        </MitzoStoreProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId('reply-originals').textContent).toBe('1');
+    fireEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }));
+    expect(loadOlderMessages).toHaveBeenCalledTimes(1);
+    // Complete history offers nothing further.
+    act(() => store.setState({ historyWindow: { sessionId: 'paged', olderBefore: null } }));
+    expect(screen.queryByRole('button', { name: 'Show earlier messages' })).toBeNull();
+  });
+
   it('renders three-panel layout', () => {
     renderWithRouter();
     expect(screen.getByTestId('session-panel')).toBeTruthy();

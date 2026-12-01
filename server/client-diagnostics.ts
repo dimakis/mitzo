@@ -1,14 +1,17 @@
-import { Router, type RequestHandler } from 'express';
+import express, { type ErrorRequestHandler, type RequestHandler } from 'express';
 import { z } from 'zod';
-import { createLogger, type Logger } from './logger.js';
+import { createLogger } from './logger.js';
 
-/** Response header naming the frontend build this server serves. */
+const log = createLogger('client-diagnostics');
+
+/** Response header naming the frontend bundle this server serves. */
 export const CLIENT_BUILD_HEADER = 'X-Mitzo-Build';
 
 /**
- * The served frontend's identity: its content-hashed entry chunk (for example
- * `index-BBpSwbV1`). Clients compare it with their own entry to detect that
- * they are running a different release. Unbuilt development HTML has none.
+ * The served frontend's bundle identity: its content-hashed entry chunk (for
+ * example `index-BBpSwbV1`). A client compares it with its own entry to detect
+ * that it is running another release (a long-lived tab or a native bundle).
+ * Unbuilt development HTML has none.
  */
 export function frontendBuildId(indexHtml: string): string | null {
   return (
@@ -16,7 +19,7 @@ export function frontendBuildId(indexHtml: string): string | null {
   );
 }
 
-/** Label every response with the served build; absent when nothing is built. */
+/** Label every response with the served bundle; absent when nothing is built. */
 export function clientBuildHeader(build: () => string | null): RequestHandler {
   return (_req, res, next) => {
     const id = build();
@@ -25,44 +28,121 @@ export function clientBuildHeader(build: () => string | null): RequestHandler {
   };
 }
 
-const text = z.string().max(120);
-const build = z
+// Boot, error and unreadable-response beacons from the web/iOS client. They
+// carry the bundle build, stack frames and response structure only: never
+// error messages, response values, chat content or credentials.
+const ClientContext = {
+  build: z.object({
+    sha: z.string().regex(/^(?:[a-f0-9]{7,40}|unknown)$/),
+    builtAt: z.string().max(40),
+  }),
+  platform: z.enum(['ios', 'android', 'web']),
+  route: z.string().regex(/^[a-z0-9-]{0,40}$/),
+  uptimeMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+};
+const bundle = z
   .string()
   .regex(/^[A-Za-z0-9_-]{1,80}$/)
   .nullable();
-/** Structural metadata only: the client never sends response values. */
-const ClientResponseFailureSchema = z.strictObject({
-  code: z.literal('response_validation_failed'),
-  stage: z.literal('response_parse'),
-  route: z
-    .string()
-    .max(300)
-    .regex(/^\/api\/[^?#]*$/),
-  issues: z
-    .array(z.strictObject({ code: text, path: text, keys: z.array(text).max(10).optional() }))
-    .max(10),
-  clientBuild: build,
-  serverBuild: build,
-  platform: z.enum(['web', 'ios', 'android']),
-});
+const issueText = z.string().max(120);
+const ClientEvent = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('boot'), ...ClientContext }),
+  z.object({
+    kind: z.literal('error'),
+    ...ClientContext,
+    source: z.enum(['window_error', 'unhandled_rejection', 'error_boundary', 'boot']),
+    errorName: z.string().regex(/^[\w$.]{1,64}$/),
+    frames: z.array(z.string().max(300)).max(10).default([]),
+  }),
+  // A successful server response this client's schemas rejected: usually release skew.
+  z.strictObject({
+    kind: z.literal('response_invalid'),
+    ...ClientContext,
+    apiRoute: z
+      .string()
+      .max(300)
+      .regex(/^\/api\/[^?#]*$/),
+    issues: z
+      .array(
+        z.strictObject({
+          code: issueText,
+          path: issueText,
+          keys: z.array(issueText).max(10).optional(),
+        }),
+      )
+      .max(10),
+    clientBundle: bundle,
+    serverBundle: bundle,
+  }),
+]);
 
-/**
- * Client-side failures are otherwise invisible to the server: a phone that
- * cannot read a response leaves no trace in server logs. Mount behind auth.
- */
-export function createClientDiagnosticsRouter(
-  log: Pick<Logger, 'warn'> = createLogger('client-diagnostics'),
-): Router {
-  const router = Router();
-  router.post('/', (req, res) => {
-    const report = ClientResponseFailureSchema.safeParse(req.body);
-    if (!report.success) return res.status(400).json({ error: 'Invalid client diagnostic' });
-    const { clientBuild, serverBuild } = report.data;
-    log.warn('Client could not read a server response', {
-      ...report.data,
-      buildSkew: !!clientBuild && !!serverBuild && clientBuild !== serverBuild,
-    });
-    return res.status(204).end();
+/** Script URLs can carry query parameters; frames keep only file, line and column. */
+const withoutQuery = (frame: string) => frame.replace(/\?[^:)\s]*/g, '');
+
+export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: number } = {}) {
+  const limit = options.maxEventsPerMinute ?? 60;
+  // One budget per login, so one device's error loop cannot hide another's boot.
+  // The window resets every minute, which also bounds the map to recent logins.
+  let windowStart = 0;
+  const accepted = new Map<string, number>();
+  const limited = new Set<string>();
+  const router = express.Router();
+  router.post('/events', express.json({ limit: '16kb' }), (req, res) => {
+    const now = Date.now();
+    if (now - windowStart >= 60_000) {
+      windowStart = now;
+      accepted.clear();
+      limited.clear();
+    }
+    const login = String(res.locals.authSession?.id ?? 'unidentified');
+    const count = accepted.get(login) ?? 0;
+    if (count >= limit) {
+      if (!limited.has(login)) {
+        limited.add(login);
+        log.warn('Client diagnostics rate limited', { code: 'client_diagnostics_rate_limited' });
+      }
+      res.sendStatus(429);
+      return;
+    }
+    const parsed = ClientEvent.safeParse(req.body);
+    if (!parsed.success) {
+      res.sendStatus(400);
+      return;
+    }
+    accepted.set(login, count + 1);
+    const event = parsed.data;
+    const context = {
+      clientBuild: event.build.sha,
+      clientBuiltAt: event.build.builtAt,
+      platform: event.platform,
+      route: event.route,
+      uptimeMs: event.uptimeMs,
+    };
+    if (event.kind === 'boot') log.info('Client booted', { code: 'client_boot', ...context });
+    else if (event.kind === 'response_invalid')
+      log.warn('Client could not read a server response', {
+        code: 'client_response_invalid',
+        apiRoute: event.apiRoute,
+        issues: event.issues,
+        clientBundle: event.clientBundle,
+        serverBundle: event.serverBundle,
+        bundleSkew:
+          !!event.clientBundle && !!event.serverBundle && event.clientBundle !== event.serverBundle,
+        ...context,
+      });
+    else
+      log.warn('Client error reported', {
+        code: 'client_error_reported',
+        source: event.source,
+        errorName: event.errorName,
+        frames: event.frames.map(withoutQuery),
+        ...context,
+      });
+    res.sendStatus(204);
   });
+  const bodyErrors: ErrorRequestHandler = (error: { status?: number }, _req, res, _next) => {
+    res.sendStatus(error.status === 413 ? 413 : 400);
+  };
+  router.use(bodyErrors);
   return router;
 }

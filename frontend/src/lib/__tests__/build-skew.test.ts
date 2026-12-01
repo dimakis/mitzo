@@ -67,41 +67,31 @@ it('never reloads a current tab or a native app bundle', () => {
   expect(nativeReload).not.toHaveBeenCalled();
 });
 
-it('reports each distinct response failure to the server once, with build identity', async () => {
-  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-  const post = vi.fn().mockResolvedValue(undefined);
-  stops.push(reportResponseValidationFailures(post, 'ios'));
+it('reports each distinct response failure once, with both bundles, keeping the original error', () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const send = vi.fn();
+  stops.push(reportResponseValidationFailures(send));
   recordClientBuild('capacitor://localhost/assets/index-OLD00000.js');
   observeServerBuild('index-NEW00000');
 
   const fail = () =>
     expect(() =>
       parseServerResponse(z.strictObject({}), { seatOrder: [] }, '/api/example?x=1'),
-    ).toThrow();
+    ).toThrow('couldn’t read');
   fail();
   fail();
 
-  expect(post).toHaveBeenCalledExactlyOnceWith({
-    code: 'response_validation_failed',
-    stage: 'response_parse',
-    route: '/api/example',
+  const report = {
+    apiRoute: '/api/example',
     issues: [{ code: 'unrecognized_keys', path: '', keys: ['seatOrder'] }],
-    clientBuild: 'index-OLD00000',
-    serverBuild: 'index-NEW00000',
-    platform: 'ios',
+    clientBundle: 'index-OLD00000',
+    serverBundle: 'index-NEW00000',
+  };
+  expect(send).toHaveBeenCalledExactlyOnceWith(report);
+  // Every occurrence stays visible locally even when the server report is deduplicated.
+  expect(warn).toHaveBeenCalledTimes(2);
+  expect(warn).toHaveBeenCalledWith('[mitzo] Server response could not be read', {
+    code: 'client_response_invalid',
+    ...report,
   });
-});
-
-it('keeps an undeliverable report observable without masking the original failure', async () => {
-  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-  stops.push(reportResponseValidationFailures(() => Promise.reject(new Error('offline')), 'web'));
-  expect(() => parseServerResponse(z.strictObject({}), { extra: 1 }, '/api/example')).toThrow(
-    'couldn’t read',
-  );
-  await vi.waitFor(() =>
-    expect(warn).toHaveBeenCalledWith(
-      '[mitzo] Client diagnostic not delivered',
-      expect.objectContaining({ code: 'client_diagnostic_unavailable', route: '/api/example' }),
-    ),
-  );
 });

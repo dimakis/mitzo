@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import process from 'node:process';
+import { restagedLockFields } from './openshell-stack-lock-fields.mjs';
 
 /** Read data from accepted Git blobs, never import or execute a previous release.
  * The private selector identifies its declaring release; its receipt identifies
@@ -52,6 +53,44 @@ export function readAcceptedOpenShellSource(root, selector) {
   const codexVersion = git('show', `${commit}:docs/spikes/openshell-codex/runtime-codex-version`);
   assert(/^\d+\.\d+\.\d+$/.test(codexVersion));
   return { revision: revision[1], artifacts, codexVersion, releaseRoot: dirname(directory) };
+}
+
+export const stackLockPath = 'infra/openshell/production-stack.lock.json';
+
+/** Remove the fields an image restage may rewrite; what remains must not move. */
+function unchangedByRestage(lock) {
+  const omit = (value, fields) =>
+    Object.fromEntries(Object.entries(value ?? {}).filter(([key]) => !fields.includes(key)));
+  return {
+    ...lock,
+    runtime: omit(lock?.runtime, restagedLockFields.runtime),
+    policy: omit(lock?.policy, restagedLockFields.policy),
+  };
+}
+
+/** A candidate may adopt a restaged OpenShell image only through its accepted
+ * stack lock: the selected manifest must be the candidate checkout's own lock
+ * file, equal to the Git blob of an accepted main commit; that lock must pin
+ * the configured image and declare the candidate's Codex pin; and it may
+ * differ from the prior release's lock only in fields image staging rewrites.
+ * Any other stack change (gateway, supervisor, providers, defaults, base image)
+ * is still refused. The deployment preflight separately proves the local image
+ * digest and its Codex version.
+ */
+export function assertAcceptedOpenShellImageAdoption(root, env, config, priorConfig, codexVersion) {
+  assert.equal(realpathSync(env.MITZO_OPENSHELL_STACK_MANIFEST), join(root, stackLockPath));
+  const git = (...args) =>
+    execFileSync('git', ['--no-replace-objects', '-C', root, ...args], {
+      encoding: 'utf8',
+      maxBuffer: 4 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  git('merge-base', '--is-ancestor', 'HEAD', 'refs/remotes/origin/main');
+  const accepted = JSON.parse(git('show', `HEAD:${stackLockPath}`));
+  assert.deepEqual(config.seedStackManifest, accepted);
+  assert.equal(accepted.runtime?.image, config.image);
+  assert.equal(accepted.runtime?.codexVersion, codexVersion);
+  assert.deepEqual(unchangedByRestage(accepted), unchangedByRestage(priorConfig.seedStackManifest));
 }
 
 export function previousOpenShellContract(config, cliSha256, source) {
