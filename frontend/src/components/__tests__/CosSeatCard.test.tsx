@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import type { MitzoNotification, NeedsYouItem } from '@mitzo/protocol';
 import { CosSeatCard } from '../CosSeatCard';
+import { needsYouRespondRequest } from '../../lib/needs-you-respond';
 import {
   approvalFixture,
   seatItemFixture,
@@ -197,13 +198,12 @@ describe('CosSeatCard Needs you', () => {
     await act(async () => {
       fireEvent.click(within(detail).getByRole('button', { name: 'Allow once' }));
     });
+    // The same request the real route test (server notification-routes) settles.
     const call = api.calls.find((c) => c.url.endsWith('/respond'))!;
-    expect(call.url).toBe('/api/notifications/permission%3Ap1/respond');
-    expect(JSON.parse(String(call.init?.body))).toEqual({
-      sessionId: 's1',
-      decision: 'once',
-      requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-    });
+    const expected = needsYouRespondRequest('permission:p1', 's1', 'once');
+    expect(call.url).toBe(expected.path);
+    expect(JSON.parse(String(call.init?.body))).toEqual(expected.body);
+    expect(expected.body).toEqual({ sessionId: 's1', decision: 'once' });
     expect(screen.getByRole('status').textContent).toBe(
       'Allowed once: Approve Bash: npm test (Deploy 2 worker)',
     );
@@ -230,8 +230,8 @@ describe('CosSeatCard Needs you', () => {
     );
   });
 
-  it('retries an unconfirmed answer with the same request id', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  it('reports an unconfirmed answer without claiming an outcome and allows a plain repeat', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     api.respond = ['network', { status: 200, body: { ok: true } }];
     await show();
     fireEvent.click(screen.getByRole('button', { name: /Approve Bash/ }));
@@ -239,14 +239,22 @@ describe('CosSeatCard Needs you', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
     });
     expect(screen.getByRole('alert').textContent).toMatch(/couldn’t confirm/);
+    expect(warn).toHaveBeenCalledWith(
+      'Needs you decision failed',
+      expect.objectContaining({ code: 'no_response', notificationId: 'permission:p1' }),
+    );
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
     });
-    const ids = api.calls
+    // The route refuses an already-settled request, so repeating the same body is safe.
+    const bodies = api.calls
       .filter((c) => c.url.endsWith('/respond'))
-      .map((c) => JSON.parse(String(c.init?.body)).requestId);
-    expect(ids).toHaveLength(2);
-    expect(ids[0]).toBe(ids[1]);
+      .map((c) => JSON.parse(String(c.init?.body)));
+    expect(bodies).toEqual([
+      { sessionId: 's1', decision: 'once' },
+      { sessionId: 's1', decision: 'once' },
+    ]);
+    expect(screen.getByRole('status').textContent).toMatch(/^Allowed once/);
   });
 
   it('sends requests without in-place authority to their chat', async () => {

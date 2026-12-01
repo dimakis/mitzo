@@ -317,9 +317,7 @@ test('Today seat card gathers every waiting request with age, expiry and a one-t
   });
   await detail.getByRole('button', { name: 'Allow once' }).click();
   await expect(card.getByRole('status').filter({ hasText: 'Allowed once' })).toBeVisible();
-  expect(responses).toEqual([
-    { sessionId: 'worker-symposium', decision: 'once', requestId: expect.any(String) },
-  ]);
+  expect(responses).toEqual([{ sessionId: 'worker-symposium', decision: 'once' }]);
   // Only the seat view's decisions are offered: no session-wide grant from Today.
   await expect(card.getByRole('button', { name: 'Allow for session' })).toHaveCount(0);
   await expect(rows).toHaveCount(2);

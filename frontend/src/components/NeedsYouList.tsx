@@ -1,10 +1,11 @@
-import { forwardRef, useId, useMemo, useRef, useState } from 'react';
+import { forwardRef, useId, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { MitzoNotification, NeedsYouView } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
 import { useNotifications } from './NotificationProvider';
 import { RequestDetail } from '../pages/NotificationsView';
 import { apiFetch } from '../lib/api-fetch';
+import { needsYouRespondRequest } from '../lib/needs-you-respond';
 import {
   NEEDS_YOU_URGENT_MS,
   entryFromNotification,
@@ -150,8 +151,6 @@ export const NeedsYouList = forwardRef<
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState('');
   const [showAll, setShowAll] = useState(false);
-  // An unconfirmed answer is retried with its original request id.
-  const attempts = useRef(new Map<string, string>());
   const source = seatView.value ? seatView : inbox;
   const entries = useMemo(() => {
     if (seatView.value)
@@ -171,32 +170,30 @@ export const NeedsYouList = forwardRef<
     if (busy || !entry.respond) return;
     const { id } = entry;
     const { sessionId } = entry.respond;
-    const key = `${id}\n${decision}`;
-    const requestId = attempts.current.get(key) ?? crypto.randomUUID();
-    attempts.current.set(key, requestId);
+    const request = needsYouRespondRequest(id, sessionId, decision);
     setBusy(id);
     setNotice('');
     setErrors(({ [id]: _cleared, ...rest }) => rest);
     let status = 0;
     let code: string | undefined;
     try {
-      const response = await apiFetch(`/api/notifications/${encodeURIComponent(id)}/respond`, {
+      const response = await apiFetch(request.path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionId, decision, requestId }),
+        body: JSON.stringify(request.body),
       });
       status = response.status;
       if (response.ok) {
-        attempts.current.delete(key);
         setNotice(`${decided[decision]}: ${entry.asked} (${entry.where})`);
         setOpen(null);
         return;
       }
       const body = (await response.json().catch(() => ({}))) as { code?: unknown };
       code = typeof body.code === 'string' ? body.code : undefined;
-      attempts.current.delete(key); // A definite refusal: a later attempt is a new request.
     } catch {
-      status = 0; // Unconfirmed: keep the request id for an identical retry.
+      // No reply: the answer may have settled. A repeat is safe: the route refuses an
+      // already-settled request with approval_not_pending and never applies it twice.
+      status = 0;
     } finally {
       setBusy(null);
       seatView.refresh();
@@ -208,7 +205,6 @@ export const NeedsYouList = forwardRef<
       code: code ?? (status ? `http_${status}` : 'no_response'),
       notificationId: id,
       sessionId,
-      requestId,
     });
     setErrors((old) => ({ ...old, [id]: respondFailureCopy(code, status) }));
   }

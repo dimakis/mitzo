@@ -3275,8 +3275,10 @@ with expiry under two minutes marked urgent. Each row has a 44px jump to its
 chat (or Inbox). Rows come from the seat store's Needs you view, whose `respond`
 descriptor decides what can be answered in place. Expanding such a row shows the
 existing Inbox `RequestDetail` with the complete request, narrowed to the
-permitted Allow once and Deny; the answer uses the existing notification respond
-route and an unconfirmed answer retries with its original request id. Questions,
+permitted Allow once and Deny; the answer is Inbox's interactive
+`{sessionId, decision}` request to the existing notification respond route (native
+push-action fields are never sent). A repeat after an unconfirmed reply is safe:
+the route refuses an already-settled request. Questions,
 host reviews and conversation access open their chat. A refused or unconfirmed
 decision stays visible with its reason and never claims an outcome.
 

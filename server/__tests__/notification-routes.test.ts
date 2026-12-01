@@ -14,6 +14,7 @@ import { UnifiedInbox } from '../unified-inbox.js';
 import { notificationRouter } from '../notification-routes.js';
 import { INTERNAL_TOKEN } from '../internal-token.js';
 import { registerPending, removePending } from '../permissions.js';
+import { needsYouRespondRequest } from '../../frontend/src/lib/needs-you-respond.js';
 
 async function setup(path = ':memory:') {
   const store = new NotificationStore(path);
@@ -630,6 +631,70 @@ describe('notification API', () => {
   });
 });
 
+describe('Today Needs you in-place decisions', () => {
+  // The exact request the Today card sends, settled by the real route (no stub).
+  it.each(['once', 'deny'] as const)(
+    'the respond route settles the Needs you %s request exactly once',
+    async (decision) => {
+      const s = await setup();
+      const resolver = vi.fn();
+      const permId = `needs-you-${decision}`;
+      const toolInput = JSON.stringify({ command: 'npm test' });
+      registerPending(permId, 'Bash', resolver, { command: 'npm test' }, 'elevated', 's1', {
+        permId,
+        toolName: 'Bash',
+        toolInput,
+        sessionId: 's1',
+      });
+      try {
+        const { path, body } = needsYouRespondRequest(`permission:${permId}`, 's1', decision);
+        const settled = await request(s.app)
+          .post(path)
+          .set('Authorization', `Bearer ${s.token}`)
+          .send(body);
+        expect(settled.status).toBe(200);
+        expect(settled.body).toEqual({ ok: true });
+        expect(resolver).toHaveBeenCalledTimes(1);
+        // A repeat after an unconfirmed reply is refused and never applied twice.
+        const repeated = await request(s.app)
+          .post(path)
+          .set('Authorization', `Bearer ${s.token}`)
+          .send(body);
+        expect(repeated.status).toBe(409);
+        expect(repeated.body.code).toBe('approval_not_pending');
+        expect(resolver).toHaveBeenCalledTimes(1);
+      } finally {
+        removePending(permId);
+        s.close();
+      }
+    },
+  );
+
+  it('rejects a request id without the native action fields the UI must not send', async () => {
+    const s = await setup();
+    const resolver = vi.fn();
+    const permId = 'needs-you-request-id';
+    registerPending(permId, 'Bash', resolver, { command: 'npm test' }, 'elevated', 's1', {
+      permId,
+      toolName: 'Bash',
+      toolInput: 'npm test',
+      sessionId: 's1',
+    });
+    try {
+      const { path, body } = needsYouRespondRequest(`permission:${permId}`, 's1', 'once');
+      expect(Object.keys(body).sort()).toEqual(['decision', 'sessionId']);
+      const refused = await request(s.app)
+        .post(path)
+        .set('Authorization', `Bearer ${s.token}`)
+        .send({ ...body, requestId: 'a0d3463d-b88c-46b0-9c9b-b63b1666da21' });
+      expect(refused.status).toBe(400);
+      expect(resolver).not.toHaveBeenCalled();
+    } finally {
+      removePending(permId);
+      s.close();
+    }
+  });
+});
 it('archives and restores for operators without hiding a live approval or granting consent', async () => {
   const s = await setup();
   const resolver = vi.fn();

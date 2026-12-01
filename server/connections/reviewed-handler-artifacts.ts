@@ -237,7 +237,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/design/telos-workspaces/s6-codex-peer-communication.md':
     'be26559bbb82e40dde63cc0669f88a174cf59d0c929e399d826e6489ed43e822',
   '../../docs/design/ui-design-system.md':
-    '3d269c8ec4e0702715df7f94649755eb8a02179aa48e6422f7aeaa5d9f107b53',
+    '1160655c124ca0d2f7f9d234602a41a818ffa7ca8ba4ba23d9e06e55fc53165b',
   '../../docs/evidence/symposium-forwarding-ui-2026-11-11.md':
     '160b7f429e0a507f6dd29acb5600541b098b1705d0aed781372c939f56977945',
   '../../docs/evidence/symposium-integration-acceptance.md':
@@ -3217,7 +3217,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/notification-center.test.ts':
     'ff5627352ea837237c19ae7a37779b8c60be1b887da6f64871ecd29ba7585b15',
   '../__tests__/notification-routes.test.ts':
-    'b286b89488ddfccc23f953a46795fd227ebdee8f74d3c4752fe303aae27b374d',
+    '86c3b14bde7e3346287e14117042575fe84f9c509ca6c88c6453973c39d0a025',
   '../__tests__/openai-account-enrollment.test.ts':
     'beb3e0d26c973f84bd69e1bb03d0d831bf5a1e34b2a6ceef739b3cb9bc0a9f1a',
   '../__tests__/openshell-chat-continuity.test.ts':
