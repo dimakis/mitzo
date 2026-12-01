@@ -120,6 +120,23 @@ it('attaches a checkout inside the chat workspace from the shared mirror', async
   expect(parse(named)).toMatchObject({ branch: 'mitzo/review', upstream: null });
 });
 
+it('attaches the repository default branch when no ref is given, not a literal main', async () => {
+  const f = await fixture();
+  const remote = join(f.root, 'remote', 'example', 'tool.git');
+  execFileSync('git', ['--git-dir', remote, 'branch', '-m', 'main', 'trunk'], { env });
+  const result = await executeRepositoryCheckout(
+    f.session,
+    { repository: 'example/tool' },
+    f.signal,
+    f.deps,
+  );
+  expect(parse(result)).toMatchObject({
+    state: 'attached',
+    branch: 'trunk',
+    upstream: 'origin/trunk',
+  });
+});
+
 it('names refusals for Ask mode, OpenShell, bad input and redirected destinations', async () => {
   const ask = await fixture('ask');
   expect(

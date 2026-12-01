@@ -281,6 +281,31 @@ async function assertMirror(
     throw new GitMirrorError('mirror_invalid', 'Repository mirror belongs to another repository');
 }
 
+/** The repository's default branch as GitHub advertises it (remote HEAD). */
+export async function resolveDefaultBranch(
+  repository: string,
+  run: GitMirrorCommand,
+  signal: AbortSignal,
+): Promise<string> {
+  let stdout: string;
+  try {
+    ({ stdout } = await run(
+      'git',
+      ['ls-remote', '--symref', remoteUrl(canonicalRepository(repository)), 'HEAD'],
+      signal,
+    ));
+  } catch (cause) {
+    signal.throwIfAborted();
+    throw new GitMirrorError('mirror_fetch_failed', 'Repository default branch lookup failed', {
+      cause,
+    });
+  }
+  const branch = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(stdout)?.[1];
+  if (!branch || !isGitBranchName(branch))
+    throw new GitMirrorError('ref_not_found', 'Repository has no default branch');
+  return branch;
+}
+
 /** Fetch all branches, or one commit by ID, from the repository's GitHub URL. */
 async function fetchMirror(
   repository: string,

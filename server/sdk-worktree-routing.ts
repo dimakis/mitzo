@@ -3,7 +3,8 @@ import type { OnDemandCreateFn } from '@mitzo/harness';
 export const REPOSITORY_TASK_CLONE_HINT =
   'This chat can write only inside its current workspace. To work on another repository, ' +
   'call AttachRepositoryCheckout to attach it at `.repository-tasks/<name>` from the shared ' +
-  'host mirror, and work in that checkout. Do not clone it.';
+  'host mirror, and work in that checkout. Only if that tool is not listed for this chat, ' +
+  'clone it there instead (`gh repo clone OWNER/REPO .repository-tasks/<name>`).';
 
 /** Worktree-guard wiring for SDK chats. An OS-sandboxed ordinary SDK launch
  * freezes its write roots (launch cwd, scratch, account) at spawn, so an

@@ -16,7 +16,8 @@ it('never redirects an OS-sandboxed ordinary SDK chat to an unwritable on-demand
   ).toEqual({ outOfRootHint: REPOSITORY_TASK_CLONE_HINT });
   expect(createOnDemand).not.toHaveBeenCalled();
   expect(REPOSITORY_TASK_CLONE_HINT).toContain('AttachRepositoryCheckout');
-  expect(REPOSITORY_TASK_CLONE_HINT).not.toContain('gh repo clone');
+  // A chat without the listed tool (profile-restricted) keeps a native route.
+  expect(REPOSITORY_TASK_CLONE_HINT).toContain('Only if that tool is not listed for this chat');
 });
 
 it('keeps on-demand creation where the launch can write it, and none for repository tasks', () => {

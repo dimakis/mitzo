@@ -22,6 +22,7 @@ import { canonicalRepositorySelection } from './github-repository-source.js';
 import {
   attachRepositoryCheckout,
   gitMirrorRoot,
+  resolveDefaultBranch,
   GitMirrorError,
   type GitMirrorCommand,
 } from './git-mirror-store.js';
@@ -45,7 +46,7 @@ export const repositoryCheckoutSchema = z.strictObject({
 export const repositoryCheckoutDefinition: ToolDefinition = {
   name: REPOSITORY_CHECKOUT_TOOL,
   description:
-    'Attach a checkout of a public GitHub repository inside this chat workspace at .repository-tasks/<name>. Supply repository (OWNER/REPO or https://github.com URL), optional ref (branch, default main, or a full 40-character commit), optional new branch to create at that commit, and optional name (default: the repository name). Mitzo fetches its shared host mirror without credentials and seeds the checkout copy-on-write, so no full clone is made. The checkout is self-contained: branch, commit, fetch, rebase, push and gh work natively in it with this chat’s own access. Run npm run setup:dev -- --install there for node_modules from the shared dependency store. Requires Agent or Auto mode.',
+    'Attach a checkout of a public GitHub repository inside this chat workspace at .repository-tasks/<name>. Supply repository (OWNER/REPO or https://github.com URL), optional ref (branch or full 40-character commit; default: the repository’s default branch), optional new branch to create at that commit, and optional name (default: the repository name). Mitzo fetches its shared host mirror without credentials and seeds the checkout copy-on-write, so no full clone is made. The checkout is self-contained: branch, commit, fetch, rebase, push and gh work natively in it with this chat’s own access. Run npm run setup:dev -- --install there for node_modules from the shared dependency store. Requires Agent or Auto mode.',
   input_schema: z.toJSONSchema(repositoryCheckoutSchema),
 };
 
@@ -256,16 +257,17 @@ export async function executeRepositoryCheckout(
   if (existing) return refusal('destination_exists');
 
   const root = deps.mirrorRoot ?? gitMirrorRoot();
+  const run = deps.run ?? runPublicGitCommand;
   const staging = join(root, '.staging');
   await mkdir(staging, { recursive: true, mode: 0o700 });
   const stage = await mkdtemp(join(staging, 'checkout-'));
   try {
     const attached = await attachRepositoryCheckout({
       repository,
-      ref: parsed.data.ref ?? 'main',
+      ref: parsed.data.ref ?? (await resolveDefaultBranch(repository, run, signal)),
       ...(parsed.data.branch ? { branch: parsed.data.branch } : {}),
       directory: join(stage, name),
-      run: deps.run ?? runPublicGitCommand,
+      run,
       signal,
       root,
     });
