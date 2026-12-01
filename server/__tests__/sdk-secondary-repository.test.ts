@@ -41,6 +41,7 @@ import {
   sdkRepositoryPreparationApproval,
 } from '../sdk-local-repository-tools.js';
 import { REPOSITORY_TASK_CLONE_HINT } from '../sdk-worktree-routing.js';
+import { PRIVATE_REPOSITORY_CLONE_FALLBACK } from '../repository-checkout-tool.js';
 import { executeTaskOperation } from '../task-execution-operation.js';
 import { TaskExecutionStore } from '../task-execution-store.js';
 import {
@@ -349,10 +350,31 @@ it('requires a fresh approval for every source repository even after an Always a
   expect(registry.get('approvals')!.sessionAllowList.size).toBe(0);
 });
 
-it('guides Claude to native GitHub work in a workspace clone and keeps linked storage on the trusted commit route', () => {
-  const clone = 'gh repo clone OWNER/REPO .repository-tasks/<name>';
-  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain(clone);
-  expect(REPOSITORY_TASK_CLONE_HINT).toContain(clone);
+it('guides Claude to a mirror-seeded workspace checkout and keeps linked storage on the trusted commit route', () => {
+  for (const guidance of [SDK_REPOSITORY_INSTRUCTIONS, REPOSITORY_TASK_CLONE_HINT]) {
+    expect(guidance).toContain('AttachRepositoryCheckout');
+    expect(guidance).toContain('.repository-tasks/<name>');
+  }
+  // Repositories the tool can attach always use the mirror. Native clones are
+  // only for a private repository after the tool's named refusal, or for a chat
+  // whose published profile does not list the tool (it can never be refused).
+  const withoutTool = /Only if (this chat's tools do not include|that tool is not listed)/;
+  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain(
+    'Do not run gh repo clone or git clone for an existing GitHub repository the tool can attach',
+  );
+  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
+  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain(
+    "Only if this chat's tools do not include AttachRepositoryCheckout, clone natively instead: gh repo clone OWNER/REPO .repository-tasks/<name>.",
+  );
+  for (const guidance of [SDK_REPOSITORY_INSTRUCTIONS, REPOSITORY_TASK_CLONE_HINT]) {
+    // Every clone instruction is one of those two conditional routes.
+    const unconditional = guidance
+      .replace(PRIVATE_REPOSITORY_CLONE_FALLBACK, '')
+      .split(/(?<=\.) /)
+      .filter((sentence) => !withoutTool.test(sentence));
+    expect(unconditional.join(' ')).not.toMatch(/(?<!not run )gh repo clone OWNER/);
+  }
+  expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('npm run setup:dev -- --install');
   expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('TaskExecution operation commit');
   expect(SDK_REPOSITORY_INSTRUCTIONS).toContain('command approval is not publication consent');
   expect(SDK_REPOSITORY_INSTRUCTIONS).not.toContain('accepts existing local sources');
