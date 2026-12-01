@@ -1,0 +1,105 @@
+// Boot and error beacons so a black screen can be tied to the exact client
+// bundle. Reports carry the build, platform, top-level route and stack frames,
+// never error messages, chat content or full paths. Plain fetch keeps a failed
+// beacon from changing the app's authentication state.
+import { Capacitor } from '@capacitor/core';
+import { getApiBaseUrl } from './api-base-url';
+import { getStoredAuthToken } from './api-fetch';
+
+export type ClientErrorSource = 'window_error' | 'unhandled_rejection' | 'error_boundary' | 'boot';
+
+export const clientBuild = {
+  sha: typeof __MITZO_BUILD_SHA__ === 'string' ? __MITZO_BUILD_SHA__ : 'unknown',
+  builtAt: typeof __MITZO_BUILD_TIME__ === 'string' ? __MITZO_BUILD_TIME__ : 'unknown',
+};
+
+const MAX_ERROR_REPORTS = 10;
+let errorReports = 0;
+const reported = new Set<string>();
+let installed = false;
+
+/** @internal test-only */
+export function _resetForTest(): void {
+  errorReports = 0;
+  reported.clear();
+  installed = false;
+}
+
+export function stackFrames(stack: string | undefined): string[] {
+  if (!stack) return [];
+  return stack
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => (line.startsWith('at ') || line.includes('@')) && /:\d+:\d+\)?$/.test(line))
+    .slice(0, 10)
+    .map((line) => line.replace(/\?[^:)\s]*/g, '').slice(0, 300));
+}
+
+function context() {
+  const route = location.pathname.split('/')[1] ?? '';
+  return {
+    build: clientBuild,
+    platform: Capacitor.getPlatform(),
+    route: route
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '')
+      .slice(0, 40),
+    uptimeMs: Math.round(performance.now()),
+  };
+}
+
+function send(event: { kind: 'boot' | 'error' } & Record<string, unknown>): void {
+  const token = getStoredAuthToken();
+  fetch(`${getApiBaseUrl()}/api/telemetry/client/events`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(event),
+    credentials: 'include',
+    keepalive: true,
+  }).catch(() => {
+    console.warn('[mitzo] Client diagnostic not delivered', {
+      code: 'client_diagnostic_send_failed',
+      kind: event.kind,
+    });
+  });
+}
+
+/**
+ * Announce the native bundle on every WebView load. Web bundles are served by
+ * the server itself, so their build already matches the server's release.
+ */
+export function reportClientBoot(): void {
+  if (!Capacitor.isNativePlatform()) return;
+  send({ kind: 'boot', ...context() });
+}
+
+export function reportClientError(source: ClientErrorSource, error: unknown): void {
+  if (errorReports >= MAX_ERROR_REPORTS) return;
+  const value = error as { name?: unknown; stack?: unknown } | null | undefined;
+  const name =
+    typeof value?.name === 'string' && /^[\w$.]{1,64}$/.test(value.name)
+      ? value.name
+      : error instanceof Error
+        ? 'Error'
+        : 'NonError';
+  const frames = stackFrames(typeof value?.stack === 'string' ? value.stack : undefined);
+  const key = `${source}|${name}|${frames[0] ?? ''}`;
+  if (reported.has(key)) return;
+  reported.add(key);
+  errorReports += 1;
+  send({ kind: 'error', ...context(), source, errorName: name, frames });
+}
+
+export function installClientErrorReporting(): void {
+  if (installed) return;
+  installed = true;
+  window.addEventListener('error', (event) =>
+    reportClientError('window_error', event.error ?? { name: 'ScriptError' }),
+  );
+  window.addEventListener('unhandledrejection', (event) =>
+    reportClientError('unhandled_rejection', event.reason),
+  );
+}

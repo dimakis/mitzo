@@ -3,6 +3,9 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { ErrorBoundary } from '../ErrorBoundary';
 
+const diagnostics = vi.hoisted(() => ({ reportClientError: vi.fn() }));
+vi.mock('../../lib/client-diagnostics', () => diagnostics);
+
 function ThrowingChild({ shouldThrow }: { shouldThrow: boolean }) {
   if (shouldThrow) throw new Error('test crash');
   return <div>Child OK</div>;
@@ -21,6 +24,19 @@ describe('ErrorBoundary', () => {
       </ErrorBoundary>,
     );
     expect(screen.getByText('Hello')).toBeTruthy();
+  });
+
+  it('reports a caught render error to the diagnostics beacon', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    render(
+      <ErrorBoundary>
+        <ThrowingChild shouldThrow={true} />
+      </ErrorBoundary>,
+    );
+    expect(diagnostics.reportClientError).toHaveBeenCalledWith(
+      'error_boundary',
+      expect.objectContaining({ message: 'test crash' }),
+    );
   });
 
   it('shows error message when child throws', () => {
