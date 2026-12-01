@@ -2,7 +2,12 @@ import { useCallback } from 'react';
 import type { MitzoNotification, NeedsYouView, NotificationFeed } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
 import { readApiJson } from '../lib/api-json-read';
-import { COS_SEATS_PATH, cosSeatReadFrom, type CosSeatRead } from '../lib/cos-seat';
+import {
+  COS_SEATS_PATH,
+  COS_UNAVAILABLE_COPY,
+  cosSeatReadFrom,
+  type CosSeatRead,
+} from '../lib/cos-seat';
 import { useLiveRead, type LiveRead } from './useLiveRead';
 
 const READ_TIMEOUT_MS = 10_000;
@@ -15,11 +20,12 @@ async function readCosSeat(signal: AbortSignal): Promise<CosSeatRead> {
   const abort = () => controller.abort();
   signal.addEventListener('abort', abort, { once: true });
   const timer = setTimeout(abort, READ_TIMEOUT_MS);
+  let read: CosSeatRead;
   try {
     const response = await apiFetch(COS_SEATS_PATH, { signal: controller.signal });
     // A non-JSON body (for example an HTML 404) is classified by status alone.
     const body: unknown = await response.json().catch(() => undefined);
-    return cosSeatReadFrom(response.status, body);
+    read = cosSeatReadFrom(response.status, body);
   } catch (error) {
     if (signal.aborted) throw error;
     throw new Error(
@@ -32,6 +38,11 @@ async function readCosSeat(signal: AbortSignal): Promise<CosSeatRead> {
     clearTimeout(timer);
     signal.removeEventListener('abort', abort);
   }
+  // A transient store failure (for example a 503) is a failed read like a network
+  // error: the last seat stays visible as stale instead of being replaced.
+  if (read.status === 'unavailable' && read.reason === 'store_error')
+    throw new Error(COS_UNAVAILABLE_COPY.store_error);
+  return read;
 }
 
 /** The Chief of Staff seat summary, kept current while visible. */

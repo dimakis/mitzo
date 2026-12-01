@@ -158,13 +158,18 @@ describe('CosSeatCard seat state', () => {
     expect(screen.queryByRole('link', { name: 'Open seat' })).toBeNull();
   });
 
-  it('keeps the last seat with a stale warning when a refresh fails', async () => {
-    api.seats = [{ status: 200, body: { seats: [seatSummaryFixture] } }, 'network'];
+  it.each([
+    ['a network failure', 'network' as const],
+    ['a transient 503', { status: 503, body: { code: 'seat_store_unavailable' } }],
+  ])('keeps the last seat with a stale warning after %s on refresh', async (_name, failure) => {
+    api.seats = [{ status: 200, body: { seats: [seatSummaryFixture] } }, failure];
     await show();
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
     expect(screen.getByText('Ready')).toBeTruthy();
+    expect(screen.getByText('Term 3 · Frank · context 38%')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Open Merge queue: 3' })).toBeTruthy();
     expect(screen.getByText(/Couldn’t refresh the seat. Last updated/)).toBeTruthy();
   });
 });
