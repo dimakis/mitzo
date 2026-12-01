@@ -75,8 +75,6 @@ export async function observePodmanRuntimeImage(
     throw new Error('Runtime source immutable image digest unavailable');
   return digest as string;
 }
-/** Invoked under the startup/resume lifecycle reservation, before any app-server starts.
- * Capture's strict process scan supplies the actual source-writer barrier. */
 /** Reviewed runtime images a retained sandbox may migrate from. Add an image
  * only once a later lock replaces it, so its sandboxes can reach the new one.
  * - b89016…: the Codex 0.160.0 unified base runtime (pre-knowledge).
@@ -91,6 +89,8 @@ export const reviewedRetainedMigrationSourceImages: readonly string[] = Object.f
   'sha256:333934e31cff714365b917973c33a9ce97503f4ebf5dae96f5f46cd9f8ea3af7',
 ]);
 
+/** Invoked under the startup/resume lifecycle reservation, before any app-server starts.
+ * Capture's strict process scan supplies the actual source-writer barrier. */
 async function prepareRetainedRuntimeMigrationFenced(
   input: {
     conversationId: string;

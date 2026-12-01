@@ -650,6 +650,7 @@ async function rebuiltTarget(supportCommittedTarget = true) {
   const images: Record<string, string> = {
     'old-id': 'old-digest',
     'new-id': 'new-digest',
+    'recreated-id': 'new-digest',
     'rebuilt-id': 'rebuilt-digest',
   };
   f.adapters.observe = vi.fn(async (runtime) => ({
@@ -698,6 +699,54 @@ it('chains a committed migration to a rebuilt target and retains the original as
   expect(await migrateRetainedRuntime({ ...f.input, source: f.rebuilt })).toEqual(f.rebuilt);
   expect(f.adapters.create).toHaveBeenCalledTimes(1);
 });
+it('chains after a same-account model selection rewrote the committed mapping', async () => {
+  const f = await rebuiltTarget();
+  // persistArtifactRuntime rewrites the mapping on later startups; the committed
+  // candidate snapshot keeps the model it was created with.
+  const selected = { ...f.first, route: { ...f.first.route, model: 'offline-next' } };
+  f.store.setArtifactRuntime('chat', binding, selected);
+  const rebuilt = { ...f.rebuilt, route: selected.route };
+  f.adapters.create = vi.fn(async (name) => {
+    rebuilt.runtime.sandboxName = name;
+    return rebuilt;
+  });
+  expect(await migrateRetainedRuntime({ ...f.input, source: selected })).toEqual(rebuilt);
+  const record = f.store.readRuntimeMigration('chat', binding)!;
+  expect(record).toMatchObject({ phase: 'committed', source: selected, candidate: rebuilt });
+  expect(record.previous).toEqual([f.committed]);
+  expect(f.store.readArtifactRuntime('chat', binding)).toEqual(rebuilt);
+});
+it('chains after the ordinary lifecycle recreated the committed candidate under its name', async () => {
+  const f = await rebuiltTarget();
+  const recreated = {
+    ...f.first,
+    runtime: { ...f.first.runtime, sandboxId: 'recreated-id', resourceVersion: 'r9' },
+  };
+  f.store.setArtifactRuntime('chat', binding, recreated);
+  f.adapters.verifyRestored = vi.fn(async (_, identity) => {
+    expect(identity.sandboxId).toBe('recreated-id');
+  });
+  expect(await migrateRetainedRuntime({ ...f.input, source: recreated })).toEqual(f.rebuilt);
+  expect(f.store.readRuntimeMigration('chat', binding)).toMatchObject({
+    phase: 'committed',
+    source: recreated,
+    identity: { sandboxId: 'recreated-id', image: 'new-digest' },
+  });
+});
+it.each(['provider', 'workspace', 'sandbox'] as const)(
+  'refuses a chain whose authoritative mapping changed %s authority after commit',
+  async (field) => {
+    const f = await rebuiltTarget();
+    const drifted = structuredClone(f.first);
+    if (field === 'provider') drifted.route.provider = 'other-provider';
+    if (field === 'workspace') drifted.runtime.workspace = 'other-workspace';
+    if (field === 'sandbox') drifted.runtime.sandboxName = 'other-sandbox';
+    f.store.setArtifactRuntime('chat', binding, drifted);
+    await expect(migrateRetainedRuntime({ ...f.input, source: drifted })).rejects.toThrow();
+    expect(f.store.readRuntimeMigration('chat', binding)).toEqual(f.committed);
+    expect(f.adapters.create).not.toHaveBeenCalled();
+  },
+);
 it('refuses to chain from a committed target image that is not a reviewed source', async () => {
   const f = await rebuiltTarget(false);
   await expect(migrateRetainedRuntime(f.input)).rejects.toThrow(

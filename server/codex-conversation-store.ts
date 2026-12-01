@@ -33,6 +33,7 @@ import {
   type OpenShellCodexCustody,
 } from './openshell-codex-custody.js';
 import type { RuntimeMigration } from './openshell-runtime-migration.js';
+import { sameOpenShellRouteAuthority } from './openshell-route-authority.js';
 import {
   HostCodexCustodySchema,
   HostCodexCompanionUpgradePlanSchema,
@@ -1402,10 +1403,22 @@ export class CodexConversationStore {
         .get(id) as { owner_kind: string | null };
       if (owner.owner_kind !== 'ordinary')
         throw new Error('Runtime migration requires authoritative ordinary ownership');
+      // The mapping is legitimately rewritten after commit (model selection,
+      // or the ordinary lifecycle recreating the same named candidate from a
+      // verified checkpoint), so the source must be the current mapping and
+      // keep the committed candidate's sandbox name and routing authority; it
+      // need not equal the historical candidate snapshot.
       const authoritative = this.readArtifactRuntime(id, binding);
+      const candidate = committed.candidate;
       if (
-        !sameArtifactRuntimeIdentity(authoritative, committed.candidate) ||
-        !sameArtifactRuntimeIdentity(authoritative, record.source)
+        !authoritative ||
+        !sameArtifactRuntimeIdentity(authoritative, record.source) ||
+        authoritative.runtime.sandboxName !== committed.candidateName ||
+        authoritative.runtime.workspace !== candidate.runtime.workspace ||
+        authoritative.runtime.gateway !== candidate.runtime.gateway ||
+        authoritative.runtime.gatewayEndpoint !== candidate.runtime.gatewayEndpoint ||
+        authoritative.runtime.workdir !== candidate.runtime.workdir ||
+        !sameOpenShellRouteAuthority(authoritative.route, candidate.route)
       )
         throw new Error('Runtime migration source ownership differs from committed candidate');
       const { previous = [], ...history } = committed;
