@@ -316,9 +316,13 @@ it('converges on the newest-started selection when an older one finishes last', 
   f.settle[1](b);
   expect((await newer).sourceCommit).toBe(b.sourceCommit);
   f.settle[0](a);
-  // The older turn still receives the bundle it verified...
-  expect((await older).sourceCommit).toBe(a.sourceCommit);
-  // ...but the host keeps the newer one for operators, restarts and fallback.
+  // The superseded turn reads the host's newest selection, never an older commit
+  // reported as current, so every route shares one revision.
+  expect(await older).toMatchObject({
+    sourceCommit: b.sourceCommit,
+    seed: b.seed,
+    freshness: { status: 'current', sourceCommit: b.sourceCommit },
+  });
   expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
   expect(f.recorded()).toBe(b.sourceCommit);
   // A later failure falls back to the newest verified bundle, not the superseded one.
@@ -340,6 +344,28 @@ it('does not let a superseded failure mark a newer verified selection stale', as
   f.settle[0](new KnowledgeAdapterError('builder_unavailable'));
   await expect(older).rejects.toThrow();
   expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
+});
+
+it('lets a fresh reconciliation outrank a newer prewarm failure that finished first', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+  const first = f.store.reconcile(f.signal);
+  f.settle[0](a);
+  await first;
+  const turn = f.store.reconcile(f.signal);
+  const warm = f.store.prewarm!(f.signal);
+  f.settle[2](new KnowledgeAdapterError('builder_unavailable'));
+  await expect(warm).rejects.toThrow();
+  expect(f.store.freshness()).toMatchObject({ status: 'stale' });
+  // The turn passed the publisher's freshness barrier after the prewarm observation.
+  f.settle[1](b);
+  expect(await turn).toMatchObject({
+    sourceCommit: b.sourceCommit,
+    freshness: { status: 'current', sourceCommit: b.sourceCommit },
+  });
+  expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
+  expect(f.recorded()).toBe(b.sourceCommit);
 });
 
 it('does not let a superseded success clear a newer publication failure', async () => {

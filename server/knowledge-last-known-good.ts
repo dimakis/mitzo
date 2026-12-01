@@ -109,14 +109,19 @@ export function lastKnownGoodKnowledgeStore(
   let failure: { since: number; reason: string } | undefined;
   let latest: KnowledgeFreshness | undefined;
   // Convergence under rapid change: concurrent turns and prewarm race to the
-  // publisher, and their completions can arrive in any order. Only the attempt
-  // that started last may change host state (freshness, failure age and the
-  // retained record), so a slow, superseded attempt never regresses it.
+  // publisher, and their completions can arrive in any order.
+  // - Among fresh reconciliations, the one that started last decides host state
+  //   (freshness, failure age, retained record); a slow, superseded one never
+  //   regresses it and is served the host's newest applied selection instead.
+  // - Prewarm only observes a snapshot without the freshness barrier. Its failure
+  //   marks host state stale only when no reconciliation started after it has
+  //   applied; it never outranks a fresh reconciliation's success.
   let started = 0;
-  let applied = 0;
-  const supersedes = (attempt: number) => {
-    if (attempt < applied) return false;
-    applied = attempt;
+  let appliedReconcile = 0;
+  let served: Omit<KnowledgeBundleSelection, 'freshness'> | undefined;
+  const newestReconcile = (attempt: number) => {
+    if (attempt < appliedReconcile) return false;
+    appliedReconcile = attempt;
     return true;
   };
 
@@ -128,8 +133,11 @@ export function lastKnownGoodKnowledgeStore(
   // it clears a failure or advances verifiedAt. Prewarm observes an existing
   // snapshot and must not make a failing publication look current.
   const remember = (selection: KnowledgeBundleSelection, attempt: number) => {
-    if (!supersedes(attempt))
-      // The superseded turn still receives the bundle it verified.
+    if (!newestReconcile(attempt)) {
+      // A newer reconciliation already decided: serve the host's selection with its
+      // true freshness, so this turn never reports an older commit as current.
+      if (served && latest) return { ...served, freshness: latest };
+      // No newer selection exists; this verified bundle is the newest available.
       return {
         ...selection,
         freshness: {
@@ -138,6 +146,12 @@ export function lastKnownGoodKnowledgeStore(
           verifiedAt: now(),
         },
       };
+    }
+    served = {
+      seed: selection.seed,
+      sourceCommit: selection.sourceCommit,
+      baselineSha256: selection.baselineSha256,
+    };
     const record: VerifiedRecord = {
       schema: 1,
       storeId: store.id,
@@ -170,11 +184,11 @@ export function lastKnownGoodKnowledgeStore(
     }
     return { ...selection, freshness: latest };
   };
-  const failed = (error: unknown, attempt: number) => {
+  const failed = (error: unknown, applies: boolean) => {
     const classified = options.classify(error);
     const reason = reasonPattern.test(classified) ? classified : 'unexpected_failure';
-    // A newer attempt already decided host state; this turn reports its own cause.
-    if (!supersedes(attempt)) return { since: failure?.since ?? now(), reason, applied: false };
+    // A newer reconciliation already decided host state; this attempt reports its own cause.
+    if (!applies) return { since: failure?.since ?? now(), reason, applied: false };
     failure = { since: failure?.since ?? now(), reason };
     if (latest)
       latest = {
@@ -215,7 +229,7 @@ export function lastKnownGoodKnowledgeStore(
         fresh = await store.reconcile(signal);
       } catch (error) {
         signal.throwIfAborted();
-        const current = failed(error, attempt);
+        const current = failed(error, newestReconcile(attempt));
         let record: VerifiedRecord | undefined;
         try {
           record = retained(signal);
@@ -230,7 +244,10 @@ export function lastKnownGoodKnowledgeStore(
           });
           throw error;
         }
-        if (!record) throw error;
+        if (!record) {
+          if (current.applied) served = undefined;
+          throw error;
+        }
         const stale: KnowledgeFreshness = {
           status: 'stale',
           sourceCommit: record.sourceCommit,
@@ -238,7 +255,14 @@ export function lastKnownGoodKnowledgeStore(
           failingSince: current.since,
           reason: current.reason,
         };
-        if (current.applied) latest = stale;
+        if (current.applied) {
+          latest = stale;
+          served = {
+            seed: record.seed,
+            sourceCommit: record.sourceCommit,
+            baselineSha256: record.baselineSha256,
+          };
+        }
         return {
           seed: record.seed,
           sourceCommit: record.sourceCommit,
@@ -255,7 +279,7 @@ export function lastKnownGoodKnowledgeStore(
             try {
               return await store.prewarm!(signal);
             } catch (error) {
-              if (!signal.aborted) failed(error, attempt);
+              if (!signal.aborted) failed(error, attempt > appliedReconcile);
               throw error;
             }
           },
