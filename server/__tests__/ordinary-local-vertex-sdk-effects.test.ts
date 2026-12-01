@@ -95,6 +95,7 @@ it.each(['async', 'sync', 'wrapped'] as const)(
       'SaveKnowledgeDraft',
       'AgentReadTasks',
       'AgentProposeTask',
+      'AttachRepositoryCheckout',
       'StartSession',
       'TelosCreateSession',
       'ReadToolOutput',

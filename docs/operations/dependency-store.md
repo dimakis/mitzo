@@ -175,6 +175,19 @@ re-measured; the restore path measured above is unchanged.
 The earlier [21 November record](../evidence/dependency-store-2026-11-21.json)
 measured the first implementation.
 
+On 30 November 2026, restoring the main entry (`405c07ca…`) inside a Local Mac
+Claude SDK chat on a nested Mitzo checkout failed as a whole: `setup:dev`
+reported `{"phase":"dependency_store","reason":"command_failed"}`. That sandbox
+refuses writes to `.idea`, `.vscode`, `.gitmodules`, `.mcp.json`,
+`.claude/{commands,agents}` and `.git/hooks` anywhere in a task, including inside
+packages (`d3-dsv/node_modules/iconv-lite/.idea`, `extsprintf/.gitmodules`,
+`xmlbuilder/.vscode`). Restore now accepts a clone whose only missing rows are
+those protected editor/VCS metadata paths; every other row must still match the
+verified inventory, and any other clone failure stays explicit. The same chat
+then reported `dependencyStore: {"status":"hit","clone":"apfs"}` in about 34 s.
+This explains why Claude chats' nested clones still held private installs after
+the store was deployed.
+
 The dependency-free Node contract tests cover hits, misses, shared caches,
 identity, retention, consumer discovery, scheduling, lock recovery and browser
 staging. Run the actual sandbox refusal separately through the task executor:

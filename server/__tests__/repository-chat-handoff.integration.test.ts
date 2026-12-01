@@ -30,6 +30,7 @@ const roots: string[] = [];
 const services = new Set<RepositoryWorkspaces>();
 const registries: SessionRegistry[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   registries.splice(0).forEach((registry) => registry.dispose());
   services.forEach((service) => service.close());
   services.clear();
@@ -53,6 +54,7 @@ const git = (directory: string, ...args: string[]) =>
 it('recovers and launches a durable tool handoff into a separate repository chat without changing its source chat', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-chat-handoff-')));
   roots.push(root);
+  vi.stubEnv('MITZO_GIT_MIRROR_ROOT', join(root, 'git-mirrors'));
   const origin = join(root, 'original-workspace');
   const upstream = join(root, 'upstream');
   for (const directory of [origin, upstream]) {
@@ -83,10 +85,20 @@ it('recovers and launches a durable tool handoff into a separate repository chat
         args[0] === 'clone' && arg === 'https://github.com/example/repo.git' ? upstream : arg,
       );
       return {
-        stdout: execFileSync('git', ['-c', 'commit.gpgsign=false', ...local], {
-          encoding: 'utf8',
-          env: gitEnv,
-        }),
+        stdout: execFileSync(
+          'git',
+          [
+            '-c',
+            'commit.gpgsign=false',
+            '-c',
+            `url.${upstream}.insteadOf=https://github.com/example/repo.git`,
+            ...local,
+          ],
+          {
+            encoding: 'utf8',
+            env: gitEnv,
+          },
+        ),
         stderr: '',
       };
     },
@@ -206,7 +218,12 @@ it('recovers and launches a durable tool handoff into a separate repository chat
     ].sort(),
   );
   expect(prepared!.content).not.toContain(root);
-  const clones = () => vi.mocked(run).mock.calls.filter(([, args]) => args[0] === 'clone').length;
+  // Each preparation seeds one private Git directory from the shared mirror; none clone.
+  expect(vi.mocked(run).mock.calls.some(([, args]) => args[0] === 'clone')).toBe(false);
+  const clones = () =>
+    vi
+      .mocked(run)
+      .mock.calls.filter(([, args]) => args[0] === 'init' && args.at(-1)!.endsWith('/.git')).length;
   expect(clones()).toBe(1);
   expect(inspect).toHaveBeenCalledOnce();
 

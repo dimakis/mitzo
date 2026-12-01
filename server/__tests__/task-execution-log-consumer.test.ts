@@ -7,6 +7,16 @@ import { SessionRegistry, resolvePending } from '@mitzo/harness';
 import { bindAgentLibraryTransport } from '../agent-library-transport.js';
 import { TaskExecutionStore } from '../task-execution-store.js';
 import { sessionTaskExecutionTools } from '../task-execution-tools.js';
+import { installTrustedGitHubReadQuota } from '../trusted-native-operation.js';
+import { EventStore } from '../../packages/protocol/src/event-store.js';
+
+// Authenticated reads attest `/user` (with REST quota headers) before the log.
+// GitHub redirects job logs to blob storage, so the observed log response has
+// no quota headers; that must not delay or fail the read.
+const identityEnvelope = () =>
+  `HTTP/2.0 200 OK\r\nX-RateLimit-Resource: core\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\nX-RateLimit-Reset: ${Math.floor(Date.now() / 1000) + 3600}\r\n\r\n${JSON.stringify({ id: 42, login: 'owner' })}`;
+const blobEnvelope = (body: string) => `HTTP/2.0 200 OK\r\nContent-Type: text/plain\r\n\r\n${body}`;
+const isIdentity = (args: readonly string[]) => args.includes('/user');
 
 // Keep task admission, native permission handling and trusted log paging real.
 // Only the external GitHub process is substituted; no credentials/network used.
@@ -36,6 +46,9 @@ async function fixture(provider: string, prefix = '') {
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const store = new TaskExecutionStore(join(root, 'events.db'));
   cleanup.push(() => store.close());
+  const quota = new EventStore(':memory:');
+  cleanup.push(() => quota.close());
+  installTrustedGitHubReadQuota(quota.githubReadQuota);
   const registry = new SessionRegistry();
   cleanup.push(() => registry.dispose());
   const sent: Record<string, unknown>[] = [];
@@ -104,7 +117,7 @@ async function fixture(provider: string, prefix = '') {
     endpoint: `/repos/owner/repo/actions/jobs/${job}/logs`,
     log: { query, limit: 16000 },
   });
-  return { store, registry, sent, auth, tools, signal, call, grant, input };
+  return { store, quota, registry, sent, auth, tools, signal, call, grant, input };
 }
 
 it.each([
@@ -117,10 +130,16 @@ it.each([
     const f = await fixture(provider, prefix);
     github.execute.mockImplementation((_file, args, options, callback) => {
       expect(args.slice(0, 5)).toEqual(['api', '--hostname', 'github.com', '--method', 'GET']);
-      expect(options.maxBuffer).toBe(8 * 1024 * 1024);
-      callback(null, '  FAIL [literal] job failed\nPASS finished  \n\n', '');
+      expect(args).toContain('--include');
+      if (isIdentity(args)) callback(null, identityEnvelope(), '');
+      else {
+        expect(options.maxBuffer).toBe(8 * 1024 * 1024 + 16384);
+        callback(null, blobEnvelope('  FAIL [literal] job failed\nPASS finished  \n\n'), '');
+      }
       return {};
     });
+    const logCalls = () =>
+      github.execute.mock.calls.filter(([, args]) => !isIdentity(args as string[])).length;
     const status = JSON.parse(
       (await f.tools('worker').execute({ operation: 'status' }, f.signal)).content,
     );
@@ -149,11 +168,14 @@ it.each([
       expect(await f.tools('worker').execute(input, f.signal, f.call)).toEqual(result);
       expect(f.store.runStatus(f.grant.id, 'worker', input.requestId).state).toBe('completed');
     }
-    expect(github.execute).toHaveBeenCalledTimes(2);
+    expect(logCalls()).toBe(2);
+    // Each log read is charged, alongside its trusted identity attestation, and
+    // header-less success leaves the principal undeferred.
+    expect(f.quota.githubReadQuota.inspect('github:42')).toMatchObject({ charged: 4, retryAt: 0 });
     expect(f.sent.filter((event) => event.type === 'permission_request')).toHaveLength(1);
     const refused = await f.tools('unselected').execute(f.input(789), f.signal, f.call);
     expect(refused.isError).toBe(true);
-    expect(github.execute).toHaveBeenCalledTimes(2);
+    expect(logCalls()).toBe(2);
   },
 );
 
@@ -162,7 +184,11 @@ it.each(['revocation', 'expiry'] as const)(
   async (reason) => {
     const f = await fixture('openai-codex');
     vi.useFakeTimers();
-    github.execute.mockImplementation((_file, _args, options, callback) => {
+    github.execute.mockImplementation((_file, args, options, callback) => {
+      if (isIdentity(args)) {
+        callback(null, identityEnvelope(), '');
+        return {};
+      }
       options.signal.addEventListener(
         'abort',
         () =>
@@ -176,8 +202,10 @@ it.each(['revocation', 'expiry'] as const)(
       return {};
     });
     const input = f.input(123);
+    const logCalls = () =>
+      github.execute.mock.calls.filter(([, args]) => !isIdentity(args as string[])).length;
     const pending = f.tools('worker').execute(input, f.signal, f.call);
-    await vi.waitFor(() => expect(github.execute).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(logCalls()).toBe(1));
     if (reason === 'revocation') f.store.revoke(f.grant.id, f.auth.id, 'owner');
     else await vi.advanceTimersByTimeAsync(f.grant.expiresAt - Date.now());
     const result = await pending;
@@ -196,6 +224,6 @@ it.each(['revocation', 'expiry'] as const)(
         .executionRoute,
     ).toBeNull();
     expect((await f.tools('worker').execute(input, f.signal, f.call)).isError).toBe(true);
-    expect(github.execute).toHaveBeenCalledOnce();
+    expect(logCalls()).toBe(1);
   },
 );
