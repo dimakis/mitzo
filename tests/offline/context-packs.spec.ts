@@ -19,8 +19,8 @@ test('curates context packs with accepted pins, explicit publication and respons
     retrievalGuidance: 'Retrieve additional accepted evidence when needed.',
     rationale: 'Keep review decisions grounded in accepted source.',
   };
-  let drafts: any[] = [];
-  let packs: any[] = [
+  let drafts: Record<string, unknown>[] = [];
+  let packs: Record<string, unknown>[] = [
     {
       id: definition.id,
       revision: 1,

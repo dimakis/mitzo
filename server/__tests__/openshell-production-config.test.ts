@@ -22,8 +22,34 @@ import {
   verifyAccountBindings,
   verifyOpenAiHeaderAuthentication,
   verifyPreparedSeed,
+  verifyRuntimeImageCodex,
   canonicalJsonPayload,
 } from '../../scripts/verify-openshell-production.mjs';
+
+describe('runtime image Codex preflight', () => {
+  const lock = (codexVersion?: string) => ({
+    runtime: { image: 'localhost/mitzo:release-2', ...(codexVersion ? { codexVersion } : {}) },
+  });
+  it('requires an image declared by the stack lock to contain exactly the pin', () => {
+    expect(verifyRuntimeImageCodex(lock('0.171.0'), 'codex-cli 0.171.0\n', '0.171.0\n')).toBe(
+      '0.171.0',
+    );
+    expect(() => verifyRuntimeImageCodex(lock('0.171.0'), 'codex-cli 0.160.0', '0.171.0')).toThrow(
+      'runtime image Codex version does not match the stack lock',
+    );
+    expect(() => verifyRuntimeImageCodex(lock('0.160.0'), 'codex-cli 0.160.0', '0.171.0')).toThrow(
+      'stack lock Codex version does not match the runtime pin',
+    );
+  });
+  it('reports an image from a lock staged before codexVersion existed', () => {
+    expect(verifyRuntimeImageCodex(lock(), 'codex-cli 0.160.0', '0.171.0')).toBe('0.160.0');
+  });
+  it('refuses unreadable version output', () => {
+    expect(() => verifyRuntimeImageCodex(lock('0.171.0'), '', '0.171.0')).toThrow(
+      'runtime image Codex version is unreadable',
+    );
+  });
+});
 
 const manifest = {
   runtime: { image: 'localhost/mitzo:release-1' },
@@ -711,7 +737,7 @@ describe('OpenShell production bundle validation', () => {
     );
     writeFileSync(
       podman,
-      '#!/bin/sh\nif [ "$1" = run ]; then exit 0; fi\n[ "$1 $2" = "image inspect" ] || exit 76\ncase "$3|$5" in\n  "$EXPECTED_IMAGE|{{.Digest}}") printf \'%s\\n\' "$EXPECTED_IMAGE_DIGEST" ;;\n  "$EXPECTED_IMAGE|{{json .Labels}}") printf \'{"io.mitzo.source-commit":"%s","io.mitzo.mgmt-source-commit":"%s","io.mitzo.openshell.base-image":"%s"}\\n\' "$EXPECTED_MITZO_COMMIT" "$EXPECTED_MGMT_COMMIT" "$EXPECTED_BASE_IMAGE" ;;\n  "$EXPECTED_SUPERVISOR|{{.Digest}}"|"localhost/openshell/supervisor:dev|{{.Digest}}") printf \'%s\\n\' "$EXPECTED_SUPERVISOR_DIGEST" ;;\n  "$EXPECTED_SUPERVISOR|{{ index .Labels \\"org.opencontainers.image.revision\\" }}") printf \'%s\\n\' "$EXPECTED_SUPERVISOR_COMMIT" ;;\n  *) exit 77 ;;\nesac\n',
+      '#!/bin/sh\nif [ "$1" = run ]; then case "$*" in *" --version") printf \'codex-cli %s\\n\' "$EXPECTED_IMAGE_CODEX" ;; esac; exit 0; fi\n[ "$1 $2" = "image inspect" ] || exit 76\ncase "$3|$5" in\n  "$EXPECTED_IMAGE|{{.Digest}}") printf \'%s\\n\' "$EXPECTED_IMAGE_DIGEST" ;;\n  "$EXPECTED_IMAGE|{{json .Labels}}") printf \'{"io.mitzo.source-commit":"%s","io.mitzo.mgmt-source-commit":"%s","io.mitzo.openshell.base-image":"%s"}\\n\' "$EXPECTED_MITZO_COMMIT" "$EXPECTED_MGMT_COMMIT" "$EXPECTED_BASE_IMAGE" ;;\n  "$EXPECTED_SUPERVISOR|{{.Digest}}"|"localhost/openshell/supervisor:dev|{{.Digest}}") printf \'%s\\n\' "$EXPECTED_SUPERVISOR_DIGEST" ;;\n  "$EXPECTED_SUPERVISOR|{{ index .Labels \\"org.opencontainers.image.revision\\" }}") printf \'%s\\n\' "$EXPECTED_SUPERVISOR_COMMIT" ;;\n  *) exit 77 ;;\nesac\n',
     );
     writeFileSync(
       join(bin, 'npx'),
@@ -737,6 +763,7 @@ describe('OpenShell production bundle validation', () => {
       EXPECTED_SUPERVISOR: stack.supervisor.image,
       EXPECTED_SUPERVISOR_DIGEST: stack.supervisor.digest,
       EXPECTED_SUPERVISOR_COMMIT: stack.supervisor.sourceCommit,
+      EXPECTED_IMAGE_CODEX: stack.runtime.codexVersion ?? '0.160.0',
     };
 
     const result = spawnSync('bash', [releaseScript, mainRevision], {

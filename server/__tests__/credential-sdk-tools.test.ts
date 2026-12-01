@@ -342,6 +342,7 @@ it('exposes the same discovery, session approval and request tools to SDK sessio
     'ReadKnowledge',
     'SaveKnowledgeDraft',
     'CaptureMemoryCandidate',
+    'Ledger',
     'TaskExecution',
     'SchedulePrompt',
     'SessionTimers',

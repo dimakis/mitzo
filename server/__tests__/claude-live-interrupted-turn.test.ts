@@ -383,9 +383,12 @@ it.each([
   ['the execution transition', 'interruptExecution'],
   ['the turn notice', 'append'],
 ] as const)(
-  'reports a settlement failure at %s visibly and leaves it to restart settlement, never silently',
+  'reports a settlement failure at %s visibly and settles it once the store recovers, never silently',
   async (_label, failing) => {
     const x = await ownedClaudeChat();
+    const chat = await import('../chat.js');
+    // Only the explicit continuation check retries in this case.
+    chat.ordinarySdkSettlementRetry.delaysMs = [60_000];
     const peer = await x.firstTurn();
     x.acknowledge(peer);
     x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
@@ -413,25 +416,31 @@ it.each([
       ),
     );
     // ...nothing was half-settled, and the chat explains why it is blocked
-    // rather than failing silently.
+    // rather than failing silently. Checking while the store still fails
+    // retries and stays blocked.
     expect(x.store.getSession(x.sessionId)?.executionPhase).toBe('RUNNING');
     expect(x.notices()).toEqual([]);
     expect(x.continuation()).toEqual({
       available: false,
       reason: expect.stringMatching(/unconfirmed outcome/),
     });
-    // Startup settlement (the same settlement path) recovers it after a restart.
+    expect(x.notices()).toEqual([]);
+    // Once the store is writable, reopening the chat settles the retained
+    // turn live (no restart needed) with the same settlement.
     interrupt.mockRestore();
-    const { recoverAfterRestart } = await import('../restart-interruption.js');
-    recoverAfterRestart(x.store);
+    expect(x.continuation()).toEqual({ available: true });
     expect(x.notices()).toEqual([
       expect.objectContaining({
         interruption: expect.objectContaining({
-          reason: 'server_restart',
+          reason: 'runtime_ended',
           uncertainOperations: [expect.objectContaining({ toolName: 'Bash' })],
         }),
       }),
     ]);
+    // Startup settlement finds nothing left to settle.
+    const { recoverAfterRestart } = await import('../restart-interruption.js');
+    recoverAfterRestart(x.store);
+    expect(x.notices()).toHaveLength(1);
     await x.nextMessageDispatches();
   },
 );
