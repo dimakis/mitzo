@@ -1,4 +1,9 @@
-import { PRIVATE_REPOSITORY_CLONE_FALLBACK } from './repository-checkout-tool.js';
+/** Only for routes whose own shell carries the operator's GitHub login (Local Mac
+ * Claude SDK and Local Mac Codex). AttachRepositoryCheckout never uses that login.
+ * Kept in this dependency-free module, which native runtimes load directly. */
+export const PRIVATE_REPOSITORY_CLONE_FALLBACK =
+  'Private repositories only: if AttachRepositoryCheckout reports mirror_fetch_failed for a private repository and this chat has the operator’s GitHub login, clone it natively into this workspace instead (gh repo clone OWNER/REPO .repository-tasks/<name>), then run npm run setup:dev -- --install there for a Mitzo checkout. Use the tool for every public repository.';
+
 /** Shared by thread guidance, each turn and the optional managed-checkout tool. */
 export const NATIVE_PROJECT_SETUP_INSTRUCTIONS =
   'Use native shell and file tools for project setup: mkdir, git init, git remote add and git remote set-url. For an existing GitHub repository call AttachRepositoryCheckout instead of git clone or gh repo clone; it creates .repository-tasks/<name> in this workspace from the shared host mirror without a full clone. ' +

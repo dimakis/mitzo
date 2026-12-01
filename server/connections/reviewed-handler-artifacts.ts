@@ -4363,7 +4363,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../native-preparation-publication.ts':
     'a72ee2764232e104d850d0c5e7c5c05a5afd3143cf40e71b2e0ca9487211af37',
   '../native-project-instructions.ts':
-    '9271f63e1676aa97d8283d382fc86300c605408c7ac1b3837b9b6510800960d9',
+    '4e3c979fc0411000c3369de3e659edc06096351ba43488f2efabc2bfc51399a0',
   '../native-repository-object-store.ts':
     '69240f2ad0a291a1361aa8724368decb28f48fb228f58afbd1858d6c4f98e97b',
   '../native-repository-observation.ts':
@@ -4679,7 +4679,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     'a5be44c87dc13b4d8622b1ce0b880bbe0ca5172f8f8da19384ba99c3fb11898d',
   '../sdk-late-steer-hold.ts': '88117dc1e75988131bd7c3d76a07dce377e4461a6804c6343a46586afd2e850c',
   '../sdk-local-repository-tools.ts':
-    '890687b72d75de7a4ec76f692869433f0f2657b62f5a42bc095acc81f3884e63',
+    '3c9c02125c75cfe8562b2895344b5baba2f0405d485a503d6188d51a0ad6d859',
   '../sdk-persistence-diagnostics.ts':
     'a55a64d3ecdce52ca6664cbfae1f874d41a99c5f6c19646d76b03e27d92b95d9',
   '../sdk-query-retirement.ts': 'a4f82c8f91373d89da95cf52c7e107914118b0cc755116c9817365b71d9b1bc9',
