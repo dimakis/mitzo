@@ -15,6 +15,9 @@ export type PrWatchRequest = {
   reviewedScope: Scope;
 };
 type Revoke = Omit<PrWatchRequest, 'durationMinutes' | 'reviewedScope'>;
+/** Auto-Watch (v008): reading PR status needs no approval, duration or review
+ * of scope. Scope is derived from the live connection. */
+export type StandingWatchRequest = Revoke & { grantedBy: 'agent-publish' | 'operator' };
 type Ports = {
   store: EventStore['prMonitor'];
   hasPersistentRevocationAuthority(): boolean;
@@ -99,6 +102,66 @@ export class PrMonitorConsent {
       }),
     });
   }
+  /** Start (or resume) a standing read-only Watch under the owning chat's
+   * operator login. No recent reauthorisation, duration or reviewed scope:
+   * the authority is bounded by the live connection scope, the subscription
+   * lifecycle and Stop, and carries the login wakes are admitted under. */
+  startStanding(owner: AuthSession, input: StandingWatchRequest): PrMonitorAuthority {
+    const current = () => {
+      if (!this.ports.hasPersistentRevocationAuthority() || !this.ports.isLoginCurrent(owner))
+        throw Error('owner_login_unavailable');
+    };
+    current();
+    if (this.ports.store.pendingWatchRevocation(input.subscriptionId))
+      throw Error('revocation_pending');
+    const s = this.subscription(input.conversationId, input.subscriptionId);
+    if (s.lifecycle === 'removed' || s.lifecycle === 'merged')
+      throw Error('subscription_unavailable');
+    const scope = this.ports.connection(s);
+    if (
+      scope.connectionId !== s.github.connectionId ||
+      scope.connectionRevision !== s.github.identityRevision ||
+      scope.repositoryId !== s.github.repositoryId ||
+      scope.prNodeId !== s.github.prNodeId
+    )
+      throw Error('scope_changed');
+    const grantedAt = Date.now();
+    return this.ports.store.mutateAuthority({
+      ...input,
+      operatorId: 'ordinary:user',
+      kind: 'pr-watch',
+      fingerprint: createHash('sha256')
+        .update(JSON.stringify(['standing', owner.id, input]))
+        .digest('hex'),
+      assertCurrent: () => {
+        current();
+        this.ports.assertConversation(s);
+        if (!isDeepStrictEqual(scope, this.ports.connection(s))) throw Error('scope_changed');
+      },
+      change: (previous) => ({
+        version: 1,
+        id: previous?.id ?? randomUUID(),
+        revision: (previous?.revision ?? 0) + 1,
+        kind: 'pr-watch',
+        subscriptionId: s.id,
+        conversationId: s.conversationId,
+        issuer: {
+          realm: 'standing',
+          subject: 'pr-owner-chat',
+          grantedBy: input.grantedBy,
+          grantedAt,
+          authSessionId: owner.id,
+          authExpiresAt: owner.expiresAt,
+        },
+        scope,
+        settingsDigest: null,
+        maxAttemptsPerBatch: null,
+        maxCommandsPerHour: null,
+        expiresAt: null,
+        revokedAt: null,
+      }),
+    });
+  }
   revoke(auth: AuthSession, input: Revoke) {
     this.interactive(auth);
     // Revoking retained operator consent must remain possible after an account,
@@ -142,11 +205,14 @@ export class PrMonitorConsent {
         !current ||
         !isDeepStrictEqual(current, saved) ||
         current.revokedAt !== null ||
-        current.expiresAt <= Date.now() ||
-        !this.ports.isLoginCurrent({
-          id: current.issuer.authSessionId,
-          expiresAt: current.issuer.authExpiresAt,
-        }) ||
+        (current.expiresAt !== null && current.expiresAt <= Date.now()) ||
+        // Standing (auto-Watch) observation continues while its connection is
+        // valid; only wakes need the owner login to be current.
+        (current.issuer.realm === 'ordinary' &&
+          !this.ports.isLoginCurrent({
+            id: current.issuer.authSessionId,
+            expiresAt: current.issuer.authExpiresAt,
+          })) ||
         s.lifecycle !== 'watching' ||
         s.watch?.id !== current.id ||
         s.watch.revision !== current.revision
