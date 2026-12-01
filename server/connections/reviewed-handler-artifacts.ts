@@ -435,7 +435,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '917514fa50a9ec1feaf23b1aff8016296417ec0feafb8b1ce4d5754afaf074e3',
   '../../frontend/production-bundle-evidence.ts':
     'b6a57cad11c1b602605f2b1407965e10122218082f17dfc8510c38b3a54f6759',
-  '../../frontend/src/App.tsx': '9624eaf58bc2ee2f118976895044085f25c0ef8accd5b5bfabda49e69b38f5cb',
+  '../../frontend/src/App.tsx': '366ead8f07eabcb4c0ea6578fb011e6f5196ceff197ecd1a7ca1a840ac27fb11',
   '../../frontend/src/client-store.ts':
     'd750db865c657d9d956a9b225814bc2703b0c546c775204c92a5a8acd38fbe77',
   '../../frontend/src/components/AccountModelPicker.tsx':
@@ -1127,7 +1127,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/lib/__tests__/model-visibility.test.ts':
     '8b188e665125f89f2036cfab8cbe3941ad9ff3f8893d7834e1eca2f914167b30',
   '../../frontend/src/lib/__tests__/push.test.ts':
-    '3152186873887023167eaab1969aefd7e896a55f0725e0afaf3a9398507f0b66',
+    '77e5881fe2370e79921b44b9410f9063e5f8c6719edd1868456e6142f0604f7c',
   '../../frontend/src/lib/__tests__/reviewed-outbox-storage.test.ts':
     'fe1636cbc7ba356dcd5833b77e8e6737b618518dce688356994a22753f46dc75',
   '../../frontend/src/lib/__tests__/session-activity.test.ts':
@@ -1261,7 +1261,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/lib/pdf-to-images.ts':
     'b14b7bdcd24e6c3e9059c2be1ad8cce4ca5456430332dabcb6eaa1f3f028a08c',
   '../../frontend/src/lib/push.ts':
-    'bb85c01103c7f5983d619e6bfbc79aa49cddea1cf9fc79bc17b4eff56c9c81e9',
+    'bb3dbd9c3648d64e8d9e1b6261e18003305bfb17170a7d9ce7251999efdf6bd4',
   '../../frontend/src/lib/quick-settings-context.ts':
     'd0fde0a0dedce0bc4e2977a49a9758f52be228d1491c4b864d27d6cdc42ee96d',
   '../../frontend/src/lib/repository-chat-preparation.ts':
@@ -1328,7 +1328,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '1147ff7a54279264c4573fb85baeb3d4cff826974f36794d0f28ca13113f2575',
   '../../frontend/src/lib/web-access-outcome.ts':
     '89b884c09d8c7b6b4c236bc4cba6fb4b2a775823e55a893f56241b488f39d803',
-  '../../frontend/src/main.tsx': '415bccb40c63cddffd1921c3b5c359619366d038d29caceec3e1a7b51f8da4d0',
+  '../../frontend/src/main.tsx': 'c4ec3325e10c8932015f5d54fd9ccddbdaec09cbb5f8f7c64110607550b31760',
   '../../frontend/src/pages/AgentLibrary.tsx':
     'e71c544e721388bcd86fc539d35ebd1ea243d1ee37e30edc113626dd66f382f6',
   '../../frontend/src/pages/BackupsView.css':
@@ -1424,7 +1424,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/pages/__tests__/TodoWorkspace.test.tsx':
     '6da5dfa21630d242bb7d070c6487772106a81b31eccfb015f5ea999025d89427',
   '../../frontend/src/render-app.tsx':
-    'ee2bdd5da0ff5e7fe15d8e32f9ebc9c21fab60c5d7c2d6a9189336dd9a0d81aa',
+    '9cd74e0637e2282de3d90e1c5f2bdc18a9df307f8f97244ed8f8395ff8c5ac60',
   '../../frontend/src/styles/agent-library.css':
     '693c8477ad3e0c01bbab01d1054d3993475caa8b6b21b526e481d2f00ad6bdcd',
   '../../frontend/src/styles/chat-drafts.css':
@@ -1484,7 +1484,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/types/ws-messages.ts':
     'a7a476807c2d3a8dac4401cd3ad7427b070b84dfbed83293757e891469776500',
   '../../frontend/vite.config.ts':
-    '5ffb5a59e93371979fbcdb78ca42bbdaa98c180f9bacd5852891645126195da2',
+    '2fe479d0c9abe835bd7eb5e57a78d124318e5289e2c33becff2cb76a46ea20d5',
   '../../implementation-evidence/codex-native-macos-permission-kernel-0.160.0.json':
     '50fb0a69a01006e85558cc1cc260338c0a7e8257fab2162191337c66bb11c5b7',
   '../../native/keychain-helper/main.swift':
@@ -3850,7 +3850,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/terminal-plan-adviser.test.ts':
     'e657b5709800d2f3c769e76ede818a8c5336f36a5184be315d06e28550bee459',
   '../__tests__/terminal-router.test.ts':
-    '50bfe235f375d6ab4456917f44c4c02bcac66680247e9eef168b378f8c8dec22',
+    'a9edfe5e5d96f2975ce1f15fde1f8b2ccb5979a1ccc00c16cdec782f527f44cd',
   '../__tests__/terminal-targets.test.ts':
     '84f916210a672a8f4b4ab96c93c1bbfe02f856590cb1a5f843a8561f4fc10294',
   '../__tests__/tool-builder-responses.test.ts':
@@ -3948,7 +3948,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../api-tool-router.ts': '2b95fa7fa918be7ea1b59e04293d7fbbd80e55ef719d1b0a90e65ffb2e0b3eef',
   '../api-tool-runtime.ts': 'b81ed9f222e6b6aea47425b4fa33511c26235e02e5c548221522bd2cae43ed6c',
   '../api-tool-template.ts': '32908a45ddeacada75dfb4a1d0e8d2370b3fe441fabf8dad3d2fd3edb8eb8c51',
-  '../app.ts': '38aae78aa9c1dc3091c708ef491659f3e85e3cd413d9441b3301bdc28ffe5484',
+  '../app.ts': '5c24c3273a3489f94f156369f9a906a7ce020e825f22557c74309238b7d01f35',
   '../approved-url-fetch.ts': '523bbd692e74a9c16b7fd851b6b4b1cdc6be5581e083c04f9549662e11548ee3',
   '../auth-check-tracing.ts': '067dc344d8ee76ffe39739a99076f614711ca3d11f96682c842c596a7bbd112e',
   '../auth-route-boundary.ts': '9b853baf795f6c65a7cf956311787d049c961291cf4817ad53ad9e22ec62dd4c',
@@ -5068,7 +5068,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '8b7ab6e3a4ae1ec5106bba34cc8fd7809597e6d22093b4cc3f6e29b7124c5116',
   '../terminal-adviser.ts': 'c4a57e13f28b04f01b6dc2a71c2ccd357a6e469a46d7ad9a0a559e0c9ee54760',
   '../terminal-plan-adviser.ts': '61208a378b3dcba9730b30f175afb2f7e91f8864b04be096c3ebf63d5e1f2663',
-  '../terminal-router.ts': 'f813b15b6d88269b9ddac30e1a1dc883164ec6c41fa3589e51019bcd4680d852',
+  '../terminal-router.ts': '0aa9571becaf61b1ea20c9a69f41df30f13d11b3a152eba34e42a1e5431eb0f9',
   '../terminal-service.ts': '31154a0174ba723a6bc55e0947cdb06911c87248de2a40b207c024dff340d3e4',
   '../tool-builder-router.ts': '098b60cbc463a81cb3a43fa45a6fcd0ddba309ae6c4ef1ba3b69a26c2c916bd5',
   '../tool-builder-runtime.ts': 'b854fbfa534a8d47f249e1ba8edf65009719ece8c2718d213f29589001e47f05',
