@@ -70,7 +70,12 @@ function Count({
   );
   if (value === null)
     return (
-      <span className="cos-seat-count" aria-label={`${label}: unavailable`} role="img">
+      <span
+        className="cos-seat-count"
+        aria-label={`${label}: unavailable`}
+        role="img"
+        data-unavailable=""
+      >
         {content}
       </span>
     );
@@ -81,10 +86,22 @@ function Count({
         {content}
       </Link>
     );
+  if (onSelect)
+    return (
+      <button
+        type="button"
+        className="cos-seat-count"
+        aria-label={`Show ${name}`}
+        onClick={onSelect}
+      >
+        {content}
+      </button>
+    );
+  // Nothing to open (for example a seat with no term holder): a count, not a control.
   return (
-    <button type="button" className="cos-seat-count" aria-label={`Show ${name}`} onClick={onSelect}>
+    <span className="cos-seat-count" aria-label={name} role="img">
       {content}
-    </button>
+    </span>
   );
 }
 

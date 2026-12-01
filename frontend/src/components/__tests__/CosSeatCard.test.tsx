@@ -156,6 +156,11 @@ describe('CosSeatCard seat state', () => {
     expect(screen.getByText('No term')).toBeTruthy();
     expect(screen.queryByText('Ready')).toBeNull();
     expect(screen.queryByRole('link', { name: 'Open seat' })).toBeNull();
+    // Counts with nothing to open are shown as counts, never as inert buttons.
+    expect(screen.getByRole('img', { name: 'Merge queue: 3' })).toBeTruthy();
+    expect(screen.getByRole('img', { name: 'Incidents: 1' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Merge queue|Incidents/ })).toBeNull();
+    expect(screen.queryByRole('link', { name: /Merge queue|Incidents/ })).toBeNull();
   });
 
   it.each([

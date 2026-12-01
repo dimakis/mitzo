@@ -87,7 +87,7 @@
   text-decoration: none;
   font: inherit;
 }
-.cos-seat-card span.cos-seat-count {
+.cos-seat-card span.cos-seat-count[data-unavailable] {
   color: var(--color-muted);
 }
 .cos-seat-count b {
