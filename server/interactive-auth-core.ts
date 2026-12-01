@@ -333,6 +333,15 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
       const session = authenticatedOperators.get(id);
       return !!session && session.expiresAt > Date.now() && !isSessionRevoked(session);
     },
+    /** The current authenticated operator login for an ID, so a server-side
+     * owner (e.g. PR Watch auto-start after an agent publishes) can act under
+     * the chat's existing login rather than inventing an identity. */
+    authenticatedOperatorSession: (id: string): AuthSession | undefined => {
+      const session = authenticatedOperators.get(id);
+      return session && session.expiresAt > Date.now() && !isSessionRevoked(session)
+        ? { id: session.id, expiresAt: session.expiresAt }
+        : undefined;
+    },
     login,
     verifyPassphrase,
     authenticateToken,
