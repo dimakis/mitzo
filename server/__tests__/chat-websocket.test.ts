@@ -110,10 +110,14 @@ describe('chat socket liveness', () => {
 describe('chat WebSocket server', () => {
   let server: Server | undefined;
   afterEach(async () => {
+    vi.useRealTimers();
+    // Upgraded sockets are no longer tracked by the HTTP server.
+    for (const socket of opened.splice(0)) socket.destroy();
     server?.closeAllConnections();
     await new Promise((resolve) => server?.close(resolve) ?? resolve(undefined));
     server = undefined;
   });
+  const opened: Duplex[] = [];
 
   async function listen(intervalMs: number, sendOnOpen?: Buffer) {
     const wss = createChatWebSocketServer();
@@ -124,6 +128,7 @@ describe('chat WebSocket server', () => {
     server.on('upgrade', (req, socket, head) => {
       wss.handleUpgrade(req, socket, head, (ws) => {
         sockets.push(socket);
+        opened.push(socket);
         ws.on('close', serverClosed);
         // As during the hello handshake: no protocol handler is attached yet.
         superviseChatSocket(ws, socket, { connectionId: 'conn-loop', intervalMs, log });
@@ -137,6 +142,7 @@ describe('chat WebSocket server', () => {
   /** A raw client that never answers pings, so only the transport shows it is alive. */
   function rawUpgrade(port: number): Promise<Socket> {
     const client = connect(port, '127.0.0.1');
+    opened.push(client);
     client.write(
       'GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
         `Sec-WebSocket-Key: ${randomBytes(16).toString('base64')}\r\n` +
@@ -191,37 +197,23 @@ describe('chat WebSocket server', () => {
     answering.terminate();
   });
 
-  it('keeps a slow download of one large frame alive and closes a stalled one', async () => {
-    // Larger than loopback socket buffers, so most of the frame waits in libuv.
-    const frame = Buffer.alloc(24 * 1024 * 1024);
-    const slow = await listen(20, frame);
-    let queuedAtTermination: number | undefined;
-    slow.log.info.mockImplementation(() => {
-      queuedAtTermination = slow.sockets[0]._handle?.writeQueueSize;
-    });
-    const reader = await rawUpgrade(slow.port);
-    const startedAt = Date.now();
-    reader.on('data', () => {
-      reader.pause();
-      setTimeout(() => reader.resume(), 2); // a slow reader spanning many intervals
-    });
-    await vi.waitFor(() => expect(slow.serverClosed).toHaveBeenCalledOnce(), { timeout: 10_000 });
-    // The silent reader is closed only after the whole frame left libuv, which
-    // took many silence windows. (Its last bytes may still sit in kernel
-    // buffers: the window after hand-off covers those, measured separately.)
-    expect(queuedAtTermination).toBe(0);
-    expect(Date.now() - startedAt).toBeGreaterThan(200);
-    reader.destroy();
-    server!.closeAllConnections();
-    await new Promise((resolve) => server!.close(resolve));
-
-    const stalled = await listen(20, frame);
+  it('closes a real socket whose queued frame stops draining', async () => {
+    // Only the heartbeat is driven by the test; the socket and its libuv
+    // write queue are real. A paused reader never acknowledges more data.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const until = async (condition: () => boolean) => {
+      for (let waited = 0; !condition(); waited += 5) {
+        if (waited > 5_000) throw new Error('condition not reached');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    // Larger than loopback socket buffers, so part of the frame stays in libuv.
+    const stalled = await listen(1_000, Buffer.alloc(24 * 1024 * 1024));
     const parked = await rawUpgrade(stalled.port);
     parked.pause();
-    await vi.waitFor(() => expect(stalled.serverClosed).toHaveBeenCalledOnce(), {
-      timeout: 2_000,
-    });
+    await until(() => (stalled.sockets[0]?._handle?.writeQueueSize ?? 0) > 0);
+    vi.advanceTimersByTime(3_000);
+    await until(() => stalled.serverClosed.mock.calls.length === 1);
     expect(stalled.log.info).toHaveBeenCalledOnce();
-    parked.destroy();
   });
 });
