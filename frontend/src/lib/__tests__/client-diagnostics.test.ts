@@ -17,6 +17,7 @@ import {
   installClientErrorReporting,
   reportClientBoot,
   reportClientError,
+  reportTransportReset,
   stackFrames,
 } from '../client-diagnostics';
 
@@ -55,6 +56,27 @@ describe('client diagnostics', () => {
       route: 'chat',
       uptimeMs: expect.any(Number),
     });
+  });
+
+  it('reports each replaced chat stream with its reason, bounded per page load', () => {
+    native.platform = 'web';
+    try {
+      for (let index = 0; index < 25; index++)
+        reportTransportReset({ reason: 'liveness_probe_timeout', watchedSessions: 3 });
+      expect(fetchMock).toHaveBeenCalledTimes(20);
+      expect(sent()[0]).toEqual({
+        kind: 'transport_reset',
+        build: clientBuild,
+        platform: 'web',
+        route: 'chat',
+        uptimeMs: expect.any(Number),
+        reason: 'liveness_probe_timeout',
+        watchedSessions: 3,
+      });
+      expect(JSON.stringify(sent())).not.toContain('session-123');
+    } finally {
+      native.platform = 'ios';
+    }
   });
 
   it('skips the boot announcement for web bundles, which the server itself serves', () => {
