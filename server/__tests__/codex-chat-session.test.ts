@@ -1050,6 +1050,10 @@ it('does not advertise unavailable host tools to an OpenShell runtime', async ()
     'In Agent or Auto mode, a user request to edit that workspace is the required approval',
   );
   expect(mocks.conversationOptions?.systemPrompt).not.toContain('Mitzo supplies host tools');
+  // The host repository mirror is invisible in OpenShell: a named refusal, no tool.
+  expect(mocks.conversationOptions?.systemPrompt).toContain(
+    'AttachRepositoryCheckout is unavailable in this OpenShell sandbox (route_unsupported)',
+  );
   expect(mocks.conversationOptions?.runtimeConfig).toEqual({ web_search: 'disabled' });
   expect(mocks.conversationOptions?.disableProjectDocuments).not.toBe(true);
   expect(mocks.conversationOptions?.tools).toEqual([
@@ -1072,6 +1076,7 @@ it('does not advertise unavailable host tools to an OpenShell runtime', async ()
     expect.objectContaining({ name: 'ReadKnowledge' }),
     expect.objectContaining({ name: 'SaveKnowledgeDraft' }),
     expect.objectContaining({ name: 'CaptureMemoryCandidate' }),
+    expect.objectContaining({ name: 'Ledger' }),
     expect.objectContaining({ name: 'TelosCreateOutcome' }),
     expect.objectContaining({ name: 'TelosAdoptSource' }),
     expect.objectContaining({ name: 'TelosGetItem' }),
@@ -1394,6 +1399,7 @@ it('advertises reviewed per-chat provider grants to a managed OpenShell runtime'
       expect.objectContaining({ name: 'ReadKnowledge' }),
       expect.objectContaining({ name: 'SaveKnowledgeDraft' }),
       expect.objectContaining({ name: 'CaptureMemoryCandidate' }),
+      expect.objectContaining({ name: 'Ledger' }),
       expect.objectContaining({ name: 'TelosCreateOutcome' }),
       expect.objectContaining({ name: 'TelosAdoptSource' }),
       expect.objectContaining({ name: 'TelosGetItem' }),
@@ -4151,6 +4157,9 @@ it('qualifies owned native, MCP, profile and publishing tools and rejects other 
         ...nativeConnectionToolNames,
         ...knowledgeToolDefinitions.map((tool) => tool.name),
         'CaptureMemoryCandidate',
+        'Ledger',
+        // Local Mac Codex attaches other repositories from the shared mirror.
+        'AttachRepositoryCheckout',
         'AgentReadTasks',
         'AgentProposeTask',
         'AgentCommunication',

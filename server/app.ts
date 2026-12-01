@@ -24,12 +24,16 @@ import {
   hasOrdinaryWorkspaceArtifactScope,
 } from './ordinary-workspace-artifact-root.js';
 import {
+  authenticatedOperatorSession,
   hasPersistentRevocationAuthority,
   isAuthSessionCurrent,
   isAuthenticatedOperatorSessionId,
 } from './auth.js';
 import { createApplicationPrMonitor } from './pr-monitor-application.js';
-import { executeTrustedGitHubReadResponse } from './trusted-native-operation.js';
+import {
+  executeTrustedGitHubReadResponse,
+  installTrustedGitHubReadQuota,
+} from './trusted-native-operation.js';
 import { createOrdinaryWorkspacePreparationRouter } from './ordinary-workspace-router.js';
 import { ordinaryWorkspaceTaskRoot } from './ordinary-workspace-runtime.js';
 import {
@@ -43,7 +47,7 @@ import { createSessionRemovalRouter, sessionNeedsSandboxReview } from './session
 import { createSessionRemovalRuntime } from './session-removal-runtime.js';
 import { SessionResourceRemovalService } from './session-resource-removal.js';
 import { createLocalSessionRemoval } from './local-session-removal.js';
-import { getSessionPrompts } from './session-prompt-runtime.js';
+import { getSessionPrompts, peekSessionPrompts } from './session-prompt-runtime.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
 import { summarizeSandboxInventory } from './sandbox-inventory.js';
 import {
@@ -90,6 +94,7 @@ import { ownedLocalCodexMetadata } from './ordinary-local-codex-metadata.js';
 import { repositoryPreparedCommandStatus } from './repository-prepared-command.js';
 import { ordinaryCodexContinuationStatus } from './ordinary-codex-continuation-status.js';
 import { createTelemetryRelay } from './telemetry-relay.js';
+import { createClientDiagnosticsRouter } from './client-diagnostics.js';
 import { traceAuthCheck } from './auth-check-tracing.js';
 import type {
   SymposiumReviewPhysicalHost,
@@ -148,7 +153,10 @@ import { createContextSnapshotRouter } from './context-snapshot-router.js';
 import { createRuntimeContextSnapshots } from './context-snapshot-runtime.js';
 import { setCodexContextSnapshots } from './codex-chat-session.js';
 import { createKnowledgeLibraryLoader } from './knowledge-library-loader.js';
-import { requestOperatorGithubPublication } from './github-publishing-tool.js';
+import {
+  onGithubPullRequestPublished,
+  requestOperatorGithubPublication,
+} from './github-publishing-tool.js';
 import { createCredentialConnectionsRouter } from './credential-connections-router.js';
 import { bindConnectionSetupApplication } from './credential-setup-application.js';
 import { getResponsesRuntime } from './responses-chat-session.js';
@@ -165,6 +173,11 @@ import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
 import { notificationRouter } from './notification-routes.js';
+import { SeatStore } from './seat-store.js';
+import { needsYouView } from './seat-needs-you.js';
+import { seatRouter } from './seat-routes.js';
+import type { SeatSnapshotSink } from './seat-snapshot.js';
+import { installSeatLedgerRuntime } from './session-ledger-tools.js';
 import { unifiedInboxRouter } from './unified-inbox-routes.js';
 import { discardInboxSource } from './unified-inbox.js';
 import {
@@ -807,6 +820,7 @@ app.post(
   operatorAuthMiddleware,
   express.json({ limit: '8mb' }),
 );
+mountObservedRouter(app, '/api/telemetry/client', authMiddleware, createClientDiagnosticsRouter());
 mountObservedRouter(
   app,
   '/api/telemetry',
@@ -835,6 +849,7 @@ const getKnowledgeLibraryRuntime = createKnowledgeLibraryLoader(() =>
 installContextPackRuntime(getKnowledgeLibraryRuntime);
 installKnowledgeDraftRuntime(getKnowledgeLibraryRuntime);
 installSessionLearningRuntime(eventStore);
+installTrustedGitHubReadQuota(eventStore.githubReadQuota);
 mountObservedRouter(
   app,
   '/api/knowledge',
@@ -3965,7 +3980,20 @@ export const prMonitorController = createApplicationPrMonitor({
   read: (endpoint, signal, assertCurrent) =>
     executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent),
   eligibleAuthors: (subscription) => [prMonitorReviewer || subscription.github.owner],
+  // Absent before the prompt queue starts: clients show wake status unavailable.
+  deliveryReceipt: (id) => peekSessionPrompts()?.store.prReceipt(id),
+  operatorSession: (id) => authenticatedOperatorSession(id),
 });
+// v008: a PR the chat's agent publishes or pushes through the managed GitHub
+// publisher is watched automatically. Best effort: failures are logged with a
+// structured diagnostic and never change the publication result.
+onGithubPullRequestPublished((published) =>
+  prMonitorController.autoRegister({
+    conversationId: published.conversationId,
+    repository: published.repository,
+    pr: published.pullRequestNumber,
+  }),
+);
 const sessionCapabilityGrants = new SessionCapabilityGrants(
   registry,
   repositoryCapabilityIdentity,
@@ -5804,6 +5832,53 @@ app.delete('/api/inbox/:filename', async (req, res) => {
 });
 
 mountObservedRouter(app, '/api/notifications', notificationRouter(notificationCenter));
+
+// --- Chief of Staff seat: ledgers outside any transcript; Needs you derives from Inbox ---
+export const seatStore = new SeatStore(join(mitzoDir, 'seats.db'));
+const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
+  needsYouView({
+    seatId,
+    seats: seatStore,
+    inbox: notificationCenter,
+    sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+    scope,
+  });
+const seatSnapshotSink: SeatSnapshotSink = (input) => {
+  const artifacts = new TelosArtifactStore(telosDatabasePath());
+  try {
+    return artifacts.save(input);
+  } finally {
+    artifacts.close();
+  }
+};
+installSeatLedgerRuntime({
+  seats: seatStore,
+  needsYou: seatNeedsYou,
+  changed: () => sseRegistry.broadcast('seats_changed', {}),
+});
+mountObservedRouter(
+  app,
+  '/api/seats',
+  seatRouter({
+    seats: seatStore,
+    sink: seatSnapshotSink,
+    needsYou: seatNeedsYou,
+    operatorAuth: operatorAuthMiddleware,
+    telosItemExists: (itemId) => {
+      const items = new TelosItemStore(telosDatabasePath(), { readOnly: true });
+      try {
+        items.read(itemId);
+        return true;
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Telos item not found') return false;
+        throw error;
+      } finally {
+        items.close();
+      }
+    },
+    changed: () => sseRegistry.broadcast('seats_changed', {}),
+  }),
+);
 
 // --- Push notification device token registration ---
 

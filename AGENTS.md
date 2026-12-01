@@ -132,9 +132,9 @@ Tests that make real model calls must explicitly use a supported Luna model. Sta
 
 ## Reviewed source fingerprints
 
-`server/connections/reviewed-handler-artifacts.ts` pins registered sources by SHA-256. After changing a registered file, review the change and run `npm run fix:reviewed-handler-artifacts`; `npm run check:source-artifacts` verifies the result. The fix only rewrites existing entries, so register a new file by adding its key by hand (any placeholder value) first. Do not bump `reviewedConnectionsRuntimeImplementationRevision` per PR. Its consumers already hash the full fingerprint map, so bump it only to invalidate runtime contracts when no registered source changed.
+`server/connections/reviewed-handler-artifacts.ts` registers the sources whose SHA-256 fingerprints bind runtime contracts. Registration (`reviewedHandlerSourceFiles`) is committed and reviewed; the fingerprints are derived from the actual sources and never committed. Source runs hash the files on first use, `compile:server` writes `dist/connections/reviewed-handler-fingerprints.json` from the sources it compiled, `build:server` re-verifies it, and release tooling hashes the accepted commit's blobs. Changing a registered file needs no manifest edit.
 
-To resolve a conflict in the manifest, take main's side and regenerate: `git checkout origin/main -- server/connections/reviewed-handler-artifacts.ts`, re-apply every other manifest edit your PR made (added keys, removed registrations, comment changes and any deliberate revision bump), run `npm run fix:reviewed-handler-artifacts`, then `npm run check:source-artifacts`. The fix script only refreshes fingerprints and cannot detect a lost edit, so compare `git diff origin/main -- server/connections/reviewed-handler-artifacts.ts` with your PR's original manifest diff before committing.
+To register or unregister a source, edit the list by hand, then run `npm run fix:reviewed-handler-artifacts` (sorts it) and `npm run check:source-artifacts` (sorted, unique, inside the repository, present). Keep the list sorted so concurrent registrations rarely conflict. Do not bump `reviewedConnectionsRuntimeImplementationRevision` per PR. Its consumers already hash the full fingerprint map, so bump it only to invalidate runtime contracts when no registered source changed.
 
 ## Playwright on macOS
 

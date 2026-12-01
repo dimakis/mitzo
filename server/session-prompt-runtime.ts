@@ -22,6 +22,10 @@ export function initializeSessionPrompts(
   active.start();
   return active;
 }
+/** Read-only presence check for consumers that degrade to "unavailable". */
+export function peekSessionPrompts(): SessionPromptService | undefined {
+  return active;
+}
 export function getSessionPrompts() {
   if (!active) throw Error('Session timers are not available on this controller.');
   return active;

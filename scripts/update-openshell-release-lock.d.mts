@@ -20,6 +20,8 @@ export interface ReleasePinsInput {
     targetPlatform: string;
     targetMarkerEnvironmentB64: string;
   };
+  /** The staged image's observed Codex version, recorded as runtime.codexVersion. */
+  codexVersion?: string;
 }
 
 export function updateReleasePins(input: ReleasePinsInput): {
