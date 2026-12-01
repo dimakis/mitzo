@@ -283,7 +283,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../docs/features/telos-native-core.md':
     '96eafa7df953326fa393721a3d8190e3020bd295a164e954200abfa500761a23',
   '../../docs/features/telos-outcome-creation.md':
-    '815cf7b411d200a851c2b48d9cbff7ee7ea4ffc1e7b5466ed630c68f7ca13411',
+    '8038140e370eeca080f955d4cdf63d1bb05082d45f25aa889ad4180162e5ccd4',
   '../../docs/features/telos-workflow.md':
     'e0f88cdcd71cb14c571df3d9217c40c51b14c5cd97c382a9c34ee1aeec745fb6',
   '../../docs/features/ui-smoothness.md':
