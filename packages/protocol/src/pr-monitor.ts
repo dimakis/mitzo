@@ -199,6 +199,8 @@ export type PrMonitorObservation = {
 export type PrMonitorProjection = PrMonitorObservation & {
   version: 1;
   hiddenEvents: number;
+  /** revokedAt of the current Watch authority (null when unrevoked or absent). */
+  watchRevokedAt?: number | null;
   revocationPending: {
     requestId: string;
     expectedRevision: number;

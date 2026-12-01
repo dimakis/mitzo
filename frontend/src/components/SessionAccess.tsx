@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useInRouterContext, useSearchParams } from 'react-router-dom';
 import {
   RuntimeReadinessSchema,
   SessionHelperSupportSchema,
@@ -348,6 +349,28 @@ function AccessContent({
     </div>
   );
 }
+/** Opens Links & access when navigation adds ?access=links (Session details →
+ * "Manage in Links & access"), including while this chat is already mounted.
+ * The parameter is consumed so it cannot reopen the dialog later. */
+function AccessLinkRequest({ onOpen }: { onOpen(): void }) {
+  const [params, setParams] = useSearchParams();
+  const requested = params.get('access') === 'links';
+  const open = useRef(onOpen);
+  open.current = onOpen;
+  useEffect(() => {
+    if (!requested) return;
+    setParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        next.delete('access');
+        return next;
+      },
+      { replace: true },
+    );
+    open.current();
+  }, [requested, setParams]);
+  return null;
+}
 export function SessionAccess(props: Props) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<AccessPage>('links');
@@ -355,15 +378,7 @@ export function SessionAccess(props: Props) {
   useEffect(() => {
     if (page === 'links' && paneTrigger.current?.isConnected) paneTrigger.current.focus();
   }, [page]);
-  // Session details links here with ?access=links ("Manage in Links & access").
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    if (url.searchParams.get('access') !== 'links') return;
-    url.searchParams.delete('access');
-    window.history.replaceState(window.history.state, '', url);
-    setPage('links');
-    setOpen(true);
-  }, []);
+  const inRouter = useInRouterContext();
   useEffect(() => {
     const lost = () => setOpen(false);
     window.addEventListener(AUTH_LOST_EVENT, lost);
@@ -378,6 +393,14 @@ export function SessionAccess(props: Props) {
   }`;
   return (
     <>
+      {inRouter && (
+        <AccessLinkRequest
+          onOpen={() => {
+            setPage('links');
+            setOpen(true);
+          }}
+        />
+      )}
       <button
         type="button"
         className="session-access-trigger header-action"

@@ -68,7 +68,8 @@ export function PrWatchBadge({
 function OperationNotice({ op }: { op: PrWatchOperation }) {
   const verb = op.kind === 'register' ? 'Add' : op.kind === 'watch' ? 'Watch' : 'Stop watching';
   const role = op.state === 'blocked' || op.state === 'failed' ? 'alert' : 'status';
-  const retryable = op.state === 'uncertain' || op.state === 'failed';
+  // Only an unconfirmed send may be repeated; a failed one (e.g. stale revision) cannot succeed.
+  const retryable = op.state === 'uncertain';
   return (
     <div className="pr-watch-operation" data-state={op.state} role={role}>
       <p>
@@ -93,7 +94,7 @@ function OperationNotice({ op }: { op: PrWatchOperation }) {
           Retry same request
         </button>
       )}
-      {op.state !== 'queued' && op.state !== 'uncertain' && (
+      {op.state !== 'queued' && (
         <button
           type="button"
           className="session-links-new"
@@ -240,13 +241,11 @@ export function PrWatchCard({
   const status = describePrMonitor(projection, now);
   const { operations } = usePrWatchSnapshot();
   const pending = operations.some(
-    (op) =>
-      op.subscriptionId === projection.subscription.id &&
-      (op.state === 'queued' || op.state === 'uncertain'),
+    (op) => op.subscriptionId === projection.subscription.id && op.state === 'queued',
   );
   const id = useId();
   const terminal = status.attention === 'done';
-  const watchOn = status.watch.state === 'on' || status.watch.state === 'revoking';
+  const watchOn = ['on', 'paused', 'revoking'].includes(status.watch.state);
   return (
     <section className="pr-watch-card" aria-labelledby={`${id}-title`}>
       <header className="pr-watch-card-header">
@@ -497,7 +496,14 @@ function WatchPullRequestForm({
 }
 
 /** Session details summary (v008): #1439's evidence rows, no controls. */
-export function PrWatchSessionSummary({ sessionId }: { sessionId: string }) {
+export function PrWatchSessionSummary({
+  sessionId,
+  onNavigate,
+}: {
+  sessionId: string;
+  /** Called when leaving for Links & access, so a hosting dialog can close. */
+  onNavigate?: () => void;
+}) {
   usePrWatchRefresh({ sessionId });
   const { inventory, projections } = useSessionPrStatuses(sessionId);
   const now = useNow();
@@ -579,6 +585,7 @@ export function PrWatchSessionSummary({ sessionId }: { sessionId: string }) {
         <Link
           className="workspace-text-link"
           to={`/chat/${encodeURIComponent(sessionId)}?access=links`}
+          onClick={onNavigate}
         >
           Manage in Links &amp; access <UiIcon name="forward" size={16} />
         </Link>
@@ -625,7 +632,7 @@ export function PrWatchSection({
       )}
       {sorted.map((status) => {
         const projection = byKey.get(status.key)!;
-        const canStop = status.watch.state === 'on' || status.watch.state === 'expired';
+        const canStop = ['on', 'paused', 'expired'].includes(status.watch.state);
         return (
           <div key={status.key}>
             <PrWatchRow

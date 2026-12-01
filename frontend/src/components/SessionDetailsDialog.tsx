@@ -31,7 +31,7 @@ export function SessionDetailsDialog({
         )}
       </dl>
       <SessionContextUsage usage={session.contextUsage} />
-      <PrWatchSessionSummary sessionId={session.id} />
+      <PrWatchSessionSummary sessionId={session.id} onNavigate={onClose} />
     </HomeDialog>
   );
 }

@@ -203,6 +203,11 @@ export class PrMonitorStore {
       events,
       hiddenEvents: view.events.length - events.length,
       revocationPending: this.pendingWatchRevocation(id),
+      // Stop and a stopped chat both leave the row paused; consumers need the
+      // Watch authority's own revocation to tell them apart.
+      watchRevokedAt: view.subscription.watch
+        ? (this.authority(id, 'pr-watch')?.revokedAt ?? null)
+        : null,
     };
   }
   pendingWatchRevocation(id: string): PrMonitorProjection['revocationPending'] {

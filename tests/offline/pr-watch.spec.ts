@@ -98,6 +98,7 @@ async function serve(page: Page, theme: string) {
           expiresAt: authority.expiresAt,
         };
         p.subscription.lifecycle = revoke ? 'paused' : 'watching';
+        p.watchRevokedAt = revoke ? Date.now() : null;
         p.subscription.revision++;
         return route.fulfill({ status: revoke ? 200 : 201, json: authority });
       }
@@ -238,7 +239,8 @@ for (const theme of ['dark', 'light'])
     await watch.focus();
     await page.keyboard.press('Enter');
     await expect(card).toContainText('Stop watching dimakis/mitzo#1432: not confirmed');
-    await expect(watch).toHaveText('Checking');
+    // An unconfirmed change never locks the control (Centaur CEN-67147556018E).
+    await expect(watch).toBeEnabled();
     await expect(autoFix).toHaveAttribute('aria-checked', 'false');
     await expect(merge).toHaveAttribute('aria-checked', 'false');
     const firstRequest = state.posts.at(-1)!.body.requestId;

@@ -105,6 +105,7 @@ export const PrMonitorProjectionWireSchema = z
       wakes: count.optional(),
     }),
     delivery: PrMonitorDeliveryViewSchema.nullable().optional(),
+    watchRevokedAt: timestamp.nullable().optional(),
   })
   .superRefine((value, ctx) => {
     if (value.events.some((event) => event.subscriptionId !== value.subscription.id))
@@ -113,6 +114,8 @@ export const PrMonitorProjectionWireSchema = z
 export type PrMonitorProjectionView = PrMonitorProjection & {
   counters: PrMonitorProjection['counters'] & { wakes?: number };
   delivery?: PrMonitorDeliveryView | null;
+  /** revokedAt of the current Watch authority; distinguishes Stop from a paused chat. */
+  watchRevokedAt?: number | null;
 };
 
 export const PrMonitorInventorySchema = z.object({
@@ -166,7 +169,7 @@ export type PrFreshness = {
   detail: string | null;
 };
 export type PrAuthorityControl = {
-  state: 'off' | 'on' | 'expired' | 'revoked' | 'revoking' | 'unavailable';
+  state: 'off' | 'on' | 'paused' | 'expired' | 'revoked' | 'revoking' | 'unavailable';
   label: string;
   detail: string;
   expiresAt: number | null;
@@ -217,7 +220,7 @@ export const PR_FIRST_OBSERVATION_LABEL = 'Waiting for first observation';
 const diagnosticText: Record<(typeof PR_MONITOR_DIAGNOSTIC_CODES)[number], string> = {
   rate_limited: 'GitHub rate limit reached.',
   read_failed: 'The last GitHub read failed.',
-  authority_unavailable: 'Watch is unavailable for this PR. Tap Watch to resume.',
+  authority_unavailable: 'Watch authority is unavailable for this PR.',
   connection_unavailable: 'The GitHub connection is unavailable or changed. Check Connections.',
   conversation_unavailable: 'This chat’s account or runtime changed. Refresh the chat.',
   conversation_busy: 'The chat is busy. Refresh is retrying.',
@@ -267,12 +270,13 @@ function authorityControl(
   kind: 'watch' | 'autoFix',
   revoking: boolean,
   revoked = false,
+  paused = false,
 ): PrAuthorityControl {
   if (revoking)
     return {
       state: 'revoking',
       label: 'Stopping',
-      detail: 'Stop requested. Waiting for the authority owner to confirm.',
+      detail: 'Stop requested. Waiting for confirmation.',
       expiresAt: ref?.expiresAt ?? null,
     };
   if (!ref)
@@ -299,6 +303,14 @@ function authorityControl(
     };
   // Standing v008 Watch authorities carry no expiry (expiresAt null).
   const expiresAt: number | null = ref.expiresAt ?? null;
+  // The chat was stopped (not the Watch): authority stands, reads are paused.
+  if (paused)
+    return {
+      state: 'paused',
+      label: 'Paused',
+      detail: 'Paused while this chat is stopped. Stop removes Watch for this PR.',
+      expiresAt,
+    };
   if (expiresAt !== null && expiresAt <= now)
     return {
       state: 'expired',
@@ -329,21 +341,26 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   const review = snap?.review ?? 'none';
   const merged = snap?.state === 'merged' || s.lifecycle === 'merged';
   const diagnostic = view.diagnostic;
-  // The store keeps a revoked Watch's authority reference and pauses the
-  // subscription, so a paused non-terminal row with a reference is revoked.
+  // A stopped Watch and a stopped chat both leave the row 'paused' with its
+  // authority reference; only the authority's own revokedAt tells them apart.
+  // Servers without watchRevokedAt are treated as paused, never as revoked.
+  const paused = s.lifecycle === 'paused';
   const watch = authorityControl(
     s.watch,
     now,
     'watch',
     Boolean(view.revocationPending),
-    s.lifecycle === 'paused',
+    paused && view.watchRevokedAt != null,
+    paused && view.watchRevokedAt == null,
   );
   const autoFix = authorityControl(s.autoFix, now, 'autoFix', false);
 
   // Retained evidence is always labelled with its age by the renderer and is
   // never presented as current unless the last refresh is complete and recent.
+  // Watch-owned states come first, so a pending Stop, an expired Watch or a
+  // paused chat never renders as a failing "Blocked" dependency.
   let freshness: PrFreshness;
-  if (watch.state === 'revoked' || watch.state === 'off')
+  if (watch.state !== 'on')
     freshness =
       s.lastSuccessfulRefreshAt === null
         ? { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: watch.detail }

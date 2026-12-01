@@ -10,6 +10,7 @@ import {
 import { apiFetch } from '../api-fetch';
 import {
   parsePrReference,
+  refreshPrWatchOverview,
   refreshSessionPrWatch,
   resetPrWatchStore,
   retryPrWatchOperation,
@@ -72,9 +73,15 @@ describe('describePrMonitor', () => {
     });
   });
 
-  it('treats a standing v008 Watch without expiry as on, not expired', () => {
+  it('accepts a standing v008 Watch (expiresAt null) on the wire and shows it on', () => {
     const p = prProjectionFixture({ now });
-    (p.subscription.watch as unknown as { expiresAt: number | null }).expiresAt = null;
+    expect(p.subscription.watch?.expiresAt).toBeNull();
+    const wire = PrMonitorInventorySchema.safeParse({
+      executionAvailable: true,
+      executionDigest: 'd'.repeat(64),
+      subscriptions: [p],
+    });
+    expect(wire.success).toBe(true);
     expect(describePrMonitor(p, now).watch).toMatchObject({ state: 'on', expiresAt: null });
   });
 
@@ -86,6 +93,41 @@ describe('describePrMonitor', () => {
     expect(revoked.watch.state).toBe('revoked');
     expect(revoked.freshness.state).toBe('stale');
     expect(revoked.autoFix.state).toBe('unavailable');
+  });
+
+  it('a paused chat (unrevoked Watch) is Paused, not Stopped, and stays stoppable', () => {
+    const paused = prProjectionFixture({ now, watch: 'paused' });
+    paused.refreshState = 'blocked';
+    const status = describePrMonitor(paused, now);
+    expect(status.watch.state).toBe('paused');
+    expect(status.freshness.state).toBe('stale');
+    expect(status.attention).not.toBe('failing');
+    // An older server without watchRevokedAt is never assumed revoked.
+    delete paused.watchRevokedAt;
+    expect(describePrMonitor(paused, now).watch.state).toBe('paused');
+  });
+
+  it('a pending Stop or expired Watch with authority_unavailable is not a failing dependency', () => {
+    for (const p of [
+      Object.assign(prProjectionFixture({ now }), {
+        revocationPending: {
+          requestId: 'stop-1',
+          expectedRevision: 3,
+          expectedAuthorityRevision: 1,
+        },
+      }),
+      prProjectionFixture({ now, watch: 'expired' }),
+    ]) {
+      p.refreshState = 'blocked';
+      p.diagnostic = { code: 'authority_unavailable', stage: 'read', nextRefreshAt: null };
+      const status = describePrMonitor(p, now);
+      expect(status.freshness.state).not.toBe('dependency');
+      expect(status.attention).not.toBe('failing');
+    }
+    const stopping = Object.assign(prProjectionFixture({ now }), {
+      revocationPending: { requestId: 'stop-1', expectedRevision: 3, expectedAuthorityRevision: 1 },
+    });
+    expect(describePrMonitor(stopping, now).freshness.detail).not.toMatch(/Tap Watch/);
   });
 
   it('surfaces dependency and stale states instead of healthy status', () => {
@@ -210,6 +252,67 @@ describe('PR Watch client state', () => {
       .mockResolvedValue(json(503, {}));
     await startWatch(projection);
     expect(snapshot().operations.at(-1)?.state).toBe('delivered');
+  });
+
+  it('a stale-revision 409 fails (not retryable); only retry-same codes are uncertain', async () => {
+    const projection = prProjectionFixture({ now });
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(json(409, { code: 'watch_scope_changed' }))
+      .mockResolvedValue(json(503, {}));
+    await stopWatch(projection);
+    expect(snapshot().operations.at(-1)?.state).toBe('failed');
+
+    resetPrWatchStore();
+    vi.mocked(apiFetch).mockReset();
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(json(409, { code: 'watch_revoke_unconfirmed' }))
+      .mockResolvedValue(json(503, {}));
+    await stopWatch(projection);
+    expect(snapshot().operations.at(-1)?.state).toBe('uncertain');
+  });
+
+  it('releases an uncertain change once the subscription revision moved past it', async () => {
+    const projection = prProjectionFixture({ now });
+    vi.mocked(apiFetch)
+      .mockRejectedValueOnce(new TypeError('network'))
+      .mockResolvedValue(json(503, {}));
+    await stopWatch(projection);
+    expect(snapshot().operations.at(-1)?.state).toBe('uncertain');
+    await new Promise((r) => setTimeout(r, 0));
+    const moved = prProjectionFixture({ now });
+    moved.subscription.revision = 5; // changed elsewhere; Watch still on
+    vi.mocked(apiFetch).mockReset();
+    vi.mocked(apiFetch).mockResolvedValue(
+      json(200, {
+        executionAvailable: true,
+        executionDigest: 'd'.repeat(64),
+        subscriptions: [moved],
+      }),
+    );
+    await refreshSessionPrWatch('chat-1');
+    expect(snapshot().operations.at(-1)).toMatchObject({ state: 'failed' });
+    expect(snapshot().operations.at(-1)?.message).toMatch(/Superseded/);
+  });
+
+  it('refreshes the cross-chat overview after a confirmed change', async () => {
+    const projection = prProjectionFixture({ now });
+    vi.mocked(apiFetch).mockResolvedValueOnce(
+      json(200, {
+        observedAt: now,
+        truncated: false,
+        items: [{ conversationId: 'chat-1', conversationTitle: 'Chat', projection }],
+      }),
+    );
+    await refreshPrWatchOverview();
+    vi.mocked(apiFetch).mockReset();
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(json(200, prWatchAuthorityFixture(projection, true, now)))
+      .mockResolvedValue(json(503, {}));
+    await stopWatch(projection);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    const paths = vi.mocked(apiFetch).mock.calls.map(([path]) => path);
+    expect(paths).toContain('/api/pr-monitor');
   });
 
   it('v008: Watch needs no passphrase, duration or scope, only revision fences', async () => {

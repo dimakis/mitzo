@@ -13,7 +13,7 @@ export function prProjectionFixture(
     now?: number;
     ci?: 'none' | 'pending' | 'passed' | 'failed' | 'partial';
     review?: 'none' | 'pending' | 'actionable' | 'partial';
-    watch?: 'on' | 'off' | 'expired' | 'revoked';
+    watch?: 'on' | 'off' | 'expired' | 'revoked' | 'paused';
   } = {},
 ): PrMonitorProjectionView {
   const now = overrides.now ?? Date.now();
@@ -61,7 +61,8 @@ export function prProjectionFixture(
           : {
               id: '9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d',
               revision: watch === 'revoked' ? 2 : 1,
-              expiresAt: watch === 'expired' ? now - 60_000 : now + 4 * 3600_000,
+              // v008 standing Watch has no expiry; 'expired' models an older bounded one.
+              expiresAt: watch === 'expired' ? now - 60_000 : null,
             },
       autoFix: null,
       merge: null,
@@ -88,6 +89,8 @@ export function prProjectionFixture(
     refreshState: 'current',
     diagnostic: null,
     counters: { observations: 7, distinctEvents: 1, modelTurns: 0 },
+    // 'paused' (chat stopped) keeps an unrevoked authority; 'revoked' was Stopped.
+    watchRevokedAt: watch === 'revoked' ? now - 30_000 : null,
   };
 }
 
@@ -104,9 +107,12 @@ export function prWatchAuthorityFixture(
     kind: 'pr-watch',
     subscriptionId: projection.subscription.id,
     conversationId: projection.subscription.conversationId,
+    // v008 standing authority: no expiry, bounded by connection, chat and Stop.
     issuer: {
-      realm: 'ordinary',
-      subject: 'user',
+      realm: 'standing',
+      subject: 'pr-owner-chat',
+      grantedBy: 'operator',
+      grantedAt: now - 60_000,
       authSessionId: 'auth',
       authExpiresAt: now + 9 * 3600_000,
     },
@@ -120,7 +126,7 @@ export function prWatchAuthorityFixture(
     settingsDigest: null,
     maxAttemptsPerBatch: null,
     maxCommandsPerHour: null,
-    expiresAt: now + 8 * 3600_000,
+    expiresAt: null,
     revokedAt: revoked ? now : null,
   };
 }

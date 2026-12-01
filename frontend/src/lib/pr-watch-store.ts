@@ -275,20 +275,39 @@ function reconcile(sessionId: string, projections: PrMonitorProjectionView[]) {
         };
       }
       const p = projections.find((x) => x.subscription.id === op.subscriptionId);
+      if (!p) return op;
+      // The server still holds this exact Stop request: its outcome is pending.
+      if (p.revocationPending?.requestId === op.requestId) return op;
       const priorRevision = Number(op.body.expectedAuthorityRevision ?? 0);
-      if (!p?.subscription.watch || p.subscription.watch.revision <= priorRevision) return op;
+      const authorityMoved = (p.subscription.watch?.revision ?? 0) > priorRevision;
       const confirmed =
-        op.kind === 'watch'
+        authorityMoved &&
+        (op.kind === 'watch'
           ? p.subscription.lifecycle === 'watching'
-          : p.subscription.lifecycle !== 'watching' && !p.revocationPending;
-      if (!confirmed) return op;
-      changed = true;
-      return {
-        ...op,
-        state: 'delivered' as const,
-        message: op.kind === 'watch' ? 'Watching. Status checks are read-only.' : 'Watch stopped.',
-        updatedAt: now,
-      };
+          : p.subscription.lifecycle !== 'watching' && !p.revocationPending);
+      if (confirmed) {
+        changed = true;
+        return {
+          ...op,
+          state: 'delivered' as const,
+          message:
+            op.kind === 'watch' ? 'Watching. Status checks are read-only.' : 'Watch stopped.',
+          updatedAt: now,
+        };
+      }
+      // Revision fences mean a request for an older subscription revision can
+      // no longer apply; retrying it would fail the same way. Release it.
+      if (p.subscription.revision > Number(op.body.expectedRevision ?? 0)) {
+        changed = true;
+        return {
+          ...op,
+          state: 'failed' as const,
+          message:
+            'Superseded: this PR changed before the request was confirmed. Check its current state.',
+          updatedAt: now,
+        };
+      }
+      return op;
     });
   if (changed || operations.length !== snapshot.operations.length) commit({ operations });
 }
@@ -346,14 +365,17 @@ async function send(op: PrWatchOperation): Promise<Outcome> {
       .json()
       .then((body: { code?: string }) => body.code)
       .catch(() => undefined);
-    return code === 'watch_scope_changed'
+    // Only these codes mean "retry the same request"; every other 409 (for
+    // example a stale revision) can never succeed by resending the same body.
+    return code === 'pr_registration_unavailable' || code === 'watch_revoke_unconfirmed'
       ? {
-          state: 'blocked',
-          message: 'The PR, its GitHub connection or this chat changed. Refresh, then try again.',
+          state: 'uncertain',
+          message: 'The change was not confirmed. Checking status; you can retry the same request.',
         }
       : {
-          state: 'uncertain',
-          message: 'The change was not confirmed. Retry the same request after refreshing.',
+          state: 'failed',
+          message:
+            'Not applied: the PR, its GitHub connection or this chat changed. Status is refreshing; tap again if needed.',
         };
   }
   if (!response.ok)
@@ -408,7 +430,13 @@ async function execute(op: PrWatchOperation): Promise<Outcome> {
     message: outcome.message,
     updatedAt: Date.now(),
   });
-  void refreshSessionPrWatch(op.sessionId);
+  // Both read models must reflect the change, or the next tap on the PR page
+  // or right panel would send a stale revision. A read already in flight
+  // started before the change, so wait for it and read again.
+  const sessionRead = reads.get(op.sessionId) ?? Promise.resolve();
+  void sessionRead.then(() => refreshSessionPrWatch(op.sessionId));
+  if (snapshot.overview.data || overviewRead)
+    void (overviewRead ?? Promise.resolve()).then(() => refreshPrWatchOverview());
   return outcome;
 }
 

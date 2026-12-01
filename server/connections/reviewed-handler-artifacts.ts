@@ -631,7 +631,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/SecretRelayDestinations.tsx':
     '1c2fc9a0d5e6121d7c3ad625629e6f3c58860ead1f2d472ea473d8f33d3299f6',
   '../../frontend/src/components/SessionAccess.tsx':
-    '14b6aaa3c708368cfe3b15b6280302b3c2356a5aea6f61a44851ca6e39e74b53',
+    'f27e9c1956174a34832086bb08a692abf928c8733ba3fff6ee74f06e38eb3795',
   '../../frontend/src/components/SessionActivityStatus.css':
     '2ca54a2ec355da7c210f8070916620dbe7a84518761844d68e2e5b0125741da3',
   '../../frontend/src/components/SessionActivityStatus.tsx':
@@ -5152,9 +5152,9 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/github-read-quota.ts':
     '53ebe678b8cbff254b186a4ceaa931a804c94e072a97bc0611c7374c1e572755',
   '../../packages/protocol/src/pr-monitor-store.ts':
-    '200d5711cf0f20268b30ac53c5cf7f44f4ef7b0ff3af5ddff90cca14136ae6e1',
+    '19bc9ca48310ad1908835515bb522acaf7718cc3796d9a932709a6dfead13ef5',
   '../../packages/protocol/src/pr-monitor.ts':
-    '28f1c9e1d6ea79aaffb92fe6bdf043ddafb6208af270ff6d771bb6e2b8c1bfd7',
+    'a2d7a1fa89f3290407b5cd01a56e6c1680ce5a1ff7be341edbed90935d69f59d',
   '../__tests__/pr-monitor-consent.test.ts':
     '405501b8232020b3783c9760b6e5061307016cc5622e31049ce701cf2d7fa3e6',
   '../__tests__/pr-monitor-github.test.ts':
