@@ -14,7 +14,6 @@ import {
   mkdirSync,
   writeFileSync,
   readFileSync,
-  rmSync,
   existsSync,
   chmodSync,
   symlinkSync,
@@ -23,12 +22,13 @@ import {
   readlinkSync,
   copyFileSync,
 } from 'node:fs';
-import { join, isAbsolute } from 'node:path';
+import { dirname, join, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import { nativeCiFailure, syntheticKernelCommandReport } from './ci-native-failure.mjs';
+import { stopNativeFixtureProcess } from './ci-native-fixture-process.mjs';
 
 assert.equal(process.platform, 'darwin', 'This fixture qualifies macOS Seatbelt only');
 // /usr/bin/git is the xcrun shim: inside Seatbelt it cannot create its xcrun
@@ -246,11 +246,10 @@ const request = (method, params) =>
 let qualificationStage = 'kernel-permissions';
 let primaryFailure = false;
 let lastCommand;
-const cleanup = () => {
-  child.kill('SIGTERM');
+const cleanup = async () => {
   lines.close();
   try {
-    rmSync(root, { recursive: true, force: true });
+    await stopNativeFixtureProcess(child, root);
   } catch (error) {
     console.error(nativeCiFailure('kernel-cleanup', error).annotation);
     if (!primaryFailure) throw error;
@@ -307,7 +306,10 @@ try {
   const nativeGit = await command('mitzo-native-agent', [
     '/bin/sh',
     '-c',
-    'mkdir -p "new project/src" && git -C "new project" init --template= -q -b main && git -C "new project" remote add origin https://example.invalid/team/project.git && git -C "new project" remote set-url origin https://example.invalid/team/renamed.git && git add task.txt && git commit -qm "task" && git merge --no-ff --no-edit upstream',
+    // The agent shell resolves bare `git` through PATH; put the selected
+    // developer Git first so it does not re-enter the xcrun shim per call.
+    `PATH='${dirname(developerGit).replaceAll("'", "'\\''")}':"$PATH" && export PATH && ` +
+      'mkdir -p "new project/src" && git -C "new project" init --template= -q -b main && git -C "new project" remote add origin https://example.invalid/team/project.git && git -C "new project" remote set-url origin https://example.invalid/team/renamed.git && git add task.txt && git commit -qm "task" && git merge --no-ff --no-edit upstream',
   ]);
   assert.equal(nativeGit.exitCode, 0, JSON.stringify(nativeGit));
   assert.ok(existsSync(join(workspace, 'new project', 'src')));
@@ -687,5 +689,5 @@ try {
   );
   throw error;
 } finally {
-  cleanup();
+  await cleanup();
 }

@@ -36,6 +36,11 @@ function observeFreshResponse(
       dropped++;
     }
   };
+  // Same-origin requests issued after arming that have not answered yet,
+  // including on-demand Vite modules behind a lazy route. A missed deadline
+  // names each with its age, so a slow read or module transform is
+  // distinguishable from a request the page never issued.
+  const inFlight = new Map<Request, number>();
   let resolve!: () => void;
   let reject!: (error: unknown) => void;
   const ready = new Promise<void>((yes, no) => {
@@ -47,8 +52,32 @@ function observeFreshResponse(
     const current = new URL(page.url());
     requestPages.set(request, current.pathname + current.search);
     if (acceptsRequest(request)) fresh.add(request);
+    if (new URL(request.url()).origin === current.origin) inFlight.set(request, Date.now());
+  };
+  const describeInFlight = () =>
+    [...inFlight]
+      .slice(-10)
+      .map(([request, started]) => {
+        const page = requestPages.get(request);
+        return (
+          `${request.method()} ${new URL(request.url()).pathname} ${Date.now() - started}ms` +
+          (page === undefined ? '' : ` (page ${page})`)
+        );
+      })
+      .join('; ') || 'none';
+  const onRequestFailed = (request: Request) => {
+    if (!inFlight.delete(request)) return;
+    const url = new URL(request.url());
+    ignored.push(
+      `${request.method()} ${url.pathname} failed ${request.failure()?.errorText ?? 'unknown'}`,
+    );
+    if (ignored.length > 20) {
+      ignored.shift();
+      dropped++;
+    }
   };
   const onResponse = (response: Response) => {
+    inFlight.delete(response.request());
     if (!fresh.has(response.request())) {
       note(response, requestPages.has(response.request()) ? 'not-destination' : 'before-arming');
       return;
@@ -59,6 +88,7 @@ function observeFreshResponse(
     }, reject);
   };
   page.on('request', onRequest);
+  page.on('requestfailed', onRequestFailed);
   page.on('response', onResponse);
   return {
     async wait() {
@@ -73,7 +103,9 @@ function observeFreshResponse(
                   Error(
                     'Browser readiness response deadline; observed API responses: ' +
                       (dropped ? `(${dropped} earlier omitted) ` : '') +
-                      (ignored.length ? ignored.join('; ') : 'none'),
+                      (ignored.length ? ignored.join('; ') : 'none') +
+                      '; in-flight requests: ' +
+                      describeInFlight(),
                   ),
                 ),
               10_000,
@@ -86,6 +118,7 @@ function observeFreshResponse(
     },
     close() {
       page.off('request', onRequest);
+      page.off('requestfailed', onRequestFailed);
       page.off('response', onResponse);
     },
   };
