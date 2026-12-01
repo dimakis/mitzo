@@ -24,6 +24,7 @@ import {
   hasOrdinaryWorkspaceArtifactScope,
 } from './ordinary-workspace-artifact-root.js';
 import {
+  authenticatedOperatorSession,
   hasPersistentRevocationAuthority,
   isAuthSessionCurrent,
   isAuthenticatedOperatorSessionId,
@@ -152,7 +153,10 @@ import { createContextSnapshotRouter } from './context-snapshot-router.js';
 import { createRuntimeContextSnapshots } from './context-snapshot-runtime.js';
 import { setCodexContextSnapshots } from './codex-chat-session.js';
 import { createKnowledgeLibraryLoader } from './knowledge-library-loader.js';
-import { requestOperatorGithubPublication } from './github-publishing-tool.js';
+import {
+  onGithubPullRequestPublished,
+  requestOperatorGithubPublication,
+} from './github-publishing-tool.js';
 import { createCredentialConnectionsRouter } from './credential-connections-router.js';
 import { bindConnectionSetupApplication } from './credential-setup-application.js';
 import { getResponsesRuntime } from './responses-chat-session.js';
@@ -3971,7 +3975,18 @@ export const prMonitorController = createApplicationPrMonitor({
   eligibleAuthors: (subscription) => [prMonitorReviewer || subscription.github.owner],
   // Absent before the prompt queue starts: clients show wake status unavailable.
   deliveryReceipt: (id) => peekSessionPrompts()?.store.prReceipt(id),
+  operatorSession: (id) => authenticatedOperatorSession(id),
 });
+// v008: a PR the chat's agent publishes or pushes through the managed GitHub
+// publisher is watched automatically. Best effort: failures are logged with a
+// structured diagnostic and never change the publication result.
+onGithubPullRequestPublished((published) =>
+  prMonitorController.autoRegister({
+    conversationId: published.conversationId,
+    repository: published.repository,
+    pr: published.pullRequestNumber,
+  }),
+);
 const sessionCapabilityGrants = new SessionCapabilityGrants(
   registry,
   repositoryCapabilityIdentity,
