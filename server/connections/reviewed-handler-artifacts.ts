@@ -60,15 +60,15 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/__tests__/ci-native-failure.test.ts':
     'dacc6d43b07a723d848a34ec1f401be222bb5523072f83f5d46e077d9b2de577',
   '../../scripts/__tests__/ci-native-fixture-process.test.ts':
-    '5ab6e70a6c68e41eb90faea569f48477990178b91b10a240db3e62b7aae7da93',
+    '0a9a528a435ae9b997037afd47be5b87b65c2b6b5299d9e199c4411f9ce17ac3',
   '../../scripts/ci-native-failure.d.mts':
     '34c123d7dc8b3320fa8fefe4f92475ed94d87703538aac9513479f44e101f193',
   '../../scripts/ci-native-failure.mjs':
     'f102f1b701f2a823a6dab961bc6cbead0eac2f79b91fcf679e3c2c2f521f7fe7',
   '../../scripts/ci-native-fixture-process.d.mts':
-    'ad0bb572af9a268911ea24fac6722284977fdfc3e544235b80e43554edf068e5',
+    '7771e5a577b3270c50157e41ea1b96e13ac927fcfdfec324abe94855e2490aaf',
   '../../scripts/ci-native-fixture-process.mjs':
-    'e51d8f14472e74486bc6a29db757a6b603b08de32c40a660df373d9192373f8d',
+    'e1eb6e1a69a5d2d1651974889c41e6bb53cc96b10ea6fc84ac2356d3669d9bde',
   '../__tests__/claude-cli-restart-resume-offline.test.ts':
     '6d036d15be2e409f2e5addc207cab41304303b8e3dea5fba4d64f26347529356',
   '../__tests__/claude-restart-interrupted-turn.test.ts':
@@ -2036,7 +2036,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../scripts/pr-landing.mjs':
     '7b5922e03edf1924fdeb0cf57eb486a128664f7414f2ce67f3e349238eeb7117',
   '../../scripts/qualify-codex-native-permissions.mjs':
-    'c4f33946b326ef39a249cd63fe206f3f208e719891f1c73615bcc6929ef6b7d5',
+    '724a2a81bd3b235740676b827eeb1febb6072a441fc0bd257e11e7b15701fd58',
   '../../scripts/qualify-development-offline.mjs':
     '6adc25351fb807c50092ee080c1dd3417114a35b752cdd1d3891f013ce361fc6',
   '../../scripts/reauthorize-host-codex-login.ts':
