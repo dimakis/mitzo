@@ -208,6 +208,11 @@ it('refuses a setup directory redirected outside the task', async () => {
 it.each([
   ['EPERM: mkdir /host/cache token=secret', 'filesystem_denied'],
   ['npm error code EACCES', 'filesystem_denied'],
+  // A sandbox refusal reported by cp(1) carries no errno code, only strerror text.
+  [
+    'cp: node_modules/pkg/.idea/vcs.xml: clonefile failed: Operation not permitted',
+    'filesystem_denied',
+  ],
   ['npm error code ENOSPC', 'insufficient_space'],
   ['npm error code EAI_AGAIN token=secret', 'network_unavailable'],
   ['gyp ERR! find Python token=secret', 'native_toolchain'],
