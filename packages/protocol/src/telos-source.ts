@@ -166,6 +166,9 @@ export const TelosSourcePermissionReviewSchema = z.strictObject({
       previewSha256: digest,
       preview: TelosSourcePreviewSchema,
       receipt: z.lazy(() => TelosSourcePermissionReceiptSchema).nullable(),
+      /** Reconciled save state for this exact permId, including after dismissal. */
+      reconciliation: z.lazy(() => TelosReviewedSaveReconciliationSchema).optional(),
+      dismissed: z.boolean().optional(),
     })
     .optional(),
 });
@@ -218,20 +221,63 @@ export const TelosSourcePermissionReceiptSchema = z.strictObject({
   sourceSnapshotId: TelosWorkIdSchema,
   canonicalCreation: TelosCanonicalOutcomeReceiptSchema.nullable().optional(),
 });
-/** Dismissing recovery ends the waiting call; it does not undo or retry a save. */
-export const TelosSourceRecoveryDismissalSchema = z.strictObject({
-  kind: z.literal('telos_save_recovery_dismissed'),
-  permId: TelosWorkIdSchema,
-  sessionId: TelosWorkIdSchema,
-  toolUseId: z.string().min(1).max(1000),
-  saveStatus: z.enum(['completed', 'unconfirmed']),
-  itemId: TelosWorkIdSchema.optional(),
-  canonicalCreation: TelosCanonicalOutcomeReceiptSchema.nullable().optional(),
-  message: z.literal('Reviewed save dismissed; retained save results remain recoverable'),
-  nextAction: z.literal(
-    'Do not create another outcome or retry creation. Dismissal does not prove the save failed. Use the retained receipt or item identity to reconcile the original save; further creation requires a new explicit operator request.',
-  ),
-});
+/** Reconciled state of one reviewed save, keyed by its original permId.
+ * - completed: item and reviewed source were both saved.
+ * - outcome_created: the canonical item exists; attaching its source did not finish.
+ * - not_created: dismissal durably fenced the save before any canonical write.
+ * - unconfirmed: reconciliation itself was unavailable, or a retained save can
+ *   still continue; the outcome is unknown, not failed.
+ */
+export const TelosReviewedSaveStatusSchema = z.enum([
+  'completed',
+  'outcome_created',
+  'not_created',
+  'unconfirmed',
+]);
+export type TelosReviewedSaveStatus = z.infer<typeof TelosReviewedSaveStatusSchema>;
+export const TelosReviewedSaveReconciliationSchema = z
+  .strictObject({ saveStatus: TelosReviewedSaveStatusSchema, itemId: TelosWorkIdSchema.optional() })
+  .refine(
+    (value) =>
+      value.saveStatus === 'not_created'
+        ? value.itemId === undefined
+        : value.saveStatus === 'unconfirmed' || value.itemId !== undefined,
+    'Reconciled save identity is inconsistent',
+  );
+export type TelosReviewedSaveReconciliation = z.infer<typeof TelosReviewedSaveReconciliationSchema>;
+export const TELOS_DISMISSED_SAVE_NEXT_ACTION = {
+  completed:
+    'Do not create another outcome or retry creation. The original save completed; read itemId to continue. Further creation requires a new explicit operator request.',
+  outcome_created:
+    'Do not create another outcome or retry creation. The original save created itemId but did not finish attaching its reviewed source; read itemId to continue. Further creation requires a new explicit operator request.',
+  not_created:
+    'No outcome was created and the dismissed save can no longer write. Do not retry it. Creating this outcome requires a new explicit operator request and fresh approval.',
+  unconfirmed:
+    'Do not create another outcome or retry creation. Dismissal does not prove the save failed. Ask the operator to reconcile the original save by permId; further creation requires a new explicit operator request.',
+} as const satisfies Record<TelosReviewedSaveStatus, string>;
+/** Dismissing recovery ends the waiting call; it does not undo or retry a save.
+ * permId/sessionId remain the stable identity for operator reconciliation. */
+export const TelosSourceRecoveryDismissalSchema = z
+  .strictObject({
+    kind: z.literal('telos_save_recovery_dismissed'),
+    permId: TelosWorkIdSchema,
+    sessionId: TelosWorkIdSchema,
+    toolUseId: z.string().min(1).max(1000),
+    saveStatus: TelosReviewedSaveStatusSchema,
+    itemId: TelosWorkIdSchema.optional(),
+    canonicalCreation: TelosCanonicalOutcomeReceiptSchema.nullable().optional(),
+    message: z.literal('Reviewed save dismissed; retained save results remain recoverable'),
+    nextAction: z.enum(Object.values(TELOS_DISMISSED_SAVE_NEXT_ACTION)),
+  })
+  .refine(
+    (value) =>
+      value.nextAction === TELOS_DISMISSED_SAVE_NEXT_ACTION[value.saveStatus] &&
+      TelosReviewedSaveReconciliationSchema.safeParse({
+        saveStatus: value.saveStatus,
+        ...(value.itemId === undefined ? {} : { itemId: value.itemId }),
+      }).success,
+    'Dismissal reconciliation is inconsistent',
+  );
 export type TelosCanonicalOutcomeReceipt = z.infer<typeof TelosCanonicalOutcomeReceiptSchema>;
 export type TelosSourceChoice = z.infer<typeof TelosSourceChoiceSchema>;
 export type TelosSourcePermissionReview = z.infer<typeof TelosSourcePermissionReviewSchema>;

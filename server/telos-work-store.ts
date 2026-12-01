@@ -1582,6 +1582,22 @@ export class TelosWorkStore {
       receipt: row.receipt ? TelosWorkCommandReceiptSchema.parse(JSON.parse(row.receipt)) : null,
     };
   }
+  /** Read-only reconciliation of one prepared creation. The canonical item is
+   * found by its idempotency key even when its acknowledgement was lost before
+   * recordSourceCreationItem. null means no creation command was ever prepared. */
+  sourceCreationOutcome(requestId: string, inputHash: string, actor: TelosWorkActor) {
+    const record = this.sourceCreation(requestId, inputHash, actor);
+    if (!record) return null;
+    const canonical = record.itemId
+      ? null
+      : (this.db
+          .prepare('SELECT id FROM items WHERE idempotency_key=? ORDER BY rowid LIMIT 1')
+          .get(record.idempotencyKey) as { id: string } | undefined);
+    return {
+      itemId: record.itemId ?? canonical?.id ?? null,
+      sourceSaved: record.receipt !== null,
+    };
+  }
   prepareSourceCreation(
     requestId: string,
     inputHash: string,

@@ -721,7 +721,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/TelosSection.tsx':
     'ba26f750498945857151134bc7ea1c2caa7f6c3424f132e4792af57479c7a015',
   '../../frontend/src/components/TelosSourceReview.tsx':
-    'c8cf59ec933a25bbd85e5525ff8e094226a95b667757bd7142edb9b213bf2766',
+    '29e38579f17045c87e451e2aee40a9eaa98571bbd1bfec55f8f348e2cdeced7d',
   '../../frontend/src/components/TelosSourceWorkLink.tsx':
     '069729dedfd4c584e5ffa6089a198a96ee00b1d37c06043c9eaca5f2057e1b91',
   '../../frontend/src/components/TelosTreeConversationEntry.tsx':
@@ -923,7 +923,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/__tests__/TelosOutcomeNotice.test.tsx':
     '197ad7d35b53b7d4eb6d1943950e9c96cbb401cff673e580cc6d67560d8915f8',
   '../../frontend/src/components/__tests__/TelosSourceReview.test.tsx':
-    '06e6c55790df6a5b350afa6815cf9dc25128f65b81bd321013b4d8f7fe2cf0c9',
+    '5001d78cc918afe35e8c37e8e96020c3fc749039c9832141969465cda80567a0',
   '../../frontend/src/components/__tests__/TelosSourceWorkLink.test.tsx':
     '0089563e87f0f5f011ae89c5137822cecf58014b4c1ba011525a15605fcedc16',
   '../../frontend/src/components/__tests__/TelosTreeConversationEntry.refresh.test.tsx':
@@ -1604,7 +1604,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/harness/src/permission-notification-owner.ts':
     'b869a16bac88df5be85d25183d7027c70592531d8e1b87a491755791e39c8484',
   '../../packages/harness/src/permissions.ts':
-    '270fe368651d74c25e4b7068429b9926ca4dd791f3eb81d78f6621afdebf02a4',
+    'e051dd966967f9d04ea4ccefd89daa903c1b4a589a8d544fe8bd9aa211cc5572',
   '../../packages/harness/src/providers/index.ts':
     '54266cbb9c47b92c0817de39d64237dc09a2a27715bb0562191043d8c8f201fb',
   '../../packages/harness/src/providers/legacy-provider-checkpoint.ts':
@@ -1836,7 +1836,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/telos-outcome.ts':
     '83bee1e714dfd9a1d5d24d9827ceb84964a4d212614afef8c7e6a96c1b4e9910',
   '../../packages/protocol/src/telos-source.ts':
-    'c278a32bbc8768a06bb9def27e52654e379bfa0c8762cdf8b9b4488764067d9f',
+    '7993205bc4f46b82a4d6db1d70ed431cb1b1b84055cd14be789dc026cebd2712',
   '../../packages/protocol/src/telos-sqlite-owners.ts':
     '45762fd226e3ef489c424af606e152dab32aa3cf7a8d60fdc30e9926cb82c3e8',
   '../../packages/protocol/src/telos-work-advisor.ts':
@@ -3820,7 +3820,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../__tests__/telos-source-import.test.ts':
     'e66a938b260390dbb25974973c39068f59a6a266c222121d541922ffa9a15d92',
   '../__tests__/telos-source-route-diagnostics.test.ts':
-    '1eb3badeab012583dc5b1265ae9a485d49089a68b7d59407f2e7f12265ae103a',
+    'f6968feeab82646da8033420a7ab81cd8c9cfef8041423718b4b3da8c9f58cfb',
   '../__tests__/telos-sqlite-owner-close-locks.test.ts':
     '0232303c4e44a20a31f9278b5c674c542b5caf1f1993fc0f49e5372aa9535049',
   '../__tests__/telos-sqlite-owner-history.test.ts':
@@ -4584,7 +4584,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '9e317ce6411020cbc57ddf05f449987e1cb51c32b17b20ff92de342db48e5971',
   '../pending-host-task.ts': '0629abff8e8e8ef1dd0f6e3ce1857326fc0e6f11cf1afd2515af34f41952585b',
   '../permission-audit.ts': '5ed5c6acb8b8f9c75ced2a0ded57c9945ec91d935c540b4b0c020ade94266835',
-  '../permissions.ts': '293af4305719050debafc25e43921e2aa83e9bb482a2facf13645df4c43fe0be',
+  '../permissions.ts': '9cb6dadcaa30e3f38d73f8a10fa2f62e0716f920aa040c590754ddc2a6cce304',
   '../post-adoption-wire-admission.ts':
     '5d3824c6783a2565d4803af8f213c080c96cdad8d18d49537ef125f992f59d3d',
   '../prepared-repository-barrier-read.ts':
@@ -5017,14 +5017,14 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '735be3eab95cf659c7b5d530bcbe0d6c019e2e116708b0064977d3548fd031fc',
   '../telos-snooze.ts': '49b2223c1fd366213314318739255b215f4a8ada9cab1f3a341c7d52947a5ba6',
   '../telos-source-approval-store.ts':
-    '04f1fe3d4bb547e83aa08f29331936e111d53cee652cbd7819a2d55c07c39b3b',
-  '../telos-source-approval.ts': 'a5b300d4639d69d0304169b0a3816b54b1cd76887edc8f6f634a88f15ab0f518',
-  '../telos-source-capture.ts': '4721057868422a87401e8b315ec2cbb369489a0f41396268d0ed184188d14683',
+    'cc5c859c08af6bae78be3eb26ccc7b224199eb04fbdfb07f791a35ff5e47759b',
+  '../telos-source-approval.ts': '0bfb3be7ad3a3ac1bafe7b48154aba7ee85ab1564f9cb0b0346b07fca24e763a',
+  '../telos-source-capture.ts': '161a9419ab40d5353b49906798ab995ad80b2f5eccca15168fcafcfcf6b5e4f9',
   '../telos-source-import.ts': '7949715a7ddaed638da41997e9ce6b59d5626e27da3be09dcefbeeabd4dd9092',
   '../telos-source-materials.ts':
     'c9ba03795ba968fe4726ce09ccd366bc6f9c7966277986c2a28580780c922111',
-  '../telos-source-recovery.ts': '4b2a387e2ce5d2cff607ff35c48b2e923e967c9d6cef8be737c3757212fc5bb1',
-  '../telos-source-routes.ts': '47df645993565ecbdbf8d3d05bc5f7025b3caf35620d1fa5519b0c2d285abc65',
+  '../telos-source-recovery.ts': 'f038bb0c301cab4d31c17d9a8d8662cae40e89b8f28640552e15b3eb72e32ae2',
+  '../telos-source-routes.ts': 'ed0f582b7a3981018d67cefb5677cc50895f8581d46f038165d2b3908a2fe550',
   '../telos-tool.ts': 'c0db91484a7068197ddd2a8223092599da2ca2c838380bd58a2868b36992427c',
   '../telos-work-advisor-draft.ts':
     'a572995682705f98c47fffbdb11aff5eb0621f08d826e8584db542f8d89a28bb',
@@ -5055,7 +5055,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../telos-work-role-setup.ts': '8f0990272d82af46f0ade034954f23aff88cf6b04459603bac473e79d06b157f',
   '../telos-work-routes.ts': '087a645884e554868390d3232a22dce1df4f2a8497524551374fab87c239f2a0',
   '../telos-work-schema.ts': '6c9406ceec10bee8bf13f57c7b7f6e003805ee58071bdda8f5cc4c0738cd62e4',
-  '../telos-work-store.ts': '8d2d46d8ee8f91ced19cfd31b9b83244c1a4fe3b72e30d5082ea75fe5cc9888f',
+  '../telos-work-store.ts': '03676bfaa078e79ddfa74fb4f38e7e77bdcc08dfe6c2589a744d259844106230',
   '../telos-work-team.ts': '0b37f5c66959fa4065222727fbcb33aa5c71efcb17bbeae77361292957222c2b',
   '../telos-work-tools.ts': 'ee8ea14d0bd6ac21b92b24755863c6082ed5e0a0eeaa453c6461b904bbda7727',
   '../telos-work-updates.ts': 'f9895bff5c5a6e4ea228edae36ec60c034b52c4d9aa7e526c81b3047b2b33e01',

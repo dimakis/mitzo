@@ -147,7 +147,7 @@ export function createTelosSourceRouter(options: {
         try {
           log.warn('Reviewed source operation failed', {
             phase,
-            ...(uncertain ? { saveStatus: 'unconfirmed' } : {}),
+            ...(uncertain ? { saveStatus: 'unconfirmed', saveStage: error.stage } : {}),
             ...describeTelosOperationFailure(error),
           });
         } catch (diagnosticCause) {
@@ -163,6 +163,7 @@ export function createTelosSourceRouter(options: {
         .json({
           code: known ? error.code : uncertain ? 'save_uncertain' : 'unavailable',
           error: known || uncertain ? error.message : 'Reviewed source service unavailable',
+          ...(uncertain ? { stage: error.stage } : {}),
         });
     } finally {
       artifacts?.close();

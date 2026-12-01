@@ -22,9 +22,10 @@ import {
   type TelosWorkCommandReceipt,
   TelosOutcomeRevisionRequestSchema,
   TelosOutcomeRevisionReceiptSchema,
+  type TelosReviewedSaveReconciliation,
 } from '@mitzo/protocol';
 import { TelosWorkError, type TelosWorkActor, type TelosWorkStore } from './telos-work-store.js';
-import { TelosSourceCapture } from './telos-source-capture.js';
+import { TelosSourceCapture, reviewedCreationIdentity } from './telos-source-capture.js';
 import { createTelosConversationSource } from './telos-conversation-source.js';
 import {
   TelosSourceApprovalStore,
@@ -63,13 +64,69 @@ function latestExchange(
         : lastUser;
   return eligible.slice(start).map((message) => message.messageId);
 }
+/** Where an unexpected save failure stopped. The visible message is fixed per
+ * stage; the private cause stays on the error for the route's sanitized log. */
+export type TelosSourceSaveStage = 'prepare' | 'canonical_create' | 'source_capture';
+const SAVE_UNCERTAIN_MESSAGE: Record<TelosSourceSaveStage, string> = {
+  prepare:
+    'Source save uncertain: it stopped before creating the outcome. Retry the exact original reviewed request, or dismiss it.',
+  canonical_create:
+    'Source save uncertain: outcome creation is unconfirmed. Retry the exact original reviewed request to recover its receipt.',
+  source_capture:
+    'Source save uncertain: the outcome was created, but attaching its reviewed source is unconfirmed. Retry the exact original reviewed request to finish it.',
+};
 export class TelosSourceSaveUncertainError extends Error {
-  constructor(options?: ErrorOptions) {
-    super(
-      'Source save uncertain. Retry the exact original reviewed request to recover its receipt.',
-      options,
-    );
+  readonly stage: TelosSourceSaveStage;
+  constructor(options?: ErrorOptions & { stage?: TelosSourceSaveStage }) {
+    const { stage = 'canonical_create', ...rest } = options ?? {};
+    super(SAVE_UNCERTAIN_MESSAGE[stage], rest);
+    this.stage = stage;
   }
+}
+/** The capture owner's exact command input for one retained reviewed save. */
+function reviewedCaptureInput(record: RetainedTelosSourceApproval) {
+  const { input, operation, proof } = record;
+  return {
+    requestId: sourceApprovalHash([proof.permId, proof.toolUseId, input.requestId]),
+    selection: {
+      ...input.selection,
+      requestId: input.requestId,
+      expectedMembershipRevision: 0,
+      sourceConversationId: input.sessionId,
+      purpose:
+        operation.kind === 'create'
+          ? 'Create reviewed Telos outcome'
+          : 'Adopt reviewed Telos source',
+      joiningBrief: '',
+    },
+    previewSha256: input.previewSha256,
+  };
+}
+/** Read-only reconciliation of one retained save through its actual owners.
+ * not_created is reported only after the durable dismissal fence, because
+ * canonical creation re-checks that fence inside its write transaction. */
+export function reconcileReviewedSave(
+  record: RetainedTelosSourceApproval,
+  owners: { store: TelosSourceApprovalStore; work: Pick<TelosWorkStore, 'sourceCreationOutcome'> },
+  actor: TelosWorkActor,
+): TelosReviewedSaveReconciliation {
+  const dismissed = owners.store.dismissed(record.id);
+  if (record.receipt)
+    return { saveStatus: 'completed', itemId: record.receipt.receipt.work.itemId };
+  if (record.operation.kind !== 'create')
+    return { saveStatus: 'unconfirmed', itemId: record.operation.itemId };
+  const { input, inputHash } = reviewedCreationIdentity({
+    ...reviewedCaptureInput(record),
+    outcome: record.operation.outcome,
+  });
+  const creation = owners.work.sourceCreationOutcome(input.requestId, inputHash, actor);
+  const canonical = owners.store.canonical(record.id);
+  const itemId = canonical?.item.id ?? creation?.itemId ?? undefined;
+  if (canonical && creation?.itemId && creation.itemId !== canonical.item.id)
+    throw Error('Reviewed save canonical identity differs between owners');
+  if (itemId)
+    return { saveStatus: creation?.sourceSaved ? 'completed' : 'outcome_created', itemId };
+  return { saveStatus: dismissed ? 'not_created' : 'unconfirmed' };
 }
 export class TelosSourceApproval {
   readonly capture: TelosSourceCapture;
@@ -161,24 +218,6 @@ export class TelosSourceApproval {
     )
       resolveReviewedTelosSourcePermission(pending, record.id);
   }
-  private captureInput(record: RetainedTelosSourceApproval) {
-    const { input, operation, proof } = record;
-    return {
-      requestId: sourceApprovalHash([proof.permId, proof.toolUseId, input.requestId]),
-      selection: {
-        ...input.selection,
-        requestId: input.requestId,
-        expectedMembershipRevision: 0,
-        sourceConversationId: input.sessionId,
-        purpose:
-          operation.kind === 'create'
-            ? 'Create reviewed Telos outcome'
-            : 'Adopt reviewed Telos source',
-        joiningBrief: '',
-      },
-      previewSha256: input.previewSha256,
-    };
-  }
   private complete(record: RetainedTelosSourceApproval, receipt: TelosWorkCommandReceipt) {
     const source = receipt.work.sources.find(
       (source) =>
@@ -209,7 +248,7 @@ export class TelosSourceApproval {
     this.operator(actor);
     if (record.receipt || record.operation.kind !== 'create') return;
     const receipt = this.capture.completedCreation(
-      { ...this.captureInput(record), outcome: record.operation.outcome },
+      { ...reviewedCaptureInput(record), outcome: record.operation.outcome },
       actor,
     );
     if (receipt) {
@@ -325,7 +364,11 @@ export class TelosSourceApproval {
       retained = this.options.store.lookup(permId, sessionId, actorId);
     if (retained) {
       this.reconcileCompletedCreation(retained, actor);
-      this.preparedMaterialCurrent(retained, actor)?.();
+      // A dismissed save stays queryable by permId; it cannot write, so it
+      // needs no current native invocation or material scope.
+      const dismissed = this.options.store.dismissed(retained.id);
+      if (!dismissed) this.preparedMaterialCurrent(retained, actor)?.();
+      const reconciliation = reconcileReviewedSave(retained, this.options, actor);
       const { preview, input, proof, operation, receipt } = retained;
       return TelosSourcePermissionReviewSchema.parse({
         permId,
@@ -353,6 +396,8 @@ export class TelosSourceApproval {
           previewSha256: input.previewSha256,
           preview,
           receipt,
+          reconciliation,
+          dismissed,
         },
       });
     }
@@ -639,15 +684,22 @@ export class TelosSourceApproval {
       : () => {
           this.operator(actor);
         };
+    // A dismissed save never writes again, including a stale card or direct retry.
+    this.options.store.assertActive(approvalId);
     const preparedCurrent = this.preparedMaterialCurrent(record, actor);
     const assertFreshWrite = () => {
+      this.options.store.assertActive(approvalId);
       assertMutationCurrent!();
       preparedCurrent?.();
     };
     assertFreshWrite();
+    let stage: TelosSourceSaveStage =
+      record.operation.kind === 'adopt' || this.options.store.canonical(approvalId)
+        ? 'source_capture'
+        : 'prepare';
     try {
       const operation = record.operation;
-      const captureInput = this.captureInput(record);
+      const captureInput = reviewedCaptureInput(record);
       const readPreparedPreview = () => {
         assertFreshWrite();
         const retained = this.options.store.find(permId, input.sessionId, actorId, input);
@@ -671,8 +723,10 @@ export class TelosSourceApproval {
               actor,
               async (body, assertCurrentSync) => {
                 assertFreshWrite();
+                stage = 'canonical_create';
                 const created = await this.options.createOutcome(body, assertCurrentSync);
                 this.options.store.observeCanonical(approvalId, created.itemId, created.receipt);
+                stage = 'source_capture';
                 return created;
               },
               readPreparedPreview,
@@ -694,7 +748,7 @@ export class TelosSourceApproval {
       return result;
     } catch (error) {
       if (error instanceof TelosWorkError) throw error;
-      throw new TelosSourceSaveUncertainError({ cause: error });
+      throw new TelosSourceSaveUncertainError({ stage, cause: error });
     }
   }
   execute(approvalReceiptId: string, sessionId: string, rawProposal: unknown) {

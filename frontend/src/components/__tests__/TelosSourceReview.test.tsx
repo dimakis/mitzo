@@ -1237,6 +1237,60 @@ describe('ordinary Telos source approval', () => {
     expect(props.onRespond).not.toHaveBeenCalled();
   });
 
+  it('keeps the operation and the sanitized failure stage visible after an uncertain save', async () => {
+    const stageMessage =
+      'Source save uncertain: the outcome was created, but attaching its reviewed source is unconfirmed. Retry the exact original reviewed request to finish it.';
+    api.approveSourcePermission.mockRejectedValueOnce(
+      Object.assign(new Error(stageMessage), { status: 503, code: 'save_uncertain' }),
+    );
+    render(<PermissionBanner {...props} />);
+    await selectAndPreview();
+    fireEvent.click(screen.getByRole('button', { name: 'Allow Once' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(stageMessage));
+    expect(screen.getByText(/New outcome ·/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Allow Once' }).hasAttribute('disabled')).toBe(false);
+    expect(props.onRespond).not.toHaveBeenCalled();
+  });
+
+  it('shows the reconciled outcome identity on a recovery card whose source attachment did not finish', async () => {
+    const input = {
+      sessionId: review.sessionId,
+      requestId: '12345678-1234-4234-8234-123456789abc',
+      proposalSha256,
+      selection: {
+        mode: 'selected',
+        boundary: review.source.boundary,
+        messageIds: ['assistant-1'],
+        artifacts: [],
+      },
+    };
+    const originalPreview = await api.previewSourcePermission.getMockImplementation()!(
+      review.permId,
+      input,
+    );
+    api.getSourcePermission.mockResolvedValueOnce({
+      ...review,
+      messages: [],
+      artifacts: [],
+      recovery: {
+        ...input,
+        previewSha256,
+        preview: originalPreview.preview,
+        receipt: null,
+        reconciliation: { saveStatus: 'outcome_created', itemId: 'created-item' },
+        dismissed: false,
+      },
+    });
+    render(<PermissionBanner {...props} recoveryOnly expiresAt={Date.now() - 1} />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Outcome created-item was created');
+    expect(alert.textContent).toContain('Dismiss to keep the outcome');
+    expect(screen.getByRole('button', { name: 'Retry same save' }).hasAttribute('disabled')).toBe(
+      false,
+    );
+    expect(screen.queryByRole('link', { name: 'Open saved item' })).toBeNull();
+  });
+
   it.each([
     { label: 'fresh', failure: null },
     { label: 'generic unavailable', failure: { status: 503, code: 'unavailable' } },

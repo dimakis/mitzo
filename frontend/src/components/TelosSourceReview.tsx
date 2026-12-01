@@ -321,13 +321,20 @@ export function useTelosSourceReview({
                 conversationId: sessionId,
                 itemId: recovery.receipt.receipt.work.itemId,
               });
-            } else
+            } else {
               attempted.set(identity, {
                 review: result,
                 preview: restoredPreview,
                 input,
                 knownDurable: true,
               });
+              // Keep the reconciled state of the original save visible.
+              const reconciled = recovery.reconciliation;
+              if (reconciled?.saveStatus === 'outcome_created' && reconciled.itemId)
+                setError(
+                  `Outcome ${reconciled.itemId} was created, but attaching its reviewed source did not finish. Retry the same save to finish it, or Dismiss to keep the outcome without it.`,
+                );
+            }
           } else if (
             cached &&
             cached.review.toolUseId === result.toolUseId &&
@@ -764,9 +771,13 @@ export function useTelosSourceReview({
           );
         } else
           setError(
-            recoveryOnly
-              ? 'Save is unconfirmed. Retry the same save to recover this reviewed request.'
-              : 'Save is unconfirmed. Retry Once to recover this exact reviewed request.',
+            // save_uncertain carries the server's fixed, sanitized failure stage.
+            code === 'save_uncertain' && failure instanceof Error && failure.message
+              ? failure.message +
+                  (recoveryOnly ? ' Dismiss stops this save and keeps anything already saved.' : '')
+              : recoveryOnly
+                ? 'Save is unconfirmed. Retry the same save to recover this reviewed request.'
+                : 'Save is unconfirmed. Retry Once to recover this exact reviewed request.',
           );
       }
     } finally {
