@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, onTestFinished } from 'vitest';
 import type { ManagedSession } from '@mitzo/harness';
 
 // This unit fixture needs no host MCP configuration or executable integrations.
@@ -287,6 +287,7 @@ describe('createSessionWorktrees — lazy secondary creation', () => {
       isolation: true,
       resolvedVenvPaths: [],
       toolTierOverrides: {},
+      runtimeSymlinks: [],
     });
 
     realNow = Date.now;
@@ -308,6 +309,14 @@ describe('createSessionWorktrees — lazy secondary creation', () => {
     // We call with isolation: true and pass a real-looking baseCwd. The function
     // checks `!BASE_REPO` (from env), so if REPO_PATH isn't set the early return
     // fires and createWorktree is never called — that's the "disabled" path.
+    // Vitest always sets REPO_PATH to a per-run directory, so the primary
+    // worktree is created; give it a real (fake) directory for its session marker.
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const primary = mkdtempSync(join(tmpdir(), 'chat-primary-worktree-'));
+    onTestFinished(() => rmSync(primary, { recursive: true, force: true }));
+    createWorktreeMock.mockResolvedValue(primary);
     const mockTransport = { send: vi.fn(), isOpen: () => true };
     const result = await createSessionWorktrees(mockTransport as never, '/repo', 'test-id', {});
 
