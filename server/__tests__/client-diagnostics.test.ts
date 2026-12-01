@@ -1,0 +1,100 @@
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import express from 'express';
+import request from 'supertest';
+
+const log = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }));
+vi.mock('../logger.js', () => ({ createLogger: () => log }));
+
+import { createClientDiagnosticsRouter } from '../client-diagnostics.js';
+
+const build = { sha: 'a'.repeat(40), builtAt: '2026-11-30T10:00:00.000Z' };
+const context = { build, platform: 'ios', route: 'chat', uptimeMs: 1830 };
+
+function app(limit?: number) {
+  const server = express();
+  server.use((req, res, next) => {
+    res.locals.authSession = { id: req.header('x-test-login') ?? 'login-a' };
+    next();
+  });
+  server.use('/api/telemetry/client', createClientDiagnosticsRouter({ maxEventsPerMinute: limit }));
+  return server;
+}
+
+beforeEach(() => vi.clearAllMocks());
+
+describe('client diagnostics beacon', () => {
+  it('logs each client boot with its build so a black screen can be tied to a bundle', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ kind: 'boot', ...context })
+      .expect(204);
+    expect(log.info).toHaveBeenCalledWith('Client booted', {
+      code: 'client_boot',
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: 1830,
+    });
+  });
+
+  it('logs client errors with a stable code and no message content or query strings', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({
+        kind: 'error',
+        ...context,
+        source: 'unhandled_rejection',
+        errorName: 'TypeError',
+        message: 'private chat text',
+        frames: ['at render (capacitor://localhost/assets/index-abc.js?token=secret:1:2345)'],
+      })
+      .expect(204);
+    expect(log.warn).toHaveBeenCalledWith('Client error reported', {
+      code: 'client_error_reported',
+      source: 'unhandled_rejection',
+      errorName: 'TypeError',
+      frames: ['at render (capacitor://localhost/assets/index-abc.js:1:2345)'],
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: 1830,
+    });
+    expect(JSON.stringify(log.warn.mock.calls)).not.toMatch(/private chat text|secret/);
+  });
+
+  it('rejects malformed or oversized reports without logging them', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ kind: 'error', ...context, source: 'window_error', errorName: 'x y <script>' })
+      .expect(400);
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ kind: 'boot', ...context, route: 'x'.repeat(40_000) })
+      .expect(413);
+    expect(log.info).not.toHaveBeenCalled();
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+
+  it('bounds a reporting loop instead of flooding the logs', async () => {
+    const server = app(2);
+    for (const status of [204, 204, 429, 429])
+      await request(server)
+        .post('/api/telemetry/client/events')
+        .send({ kind: 'boot', ...context })
+        .expect(status);
+    expect(log.info).toHaveBeenCalledTimes(2);
+    expect(log.warn).toHaveBeenCalledOnce();
+    expect(log.warn).toHaveBeenCalledWith('Client diagnostics rate limited', {
+      code: 'client_diagnostics_rate_limited',
+    });
+    // Another device's boot evidence is not lost to one client's error loop.
+    await request(server)
+      .post('/api/telemetry/client/events')
+      .set('x-test-login', 'login-b')
+      .send({ kind: 'boot', ...context })
+      .expect(204);
+    expect(log.info).toHaveBeenCalledTimes(3);
+  });
+});

@@ -22,6 +22,8 @@ import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.j
 import { assertOrdinaryContributorControlAllowed } from './ordinary-contributor-execution.js';
 
 export function sessionPromptText(delivery: SessionPromptDelivery) {
+  // PR wakes carry their own bounded header, permission and untrusted-content notice.
+  if (delivery.kind === 'pr-monitor') return delivery.text;
   const source =
     delivery.kind === 'timer'
       ? `Scheduled prompt · timer ${delivery.timerId}`

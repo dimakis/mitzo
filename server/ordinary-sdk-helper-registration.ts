@@ -26,11 +26,13 @@ const connectionHelpers: readonly string[] = Object.freeze([
   'AgentProposeTask',
   'TelosCreateSession',
   'CaptureMemoryCandidate',
+  'Ledger',
   'TaskExecution',
   'ReadToolOutput',
   'DiscoverLocalRepository',
   'InspectLocalRepository',
   'PrepareLocalRepository',
+  'AttachRepositoryCheckout',
 ]);
 export const ordinarySdkConnectionHelperTools: readonly string[] = Object.freeze(
   connectionHelpers.map((name) => `${SDK_CONNECTION_PREFIX}${name}`),

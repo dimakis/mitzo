@@ -24,6 +24,8 @@ interface Props {
   responseError?: string;
   expiresAt?: number;
   questions?: UserQuestion[];
+  /** Another agent's request shown in a shared conversation, named by that agent. */
+  requester?: string;
   onExpire?: (permId: string) => void;
   onRespond: (
     permId: string,
@@ -56,6 +58,7 @@ export function PermissionBanner({
   sessionGrantDescription,
   questions,
   expiresAt,
+  requester,
   onRespond,
   onExpire,
 }: Props) {
@@ -162,7 +165,8 @@ export function PermissionBanner({
       className={`perm-banner perm-banner--visible${tierClass}`}
       aria-busy={submitting || sourceReview.saving || sourceReview.changesSending}
       aria-label={
-        questions ? 'Agent questions' : recoveringSource ? 'Save recovery' : 'Approval required'
+        (questions ? 'Agent questions' : recoveringSource ? 'Save recovery' : 'Approval required') +
+        (requester ? ` for ${requester}` : '')
       }
     >
       <div className="perm-banner-heading">
@@ -172,6 +176,7 @@ export function PermissionBanner({
             : recoveringSource
               ? 'Save recovery'
               : 'Approval required'}
+          {requester && ` · ${requester}`}
         </span>
         {!recoveringSource && (
           <span className="perm-banner-timer" role="timer">

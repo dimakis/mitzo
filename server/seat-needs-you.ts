@@ -1,0 +1,143 @@
+import type {
+  InboxQuery,
+  MitzoNotification,
+  NeedsYouItem,
+  NeedsYouScope,
+  NeedsYouView,
+} from '@mitzo/protocol';
+import type { SeatStore } from './seat-store.js';
+
+/** The Inbox surface this view reads. It never writes or copies Inbox rows. */
+export interface NeedsYouInboxSource {
+  reconcile(): void;
+  store: {
+    inboxFeed(query: InboxQuery, now?: number): { items: MitzoNotification[]; total: number };
+  };
+}
+const PAGE = 100;
+/** Bound one read; the Inbox count stays authoritative beyond it. */
+const MAX_ITEMS = 500;
+
+function inPlaceDecisions(item: MitzoNotification): NeedsYouItem['respond'] {
+  const request = item.request;
+  if (
+    item.kind !== 'approval' ||
+    !item.permId ||
+    !item.sessionId ||
+    !request ||
+    request.questions?.length ||
+    request.approvalScope === 'conversation' ||
+    request.reviewKind ||
+    request.recoveryOnly
+  )
+    return null;
+  return {
+    method: 'POST',
+    path: `/api/notifications/${encodeURIComponent(item.id)}/respond`,
+    sessionId: item.sessionId,
+    decisions: ['once', 'deny'],
+  };
+}
+
+function detail(item: MitzoNotification): string {
+  const request = item.request;
+  if (request?.questions?.length) return request.questions[0]?.question ?? item.body;
+  if (request) return request.description || request.toolInput.slice(0, 280) || item.body;
+  return item.body;
+}
+
+/**
+ * Needs you: every pending decision, question or actionable Inbox item, read
+ * from the notification Inbox at call time. Resolving or expiring the Inbox row
+ * removes it here; nothing is duplicated into the seat store.
+ *
+ * Scope `all` (default) answers "what is waiting on me anywhere"; each item is
+ * labelled with its relation to the seat so a UI can filter. Scope `seat` keeps
+ * only items from seat term chats and chats in the Workers ledger.
+ */
+export function needsYouView(input: {
+  seatId: string;
+  seats: SeatStore;
+  inbox: NeedsYouInboxSource;
+  sessionTitle: (sessionId: string) => string | undefined;
+  scope?: NeedsYouScope;
+  now?: number;
+}): NeedsYouView {
+  const now = input.now ?? Date.now();
+  const scope = input.scope ?? 'all';
+  input.seats.seat(input.seatId);
+  const termChats = new Set(input.seats.terms(input.seatId).map((term) => term.chatId));
+  const workerChats = new Set(
+    input.seats.ledger(input.seatId, 'workers').entries.map((entry) => entry.data.chatId),
+  );
+  input.inbox.reconcile();
+  const pending: MitzoNotification[] = [];
+  for (let offset = 0; offset < MAX_ITEMS; offset += PAGE) {
+    const page = input.inbox.store.inboxFeed(
+      {
+        view: 'needs',
+        query: '',
+        source: '',
+        type: '',
+        status: '',
+        age: 'any',
+        limit: PAGE,
+        offset,
+      },
+      now,
+    );
+    pending.push(...page.items);
+    if (page.items.length < PAGE || offset + PAGE >= page.total) break;
+  }
+  const items = pending
+    .filter(
+      (item) => item.resolvedAt === null && (item.expiresAt === undefined || item.expiresAt > now),
+    )
+    .map((item): NeedsYouItem => {
+      const sessionId = item.sessionId;
+      const relation = !sessionId
+        ? 'unlinked'
+        : termChats.has(sessionId)
+          ? 'seat'
+          : workerChats.has(sessionId)
+            ? 'worker'
+            : 'unlinked';
+      return {
+        id: item.id,
+        kind: item.kind === 'approval' || item.kind === 'question' ? item.kind : 'inbox',
+        title: item.title,
+        detail: detail(item),
+        relation,
+        chat: sessionId
+          ? {
+              id: sessionId,
+              title: input.sessionTitle(sessionId) ?? null,
+              href: `/chat/${encodeURIComponent(sessionId)}`,
+            }
+          : null,
+        createdAt: item.createdAt,
+        ageMs: Math.max(0, now - item.createdAt),
+        expiresAt: item.expiresAt ?? null,
+        expiresInMs: item.expiresAt === undefined ? null : Math.max(0, item.expiresAt - now),
+        respond: inPlaceDecisions(item),
+        inboxHref: item.inboxFilename
+          ? `/inbox?item=${encodeURIComponent(item.inboxFilename)}`
+          : null,
+      };
+    })
+    .filter((item) => scope === 'all' || item.relation !== 'unlinked')
+    .sort(
+      (a, b) =>
+        (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity) ||
+        a.createdAt - b.createdAt ||
+        a.id.localeCompare(b.id),
+    );
+  return {
+    ledger: 'needs_you',
+    seat: input.seatId,
+    scope,
+    generatedAt: now,
+    count: items.length,
+    items,
+  };
+}

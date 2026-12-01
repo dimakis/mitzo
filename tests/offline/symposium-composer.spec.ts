@@ -24,6 +24,9 @@ import {
 } from '../fixtures/symposium-shared-conversation-data';
 import { expectTapTargetHeight } from '../support/motion-settled';
 
+// The shared conversation reads seats' pending Inbox approvals; none wait here.
+const noSeatApprovals = { items: [], needsYou: 0, total: 0, sources: [] };
+
 // Intercepted presentation only; actual authenticated application acceptance is separate.
 const bundle = build({
   entryPoints: [resolve('tests/fixtures/symposium-composer.tsx')],
@@ -56,6 +59,7 @@ test('one press waits for readiness, then shared Queue acknowledges a distinct p
   });
   await page.route('**/*', async (route) => {
     const path = new URL(route.request().url()).pathname;
+    if (path === '/api/notifications') return route.fulfill({ json: noSeatApprovals });
     if (path === '/api/auth/check')
       return route.fulfill({ json: { ok: true, authSessionId: 'offline-one-press' } });
     if (path.endsWith('/source-setup'))
@@ -171,6 +175,7 @@ for (const theme of ['dark', 'light'])
       page.on('pageerror', (error) => errors.push(error.message));
       await page.route('**/*', async (route) => {
         const path = new URL(route.request().url()).pathname;
+        if (path === '/api/notifications') return route.fulfill({ json: noSeatApprovals });
         // Authenticated conversation-navigation read; this POST neither
         // dispatches a turn nor mutates work. All other non-GETs remain writes.
         if (path === '/api/telos/work/links' && route.request().method() === 'POST') {
@@ -324,6 +329,7 @@ for (const theme of ['dark', 'light'])
       });
       await page.route('**/*', async (route) => {
         const path = new URL(route.request().url()).pathname;
+        if (path === '/api/notifications') return route.fulfill({ json: noSeatApprovals });
         if (path === '/api/auth/check')
           return route.fulfill({ json: { ok: true, authSessionId: 'offline-composer-login' } });
         if (path.endsWith('/source-setup'))
@@ -679,6 +685,7 @@ for (const theme of ['dark', 'light'])
       page.on('pageerror', (error) => errors.push(error.message));
       await page.route('**/*', async (route) => {
         const path = new URL(route.request().url()).pathname;
+        if (path === '/api/notifications') return route.fulfill({ json: noSeatApprovals });
         if (path === '/api/auth/check')
           return route.fulfill({ json: { ok: true, authSessionId: 'offline-multi-login' } });
         if (path.endsWith('/source-setup'))
