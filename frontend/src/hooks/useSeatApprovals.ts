@@ -85,14 +85,18 @@ export function useSeatApprovals({
   const [responseErrors, setResponseErrors] = useState<Record<string, string>>({});
   const [responding, setResponding] = useState<string>();
   const sequence = useRef(0);
+  const inFlight = useRef<{ seats: ReadonlySet<string>; again: boolean; done: Promise<void> }>(
+    null,
+  );
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
   /** A superseded or unmounted read must not overwrite newer state. */
   const cancelReads = useCallback(() => {
     sequence.current++;
+    inFlight.current = null;
   }, []);
 
-  const refresh = useCallback(async () => {
+  const read = useCallback(async () => {
     const seq = ++sequence.current;
     if (!seats.size) {
       setItems([]);
@@ -141,6 +145,30 @@ export function useSeatApprovals({
       setError(SEAT_APPROVALS_UNAVAILABLE);
     }
   }, [seats]);
+
+  /**
+   * Change events arrive for every chat's approvals. Merge them into one
+   * in-flight read plus one trailing read, so a burst costs at most two reads
+   * and a change during a read is still observed.
+   */
+  const refresh = useCallback((): Promise<void> => {
+    const current = inFlight.current;
+    if (current?.seats === seats) {
+      current.again = true;
+      return current.done;
+    }
+    const entry = { seats, again: false, done: Promise.resolve() };
+    inFlight.current = entry;
+    entry.done = (async () => {
+      do {
+        entry.again = false;
+        await read();
+      } while (entry.again && inFlight.current === entry);
+    })().finally(() => {
+      if (inFlight.current === entry) inFlight.current = null;
+    });
+    return entry.done;
+  }, [read, seats]);
 
   useEffect(() => {
     void refresh();
@@ -223,7 +251,7 @@ export function useSeatApprovals({
   // A response error outlives its card: the request it describes may already be gone.
   const orphanErrors = Object.entries(responseErrors)
     .filter(([id]) => !items.some((item) => item.id === id))
-    .map(([, message]) => message);
+    .map(([id, message]) => ({ id, message }));
   return {
     approvals,
     error,
@@ -233,11 +261,5 @@ export function useSeatApprovals({
     refresh,
     respond,
     dismissError: (id: string) => setResponseErrors(({ [id]: _cleared, ...rest }) => rest),
-    clearOrphanErrors: () =>
-      setResponseErrors((previous) =>
-        Object.fromEntries(
-          Object.entries(previous).filter(([id]) => items.some((item) => item.id === id)),
-        ),
-      ),
   };
 }

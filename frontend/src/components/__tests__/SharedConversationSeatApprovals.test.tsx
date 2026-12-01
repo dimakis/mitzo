@@ -116,11 +116,12 @@ function mount(inbox: (url: string, init?: RequestInit) => Promise<Response>) {
   });
   const approvalFetch = vi.fn(inbox);
   const proof = () => 'login';
-  render(
+  const api = new MitzoApiClient(fetch);
+  const tree = (permission: PermissionRequest | null) => (
     <MemoryRouter>
       <SharedConversationHost
         sourceConversationId="architect"
-        api={new MitzoApiClient(fetch)}
+        api={api}
         clientId="client"
         authScope="login"
         getVerifiedAuthScope={proof}
@@ -133,7 +134,7 @@ function mount(inbox: (url: string, init?: RequestInit) => Promise<Response>) {
             messages: [],
             current: null,
             running: false,
-            permission: null,
+            permission,
             onPermissionRespond: () => {},
           }}
         >
@@ -141,9 +142,14 @@ function mount(inbox: (url: string, init?: RequestInit) => Promise<Response>) {
         </SharedConversationBody>
       </SharedConversationHost>
       <Location />
-    </MemoryRouter>,
+    </MemoryRouter>
   );
-  return { approvalFetch };
+  const rendered = render(tree(null));
+  return {
+    approvalFetch,
+    setSourcePermission: (permission: PermissionRequest | null) =>
+      rendered.rerender(tree(permission)),
+  };
 }
 
 const feed = (items: MitzoNotification[]) =>
@@ -234,4 +240,70 @@ it('names an approval that must be answered in the seat chat instead of hiding i
   fireEvent.click(within(details).getByRole('button', { name: "Open Reviewer's chat" }));
   expect(await screen.findByTestId('location')).toHaveProperty('textContent', '/chat/reviewer');
   expect(screen.queryByRole('region', { name: 'Approval required for Reviewer' })).toBeNull();
+});
+
+it('keeps the source banner first, then lets each waiting seat be reviewed one at a time', async () => {
+  const first = seatApproval('reviewer', 'first');
+  const second = { ...seatApproval('reader', 'second') };
+  second.expiresAt = first.expiresAt! + 5_000;
+  second.request = { ...second.request!, expiresAt: second.expiresAt };
+  const { setSourcePermission } = mount(async () => feed([first, second]));
+  await screen.findByRole('region', { name: 'Approval required for Reviewer' });
+  // The source chat's own approval takes the single banner; seats stay named and queued.
+  setSourcePermission({
+    permId: 'source-own',
+    sessionId: 'architect',
+    toolName: 'Bash',
+    toolInput: JSON.stringify({ command: 'ls' }),
+    tier: 'elevated',
+    expiresAt: Date.now() + 120_000,
+  });
+  await waitFor(() =>
+    expect(screen.queryByRole('region', { name: 'Approval required for Reviewer' })).toBeNull(),
+  );
+  expect(screen.getByRole('region', { name: 'Approval required' })).toBeTruthy();
+  let details = await statusDetails();
+  expect(within(details).getByRole('button', { name: "Review Reviewer's request" })).toHaveProperty(
+    'disabled',
+    true,
+  );
+  expect(within(details).getByRole('button', { name: "Review Reader's request" })).toHaveProperty(
+    'disabled',
+    true,
+  );
+  fireEvent.click(within(details).getByRole('button', { name: 'Close' }));
+
+  setSourcePermission(null);
+  await screen.findByRole('region', { name: 'Approval required for Reviewer' });
+  details = await statusDetails();
+  fireEvent.click(within(details).getByRole('button', { name: "Review Reader's request" }));
+  await screen.findByRole('region', { name: 'Approval required for Reader' });
+  expect(screen.queryByRole('region', { name: 'Approval required for Reviewer' })).toBeNull();
+});
+
+it('merges a burst of Inbox change events into one in-flight read and one trailing read', async () => {
+  let release!: () => void;
+  let held = false;
+  const { approvalFetch } = mount(async () => {
+    if (held) await new Promise<void>((resolve) => (release = resolve));
+    return feed([]);
+  });
+  await screen.findByText('Ordinary history');
+  await waitFor(() => expect(approvalFetch).toHaveBeenCalled());
+  await act(async () => {
+    await Promise.resolve();
+  });
+  const before = approvalFetch.mock.calls.length;
+  held = true;
+  await act(async () => {
+    for (let index = 0; index < 5; index++) emit('notifications_changed');
+  });
+  expect(approvalFetch.mock.calls.length).toBe(before + 1);
+  held = false;
+  await act(async () => release());
+  await waitFor(() => expect(approvalFetch.mock.calls.length).toBe(before + 2));
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  expect(approvalFetch.mock.calls.length).toBe(before + 2);
 });

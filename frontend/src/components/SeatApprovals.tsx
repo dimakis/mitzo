@@ -85,11 +85,11 @@ function SeatApprovalsContent({
           />
         ),
       )}
-      {orphanErrors.map((message) => (
+      {orphanErrors.map(({ id, message }) => (
         <ChatStatusMessage
-          key={message}
+          key={id}
           error={message}
-          action={{ label: 'Dismiss', onClick: state.clearOrphanErrors }}
+          action={{ label: 'Dismiss', onClick: () => state.dismissError(id) }}
         />
       ))}
       {current && (
