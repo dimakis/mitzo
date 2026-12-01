@@ -20,6 +20,7 @@ import {
   TelosOutcomeProposalSchema,
   type TelosOutcomeRevisionRequest,
   type TelosOutcomeRevisionReceipt,
+  TELOS_DISMISSED_SAVE_CONFLICT,
 } from '@mitzo/protocol';
 import { TelosWorkError } from './telos-work-store.js';
 
@@ -343,11 +344,23 @@ export class TelosSourceApprovalStore {
       .prepare('UPDATE telos_work_source_approvals SET receipt_retrieved=1 WHERE id=?')
       .run(id);
   }
+  /** Durable fence: once committed, the retained save can never write again.
+   * Canonical creation re-checks it inside its own write transaction. */
   dismiss(permId: string, sessionId: string, actorId: string) {
     if (!this.lookup(permId, sessionId, actorId)) return false;
     this.db
       .prepare('UPDATE telos_work_source_approvals SET dismissed=1 WHERE perm_id=?')
       .run(permId);
     return true;
+  }
+  dismissed(id: string) {
+    const row = this.db
+      .prepare('SELECT dismissed FROM telos_work_source_approvals WHERE id=?')
+      .get(id) as { dismissed: number } | undefined;
+    if (!row) throw Error('Retained source approval unavailable');
+    return row.dismissed === 1;
+  }
+  assertActive(id: string) {
+    if (this.dismissed(id)) throw new TelosWorkError('conflict', TELOS_DISMISSED_SAVE_CONFLICT);
   }
 }

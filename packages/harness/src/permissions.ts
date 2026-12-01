@@ -2,8 +2,10 @@ import type { PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import type { PermissionRequest, QuestionAnswers } from '@mitzo/protocol';
 import {
   TelosSourceRecoveryDismissalSchema,
+  TELOS_DISMISSED_SAVE_NEXT_ACTION,
   type TelosSourcePermissionReceipt,
   type TelosCanonicalOutcomeReceipt,
+  type TelosReviewedSaveReconciliation,
 } from '@mitzo/protocol';
 import type { ToolTier } from './tool-tiers.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -358,6 +360,8 @@ export function dismissReviewedTelosSourcePermission(
   saved?: {
     receipt?: TelosSourcePermissionReceipt | null;
     canonicalCreation?: TelosCanonicalOutcomeReceipt | null;
+    /** The save owner's reconciliation after its durable dismissal fence. */
+    reconciliation?: TelosReviewedSaveReconciliation;
   },
 ): boolean {
   const entry = pending.get(proof.permId);
@@ -376,20 +380,26 @@ export function dismissReviewedTelosSourcePermission(
   )
     return false;
   const canonicalCreation = saved?.canonicalCreation ?? saved?.receipt?.canonicalCreation;
-  const itemId = saved?.receipt?.receipt.work.itemId ?? canonicalCreation?.item.id;
+  const knownItemId = saved?.receipt?.receipt.work.itemId ?? canonicalCreation?.item.id;
+  const reconciled = saved?.reconciliation;
+  const itemId = reconciled?.itemId ?? knownItemId;
   if (canonicalCreation && itemId !== canonicalCreation.item.id) return false;
+  if (knownItemId && itemId !== knownItemId) return false;
+  // Without the owner's reconciliation, only a retained receipt proves completion.
+  // A known canonical item alone does not prove whether its source was attached.
+  const saveStatus = reconciled?.saveStatus ?? (saved?.receipt ? 'completed' : 'unconfirmed');
+  if (saveStatus === 'not_created' && itemId !== undefined) return false;
   const message = JSON.stringify(
     TelosSourceRecoveryDismissalSchema.parse({
       kind: 'telos_save_recovery_dismissed',
       permId: proof.permId,
       sessionId: proof.sessionId,
       toolUseId: proof.toolUseId,
-      saveStatus: saved?.receipt ? 'completed' : 'unconfirmed',
+      saveStatus,
       itemId,
       canonicalCreation,
       message: 'Reviewed save dismissed; retained save results remain recoverable',
-      nextAction:
-        'Do not create another outcome or retry creation. Dismissal does not prove the save failed. Use the retained receipt or item identity to reconcile the original save; further creation requires a new explicit operator request.',
+      nextAction: TELOS_DISMISSED_SAVE_NEXT_ACTION[saveStatus],
     }),
   );
   // This exact retained-save denial is independent of the old approval

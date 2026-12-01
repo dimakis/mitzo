@@ -2,8 +2,11 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import type { KnowledgeStore } from './knowledge-store-config.js';
+import { performance } from 'node:perf_hooks';
+import { knowledgePrewarmDiagnostic, type KnowledgeStore } from './knowledge-store-config.js';
 import { knowledgeFreshnessNotice, type KnowledgeFreshness } from './knowledge-last-known-good.js';
+import { createLogger } from './logger.js';
+import { beginOperationObservation } from './operation-observation.js';
 
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
 const Baseline = z.object({
@@ -47,6 +50,128 @@ export function publishedKnowledgeFailureReason(error: unknown): string {
     if (error.code === 'EIO' || error.code === 'ELOOP') return 'filesystem_failed';
   }
   return 'unexpected_failure';
+}
+
+type SelectionIdentity = {
+  sessionId: string;
+  commandId?: string;
+  route: 'openai-api' | 'chatgpt-subscription';
+};
+type SelectionOutcome = {
+  outcome: 'success' | 'unavailable' | 'skipped' | 'cancelled';
+  reason:
+    | 'selected'
+    | 'store_not_enrolled'
+    | 'adviser_scope'
+    | 'publication_unavailable'
+    | 'host_view_unavailable'
+    | 'cancelled';
+  sourceCommit?: string;
+  freshness?: KnowledgeFreshness['status'];
+  staleReason?: string;
+  failureReason?: string;
+  failureStatus?: number;
+  adapterReason?: string;
+  adapterStage?: string;
+};
+const selectionLog = createLogger('published-host-knowledge');
+
+/** One bounded `local_codex.knowledge_selection` span and log line per Local Codex
+ * turn: fixed outcome/reason labels, identities, a short accepted commit and its
+ * freshness. Never paths, URLs, adapter output or content. Operation observation
+ * already isolates telemetry failures from the selection result. */
+function recordSelection(
+  identity: SelectionIdentity,
+  observation: ReturnType<typeof beginOperationObservation> | undefined,
+  result: SelectionOutcome,
+  elapsedMs?: number,
+) {
+  const span = observation ?? beginOperationObservation('local_codex.knowledge_selection');
+  const optional = (key: string, value: string | number | undefined) =>
+    value === undefined ? {} : { [key]: value };
+  span.annotate({
+    'session.id': identity.sessionId,
+    ...optional('mitzo.command.id', identity.commandId),
+    'codex.route': identity.route,
+    'knowledge.runtime': 'local-mac',
+    'knowledge.outcome': result.outcome,
+    'knowledge.reason': result.reason,
+    ...optional('knowledge.source_commit', result.sourceCommit),
+    ...optional('knowledge.freshness', result.freshness),
+    ...optional('knowledge.stale_reason', result.staleReason),
+    ...optional('knowledge.failure_reason', result.failureReason),
+    ...optional('knowledge.failure_status', result.failureStatus),
+    ...optional('knowledge.adapter_reason', result.adapterReason),
+    ...optional('knowledge.adapter_stage', result.adapterStage),
+    ...optional('phase.elapsed_ms', elapsedMs),
+  });
+  span.end(result.outcome === 'unavailable');
+  const data = { ...identity, ...result, ...(elapsedMs === undefined ? {} : { elapsedMs }) };
+  if (result.outcome === 'unavailable')
+    selectionLog.warn('Local Codex knowledge selection unavailable', data);
+  else if (result.outcome === 'skipped' || result.freshness === 'stale')
+    selectionLog.info('Local Codex knowledge selection ' + result.outcome, data);
+  else selectionLog.debug('Local Codex knowledge selection completed', data);
+}
+
+/** Records why a Local Codex turn receives no published knowledge. */
+export function recordHostKnowledgeSelectionSkipped(
+  reason: 'store_not_enrolled' | 'adviser_scope',
+  identity: SelectionIdentity,
+) {
+  recordSelection(identity, undefined, { outcome: 'skipped', reason });
+}
+
+/** Observes one per-turn selection without changing its result or failure. */
+export async function observeHostKnowledgeSelection<
+  T extends { sourceCommit: string; freshness?: KnowledgeFreshness } | undefined,
+>(identity: SelectionIdentity, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  const observation = beginOperationObservation('local_codex.knowledge_selection');
+  const start = performance.now();
+  const elapsed = () => Math.round(performance.now() - start);
+  let selected: T;
+  try {
+    selected = await observation.run(work);
+  } catch (error) {
+    let result: SelectionOutcome = { outcome: 'cancelled', reason: 'cancelled' };
+    if (!signal.aborted) {
+      const publication = knowledgePrewarmDiagnostic(error);
+      result =
+        publication.reason !== 'unexpected_failure' || publication.adapterReason
+          ? {
+              outcome: 'unavailable',
+              reason: 'publication_unavailable',
+              failureReason: publication.reason,
+              failureStatus: publication.status,
+              adapterReason: publication.adapterReason,
+              adapterStage: publication.adapterStage,
+            }
+          : {
+              outcome: 'unavailable',
+              reason: 'host_view_unavailable',
+              failureReason: publishedKnowledgeFailureReason(error),
+            };
+    }
+    recordSelection(identity, observation, result, elapsed());
+    throw error;
+  }
+  recordSelection(
+    identity,
+    observation,
+    selected
+      ? {
+          outcome: 'success',
+          reason: 'selected',
+          sourceCommit: selected.sourceCommit.slice(0, 12),
+          freshness: selected.freshness?.status ?? 'current',
+          ...(selected.freshness?.status === 'stale'
+            ? { staleReason: selected.freshness.reason }
+            : {}),
+        }
+      : { outcome: 'skipped', reason: 'store_not_enrolled' },
+    elapsed(),
+  );
+  return selected;
 }
 
 export function hostKnowledgeReceipt(session: object, context: string) {

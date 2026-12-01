@@ -150,6 +150,27 @@ it.each(['create', 'adopt'] as const)(
     const approved = { ...input, previewSha256: preview.body.preview.sha256 };
     const saved = await post(base + '/approve', approved);
     expect(saved.status).toBe(200);
+    // Content-free status by the original permId through the real route.
+    expect(
+      (
+        await request(app)
+          .get(base + '/status')
+          .query({ sessionId: 'planning' })
+      ).status,
+    ).toBe(403);
+    const status = await request(app)
+      .get(base + '/status')
+      .query({ sessionId: 'planning' })
+      .set('x-operator', f.actor.id);
+    expect(status.status).toBe(200);
+    expect(status.body).toEqual({
+      permId,
+      sessionId: 'planning',
+      toolUseId: 'actual-sdk-' + kind,
+      operation: kind,
+      dismissed: false,
+      reconciliation: { saveStatus: 'completed', itemId: saved.body.receipt.work.itemId },
+    });
     const resolution = await pending;
     expect(resolution).toHaveProperty('hookSpecificOutput.updatedInput.__mitzoTelosApproval');
     const updated = (

@@ -108,6 +108,17 @@ export function lastKnownGoodKnowledgeStore(
   const now = options.now ?? Date.now;
   let failure: { since: number; reason: string } | undefined;
   let latest: KnowledgeFreshness | undefined;
+  // Convergence under rapid change: concurrent turns and prewarm race to the
+  // publisher, and their completions can arrive in any order. Only the attempt
+  // that started last may change host state (freshness, failure age and the
+  // retained record), so a slow, superseded attempt never regresses it.
+  let started = 0;
+  let applied = 0;
+  const supersedes = (attempt: number) => {
+    if (attempt < applied) return false;
+    applied = attempt;
+    return true;
+  };
 
   const contained = (seed: string) => {
     const root = realpathSync(options.bundleRoot);
@@ -116,7 +127,17 @@ export function lastKnownGoodKnowledgeStore(
   // Only a fresh reconciliation passes the publisher's freshness barrier, so only
   // it clears a failure or advances verifiedAt. Prewarm observes an existing
   // snapshot and must not make a failing publication look current.
-  const remember = (selection: KnowledgeBundleSelection) => {
+  const remember = (selection: KnowledgeBundleSelection, attempt: number) => {
+    if (!supersedes(attempt))
+      // The superseded turn still receives the bundle it verified.
+      return {
+        ...selection,
+        freshness: {
+          status: 'current' as const,
+          sourceCommit: selection.sourceCommit,
+          verifiedAt: now(),
+        },
+      };
     const record: VerifiedRecord = {
       schema: 1,
       storeId: store.id,
@@ -149,9 +170,11 @@ export function lastKnownGoodKnowledgeStore(
     }
     return { ...selection, freshness: latest };
   };
-  const failed = (error: unknown) => {
+  const failed = (error: unknown, attempt: number) => {
     const classified = options.classify(error);
     const reason = reasonPattern.test(classified) ? classified : 'unexpected_failure';
+    // A newer attempt already decided host state; this turn reports its own cause.
+    if (!supersedes(attempt)) return { since: failure?.since ?? now(), reason, applied: false };
     failure = { since: failure?.since ?? now(), reason };
     if (latest)
       latest = {
@@ -161,7 +184,7 @@ export function lastKnownGoodKnowledgeStore(
         failingSince: failure.since,
         reason,
       };
-    return failure;
+    return { ...failure, applied: true };
   };
   const retained = (signal: AbortSignal): VerifiedRecord | undefined => {
     let raw: string;
@@ -186,12 +209,13 @@ export function lastKnownGoodKnowledgeStore(
     id: store.id,
     freshness: () => latest,
     async reconcile(signal) {
+      const attempt = ++started;
       let fresh: KnowledgeBundleSelection;
       try {
         fresh = await store.reconcile(signal);
       } catch (error) {
         signal.throwIfAborted();
-        const current = failed(error);
+        const current = failed(error, attempt);
         let record: VerifiedRecord | undefined;
         try {
           record = retained(signal);
@@ -207,29 +231,31 @@ export function lastKnownGoodKnowledgeStore(
           throw error;
         }
         if (!record) throw error;
-        latest = {
+        const stale: KnowledgeFreshness = {
           status: 'stale',
           sourceCommit: record.sourceCommit,
           verifiedAt: record.verifiedAt,
           failingSince: current.since,
           reason: current.reason,
         };
+        if (current.applied) latest = stale;
         return {
           seed: record.seed,
           sourceCommit: record.sourceCommit,
           baselineSha256: record.baselineSha256,
-          freshness: latest,
+          freshness: stale,
         };
       }
-      return remember(fresh);
+      return remember(fresh, attempt);
     },
     ...(store.prewarm
       ? {
           async prewarm(signal: AbortSignal) {
+            const attempt = ++started;
             try {
               return await store.prewarm!(signal);
             } catch (error) {
-              if (!signal.aborted) failed(error);
+              if (!signal.aborted) failed(error, attempt);
               throw error;
             }
           },
