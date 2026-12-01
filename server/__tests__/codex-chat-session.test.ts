@@ -40,6 +40,7 @@ const mocks = vi.hoisted(() => ({
   custodianController: false,
   nativeDeniedRoots: ['/offline/owned-login'],
   proposalLogError: vi.fn(),
+  knowledgeLog: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
 }));
 vi.mock('../logger.js', async (original) => {
   const actual = await original<typeof import('../logger.js')>();
@@ -47,6 +48,7 @@ vi.mock('../logger.js', async (original) => {
     ...actual,
     createLogger(module: string) {
       const log = actual.createLogger(module);
+      if (module === 'published-host-knowledge') return { ...log, ...mocks.knowledgeLog };
       return module === 'codex-chat-session' ? { ...log, error: mocks.proposalLogError } : log;
     },
   };
@@ -3637,11 +3639,25 @@ it('keeps scoped adviser context isolated when ordinary local discovery and effi
     query = await openCodexChat({ ...f.opts, adviserScope: scope });
     const captured = mocks.conversationOptions!;
     expect(captured.tools).toEqual([]);
+    mocks.knowledgeLog.info.mockClear();
     expect(
-      await (captured.prepareSystemPrompt as (signal: AbortSignal) => Promise<string>)(
-        new AbortController().signal,
-      ),
+      await (
+        captured.prepareSystemPrompt as (
+          signal: AbortSignal,
+          turn?: { commandId: string },
+        ) => Promise<string>
+      )(new AbortController().signal, { commandId: 'owned-command' }),
     ).toBe('');
+    // A turn without published knowledge records why, so the gap is visible.
+    expect(mocks.knowledgeLog.info).toHaveBeenCalledWith(
+      'Local Codex knowledge selection skipped',
+      expect.objectContaining({
+        outcome: 'skipped',
+        reason: 'adviser_scope',
+        sessionId: 'owned-session',
+        commandId: 'owned-command',
+      }),
+    );
     expect(captured.onApplicationContextAccepted).toBeUndefined();
     expect(reconcile).not.toHaveBeenCalled();
     expect(captured.disableWebSearch).toBe(true);
@@ -8142,6 +8158,7 @@ it('delivers selected host memory on the retained provider thread and records on
     chat = await openCodexChat(opts);
     const prepare = mocks.conversationOptions?.prepareSystemPrompt as (
       signal: AbortSignal,
+      turn?: { commandId: string },
     ) => Promise<string>;
     const acknowledge = mocks.conversationOptions?.onApplicationContextAccepted as (
       command: string,
@@ -8149,8 +8166,20 @@ it('delivers selected host memory on the retained provider thread and records on
       turn: string,
       context: string,
     ) => void;
-    const context = await prepare(AbortSignal.timeout(5000));
+    const context = await prepare(AbortSignal.timeout(5000), { commandId: 'command' });
     expect(context).toContain(publication.sourceCommit);
+    // Each turn's selection is traced with its route, command and accepted commit.
+    expect(mocks.knowledgeLog.debug).toHaveBeenCalledWith(
+      'Local Codex knowledge selection completed',
+      expect.objectContaining({
+        sessionId: opts.conversationId,
+        commandId: 'command',
+        route: 'chatgpt-subscription',
+        outcome: 'success',
+        sourceCommit: publication.sourceCommit.slice(0, 12),
+        freshness: 'current',
+      }),
+    );
     expect(context).toContain('<session_learning mode="auto">');
     expect(opts.eventStore.append).not.toHaveBeenCalledWith(
       opts.conversationId,
