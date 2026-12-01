@@ -6,6 +6,12 @@ import { startAuthentication } from './lib/startup-auth';
 import { preloadLandingPage } from './route-pages';
 import { clientStore } from './client-store';
 import './lib/session-activity-store';
+import { reloadStaleWebClientOnReturn, reportResponseValidationFailures } from './lib/build-skew';
+
+// A client running another release reports unreadable responses to the server
+// log, and a stale web tab reloads when the user next returns to it.
+reportResponseValidationFailures();
+reloadStaleWebClientOnReturn();
 
 void startAuthentication(location.pathname);
 preloadLandingPage(location.pathname);

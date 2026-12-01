@@ -1,3 +1,4 @@
+import { parseServerResponse } from './response-validation.js';
 import {
   TelosWorkLifecycleCommandSchema,
   TelosWorkLifecycleViewSchema,
@@ -365,7 +366,7 @@ export class TelosWorkApiClient {
         recovery,
       );
     }
-    return schema.parse(await response.json());
+    return parseServerResponse(schema, await response.json(), '/api/telos/work/' + path);
   }
   /** The operator's existing chats with advisory eligibility for a Telos role. */
   adoptionCandidates(signal?: AbortSignal) {
