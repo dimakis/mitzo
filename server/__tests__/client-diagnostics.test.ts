@@ -5,7 +5,12 @@ import request from 'supertest';
 const log = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }));
 vi.mock('../logger.js', () => ({ createLogger: () => log }));
 
-import { createClientDiagnosticsRouter } from '../client-diagnostics.js';
+import {
+  CLIENT_BUILD_HEADER,
+  clientBuildHeader,
+  createClientDiagnosticsRouter,
+  frontendBuildId,
+} from '../client-diagnostics.js';
 
 const build = { sha: 'a'.repeat(40), builtAt: '2026-11-30T10:00:00.000Z' };
 const context = { build, platform: 'ios', route: 'chat', uptimeMs: 1830 };
@@ -96,5 +101,70 @@ describe('client diagnostics beacon', () => {
       .send({ kind: 'boot', ...context })
       .expect(204);
     expect(log.info).toHaveBeenCalledTimes(3);
+  });
+
+  const unreadable = {
+    kind: 'response_invalid',
+    ...context,
+    apiRoute: '/api/session-collaborations/00000000-0000-4000-8000-000000000001/conversation',
+    issues: [{ code: 'unrecognized_keys', path: '', keys: ['seatOrder'] }],
+    clientBundle: 'index-OLD00000',
+    serverBundle: 'index-NEW00000',
+  };
+
+  it('logs an unreadable server response with both bundles so release skew is visible', async () => {
+    await request(app()).post('/api/telemetry/client/events').send(unreadable).expect(204);
+    expect(log.warn).toHaveBeenCalledExactlyOnceWith(
+      'Client could not read a server response',
+      expect.objectContaining({
+        code: 'client_response_invalid',
+        apiRoute: unreadable.apiRoute,
+        issues: unreadable.issues,
+        clientBundle: 'index-OLD00000',
+        serverBundle: 'index-NEW00000',
+        bundleSkew: true,
+        clientBuild: build.sha,
+        platform: 'ios',
+      }),
+    );
+  });
+
+  it.each([
+    ['unknown fields', { ...unreadable, payload: 'PRIVATE' }],
+    ['non-API route', { ...unreadable, apiRoute: 'https://example.com/' }],
+    ['query strings', { ...unreadable, apiRoute: '/api/example?token=secret' }],
+    ['unbounded issues', { ...unreadable, issues: Array(11).fill(unreadable.issues[0]) }],
+    ['issue values', { ...unreadable, issues: [{ ...unreadable.issues[0], received: 'PRIVATE' }] }],
+  ])('rejects an unreadable-response report with %s without logging', async (_label, body) => {
+    await request(app()).post('/api/telemetry/client/events').send(body).expect(400);
+    expect(log.warn).not.toHaveBeenCalled();
+  });
+});
+
+describe('served frontend bundle identity', () => {
+  it('identifies the served frontend by its content-hashed entry chunk', () => {
+    expect(
+      frontendBuildId(
+        '<head><script type="module" crossorigin src="/assets/index-BBpSwbV1.js"></script>' +
+          '<link rel="modulepreload" crossorigin href="/assets/react-DbKWc82H.js"></head>',
+      ),
+    ).toBe('index-BBpSwbV1');
+    // Unbuilt development HTML has no content-addressed entry to compare.
+    expect(frontendBuildId('<script type="module" src="/src/main.tsx"></script>')).toBeNull();
+  });
+
+  it('labels responses with the served bundle only when one is built', async () => {
+    const labelled = express();
+    labelled.use(clientBuildHeader(() => 'index-BBpSwbV1'));
+    labelled.get('/api/ping', (_req, res) => res.json({}));
+    const response = await request(labelled).get('/api/ping');
+    expect(response.headers[CLIENT_BUILD_HEADER.toLowerCase()]).toBe('index-BBpSwbV1');
+
+    const unbuilt = express();
+    unbuilt.use(clientBuildHeader(() => null));
+    unbuilt.get('/api/ping', (_req, res) => res.json({}));
+    expect((await request(unbuilt).get('/api/ping')).headers).not.toHaveProperty(
+      CLIENT_BUILD_HEADER.toLowerCase(),
+    );
   });
 });

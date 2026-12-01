@@ -280,3 +280,79 @@ it('enrolls Local Mac routes by default when a host store exists', () => {
     'requires an enrolled knowledge store',
   );
 });
+
+/** Rapid accepted changes: concurrent turns and prewarm race to the publisher. The
+ * reconciliation that started last decides freshness and the retained record, so a
+ * slow older selection can never regress the host to a superseded bundle. */
+function racingFixture() {
+  const f = fixture();
+  const settle: Array<(outcome: KnowledgeBundleSelection | Error) => void> = [];
+  const pending = () =>
+    new Promise<KnowledgeBundleSelection>((resolve, reject) =>
+      settle.push((outcome) => (outcome instanceof Error ? reject(outcome) : resolve(outcome))),
+    );
+  const store = lastKnownGoodKnowledgeStore(
+    { id: 'mgmt', reconcile: pending, prewarm: pending },
+    {
+      recordPath: join(f.root, 'private/knowledge/mgmt-last-verified.json'),
+      bundleRoot: join(f.root, 'publications'),
+      enrollment,
+      classify: knowledgeFailureReason,
+      now: () => 1_000_000,
+    },
+  );
+  const recorded = () =>
+    JSON.parse(readFileSync(join(f.root, 'private/knowledge/mgmt-last-verified.json'), 'utf8'))
+      .sourceCommit as string;
+  return { ...f, store, settle, recorded };
+}
+
+it('converges on the newest-started selection when an older one finishes last', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+  const older = f.store.reconcile(f.signal);
+  const newer = f.store.reconcile(f.signal);
+  f.settle[1](b);
+  expect((await newer).sourceCommit).toBe(b.sourceCommit);
+  f.settle[0](a);
+  // The older turn still receives the bundle it verified...
+  expect((await older).sourceCommit).toBe(a.sourceCommit);
+  // ...but the host keeps the newer one for operators, restarts and fallback.
+  expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
+  expect(f.recorded()).toBe(b.sourceCommit);
+  // A later failure falls back to the newest verified bundle, not the superseded one.
+  const failing = f.store.reconcile(f.signal);
+  f.settle[2](new KnowledgeAdapterError('conversion_failed'));
+  expect(await failing).toMatchObject({
+    sourceCommit: b.sourceCommit,
+    freshness: { status: 'stale', reason: 'conversion_failed' },
+  });
+});
+
+it('does not let a superseded failure mark a newer verified selection stale', async () => {
+  const f = racingFixture();
+  const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+  const older = f.store.prewarm!(f.signal);
+  const newer = f.store.reconcile(f.signal);
+  f.settle[1](b);
+  await newer;
+  f.settle[0](new KnowledgeAdapterError('builder_unavailable'));
+  await expect(older).rejects.toThrow();
+  expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
+});
+
+it('does not let a superseded success clear a newer publication failure', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const first = f.store.reconcile(f.signal);
+  f.settle[0](a);
+  await first;
+  const older = f.store.reconcile(f.signal);
+  const newer = f.store.reconcile(f.signal);
+  f.settle[2](new KnowledgeAdapterError('builder_unavailable'));
+  expect((await newer).freshness).toMatchObject({ status: 'stale' });
+  f.settle[1](a);
+  await older;
+  expect(f.store.freshness()).toMatchObject({ status: 'stale', reason: 'builder_unavailable' });
+});

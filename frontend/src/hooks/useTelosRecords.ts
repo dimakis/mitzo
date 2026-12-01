@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { TelosWorkApiClient, TelosWorkApiError } from '@mitzo/client';
+import { ResponseValidationError, TelosWorkApiClient, TelosWorkApiError } from '@mitzo/client';
 import type { TelosWorkItem } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
 import { eventBus } from '../lib/event-bus-singleton';
@@ -127,7 +127,8 @@ export function useTelosRecords(
             code:
               error instanceof TelosWorkApiError
                 ? error.code
-                : error instanceof Error && error.name === 'ZodError'
+                : error instanceof ResponseValidationError ||
+                    (error instanceof Error && error.name === 'ZodError')
                   ? 'invalid_record'
                   : error instanceof Error && error.message === 'Record identity mismatch'
                     ? 'record_identity_mismatch'

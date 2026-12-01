@@ -17,6 +17,7 @@ import {
   installClientErrorReporting,
   reportClientBoot,
   reportClientError,
+  reportResponseInvalid,
   stackFrames,
 } from '../client-diagnostics';
 
@@ -109,6 +110,39 @@ describe('client diagnostics', () => {
       expect(warn).toHaveBeenCalledWith('[mitzo] Client diagnostic not delivered', {
         code: 'client_diagnostic_send_failed',
         kind: 'error',
+      }),
+    );
+    warn.mockRestore();
+  });
+
+  it('reports an unreadable server response through the same beacon', () => {
+    const report = {
+      apiRoute: '/api/session-collaborations/source-setup',
+      issues: [{ code: 'unrecognized_keys', path: '', keys: ['seatOrder'] }],
+      clientBundle: 'index-OLD00000',
+      serverBundle: 'index-NEW00000',
+    };
+    reportResponseInvalid(report);
+    expect(sent()).toEqual([
+      expect.objectContaining({
+        kind: 'response_invalid',
+        build: clientBuild,
+        platform: 'ios',
+        route: 'chat',
+        ...report,
+      }),
+    ]);
+  });
+
+  it('keeps a rejected report observable', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 429 }));
+    reportClientError('boot', new Error('chunk failed'));
+    await vi.waitFor(() =>
+      expect(warn).toHaveBeenCalledWith('[mitzo] Client diagnostic not delivered', {
+        code: 'client_diagnostic_rejected',
+        kind: 'error',
+        status: 429,
       }),
     );
     warn.mockRestore();

@@ -30,6 +30,11 @@ import {
 } from './telos-artifact-store.js';
 
 const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+/** The exact capture-command identity for one reviewed creation request. */
+export function reviewedCreationIdentity(raw: unknown) {
+  const input = TelosSourceCreateRequestSchema.parse(raw);
+  return { input, inputHash: hash(JSON.stringify(input)) };
+}
 const requestKey = (operation: string, actorId: string, requestId: string) =>
   hash(JSON.stringify([operation, actorId, requestId]));
 export interface TelosSourceMaterialGuard {
@@ -348,11 +353,8 @@ export class TelosSourceCapture {
    * Missing/partial receipts never authorize capture, creation or source changes. */
   completedCreation(raw: unknown, actor: TelosWorkActor): TelosWorkCommandReceipt | null {
     this.operator(actor);
-    const input = TelosSourceCreateRequestSchema.parse(raw);
-    return (
-      this.options.work.sourceCreation(input.requestId, hash(JSON.stringify(input)), actor)
-        ?.receipt ?? null
-    );
+    const { input, inputHash } = reviewedCreationIdentity(raw);
+    return this.options.work.sourceCreation(input.requestId, inputHash, actor)?.receipt ?? null;
   }
 
   async createReviewed(
@@ -366,8 +368,7 @@ export class TelosSourceCapture {
     assertOperationCurrent?: () => void,
   ): Promise<TelosWorkCommandReceipt> {
     const actorId = this.operator(actor);
-    const input = TelosSourceCreateRequestSchema.parse(raw);
-    const inputHash = hash(JSON.stringify(input));
+    const { input, inputHash } = reviewedCreationIdentity(raw);
     let record = this.options.work.sourceCreation(input.requestId, inputHash, actor);
     if (record?.receipt) return record.receipt;
     if (!record) {

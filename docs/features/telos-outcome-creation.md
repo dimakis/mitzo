@@ -117,3 +117,51 @@ classifier. Logs include only fixed safe classifications and an unconfirmed save
 status; responses do not expose SQL, paths, source text or exception messages.
 Focused temporary-owner, transport, permission and HTTP regressions pass locally.
 No rendered UI changes, model calls or production activation are part of this fix.
+
+## Dismissal fence and reconciled save status
+
+On 20 November 2026 an audit chat received `telos_save_recovery_dismissed` with
+`saveStatus: unconfirmed`, no item ID and a no-replay instruction; exact-title
+searches then found no item. The agent had no way to tell a lost acknowledgement
+from a save that never wrote. An offline regression reproduces that shape: the
+canonical write commits, its acknowledgement is lost before the approval owner
+observes it, and dismissal then reported only `unconfirmed`. This reproduces the
+code defect; the live incident's own outcome is reconciled separately.
+
+Dismissal is now a durable fence on the retained approval. Every fresh write of
+that save, including the canonical creator's in-transaction authority check,
+refuses a dismissed approval. After the fence commits, dismissal reconciles the
+original save through its owners: the approval receipt, the observed canonical
+receipt, and the capture command's canonical item found by its idempotency key.
+The agent receives one of these statuses:
+
+| `saveStatus`      | Meaning                                                    | `itemId`   |
+| ----------------- | ---------------------------------------------------------- | ---------- |
+| `completed`       | Item and reviewed source were saved                        | yes        |
+| `outcome_created` | Canonical item exists; source attachment did not finish    | yes        |
+| `not_created`     | The fence preceded any canonical write; none can follow    | no         |
+| `unconfirmed`     | Reconciliation was unavailable (logged with a stable code) | when known |
+
+An unfinished adoption is also `unconfirmed` with its existing target `itemId`;
+adoption never creates an item. Without the owner's reconciliation, a known
+canonical item alone is reported as `unconfirmed`, not `outcome_created`.
+
+Each status has a fixed `nextAction`. Before dismissal, a retained save that has
+not written is reported as `unconfirmed`, because a retry could still create it.
+The original `permId` and conversation remain the recovery identity.
+`GET /api/telos/work/source/permissions/:permId/status?sessionId=…` returns the
+content-free reconciled status to the owning operator, including after dismissal
+and after the original invocation's authority ended. The content-bearing retained
+review keeps its original native-invocation and material-scope checks. A stale
+card that retries a dismissed save receives a fixed conflict and is blocked.
+Reconciliation reads the work store read-only after the fence commits.
+Pre-save cancellation still returns `telos_proposal_cancelled` and retains no
+approval, so it cannot be confused with a started save.
+
+Uncertain save responses now carry a fixed stage and a stage-specific sanitized
+message, which the review card shows with the operation: `prepare` (no item yet),
+`canonical_create`, `source_capture` (the item exists, including one created by
+an earlier attempt whose acknowledgement was lost) or `source_attach`
+(adoption). A recovery card whose outcome exists but whose source attachment did
+not finish names the created item. Recovery listing and dismissal failures are
+now logged with stable codes instead of being discarded.

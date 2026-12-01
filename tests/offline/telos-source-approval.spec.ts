@@ -582,7 +582,10 @@ for (const theme of ['dark', 'light'] as const)
           const liveReceiptCount = receipts.length;
           host.loseNextCanonicalResponse();
           await live.getByRole('button', { name: 'Allow Once', exact: true }).click();
-          await expect(live.getByRole('alert')).toContainText('Save is unconfirmed');
+          // The card shows the server's fixed, sanitized failure stage.
+          await expect(live.getByRole('alert')).toContainText(
+            'Source save uncertain: outcome creation is unconfirmed',
+          );
           expect(host.hideOriginalSource()).toBe(true);
           const beforeLiveDenied = host.retainedOwnerCounts();
           await live.getByRole('button', { name: 'Allow Once', exact: true }).click();
@@ -717,7 +720,13 @@ for (const theme of ['dark', 'light'] as const)
         if (responseLoss === 'source') host.loseNextSaveResponse();
         else host.loseNextCanonicalResponse();
         await uncertain.getByRole('button', { name: 'Allow Once', exact: true }).click();
-        await expect(uncertain.getByRole('alert')).toContainText('Save is unconfirmed');
+        // The sanitized stage distinguishes a lost canonical reply from a
+        // created outcome whose source attachment reply was lost.
+        await expect(uncertain.getByRole('alert')).toContainText(
+          responseLoss === 'source'
+            ? 'the outcome was created, but attaching its reviewed source is unconfirmed'
+            : 'outcome creation is unconfirmed',
+        );
         const savedBeforeRestart = host.counts();
         expect(savedBeforeRestart.canonicalCreates).toBe(beforeLoss.canonicalCreates + 1);
         expect(savedBeforeRestart.sources.total).toBe(

@@ -26,6 +26,8 @@ export function parseGitHubReadEnvelope(raw: string, maxBytes = 1048576, now = D
         'x-ratelimit-reset',
         'x-ratelimit-resource',
         'link',
+        // Validator for conditional reads; a 304 answer is not charged by GitHub.
+        'etag',
       ].includes(key)
     ) {
       if (headers[key] !== undefined || value.length > 4096) throw Error('github_response_invalid');

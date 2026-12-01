@@ -34,7 +34,12 @@ import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
 import {
   executeTrustedGitHubReadResponse,
   installTrustedGitHubReadQuota,
+  isTrustedGitHubEndpoint,
+  trustedGitHubReadBroker,
 } from './trusted-native-operation.js';
+import { startGitHubReadAgentChannel } from './github-read-agent-channel.js';
+import { installGitHubReadAgentLaunch } from './github-read-agent-launch.js';
+import { hostGhExecutable } from './host-github-credential.js';
 import { createOrdinaryWorkspacePreparationRouter } from './ordinary-workspace-router.js';
 import { ordinaryWorkspaceTaskRoot } from './ordinary-workspace-runtime.js';
 import {
@@ -95,7 +100,12 @@ import { ownedLocalCodexMetadata } from './ordinary-local-codex-metadata.js';
 import { repositoryPreparedCommandStatus } from './repository-prepared-command.js';
 import { ordinaryCodexContinuationStatus } from './ordinary-codex-continuation-status.js';
 import { createTelemetryRelay } from './telemetry-relay.js';
-import { createClientDiagnosticsRouter } from './client-diagnostics.js';
+import {
+  CLIENT_BUILD_HEADER,
+  clientBuildHeader,
+  createClientDiagnosticsRouter,
+  frontendBuildId,
+} from './client-diagnostics.js';
 import { traceAuthCheck } from './auth-check-tracing.js';
 import type {
   SymposiumReviewPhysicalHost,
@@ -565,6 +575,24 @@ app.use((_req, res, next) => {
   next();
 });
 
+// --- Served frontend build ---
+// Every API response names the served build so a client can detect that it is
+// running another release (a long-lived tab or a native app bundle).
+const indexHtmlPath = join(__dirname, '..', 'frontend', 'dist', 'index.html');
+let buildHash = '';
+let frontendBuild: string | null = null;
+try {
+  const indexHtml = readFileSync(indexHtmlPath, 'utf8');
+  buildHash = createHash('md5').update(indexHtml).digest('hex').slice(0, 8);
+  frontendBuild = frontendBuildId(indexHtml);
+} catch {
+  // Expected when frontend hasn't been built yet
+}
+app.use(
+  '/api',
+  clientBuildHeader(() => frontendBuild),
+);
+
 // --- CORS for non-same-origin clients (Capacitor iOS, etc.) ---
 // Mounted before yapper proxy so cross-origin voice requests get CORS headers.
 // Auth preflight must be observed before CORS responds without reaching the route.
@@ -580,7 +608,7 @@ if (CORS_ALLOWED_ORIGINS.length > 0) {
     if (origin && CORS_ALLOWED_ORIGINS.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+      res.setHeader('Access-Control-Expose-Headers', `Content-Disposition, ${CLIENT_BUILD_HEADER}`);
       res.vary('Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
@@ -850,6 +878,29 @@ installContextPackRuntime(getKnowledgeLibraryRuntime);
 installKnowledgeDraftRuntime(getKnowledgeLibraryRuntime);
 installSessionLearningRuntime(eventStore);
 installTrustedGitHubReadQuota(eventStore.githubReadQuota);
+// Agents' native `gh api` reads reach the same quota owner through a shared
+// broker. Absent (tests, non-macOS, opt-out or no host gh), chats keep running
+// gh directly exactly as before.
+{
+  const broker = trustedGitHubReadBroker();
+  const gh = hostGhExecutable();
+  if (
+    broker &&
+    gh &&
+    process.platform === 'darwin' &&
+    !process.env.VITEST &&
+    process.env.MITZO_GITHUB_READ_BROKER !== 'off'
+  )
+    startGitHubReadAgentChannel({ broker, gh, isEndpoint: isTrustedGitHubEndpoint }).then(
+      installGitHubReadAgentLaunch,
+      (error: unknown) =>
+        log.warn('Shared GitHub read channel unavailable; agent gh reads stay direct', {
+          stage: 'github_read_channel_start',
+          code: 'github_read_channel_unavailable',
+          err: error,
+        }),
+    );
+}
 mountObservedRouter(
   app,
   '/api/knowledge',
@@ -866,14 +917,6 @@ const loginLimiter = rateLimit({
 });
 
 // --- Version / update state ---
-
-const indexHtmlPath = join(__dirname, '..', 'frontend', 'dist', 'index.html');
-let buildHash = '';
-try {
-  buildHash = createHash('md5').update(readFileSync(indexHtmlPath)).digest('hex').slice(0, 8);
-} catch {
-  // Expected when frontend hasn't been built yet
-}
 
 const startupCommit = getLocalCommit();
 let updateAvailable = false;
@@ -978,7 +1021,7 @@ export async function runUpdateCheck() {
 // --- Routes ---
 
 app.get('/api/version', (_req, res) =>
-  res.json({ hash: buildHash, commit: startupCommit, updateAvailable }),
+  res.json({ hash: buildHash, build: frontendBuild, commit: startupCommit, updateAvailable }),
 );
 
 app.post('/api/version/check', authMiddleware, async (_req, res) => {

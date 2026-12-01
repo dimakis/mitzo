@@ -65,6 +65,12 @@ export type { ServerMessage, WsMsg } from './server-messages.js';
 export { MitzoApiClient } from './api-client.js';
 export { CollaborationApiClient, CollaborationApiError } from './collaboration-api.js';
 export {
+  ResponseValidationError,
+  onResponseValidationFailure,
+  parseServerResponse,
+} from './response-validation.js';
+export type { ResponseValidationIssue } from './response-validation.js';
+export {
   createCollaborationProjection,
   applyCollaborationEvents,
   refreshCollaborationProjection,
