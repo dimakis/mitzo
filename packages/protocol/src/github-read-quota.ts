@@ -55,6 +55,33 @@ export class GitHubReadQuota {
       this.db.exec(
         'ALTER TABLE github_read_reservations ADD COLUMN started INTEGER NOT NULL DEFAULT 1',
       );
+    // `debited`: admission subtracted the cost from the observed remaining budget.
+    // `uncharged`: GitHub answered 304 Not Modified, which its REST limit does not
+    // count. Legacy rows default to debited and charged: never refunded.
+    if (!columns.some((c) => c.name === 'debited'))
+      this.db.exec(
+        'ALTER TABLE github_read_reservations ADD COLUMN debited INTEGER NOT NULL DEFAULT 1',
+      );
+    if (!columns.some((c) => c.name === 'uncharged'))
+      this.db.exec(
+        'ALTER TABLE github_read_reservations ADD COLUMN uncharged INTEGER NOT NULL DEFAULT 0',
+      );
+  }
+  private insertReservation(
+    id: string,
+    principalId: string,
+    connectionId: string,
+    fingerprint: string,
+    cost: number,
+    at: number,
+    expiresAt: number,
+    debited: boolean,
+  ) {
+    this.db
+      .prepare(
+        'INSERT INTO github_read_reservations(id,principal_id,connection_id,fingerprint,cost,at,expires_at,finished,started,debited,uncharged) VALUES (?,?,?,?,?,?,?,0,0,?,0)',
+      )
+      .run(id, principalId, connectionId, fingerprint, cost, at, expiresAt, debited ? 1 : 0);
   }
   private control() {
     return this.db.prepare('SELECT * FROM github_read_quota_control WHERE id=1').get() as {
@@ -195,7 +222,7 @@ export class GitHubReadQuota {
       const s = this.inspect(r.principalId);
       const window = this.db
         .prepare(
-          'SELECT count(*) requests,COALESCE(sum(cost),0) points FROM github_read_reservations WHERE principal_id=? AND at>?',
+          'SELECT count(*) requests,COALESCE(sum(cost),0) points FROM github_read_reservations WHERE principal_id=? AND at>? AND uncharged=0',
         )
         .get(r.principalId, r.now - 60000) as {
         requests: number;
@@ -208,6 +235,7 @@ export class GitHubReadQuota {
       if (active.total >= 4 || active.connection >= 2)
         throw quotaDelayed(r.now + GITHUB_QUOTA_SLOT_RETRY_MS);
       const fresh = s.resetAt > r.now && s.observedAt >= r.now - 60000;
+      let debited = false;
       if (!fresh) {
         if (!r.probe || r.cost !== 1) throw quotaDelayed();
         if (active.principal(r.principalId)) throw quotaDelayed(r.now + GITHUB_QUOTA_SLOT_RETRY_MS);
@@ -226,20 +254,62 @@ export class GitHubReadQuota {
         if (r.background && s.spent + r.cost > paced) throw quotaDelayed();
         if (r.background) s.spent += r.cost;
         s.remaining -= r.cost;
+        debited = true;
       }
       s.charged++;
       this.save(r.principalId, s);
       const expiresAt = r.now + 20000;
-      this.db
-        .prepare('INSERT INTO github_read_reservations VALUES (?,?,?,?,?,?,?,0,0)')
-        .run(r.requestId, r.principalId, r.connectionId, fingerprint, r.cost, r.now, expiresAt);
+      this.insertReservation(
+        r.requestId,
+        r.principalId,
+        r.connectionId,
+        fingerprint,
+        r.cost,
+        r.now,
+        expiresAt,
+        debited,
+      );
       return { id: r.requestId, expiresAt };
+    })();
+  }
+  /** GitHub answered a dispatched conditional read with 304 Not Modified, which
+   * does not count against its REST limit. Only a started, unfinished receipt of
+   * an attested principal qualifies, exactly once: the read leaves the minute
+   * window and any admission debit returns to the observed remaining budget.
+   * Background pacing (`spent`) is not refunded. Uncertain outcomes (transport
+   * failure, cancellation, expiry) never reach here and stay charged. */
+  settleNotModified(id: string) {
+    this.db.transaction(() => {
+      const r = this.db
+        .prepare(
+          'SELECT principal_id,cost,started,finished,debited,uncharged FROM github_read_reservations WHERE id=?',
+        )
+        .get(id) as
+        | {
+            principal_id: string;
+            cost: number;
+            started: number;
+            finished: number;
+            debited: number;
+            uncharged: number;
+          }
+        | undefined;
+      if (!r?.started || r.finished || r.uncharged || !r.principal_id)
+        throw Error('reservation_consumed');
+      this.db.prepare('UPDATE github_read_reservations SET uncharged=1 WHERE id=?').run(id);
+      const s = this.inspect(r.principal_id);
+      s.charged = Math.max(0, s.charged - 1);
+      if (r.debited) s.remaining = Math.min(s.limit, s.remaining + r.cost);
+      this.save(r.principal_id, s);
     })();
   }
   /** The oldest reservation in the one-minute window leaves it first. */
   private windowOpensAt(principalId: string, now: number) {
     const { oldest } = this.db
-      .prepare('SELECT min(at) oldest FROM github_read_reservations WHERE principal_id=? AND at>?')
+      .prepare(
+        // Same rows as the window count: uncharged 304s never hold a slot.
+        'SELECT min(at) oldest FROM github_read_reservations WHERE principal_id=? AND at>? AND uncharged=0',
+      )
       .get(principalId, now - 60000) as { oldest: number | null };
     return (oldest ?? now) + 60001;
   }
@@ -330,9 +400,7 @@ export class GitHubReadQuota {
       if (active.total >= 4 || active.connection >= 2)
         throw quotaDelayed(now + GITHUB_QUOTA_SLOT_RETRY_MS);
       const expiresAt = now + 20000;
-      this.db
-        .prepare('INSERT INTO github_read_reservations VALUES (?,?,?,?,?,?,?,0,0)')
-        .run(requestId, '', connectionId, fingerprint, 1, now, expiresAt);
+      this.insertReservation(requestId, '', connectionId, fingerprint, 1, now, expiresAt, false);
       this.db
         .prepare(
           'UPDATE github_read_quota_control SET probe_at=?,unbound_charges=unbound_charges+1 WHERE id=1',

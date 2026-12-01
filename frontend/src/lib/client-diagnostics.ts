@@ -48,7 +48,9 @@ function context() {
   };
 }
 
-function send(event: { kind: 'boot' | 'error' } & Record<string, unknown>): void {
+function send(
+  event: { kind: 'boot' | 'error' | 'response_invalid' } & Record<string, unknown>,
+): void {
   const token = getStoredAuthToken();
   fetch(`${getApiBaseUrl()}/api/telemetry/client/events`, {
     method: 'POST',
@@ -59,21 +61,43 @@ function send(event: { kind: 'boot' | 'error' } & Record<string, unknown>): void
     body: JSON.stringify(event),
     credentials: 'include',
     keepalive: true,
-  }).catch(() => {
-    console.warn('[mitzo] Client diagnostic not delivered', {
-      code: 'client_diagnostic_send_failed',
-      kind: event.kind,
-    });
-  });
+  }).then(
+    (response) => {
+      // A rejected report (invalid, rate limited) is as undelivered as a network failure.
+      if (!response.ok)
+        console.warn('[mitzo] Client diagnostic not delivered', {
+          code: 'client_diagnostic_rejected',
+          kind: event.kind,
+          status: response.status,
+        });
+    },
+    () => {
+      console.warn('[mitzo] Client diagnostic not delivered', {
+        code: 'client_diagnostic_send_failed',
+        kind: event.kind,
+      });
+    },
+  );
 }
 
 /**
- * Announce the native bundle on every WebView load. Web bundles are served by
- * the server itself, so their build already matches the server's release.
+ * Announce the native bundle on every WebView load. A freshly loaded web bundle
+ * is served by the server itself; a long-lived tab that outlives a deploy is
+ * detected separately by build-skew.ts.
  */
 export function reportClientBoot(): void {
   if (!Capacitor.isNativePlatform()) return;
   send({ kind: 'boot', ...context() });
+}
+
+/** A server response this client's schemas rejected: structure only, never values. */
+export function reportResponseInvalid(report: {
+  apiRoute: string;
+  issues: Array<{ code: string; path: string; keys?: string[] }>;
+  clientBundle: string | null;
+  serverBundle: string | null;
+}): void {
+  send({ kind: 'response_invalid', ...context(), ...report });
 }
 
 export function reportClientError(source: ClientErrorSource, error: unknown): void {

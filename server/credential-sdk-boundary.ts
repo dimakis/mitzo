@@ -23,6 +23,7 @@ import {
   hostGithubEnvironment,
   type HostGithubCredentialResolver,
 } from './host-github-credential.js';
+import { githubReadAgentLaunch, githubReadShimAdmissible } from './github-read-agent-launch.js';
 const log = createLogger('credential-sdk-boundary');
 export type ProtectedSdkProcess = SpawnedProcess & {
   stderr: Readable;
@@ -357,6 +358,21 @@ function createSdkBoundary(
       const hostGithub =
         !runtimeOnly && !nativeLogin && hostGithubCredential ? hostGithubCredential() : undefined;
       if (hostGithub) Object.assign(targetEnv, hostGithubEnvironment(hostGithub.gh, targetEnv));
+      // Only a launch already holding the host login gets the shared read front.
+      // Its directory must be outside every root this launch may write.
+      const githubReads = hostGithub ? githubReadAgentLaunch() : undefined;
+      const sharedGithubReads =
+        githubReads &&
+        githubReadShimAdmissible(githubReads.binDirectory, {
+          readableRoots: ['/'],
+          deniedRoots: launchDeniedRoots,
+          workspaceRoots: writableRoots,
+          temporaryRoots: [temporary],
+        })
+          ? githubReads
+          : undefined;
+      if (sharedGithubReads)
+        Object.assign(targetEnv, sharedGithubReads.environment(targetEnv.PATH));
       const payload: SandboxWorkerPayload = {
         cwd: gitWorkRoot,
         command: [options.command, ...options.args].map(quote).join(' '),
@@ -395,6 +411,7 @@ function createSdkBoundary(
               dependencyRoot,
               process.execPath,
               ...(import.meta.url.endsWith('.ts') ? [dirname(require.resolve('tsx/esm'))] : []),
+              ...(sharedGithubReads ? [sharedGithubReads.root, sharedGithubReads.socketPath] : []),
             ],
           },
           network: {
@@ -417,6 +434,8 @@ function createSdkBoundary(
             deniedDomains: ['169.254.169.254', 'metadata.google.internal'],
             allowLocalBinding: false,
             allowAllUnixSockets: false,
+            // Exactly the owner-only shared GitHub read socket, nothing else local.
+            ...(sharedGithubReads ? { allowUnixSockets: [sharedGithubReads.socketPath] } : {}),
             // gh (Go) verifies TLS through trustd. This one service is narrower
             // than SRT's weaker network isolation, which stays disabled.
             ...(hostGithub ? { allowMachLookup: ['com.apple.trustd.agent'] } : {}),

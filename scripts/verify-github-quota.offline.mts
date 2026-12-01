@@ -194,7 +194,9 @@ test('compaction bounds rows and logical bytes and rejects old epoch IDs', () =>
 test('full recent ledger blocks rather than erasing active quota windows', () => {
   const { db, q } = fixture();
   try {
-    const insert = db.prepare('INSERT INTO github_read_reservations VALUES (?,?,?,?,?,?,?,0,1)');
+    const insert = db.prepare(
+      'INSERT INTO github_read_reservations(id,principal_id,connection_id,fingerprint,cost,at,expires_at,finished,started) VALUES (?,?,?,?,?,?,?,0,1)',
+    );
     for (let i = 0; i < 4096; i++)
       insert.run('q1:1:' + i, 'github:42', 'a', 'hash', 1, 1000, 21000);
     assert.throws(() => q.requestId(2000), /quota_retention_limit/);

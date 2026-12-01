@@ -1,3 +1,4 @@
+import { parseServerResponse } from './response-validation.js';
 import {
   SessionCollaborationIdSchema,
   SessionCollaborationSchema,
@@ -91,7 +92,7 @@ export class CollaborationApiClient {
         body?.dispatchNotStarted === true,
       );
     }
-    return schema.parse(await response.json());
+    return parseServerResponse(schema, await response.json(), url);
   }
   /** One metadata page only; associations do not confer context access or execution authority. */
   listForSession(sessionId: string, after?: string, signal?: AbortSignal) {

@@ -197,10 +197,12 @@ const env = {
 const version = spawnSync(binary, ['--version'], { env, encoding: 'utf8' });
 assert.equal(version.status, 0);
 assert.equal(version.stdout.trim(), 'codex-cli 0.171.0');
+// Its own process group, so cleanup can retire commands it started as well.
 const child = spawn(binary, ['app-server', '--listen', 'stdio://'], {
   cwd: workspace,
   env,
   stdio: ['pipe', 'pipe', 'pipe'],
+  detached: true,
 });
 let nextId = 1;
 const pending = new Map();
@@ -252,6 +254,8 @@ const cleanup = async () => {
     await stopNativeFixtureProcess(child, root);
   } catch (error) {
     console.error(nativeCiFailure('kernel-cleanup', error).annotation);
+    // Synthetic fixture paths only: the code and remaining entries name the writer.
+    console.error(error?.message);
     if (!primaryFailure) throw error;
   }
 };
