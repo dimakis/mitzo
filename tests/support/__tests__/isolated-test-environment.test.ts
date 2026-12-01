@@ -1,5 +1,13 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -94,7 +102,22 @@ it('starts development commands with the same isolation', () => {
     expect(environment[name]).toMatch(/mitzo-dev-/);
     expect(environment[name]).not.toMatch(/^\/fake\//);
   }
-  rmSync(resolve(environment.HOME, '..'), { recursive: true, force: true });
+  // The per-run directory does not outlive the command.
+  expect(existsSync(resolve(environment.HOME, '..'))).toBe(false);
+
+  // A signalled command is reported as signalled, not as a successful exit.
+  const signalled = spawnSync(
+    process.execPath,
+    [
+      'scripts/run-isolated.mjs',
+      process.execPath,
+      '-e',
+      'process.stdout.write(process.env.HOME); process.kill(process.pid, "SIGTERM")',
+    ],
+    { cwd: root, encoding: 'utf8', env: { PATH: process.env.PATH, TMPDIR: tmpdir() } },
+  );
+  expect(signalled.signal, signalled.stderr).toBe('SIGTERM');
+  expect(existsSync(resolve(signalled.stdout, '..'))).toBe(false);
 });
 
 it('allows only test switches that production code never reads', () => {

@@ -301,16 +301,9 @@ describe('createSessionWorktrees — lazy secondary creation', () => {
 
   it('creates only primary worktree (no secondary repos)', async () => {
     const { createSessionWorktrees } = await import('../chat.js');
-    // createSessionWorktrees checks isIsolationEnabled() and BASE_REPO internally.
-    // When isolation is disabled or BASE_REPO is empty, it returns early without
-    // calling createWorktree — which is correct behavior. This test verifies
-    // that when it DOES create worktrees, only the primary is created.
-    //
-    // We call with isolation: true and pass a real-looking baseCwd. The function
-    // checks `!BASE_REPO` (from env), so if REPO_PATH isn't set the early return
-    // fires and createWorktree is never called — that's the "disabled" path.
-    // Vitest always sets REPO_PATH to a per-run directory, so the primary
-    // worktree is created; give it a real (fake) directory for its session marker.
+    // Vitest always sets REPO_PATH (BASE_REPO) to a per-run directory and the
+    // repo config enables isolation, so the primary worktree is created. Give
+    // it a real (fake) directory for its session marker; secondaries are lazy.
     const { mkdtempSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
@@ -320,15 +313,10 @@ describe('createSessionWorktrees — lazy secondary creation', () => {
     const mockTransport = { send: vi.fn(), isOpen: () => true };
     const result = await createSessionWorktrees(mockTransport as never, '/repo', 'test-id', {});
 
-    if (createWorktreeMock.mock.calls.length === 0) {
-      // Isolation disabled (no REPO_PATH) — verify we got the passthrough result
-      expect(result.repoWorktrees.size).toBe(0);
-      expect(result.cwd).toBe('/repo');
-    } else {
-      // Isolation enabled — verify ONLY primary worktree was created, not secondaries
-      expect(createWorktreeMock).toHaveBeenCalledTimes(1);
-      expect(createWorktreeMock.mock.calls[0][0]).toBe('test-id');
-    }
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(createWorktreeMock.mock.calls[0][0]).toBe('test-id');
+    expect([...result.repoWorktrees.keys()]).toEqual(['primary']);
+    expect(result.cwd).toBe(primary);
   });
 });
 
