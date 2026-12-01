@@ -1,3 +1,4 @@
+import { ResponseValidationError } from '../response-validation.js';
 import { expect, it, vi } from 'vitest';
 import { ZodError } from 'zod';
 import { CollaborationApiClient } from '../collaboration-api.js';
@@ -63,5 +64,5 @@ it('rejects an invalid review response instead of treating HTTP success as readi
     .mockResolvedValue(new Response(JSON.stringify({ ready: true }), { status: 200 }));
   await expect(
     new CollaborationApiClient(fetch).review(group, 'transport', input),
-  ).rejects.toBeInstanceOf(ZodError);
+  ).rejects.toBeInstanceOf(ResponseValidationError);
 });

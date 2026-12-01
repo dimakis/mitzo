@@ -23,6 +23,11 @@ import type { ConnectionRegistry } from '@mitzo/harness';
 // CT09 requires the real macOS process-isolation owner used by the artifact helper.
 // Required macOS CI runs it completely; Linux separately proves fail-closed refusal.
 const it = platformTest;
+// Share the CI outer envelope of the native non-git and repository journeys.
+// Hosted macOS passes took 89.5 s and 108.9 s (runs 46596316425, 46655412833)
+// and a slow host crossed 120 s (job 142675462295). Keep the tighter local
+// bound and every inner operation deadline.
+vi.setConfig({ testTimeout: process.env.CI ? 180_000 : 120_000 });
 
 const services = vi.hoisted(() => ({ workspace: undefined as unknown }));
 vi.mock('../../../../server/repository-workspace-runtime.js', async (original) => ({
@@ -973,4 +978,4 @@ it('CT07/09 joined candidate: actual advisor, lead and worker pages retain sourc
   expect(pageErrors).toEqual([]);
   expect(f.legacyLookup).not.toHaveBeenCalled();
   expect(getClientId).not.toHaveBeenCalled();
-}, 120_000);
+});

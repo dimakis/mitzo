@@ -2,12 +2,26 @@ import { hostKnowledgePublication } from './fixtures/host-knowledge-publication.
 import { mkdtempSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  InMemorySpanExporter,
+  NodeTracerProvider,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-node';
 import {
   installHostKnowledgeStore,
+  observeHostKnowledgeSelection,
   prepareHostKnowledge,
   readHostKnowledge,
+  recordHostKnowledgeSelectionSkipped,
 } from '../published-host-knowledge.js';
+import { KnowledgePublicationUnavailableError } from '../knowledge-publication-bridge.js';
+import { KnowledgeAdapterError } from '../knowledge-store-config.js';
+
+const exporter = new InMemorySpanExporter();
+const provider = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+provider.register();
+afterAll(() => provider.shutdown());
 
 let root: string;
 const disposals: Array<() => void> = [];
@@ -17,6 +31,105 @@ beforeEach(() => {
 afterEach(() => {
   for (const dispose of disposals.splice(0)) dispose();
   rmSync(root, { recursive: true, force: true });
+});
+
+it('traces each Local Codex knowledge selection outcome with bounded labels only', async () => {
+  exporter.reset();
+  const identity = { sessionId: 'session', commandId: 'command', route: 'openai-api' } as const;
+  const signal = new AbortController().signal;
+  const publication = hostKnowledgePublication(root, 'a', 'Accepted secret memory');
+  const stale = {
+    ...publication,
+    freshness: {
+      status: 'stale' as const,
+      sourceCommit: publication.sourceCommit,
+      verifiedAt: 1,
+      failingSince: 2,
+      reason: 'builder_unavailable',
+    },
+  };
+  const reconcile = vi
+    .fn()
+    .mockResolvedValueOnce(publication)
+    .mockResolvedValueOnce(stale)
+    .mockRejectedValueOnce(new KnowledgePublicationUnavailableError('publisher_status', 404))
+    .mockRejectedValueOnce(new KnowledgeAdapterError('builder_unavailable'));
+  disposals.push(installHostKnowledgeStore({ id: 'mgmt', reconcile }));
+  const session = {};
+  const select = () =>
+    observeHostKnowledgeSelection(identity, signal, () =>
+      prepareHostKnowledge(session, false, signal),
+    );
+  await expect(select()).resolves.toMatchObject({ sourceCommit: publication.sourceCommit });
+  await expect(select()).resolves.toMatchObject({ freshness: { status: 'stale' } });
+  await expect(select()).rejects.toBeInstanceOf(KnowledgePublicationUnavailableError);
+  await expect(select()).rejects.toBeInstanceOf(KnowledgeAdapterError);
+  const hostFailure = Error(`private ${root}`);
+  await expect(
+    observeHostKnowledgeSelection(identity, signal, () => Promise.reject(hostFailure)),
+  ).rejects.toBe(hostFailure);
+  recordHostKnowledgeSelectionSkipped('store_not_enrolled', identity);
+  const spans = exporter.getFinishedSpans();
+  expect(spans.map((span) => span.name)).toEqual(Array(6).fill('local_codex.knowledge_selection'));
+  expect(spans.map((span) => span.attributes)).toEqual([
+    expect.objectContaining({
+      'session.id': 'session',
+      'mitzo.command.id': 'command',
+      'codex.route': 'openai-api',
+      'knowledge.runtime': 'local-mac',
+      'knowledge.outcome': 'success',
+      'knowledge.reason': 'selected',
+      'knowledge.source_commit': publication.sourceCommit.slice(0, 12),
+      'knowledge.freshness': 'current',
+    }),
+    expect.objectContaining({
+      'knowledge.outcome': 'success',
+      'knowledge.freshness': 'stale',
+      'knowledge.stale_reason': 'builder_unavailable',
+    }),
+    expect.objectContaining({
+      'knowledge.outcome': 'unavailable',
+      'knowledge.reason': 'publication_unavailable',
+      'knowledge.failure_reason': 'publisher_status',
+      'knowledge.failure_status': 404,
+    }),
+    expect.objectContaining({
+      'knowledge.outcome': 'unavailable',
+      'knowledge.reason': 'publication_unavailable',
+      'knowledge.adapter_reason': 'builder_unavailable',
+    }),
+    expect.objectContaining({
+      'knowledge.outcome': 'unavailable',
+      'knowledge.reason': 'host_view_unavailable',
+      'knowledge.failure_reason': 'unexpected_failure',
+    }),
+    expect.objectContaining({
+      'knowledge.outcome': 'skipped',
+      'knowledge.reason': 'store_not_enrolled',
+    }),
+  ]);
+  expect(spans.map((span) => span.status.code)).toEqual([1, 1, 2, 2, 2, 1]);
+  expect(JSON.stringify(spans.map((span) => [span.attributes, span.events]))).not.toMatch(
+    new RegExp(`secret|private|${root}`),
+  );
+});
+
+it('records a cancelled selection as cancelled, never as a publication failure', async () => {
+  exporter.reset();
+  const controller = new AbortController();
+  controller.abort();
+  const cancelled = new DOMException('aborted', 'AbortError');
+  await expect(
+    observeHostKnowledgeSelection(
+      { sessionId: 'session', route: 'chatgpt-subscription' },
+      controller.signal,
+      () => Promise.reject(cancelled),
+    ),
+  ).rejects.toBe(cancelled);
+  expect(exporter.getFinishedSpans()[0].attributes).toMatchObject({
+    'knowledge.outcome': 'cancelled',
+    'knowledge.reason': 'cancelled',
+  });
 });
 
 it('clears the prior view when preparing a later turn fails', async () => {

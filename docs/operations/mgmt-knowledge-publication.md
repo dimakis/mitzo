@@ -476,12 +476,22 @@ How it works:
 - Before reuse, the bundle's baseline digest, starting commit and every file's hash and mode are re-checked, and no extra files are allowed. OpenShell then applies its usual host and runtime verification.
 - Staleness notices and `ReadKnowledge` `freshness` use bounded categories: `builder_unavailable`, `conversion_failed`, `publisher_unavailable`, `publication_unverified` or `unexpected_failure`. The prewarm warning logs the finer stage `reason` listed below. Paths and messages are never included.
 - The failure start is held in memory, so after a restart the age reflects failures since that restart.
+- Rapid changes converge. Concurrent turns and prewarm can complete out of order, so only the attempt that started last changes freshness, the failure age and the retained record. A slow, superseded selection still serves its own turn. It can never regress the record to an older bundle, clear a newer failure, or mark a newer success stale.
 
 ## Coverage by route
 
 Knowledge reaches a chat through the host publication, never through its
 workspace being an MGMT checkout. Ordinary-tasks chats and Symposium specialists
-use the route of their selected engine.
+use the route of their selected engine. The table below gives each route's
+contract. The [coverage matrix](evidence/knowledge-route-coverage.md) records
+which routes are proven in production, which are unproven, and which are
+unsupported.
+
+Each Local Codex turn emits one `local_codex.knowledge_selection` span and log
+line: `outcome` (`success`, `unavailable`, `skipped` or `cancelled`), a bounded
+`reason`, the route, session and command IDs, a short source commit and
+`freshness`. A turn without knowledge records why (`store_not_enrolled` or
+`adviser_scope`), so a missing-knowledge report can be confirmed from traces.
 
 | Route                                        | Published root per turn                                                       | `ReadKnowledge` published | Capture path                                                                                             |
 | -------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------- | -------------------------------------------------------------------------------------------------------- |

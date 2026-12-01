@@ -116,6 +116,21 @@ Retention is owned by the product: `create-release.sh` keeps the live release
 and one rollback, and the disk retention policy reclaims caches and idle
 workspaces (see [disk retention](docs/operations/disk-retention.md)).
 
+## GitHub reads share one budget
+
+One account's 5,000 REST calls/hour serve the Mitzo server, Centaur and every
+agent chat. Do not poll PRs or CI. Prefer a PR Watch subscription: it observes a
+PR once and pushes events to the owning chat. When you must read, make one
+bounded read and wait between checks. `gh pr view --json
+state,headRefOid,statusCheckRollup` and `gh pr checks` are single GraphQL
+queries (a separate budget); avoid the REST combination of `pulls/N`,
+`commits/SHA/check-runs` and `commits/SHA/status`, and avoid `gh run watch` /
+`gh pr checks --watch` loops. In Local Mac chats, `gh api` GET reads of
+`/user` and `/repos/...` go through Mitzo's shared quota owner (shared short
+cache, ETag revalidation that GitHub does not charge). A `mitzo-gh: ... quota
+wait` message names the wait and its expected end; do not retry before then.
+See [the quota evidence](docs/features/github-read-quota-evidence.md).
+
 ## Required merge gate
 
 Green CI is insufficient to merge. Follow [the canonical landing policy](skills/land-pr/SKILL.md): one thorough approved review plus verification of later changes; a second independent full pass for concrete high-impact risks or stronger repository rules. Main advancing does not erase the baseline. Use targeted integration review for relevant upstream changes and trusted continuity reconciliation only when unchanged reviewed work can be proved. Conflict resolutions and extra edits require review.

@@ -200,22 +200,35 @@ it('preserves a save-uncertain response without relabeling its outcome', async (
   });
   const response = await f.read();
   expect(response.status).toBe(503);
-  expect(response.body).toEqual({ code: 'save_uncertain', error: original.message });
+  expect(response.body).toEqual({
+    code: 'save_uncertain',
+    error: original.message,
+    stage: 'canonical_create',
+  });
   expect(logs.warn).not.toHaveBeenCalled();
 });
 
 it('classifies the retained cause of an uncertain save without leaking it or claiming failure', async () => {
   const f = await fixture();
-  const original = new TelosSourceSaveUncertainError({ cause: sqliteFailure() });
+  const original = new TelosSourceSaveUncertainError({
+    stage: 'source_capture',
+    cause: sqliteFailure(),
+  });
   vi.spyOn(TelosSourceCapture.prototype, 'read').mockImplementationOnce(() => {
     throw original;
   });
   const response = await f.read();
   expect(response.status).toBe(503);
-  expect(response.body).toEqual({ code: 'save_uncertain', error: original.message });
+  expect(response.body).toEqual({
+    code: 'save_uncertain',
+    error: original.message,
+    stage: 'source_capture',
+  });
+  expect(original.message).toContain('the outcome was created');
   expect(logs.warn).toHaveBeenCalledExactlyOnceWith('Reviewed source operation failed', {
     phase: 'action',
     saveStatus: 'unconfirmed',
+    saveStage: 'source_capture',
     reason: 'sqlite_unavailable',
     errorKind: 'sqlite',
     errorCode: 'SQLITE_ERROR',

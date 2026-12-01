@@ -740,6 +740,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../../packages/client/src/local-command-delivery.ts',
   '../../packages/client/src/ordinary-workspace-api.ts',
   '../../packages/client/src/protocol-parser.ts',
+  '../../packages/client/src/response-validation.ts',
   '../../packages/client/src/send-outbox.ts',
   '../../packages/client/src/slices/messages.ts',
   '../../packages/client/src/sse-connection.ts',
