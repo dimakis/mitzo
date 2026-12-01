@@ -231,7 +231,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../.github/workflows/ci-recovery.yml':
     '5d4e9a6560e549d2879ef776c2b4d321d420c25b22ec3a7741390e5bf617111a',
   '../../.github/workflows/ci.yml':
-    '825f2000491ff225d56be54e2f208315f42f23969d64ac94150906b17024cc0d',
+    '0554914bc362c6abb7e72c80fea55cdf23e059559039ffd334b95f916644f184',
   '../../.github/workflows/pr-landing-reconcile.yml':
     'c4f43fcbd69bc4bbd657f2d89982b307c158bc7363d118f436eb2083a6daf91a',
   '../../.github/workflows/pr-landing-request.yml':
@@ -441,7 +441,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
     '917514fa50a9ec1feaf23b1aff8016296417ec0feafb8b1ce4d5754afaf074e3',
   '../../frontend/production-bundle-evidence.ts':
     'b6a57cad11c1b602605f2b1407965e10122218082f17dfc8510c38b3a54f6759',
-  '../../frontend/src/App.tsx': '366ead8f07eabcb4c0ea6578fb011e6f5196ceff197ecd1a7ca1a840ac27fb11',
+  '../../frontend/src/App.tsx': '607558f7cdb715b4b13f27f54bb1424d107b14fc5711fb3d13bf2c7cdc3610ca',
   '../../frontend/src/client-store.ts':
     'd750db865c657d9d956a9b225814bc2703b0c546c775204c92a5a8acd38fbe77',
   '../../frontend/src/components/AccountModelPicker.tsx':
@@ -631,7 +631,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/SecretRelayDestinations.tsx':
     '1c2fc9a0d5e6121d7c3ad625629e6f3c58860ead1f2d472ea473d8f33d3299f6',
   '../../frontend/src/components/SessionAccess.tsx':
-    '662571459a7bf09ee9cc6cf668ac68cdaad77e0fb049a75f05479fba3f7f51bc',
+    '14b6aaa3c708368cfe3b15b6280302b3c2356a5aea6f61a44851ca6e39e74b53',
   '../../frontend/src/components/SessionActivityStatus.css':
     '2ca54a2ec355da7c210f8070916620dbe7a84518761844d68e2e5b0125741da3',
   '../../frontend/src/components/SessionActivityStatus.tsx':
@@ -641,7 +641,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/SessionCapabilities.tsx':
     'd6a7a9dc06f35d2c2a86e966aeb4f041c6b37edee6201daa0b762fcb3119ad54',
   '../../frontend/src/components/SessionChatLinks.tsx':
-    '15a9519d4454b6240a91b8214733836c2401e2749a884e22d414acec62dc3c7d',
+    '5373cd86588977d91a2d3a0f55dd74c647d4c5981657b827468f3bfd9b878c24',
   '../../frontend/src/components/SessionInspector.tsx':
     '3036b931ddc5665a61aa296243c742cf807ee1c5ce760c7e20343a492a5def14',
   '../../frontend/src/components/SessionLaunchCards.css':
@@ -751,7 +751,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../frontend/src/components/ToolSetupCards.tsx':
     'e4ed9bd5d39d4e7bb8c9f84ff2e27982f290c15ffecea94436b1109287c32ea9',
   '../../frontend/src/components/UiIcon.tsx':
-    '3845838ffc2cdf94179c56ef4712dc1bc4f8b13e41dface4d8c85a9fbd87c30a',
+    '702d39136d08c607df5023f56f706e38b558e99f802f76d84f804d781f110256',
   '../../frontend/src/components/WorkOutputs.tsx':
     '47933708c3613e0815b1fae093eb0239b8e8905edcc09faddc409b7ee13d6140',
   '../../frontend/src/components/WorkspaceActionMenu.tsx':
@@ -1730,7 +1730,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/execution-ledger.ts':
     '3ae11ccb85fb7c03f137bab9be3750e3e2ce12762948ec205f650aa0a89df637',
   '../../packages/protocol/src/index.ts':
-    'e391f5226a6a045b6f3057ced2380ae7c50cd2197289a6d7baccd9c1a395c9b5',
+    'b30145f530054aa7d3600fa72c7cc05843a280e9f718ed08797bc05991040a5f',
   '../../packages/protocol/src/local-codex-first-command.ts':
     'dce160cff162ec58adac0e98208b93b8f332bc822654914ddf85220084405b4e',
   '../../packages/protocol/src/local-vertex-command.ts':
@@ -2565,11 +2565,11 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../tests/offline/telos-role-recovery.spec.ts':
     'cbbf87830bab72019d1b312cf44ea974e4ab4806120a0ef6063c1af18c9d8429',
   '../../tests/offline/telos-role-setup.spec.ts':
-    '6333c7bd987364f87851d46d1d27b74d4994833e07d90c35f065ab8d82f1476a',
+    '4e18bb5bfdf27c6aa17623a77663ee181650dec9d2d1ee492a0720bccc465253',
   '../../tests/offline/telos-source-approval.spec.ts':
-    '43d15acf1f25aa35964ec2c8dde62a96dfda408645112806ae0a5411d2b61c90',
+    '5237bcb3b4486a2acbf602b1d5c1cdd4ee0809ce0e7d42323a8a84c29a114a8b',
   '../../tests/offline/telos-source-navigation.spec.ts':
-    'f30b0593aaf02e30ecac251d6951999727a367e3ef9cf461e1e9732602313441',
+    '44be7f2eb211a942067141add9cee742323c21a371b6f5d7460ddf2c9aa7f656',
   '../../tests/offline/terminal.spec.ts':
     'fba2f1b0dc639423617f94b88b01943eabe380b897ddd88a827a24c1cb333c8a',
   '../../tests/offline/tool-interrupted-display.spec.ts':
@@ -3954,7 +3954,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../api-tool-router.ts': '2b95fa7fa918be7ea1b59e04293d7fbbd80e55ef719d1b0a90e65ffb2e0b3eef',
   '../api-tool-runtime.ts': 'b81ed9f222e6b6aea47425b4fa33511c26235e02e5c548221522bd2cae43ed6c',
   '../api-tool-template.ts': '32908a45ddeacada75dfb4a1d0e8d2370b3fe441fabf8dad3d2fd3edb8eb8c51',
-  '../app.ts': '5e94e9bd14b59f52ed7aaf9d954581e30eba18f9d64c820c79fea8a27cdf3f8f',
+  '../app.ts': '1970cde14aca92d271546de9f40f564f393a21083c45d97989222efe7fd9615d',
   '../approved-url-fetch.ts': '523bbd692e74a9c16b7fd851b6b4b1cdc6be5581e083c04f9549662e11548ee3',
   '../auth-check-tracing.ts': '067dc344d8ee76ffe39739a99076f614711ca3d11f96682c842c596a7bbd112e',
   '../auth-route-boundary.ts': '9b853baf795f6c65a7cf956311787d049c961291cf4817ad53ad9e22ec62dd4c',
@@ -5152,7 +5152,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../../packages/protocol/src/github-read-quota.ts':
     '53ebe678b8cbff254b186a4ceaa931a804c94e072a97bc0611c7374c1e572755',
   '../../packages/protocol/src/pr-monitor-store.ts':
-    '20a6783f9d876aad68926f162f6ab0a34e13d8c9b7a4f31900d01f567a121bc5',
+    '200d5711cf0f20268b30ac53c5cf7f44f4ef7b0ff3af5ddff90cca14136ae6e1',
   '../../packages/protocol/src/pr-monitor.ts':
     '28f1c9e1d6ea79aaffb92fe6bdf043ddafb6208af270ff6d771bb6e2b8c1bfd7',
   '../__tests__/pr-monitor-consent.test.ts':
@@ -5179,7 +5179,7 @@ export const reviewedHandlerSourceArtifacts = Object.freeze({
   '../pr-monitor-author-policy.ts':
     '933a790188920368ef2a48738c0dfa46a51fd6fc325223cc5815c694acdf3e7d',
   '../pr-monitor-centaur.ts': '2ae376ef41f1ff6f7c6f4dcd7e7029a6b1445145985fa544f21a1f1bf27e5e47',
-  '../pr-monitor-controller.ts': 'd90f0e53ffed7a3876d43853b3d470ff549d26d5b289c15ffddc1233d2da58a4',
+  '../pr-monitor-controller.ts': '31aae47f5f81aa6ccf151bc0891943b11c6d606397984a9ea2bf8dbad597c6a9',
   '../../packages/protocol/src/pr-monitor-lease.ts':
     'b5628c942d33c8662807327f088082868639a137c32a94faf38633a404143662',
   '../../packages/protocol/__tests__/pr-monitor-lease.test.ts':
