@@ -16,6 +16,7 @@ import { sessionSdkHistoryTools } from './session-history-sdk.js';
 import type { EventStore } from './event-store.js';
 import { sessionLaunchTools, sessionLaunchDefinitions } from './session-launch-tools.js';
 import { learningToolSchemas, learningToolDefinitions } from './session-learning-tools.js';
+import { ledgerToolSchemas, ledgerToolDefinitions } from './session-ledger-tools.js';
 import {
   reportTelosSessionRefusal,
   TelosSessionProposalRefusal,
@@ -101,6 +102,7 @@ const schemas = {
   ...profileToolSchemas,
   ...knowledgeToolSchemas,
   ...learningToolSchemas,
+  ...ledgerToolSchemas,
 };
 const definitions = [
   ...credentialConnectionToolDefinitions,
@@ -109,6 +111,7 @@ const definitions = [
   ...profileToolDefinitions,
   ...knowledgeToolDefinitions,
   ...learningToolDefinitions,
+  ...ledgerToolDefinitions,
   ...sessionPromptDefinitions,
 ];
 /** Guidance follows the same captured selection as registration. */
@@ -190,6 +193,7 @@ export function credentialSdkPermission(
       short === 'PrepareRepositoryChat' ||
       short === REPOSITORY_CHECKOUT_TOOL ||
       (short === 'CaptureMemoryCandidate' && input.action === 'capture') ||
+      (short === 'Ledger' && input.action === 'append') ||
       short === 'SaveKnowledgeDraft')
   )
     return { behavior: 'deny' as const, message: 'Ask mode only permits connection reads' };
@@ -251,6 +255,7 @@ export function createCredentialSdkServer(
             ...profileToolDefinitions,
             ...sessionPromptDefinitions,
             ...learningToolDefinitions,
+            ...ledgerToolDefinitions,
             ...knowledgeToolDefinitions,
             ...agentTaskToolDefinitions,
             // Ordinary Claude chats attach other repositories from the host mirror.

@@ -1076,6 +1076,7 @@ it('does not advertise unavailable host tools to an OpenShell runtime', async ()
     expect.objectContaining({ name: 'ReadKnowledge' }),
     expect.objectContaining({ name: 'SaveKnowledgeDraft' }),
     expect.objectContaining({ name: 'CaptureMemoryCandidate' }),
+    expect.objectContaining({ name: 'Ledger' }),
     expect.objectContaining({ name: 'TelosCreateOutcome' }),
     expect.objectContaining({ name: 'TelosAdoptSource' }),
     expect.objectContaining({ name: 'TelosGetItem' }),
@@ -1398,6 +1399,7 @@ it('advertises reviewed per-chat provider grants to a managed OpenShell runtime'
       expect.objectContaining({ name: 'ReadKnowledge' }),
       expect.objectContaining({ name: 'SaveKnowledgeDraft' }),
       expect.objectContaining({ name: 'CaptureMemoryCandidate' }),
+      expect.objectContaining({ name: 'Ledger' }),
       expect.objectContaining({ name: 'TelosCreateOutcome' }),
       expect.objectContaining({ name: 'TelosAdoptSource' }),
       expect.objectContaining({ name: 'TelosGetItem' }),
@@ -4155,6 +4157,7 @@ it('qualifies owned native, MCP, profile and publishing tools and rejects other 
         ...nativeConnectionToolNames,
         ...knowledgeToolDefinitions.map((tool) => tool.name),
         'CaptureMemoryCandidate',
+        'Ledger',
         // Local Mac Codex attaches other repositories from the shared mirror.
         'AttachRepositoryCheckout',
         'AgentReadTasks',

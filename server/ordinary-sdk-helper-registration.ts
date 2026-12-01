@@ -26,6 +26,7 @@ const connectionHelpers: readonly string[] = Object.freeze([
   'AgentProposeTask',
   'TelosCreateSession',
   'CaptureMemoryCandidate',
+  'Ledger',
   'TaskExecution',
   'ReadToolOutput',
   'DiscoverLocalRepository',

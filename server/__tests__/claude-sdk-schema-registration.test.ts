@@ -13,6 +13,7 @@ import { repositoryChatToolDefinitions } from '../repository-chat-tools.js';
 import { profileToolDefinitions } from '../session-profile-tools.js';
 import { knowledgeToolDefinitions } from '../session-knowledge-tools.js';
 import { learningToolDefinitions } from '../session-learning-tools.js';
+import { ledgerToolDefinitions } from '../session-ledger-tools.js';
 import { sessionPromptDefinitions } from '../session-prompt-definitions.js';
 import { sessionLaunchDefinitions } from '../session-launch-tools.js';
 import { sessionHistoryToolDefinitions } from '../session-history-tools.js';
@@ -114,6 +115,7 @@ it.each([false, true])(
       ...profileToolDefinitions,
       ...knowledgeToolDefinitions,
       ...learningToolDefinitions,
+      ...ledgerToolDefinitions,
       ...sessionPromptDefinitions,
       ...sessionLaunchDefinitions,
       ...sessionHistoryToolDefinitions,

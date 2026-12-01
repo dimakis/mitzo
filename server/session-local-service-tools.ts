@@ -1,5 +1,6 @@
 import type { ManagedSession, SessionRegistry } from '@mitzo/harness';
 import { sessionLearningTools, learningToolDefinitions } from './session-learning-tools.js';
+import { sessionLedgerTools, ledgerToolDefinitions } from './session-ledger-tools.js';
 import { agentToolAllowed, filterAgentTools } from './agent-tool-selection.js';
 import {
   credentialConnectionToolDefinitions,
@@ -28,6 +29,7 @@ const definitions = [
   ...credentialConnectionToolDefinitions.filter((tool) => nativeConnectionToolNames.has(tool.name)),
   ...knowledgeToolDefinitions,
   ...learningToolDefinitions,
+  ...ledgerToolDefinitions,
   // Local Mac Codex attaches other repositories from the shared host mirror.
   repositoryCheckoutDefinition,
 ];
@@ -76,6 +78,15 @@ export function sessionLocalServiceTools(options: {
         result = await executeRepositoryCheckout(options.session, input, signal);
       } else if (name === 'CaptureMemoryCandidate') {
         result = await sessionLearningTools(
+          options.sessionId,
+          options.session,
+          options.registry,
+          '',
+          assertCurrent,
+          assertCurrentSync,
+        ).execute(name, input, signal);
+      } else if (name === 'Ledger') {
+        result = await sessionLedgerTools(
           options.sessionId,
           options.session,
           options.registry,

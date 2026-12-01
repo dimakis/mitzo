@@ -23,6 +23,7 @@ import { webAccessDefinition } from './request-web-access.js';
 import { githubPublishingDefinition } from './github-publishing-tool.js';
 import { knowledgeToolDefinitions } from './session-knowledge-tools.js';
 import { learningToolDefinitions } from './session-learning-tools.js';
+import { ledgerToolDefinitions } from './session-ledger-tools.js';
 import { telosCreateOutcomeDefinition, telosAdoptSourceDefinition } from './telos-tool.js';
 import { telosItemDefinitions } from './telos-item-tools.js';
 import { telosBacklogDefinitions, isTelosBacklogTool } from './telos-backlog-tools.js';
@@ -51,6 +52,7 @@ export function agentToolCatalog(): AgentToolCatalogEntry[] {
     { source: 'GitHub publishing', definitions: [githubPublishingDefinition] },
     { source: 'Knowledge', definitions: knowledgeToolDefinitions },
     { source: 'Session learning', definitions: learningToolDefinitions },
+    { source: 'Chief of Staff seat', definitions: ledgerToolDefinitions },
     { source: 'Agent communication', definitions: agentCommunicationDefinitions },
     { source: 'Session creation', definitions: sessionLaunchDefinitions },
     { source: 'Session automation', definitions: sessionPromptDefinitions },
@@ -88,7 +90,9 @@ export function agentToolCatalog(): AgentToolCatalogEntry[] {
         tool.name,
       )
         ? ['local-api', 'codex-owned-local', 'claude-sdk']
-        : source === 'Session learning' || source === 'Repository checkouts'
+        : source === 'Session learning' ||
+            source === 'Chief of Staff seat' ||
+            source === 'Repository checkouts'
           ? ['local-api', 'codex', 'codex-owned-local', 'claude-sdk']
           : tool.name === 'TelosCreateSession'
             ? ['local-api', 'codex', 'codex-owned-local', 'claude-sdk']

@@ -90,6 +90,7 @@ it.each(['async', 'sync', 'wrapped'] as const)(
       'SessionTimers',
       'SendSessionMessage',
       'CaptureMemoryCandidate',
+      'Ledger',
       'ReadKnowledge',
       'SaveKnowledgeDraft',
       'AgentReadTasks',

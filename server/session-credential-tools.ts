@@ -1,5 +1,6 @@
 import { sessionAgentTaskTools, agentTaskToolDefinitions } from './session-agent-task-tools.js';
 import { sessionLearningTools, learningToolDefinitions } from './session-learning-tools.js';
+import { sessionLedgerTools, ledgerToolDefinitions } from './session-ledger-tools.js';
 import { sessionPromptTools } from './session-prompt-tools.js';
 import {
   sessionPromptDefinitions,
@@ -82,6 +83,14 @@ export function sessionCredentialTools(
     assertRuntimeCurrent,
     assertRuntimeCurrentSync,
   );
+  const ledgerTools = sessionLedgerTools(
+    sessionId,
+    session,
+    registry,
+    toolPrefix,
+    assertRuntimeCurrent,
+    assertRuntimeCurrentSync,
+  );
   const profileTools = sessionProfileTools(
     sessionId,
     session,
@@ -122,6 +131,7 @@ export function sessionCredentialTools(
       ...(taskToolsEnabled ? agentTaskToolDefinitions : []),
       ...knowledgeToolDefinitions,
       ...learningToolDefinitions,
+      ...ledgerToolDefinitions,
     ]),
     async execute(
       name: string,
@@ -131,6 +141,7 @@ export function sessionCredentialTools(
     ) {
       if (connections.handles(name)) return connections.execute(name, input, signal);
       if (name === 'CaptureMemoryCandidate') return learningTools.execute(name, input, signal);
+      if (name === 'Ledger') return ledgerTools.execute(name, input, signal);
       if (name === 'ReadKnowledge' || name === 'SaveKnowledgeDraft')
         return knowledgeTools.execute(name, input, signal);
       await assertRuntimeCurrent?.();
