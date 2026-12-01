@@ -234,7 +234,8 @@ it('replaces clone instructions on Codex and API routes with the checkout tool',
   // API and plain Codex shells have no GitHub login, so no clone fallback there.
   expect(SESSION_TOOL_INSTRUCTIONS).not.toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
   expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).toContain('AttachRepositoryCheckout');
-  expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
+  // Budgeted tool text: Local Mac Codex gets the fallback via its service tools.
+  expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).not.toContain(PRIVATE_REPOSITORY_CLONE_FALLBACK);
   expect(NATIVE_PROJECT_SETUP_INSTRUCTIONS).not.toMatch(/: mkdir, git init, git clone/);
   expect(PRIVATE_REPOSITORY_CLONE_FALLBACK).toMatch(
     /^Private repositories only: .*mirror_fetch_failed/,
