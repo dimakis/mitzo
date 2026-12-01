@@ -37,7 +37,7 @@ Select `$ARGUMENTS` (PR URL, repo/number or current branch). Read repo rules; re
 4. Ask only when a genuine unresolved product/security/data decision prevents a correct fix. Routine implementation fixes already within the user's task do not need another approval. Reply to and resolve review threads only where authorized by the task or invoked workflow; never pretend a reviewer approved a fix.
 5. Run focused offline checks within repository resource limits; use local review below where available, then push and await required CI. Never remove coverage, weaken checks or mark failures green. CI optimizations must retain coverage.
 
-Batch known fixes before pushing. Run `npm run check:source-artifacts`; retain and regenerate source pins for changed/extracted files. See [CI delivery](../../docs/operations/ci-delivery.md) for complete preflight, retry and timing rules.
+Batch known fixes before pushing. Run `npm run check:source-artifacts`; keep extracted or moved files registered (fingerprints are derived, so changed files need no manifest edit). See [CI delivery](../../docs/operations/ci-delivery.md) for complete preflight, retry and timing rules.
 
 Preserve deployment/live-test restrictions; landing does not authorize deployment. Real model-backed tests follow the user's test model/account rules; ordinary review is separate.
 
