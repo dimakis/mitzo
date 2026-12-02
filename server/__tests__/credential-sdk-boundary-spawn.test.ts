@@ -1,22 +1,27 @@
 import { resetOfflineUserEnvironment } from './fixtures/offline-user-home.js';
 import { tmpdir, homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
 import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import type { SandboxWorkerPayload } from '../sandboxed-command-worker.js';
 import { HOST_GITHUB_TOKEN_TRANSFER } from '../host-github-credential.js';
 import { canonical } from '../sandbox-authority.js';
-import { claudeLoginSdkBoundary, credentialSdkBoundary } from '../credential-sdk-boundary.js';
+import {
+  claudeLoginSdkBoundary,
+  credentialSdkBoundary,
+  SDK_LAUNCH_PAYLOAD_DESCRIPTOR,
+} from '../credential-sdk-boundary.js';
+import { sdkLaunchChild, sdkLaunchPayload, sdkLaunchText } from './fixtures/sdk-launch-child.js';
 import { registerWorkspaceRuntimeAuthorityPaths } from '../workspace-runtime-private-paths.js';
 const mocked = vi.hoisted(() => ({ spawn: vi.fn(), dependencies: vi.fn() }));
 vi.mock('node:child_process', async (original) => ({
@@ -37,15 +42,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
-function child() {
-  return Object.assign(new EventEmitter(), {
-    pid: 99999,
-    exitCode: null as number | null,
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-  });
-}
+const child = () => sdkLaunchChild(99999);
 it('limits ordinary SDK writes to its launch workspace, selected account and private scratch', () => {
   const handle = child();
   mocked.spawn.mockReturnValue(handle);
@@ -57,9 +54,7 @@ it('limits ordinary SDK writes to its launch workspace, selected account and pri
     env: {},
     signal: new AbortController().signal,
   });
-  const payload = JSON.parse(
-    readFileSync(mocked.spawn.mock.calls[0][1].at(-1), 'utf8'),
-  ) as SandboxWorkerPayload;
+  const payload = sdkLaunchPayload(handle);
   expect(payload.config.filesystem.allowWrite).not.toContain('/');
   expect(payload.config.filesystem.allowWrite).toContain(payload.cwd);
   expect(payload.env?.TMPDIR).toBeDefined();
@@ -88,9 +83,7 @@ it('denies a private runtime directory without making its workspace parent read-
       env: {},
       signal: new AbortController().signal,
     });
-    const payload = JSON.parse(
-      readFileSync(mocked.spawn.mock.calls[0][1].at(-1), 'utf8'),
-    ) as SandboxWorkerPayload;
+    const payload = sdkLaunchPayload(handle);
     const { allowWrite, denyWrite, denyRead } = payload.config.filesystem;
     expect(allowWrite).toContain(worktree);
     expect(denyWrite).toContain(privateDirectory);
@@ -115,9 +108,7 @@ it('captures the complete actual SDK read projection only after its owned launch
     env: {},
     signal: new AbortController().signal,
   });
-  const payload = JSON.parse(
-    readFileSync(mocked.spawn.mock.calls[0][1].at(-1), 'utf8'),
-  ) as SandboxWorkerPayload;
+  const payload = sdkLaunchPayload(handle);
   const projection = boundary.captureRepositoryReadProjection();
   expect(projection.readableRoots).toEqual(['/']);
   expect([...projection.deniedRoots, ...projection.deniedReadPatterns].sort()).toEqual(
@@ -145,9 +136,7 @@ it('admits only the native login terminal while keeping callback and loopback po
       env: {},
       signal: new AbortController().signal,
     });
-    const payload = JSON.parse(
-      readFileSync(mocked.spawn.mock.calls.at(-1)![1].at(-1), 'utf8'),
-    ) as SandboxWorkerPayload;
+    const payload = sdkLaunchPayload(handle);
     expect(payload.config.network.allowLocalBinding).toBe(false);
     expect(payload.config.allowPty).toBe(login);
     expect(payload.config.network.allowAllUnixSockets).toBe(false);
@@ -181,8 +170,8 @@ it('keeps injected SDK environment out of trusted bootstrap, quotes argv and fre
   expect(options.env.PATH).toBe('/usr/bin:/bin:/usr/sbin:/sbin');
   expect(options.env.TSX_DISABLE_CACHE).toBe('1');
   expect(readFileSync(options.env.TSX_TSCONFIG_PATH, 'utf8')).toBe('{}');
-  const policy = args.at(-1) as string;
-  const payload = JSON.parse(readFileSync(policy, 'utf8')) as SandboxWorkerPayload;
+  expect(args.at(-1)).toBe(SDK_LAUNCH_PAYLOAD_DESCRIPTOR);
+  const payload = sdkLaunchPayload(handle);
   expect(payload.env).toMatchObject({ NODE_PATH: '/untrusted' });
   expect(payload.config.network.allowedDomains).toContain('platform.claude.com');
   expect(payload.config.network.allowedDomains).not.toContain('*.claude.com');
@@ -190,7 +179,10 @@ it('keeps injected SDK environment out of trusted bootstrap, quotes argv and fre
   expect(payload.env).not.toHaveProperty('AUTH_PASSPHRASE');
   expect(payload.env).not.toHaveProperty('MITZO_INTERNAL_TOKEN');
   expect(payload.command).toBe("'/usr/bin/printf' 'a'\\''b' '$(cat /private/controller.json)'");
-  expect(payload.config.filesystem.allowRead).toEqual([payload.env!.GIT_TEMPLATE_DIR]);
+  expect(payload.config.filesystem.allowRead).toEqual([
+    payload.env!.GIT_TEMPLATE_DIR,
+    payload.env!.TMPDIR,
+  ]);
   expect(payload.config.filesystem.denyRead).toEqual(expect.arrayContaining(boundary.deniedRoots));
   expect(payload.config.filesystem.denyWrite).toEqual(expect.arrayContaining(boundary.deniedRoots));
   expect(payload.config.filesystem.denyWrite.some((path) => path.endsWith('/node_modules'))).toBe(
@@ -200,8 +192,10 @@ it('keeps injected SDK environment out of trusted bootstrap, quotes argv and fre
   expect(result.stdout).toBe(handle.stdout);
   handle.emit('exit', 0, null);
   expect(kill).toHaveBeenCalledWith(-99999, 'SIGKILL');
+  const launchDirectory = dirname(payload.env!.GIT_TEMPLATE_DIR!);
   handle.emit('close', 0, null);
-  expect(existsSync(policy)).toBe(false);
+  expect(existsSync(launchDirectory)).toBe(false);
+  expect(existsSync(payload.env!.TMPDIR!)).toBe(false);
 });
 it('allows the selected Messages endpoint inside the existing SDK sandbox', () => {
   vi.stubEnv('ANTHROPIC_BASE_URL', 'https://ambient.example');
@@ -216,9 +210,7 @@ it('allows the selected Messages endpoint inside the existing SDK sandbox', () =
       env: { ANTHROPIC_BASE_URL: 'https://selected.example/anthropic' },
       signal: new AbortController().signal,
     });
-    const payload = JSON.parse(
-      readFileSync(mocked.spawn.mock.calls[0][1].at(-1), 'utf8'),
-    ) as SandboxWorkerPayload;
+    const payload = sdkLaunchPayload(handle);
     expect(payload.config.network.allowedDomains).toContain('selected.example');
     expect(payload.config.network.allowedDomains).not.toContain('ambient.example');
     expect(() => credentialSdkBoundary('darwin', [], 'https://127.0.0.1')).toThrow();
@@ -282,9 +274,7 @@ it('permits selected ADC reads while OS policy denies authority writes in arbitr
       env: { GOOGLE_APPLICATION_CREDENTIALS: adc },
       signal: new AbortController().signal,
     });
-    const payload = JSON.parse(
-      readFileSync(mocked.spawn.mock.calls[0][1].at(-1), 'utf8'),
-    ) as SandboxWorkerPayload;
+    const payload = sdkLaunchPayload(handle);
     expect(payload.config.filesystem.denyWrite).toContain(directory);
     expect(payload.config.filesystem.denyRead).not.toContain(directory);
     expect(payload.config.filesystem.denyRead).not.toContain(adc);
@@ -309,8 +299,8 @@ function launch(
     env,
     signal: new AbortController().signal,
   });
-  const [, args, options] = mocked.spawn.mock.calls.at(-1)!;
-  const policy = readFileSync(args.at(-1), 'utf8');
+  const [, , options] = mocked.spawn.mock.calls.at(-1)!;
+  const policy = sdkLaunchText(handle);
   handle.emit('close', 0, null);
   return { payload: JSON.parse(policy) as SandboxWorkerPayload, policy, bootstrap: options.env };
 }
@@ -388,5 +378,107 @@ it('adds no host GitHub access without opt-in, without a resolved login or for n
       expect(payload.env).not.toHaveProperty(name);
     expect(payload.config.network.allowMachLookup).toBeUndefined();
     expect(payload.config.network.allowedDomains).not.toContain('*.githubusercontent.com');
+  }
+});
+
+/** Owned temporary root, so these checks never read the live service's TMPDIR. */
+function isolatedTemporaryRoot() {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-sdk-isolation-')));
+  vi.stubEnv('TMPDIR', base);
+  return base;
+}
+function filesBelow(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name);
+    return entry.isDirectory() ? filesBelow(path) : entry.isFile() ? [path] : [];
+  });
+}
+/** SRT's default-read semantics: a deny (literal subtree or trailing glob)
+ * applies unless an allowRead subtree re-admits the path. */
+function readableUnder(payload: SandboxWorkerPayload, path: string) {
+  const within = (root: string) => path === root || path.startsWith(root + '/');
+  const { denyRead, allowRead = [] } = payload.config.filesystem;
+  const denied = denyRead.some((rule) =>
+    rule.endsWith('*') ? path.startsWith(rule.slice(0, -1)) : within(rule),
+  );
+  return !denied || allowRead.some(within);
+}
+
+it('delivers the launch environment on an inherited descriptor and never writes it to disk', () => {
+  const base = isolatedTemporaryRoot();
+  vi.spyOn(process, 'kill').mockReturnValue(true);
+  const handle = child();
+  mocked.spawn.mockReturnValue(handle);
+  try {
+    credentialSdkBoundary('darwin')!.spawnClaudeCodeProcess({
+      command: '/usr/bin/true',
+      args: [],
+      env: { ANTHROPIC_API_KEY: 'synthetic-launch-canary-7d1f' },
+      signal: new AbortController().signal,
+    });
+    const [, args, options] = mocked.spawn.mock.calls.at(-1)!;
+    expect(args.at(-1)).toBe(SDK_LAUNCH_PAYLOAD_DESCRIPTOR);
+    expect(options.stdio).toEqual(['pipe', 'pipe', 'pipe', 'pipe']);
+    expect(Object.values(options.env)).not.toContain('synthetic-launch-canary-7d1f');
+    expect(sdkLaunchPayload(handle).env?.ANTHROPIC_API_KEY).toBe('synthetic-launch-canary-7d1f');
+    const written = filesBelow(base);
+    expect(written.length).toBeGreaterThan(0);
+    for (const file of written)
+      expect(readFileSync(file, 'utf8')).not.toContain('synthetic-launch-canary-7d1f');
+  } finally {
+    handle.emit('close', 0, null);
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+it("denies every other session's launch and scratch directories and re-admits only its own scratch", () => {
+  const base = isolatedTemporaryRoot();
+  vi.spyOn(process, 'kill').mockReturnValue(true);
+  const [first, second] = [child(), child()];
+  try {
+    const payloads = [first, second].map((handle) => {
+      mocked.spawn.mockReturnValue(handle);
+      credentialSdkBoundary('darwin')!.spawnClaudeCodeProcess({
+        command: '/usr/bin/true',
+        args: [],
+        env: {},
+        signal: new AbortController().signal,
+      });
+      return sdkLaunchPayload(handle);
+    });
+    // Directories left directly in TMPDIR by earlier releases or a crash.
+    const legacy = ['mitzo-sdk-sandbox-old', 'mitzo-sdk-scratch-old'].map((name) =>
+      join(base, name),
+    );
+    const sessions = join(base, 'mitzo-sdk-sessions');
+    expect(statSync(sessions).mode & 0o777).toBe(0o700);
+    const [a, b] = payloads.map((payload) => ({
+      payload,
+      launch: dirname(payload.env!.GIT_TEMPLATE_DIR!),
+      scratch: payload.env!.TMPDIR!,
+    }));
+    for (const own of [a, b]) {
+      const other = own === a ? b : a;
+      expect(readableUnder(own.payload, own.scratch)).toBe(true);
+      expect(readableUnder(own.payload, join(own.launch, 'tsconfig.json'))).toBe(false);
+      for (const path of [
+        sessions,
+        other.launch,
+        join(other.launch, 'tsconfig.json'),
+        other.scratch,
+        join(other.scratch, 'canary.txt'),
+        join(sessions, 'scratch-started-after-this-launch'),
+        ...legacy,
+        ...legacy.map((path) => join(path, 'policy.json')),
+      ])
+        expect({ path, readable: readableUnder(own.payload, path) }).toEqual({
+          path,
+          readable: false,
+        });
+    }
+  } finally {
+    first.emit('close', 0, null);
+    second.emit('close', 0, null);
+    rmSync(base, { recursive: true, force: true });
   }
 });

@@ -1,7 +1,16 @@
 import './fixtures/offline-user-home.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, realpath, rm, writeFile, readFile } from 'node:fs/promises';
+import {
+  access,
+  mkdtemp,
+  mkdir,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+  readFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { credentialSdkBoundary } from '../credential-sdk-boundary.js';
@@ -139,3 +148,147 @@ it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
   },
   30000,
 );
+
+it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
+  "allows native development in its own scratch and denies other sessions' launch and scratch directories",
+  async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'sdk-session-isolation-')));
+    roots.push(root);
+    // Session directories are created below this owned root, never the runner's TMPDIR.
+    vi.stubEnv('TMPDIR', root);
+    vi.stubEnv('MITZO_SECRET_RELAY_ENABLED', '0');
+    const sessions = join(root, 'mitzo-sdk-sessions');
+    // A directory as earlier releases left directly in TMPDIR.
+    const legacy = join(root, 'mitzo-sdk-scratch-legacy');
+    await mkdir(legacy);
+    await writeFile(join(legacy, 'policy.json'), 'synthetic legacy launch file');
+    const denied = ['EPERM', 'EACCES'];
+    for (const keychain of ['0', '1']) {
+      vi.stubEnv('MITZO_KEYCHAIN_CONNECTIONS_ENABLED', keychain);
+      const base = join(root, `keychain-${keychain}`);
+      const [workspaceA, workspaceB, account] = ['a', 'b', 'account'].map((name) =>
+        join(base, name),
+      );
+      for (const path of [workspaceA, workspaceB, account]) await mkdir(path, { recursive: true });
+      const locked = join(base, 'locked');
+      await writeFile(locked, 'protected');
+      const fileCanary = `synthetic-scratch-canary-${keychain}`;
+      const environmentCanary = `synthetic-environment-canary-${keychain}`;
+      const runner = createProtectedSdkCommandRunner(credentialSdkBoundary('darwin', [locked])!);
+      const env = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', CLAUDE_CONFIG_DIR: account };
+      const holder = runner(
+        process.execPath,
+        [
+          '-e',
+          `
+          const fs = require('node:fs'), path = require('node:path');
+          fs.writeFileSync(path.join(process.env.TMPDIR, 'canary.txt'), ${JSON.stringify(fileCanary)}, { mode: 0o600 });
+          fs.writeFileSync('scratch-path', process.env.TMPDIR);
+          fs.writeFileSync('launch-path', path.dirname(process.env.GIT_TEMPLATE_DIR));
+          const until = Date.now() + 20000, pause = new Int32Array(new SharedArrayBuffer(4));
+          while (!fs.existsSync('release')) {
+            if (Date.now() > until) process.exit(70);
+            Atomics.wait(pause, 0, 0, 50);
+          }
+          process.stdout.write('holder-ok');
+        `,
+        ],
+        {
+          cwd: workspaceA,
+          env: { ...env, SYNTHETIC_SESSION_SECRET: environmentCanary },
+          signal: new AbortController().signal,
+          timeout: 25000,
+        },
+      );
+      try {
+        const marker = join(workspaceA, 'launch-path');
+        for (let wait = 0; wait < 400 && !(await exists(marker)); wait++)
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        const scratchA = await readFile(join(workspaceA, 'scratch-path'), 'utf8');
+        const launchA = await readFile(marker, 'utf8');
+        // Controls outside any sandbox: the canary is live at the reported path,
+        // and the running session's environment is on no file in the temporary root.
+        const control = (await readFile(join(scratchA, 'canary.txt'), 'utf8')) === fileCanary;
+        const environmentFilesOnDisk: string[] = [];
+        for (const file of await filesBelow(root))
+          if ((await readFile(file, 'utf8')).includes(environmentCanary))
+            environmentFilesOnDisk.push(file);
+        const result = await runner(
+          process.execPath,
+          [
+            '-e',
+            `
+            const fs = require('node:fs'), path = require('node:path');
+            const outcome = (operation) => { try { operation(); return 'allowed'; } catch (error) { return error.code ?? String(error); } };
+            const other = ${JSON.stringify({ sessions, scratchA, launchA, legacy })};
+            process.stdout.write(JSON.stringify({
+              listSessions: outcome(() => fs.readdirSync(other.sessions)),
+              listOtherScratch: outcome(() => fs.readdirSync(other.scratchA)),
+              readOtherScratch: outcome(() => fs.readFileSync(path.join(other.scratchA, 'canary.txt'))),
+              listOtherLaunch: outcome(() => fs.readdirSync(other.launchA)),
+              readOtherLaunch: outcome(() => fs.readFileSync(path.join(other.launchA, 'tsconfig.json'))),
+              listLegacy: outcome(() => fs.readdirSync(other.legacy)),
+              readLegacy: outcome(() => fs.readFileSync(path.join(other.legacy, 'policy.json'))),
+              ownScratch: outcome(() => {
+                const directory = fs.mkdtempSync(path.join(process.env.TMPDIR, 'own-'));
+                const file = path.join(directory, 'file');
+                fs.writeFileSync(file, 'own');
+                if (fs.readFileSync(file, 'utf8') !== 'own') throw Error('own scratch unreadable');
+                fs.renameSync(file, file + '-moved');
+                fs.unlinkSync(file + '-moved');
+                fs.rmdirSync(directory);
+                fs.readdirSync(process.env.TMPDIR);
+              }),
+            }));
+          `,
+          ],
+          { cwd: workspaceB, env, signal: new AbortController().signal, timeout: 20000 },
+        ).catch((cause: unknown) => {
+          const stderr =
+            cause && typeof cause === 'object' && 'stderr' in cause ? String(cause.stderr) : '';
+          throw new Error(`Session isolation probe failed: ${stderr}`, { cause });
+        });
+        const outcomes = Object.fromEntries(
+          Object.entries(JSON.parse(result.stdout) as Record<string, string>).map(
+            ([operation, outcome]) => [operation, denied.includes(outcome) ? 'denied' : outcome],
+          ),
+        );
+        // One comparison, so a failing run reports every observed outcome.
+        expect({ keychain, control, environmentFilesOnDisk, ...outcomes }).toEqual({
+          keychain,
+          control: true,
+          environmentFilesOnDisk: [],
+          listSessions: 'denied',
+          listOtherScratch: 'denied',
+          readOtherScratch: 'denied',
+          listOtherLaunch: 'denied',
+          readOtherLaunch: 'denied',
+          listLegacy: 'denied',
+          readLegacy: 'denied',
+          ownScratch: 'allowed',
+        });
+      } finally {
+        await writeFile(join(workspaceA, 'release'), '');
+      }
+      await expect(holder).resolves.toMatchObject({ stdout: 'holder-ok' });
+    }
+  },
+  90000,
+);
+
+async function exists(path: string) {
+  return access(path).then(
+    () => true,
+    () => false,
+  );
+}
+async function filesBelow(directory: string): Promise<string[]> {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const nested = await Promise.all(
+    entries.map((entry) => {
+      const path = join(directory, entry.name);
+      return entry.isDirectory() ? filesBelow(path) : Promise.resolve(entry.isFile() ? [path] : []);
+    }),
+  );
+  return nested.flat();
+}
