@@ -145,9 +145,15 @@ export class SseConnection implements ChatConnection {
   private boundOnPageShow: ((e: PageTransitionEvent) => void) | null = null;
   private boundOnPageHide: (() => void) | null = null;
   private config: Required<
-    Omit<SseConnectionConfig, 'outboxStorage' | 'requireDurableBriefings' | 'sessionInterest'>
+    Omit<
+      SseConnectionConfig,
+      'outboxStorage' | 'requireDurableBriefings' | 'sessionInterest' | 'onTransportReset'
+    >
   > &
-    Pick<SseConnectionConfig, 'outboxStorage' | 'requireDurableBriefings' | 'sessionInterest'>;
+    Pick<
+      SseConnectionConfig,
+      'outboxStorage' | 'requireDurableBriefings' | 'sessionInterest' | 'onTransportReset'
+    >;
 
   constructor(config: SseConnectionConfig) {
     this.config = {
