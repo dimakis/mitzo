@@ -152,9 +152,11 @@ it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
 it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
   "allows native development in its own scratch and denies other sessions' launch and scratch directories",
   async () => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), 'sdk-session-isolation-')));
+    // Session directories are created below this owned root, never the runner's
+    // TMPDIR. The worker also places SRT's proxy socket in this TMPDIR, and macOS
+    // limits socket paths to 104 bytes, so keep the root short.
+    const root = await realpath(await mkdtemp('/tmp/sdk-iso-'));
     roots.push(root);
-    // Session directories are created below this owned root, never the runner's TMPDIR.
     vi.stubEnv('TMPDIR', root);
     vi.stubEnv('MITZO_SECRET_RELAY_ENABLED', '0');
     const sessions = join(root, 'mitzo-sdk-sessions');
@@ -199,11 +201,26 @@ it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
           signal: new AbortController().signal,
           timeout: 25000,
         },
+      ).catch((cause: unknown) => {
+        const stderr =
+          cause && typeof cause === 'object' && 'stderr' in cause ? String(cause.stderr) : '';
+        throw new Error(`Session isolation holder failed: ${stderr}`, { cause });
+      });
+      // Observed here and awaited below, so an early holder failure is reported
+      // with its own cause rather than as a missing marker or unhandled rejection.
+      let holderSettled = false;
+      void holder.then(
+        () => (holderSettled = true),
+        () => (holderSettled = true),
       );
       try {
         const marker = join(workspaceA, 'launch-path');
-        for (let wait = 0; wait < 400 && !(await exists(marker)); wait++)
+        for (let wait = 0; wait < 400 && !holderSettled && !(await exists(marker)); wait++)
           await new Promise((resolve) => setTimeout(resolve, 50));
+        if (!(await exists(marker))) {
+          await holder;
+          throw new Error('Session isolation holder exited before reporting its directories');
+        }
         const scratchA = await readFile(join(workspaceA, 'scratch-path'), 'utf8');
         const launchA = await readFile(marker, 'utf8');
         // Controls outside any sandbox: the canary is live at the reported path,
