@@ -6298,11 +6298,11 @@ export async function interruptChat(
         clientMsgId,
         model,
         reasoningEffort,
-        ...((sourceSnapshots?.length ? [undefined, undefined, sourceSnapshots] : []) as [
-          undefined?,
-          undefined?,
-          SourceSnapshot[]?,
-        ]),
+        ...((replyToMessageId
+          ? [undefined, undefined, sourceSnapshots, undefined, replyToMessageId]
+          : sourceSnapshots?.length
+            ? [undefined, undefined, sourceSnapshots]
+            : []) as [undefined?, undefined?, SourceSnapshot[]?, undefined?, string?]),
       );
     }
     if (responses) {
@@ -6315,7 +6315,11 @@ export async function interruptChat(
           clientMsgId,
           model,
           reasoningEffort,
-          ...(sourceSnapshots?.length ? ([sourceSnapshots] as const) : ([] as const)),
+          ...((replyToMessageId
+            ? [sourceSnapshots, replyToMessageId]
+            : sourceSnapshots?.length
+              ? [sourceSnapshots]
+              : []) as [SourceSnapshot[]?, string?]),
         )
       )
         return true;
@@ -6328,11 +6332,11 @@ export async function interruptChat(
         clientMsgId,
         model,
         reasoningEffort,
-        ...((sourceSnapshots?.length ? [undefined, undefined, sourceSnapshots] : []) as [
-          undefined?,
-          undefined?,
-          SourceSnapshot[]?,
-        ]),
+        ...((replyToMessageId
+          ? [undefined, undefined, sourceSnapshots, undefined, replyToMessageId]
+          : sourceSnapshots?.length
+            ? [undefined, undefined, sourceSnapshots]
+            : []) as [undefined?, undefined?, SourceSnapshot[]?, undefined?, string?]),
       );
     }
     if (model) {
