@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import type { MitzoNotification, NeedsYouItem } from '@mitzo/protocol';
 import { CosSeatCard } from '../CosSeatCard';
+import { DiskFloorProvider } from '../DiskFloorProvider';
 import { interactiveRespondRequest } from '@mitzo/protocol';
 import {
   approvalFixture,
@@ -19,6 +20,7 @@ const api = vi.hoisted(() => ({
   inbox: [] as Reply[],
   respond: [] as Reply[],
   resume: [] as Reply[],
+  disk: [] as Reply[],
   calls: [] as { url: string; init?: RequestInit }[],
 }));
 function reply(queue: Reply[]) {
@@ -43,6 +45,7 @@ vi.mock('../../lib/api-fetch', () => ({
     if (url.startsWith('/api/notifications?filter=needs')) return reply(api.inbox);
     if (url.endsWith('/respond')) return reply(api.respond);
     if (url === '/api/session-timers/resume-blocked') return reply(api.resume);
+    if (url === '/api/disk/floor') return reply(api.disk);
     return Promise.reject(new Error(`unexpected ${url}`));
   },
 }));
@@ -79,10 +82,20 @@ const seatView = (items: NeedsYouItem[], count = items.length) => ({
   },
 });
 
+const GiB = 1024 ** 3;
+const diskBelow = {
+  freeBytes: 19.1 * GiB,
+  totalBytes: 926 * GiB,
+  floorBytes: 20 * GiB,
+  belowFloor: true,
+};
+
 async function show() {
   render(
     <MemoryRouter>
-      <CosSeatCard sessions={sessions} />
+      <DiskFloorProvider>
+        <CosSeatCard sessions={sessions} />
+      </DiskFloorProvider>
     </MemoryRouter>,
   );
   await act(async () => {});
@@ -94,6 +107,7 @@ beforeEach(() => {
   api.seatNeeds = [seatView([seatItemFixture(Date.now())])];
   api.inbox = [inboxFeed([approvalFixture(Date.now())])];
   api.respond = [{ status: 200, body: { ok: true } }];
+  api.disk = [{ status: 200, body: { floor: { ...diskBelow, belowFloor: false } } }];
   api.calls = [];
 });
 afterEach(() => {
@@ -375,5 +389,62 @@ describe('CosSeatCard Needs you', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show 2 more' }));
     expect(screen.getAllByRole('listitem')).toHaveLength(7);
     expect(screen.getByText(/Showing 7 of 130/)).toBeTruthy();
+  });
+});
+
+describe('CosSeatCard Needs you: not enough disk', () => {
+  const diskTitle = 'Not enough disk: 19.1 GB free, need 20 GB';
+
+  it('leads with the seat view’s disk item and links to what can be reclaimed', async () => {
+    const disk: NeedsYouItem = {
+      id: 'disk:below-floor',
+      kind: 'disk',
+      title: diskTitle,
+      detail: 'Mitzo refuses new chats, workspaces and sub-agents until free space is back.',
+      relation: 'unlinked',
+      chat: null,
+      createdAt: Date.now(),
+      ageMs: 0,
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      inboxHref: null,
+      disk: { freeBytes: diskBelow.freeBytes, floorBytes: diskBelow.floorBytes, href: '/disk' },
+    };
+    api.seatNeeds = [seatView([seatItemFixture(Date.now()), disk])];
+    // The live reading also says below: still one row, from the seat view.
+    api.disk = [{ status: 200, body: { floor: diskBelow } }];
+    await show();
+    const rows = screen.getAllByRole('listitem');
+    expect(rows[0]!.textContent).toContain(diskTitle);
+    expect(screen.getAllByText(diskTitle)).toHaveLength(1);
+    expect(
+      within(rows[0]!).getByRole('link', { name: 'See what can be reclaimed: Mitzo' }),
+    ).toHaveProperty('pathname', '/disk');
+  });
+
+  it('adds the disk row from the live reading when Needs you falls back to Inbox', async () => {
+    api.seats = [{ status: 404 }];
+    api.disk = [{ status: 200, body: { floor: diskBelow } }];
+    await show();
+    const rows = screen.getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain(diskTitle);
+    expect(rows[1]!.textContent).toContain('Allow Bash?');
+    expect(api.calls.some((call) => call.url === '/api/disk/floor')).toBe(true);
+  });
+
+  it('shows no disk row above the floor or when the reading fails', async () => {
+    api.seats = [{ status: 404 }];
+    for (const reply of [
+      { status: 200, body: { floor: { ...diskBelow, belowFloor: false } } },
+      { status: 503, body: { error: 'unavailable' } },
+    ] as Reply[]) {
+      api.disk = [reply];
+      await show();
+      expect(screen.queryByText(diskTitle)).toBeNull();
+      expect(screen.getByRole('button', { name: 'Show Needs you: 1' })).toBeTruthy();
+      cleanup();
+    }
   });
 });

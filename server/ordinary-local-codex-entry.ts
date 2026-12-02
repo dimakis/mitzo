@@ -1,4 +1,8 @@
-import { findSessionRuntimeError, SessionRuntimeError } from './session-runtime-error.js';
+import {
+  findReportableRuntimeFailure,
+  findSessionRuntimeError,
+  SessionRuntimeError,
+} from './session-runtime-error.js';
 import { codexRuntimeErrorTelemetry } from './codex-runtime-diagnostics.js';
 import {
   annotateAuthorityFailure,
@@ -1108,14 +1112,17 @@ function createOwnedCodexEntryRouter(
       let detached = false;
       const describeFailure = (error: unknown) => {
         const preparationFailure = annotateAuthorityFailure(error, preparationCheck);
+        // A free-space floor refusal is reported by name: it is the actionable cause.
         const retainedFailure =
-          findSessionRuntimeError(preparationFailure) ??
+          findReportableRuntimeFailure(preparationFailure) ??
           new SessionRuntimeError('runtime_unavailable', { cause: preparationFailure });
         const span = trace.getActiveSpan();
         if (span)
           recordRuntimeFailure(
             span,
-            findSessionRuntimeError(preparationFailure) ? preparationFailure : retainedFailure,
+            findSessionRuntimeError(preparationFailure) === retainedFailure
+              ? preparationFailure
+              : retainedFailure,
           );
         let state: string | undefined;
         let receiptObservationUnavailable = false;

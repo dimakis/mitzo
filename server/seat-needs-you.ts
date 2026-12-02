@@ -1,12 +1,40 @@
-import type {
-  InboxQuery,
-  MitzoNotification,
-  NeedsYouItem,
-  NeedsYouScope,
-  NeedsYouView,
-  SessionTimer,
+import {
+  DISK_FLOOR_DETAIL,
+  DISK_FLOOR_ITEM_ID,
+  DISK_PAGE_PATH,
+  diskFloorTitle,
+  type DiskFloorReading,
+  type InboxQuery,
+  type MitzoNotification,
+  type NeedsYouItem,
+  type NeedsYouScope,
+  type NeedsYouView,
+  type SessionTimer,
 } from '@mitzo/protocol';
 import type { SeatStore } from './seat-store.js';
+
+/** One "Not enough disk" item while free space is below the floor. It is not
+ * tied to a chat: every new chat, workspace and sub-agent is refused. */
+function diskItem(reading: DiskFloorReading | undefined, now: number): NeedsYouItem[] {
+  if (!reading?.belowFloor) return [];
+  return [
+    {
+      id: DISK_FLOOR_ITEM_ID,
+      kind: 'disk',
+      title: diskFloorTitle(reading),
+      detail: DISK_FLOOR_DETAIL,
+      relation: 'unlinked',
+      chat: null,
+      createdAt: now,
+      ageMs: 0,
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      inboxHref: null,
+      disk: { freeBytes: reading.freeBytes, floorBytes: reading.floorBytes, href: DISK_PAGE_PATH },
+    },
+  ];
+}
 
 /** The Inbox surface this view reads. It never writes or copies Inbox rows. */
 export interface NeedsYouInboxSource {
@@ -118,6 +146,8 @@ export function needsYouView(input: {
   sessionTitle: (sessionId: string) => string | undefined;
   /** Blocked timers the operator may resume (none, or unavailable, is fine). */
   blockedTimers?: () => SessionTimer[];
+  /** Free space against the floor now; an unreadable volume adds no item. */
+  diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
   now?: number;
 }): NeedsYouView {
@@ -203,12 +233,14 @@ export function needsYouView(input: {
         a.createdAt - b.createdAt ||
         a.id.localeCompare(b.id),
     );
+  // A blocker for every new chat (the seat's own included), so it leads in both scopes.
+  const all = [...diskItem(input.diskFloor?.(), now), ...items];
   return {
     ledger: 'needs_you',
     seat: input.seatId,
     scope,
     generatedAt: now,
-    count: items.length,
-    items,
+    count: all.length,
+    items: all,
   };
 }

@@ -1781,6 +1781,7 @@ checkPort(PORT).then(async (inUse) => {
       retention: retention.report,
       retentionPreview: retention.preview,
       releaseJournal: join(releaseRoot, '.release-retention.jsonl'),
+      spacePath: BASE_REPO || process.cwd(),
     });
 
     const UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 1000;

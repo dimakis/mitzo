@@ -243,13 +243,48 @@ let statusProviders: {
   retentionPreview?: () => unknown;
   /** Journal written by scripts/prune-releases.mjs in the release root. */
   releaseJournal?: string;
+  /** The volume the floor guards (the gauge path), read live for `floor`. */
+  spacePath?: string;
 } = {};
 /** The server registers its gauge and retention sweep here for /api/disk. */
 export function setDiskStatusProviders(next: typeof statusProviders): void {
   statusProviders = next;
 }
+
+export interface DiskFloorStatus {
+  freeBytes: number;
+  totalBytes: number;
+  floorBytes: number;
+  /** New workspaces and sub-agents are refused while this is true. */
+  belowFloor: boolean;
+  checkedAt: string;
+}
+/** Free space against the floor right now, the same check allocation uses.
+ * Undefined when the server registered no volume or it cannot be read (the
+ * gauge reports statfs failures; allocation is then admitted, see above). */
+export function currentDiskFloor(
+  deps: { space?: SpaceReader; env?: Env; path?: string } = {},
+): DiskFloorStatus | undefined {
+  const path = deps.path ?? statusProviders.spacePath;
+  if (!path) return undefined;
+  let space: DiskSpace;
+  try {
+    space = (deps.space ?? readDiskSpace)(path);
+  } catch {
+    return undefined;
+  }
+  const floorBytes = diskFloorBytes(space.totalBytes, deps.env);
+  return {
+    ...space,
+    floorBytes,
+    belowFloor: space.freeBytes < floorBytes,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 export async function diskStatus() {
   return {
+    floor: currentDiskFloor() ?? null,
     usage: statusProviders.usage?.() ?? null,
     retention: statusProviders.retention?.() ?? null,
     retentionPreview: statusProviders.retentionPreview?.() ?? null,

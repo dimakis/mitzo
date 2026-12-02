@@ -337,7 +337,7 @@ import { createCodexSubagentRouter } from './codex-subagent-routes.js';
 import { subagentScope, subagentSnapshot } from './codex-subagent-store.js';
 import { createCallbackIncidentRepairRouter } from './callback-incident-repair.js';
 import { assertRepositoryTaskRetirement } from './repository-task-retirement.js';
-import { diskStatus } from './disk-guard.js';
+import { currentDiskFloor, diskStatus } from './disk-guard.js';
 import {
   createCodexPathProtection,
   codexPrivateDirectory,
@@ -3540,6 +3540,11 @@ mountObservedRouter(
 app.get('/api/disk', async (_req, res) => {
   res.json(await diskStatus());
 });
+/** Free space against the floor now: the cheap read chats poll for the
+ * "Not enough disk" state. `floor` is null when the volume cannot be read. */
+app.get('/api/disk/floor', (_req, res) => {
+  res.json({ floor: currentDiskFloor() ?? null });
+});
 
 app.get('/api/config', (_req, res) => {
   const config = getRepoConfig();
@@ -5911,6 +5916,7 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
         return [];
       }
     },
+    diskFloor: () => currentDiskFloor(),
     scope,
   });
 const seatSnapshotSink: SeatSnapshotSink = (input) => {
