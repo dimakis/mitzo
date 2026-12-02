@@ -170,6 +170,27 @@ describe('describePrMonitor', () => {
     expect(status.needsYou).toBe(true);
   });
 
+  it('a stopped Watch with stale failing CI is not watched, urgent or needing you', () => {
+    const stopped = describePrMonitor(
+      prProjectionFixture({
+        now,
+        ci: 'failed',
+        watch: 'revoked',
+        id: 'a1b2c3d4-0000-4000-8000-000000000003',
+      }),
+      now,
+    );
+    expect(stopped.attention).toBe('stopped');
+    expect(stopped.needsYou).toBe(false);
+    const watching = describePrMonitor(
+      prProjectionFixture({ now, ci: 'pending', id: 'a1b2c3d4-0000-4000-8000-000000000004' }),
+      now,
+    );
+    const summary = summarizePrMonitors([stopped, watching]);
+    expect(summary).toMatchObject({ watched: 1, needsYou: 0, urgency: 'in_progress' });
+    expect(summary.sorted.map((s) => s.attention)).toEqual(['in_progress', 'stopped']);
+  });
+
   it('orders by urgency and counts only PRs that need you', () => {
     const summary = summarizePrMonitors([
       describePrMonitor(

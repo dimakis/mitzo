@@ -150,7 +150,8 @@ export const PrMonitorRegistrationReceiptSchema = z.object({
 /** Display freshness. "Current" requires a recent complete successful refresh. */
 export const PR_MONITOR_STALE_AFTER_MS = 10 * 60_000;
 
-export type PrAttention = 'failing' | 'needs_you' | 'in_progress' | 'ready' | 'quiet' | 'done';
+export type PrAttention =
+  'failing' | 'needs_you' | 'in_progress' | 'ready' | 'quiet' | 'stopped' | 'done';
 export type PrFreshness = {
   state: 'current' | 'stale' | 'error' | 'dependency' | 'pending';
   label: string;
@@ -417,8 +418,11 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
       }
     : null;
 
+  // A Watch the user stopped (or never started) is not monitored: its retained
+  // evidence must not count as watched, drive urgency or ask for attention.
+  const stopped = !closed && (watch.state === 'revoked' || watch.state === 'off');
   let needsYouReason: string | null = null;
-  if (!closed) {
+  if (!closed && !stopped) {
     if (freshness.state === 'dependency') needsYouReason = freshness.detail;
     else if (watch.state === 'expired') needsYouReason = watch.detail;
     else if (delivery?.alert) needsYouReason = delivery.label;
@@ -428,15 +432,17 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   }
   const attention: PrAttention = closed
     ? 'done'
-    : ci === 'failed' || freshness.state === 'dependency' || freshness.state === 'error'
-      ? 'failing'
-      : needsYouReason
-        ? 'needs_you'
-        : ready
-          ? 'ready'
-          : ci === 'pending' || review === 'pending' || review === 'actionable' || view.outbox
-            ? 'in_progress'
-            : 'quiet';
+    : stopped
+      ? 'stopped'
+      : ci === 'failed' || freshness.state === 'dependency' || freshness.state === 'error'
+        ? 'failing'
+        : needsYouReason
+          ? 'needs_you'
+          : ready
+            ? 'ready'
+            : ci === 'pending' || review === 'pending' || review === 'actionable' || view.outbox
+              ? 'in_progress'
+              : 'quiet';
 
   return {
     key: prMonitorKey(view),
@@ -478,14 +484,17 @@ const attentionRank: Record<PrAttention, number> = {
   in_progress: 2,
   ready: 3,
   quiet: 4,
-  done: 5,
+  stopped: 5,
+  done: 6,
 };
 /** Most urgent first, used by the header badge and every list. */
 export function summarizePrMonitors(statuses: PrMonitorStatus[]) {
   const sorted = [...statuses].sort(
     (a, b) => attentionRank[a.attention] - attentionRank[b.attention] || a.key.localeCompare(b.key),
   );
-  const active = sorted.filter((s) => s.attention !== 'done');
+  // Only monitored PRs count: closed and stopped rows stay listed but are
+  // excluded from the header's watched count, urgency and needs-you count.
+  const active = sorted.filter((s) => s.attention !== 'done' && s.attention !== 'stopped');
   return {
     sorted,
     watched: active.length,

@@ -12,6 +12,7 @@ const groups: { title: string; match(s: PrMonitorStatus): boolean }[] = [
   { title: 'Needs you', match: (s) => s.needsYou || s.attention === 'failing' },
   { title: 'In progress', match: (s) => s.attention === 'in_progress' || s.attention === 'quiet' },
   { title: 'Ready', match: (s) => s.attention === 'ready' },
+  { title: 'Not watching', match: (s) => s.attention === 'stopped' },
   { title: 'Closed and merged', match: (s) => s.attention === 'done' },
 ];
 

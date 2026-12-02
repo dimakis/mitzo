@@ -456,10 +456,10 @@ export function createPrMonitorController(options: Options) {
           .filter((r) => visible(r.conversationId))
           .map((r) => ({
             conversationId: r.conversationId,
-            projection: options.eventStore.prMonitor.projection(
-              'ordinary:user',
-              r.conversationId,
-              r.id,
+            // Same view as list(): include wake receipts so All pull requests
+            // and the per-chat section agree on delivery and needs-you state.
+            projection: withDelivery(
+              options.eventStore.prMonitor.projection('ordinary:user', r.conversationId, r.id),
             ),
           })),
       };

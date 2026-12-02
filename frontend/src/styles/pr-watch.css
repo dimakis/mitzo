@@ -70,6 +70,8 @@
 }
 .pr-watch-chip[data-attention='quiet'],
 .pr-watch-dot[data-attention='quiet'],
+.pr-watch-chip[data-attention='stopped'],
+.pr-watch-dot[data-attention='stopped'],
 .pr-watch-chip[data-attention='done'],
 .pr-watch-dot[data-attention='done'] {
   color: var(--color-muted);

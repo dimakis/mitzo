@@ -9,7 +9,7 @@ import { usePrWatchRefresh } from '../lib/pr-watch-store';
 export function PullRequestsSection() {
   usePrWatchRefresh({ overview: true });
   const { overview, titles, sorted, needsYou } = usePrOverviewStatuses();
-  const active = sorted.filter((s) => s.attention !== 'done');
+  const active = sorted.filter((s) => s.attention !== 'done' && s.attention !== 'stopped');
   return (
     <CollapsibleSection
       title="Pull requests"

@@ -30,6 +30,7 @@ const attentionLabel: Record<PrMonitorStatus['attention'], string> = {
   in_progress: 'In progress',
   ready: 'Ready',
   quiet: 'Watching',
+  stopped: 'Not watching',
   done: 'Closed',
 };
 
