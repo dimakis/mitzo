@@ -19,4 +19,11 @@ runs:
       shell: bash
       env:
         CI_PLAYWRIGHT_BROWSERS: ${{ inputs.browsers }}
-      run: npx playwright install $CI_PLAYWRIGHT_BROWSERS
+      # Name Playwright's default macOS cache explicitly. Vitest replaces HOME
+      # with a per-run directory, so a HOME-derived default never reaches tests.
+      run: |
+        if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+          export PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
+        fi
+        npx playwright install $CI_PLAYWRIGHT_BROWSERS
