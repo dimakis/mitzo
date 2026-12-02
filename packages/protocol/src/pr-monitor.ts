@@ -234,6 +234,8 @@ export type PrMonitorDeliveryReceipt = z.infer<typeof PrMonitorDeliveryReceiptSc
 export type PrMonitorProjection = Omit<PrMonitorObservation, 'counters'> & {
   version: 1;
   hiddenEvents: number;
+  /** revokedAt of the current Watch authority (null when unrevoked or absent). */
+  watchRevokedAt?: number | null;
   /** Optional until every server exposes delivery: absent means unavailable. */
   delivery?: PrMonitorDeliveryReceipt | null;
   counters: PrMonitorObservation['counters'] & { wakes?: number };

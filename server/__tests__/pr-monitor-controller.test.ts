@@ -624,6 +624,11 @@ it('attaches the queue-owned wake receipt to list and registration projections, 
     counters: { wakes: 3, modelTurns: 0 },
   });
   expect(deliveryReceipt).toHaveBeenCalledWith(id);
+  // All pull requests reads the same view as the per-chat list.
+  expect(f.controller.overview(f.login, () => true).items[0]!.projection).toMatchObject({
+    delivery: receipt,
+    counters: { wakes: 3 },
+  });
   available = false;
   const absent = f.controller.list(f.login, 'chat')[0]!;
   expect(absent).not.toHaveProperty('delivery');

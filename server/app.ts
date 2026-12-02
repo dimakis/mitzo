@@ -30,6 +30,7 @@ import {
   isAuthenticatedOperatorSessionId,
 } from './auth.js';
 import { createApplicationPrMonitor } from './pr-monitor-application.js';
+import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
 import {
   executeTrustedGitHubReadResponse,
   installTrustedGitHubReadQuota,
@@ -4056,6 +4057,13 @@ mountObservedRouter(
   operatorAuthMiddleware,
   createSessionLearningRouter(eventStore),
 );
+const prMonitorVisibleSession = (id: string) => {
+  const meta = eventStore.getSession(id);
+  return Boolean(
+    meta && !meta.isHidden && meta.sessionType !== 'symposium' && !meta.symposiumConfig,
+  );
+};
+const prMonitorSessionTitle = (id: string) => eventStore.getSession(id)?.summary ?? undefined;
 mountObservedRouter(
   app,
   '/api/sessions/:id/access-grants',
@@ -4063,13 +4071,18 @@ mountObservedRouter(
   createSessionCapabilityRouter({
     grants: sessionCapabilityGrants,
     monitor: prMonitorController,
-    hasSession: (id) => {
-      const meta = eventStore.getSession(id);
-      return Boolean(
-        meta && !meta.isHidden && meta.sessionType !== 'symposium' && !meta.symposiumConfig,
-      );
-    },
-    title: (id) => eventStore.getSession(id)?.summary ?? undefined,
+    hasSession: prMonitorVisibleSession,
+    title: prMonitorSessionTitle,
+  }),
+);
+mountObservedRouter(
+  app,
+  '/api/pr-monitor',
+  operatorAuthMiddleware,
+  createPrMonitorOverviewRouter({
+    monitor: prMonitorController,
+    hasSession: prMonitorVisibleSession,
+    title: prMonitorSessionTitle,
   }),
 );
 mountObservedRouter(

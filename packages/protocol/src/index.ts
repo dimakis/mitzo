@@ -451,4 +451,5 @@ export * from './telos-work-team.js';
 export * from './session-control-support.js';
 export * from './message-retraction.js';
 export * from './pr-monitor.js';
+export * from './pr-monitor-view.js';
 export * from './seat.js';

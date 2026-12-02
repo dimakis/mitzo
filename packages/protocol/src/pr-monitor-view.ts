@@ -1,0 +1,504 @@
+import { z } from 'zod';
+import {
+  PrMonitorAuthoritySchema,
+  PrMonitorDeliveryReceiptSchema,
+  type PrMonitorDeliveryReceipt,
+  PrMonitorFindingSchema,
+  PrMonitorSnapshotSchema,
+  PrMonitorSubscriptionSchema,
+  type PrMonitorProjection,
+} from './pr-monitor.js';
+
+/**
+ * Client view of the passive PR Watch projection owned by the server monitor.
+ * The wire schemas validate every response before it is rendered; the pure
+ * derivations below are the single place that turns a projection into status,
+ * attention and control state for desktop and phone.
+ */
+const reference = z.string().trim().min(1).max(200);
+const count = z.number().int().nonnegative();
+const timestamp = z.number().int().nonnegative();
+const sha = z.string().regex(/^[a-f0-9]{40}$/);
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+
+export const PR_MONITOR_DIAGNOSTIC_CODES = [
+  'rate_limited',
+  'read_failed',
+  'authority_unavailable',
+  'connection_unavailable',
+  'conversation_unavailable',
+  'conversation_busy',
+  'connection_busy',
+  'head_changed',
+  'incomplete',
+  'retention_limit',
+  'quota_delayed',
+] as const;
+
+/** Wake delivery receipt, owned by the delivery slice (#1493). Optional on the
+ * projection, so a server without delivery renders "unavailable". */
+export const PrMonitorDeliveryViewSchema = PrMonitorDeliveryReceiptSchema;
+export type PrMonitorDeliveryView = PrMonitorDeliveryReceipt;
+
+export const PrMonitorProjectionWireSchema = z
+  .object({
+    version: z.literal(1),
+    hiddenEvents: count,
+    compactedEvents: count,
+    revocationPending: z
+      .strictObject({
+        requestId: reference,
+        expectedRevision: count.min(1),
+        expectedAuthorityRevision: count,
+      })
+      .nullable(),
+    baselinePending: z.boolean(),
+    failureCount: count,
+    subscription: PrMonitorSubscriptionSchema,
+    snapshot: PrMonitorSnapshotSchema.nullable(),
+    events: z
+      .array(
+        PrMonitorFindingSchema.extend({
+          version: z.literal(1),
+          id: reference,
+          subscriptionId: z.uuid(),
+          headSha: sha,
+          generation: count.min(1),
+          evidenceDigest: digest,
+          observedAt: timestamp,
+          disposition: z.enum(['status_only', 'actionable', 'recovered', 'superseded']),
+        }),
+      )
+      .max(50),
+    outbox: z
+      .strictObject({
+        eventIds: z.array(reference),
+        eligibilityRevision: count,
+        eligibilityDigest: digest,
+        headSha: sha,
+        generation: count.min(1),
+        availableAt: timestamp,
+        firstObservedAt: timestamp,
+        overflow: count,
+      })
+      .nullable(),
+    refreshState: z.enum(['current', 'partial', 'stale', 'quota_delayed', 'backoff', 'blocked']),
+    diagnostic: z
+      .strictObject({
+        code: z.enum(PR_MONITOR_DIAGNOSTIC_CODES),
+        stage: z.enum(['read', 'publish', 'reconcile']),
+        nextRefreshAt: timestamp.nullable(),
+      })
+      .nullable(),
+    counters: z.object({
+      observations: count,
+      distinctEvents: count,
+      modelTurns: z.literal(0),
+      wakes: count.optional(),
+    }),
+    delivery: PrMonitorDeliveryViewSchema.nullable().optional(),
+    watchRevokedAt: timestamp.nullable().optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.events.some((event) => event.subscriptionId !== value.subscription.id))
+      ctx.addIssue({ code: 'custom', message: 'Evidence belongs to another subscription' });
+  });
+/** The shared projection now carries delivery, wakes and watchRevokedAt. */
+export type PrMonitorProjectionView = PrMonitorProjection;
+
+export const PrMonitorInventorySchema = z.object({
+  executionAvailable: z.boolean(),
+  executionDigest: digest.nullable(),
+  subscriptions: z.array(PrMonitorProjectionWireSchema).max(100),
+});
+export type PrMonitorInventory = {
+  executionAvailable: boolean;
+  executionDigest: string | null;
+  subscriptions: PrMonitorProjectionView[];
+};
+
+/** Cross-chat read model for All pull requests. Titles are display-only. */
+export const PrMonitorOverviewSchema = z.object({
+  observedAt: timestamp,
+  truncated: z.boolean(),
+  items: z
+    .array(
+      z.object({
+        conversationId: reference,
+        conversationTitle: z.string().max(500).nullable(),
+        projection: PrMonitorProjectionWireSchema,
+      }),
+    )
+    .max(500),
+});
+export type PrMonitorOverview = {
+  observedAt: number;
+  truncated: boolean;
+  items: {
+    conversationId: string;
+    conversationTitle: string | null;
+    projection: PrMonitorProjectionView;
+  }[];
+};
+
+/** v008 registration starts Watch; older servers also return the reviewed scope. */
+export const PrMonitorRegistrationReceiptSchema = z.object({
+  projection: PrMonitorProjectionWireSchema,
+  reviewedScope: PrMonitorAuthoritySchema.shape.scope.optional(),
+});
+
+/** Display freshness. "Current" requires a recent complete successful refresh. */
+export const PR_MONITOR_STALE_AFTER_MS = 10 * 60_000;
+
+export type PrAttention =
+  'failing' | 'needs_you' | 'in_progress' | 'ready' | 'quiet' | 'stopped' | 'done';
+export type PrFreshness = {
+  state: 'current' | 'stale' | 'error' | 'dependency' | 'pending';
+  label: string;
+  detail: string | null;
+};
+export type PrAuthorityControl = {
+  state: 'off' | 'on' | 'paused' | 'expired' | 'revoked' | 'revoking' | 'unavailable';
+  label: string;
+  detail: string;
+  expiresAt: number | null;
+};
+export type PrMergeControl = {
+  state: 'unavailable' | 'armed' | 'disarmed';
+  label: string;
+  detail: string;
+};
+export type PrMonitorStatus = {
+  key: string;
+  reference: string;
+  url: string;
+  title: string;
+  headSha: string | null;
+  headShort: string | null;
+  lastSuccessfulRefreshAt: number | null;
+  lifecycle: PrMonitorProjection['subscription']['lifecycle'];
+  attention: PrAttention;
+  needsYou: boolean;
+  needsYouReason: string | null;
+  ci: { state: string; label: string };
+  review: { state: string; label: string };
+  merge: { state: string; label: string };
+  freshness: PrFreshness;
+  watch: PrAuthorityControl;
+  autoFix: PrAuthorityControl;
+  mergeWhenReady: PrMergeControl;
+  delivery: { state: string; label: string; alert: boolean } | null;
+};
+
+const ciLabels: Record<string, string> = {
+  none: 'No checks reported',
+  pending: 'Checks running',
+  passed: 'All checks passed',
+  failed: 'Checks failing',
+  partial: 'Checks partly reported',
+};
+const reviewLabels: Record<string, string> = {
+  none: 'No open review findings',
+  pending: 'Review pending',
+  actionable: 'Review findings to address',
+  partial: 'Review partly reported',
+};
+/** #1439's honest wording, adopted everywhere by the accepted v008 design. */
+export const PR_RETAINED_EVIDENCE_LABEL = 'Retained evidence · may be stale';
+export const PR_FIRST_OBSERVATION_LABEL = 'Waiting for first observation';
+const diagnosticText: Record<(typeof PR_MONITOR_DIAGNOSTIC_CODES)[number], string> = {
+  rate_limited: 'GitHub rate limit reached.',
+  read_failed: 'The last GitHub read failed.',
+  authority_unavailable: 'Watch authority is unavailable for this PR.',
+  connection_unavailable: 'The GitHub connection is unavailable or changed. Check Connections.',
+  conversation_unavailable: 'This chat’s account or runtime changed. Refresh the chat.',
+  conversation_busy: 'The chat is busy. Refresh is retrying.',
+  connection_busy: 'The GitHub connection is changing. Refresh is retrying.',
+  head_changed: 'The PR head changed during refresh.',
+  incomplete: 'Evidence is incomplete.',
+  retention_limit: 'Older evidence was compacted. Recent evidence is shown.',
+  quota_delayed: 'Refresh is waiting for its GitHub quota.',
+};
+const dependencyCodes = new Set([
+  'authority_unavailable',
+  'connection_unavailable',
+  'conversation_unavailable',
+]);
+const deliveryText: Record<PrMonitorDeliveryView['state'], string> = {
+  // Includes wakes held by the per-chat hourly wake limit.
+  queued: 'Queued: waiting for the chat to go idle or the hourly wake limit',
+  delivered: 'Woke this chat',
+  uncertain: 'Checking delivery',
+  blocked: 'Wake blocked',
+  failed: 'Wake failed',
+  cancelled: 'Wake cancelled',
+};
+const deliveryReason: Record<string, string> = {
+  authority_required: 'Watch is off',
+  authority_expired: 'Watch expired',
+  authority_revoked: 'Watch was stopped',
+  runtime_unsupported: 'this chat’s runtime cannot be woken',
+  conversation_unavailable: 'the chat is unavailable',
+  permission_lost: 'permission was lost',
+  openshell_detached: 'the sandbox is detached',
+  admission_refused: 'the chat refused the wake',
+  stale_head: 'a newer push superseded it',
+  connection_unavailable: 'the GitHub connection was revoked or changed',
+};
+
+export function prMonitorKey(projection: Pick<PrMonitorProjection, 'subscription'>) {
+  return `${projection.subscription.conversationId}:${projection.subscription.id}`;
+}
+export function prMonitorUrl(subscription: PrMonitorProjection['subscription']) {
+  const { owner, name, pr } = subscription.github;
+  return `https://github.com/${owner}/${name}/pull/${pr}`;
+}
+
+function authorityControl(
+  ref: PrMonitorProjection['subscription']['watch'],
+  now: number,
+  kind: 'watch' | 'autoFix',
+  revoking: boolean,
+  revoked = false,
+  paused = false,
+): PrAuthorityControl {
+  if (revoking)
+    return {
+      state: 'revoking',
+      label: 'Stopping',
+      detail: 'Stop requested. Waiting for confirmation.',
+      expiresAt: ref?.expiresAt ?? null,
+    };
+  if (!ref)
+    return kind === 'watch'
+      ? {
+          state: 'off',
+          label: 'Off',
+          detail: 'Not watching. Tap Watch to read GitHub status for this PR.',
+          expiresAt: null,
+        }
+      : {
+          state: 'unavailable',
+          label: 'Not available',
+          detail:
+            'Auto-fix needs its own bounded authority. This server has no auto-fix owner yet, so it stays off.',
+          expiresAt: null,
+        };
+  if (revoked)
+    return {
+      state: 'revoked',
+      label: 'Stopped',
+      detail: 'Stopped. Status is no longer read. Tap Watch to resume.',
+      expiresAt: null,
+    };
+  // Standing v008 Watch authorities carry no expiry (expiresAt null).
+  const expiresAt: number | null = ref.expiresAt ?? null;
+  // The chat was stopped (not the Watch): authority stands, reads are paused.
+  if (paused)
+    return {
+      state: 'paused',
+      label: 'Paused',
+      detail: 'Paused while this chat is stopped. Stop removes Watch for this PR.',
+      expiresAt,
+    };
+  if (expiresAt !== null && expiresAt <= now)
+    return {
+      state: 'expired',
+      label: 'Expired',
+      detail:
+        kind === 'watch'
+          ? 'Watch ended with its GitHub connection or chat. Tap Watch to resume.'
+          : 'Auto-fix authority expired.',
+      expiresAt,
+    };
+  return {
+    state: 'on',
+    label: 'On',
+    detail:
+      kind === 'watch'
+        ? 'Reads GitHub status only. Never pushes, fixes or merges.'
+        : 'Reruns known-flaky jobs within its bounded authority.',
+    expiresAt,
+  };
+}
+
+export function describePrMonitor(view: PrMonitorProjectionView, now: number): PrMonitorStatus {
+  const s = view.subscription;
+  const snap = view.snapshot;
+  const headSha = snap?.headSha ?? s.head?.sha ?? null;
+  const closed = s.lifecycle === 'closed' || s.lifecycle === 'merged' || s.lifecycle === 'removed';
+  const ci = snap?.ci ?? 'none';
+  const review = snap?.review ?? 'none';
+  const merged = snap?.state === 'merged' || s.lifecycle === 'merged';
+  const diagnostic = view.diagnostic;
+  // A stopped Watch and a stopped chat both leave the row 'paused' with its
+  // authority reference; only the authority's own revokedAt tells them apart.
+  // Servers without watchRevokedAt are treated as paused, never as revoked.
+  const paused = s.lifecycle === 'paused';
+  const watch = authorityControl(
+    s.watch,
+    now,
+    'watch',
+    Boolean(view.revocationPending),
+    paused && view.watchRevokedAt != null,
+    paused && view.watchRevokedAt == null,
+  );
+  const autoFix = authorityControl(s.autoFix, now, 'autoFix', false);
+
+  // Retained evidence is always labelled with its age by the renderer and is
+  // never presented as current unless the last refresh is complete and recent.
+  // Watch-owned states come first, so a pending Stop, an expired Watch or a
+  // paused chat never renders as a failing "Blocked" dependency.
+  let freshness: PrFreshness;
+  if (watch.state !== 'on')
+    freshness =
+      s.lastSuccessfulRefreshAt === null
+        ? { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: watch.detail }
+        : { state: 'stale', label: PR_RETAINED_EVIDENCE_LABEL, detail: watch.detail };
+  else if (diagnostic && (dependencyCodes.has(diagnostic.code) || view.refreshState === 'blocked'))
+    freshness = { state: 'dependency', label: 'Blocked', detail: diagnosticText[diagnostic.code] };
+  else if (diagnostic && (diagnostic.code === 'read_failed' || view.refreshState === 'backoff'))
+    freshness = {
+      state: 'error',
+      label: PR_RETAINED_EVIDENCE_LABEL,
+      detail: diagnosticText[diagnostic.code],
+    };
+  else if (s.lastSuccessfulRefreshAt === null)
+    freshness = { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: null };
+  else if (
+    view.refreshState !== 'current' ||
+    (!closed && now - s.lastSuccessfulRefreshAt > PR_MONITOR_STALE_AFTER_MS)
+  )
+    freshness = {
+      state: 'stale',
+      label: PR_RETAINED_EVIDENCE_LABEL,
+      detail: diagnostic
+        ? diagnosticText[diagnostic.code]
+        : view.refreshState === 'partial'
+          ? diagnosticText.incomplete
+          : null,
+    };
+  else freshness = { state: 'current', label: 'Current', detail: null };
+
+  const mergeArmedHead = s.merge?.headSha ?? null;
+  const mergeWhenReady: PrMergeControl = mergeArmedHead
+    ? mergeArmedHead === headSha
+      ? {
+          state: 'armed',
+          label: 'Armed',
+          detail: `Merges only through the exact-head merge gate for ${mergeArmedHead.slice(0, 7)}.`,
+        }
+      : {
+          state: 'disarmed',
+          label: 'Disarmed by new push',
+          detail: `Armed for ${mergeArmedHead.slice(0, 7)}; the head is now ${headSha?.slice(0, 7) ?? 'unknown'}. Arm it again for the new head.`,
+        }
+    : {
+        state: 'unavailable',
+        label: 'Not available',
+        detail:
+          'Merge when ready needs its own landing authorization through the exact-head merge gate. This server has no landing owner yet.',
+      };
+
+  const ready =
+    !closed &&
+    snap?.state === 'open' &&
+    ci === 'passed' &&
+    review === 'none' &&
+    freshness.state === 'current';
+  const delivery = view.delivery
+    ? {
+        state: view.delivery.state,
+        label:
+          deliveryText[view.delivery.state] +
+          (view.delivery.reason
+            ? `: ${deliveryReason[view.delivery.reason] ?? view.delivery.reason}`
+            : ''),
+        alert: ['blocked', 'failed', 'cancelled'].includes(view.delivery.state),
+      }
+    : null;
+
+  // A Watch the user stopped (or never started) is not monitored: its retained
+  // evidence must not count as watched, drive urgency or ask for attention.
+  const stopped = !closed && (watch.state === 'revoked' || watch.state === 'off');
+  let needsYouReason: string | null = null;
+  if (!closed && !stopped) {
+    if (freshness.state === 'dependency') needsYouReason = freshness.detail;
+    else if (watch.state === 'expired') needsYouReason = watch.detail;
+    else if (delivery?.alert) needsYouReason = delivery.label;
+    else if (mergeWhenReady.state === 'disarmed') needsYouReason = mergeWhenReady.detail;
+    else if (ready && mergeWhenReady.state !== 'armed')
+      needsYouReason = 'Ready for your merge decision.';
+  }
+  const attention: PrAttention = closed
+    ? 'done'
+    : stopped
+      ? 'stopped'
+      : ci === 'failed' || freshness.state === 'dependency' || freshness.state === 'error'
+        ? 'failing'
+        : needsYouReason
+          ? 'needs_you'
+          : ready
+            ? 'ready'
+            : ci === 'pending' || review === 'pending' || review === 'actionable' || view.outbox
+              ? 'in_progress'
+              : 'quiet';
+
+  return {
+    key: prMonitorKey(view),
+    reference: `${s.github.owner}/${s.github.name}#${s.github.pr}`,
+    url: prMonitorUrl(s),
+    title: snap?.title || `Pull request #${s.github.pr}`,
+    headSha,
+    headShort: headSha?.slice(0, 7) ?? null,
+    lastSuccessfulRefreshAt: s.lastSuccessfulRefreshAt,
+    lifecycle: s.lifecycle,
+    attention,
+    needsYou: needsYouReason !== null,
+    needsYouReason,
+    ci: { state: ci, label: snap ? ciLabels[ci] : 'Unknown' },
+    review: { state: review, label: snap ? (reviewLabels[review] ?? review) : 'Unknown' },
+    merge: {
+      state: merged ? 'merged' : (snap?.state ?? 'unknown'),
+      label: merged
+        ? 'Merged'
+        : snap?.state === 'closed'
+          ? 'Closed without merge'
+          : mergeWhenReady.state === 'armed'
+            ? 'Merge armed'
+            : snap
+              ? 'Open, not merged'
+              : 'Unknown',
+    },
+    freshness,
+    watch,
+    autoFix,
+    mergeWhenReady,
+    delivery,
+  };
+}
+
+const attentionRank: Record<PrAttention, number> = {
+  failing: 0,
+  needs_you: 1,
+  in_progress: 2,
+  ready: 3,
+  quiet: 4,
+  stopped: 5,
+  done: 6,
+};
+/** Most urgent first, used by the header badge and every list. */
+export function summarizePrMonitors(statuses: PrMonitorStatus[]) {
+  const sorted = [...statuses].sort(
+    (a, b) => attentionRank[a.attention] - attentionRank[b.attention] || a.key.localeCompare(b.key),
+  );
+  // Only monitored PRs count: closed and stopped rows stay listed but are
+  // excluded from the header's watched count, urgency and needs-you count.
+  const active = sorted.filter((s) => s.attention !== 'done' && s.attention !== 'stopped');
+  return {
+    sorted,
+    watched: active.length,
+    needsYou: active.filter((s) => s.needsYou).length,
+    urgency: active[0]?.attention ?? null,
+  };
+}

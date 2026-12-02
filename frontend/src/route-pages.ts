@@ -3,6 +3,9 @@ import { lazyRoute as lazy } from './lib/lazy-route';
 const loadSandboxesView = () =>
   import('./pages/SandboxesView').then((module) => ({ default: module.SandboxesView }));
 export const SandboxesView = lazy(loadSandboxesView);
+const loadPullRequestsView = () =>
+  import('./pages/PullRequestsView').then((module) => ({ default: module.PullRequestsView }));
+export const PullRequestsView = lazy(loadPullRequestsView);
 const loadTerminalView = () =>
   import('./pages/TerminalView').then((module) => ({ default: module.TerminalView }));
 export const TerminalView = lazy(loadTerminalView);
