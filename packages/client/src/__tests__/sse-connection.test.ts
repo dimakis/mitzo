@@ -354,7 +354,7 @@ describe('SseConnection', () => {
       es._emit('message', { type: 'session_resumed', sessionId: 's1' });
       expect(resync).not.toHaveBeenCalled();
       vi.advanceTimersByTime(30_001);
-      expect(resync).toHaveBeenCalledWith(true);
+      expect(resync).toHaveBeenCalledWith(true, 'delivery_resync');
       expect(conn.getLastSeq('s1')).toBe(0);
     } finally {
       conn.disconnect();
