@@ -6,6 +6,7 @@ import {
   formatAge,
   formatExpiry,
   respondFailureCopy,
+  resumeOutcomeCopy,
   sortNeedsYou,
 } from '../needs-you';
 import { approvalFixture as fixture, seatItemFixture } from '../../test-utils/cos-seat-fixtures';
@@ -159,5 +160,68 @@ describe('ordering and time copy', () => {
     expect(respondFailureCopy('approval_not_pending', 409)).toMatch(/no longer waiting/);
     expect(respondFailureCopy(undefined, 0)).toMatch(/couldn’t confirm/);
     expect(respondFailureCopy(undefined, 500)).toMatch(/couldn’t save/);
+  });
+});
+
+describe('resume timers item', () => {
+  const resumeItem = (path = '/api/session-timers/resume-blocked') =>
+    seatItemFixture(now, {
+      id: 'session-timers:resume-blocked',
+      kind: 'resume',
+      title: 'Resume 2 timers in 2 chats',
+      detail: 'Merge train, Slice 2 worker.',
+      chat: null,
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      resume: {
+        method: 'POST',
+        path,
+        timers: [
+          { id: 't1', expectedRevision: 4, sessionId: 'chat-a' },
+          { id: 't2', expectedRevision: 7, sessionId: 'chat-b' },
+        ],
+      },
+    });
+
+  it('carries exactly the reviewed timers and links the first chat', () => {
+    expect(entryFromSeatItem(resumeItem(), new Map())).toMatchObject({
+      kind: 'resume',
+      asked: 'Resume 2 timers in 2 chats',
+      target: '/chat/chat-a',
+      respond: null,
+      resume: {
+        path: '/api/session-timers/resume-blocked',
+        timers: [
+          { id: 't1', expectedRevision: 4 },
+          { id: 't2', expectedRevision: 7 },
+        ],
+      },
+    });
+  });
+
+  it('never follows another resume route', () => {
+    expect(entryFromSeatItem(resumeItem('https://evil.example/x'), new Map()).resume).toBe(
+      undefined,
+    );
+  });
+
+  it('reports partial refusals without claiming success', () => {
+    expect(
+      resumeOutcomeCopy(
+        {
+          results: [
+            { id: 't1', outcome: 'resumed' },
+            { id: 't2', outcome: 'refused', error: 'Timer changed. Refresh before trying again.' },
+          ],
+        },
+        2,
+      ),
+    ).toBe(
+      'Resumed 1 of 2 timers. 1 could not resume: Timer changed. Refresh before trying again.',
+    );
+    expect(resumeOutcomeCopy({ results: [{ id: 't1', outcome: 'resumed' }] }, 1)).toBe(
+      'Resumed 1 of 1 timers.',
+    );
   });
 });

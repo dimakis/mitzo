@@ -175,3 +175,91 @@ it('is a view of Inbox: resolving or expiring the Inbox item removes it, and not
     incidents: 0,
   });
 });
+
+const blockedTimer = (id: string, sessionId: string, updatedAt = NOW - 120_000) => ({
+  id,
+  sessionId,
+  prompt: 'Check-in',
+  intervalMinutes: 30,
+  maxRuns: null,
+  revision: 9,
+  status: 'blocked' as const,
+  createdBy: 'agent' as const,
+  sourceSessionId: sessionId,
+  createdAt: NOW - 3_600_000,
+  updatedAt,
+  nextRunAt: null,
+  lastRunAt: null,
+  runCount: 3,
+  lastError: 'Open this ordinary session and send a message before scheduling work in it.',
+});
+
+it('adds one "Resume N timers" item for blocked timers with the exact one-tap request', () => {
+  const result = needsYouView({
+    seatId: 'cos',
+    seats,
+    inbox: { reconcile: () => void reconciled++, store: notifications },
+    sessionTitle: (id) => ({ 'worker-a': 'Slice 2 worker' })[id],
+    blockedTimers: () => [
+      blockedTimer('t1', 'worker-a'),
+      blockedTimer('t2', 'other', NOW - 300_000),
+    ],
+    scope: 'all',
+    now: NOW,
+  });
+  const resume = result.items.filter((item) => item.kind === 'resume');
+  expect(resume).toHaveLength(1);
+  expect(result.count).toBe(result.items.length);
+  expect(resume[0]).toMatchObject({
+    id: 'session-timers:resume-blocked',
+    title: 'Resume 2 timers in 2 chats',
+    relation: 'worker',
+    chat: null,
+    createdAt: NOW - 300_000,
+    respond: null,
+    resume: {
+      method: 'POST',
+      path: '/api/session-timers/resume-blocked',
+      timers: [
+        { id: 't1', expectedRevision: 9, sessionId: 'worker-a' },
+        { id: 't2', expectedRevision: 9, sessionId: 'other' },
+      ],
+    },
+  });
+  expect(resume[0]!.detail).toContain('Slice 2 worker, Untitled chat.');
+  expect(resume[0]!.detail).toContain('Last error: Open this ordinary session');
+});
+
+it('omits the resume item when no timer is blocked and scopes unlinked timers out of the seat view', () => {
+  const base = {
+    seatId: 'cos',
+    seats,
+    inbox: { reconcile: () => undefined, store: notifications },
+    sessionTitle: () => undefined,
+    now: NOW,
+  };
+  const none = needsYouView({ ...base, blockedTimers: () => [] });
+  expect(none.items.some((item) => item.kind === 'resume')).toBe(false);
+  const seatOnly = needsYouView({
+    ...base,
+    blockedTimers: () => [blockedTimer('t3', 'unrelated')],
+    scope: 'seat',
+  });
+  expect(seatOnly.items.some((item) => item.kind === 'resume')).toBe(false);
+  // Mixed: the seat view's one tap carries only the seat's own chats.
+  const mixed = needsYouView({
+    ...base,
+    blockedTimers: () => [blockedTimer('t5', 'worker-a'), blockedTimer('t6', 'unrelated')],
+    scope: 'seat',
+  });
+  expect(mixed.items.find((item) => item.kind === 'resume')).toMatchObject({
+    title: 'Resume 1 timer in 1 chat',
+    relation: 'worker',
+    resume: { timers: [{ id: 't5', sessionId: 'worker-a' }] },
+  });
+  const single = needsYouView({ ...base, blockedTimers: () => [blockedTimer('t4', 'worker-a')] });
+  expect(single.items.find((item) => item.kind === 'resume')).toMatchObject({
+    title: 'Resume 1 timer in 1 chat',
+    chat: { id: 'worker-a', href: '/chat/worker-a' },
+  });
+});

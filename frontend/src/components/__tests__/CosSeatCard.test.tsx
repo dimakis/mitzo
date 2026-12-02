@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   seatNeeds: [] as Reply[],
   inbox: [] as Reply[],
   respond: [] as Reply[],
+  resume: [] as Reply[],
   calls: [] as { url: string; init?: RequestInit }[],
 }));
 function reply(queue: Reply[]) {
@@ -41,6 +42,7 @@ vi.mock('../../lib/api-fetch', () => ({
     if (url === '/api/seats/chief-of-staff/needs-you?scope=all') return reply(api.seatNeeds);
     if (url.startsWith('/api/notifications?filter=needs')) return reply(api.inbox);
     if (url.endsWith('/respond')) return reply(api.respond);
+    if (url === '/api/session-timers/resume-blocked') return reply(api.resume);
     return Promise.reject(new Error(`unexpected ${url}`));
   },
 }));
@@ -265,6 +267,80 @@ describe('CosSeatCard Needs you', () => {
       { sessionId: 's1', decision: 'once' },
     ]);
     expect(screen.getByRole('status').textContent).toMatch(/^Allowed once/);
+  });
+
+  it('resumes exactly the blocked timers in one tap and reports the outcome', async () => {
+    const resumeItem = seatItemFixture(now, {
+      id: 'session-timers:resume-blocked',
+      kind: 'resume',
+      title: 'Resume 1 timer in 1 chat',
+      detail: 'Deploy 2 worker.',
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      resume: {
+        method: 'POST',
+        path: '/api/session-timers/resume-blocked',
+        timers: [{ id: 't1', expectedRevision: 5, sessionId: 's1' }],
+      },
+    });
+    api.seatNeeds = [seatView([resumeItem]), seatView([])];
+    api.resume = [{ status: 200, body: { results: [{ id: 't1', outcome: 'resumed' }] } }];
+    await show();
+    const row = screen.getAllByRole('listitem')[0];
+    expect(row.textContent).toContain('Timers ·');
+    await act(async () => {
+      fireEvent.click(
+        within(row).getByRole('button', { name: 'Resume: Resume 1 timer in 1 chat' }),
+      );
+    });
+    const call = api.calls.find((c) => c.url === '/api/session-timers/resume-blocked')!;
+    const body = JSON.parse(String(call.init?.body));
+    expect(body.timers).toEqual([{ id: 't1', expectedRevision: 5 }]);
+    expect(body.requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(screen.getByRole('status').textContent).toBe('Resumed 1 of 1 timers.');
+  });
+
+  it('keeps an unconfirmed timer resume visible with a diagnostic', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.seatNeeds = [
+      seatView([
+        seatItemFixture(now, {
+          id: 'session-timers:resume-blocked',
+          kind: 'resume',
+          title: 'Resume 1 timer in 1 chat',
+          respond: null,
+          resume: {
+            method: 'POST',
+            path: '/api/session-timers/resume-blocked',
+            timers: [{ id: 't1', expectedRevision: 5, sessionId: 's1' }],
+          },
+        }),
+      ]),
+    ];
+    api.resume = [
+      'network',
+      { status: 200, body: { results: [{ id: 't1', outcome: 'resumed' }] } },
+    ];
+    await show();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Resume: / }));
+    });
+    expect(screen.getByRole('alert').textContent).toMatch(/couldn’t confirm the timers resumed/);
+    expect(warn).toHaveBeenCalledWith(
+      'Needs you timer resume failed',
+      expect.objectContaining({ stage: 'today_needs_you_resume', code: 'no_response' }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Resume: / }));
+    });
+    // The repeat carries the same request ID, so the server treats it idempotently.
+    const ids = api.calls
+      .filter((c) => c.url === '/api/session-timers/resume-blocked')
+      .map((c) => JSON.parse(String(c.init?.body)).requestId);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+    expect(screen.getByRole('status').textContent).toBe('Resumed 1 of 1 timers.');
   });
 
   it('sends requests without in-place authority to their chat', async () => {

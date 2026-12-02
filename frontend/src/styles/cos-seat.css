@@ -255,6 +255,11 @@
 .needs-you-toggle[aria-expanded='true'] .needs-you-chevron {
   transform: rotate(180deg);
 }
+.needs-you-resume {
+  flex-shrink: 0;
+  align-self: center;
+  min-height: var(--control-height);
+}
 .needs-you-jump {
   display: inline-flex;
   flex-shrink: 0;

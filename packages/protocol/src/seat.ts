@@ -165,7 +165,8 @@ export type NeedsYouScope = z.infer<typeof NeedsYouScope>;
 export interface NeedsYouItem {
   /** Notification id (the Inbox row this view is derived from). */
   id: string;
-  kind: 'approval' | 'question' | 'inbox';
+  /** resume: timers Mitzo stopped retrying, offered as one operator resume. */
+  kind: 'approval' | 'question' | 'inbox' | 'resume';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -190,6 +191,15 @@ export interface NeedsYouItem {
   } | null;
   /** Deep link for Inbox-file items without a chat. */
   inboxHref: string | null;
+  /**
+   * kind `resume` only: POST `path` with `{requestId, timers}` to resume exactly
+   * these blocked timers (each an ordinary timer resume at its revision).
+   */
+  resume?: {
+    method: 'POST';
+    path: string;
+    timers: Array<{ id: string; expectedRevision: number; sessionId: string }>;
+  };
 }
 export interface NeedsYouView {
   ledger: 'needs_you';

@@ -5897,6 +5897,20 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
     seats: seatStore,
     inbox: notificationCenter,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+    blockedTimers: () => {
+      try {
+        return peekSessionPrompts()?.resumableTimers() ?? [];
+      } catch (error) {
+        // Requests still load; the missing resume item is reported, not hidden.
+        log.warn('Blocked timers unavailable for Needs you', {
+          stage: 'needs_you',
+          code: 'session_timers_unavailable',
+          seatId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return [];
+      }
+    },
     scope,
   });
 const seatSnapshotSink: SeatSnapshotSink = (input) => {
