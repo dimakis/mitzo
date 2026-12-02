@@ -253,8 +253,10 @@ it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
             ([operation, outcome]) => [operation, denied.includes(outcome) ? 'denied' : outcome],
           ),
         );
-        // One comparison, so a failing run reports every observed outcome.
-        expect({ keychain, control, environmentFilesOnDisk, ...outcomes }).toEqual({
+        // One comparison whose message carries every observed outcome (synthetic
+        // values and paths only), so machine-readable reports name the failing field.
+        const observed = { keychain, control, environmentFilesOnDisk, ...outcomes };
+        expect(observed, `observed ${JSON.stringify(observed)}`).toEqual({
           keychain,
           control: true,
           environmentFilesOnDisk: [],
