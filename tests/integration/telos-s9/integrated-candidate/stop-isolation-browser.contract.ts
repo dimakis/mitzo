@@ -10,6 +10,12 @@ import { navigateToChatMetadata, observeTaskChatReads } from './task-chat-read-o
 // UX18/21/22 bounded current-contract journey. Explicitly paused local queues
 // remain retained while cancellation and the unrelated response are exercised.
 // This does not assert full ordinary-control parity or Symposium qualification.
+// Share the CI outer envelope of the other joined journeys. Hosted macOS passes
+// took 47.5-76.9 s (runs 46509917628, 46596316425, 46655412833, 46767596124)
+// and job 143074322133 was still progressing when the fixed 90 s bound hit.
+// Keep the tighter local bound and every inner operation deadline.
+vi.setConfig({ testTimeout: process.env.CI ? 180_000 : 90_000 });
+
 it('Actual App Stop cancels only the selected unrelated outcome while retaining drafts, queues and the other native turn', async () => {
   const h = await createJoinedOrdinaryApplication({ viewport: { width: 1280, height: 900 } });
   const { canonical, f, api, ordinary, chat, page, front, nativeSessions } = h;
@@ -260,4 +266,4 @@ it('Actual App Stop cancels only the selected unrelated outcome while retaining 
         2,
       ),
     );
-}, 90_000);
+});
