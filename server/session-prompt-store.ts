@@ -710,6 +710,9 @@ export class SessionPromptStore {
     error: string | null,
     now = Date.now(),
     reason: PrMonitorDeliveryReason | null = null,
+    /** The caller classified this last refusal as retryable (nothing admitted,
+     * recipient not ready). A final refusal is never marked as exhausted. */
+    retryableRefusal = false,
   ) {
     this.db
       .transaction(() => {
@@ -749,6 +752,7 @@ export class SessionPromptStore {
             timer.nextRunAt = null;
             if (
               state === 'failed' &&
+              retryableRefusal &&
               (delivery.refusals ?? 0) >= SESSION_PROMPT_RETRY_DELAYS_MS.length
             )
               envelope.retriesExhausted = true;

@@ -178,6 +178,26 @@ it('blocks after the bounded retries and offers one operator resume of exactly t
   expect(f.port.deliver).toHaveBeenCalledTimes(1);
 });
 
+it('does not offer a one-tap resume when the last attempt after the retries was a final refusal', async () => {
+  const advance = clock();
+  const f = fixture();
+  const timer = await f.service.create(f.input, f.auth, 'agent', 'orchestrator');
+  f.port.inspect.mockRejectedValue(NOT_READY());
+  await f.service.tick();
+  for (const delay of SESSION_PROMPT_RETRY_DELAYS_MS.slice(0, -1)) {
+    advance(delay);
+    await f.service.tick();
+  }
+  // The attempt after the last retry hits a final refusal (chat stopped).
+  f.port.inspect.mockRejectedValue(
+    new SessionPromptError('The session was stopped. Open it before resuming scheduled work.', 422),
+  );
+  advance(SESSION_PROMPT_RETRY_DELAYS_MS.at(-1)!);
+  await f.service.tick();
+  expect(f.store.get(timer.id).status).toBe('blocked');
+  expect(f.service.resumableTimers()).toEqual([]);
+});
+
 it('delivers a queued SendSessionMessage after a restart once the recipient is ready', async () => {
   const advance = clock();
   const before = fixture();

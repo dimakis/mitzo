@@ -520,6 +520,7 @@ export class SessionPromptService {
             ? error.reason
             : 'admission_refused'
           : null,
+        retryable,
       );
       if (delivery.kind === 'pr-monitor' && state !== 'accepted')
         log.warn('PR Watch wake not confirmed', {
