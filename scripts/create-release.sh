@@ -138,9 +138,23 @@ rmdir "$RELEASE_TEMP"
 RELEASE_TEMP=""
 RELEASE_DIR="$FINAL_RELEASE_DIR"
 
+# The release being replaced becomes the rollback kept by release retention.
+PREVIOUS_RELEASE=""
+ACTIVE_PLIST="$HOME/Library/LaunchAgents/com.mitzo.server.plist"
+if [ -f "$ACTIVE_PLIST" ]; then
+  PREVIOUS_RELEASE="$(plutil -extract WorkingDirectory raw -o - "$ACTIVE_PLIST" 2>/dev/null || true)"
+fi
+
 (
   cd "$RELEASE_DIR"
   MITZO_RELEASE_DEPLOY_LOCK_PID="$$" ./scripts/deploy.sh
 )
 
 echo "Released $SOURCE_COMMIT from $REMOTE_REF to $RELEASE_DIR"
+
+# Release retention: keep the live release and one rollback, prune older ones.
+# MITZO_RELEASE_RETENTION=off in this shell or in the runtime .env disables it.
+# Failure is reported and never fails an otherwise successful release.
+node "$RELEASE_DIR/scripts/prune-releases.mjs" --root "$RELEASE_ROOT" --live "$RELEASE_DIR" \
+  --env-file "$RUNTIME_ROOT/.env" ${PREVIOUS_RELEASE:+--previous "$PREVIOUS_RELEASE"} ||
+  echo "Warning: release retention failed; older releases were kept" >&2

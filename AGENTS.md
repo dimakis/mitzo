@@ -111,7 +111,10 @@ separate explicit user action. This stand-down also applies to Symposium staging
 
 Use one local test worker and a 1 GiB Node heap for focused regressions; leave
 broad builds/tests in CI while macOS reports memory pressure. Do not delete
-historical releases or uncertainty records to satisfy disk admission.
+releases, workspaces or uncertainty records by hand to satisfy disk admission.
+Retention is owned by the product: `create-release.sh` keeps the live release
+and one rollback, and the disk retention policy reclaims caches and idle
+workspaces (see [disk retention](docs/operations/disk-retention.md)).
 
 ## GitHub reads share one budget
 

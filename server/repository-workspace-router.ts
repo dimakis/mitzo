@@ -18,6 +18,14 @@ import {
   RepositorySpaceError,
   REPOSITORY_SOURCE_LIMIT_MIB,
 } from './github-repository-source.js';
+import { DiskSpaceFloorError } from './disk-guard.js';
+
+/** A free-space floor refusal keeps its named reason: the generic fallbacks
+ * below would otherwise hide why a new checkout was refused. */
+function diskFloorRefusal(error: unknown, res: express.Response) {
+  if (!(error instanceof DiskSpaceFloorError)) return undefined;
+  return res.status(507).json({ code: error.code, error: error.message });
+}
 
 const selection = z.strictObject({
   accountId: z.string().min(1).max(128),
@@ -125,7 +133,9 @@ export function createRepositoryWorkspaceRouter(deps: {
       );
       controller.signal.throwIfAborted();
       return res.json(result);
-    } catch {
+    } catch (error) {
+      const refused = diskFloorRefusal(error, res);
+      if (refused) return refused;
       return res.status(409).json({
         error:
           'Could not use this local repository. Check access to its upstream main branch and try again.',
@@ -168,6 +178,8 @@ export function createRepositoryWorkspaceRouter(deps: {
         ),
       );
     } catch (error) {
+      const refused = diskFloorRefusal(error, res);
+      if (refused) return refused;
       if (error instanceof RepositorySpaceError)
         return res.status(507).json({ code: 'repository_space', error: error.message });
       if (error instanceof RepositorySourceLimitError)
@@ -194,6 +206,8 @@ export function createRepositoryWorkspaceRouter(deps: {
       const binding = deps.resolveBinding(input.data.accountId, input.data.model);
       return res.json(await deps.prepare(String(req.params.id), binding, controller.signal));
     } catch (error) {
+      const refused = diskFloorRefusal(error, res);
+      if (refused) return refused;
       if (error instanceof RepositoryPreparationCapacityError)
         return res
           .status(409)

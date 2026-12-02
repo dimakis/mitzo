@@ -336,6 +336,7 @@ import { createCodexSubagentRouter } from './codex-subagent-routes.js';
 import { subagentScope, subagentSnapshot } from './codex-subagent-store.js';
 import { createCallbackIncidentRepairRouter } from './callback-incident-repair.js';
 import { assertRepositoryTaskRetirement } from './repository-task-retirement.js';
+import { diskStatus } from './disk-guard.js';
 import {
   createCodexPathProtection,
   codexPrivateDirectory,
@@ -3532,6 +3533,12 @@ mountObservedRouter(
       }),
   }),
 );
+
+/** Free space, floor, per-bucket sizes, the latest retention decisions and the
+ * release-retention journal. */
+app.get('/api/disk', async (_req, res) => {
+  res.json(await diskStatus());
+});
 
 app.get('/api/config', (_req, res) => {
   const config = getRepoConfig();

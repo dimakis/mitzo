@@ -469,6 +469,7 @@ import {
   finalizeCloseout,
   getSessionSdkId,
 } from './session-index.js';
+import { DiskSpaceFloorError, subagentDiskAdmission } from './disk-guard.js';
 import { createLogger } from './logger.js';
 import { withSpan, withSpanAsync } from './tracing.js';
 import {
@@ -1066,6 +1067,7 @@ function buildOnDemandCreate(
         log.error('on-demand worktree creation failed', {
           repo: name,
           wtId,
+          code: err instanceof DiskSpaceFloorError ? err.code : 'worktree_creation_failed',
           error: err instanceof Error ? err.message : String(err),
         });
         return null;
@@ -1124,7 +1126,10 @@ export async function createSessionWorktrees(
   } catch (err: unknown) {
     signal?.throwIfAborted();
     const message = err instanceof Error ? err.message : String(err);
-    log.error('primary worktree creation failed', { error: message });
+    log.error('primary worktree creation failed', {
+      code: err instanceof DiskSpaceFloorError ? err.code : 'worktree_creation_failed',
+      error: message,
+    });
     send(transport, {
       type: 'error',
       error: `Worktree creation failed: ${message}`,
@@ -3252,6 +3257,8 @@ async function _startChatInner(
             behavior: 'deny',
             message: 'Tool is not selected by this session’s published agent profile.',
           };
+        const diskRefusal = subagentDiskAdmission(name, cwd);
+        if (diskRefusal) return diskRefusal;
         const personalConfig = options.ordinarySdkAuthority?.configDirectory();
         if (personalConfig) {
           const refusal = claudePersonalToolPermission(name, input, cwd, personalConfig);
@@ -6471,7 +6478,7 @@ export async function interruptChat(
 export function cleanupSessionWorktrees(
   session: import('./session-registry.js').ManagedSession,
 ): void {
-  log.info('retaining session workspaces for owned retirement', {
+  log.info('retaining session workspaces; the disk retention policy reclaims them once idle', {
     sessionId: session.sessionId,
     workspaces: session.worktreePaths.size,
   });

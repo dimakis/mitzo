@@ -1,0 +1,450 @@
+import { lstat, readdir, rm } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { measureBucket } from './disk-guard.js';
+import {
+  REGENERABLE_DIRECTORY_NAMES,
+  gitIgnoredDirectories,
+  inspectGitWorkspace,
+  retireGitWorkspace,
+} from './git-workspace-retirement.js';
+import { createLogger, type Logger } from './logger.js';
+
+const log = createLogger('disk-retention');
+const DAY_MS = 86_400_000;
+/** `.mitzo-devtools` children dropped from idle workspaces. Toolchains stay so a
+ * resumed chat only reinstalls dependencies (matches the manual reclaim script). */
+const IDLE_DEVTOOLS_CACHES = new Set(['tmp', 'cache', 'node-gyp', 'browsers']);
+const ACTIVITY_SCAN_LIMIT = 50_000;
+const CACHE_SCAN_DEPTH = 8;
+
+export interface RetentionPolicy {
+  /** apply: act (deploy.sh sets it when the operator has not chosen a mode);
+   * report (server fallback): decide and log only; off: do not sweep. */
+  mode: 'apply' | 'report' | 'off';
+  cacheIdleDays: number;
+  retireIdleDays: number;
+  snapshotRetentionDays: number;
+  archivePruneDays: number;
+}
+
+export function resolveRetentionPolicy(
+  env: Record<string, string | undefined> = process.env,
+): RetentionPolicy {
+  const days = (name: string, fallback: number) => {
+    const value = Number(env[name]);
+    return Number.isFinite(value) && value >= 0 ? value : fallback;
+  };
+  const mode = env.MITZO_DISK_RETENTION;
+  return {
+    mode: mode === 'apply' || mode === 'off' ? mode : 'report',
+    cacheIdleDays: days('MITZO_RETENTION_CACHE_IDLE_DAYS', 3),
+    retireIdleDays: days('MITZO_RETENTION_RETIRE_IDLE_DAYS', 14),
+    snapshotRetentionDays: days('MITZO_RETENTION_SNAPSHOT_DAYS', 180),
+    archivePruneDays: days('MITZO_RETENTION_ARCHIVE_PRUNE_DAYS', 7),
+  };
+}
+
+/** One workspace and what its owners say about it. `owned` retirement goes
+ * through the workspace's existing owner (which rechecks its own authority);
+ * `direct` is a Git retirement for session worktrees and unowned directories. */
+export interface RetentionTarget {
+  directory: string;
+  bucket: string;
+  owner: 'live' | 'uncertain' | 'stopped' | 'unowned';
+  ownerReason: string;
+  /** The owning chat was closed or removed, or no chat owns the directory. */
+  closed: boolean;
+  retirement: 'owned' | 'direct' | 'none';
+  retire?(): Promise<void>;
+  /** Chats that reference this directory, rechecked before each effect. */
+  sessionIds?: readonly string[];
+  /** The Git checkout to inspect when it is nested inside `directory`. */
+  inspectDirectory?: string;
+}
+
+export type RetentionAction = 'keep' | 'drop-caches' | 'retire' | 'prune';
+export interface RetentionDecision {
+  directory: string;
+  bucket: string;
+  action: RetentionAction;
+  reason: string;
+  outcome?: 'applied' | 'reported' | 'failed';
+  /** Which policy and mode acted, for example `disk-retention:apply`. */
+  policy?: string;
+  /** Exactly what was deleted. */
+  deletedPaths?: string[];
+  /** Snapshot keeping anything unpublished from a retired workspace. */
+  snapshot?: string;
+  freedBytes?: number;
+  error?: { code: string; stage: string };
+}
+export interface RetentionReport {
+  mode: RetentionPolicy['mode'];
+  /** Set on the dry run that precedes the first apply sweep after each start:
+   * what apply mode would do, recorded before it deletes anything. */
+  dryRunFor?: 'apply';
+  policy: RetentionPolicy;
+  startedAt: string;
+  finishedAt: string;
+  decisions: RetentionDecision[];
+  freedBytes: number;
+  failed: number;
+}
+
+export function planWorkspaceRetention(
+  target: RetentionTarget,
+  facts: { idleDays: number; merged?: boolean; refusal?: string },
+  policy: RetentionPolicy,
+): { action: RetentionAction; reason: string } {
+  if (target.owner === 'live') return { action: 'keep', reason: 'owner-live' };
+  if (target.owner === 'uncertain') return { action: 'keep', reason: 'owner-uncertain' };
+  if (facts.idleDays < policy.cacheIdleDays) return { action: 'keep', reason: 'recently-active' };
+  if (facts.idleDays < policy.retireIdleDays) return { action: 'drop-caches', reason: 'idle' };
+  if (target.retirement === 'none')
+    return { action: 'drop-caches', reason: 'retirement-unsupported' };
+  if (!target.closed && !facts.merged)
+    return { action: 'drop-caches', reason: 'idle-not-merged-or-closed' };
+  if (facts.refusal) return { action: 'drop-caches', reason: `retire-refused:${facts.refusal}` };
+  return { action: 'retire', reason: target.closed ? 'closed-and-idle' : 'merged-and-idle' };
+}
+
+const isCache = (name: string, parent: string) =>
+  REGENERABLE_DIRECTORY_NAMES.has(name) ||
+  (basename(parent) === '.mitzo-devtools' && IDLE_DEVTOOLS_CACHES.has(name));
+
+/** Newest modification outside caches and Git metadata, in days. */
+async function idleDays(
+  directory: string,
+  now: number,
+  recentDays: number,
+): Promise<number | undefined> {
+  const recent = now - recentDays * DAY_MS;
+  let newest = (await lstat(directory)).mtimeMs;
+  let visited = 0;
+  // Stops early once anything recent is seen: the workspace is kept either way.
+  const walk = async (path: string): Promise<'done' | 'recent' | 'truncated'> => {
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      if (++visited > ACTIVITY_SCAN_LIMIT) return 'truncated';
+      if (entry.name === '.git' || isCache(entry.name, path)) continue;
+      const child = join(path, entry.name);
+      const info = await lstat(child).catch(() => undefined);
+      if (!info) continue;
+      newest = Math.max(newest, info.mtimeMs);
+      if (newest > recent) return 'recent';
+      if (entry.isDirectory()) {
+        const result = await walk(child);
+        if (result !== 'done') return result;
+      }
+    }
+    return 'done';
+  };
+  if (newest <= recent && (await walk(directory)) === 'truncated') return undefined;
+  return Math.max(0, (now - newest) / DAY_MS);
+}
+
+/** Cache directories that are safe to drop. `.mitzo-devtools` caches are
+ * Mitzo's own setup output. Any other cache-named directory must be ignored by
+ * the Git repository that contains it: tracked lookalikes and directories
+ * outside any repository are kept. */
+async function findCaches(directory: string): Promise<string[]> {
+  const devtools: string[] = [];
+  const candidates = new Map<string, string[]>();
+  const walk = async (path: string, depth: number, repository: string | undefined) => {
+    if (depth > CACHE_SCAN_DEPTH) return;
+    const entries = await readdir(path, { withFileTypes: true });
+    const owner = entries.some((entry) => entry.name === '.git') ? path : repository;
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === '.git') continue;
+      const child = join(path, entry.name);
+      if (!isCache(entry.name, path)) await walk(child, depth + 1, owner);
+      else if (basename(path) === '.mitzo-devtools') devtools.push(child);
+      else if (owner) candidates.set(owner, [...(candidates.get(owner) ?? []), child]);
+    }
+  };
+  await walk(directory, 0, undefined);
+  const ignored: string[] = [];
+  for (const [repository, paths] of candidates) {
+    const relative = paths.map((path) => path.slice(repository.length + 1));
+    for (const path of await gitIgnoredDirectories(repository, relative))
+      ignored.push(join(repository, path));
+  }
+  return [...devtools, ...ignored];
+}
+
+async function sizeOf(path: string): Promise<number> {
+  const measured = await measureBucket({ name: 'retention', path });
+  return measured.available ? measured.bytes : 0;
+}
+
+function failure(error: unknown, stage: string) {
+  const code = (error as { code?: unknown })?.code;
+  return {
+    code: typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : 'retention_failed',
+    stage,
+  };
+}
+
+/** One sweep: decide per workspace, act (or only report), prune expired
+ * retention snapshots, and log every non-keep decision with its reason. Every
+ * effect rechecks the owner first; any failure retains the workspace. */
+export async function runRetentionSweep(input: {
+  targets: readonly RetentionTarget[];
+  policy: RetentionPolicy;
+  snapshotRoot: string;
+  assertStillEligible(target: RetentionTarget): Promise<void>;
+  now?: () => number;
+  /** Settled archive leftovers from the archive owner (see RepositoryWorkspaces). */
+  archivePrunes?(): Promise<Array<{ directory: string; reason: string }>>;
+  log?: Pick<Logger, 'info' | 'warn'>;
+}): Promise<RetentionReport> {
+  const logger = input.log ?? log;
+  const now = input.now ?? Date.now;
+  const startedAt = new Date(now()).toISOString();
+  const apply = input.policy.mode === 'apply';
+  const policyName = `disk-retention:${input.policy.mode}`;
+  const decisions: RetentionDecision[] = [];
+  const record = (decision: RetentionDecision) => {
+    decisions.push(decision);
+    if (decision.action === 'keep') return;
+    const fields = { ...decision };
+    if (decision.outcome === 'failed') logger.warn('disk retention decision failed', fields);
+    else logger.info('disk retention decision', fields);
+  };
+
+  for (const target of input.targets) {
+    const base = { directory: target.directory, bucket: target.bucket };
+    let facts: Parameters<typeof planWorkspaceRetention>[1];
+    try {
+      const idle =
+        target.owner === 'live' || target.owner === 'uncertain'
+          ? 0
+          : await idleDays(target.directory, now(), input.policy.cacheIdleDays);
+      if (idle === undefined) {
+        record({ ...base, action: 'keep', reason: 'activity-scan-truncated' });
+        continue;
+      }
+      facts = { idleDays: idle };
+      if (
+        idle >= input.policy.retireIdleDays &&
+        target.retirement !== 'none' &&
+        target.owner !== 'live' &&
+        target.owner !== 'uncertain'
+      ) {
+        const inspection = await inspectGitWorkspace(target.inspectDirectory ?? target.directory);
+        facts = { ...facts, merged: inspection.merged, refusal: inspection.refusal?.code };
+      }
+    } catch (error) {
+      record({
+        ...base,
+        action: 'keep',
+        reason: 'inspection-failed',
+        outcome: 'failed',
+        error: failure(error, 'inspect'),
+      });
+      continue;
+    }
+    const plan = planWorkspaceRetention(target, facts, input.policy);
+    if (plan.action === 'keep' || !apply) {
+      record({
+        ...base,
+        ...plan,
+        ...(plan.action === 'keep' ? {} : { outcome: 'reported' as const }),
+      });
+      continue;
+    }
+    // Everything actually deleted is recorded, including before a later failure.
+    const deletedPaths: string[] = [];
+    let freed = 0;
+    let snapshot: string | undefined;
+    const effect = { ...base, ...plan, policy: policyName };
+    try {
+      await input.assertStillEligible(target);
+      if (plan.action === 'drop-caches') {
+        for (const cache of await findCaches(target.directory)) {
+          await input.assertStillEligible(target);
+          const bytes = await sizeOf(cache);
+          await rm(cache, { recursive: true, force: true });
+          deletedPaths.push(cache);
+          freed += bytes;
+        }
+      } else {
+        const bytes = await sizeOf(target.directory);
+        if (target.retirement === 'owned') await target.retire!();
+        else
+          snapshot = (
+            await retireGitWorkspace(target.directory, {
+              archiveRoot: input.snapshotRoot,
+              operationId: `${target.bucket}-${basename(target.directory)}-${now()}`
+                .replace(/[^A-Za-z0-9_-]/g, '-')
+                .slice(0, 128),
+              assertCurrent: () => input.assertStillEligible(target),
+              reason: `disk-retention:${plan.reason}`,
+            })
+          ).snapshot.directory;
+        deletedPaths.push(target.inspectDirectory ?? target.directory);
+        freed = bytes;
+      }
+      record({
+        ...effect,
+        outcome: 'applied',
+        freedBytes: freed,
+        deletedPaths,
+        ...(snapshot ? { snapshot } : {}),
+      });
+    } catch (error) {
+      record({
+        ...effect,
+        outcome: 'failed',
+        error: failure(error, plan.action),
+        ...(deletedPaths.length ? { deletedPaths, freedBytes: freed } : {}),
+      });
+    }
+  }
+
+  const prune = async (
+    directory: string,
+    bucket: string,
+    reason: string,
+    retentionDays: number,
+  ) => {
+    const base = { directory, bucket, action: 'prune' as const, reason, policy: policyName };
+    try {
+      const ageDays = (now() - (await lstat(directory)).mtimeMs) / DAY_MS;
+      if (ageDays < retentionDays) return;
+      if (!apply) return record({ ...base, outcome: 'reported' });
+      const freed = await sizeOf(directory);
+      await rm(directory, { recursive: true });
+      record({ ...base, outcome: 'applied', freedBytes: freed, deletedPaths: [directory] });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      record({ ...base, outcome: 'failed', error: failure(error, 'prune') });
+    }
+  };
+  const snapshots = await readdir(input.snapshotRoot, { withFileTypes: true }).catch(
+    (error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT')
+        logger.warn('retention snapshot inventory failed', failure(error, 'prune'));
+      return [];
+    },
+  );
+  for (const entry of snapshots)
+    if (entry.isDirectory())
+      await prune(
+        join(input.snapshotRoot, entry.name),
+        'retention-snapshots',
+        'snapshot-expired',
+        input.policy.snapshotRetentionDays,
+      );
+  // Leftovers the archive owner has declared settled: superseded archives,
+  // interrupted attempts and restore scratch of finished operations.
+  let leftovers: Array<{ directory: string; reason: string }> = [];
+  try {
+    leftovers = (await input.archivePrunes?.()) ?? [];
+  } catch (error) {
+    logger.warn('archive prune inventory failed', failure(error, 'archive-inventory'));
+  }
+  for (const leftover of leftovers)
+    await prune(leftover.directory, 'archives', leftover.reason, input.policy.archivePruneDays);
+
+  const report: RetentionReport = {
+    mode: input.policy.mode,
+    policy: input.policy,
+    startedAt,
+    finishedAt: new Date(now()).toISOString(),
+    decisions,
+    freedBytes: decisions.reduce((total, decision) => total + (decision.freedBytes ?? 0), 0),
+    failed: decisions.filter((decision) => decision.outcome === 'failed').length,
+  };
+  const kept: Record<string, number> = {};
+  for (const decision of decisions)
+    if (decision.action === 'keep') kept[decision.reason] = (kept[decision.reason] ?? 0) + 1;
+  logger.info('disk retention sweep', {
+    mode: report.mode,
+    decisions: decisions.length,
+    applied: decisions.filter((decision) => decision.outcome === 'applied').length,
+    failed: report.failed,
+    freedBytes: report.freedBytes,
+    kept,
+  });
+  return report;
+}
+
+/** Periodic sweep. The latest report is kept for /api/disk. In apply mode the
+ * first sweep after each start is a dry run: its decisions (what would be
+ * dropped, retired or pruned, and why) are logged and kept as the preview in
+ * /api/disk, so the first deletions after a deploy are auditable before they
+ * happen. The next sweep applies. */
+export function startDiskRetention(input: {
+  policy: RetentionPolicy;
+  snapshotRoot: string;
+  collectTargets(): Promise<RetentionTarget[]>;
+  archivePrunes?(): Promise<Array<{ directory: string; reason: string }>>;
+  assertStillEligible(target: RetentionTarget): Promise<void>;
+  intervalMs?: number;
+  initialDelayMs?: number;
+  log?: Pick<Logger, 'info' | 'warn'>;
+}): {
+  report(): RetentionReport | undefined;
+  /** The dry run that preceded the first apply sweep, if any. */
+  preview(): RetentionReport | undefined;
+  runNow(): Promise<RetentionReport | undefined>;
+  stop(): void;
+} {
+  const logger = input.log ?? log;
+  let last: RetentionReport | undefined;
+  let preview: RetentionReport | undefined;
+  let running: Promise<RetentionReport | undefined> | undefined;
+  const sweep = async (policy: RetentionPolicy) =>
+    runRetentionSweep({
+      targets: await input.collectTargets(),
+      policy,
+      snapshotRoot: input.snapshotRoot,
+      assertStillEligible: input.assertStillEligible,
+      archivePrunes: input.archivePrunes,
+      log: logger,
+    });
+  const run = () => {
+    if (input.policy.mode === 'off') return Promise.resolve(undefined);
+    running ??= (async () => {
+      try {
+        if (input.policy.mode === 'apply' && !preview) {
+          const dryRun = await sweep({ ...input.policy, mode: 'report' });
+          const would = (action: RetentionAction) =>
+            dryRun.decisions.filter((decision) => decision.action === action).length;
+          logger.info('disk retention dry run before first apply', {
+            mode: 'apply',
+            wouldDropCaches: would('drop-caches'),
+            wouldRetire: would('retire'),
+            wouldPrune: would('prune'),
+            failed: dryRun.failed,
+          });
+          preview = { ...dryRun, dryRunFor: 'apply' };
+          last = preview;
+          return structuredClone(last);
+        }
+        last = await sweep(input.policy);
+        return last;
+      } catch (error) {
+        logger.warn('disk retention sweep failed', failure(error, 'sweep'));
+        return undefined;
+      } finally {
+        running = undefined;
+      }
+    })();
+    return running;
+  };
+  const first = setTimeout(() => void run(), input.initialDelayMs ?? 10 * 60_000);
+  const timer = setInterval(() => void run(), input.intervalMs ?? 6 * 3600_000);
+  first.unref?.();
+  timer.unref?.();
+  if (input.policy.mode === 'off') logger.info('disk retention disabled', { mode: 'off' });
+  return {
+    report: () => (last ? structuredClone(last) : undefined),
+    preview: () => (preview ? structuredClone(preview) : undefined),
+    runNow: run,
+    stop() {
+      clearTimeout(first);
+      clearInterval(timer);
+    },
+  };
+}
