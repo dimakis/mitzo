@@ -207,8 +207,24 @@ describe('retention sweep', () => {
       assertStillEligible: recheck,
     });
     const byDir = Object.fromEntries(report.decisions.map((d) => [d.directory, d]));
-    expect(byDir[live]).toMatchObject({ action: 'keep', reason: 'owner-live' });
-    expect(byDir[uncertain]).toMatchObject({ action: 'keep', reason: 'owner-uncertain' });
+    expect(byDir[live]).toMatchObject({
+      action: 'keep',
+      reason: 'owner-live',
+      ownerReason: 'running',
+    });
+    expect(byDir[uncertain]).toMatchObject({
+      action: 'keep',
+      reason: 'owner-uncertain',
+      ownerReason: 'uncertain-command',
+    });
+    expect(byDir[recent]).not.toHaveProperty('ownerReason');
+    // Keep counts per reason (owner keeps name the owner reason) make a sweep that
+    // keeps everything visible in /api/disk.
+    expect(report.kept).toEqual({
+      'owner-live:running': 1,
+      'owner-uncertain:uncertain-command': 1,
+      'recently-active': 1,
+    });
     expect(byDir[idle]).toMatchObject({ action: 'drop-caches', outcome: 'applied' });
     expect(byDir[merged]).toMatchObject({
       action: 'retire',

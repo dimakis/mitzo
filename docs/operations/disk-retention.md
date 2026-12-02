@@ -40,6 +40,11 @@ ordinary task root.
 | idle 3 days or more                                                                          | drop regenerable caches  |
 | idle 14 days or more and merged or closed                                                    | retire                   |
 
+A running session counts as the owner of a workspace when its cwd or worktree
+is that workspace or inside it. A session whose cwd only contains the workspace,
+such as one running at the repository root, does not make every workspace below
+it live. Each workspace's own chats are still checked through its claims.
+
 "Idle" is the newest modification outside caches and `.git`. "Merged" means
 `HEAD` is contained in a published remote's default branch. "Closed" means every
 chat that references the directory was closed or removed, or no chat owns it.
@@ -149,7 +154,10 @@ ruled in or out.
 If a directory is gone and none of these records names it, Mitzo did not delete it.
 
 - `GET /api/disk`: free space, floor, per-bucket sizes, the latest retention
-  report (every decision with its reason and outcome), the dry run recorded
+  report (every decision with its reason and outcome, and `kept`: kept
+  workspaces per reason, with owner keeps naming the owner reason such as
+  `owner-live:session-running`; if that count covers every workspace, retention
+  is reclaiming nothing), the dry run recorded
   before the first apply sweep (`retentionPreview`) and the release journal.
 - Logs (Loki `{app="mitzo"}`): module `disk-guard` (`disk usage sample` every 5
   minutes, `disk bucket usage` every 6 hours, floor crossings, refusals), module
