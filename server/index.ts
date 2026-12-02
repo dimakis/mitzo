@@ -17,7 +17,11 @@ import {
   legacyChatOwnsAttachment,
 } from './owned-local-codex-control.js';
 import { SessionControlRejected } from './ordinary-contributor-execution.js';
-import { deliverLegacyChatMessage, routeLegacyChatSend } from './legacy-chat-delivery.js';
+import {
+  deliverLegacyChatMessage,
+  routeLegacyChatSend,
+  startLegacyChat,
+} from './legacy-chat-delivery.js';
 import {
   createTerminalPlanAdviserHost,
   setTerminalPlanAdviserHost,
@@ -193,8 +197,10 @@ import { persistPermissionAudit } from './permission-audit.js';
 import { createSessionPromptRouter } from './session-prompt-router.js';
 import { initializeSymposiumNativeHost } from './symposium-native-host.js';
 import { singleFlightReconciliation } from './single-flight-reconciliation.js';
+import { installFatalErrorDiagnostics } from './process-failure-diagnostics.js';
 
 const log = createLogger('server');
+installFatalErrorDiagnostics(process, log);
 ensureTelosRuntimeStorage(BASE_REPO);
 
 // Host-only state. No remote recovery runs at boot: unsettled claims remain
@@ -940,6 +946,21 @@ function sendToActiveChat(
   });
 }
 
+/** v1 startup: a rejected startChat is logged and reported to the client, never left unhandled. */
+function startLegacyChatReported(
+  transport: WsTransport,
+  clientId: string,
+  prompt: string,
+  options: Parameters<typeof startChat>[3],
+): void {
+  void startLegacyChat(
+    transport,
+    () => startChat(transport, clientId, prompt, options),
+    { clientId, clientMsgId: options.clientMsgId },
+    log,
+  );
+}
+
 /**
  * If `resume` targets a session that's already active, subscribe the caller
  * as an observer and inject the message into the running session.
@@ -1225,7 +1246,12 @@ function handleChatWs(
                       clientMsgId: msg.clientMsgId,
                     },
                   },
-                  { isActive, sendToActiveChat, tryRouteToActiveSession, startChat },
+                  {
+                    isActive,
+                    sendToActiveChat,
+                    tryRouteToActiveSession,
+                    startChat: startLegacyChatReported,
+                  },
                 );
               } else {
                 clearSkillPolicy(registry, clientId);
@@ -1250,7 +1276,7 @@ function handleChatWs(
                     msg.prompt,
                   )
                 ) {
-                  startChat(transport, clientId, msg.prompt, {
+                  startLegacyChatReported(transport, clientId, msg.prompt, {
                     resume: msg.resume,
                     cwd: validatedCwd,
                     model: msg.model,
