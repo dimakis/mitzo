@@ -23,6 +23,8 @@ export function useConversationSending(options: {
   authScope?: string;
   getVerifiedAuthScope(): string | undefined;
   refresh(): Promise<CollaborationView | void>;
+  /** Background transcript observation for polling; never shows a refresh state. */
+  observe?(): Promise<CollaborationView | void>;
   snapshot?: CollaborationMessageInput['snapshot'];
   contextDisabledReason?: string;
   onAccepted?(input: CollaborationMessageInput): void;
@@ -34,6 +36,7 @@ export function useConversationSending(options: {
     authScope,
     getVerifiedAuthScope,
     refresh,
+    observe,
     responders,
     snapshot,
     contextDisabledReason,
@@ -177,89 +180,97 @@ export function useConversationSending(options: {
     },
     [draftId],
   );
-  const check = useCallback(async () => {
-    if (!valid() || !group || busy.current === owner || checking.current === owner) return;
-    checking.current = owner;
-    try {
-      for (const original of [...requests.current]) {
-        if (original.authScope !== authScope || original.collaborationId !== group)
-          throw Error('The original request belongs to another login or conversation.');
-        const { terminal } = await api.observeSend(group, original.input);
-        if (!valid()) return;
-        await refresh();
-        if (!valid()) return;
-        // Visible text is not proof that native effects have settled. Renew the
-        // exact request after the refresh await before retiring its journal.
-        if (!terminal) continue;
-        const confirmed = await api.observeSend(group, original.input);
-        if (!valid()) return;
-        if (!confirmed.terminal) continue;
-        const receipt = confirmed.message;
+  // Only an explicit check (the user's "Check original request") is a visible
+  // refresh. The retained-request poll observes in the background so it never
+  // toggles the conversation's loading state on every tick.
+  const check = useCallback(
+    async (explicit = false) => {
+      if (!valid() || !group || busy.current === owner || checking.current === owner) return;
+      const renew = explicit || !observe ? refresh : observe;
+      checking.current = owner;
+      try {
+        for (const original of [...requests.current]) {
+          if (original.authScope !== authScope || original.collaborationId !== group)
+            throw Error('The original request belongs to another login or conversation.');
+          const { terminal } = await api.observeSend(group, original.input);
+          if (!valid()) return;
+          await renew();
+          if (!valid()) return;
+          // Visible text is not proof that native effects have settled. Renew the
+          // exact request after the refresh await before retiring its journal.
+          if (!terminal) continue;
+          const confirmed = await api.observeSend(group, original.input);
+          if (!valid()) return;
+          if (!confirmed.terminal) continue;
+          const receipt = confirmed.message;
+          if (
+            !receipt ||
+            receipt.text !== original.input.text ||
+            receipt.replyToMessageId !== original.input.replyToMessageId ||
+            JSON.stringify(receipt.images ?? []) !== JSON.stringify(original.input.images ?? []) ||
+            receipt.membershipRevision !== original.input.expectedMembershipRevision ||
+            receipt.policySequence !== original.input.expectedPolicySequence ||
+            JSON.stringify(receipt.snapshot) !== JSON.stringify(original.input.snapshot)
+          )
+            throw Error('The original request receipt changed. Keep its identity and inspect it.');
+          if (!original.acknowledged) acceptedCallback.current?.(original.input);
+          await retain(undefined, valid, original.input.requestId);
+          // Callback publication can change the owning conversation. Never
+          // publish readiness into a successor after the original receipt settles.
+          if (!valid()) return;
+        }
         if (
-          !receipt ||
-          receipt.text !== original.input.text ||
-          receipt.replyToMessageId !== original.input.replyToMessageId ||
-          JSON.stringify(receipt.images ?? []) !== JSON.stringify(original.input.images ?? []) ||
-          receipt.membershipRevision !== original.input.expectedMembershipRevision ||
-          receipt.policySequence !== original.input.expectedPolicySequence ||
-          JSON.stringify(receipt.snapshot) !== JSON.stringify(original.input.snapshot)
+          requests.current.some(
+            (request) =>
+              !request.acknowledged &&
+              (!requestRecipients(request) ||
+                requestRecipients(request)!.some((id) => recipients.includes(id))),
+          )
         )
-          throw Error('The original request receipt changed. Keep its identity and inspect it.');
-        if (!original.acknowledged) acceptedCallback.current?.(original.input);
-        await retain(undefined, valid, original.input.requestId);
-        // Callback publication can change the owning conversation. Never
-        // publish readiness into a successor after the original receipt settles.
+          return;
+        if (!recipients.length) return;
+        const results = await Promise.all(
+          recipients.map((recipient) => api.recipientReadiness(group, recipient)),
+        );
         if (!valid()) return;
+        if (
+          results.some(
+            (result, index) =>
+              result.sessionId !== recipients[index] ||
+              result.collaborationId !== group ||
+              result.membershipRevision !== view?.membershipRevision ||
+              result.policySequence !== view?.policySequence,
+          )
+        )
+          throw Error('The conversation changed. Refresh before sending.');
+        const refused = results.find((result) => !result.ready);
+        if (busy.current !== owner)
+          publish({ ready: !refused, reason: refused?.reason ?? undefined, error: undefined });
+      } catch (cause) {
+        if (valid() && busy.current !== owner)
+          publish({
+            ready: false,
+            error: cause instanceof Error ? cause.message : 'Could not verify delivery.',
+          });
+      } finally {
+        if (checking.current === owner) checking.current = undefined;
       }
-      if (
-        requests.current.some(
-          (request) =>
-            !request.acknowledged &&
-            (!requestRecipients(request) ||
-              requestRecipients(request)!.some((id) => recipients.includes(id))),
-        )
-      )
-        return;
-      if (!recipients.length) return;
-      const results = await Promise.all(
-        recipients.map((recipient) => api.recipientReadiness(group, recipient)),
-      );
-      if (!valid()) return;
-      if (
-        results.some(
-          (result, index) =>
-            result.sessionId !== recipients[index] ||
-            result.collaborationId !== group ||
-            result.membershipRevision !== view?.membershipRevision ||
-            result.policySequence !== view?.policySequence,
-        )
-      )
-        throw Error('The conversation changed. Refresh before sending.');
-      const refused = results.find((result) => !result.ready);
-      if (busy.current !== owner)
-        publish({ ready: !refused, reason: refused?.reason ?? undefined, error: undefined });
-    } catch (cause) {
-      if (valid() && busy.current !== owner)
-        publish({
-          ready: false,
-          error: cause instanceof Error ? cause.message : 'Could not verify delivery.',
-        });
-    } finally {
-      if (checking.current === owner) checking.current = undefined;
-    }
-  }, [
-    valid,
-    owner,
-    group,
-    recipients,
-    api,
-    authScope,
-    refresh,
-    view?.membershipRevision,
-    view?.policySequence,
-    retain,
-    publish,
-  ]);
+    },
+    [
+      valid,
+      owner,
+      group,
+      recipients,
+      api,
+      authScope,
+      refresh,
+      observe,
+      view?.membershipRevision,
+      view?.policySequence,
+      retain,
+      publish,
+    ],
+  );
   useEffect(() => {
     mounted.current = true;
     const original = draftId ? getChatDraft(draftId)?.collaborationSend : undefined;

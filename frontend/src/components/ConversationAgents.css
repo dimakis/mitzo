@@ -51,12 +51,43 @@
   display: block;
   overflow-wrap: anywhere;
 }
+/* One line in every state. Refresh and stale status is a fixed-size mark whose
+   slot is always reserved, so status changes never shift the header layout. */
 .conversation-shared-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-sm);
   line-height: 1.3;
 }
-.conversation-shared-identity strong {
+.conversation-participants-trigger .conversation-shared-identity strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 500;
+}
+.conversation-shared-identity-status {
+  flex: none;
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  border-radius: 50%;
+  background: currentColor;
+  visibility: hidden;
+}
+.conversation-shared-identity[data-state='loading'] > .conversation-shared-identity-status {
+  visibility: visible;
+  color: var(--color-accent);
+  animation: pulse-dot var(--motion-duration-status) var(--motion-ease) infinite;
+}
+.conversation-shared-identity[data-state='stale'] > .conversation-shared-identity-status {
+  visibility: visible;
+  color: var(--color-warning);
+}
+@media (prefers-reduced-motion: reduce) {
+  .conversation-shared-identity-status {
+    animation: none !important;
+  }
 }
 .conversation-participants-trigger small,
 .conversation-agent-heading small,
