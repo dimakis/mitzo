@@ -4,6 +4,7 @@ import type {
   NeedsYouItem,
   NeedsYouScope,
   NeedsYouView,
+  SessionTimer,
 } from '@mitzo/protocol';
 import type { SeatStore } from './seat-store.js';
 
@@ -46,6 +47,61 @@ function detail(item: MitzoNotification): string {
   return item.body;
 }
 
+export const RESUME_TIMERS_ITEM_ID = 'session-timers:resume-blocked';
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** One "Resume N timers" item for every timer Mitzo stopped retrying. */
+function resumeItem(
+  timers: SessionTimer[],
+  termChats: ReadonlySet<string>,
+  workerChats: ReadonlySet<string>,
+  input: { sessionTitle: (sessionId: string) => string | undefined },
+  now: number,
+): NeedsYouItem[] {
+  if (!timers.length) return [];
+  const chats = [...new Set(timers.map((timer) => timer.sessionId))];
+  const relation = chats.some((id) => termChats.has(id))
+    ? 'seat'
+    : chats.some((id) => workerChats.has(id))
+      ? 'worker'
+      : 'unlinked';
+  const since = Math.min(...timers.map((timer) => timer.updatedAt));
+  const names = chats.map((id) => input.sessionTitle(id) || 'Untitled chat');
+  const reason = timers.find((timer) => timer.lastError)?.lastError;
+  return [
+    {
+      id: RESUME_TIMERS_ITEM_ID,
+      kind: 'resume',
+      title: `Resume ${plural(timers.length, 'timer')} in ${plural(chats.length, 'chat')}`,
+      detail: `${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}.${reason ? ` Last error: ${reason}` : ''}`,
+      relation,
+      chat:
+        chats.length === 1
+          ? {
+              id: chats[0]!,
+              title: input.sessionTitle(chats[0]!) ?? null,
+              href: `/chat/${encodeURIComponent(chats[0]!)}`,
+            }
+          : null,
+      createdAt: since,
+      ageMs: Math.max(0, now - since),
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      inboxHref: null,
+      resume: {
+        method: 'POST',
+        path: '/api/session-timers/resume-blocked',
+        timers: timers.map((timer) => ({
+          id: timer.id,
+          expectedRevision: timer.revision,
+          sessionId: timer.sessionId,
+        })),
+      },
+    },
+  ];
+}
+
 /**
  * Needs you: every pending decision, question or actionable Inbox item, read
  * from the notification Inbox at call time. Resolving or expiring the Inbox row
@@ -60,6 +116,8 @@ export function needsYouView(input: {
   seats: SeatStore;
   inbox: NeedsYouInboxSource;
   sessionTitle: (sessionId: string) => string | undefined;
+  /** Blocked timers the operator may resume (none, or unavailable, is fine). */
+  blockedTimers?: () => SessionTimer[];
   scope?: NeedsYouScope;
   now?: number;
 }): NeedsYouView {
@@ -125,6 +183,7 @@ export function needsYouView(input: {
           : null,
       };
     })
+    .concat(resumeItem(input.blockedTimers?.() ?? [], termChats, workerChats, input, now))
     .filter((item) => scope === 'all' || item.relation !== 'unlinked')
     .sort(
       (a, b) =>

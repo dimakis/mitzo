@@ -156,9 +156,13 @@ export function createSessionPromptPort(
       meta.cwd !== admission.workspace.cwd ||
       (meta.ordinaryWorkspaceId ?? meta.repositoryWorkspaceId) !== admission.workspace.workspaceId
     )
+      // Also seen transiently while another command holds the latest admission
+      // (reserved/uncertain) or a restart is settling, so the scheduler may
+      // retry it a bounded number of times; nothing was admitted.
       throw new SessionPromptError(
         'Open this ordinary session and send a message before scheduling work in it.',
         422,
+        true,
       );
     // closedBy is retained history even after explicit reopening. A current
     // live owner may continue, but a timer cannot cold-resume that closure.
@@ -238,6 +242,7 @@ export function createSessionPromptPort(
         throw new SessionPromptError(
           'The session needs attention before it can resume. Open the session, then resume its timer.',
           422,
+          true,
         );
     }
     const { catalog, result } = entry.ordinaryRepositoryRuntimeInventory(
@@ -275,7 +280,7 @@ export function createSessionPromptPort(
         ? !workspace.sandbox
         : workspace.directory !== admission.workspace.cwd || !workspace.hostReservation)
     )
-      throw new SessionPromptError('The session workspace is unavailable.', 422);
+      throw new SessionPromptError('The session workspace is unavailable.', 422, true);
     const taskRoot =
       workspace.hostReservation?.taskRoot ??
       (sandboxRepository && chat.BASE_REPO
@@ -567,10 +572,15 @@ export function createSessionPromptPort(
     },
     async inspect(sessionId, auth) {
       const { meta } = target(sessionId, auth);
+      const executing = !!meta.executionPhase && meta.executionPhase !== 'TERMINAL';
+      const uncertain = !executing && ctx.eventStore.hasUncertainOrdinaryCommand(sessionId);
       return {
-        busy:
-          (!!meta.executionPhase && meta.executionPhase !== 'TERMINAL') ||
-          ctx.eventStore.hasUncertainOrdinaryCommand(sessionId),
+        busy: executing || uncertain,
+        ...(executing
+          ? { reason: 'recipient_executing' as const }
+          : uncertain
+            ? { reason: 'uncertain_command' as const }
+            : {}),
       };
     },
     receipt(delivery) {

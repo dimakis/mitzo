@@ -14,9 +14,11 @@ import {
   formatExpiry,
   needsYouType,
   respondFailureCopy,
+  resumeOutcomeCopy,
   sortNeedsYou,
   type NeedsYouDecision,
   type NeedsYouEntry,
+  type ResumeTimersResult,
 } from '../lib/needs-you';
 import type { LiveRead } from '../hooks/useLiveRead';
 import type { InboxNeeds } from '../hooks/useCosSeat';
@@ -33,6 +35,7 @@ function Row({
   busy,
   error,
   onRespond,
+  onResume,
 }: {
   entry: NeedsYouEntry;
   /** The full Inbox record, needed to review the complete request before deciding. */
@@ -43,6 +46,7 @@ function Row({
   busy: boolean;
   error?: string;
   onRespond: (decision: NeedsYouDecision) => void;
+  onResume: () => void;
 }) {
   const id = useId();
   const left = entry.expiresAt === undefined ? undefined : entry.expiresAt - now;
@@ -82,6 +86,17 @@ function Row({
             <UiIcon name="down" size={16} />
           </span>
         </button>
+        {entry.resume && (
+          <button
+            type="button"
+            className="home-secondary needs-you-resume"
+            disabled={busy}
+            aria-label={`Resume: ${entry.asked}`}
+            onClick={onResume}
+          >
+            {busy ? 'Resuming…' : 'Resume'}
+          </button>
+        )}
         <Link
           className="needs-you-jump"
           to={entry.target}
@@ -91,6 +106,12 @@ function Row({
           <UiIcon name="forward" size={20} />
         </Link>
       </div>
+      {error && entry.resume && !open && (
+        // One-tap actions report their failure without expanding the row.
+        <p className="needs-you-error" role="alert">
+          {error}
+        </p>
+      )}
       {open && (
         <div id={id} className="needs-you-detail">
           {decidable ? (
@@ -107,11 +128,13 @@ function Row({
               <p className="workspace-muted">
                 {expired
                   ? 'This request has expired. Its chat shows what happened next.'
-                  : entry.respond
-                    ? 'Open the chat to review the full request.'
-                    : entry.kind === 'inbox'
-                      ? 'Review this in Inbox.'
-                      : 'This request is answered in its own chat.'}
+                  : entry.kind === 'resume'
+                    ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
+                    : entry.respond
+                      ? 'Open the chat to review the full request.'
+                      : entry.kind === 'inbox'
+                        ? 'Review this in Inbox.'
+                        : 'This request is answered in its own chat.'}
               </p>
               <Link className="home-secondary" to={entry.target}>
                 {entry.targetLabel}
@@ -209,6 +232,47 @@ export const NeedsYouList = forwardRef<
     setErrors((old) => ({ ...old, [id]: respondFailureCopy(code, status) }));
   }
 
+  async function resume(entry: NeedsYouEntry) {
+    if (busy || !entry.resume) return;
+    const { id } = entry;
+    const { path, timers } = entry.resume;
+    setBusy(id);
+    setNotice('');
+    setErrors(({ [id]: _cleared, ...rest }) => rest);
+    let status = 0;
+    try {
+      // A repeat of this exact request is idempotent per timer.
+      const response = await apiFetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId: crypto.randomUUID(), timers }),
+      });
+      status = response.status;
+      if (response.ok) {
+        const result = (await response.json().catch(() => ({}))) as ResumeTimersResult;
+        setNotice(resumeOutcomeCopy(result, timers.length));
+        return;
+      }
+    } catch {
+      status = 0;
+    } finally {
+      setBusy(null);
+      seatView.refresh();
+    }
+    console.warn('Needs you timer resume failed', {
+      stage: 'today_needs_you_resume',
+      code: status ? `http_${status}` : 'no_response',
+      timers: timers.length,
+    });
+    setErrors((old) => ({
+      ...old,
+      [id]:
+        status === 401 || status === 403
+          ? 'Sign in again to resume these timers.'
+          : 'Mitzo couldn’t confirm the timers resumed. Refresh before trying again.',
+    }));
+  }
+
   return (
     <section className="needs-you" aria-labelledby="needs-you-title">
       <div className="needs-you-heading">
@@ -273,6 +337,7 @@ export const NeedsYouList = forwardRef<
                   busy={busy === entry.id}
                   error={errors[entry.id]}
                   onRespond={(decision) => void respond(entry, decision)}
+                  onResume={() => void resume(entry)}
                 />
               ))}
             </ul>

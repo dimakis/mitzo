@@ -3,6 +3,7 @@ import {
   SessionMessageSendSchema,
   type PrMonitorDeliveryReason,
 } from '@mitzo/protocol';
+import { createHash } from 'node:crypto';
 import { createLogger } from './logger.js';
 import type { AuthSession } from './auth.js';
 import type { PrWakeSource } from './pr-monitor-delivery.js';
@@ -17,7 +18,10 @@ export interface SessionPromptPort {
   maintenanceHeld?(): boolean;
   sessions?(auth: AuthSession): Promise<Array<{ sessionId: string; title: string }>>;
   authorized(auth: AuthSession): boolean;
-  inspect(sessionId: string, auth: AuthSession): Promise<{ busy: boolean }>;
+  inspect(
+    sessionId: string,
+    auth: AuthSession,
+  ): Promise<{ busy: boolean; reason?: SessionPromptDeferral }>;
   deliver(
     delivery: SessionPromptDelivery,
     signal: AbortSignal,
@@ -38,6 +42,29 @@ class PrWakeCancelled extends Error {
   constructor(readonly reason: PrMonitorDeliveryReason) {
     super(reason);
   }
+}
+/** Why a due prompt is waiting. `uncertain_command` needs the recipient's own
+ * receipt reconciliation; nothing here resends or settles it. */
+export type SessionPromptDeferral =
+  'recipient_busy' | 'recipient_executing' | 'uncertain_command' | 'maintenance';
+/** Stable per-timer request ID derived from one operator request (UUID form). */
+function derivedRequestId(requestId: string, timerId: string) {
+  const hex = createHash('sha256').update(`${requestId}:${timerId}`).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+function deliveryFields(delivery: SessionPromptDelivery) {
+  return {
+    deliveryId: delivery.id,
+    commandId: delivery.commandId,
+    kind: delivery.kind,
+    timerId: delivery.timerId,
+    sessionId: delivery.recipientSessionId,
+    senderSessionId: delivery.senderSessionId,
+  };
+}
+/** Error class and message only: no stack, payload or credential material. */
+function diagnosticCause(error: unknown) {
+  return error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 300) : typeof error;
 }
 export function sessionPromptReceipt(delivery: SessionPromptDelivery) {
   return {
@@ -61,6 +88,8 @@ export class SessionPromptService {
   private passiveRun?: Promise<void>;
   private readonly controllers = new Map<string, AbortController>();
   private readonly inFlight = new Map<string, Promise<void>>();
+  /** Last logged wait reason per delivery, so a long wait logs once per change. */
+  private readonly deferrals = new Map<string, SessionPromptDeferral>();
   constructor(
     readonly store: SessionPromptStore,
     private readonly port: SessionPromptPort,
@@ -216,14 +245,22 @@ export class SessionPromptService {
   }
   private async runPrompts() {
     // Reconcile retained uncertain delivery even after a timer has been paused.
+    // A claim interrupted mid-dispatch (for example by a restart) stays
+    // uncertain until its receipt appears: it is never resent automatically.
     for (const delivery of this.store.deliveries(['dispatching', 'uncertain'])) {
       if (this.receipt(delivery) === 'accepted') this.store.finish(delivery.id, 'accepted', null);
-      else if (delivery.state === 'dispatching')
+      else if (delivery.state === 'dispatching') {
         this.store.finish(
           delivery.id,
           'uncertain',
           'An earlier check was interrupted. Its original delivery must be verified.',
         );
+        log.warn('Interrupted session prompt needs receipt reconciliation', {
+          stage: 'reconcile',
+          code: 'session_prompt_uncertain',
+          ...deliveryFields(delivery),
+        });
+      }
     }
     const groups = new Map<string, SessionPromptDelivery[]>();
     for (const delivery of this.store.due()) {
@@ -274,6 +311,65 @@ export class SessionPromptService {
         'Delivery acceptance is uncertain. Reconcile its original receipt before removal.',
       );
   }
+  private noteDeferral(delivery: SessionPromptDelivery, reason: SessionPromptDeferral | null) {
+    if (!reason) {
+      this.deferrals.delete(delivery.id);
+      return;
+    }
+    if (this.deferrals.get(delivery.id) === reason) return;
+    this.deferrals.set(delivery.id, reason);
+    log.info('Session prompt waiting for its recipient', {
+      stage: 'eligibility',
+      code: `session_prompt_waiting_${reason}`,
+      ...deliveryFields(delivery),
+      waitingMs: Math.max(0, Date.now() - delivery.createdAt),
+    });
+  }
+  /** Blocked timers the operator can resume in one action. */
+  resumableTimers() {
+    return this.store.resumableBlockedTimers();
+  }
+  /** Operator one-tap resume of exactly the reviewed blocked timers. Each is
+   * the ordinary timer resume (fresh revision, current login, its own derived
+   * request ID), so a repeat of the same request is idempotent per timer. A
+   * timer with an uncertain delivery is refused by that resume and reported;
+   * nothing is resent and no permission is added. */
+  resumeBlocked(
+    auth: AuthSession,
+    requestId: string,
+    timers: Array<{ id: string; expectedRevision: number }>,
+  ) {
+    this.authorize(auth);
+    return timers.map(({ id, expectedRevision }) => {
+      try {
+        const timer = this.change(
+          id,
+          { action: 'resume', expectedRevision, requestId: derivedRequestId(requestId, id) },
+          auth,
+        );
+        log.info('Blocked timer resumed by operator', {
+          stage: 'operator_resume',
+          code: 'session_timer_resumed',
+          timerId: id,
+          sessionId: timer.sessionId,
+        });
+        return { id, outcome: 'resumed' as const, timer };
+      } catch (error) {
+        const message =
+          error instanceof SessionPromptError
+            ? error.message
+            : 'Timers are temporarily unavailable.';
+        log.warn('Blocked timer resume refused', {
+          stage: 'operator_resume',
+          code: 'session_timer_resume_refused',
+          timerId: id,
+          error: message,
+          ...(error instanceof SessionPromptError ? {} : { cause: diagnosticCause(error) }),
+        });
+        return { id, outcome: 'refused' as const, error: message };
+      }
+    });
+  }
   private process(delivery: SessionPromptDelivery): Promise<void> {
     const completion = this.dispatch(delivery).finally(() => this.inFlight.delete(delivery.id));
     this.inFlight.set(delivery.id, completion);
@@ -299,9 +395,15 @@ export class SessionPromptService {
         this.store.assertDeliveryCurrent(delivery.id);
       };
       current();
-      const { busy } = await this.port.inspect(delivery.recipientSessionId, delivery.auth);
+      const { busy, reason } = await this.port.inspect(delivery.recipientSessionId, delivery.auth);
       current();
-      if (busy || this.port.maintenanceHeld?.()) return;
+      const deferral = busy
+        ? (reason ?? 'recipient_busy')
+        : this.port.maintenanceHeld?.()
+          ? 'maintenance'
+          : null;
+      this.noteDeferral(delivery, deferral);
+      if (deferral) return;
       claimed = this.store.claim(delivery.id);
       if (!claimed) return;
       current();
@@ -332,6 +434,18 @@ export class SessionPromptService {
         return;
       }
       const receipt = claimed ? this.receipt(delivery) : 'absent';
+      // Deploy/restart: shutdown aborted an attempt that admitted nothing. It
+      // is not a verdict on the recipient, so the same request stays queued
+      // for the next process (and its timer stays active).
+      if (this.closed && receipt === 'absent' && delivery.kind !== 'pr-monitor') {
+        if (claimed) this.store.requeue(delivery.id);
+        log.info('Session prompt left queued across shutdown', {
+          stage: 'dispatch',
+          code: 'session_prompt_shutdown_deferred',
+          ...deliveryFields(delivery),
+        });
+        return;
+      }
       const message =
         error instanceof SessionPromptError
           ? error.message
@@ -340,8 +454,45 @@ export class SessionPromptService {
             : controller.signal.aborted
               ? 'Check cancelled before confirmed acceptance.'
               : 'The session could not accept this prompt. Open the session and check its status before resuming.';
+      // A refusal that admitted nothing (no command receipt) because the
+      // recipient was not ready is retried later under the same identity.
+      // Revoked authority, stopped or removed chats, changed timers and
+      // cancellations are final; uncertain admission is never retried.
+      const retryable =
+        receipt === 'absent' &&
+        !this.closed &&
+        !controller.signal.aborted &&
+        !(error instanceof PrWakeCancelled) &&
+        (error instanceof SessionPromptError ? error.retryable : true);
+      const retryAt = retryable ? this.store.retry(delivery.id, message) : null;
+      if (retryAt !== null) {
+        log.info('Session prompt deferred until the recipient is ready', {
+          stage: 'dispatch',
+          code: 'session_prompt_retry_scheduled',
+          ...deliveryFields(delivery),
+          attempt: (delivery.refusals ?? 0) + 1,
+          retryAt,
+          error: message,
+          ...(error instanceof SessionPromptError ? {} : { cause: diagnosticCause(error) }),
+        });
+        return;
+      }
       const state =
         receipt === 'accepted' ? 'accepted' : receipt === 'uncertain' ? 'uncertain' : 'failed';
+      if (delivery.kind !== 'pr-monitor' && state !== 'accepted')
+        log.warn('Session prompt not delivered', {
+          stage: claimed ? 'admission' : 'eligibility',
+          code:
+            state === 'uncertain'
+              ? 'session_prompt_uncertain'
+              : retryable
+                ? 'session_prompt_retries_exhausted'
+                : 'session_prompt_refused',
+          ...deliveryFields(delivery),
+          receipt,
+          error: message,
+          ...(error instanceof SessionPromptError ? {} : { cause: diagnosticCause(error) }),
+        });
       this.store.finish(
         delivery.id,
         state,
@@ -364,6 +515,7 @@ export class SessionPromptService {
         });
     } finally {
       this.controllers.delete(delivery.id);
+      if (claimed) this.deferrals.delete(delivery.id);
     }
   }
   close() {

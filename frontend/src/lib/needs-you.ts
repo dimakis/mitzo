@@ -25,12 +25,15 @@ export interface NeedsYouEntry {
   targetLabel: string;
   /** Present only where the existing authority model allows answering outside the chat. */
   respond: { sessionId: string; decisions: NeedsYouDecision[] } | null;
+  /** kind `resume`: the exact blocked timers one tap resumes. */
+  resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
 }
 
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   approval: 'Approval',
   question: 'Question',
   inbox: 'Inbox',
+  resume: 'Timers',
 };
 export const needsYouType = (entry: NeedsYouEntry) => TYPE_LABELS[entry.kind];
 
@@ -47,7 +50,12 @@ export function entryFromSeatItem(
     (item.kind === 'inbox' ? 'Inbox' : 'Untitled chat');
   const decisions = (item.respond?.decisions ?? []).filter((d) => DECISIONS.includes(d));
   // Only same-origin chat links are followed; anything else falls back to Inbox.
-  const chatHref = item.chat?.href.startsWith('/chat/') ? item.chat.href : null;
+  const firstTimerChat = item.kind === 'resume' ? item.resume?.timers[0]?.sessionId : undefined;
+  const chatHref = item.chat?.href.startsWith('/chat/')
+    ? item.chat.href
+    : firstTimerChat
+      ? `/chat/${encodeURIComponent(firstTimerChat)}`
+      : null;
   const inboxHref = item.inboxHref?.startsWith('/inbox') ? item.inboxHref : null;
   return {
     id: item.id,
@@ -62,7 +70,34 @@ export function entryFromSeatItem(
     targetLabel: chatHref ? 'Open chat' : 'Open in Inbox',
     respond:
       item.respond && decisions.length ? { sessionId: item.respond.sessionId, decisions } : null,
+    // Only the same-origin timer route is followed.
+    ...(item.kind === 'resume' &&
+    item.resume?.path === '/api/session-timers/resume-blocked' &&
+    item.resume.timers.length
+      ? {
+          resume: {
+            path: item.resume.path,
+            timers: item.resume.timers.map(({ id, expectedRevision }) => ({
+              id,
+              expectedRevision,
+            })),
+          },
+        }
+      : {}),
   };
+}
+
+export interface ResumeTimersResult {
+  results?: Array<{ id: string; outcome: 'resumed' | 'refused'; error?: string }>;
+}
+
+/** Stable copy after a one-tap resume; partial refusals name how many remain. */
+export function resumeOutcomeCopy(result: ResumeTimersResult, requested: number): string {
+  const results = result.results ?? [];
+  const resumed = results.filter((r) => r.outcome === 'resumed').length;
+  const refused = results.filter((r) => r.outcome === 'refused');
+  if (!refused.length) return `Resumed ${resumed} of ${requested} timers.`;
+  return `Resumed ${resumed} of ${requested} timers. ${refused.length} could not resume: ${refused[0]!.error ?? 'refused'}`;
 }
 
 const EXCERPT_FIELDS = ['command', 'url', 'file_path', 'path', 'query', 'description'] as const;

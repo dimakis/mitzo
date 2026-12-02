@@ -147,7 +147,7 @@ it('keeps only Needs you counts in the retained artifact, never request content'
   expect(state.needsYou).toEqual({
     scope: 'all',
     count: 2,
-    byKind: { approval: 1, question: 0, inbox: 1 },
+    byKind: { approval: 1, question: 0, inbox: 1, resume: 0 },
     byRelation: { seat: 0, worker: 0, unlinked: 2 },
   });
 });
