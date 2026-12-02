@@ -23,6 +23,8 @@ import {
 } from '../credential-sdk-boundary.js';
 import { sdkLaunchChild, sdkLaunchPayload, sdkLaunchText } from './fixtures/sdk-launch-child.js';
 import { registerWorkspaceRuntimeAuthorityPaths } from '../workspace-runtime-private-paths.js';
+import { freezeDenyOnlyReadPatterns } from '../repository-read-denials.js';
+import { freezeNativeReadExclusions } from '../native-file-operation.js';
 const mocked = vi.hoisted(() => ({ spawn: vi.fn(), dependencies: vi.fn() }));
 vi.mock('node:child_process', async (original) => ({
   ...(await original<object>()),
@@ -121,6 +123,11 @@ it('captures the complete actual SDK read projection only after its owned launch
     ]),
   );
   projection.assertCurrentSync();
+  // The local repository reader admits exactly this projection.
+  expect(freezeDenyOnlyReadPatterns(projection.deniedReadPatterns)).toEqual(
+    projection.deniedReadPatterns,
+  );
+  expect(freezeNativeReadExclusions(projection.deniedRoots)).toEqual(projection.deniedRoots);
   expect(() => (projection.deniedRoots as string[]).splice(0)).toThrow();
   handle.emit('close', 0, null);
 });
