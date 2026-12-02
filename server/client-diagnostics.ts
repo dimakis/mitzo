@@ -1,13 +1,38 @@
-import express, { type ErrorRequestHandler } from 'express';
+import express, { type ErrorRequestHandler, type RequestHandler } from 'express';
 import { z } from 'zod';
 import { TRANSPORT_RESET_REASONS } from '@mitzo/protocol';
 import { createLogger } from './logger.js';
 
 const log = createLogger('client-diagnostics');
 
-// Boot, error and chat-stream reset beacons from the web/iOS client. They carry
-// the bundle build, stack frames and stable reason codes only: never error
-// messages, session identifiers, chat content or credentials.
+/** Response header naming the frontend bundle this server serves. */
+export const CLIENT_BUILD_HEADER = 'X-Mitzo-Build';
+
+/**
+ * The served frontend's bundle identity: its content-hashed entry chunk (for
+ * example `index-BBpSwbV1`). A client compares it with its own entry to detect
+ * that it is running another release (a long-lived tab or a native bundle).
+ * Unbuilt development HTML has none.
+ */
+export function frontendBuildId(indexHtml: string): string | null {
+  return (
+    /<script\b[^>]*\bsrc="[^"]*\/assets\/(index-[A-Za-z0-9_-]+)\.js"/.exec(indexHtml)?.[1] ?? null
+  );
+}
+
+/** Label every response with the served bundle; absent when nothing is built. */
+export function clientBuildHeader(build: () => string | null): RequestHandler {
+  return (_req, res, next) => {
+    const id = build();
+    if (id) res.setHeader(CLIENT_BUILD_HEADER, id);
+    next();
+  };
+}
+
+// Boot, error, unreadable-response and chat-stream reset beacons from the
+// web/iOS client. They carry the bundle build, stack frames, response
+// structure and stable reason codes only: never error messages, response
+// values, session identifiers, chat content or credentials.
 const ClientContext = {
   build: z.object({
     sha: z.string().regex(/^(?:[a-f0-9]{7,40}|unknown)$/),
@@ -17,6 +42,11 @@ const ClientContext = {
   route: z.string().regex(/^[a-z0-9-]{0,40}$/),
   uptimeMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
 };
+const bundle = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{1,80}$/)
+  .nullable();
+const issueText = z.string().max(120);
 const ClientEvent = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('boot'), ...ClientContext }),
   z.object({
@@ -32,6 +62,26 @@ const ClientEvent = z.discriminatedUnion('kind', [
     ...ClientContext,
     reason: z.enum(TRANSPORT_RESET_REASONS),
     watchedSessions: z.number().int().nonnegative().max(1000),
+  }),
+  // A successful server response this client's schemas rejected: usually release skew.
+  z.strictObject({
+    kind: z.literal('response_invalid'),
+    ...ClientContext,
+    apiRoute: z
+      .string()
+      .max(300)
+      .regex(/^\/api\/[^?#]*$/),
+    issues: z
+      .array(
+        z.strictObject({
+          code: issueText,
+          path: issueText,
+          keys: z.array(issueText).max(10).optional(),
+        }),
+      )
+      .max(10),
+    clientBundle: bundle,
+    serverBundle: bundle,
   }),
 ]);
 
@@ -83,6 +133,17 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
         code: 'client_transport_reset',
         reason: event.reason,
         watchedSessions: event.watchedSessions,
+        ...context,
+      });
+    else if (event.kind === 'response_invalid')
+      log.warn('Client could not read a server response', {
+        code: 'client_response_invalid',
+        apiRoute: event.apiRoute,
+        issues: event.issues,
+        clientBundle: event.clientBundle,
+        serverBundle: event.serverBundle,
+        bundleSkew:
+          !!event.clientBundle && !!event.serverBundle && event.clientBundle !== event.serverBundle,
         ...context,
       });
     else

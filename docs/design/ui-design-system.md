@@ -3255,3 +3255,38 @@ focus restoration, reduced motion, semantic tokens and mobile touch targets.
 Async results belong to their original chat/review scope. Withdrawn envelopes
 remain in a separate per-command archive, outside active outbox capacity; they
 are not accepted-delivery markers and cannot clear the composer.
+
+## Chief of Staff seat entry points (CoS seat mockup v002, location A)
+
+Today shows one Chief of Staff seat card above Pinned to Today. The card is a
+distinct actionable unit approved in mockup v002: state badge, term, the term
+chat's name and context use, then Needs you, Merge queue and Incidents counts
+and **Open seat** / **Ledgers**. Counts link to the term chat with a `ledgers`
+parameter that the seat chat's Ledgers page/panel owns. Check-ins and stuck-turn
+state appear once term rotation reports them; the card never invents them.
+Chats and the desktop session panel pin the seat as their first row, reusing
+the pinned-row geometry with the outline `seat` (briefcase) icon. No tab or rail
+item is added.
+
+Needs you inside the card is the one place for every pending approval, question
+and Inbox request across chats. It uses rows, not nested cards: what is asked,
+a one-line excerpt, the chat name, type, age and expiry, soonest deadline first,
+with expiry under two minutes marked urgent. Each row has a 44px jump to its
+chat (or Inbox). Rows come from the seat store's Needs you view, whose `respond`
+descriptor decides what can be answered in place. Expanding such a row shows the
+existing Inbox `RequestDetail` with the complete request, narrowed to the
+permitted Allow once and Deny; the answer is Inbox's interactive
+`{sessionId, decision}` request to the existing notification respond route (native
+push-action fields are never sent). A repeat after an unconfirmed reply is safe:
+the route refuses an already-settled request. Questions,
+host reviews and conversation access open their chat. A refused or unconfirmed
+decision stays visible with its reason and never claims an outcome.
+
+Seat data comes only through `lib/cos-seat.ts`. A missing route, store error or
+malformed reply shows **Unavailable** with unavailable counts and Try again,
+never an empty or green card; no seat shows **Not set up** and a seat without a
+term shows **No term**. A failed refresh keeps the last values with a stale
+warning. While the seat store is unavailable, Needs you reads Inbox directly
+with the same conservative answer rule, so approvals stay reachable. Offline
+captures cover phone and desktop, dark and light, ready, review and unavailable
+states (`tests/offline/cos-seat.spec.ts`).

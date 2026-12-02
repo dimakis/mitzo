@@ -155,6 +155,8 @@ for (const { theme, sourceStatus } of sourceCases)
           json: { sessionId: 'planning', config: null, seats: [], deliveries: [] },
         });
       if (path === '/api/accounts') return route.fulfill({ json: [account] });
+      // No Chief of Staff seat: the pinned seat row stays hidden (cos-seat.spec covers it).
+      if (path === '/api/seats') return route.fulfill({ json: { seats: [] } });
       if (path === '/api/sessions')
         return route.fulfill({
           json: {

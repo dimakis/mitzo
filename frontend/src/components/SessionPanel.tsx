@@ -16,6 +16,7 @@ import { useSessionInteraction, type SessionActionPoint } from '../hooks/useSess
 import { SessionSearchBar } from './SessionSearchBar';
 import { ActiveSessionsList } from './ActiveSessionsList';
 import { ConversationPins } from './ConversationPins';
+import { CosSeatPinnedRow } from './CosSeatPinnedRow';
 import { SessionContextMenu, type SessionMenuState } from './SessionContextMenu';
 import { SessionRemovalDialog } from './SessionRemovalDialog';
 import { SessionRenameDialog } from './SessionRenameDialog';
@@ -194,6 +195,7 @@ export function SessionPanel({ activeSessionId, onSelectSession, onNewChat }: Se
           Tree
         </button>
       </div>
+      <CosSeatPinnedRow activeChatId={activeSessionId} onOpen={onSelectSession} />
       <ConversationPins
         sessions={ordered}
         activities={displayById}

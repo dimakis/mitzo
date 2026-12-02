@@ -1,3 +1,4 @@
+import { ResponseValidationError } from '../response-validation.js';
 import { expect, it, vi } from 'vitest';
 import { ZodError } from 'zod';
 import { EventStore } from '@mitzo/protocol/event-store';
@@ -148,7 +149,7 @@ const invalidPages: Array<[string, unknown]> = [
 it.each(invalidPages)('refuses %s responses without another request', async (_label, body) => {
   const fetch = vi.fn().mockResolvedValue(response(body));
   await expect(new CollaborationApiClient(fetch).listForSession(source)).rejects.toBeInstanceOf(
-    ZodError,
+    ResponseValidationError,
   );
   expect(fetch).toHaveBeenCalledTimes(1);
 });
@@ -157,7 +158,7 @@ it.each([4, 5])('refuses a stale row %i at or before the requested cursor', asyn
   const fetch = vi.fn().mockResolvedValue(response({ collaborations: [row(n)], nextCursor: null }));
   await expect(
     new CollaborationApiClient(fetch).listForSession(source, uuid(5)),
-  ).rejects.toBeInstanceOf(ZodError);
+  ).rejects.toBeInstanceOf(ResponseValidationError);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 

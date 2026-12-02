@@ -355,6 +355,7 @@ jobs:
           path: |
             test-results/offline/**/session-library-*.png
             test-results/offline/**/conversation-tree-*.png
+            test-results/offline/**/cos-seat-*.png
           retention-days: 7
           if-no-files-found: ignore
 

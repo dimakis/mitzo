@@ -83,6 +83,16 @@ describe('CORS middleware', () => {
     const res = await request(server).get('/api/version').set('Origin', 'capacitor://localhost');
     expect(res.headers['access-control-allow-origin']).toBe('capacitor://localhost');
     expect(res.headers['access-control-allow-credentials']).toBe('true');
+    // The iOS webview is cross-origin: it can only compare bundles if this is exposed.
+    expect(res.headers['access-control-expose-headers']).toContain('X-Mitzo-Build');
+  });
+
+  it('accepts client diagnostics only from an authenticated client', async () => {
+    const res = await request(server)
+      .post('/api/telemetry/client/events')
+      .set('Origin', 'capacitor://localhost')
+      .send({ kind: 'boot' });
+    expect(res.status).toBe(401);
   });
 
   it('exposes the original download filename to the authenticated iOS webview', async () => {
