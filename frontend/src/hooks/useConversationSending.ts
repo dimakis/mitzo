@@ -180,13 +180,14 @@ export function useConversationSending(options: {
     },
     [draftId],
   );
-  // Only an explicit check (the user's "Check original request") is a visible
-  // refresh. The retained-request poll observes in the background so it never
-  // toggles the conversation's loading state on every tick.
+  // The retained-request poll observes in the background so it never toggles
+  // the conversation's loading state on every tick. An explicit check (the
+  // user's "Check original request") and a terminal observation use a fresh
+  // foreground read: an observation may join a read that predates the
+  // terminal receipt, and the journal must not retire against that view.
   const check = useCallback(
     async (explicit = false) => {
       if (!valid() || !group || busy.current === owner || checking.current === owner) return;
-      const renew = explicit || !observe ? refresh : observe;
       checking.current = owner;
       try {
         for (const original of [...requests.current]) {
@@ -194,7 +195,7 @@ export function useConversationSending(options: {
             throw Error('The original request belongs to another login or conversation.');
           const { terminal } = await api.observeSend(group, original.input);
           if (!valid()) return;
-          await renew();
+          await (explicit || terminal || !observe ? refresh : observe)();
           if (!valid()) return;
           // Visible text is not proof that native effects have settled. Renew the
           // exact request after the refresh await before retiring its journal.

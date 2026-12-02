@@ -882,11 +882,10 @@ function SharedConversationBodyContent({
     sendDisabledAction: {
       label: sending.pending ? 'Check original request' : 'Refresh conversation',
       onClick: () => {
-        if (sending.pending) void sending.check(true);
-        else {
-          void presentation.refresh();
-          void sending.check(true);
-        }
+        // Always a visible refresh: check() returns early while a background
+        // poll is already checking, so it alone could drop this click silently.
+        void presentation.refresh();
+        void sending.check(true);
       },
     },
     onSend: submitSharedPrompt,

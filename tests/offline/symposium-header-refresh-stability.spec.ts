@@ -54,7 +54,7 @@ async function geometry(page: Page) {
 
 test('Symposium header keeps its geometry through polling, stale and refreshing states', async ({
   page,
-}) => {
+}, info) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
   const files = (await bundle).outputFiles!;
@@ -163,12 +163,14 @@ test('Symposium header keeps its geometry through polling, stale and refreshing 
   expect(conversationReads).toBeGreaterThan(readsBefore);
   for (const sample of samples) expect(sample).toEqual(baseline);
   await expect(heading.getByLabel('Agent membership is refreshing')).toHaveCount(0);
+  await heading.screenshot({ path: info.outputPath('header-current.png') });
 
   // 2. A failing background read shows stale status in the reserved slot.
   mode = 'fail';
   const stale = heading.getByLabel('Agent membership could not be refreshed', { exact: true });
   await expect(stale).toBeVisible();
   expect(await geometry(page)).toEqual(baseline);
+  await heading.screenshot({ path: info.outputPath('header-stale.png') });
 
   // 3. A slow user-initiated refresh shows refreshing status in the same slot.
   mode = 'held';
@@ -179,6 +181,7 @@ test('Symposium header keeps its geometry through polling, stale and refreshing 
   const refreshing = heading.getByLabel('Agent membership is refreshing', { exact: true });
   await expect(refreshing).toBeVisible();
   expect(await geometry(page)).toEqual(baseline);
+  await heading.screenshot({ path: info.outputPath('header-refreshing.png') });
 
   // 4. Completion returns to current without moving anything.
   mode = 'ok';

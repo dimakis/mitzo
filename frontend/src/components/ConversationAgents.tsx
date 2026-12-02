@@ -333,8 +333,9 @@ function ConversationAgentsBody({
             {sharedIdentity ? (
               <span className="conversation-shared-identity" data-state={sharedIdentity.state}>
                 <strong>{sharedConversationLabel(sharedIdentity.agentCount)}</strong>
-                {/* One line in every state: the status mark always reserves its
-                    slot so refresh/stale changes never move the header. */}
+                {/* The status slot is always reserved, so refresh/stale changes
+                    never move the header. States differ by glyph shape, not
+                    colour alone: a loader while refreshing, a warning if stale. */}
                 <span
                   className="conversation-shared-identity-status"
                   {...(sharedIdentity.state === 'current'
@@ -344,7 +345,14 @@ function ConversationAgentsBody({
                         'aria-label': sharedIdentityStatus[sharedIdentity.state],
                         title: sharedIdentityStatus[sharedIdentity.state],
                       })}
-                />
+                >
+                  {sharedIdentity.state !== 'current' && (
+                    <UiIcon
+                      name={sharedIdentity.state === 'stale' ? 'warning' : 'loading'}
+                      size={16}
+                    />
+                  )}
+                </span>
               </span>
             ) : (
               namesVisible && (
