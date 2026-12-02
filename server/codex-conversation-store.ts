@@ -33,6 +33,7 @@ import {
   type OpenShellCodexCustody,
 } from './openshell-codex-custody.js';
 import type { RuntimeMigration } from './openshell-runtime-migration.js';
+import { sameOpenShellRouteAuthority } from './openshell-route-authority.js';
 import {
   HostCodexCustodySchema,
   HostCodexCompanionUpgradePlanSchema,
@@ -1274,8 +1275,11 @@ export class CodexConversationStore {
         if (row.migration_binding !== row.binding)
           throw new Error('Runtime migration account binding changed');
         const migration = JSON.parse(row.migration) as RuntimeMigration;
-        add(migration.source, 'migration_source');
-        if (migration.candidate) add(migration.candidate, 'migration_candidate');
+        // Chained history keeps every earlier sandbox owned by this conversation.
+        for (const entry of [...(migration.previous ?? []), migration]) {
+          add(entry.source, 'migration_source');
+          if (entry.candidate) add(entry.candidate, 'migration_candidate');
+        }
       }
       return result;
     });
@@ -1367,6 +1371,67 @@ export class CodexConversationStore {
       return this.readRuntimeMigration(id, binding)!;
     })();
   }
+  /** Replace a committed migration with the next generation toward a new target.
+   * The committed candidate must still be the authoritative mapping and becomes
+   * the new source; the committed record is appended to immutable history. */
+  chainRuntimeMigration(
+    id: string,
+    binding: AccountBinding,
+    committedGeneration: number,
+    record: RuntimeMigration,
+  ) {
+    return this.db.transaction(() => {
+      const committed = this.readRuntimeMigration(id, binding);
+      if (
+        !committed ||
+        committed.generation !== committedGeneration ||
+        committed.phase !== 'committed' ||
+        !committed.candidate ||
+        record.generation !== committedGeneration + 1 ||
+        record.phase !== 'observed' ||
+        record.previous !== undefined
+      )
+        throw new Error('Runtime migration generation changed');
+      const conversation = this.read(id, binding);
+      if (
+        conversation.threadId !== record.identity.thread ||
+        conversation.threadGeneration !== record.threadGeneration
+      )
+        throw new Error('Runtime migration provider thread changed');
+      const owner = this.db
+        .prepare('SELECT owner_kind FROM codex_conversations WHERE id=?')
+        .get(id) as { owner_kind: string | null };
+      if (owner.owner_kind !== 'ordinary')
+        throw new Error('Runtime migration requires authoritative ordinary ownership');
+      // The mapping is legitimately rewritten after commit (model selection,
+      // or the ordinary lifecycle recreating the same named candidate from a
+      // verified checkpoint), so the source must be the current mapping and
+      // keep the committed candidate's sandbox name and routing authority; it
+      // need not equal the historical candidate snapshot.
+      const authoritative = this.readArtifactRuntime(id, binding);
+      const candidate = committed.candidate;
+      if (
+        !authoritative ||
+        !sameArtifactRuntimeIdentity(authoritative, record.source) ||
+        authoritative.runtime.sandboxName !== committed.candidateName ||
+        authoritative.runtime.workspace !== candidate.runtime.workspace ||
+        authoritative.runtime.gateway !== candidate.runtime.gateway ||
+        authoritative.runtime.gatewayEndpoint !== candidate.runtime.gatewayEndpoint ||
+        authoritative.runtime.workdir !== candidate.runtime.workdir ||
+        !sameOpenShellRouteAuthority(authoritative.route, candidate.route)
+      )
+        throw new Error('Runtime migration source ownership differs from committed candidate');
+      const { previous = [], ...history } = committed;
+      const next: RuntimeMigration = { ...record, previous: [...previous, history] };
+      const update = this.db
+        .prepare(
+          'UPDATE codex_runtime_migrations SET generation=?,data=? WHERE conversation_id=? AND binding=? AND generation=?',
+        )
+        .run(next.generation, JSON.stringify(next), id, this.key(binding), committedGeneration);
+      if (update.changes !== 1) throw new Error('Runtime migration generation changed');
+      return next;
+    })();
+  }
   repairRejectedRuntimeMigrationName(id: string, binding: AccountBinding, generation: number) {
     return this.db.transaction(() => {
       const current = this.readRuntimeMigration(id, binding);
@@ -1432,7 +1497,8 @@ export class CodexConversationStore {
         patch.targetImage ||
         patch.targetPolicy ||
         patch.candidateName ||
-        patch.bootstrappedSource !== undefined
+        patch.bootstrappedSource !== undefined ||
+        Object.prototype.hasOwnProperty.call(patch, 'previous')
       )
         throw new Error('Runtime migration immutable origin changed');
       const update = this.db
