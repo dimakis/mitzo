@@ -95,6 +95,42 @@ describe('retention owner classification', () => {
     });
   });
 
+  it('protects a workspace from live paths inside it, not from a live session at an ancestor such as the repository root', () => {
+    const repoRoot = '/repo';
+    const workspace = '/repo/.claude/worktrees/w1';
+    const atRoot = facts({ liveDirectories: () => new Set([repoRoot]) });
+    // A chat whose cwd is the repository root does not own every workspace below it.
+    expect(classifyRetentionOwner(undefined, workspace, atRoot)).toMatchObject({
+      owner: 'unowned',
+    });
+    expect(
+      classifyRetentionOwner(claim({ directory: workspace }), workspace, atRoot),
+    ).toMatchObject({ owner: 'stopped' });
+    expect(() => assertRetentionOwnerIdle({ directory: workspace }, atRoot)).not.toThrow();
+    // The workspace itself or anything inside it still counts as live.
+    for (const live of [workspace, `${workspace}/nested/checkout`])
+      expect(
+        classifyRetentionOwner(
+          undefined,
+          workspace,
+          facts({ liveDirectories: () => new Set([live]) }),
+        ),
+      ).toMatchObject({ owner: 'live', ownerReason: 'session-running' });
+    expect(() =>
+      assertRetentionOwnerIdle(
+        { directory: workspace },
+        facts({ liveDirectories: () => new Set([`${workspace}/nested`]) }),
+      ),
+    ).toThrow(expect.objectContaining({ code: 'owner_live' }));
+    // The workspace's own chat is still checked through its claim.
+    expect(
+      classifyRetentionOwner(claim({ directory: workspace }), workspace, {
+        ...atRoot,
+        isRunning: (id) => id === 'chat',
+      }),
+    ).toMatchObject({ owner: 'live', ownerReason: 'session-running' });
+  });
+
   it('refuses an effect when the owner became live after collection', () => {
     expect(() =>
       assertRetentionOwnerIdle(

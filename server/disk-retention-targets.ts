@@ -33,8 +33,12 @@ export function isWithinDirectory(path: string, directory: string): boolean {
 
 /** Reuses the lifecycle inventory claims. Every claim and live session path at
  * or inside the directory counts, so a nested owner (for example a repository
- * task at `repo-<id>/mgmt`) protects its parent. Anything that might be running
- * or is not settled is `live` or `uncertain`, which the policy never touches. */
+ * task at `repo-<id>/mgmt`) protects its parent. A live path that only contains
+ * the directory does not: a session whose cwd is the repository root would
+ * otherwise mark every workspace under it live and retention would reclaim
+ * nothing. The directory's own owners are still checked through its claims.
+ * Anything that might be running or is not settled is `live` or `uncertain`,
+ * which the policy never touches. */
 export function classifyRetentionOwner(
   claim: WorkspaceLifecycleClaim | readonly WorkspaceLifecycleClaim[] | undefined,
   directory: string,
@@ -49,8 +53,7 @@ export function classifyRetentionOwner(
     sessionIds,
   });
   for (const path of facts.liveDirectories())
-    if (isWithinDirectory(path, directory) || isWithinDirectory(directory, path))
-      return result('live', 'session-running');
+    if (isWithinDirectory(path, directory)) return result('live', 'session-running');
   if (!claims.length) return result('unowned', 'no-owner-claim', true);
   for (const item of claims) {
     if (item.state === 'active' || item.activeCommands > 0 || item.queuedCommands > 0)
