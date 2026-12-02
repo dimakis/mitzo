@@ -1,4 +1,4 @@
-import { forwardRef, useId, useMemo, useState } from 'react';
+import { forwardRef, useId, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { MitzoNotification, NeedsYouView } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
@@ -173,6 +173,7 @@ export const NeedsYouList = forwardRef<
   const [busy, setBusy] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState('');
+  const resumeRequests = useRef(new Map<string, string>());
   const [showAll, setShowAll] = useState(false);
   const source = seatView.value ? seatView : inbox;
   const entries = useMemo(() => {
@@ -240,15 +241,20 @@ export const NeedsYouList = forwardRef<
     setNotice('');
     setErrors(({ [id]: _cleared, ...rest }) => rest);
     let status = 0;
+    // The same reviewed timer set reuses its request ID, so a repeat after a
+    // lost reply is idempotent per timer instead of reporting false refusals.
+    const key = JSON.stringify(timers);
+    const requestId = resumeRequests.current.get(key) ?? crypto.randomUUID();
+    resumeRequests.current.set(key, requestId);
     try {
-      // A repeat of this exact request is idempotent per timer.
       const response = await apiFetch(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ requestId: crypto.randomUUID(), timers }),
+        body: JSON.stringify({ requestId, timers }),
       });
       status = response.status;
       if (response.ok) {
+        resumeRequests.current.delete(key);
         const result = (await response.json().catch(() => ({}))) as ResumeTimersResult;
         setNotice(resumeOutcomeCopy(result, timers.length));
         return;

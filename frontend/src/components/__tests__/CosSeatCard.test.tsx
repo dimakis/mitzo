@@ -318,7 +318,10 @@ describe('CosSeatCard Needs you', () => {
         }),
       ]),
     ];
-    api.resume = ['network'];
+    api.resume = [
+      'network',
+      { status: 200, body: { results: [{ id: 't1', outcome: 'resumed' }] } },
+    ];
     await show();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /^Resume: / }));
@@ -328,6 +331,16 @@ describe('CosSeatCard Needs you', () => {
       'Needs you timer resume failed',
       expect.objectContaining({ stage: 'today_needs_you_resume', code: 'no_response' }),
     );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /^Resume: / }));
+    });
+    // The repeat carries the same request ID, so the server treats it idempotently.
+    const ids = api.calls
+      .filter((c) => c.url === '/api/session-timers/resume-blocked')
+      .map((c) => JSON.parse(String(c.init?.body)).requestId);
+    expect(ids).toHaveLength(2);
+    expect(ids[1]).toBe(ids[0]);
+    expect(screen.getByRole('status').textContent).toBe('Resumed 1 of 1 timers.');
   });
 
   it('sends requests without in-place authority to their chat', async () => {

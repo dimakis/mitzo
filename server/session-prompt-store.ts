@@ -84,6 +84,8 @@ interface TimerEnvelope {
   deliveryId: string | null;
   /** Removal hides the timer; receipts and request deduplication retain their identity. */
   deleted?: true;
+  /** Blocked only because its automatic retries ran out (operator one-tap resume). */
+  retriesExhausted?: true;
 }
 type JsonRow = { data: string };
 
@@ -291,6 +293,8 @@ export class SessionPromptStore {
         );
       timer.revision++;
       timer.updatedAt = now;
+      // Resume, pause, cancel or delete ends the "retries ran out" state.
+      if (input.action !== 'update') delete envelope.retriesExhausted;
       if (['cancel', 'pause', 'update', 'delete'].includes(input.action)) {
         if (previous?.state === 'pending') {
           previous.state = 'cancelled';
@@ -674,16 +678,31 @@ export class SessionPromptStore {
       })
       .immediate();
   }
-  /** Blocked timers whose last check admitted nothing: the operator may resume
-   * them. A timer whose delivery is uncertain is excluded (it needs receipt
-   * reconciliation, never a resend). */
+  /** Blocked timers whose automatic retries ran out without admitting
+   * anything: the operator may resume them. Timers blocked by a final refusal
+   * (revoked login, stopped chat, changed runtime) or an uncertain delivery
+   * are excluded; those need their chat, never a blind resume. */
   resumableBlockedTimers(): SessionTimer[] {
-    return this.list().filter((timer) => {
-      if (timer.status !== 'blocked') return false;
-      const { deliveryId } = this.envelope(timer.id);
-      if (!deliveryId) return true;
-      return !['dispatching', 'uncertain'].includes(this.delivery(deliveryId).state);
-    });
+    return (
+      this.db
+        .prepare(
+          "SELECT data FROM session_prompt_timers WHERE json_extract(data, '$.timer.status')='blocked' ORDER BY rowid DESC",
+        )
+        .all() as JsonRow[]
+    )
+      .map((row) => JSON.parse(row.data) as TimerEnvelope)
+      .filter(
+        (envelope) =>
+          !envelope.deleted &&
+          envelope.retriesExhausted &&
+          (!envelope.deliveryId ||
+            !['dispatching', 'uncertain'].includes(this.delivery(envelope.deliveryId).state)),
+      )
+      .map((envelope) => envelope.timer);
+  }
+  /** True when this delivery has used every automatic retry. */
+  retriesExhausted(id: string): boolean {
+    return (this.delivery(id).refusals ?? 0) >= SESSION_PROMPT_RETRY_DELAYS_MS.length;
   }
   finish(
     id: string,
@@ -728,8 +747,14 @@ export class SessionPromptStore {
           if (timer.status === 'active') {
             timer.status = 'blocked';
             timer.nextRunAt = null;
+            if (
+              state === 'failed' &&
+              (delivery.refusals ?? 0) >= SESSION_PROMPT_RETRY_DELAYS_MS.length
+            )
+              envelope.retriesExhausted = true;
           }
         }
+        if (state === 'accepted') delete envelope.retriesExhausted;
         this.save(envelope);
       })
       .immediate();

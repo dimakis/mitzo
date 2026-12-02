@@ -136,6 +136,8 @@ it('blocks at once for revoked authority, stopped chats and other final refusals
   await f.service.tick();
   expect(f.store.deliveries()[0]!.state).toBe('failed');
   expect(f.store.get(timer.id)).toMatchObject({ status: 'blocked', nextRunAt: null });
+  // A final refusal needs its chat; it is not offered as a blind one-tap resume.
+  expect(f.service.resumableTimers()).toEqual([]);
 });
 
 it('blocks after the bounded retries and offers one operator resume of exactly those timers', async () => {

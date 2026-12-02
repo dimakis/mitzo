@@ -183,7 +183,19 @@ export function needsYouView(input: {
           : null,
       };
     })
-    .concat(resumeItem(input.blockedTimers?.() ?? [], termChats, workerChats, input, now))
+    .concat(
+      resumeItem(
+        // Seat scope: one tap must never resume a timer outside the seat's chats.
+        (input.blockedTimers?.() ?? []).filter(
+          (timer) =>
+            scope === 'all' || termChats.has(timer.sessionId) || workerChats.has(timer.sessionId),
+        ),
+        termChats,
+        workerChats,
+        input,
+        now,
+      ),
+    )
     .filter((item) => scope === 'all' || item.relation !== 'unlinked')
     .sort(
       (a, b) =>

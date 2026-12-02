@@ -246,6 +246,17 @@ it('omits the resume item when no timer is blocked and scopes unlinked timers ou
     scope: 'seat',
   });
   expect(seatOnly.items.some((item) => item.kind === 'resume')).toBe(false);
+  // Mixed: the seat view's one tap carries only the seat's own chats.
+  const mixed = needsYouView({
+    ...base,
+    blockedTimers: () => [blockedTimer('t5', 'worker-a'), blockedTimer('t6', 'unrelated')],
+    scope: 'seat',
+  });
+  expect(mixed.items.find((item) => item.kind === 'resume')).toMatchObject({
+    title: 'Resume 1 timer in 1 chat',
+    relation: 'worker',
+    resume: { timers: [{ id: 't5', sessionId: 'worker-a' }] },
+  });
   const single = needsYouView({ ...base, blockedTimers: () => [blockedTimer('t4', 'worker-a')] });
   expect(single.items.find((item) => item.kind === 'resume')).toMatchObject({
     title: 'Resume 1 timer in 1 chat',

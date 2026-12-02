@@ -85,7 +85,7 @@ export function renderSeatSnapshot(input: {
     lines.push(
       `## Needs you (live Inbox view; counts only)`,
       '',
-      `- ${needsYou.count} pending: ${needsYou.byKind.approval} approvals, ${needsYou.byKind.question} questions, ${needsYou.byKind.inbox} Inbox items`,
+      `- ${needsYou.count} pending: ${needsYou.byKind.approval} approvals, ${needsYou.byKind.question} questions, ${needsYou.byKind.inbox} Inbox items${needsYou.byKind.resume ? `, ${needsYou.byKind.resume} timer resume` : ''}`,
       '',
     );
   for (const name of STORED_SEAT_LEDGERS) {

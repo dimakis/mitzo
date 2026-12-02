@@ -262,6 +262,16 @@ export class SessionPromptService {
         });
       }
     }
+    // Deliveries cancelled while waiting never reach dispatch again.
+    for (const id of this.deferrals.keys()) {
+      let pending: boolean;
+      try {
+        pending = this.store.delivery(id).state === 'pending';
+      } catch {
+        pending = false; // Removed: nothing left to wait for.
+      }
+      if (!pending) this.deferrals.delete(id);
+    }
     const groups = new Map<string, SessionPromptDelivery[]>();
     for (const delivery of this.store.due()) {
       const group = groups.get(delivery.recipientSessionId) ?? [];
@@ -381,6 +391,7 @@ export class SessionPromptService {
     const controller = new AbortController();
     this.controllers.set(delivery.id, controller);
     let claimed = false;
+    let deferred = false;
     try {
       const pr = this.prVerdict(delivery);
       if (pr === 'defer') return;
@@ -403,7 +414,10 @@ export class SessionPromptService {
           ? 'maintenance'
           : null;
       this.noteDeferral(delivery, deferral);
-      if (deferral) return;
+      if (deferral) {
+        deferred = true;
+        return;
+      }
       claimed = this.store.claim(delivery.id);
       if (!claimed) return;
       current();
@@ -485,9 +499,12 @@ export class SessionPromptService {
           code:
             state === 'uncertain'
               ? 'session_prompt_uncertain'
-              : retryable
-                ? 'session_prompt_retries_exhausted'
-                : 'session_prompt_refused',
+              : !retryable
+                ? 'session_prompt_refused'
+                : this.store.retriesExhausted(delivery.id)
+                  ? 'session_prompt_retries_exhausted'
+                  : // Retryable, but the timer changed or the chat closed meanwhile.
+                    'session_prompt_stale',
           ...deliveryFields(delivery),
           receipt,
           error: message,
@@ -515,7 +532,9 @@ export class SessionPromptService {
         });
     } finally {
       this.controllers.delete(delivery.id);
-      if (claimed) this.deferrals.delete(delivery.id);
+      // Keep the wait reason only while the delivery is still waiting on its
+      // recipient; any other end (claim, retry, refusal, cancel) clears it.
+      if (!deferred) this.deferrals.delete(delivery.id);
     }
   }
   close() {
