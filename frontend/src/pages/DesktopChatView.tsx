@@ -62,6 +62,7 @@ import {
 } from '../lib/chat-drafts';
 import { useBriefingChat } from '../hooks/useBriefingChat';
 import { BriefingChatBanner } from '../components/BriefingChatBanner';
+import { SeatTermBanner } from '../components/SeatTermBanner';
 import { ChatAgentProfilePicker } from '../components/ChatAgentProfilePicker';
 import {
   PROFILE_BUILDER_ID,
@@ -1862,6 +1863,7 @@ function DesktopChatViewContent() {
                   lookupLoading={briefingChat.loading}
                 />
                 {!isSymposium && workspaceControls}
+                {!isSymposium && <SeatTermBanner chatId={activeSessionId} />}
               </>
             }
           >

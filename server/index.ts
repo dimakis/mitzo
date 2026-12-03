@@ -6,7 +6,12 @@ import { knowledgePrewarmDiagnostic, localKnowledgeStore } from './knowledge-sto
 import { createDeploymentRuntime } from './deployment-runtime.js';
 import { createDeploymentRouter } from './deployment-routes.js';
 import { getLocalCommit } from './git-version.js';
-import { assertQueueOperator, prMonitorController } from './app.js';
+import {
+  assertQueueOperator,
+  prMonitorController,
+  startSeatRotation,
+  stopSeatRotation,
+} from './app.js';
 import { setSessionActivityObserver } from './session-activity-events.js';
 import { closeTelosMainPublicationRuntime } from './telos-main-publication-runtime.js';
 import { startKnowledgePrewarming } from './knowledge-prewarming.js';
@@ -737,6 +742,8 @@ const sessionPrompts = initializeSessionPrompts(
   v2Ctx,
   prMonitorController,
 );
+// After the prompt queue: rotation moves check-ins and routes seat messages in it.
+startSeatRotation(sessionPrompts);
 const deploymentCommit = getLocalCommit();
 const deploymentRuntime = createDeploymentRuntime(v2Ctx, {
   commit: () => {
@@ -1437,6 +1444,7 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   closeTelosMainPublicationRuntime();
+  stopSeatRotation();
   await closeSessionPrompts();
   deploymentRuntime.close();
   closeTaskExecution();

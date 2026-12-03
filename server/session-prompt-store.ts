@@ -607,11 +607,16 @@ export class SessionPromptStore {
     }
     return delivery;
   }
-  claim(id: string): boolean {
+  /** `recipientSessionId` is the recipient the caller inspected: a delivery
+   * moved to another chat meanwhile (seat term rotation) is not claimed and
+   * stays queued for its new recipient. */
+  claim(id: string, recipientSessionId?: string): boolean {
     return this.db
       .transaction(() => {
         const delivery = this.delivery(id);
         if (delivery.state !== 'pending') return false;
+        if (recipientSessionId !== undefined && delivery.recipientSessionId !== recipientSessionId)
+          return false;
         this.assertDeliveryCurrent(id);
         delivery.state = 'dispatching';
         this.saveDelivery(delivery);
@@ -728,6 +733,9 @@ export class SessionPromptStore {
         if (!delivery.timerId) return;
         const envelope = this.envelope(delivery.timerId),
           timer = envelope.timer;
+        // A delivery detached from its timer (the timer moved to a new seat
+        // term while this one was uncertain) keeps its own receipt only.
+        if (envelope.deliveryId !== id) return;
         timer.updatedAt = now;
         timer.revision++;
         if (state === 'accepted') {
@@ -760,6 +768,128 @@ export class SessionPromptStore {
         }
         if (state === 'accepted') delete envelope.retriesExhausted;
         this.save(envelope);
+      })
+      .immediate();
+  }
+  /**
+   * Seat term rotation: move everything addressed to the old term to the new
+   * one, in one transaction. Idempotent (a second call finds nothing left).
+   *
+   * - Live timers (active, paused, blocked) re-point at the new chat under a new
+   *   revision, keeping their consent and login. A timer blocked only by the old
+   *   chat resumes when its login is still current.
+   * - A queued (unadmitted) check-in, message or PR wake follows the new chat
+   *   under its original identity. A dispatching or uncertain delivery keeps its
+   *   receipt in the old chat and is detached from its timer; it is never resent.
+   */
+  retargetSession(
+    from: string,
+    to: string,
+    authCurrent: (auth: AuthSession) => boolean,
+    /** A queued PR wake follows only once its subscription lives in `to`;
+     * otherwise its fence would cancel it as conversation_unavailable. */
+    prFollows: (subscriptionId: string) => boolean,
+    now = Date.now(),
+  ): { timers: string[]; queuedMessages: number; detached: string[] } {
+    if (from === to) return { timers: [], queuedMessages: 0, detached: [] };
+    return this.db
+      .transaction(() => {
+        this.assertSessionOpen(to);
+        const timers: string[] = [];
+        const detached: string[] = [];
+        let queuedMessages = 0;
+        const rows = this.db.prepare('SELECT data FROM session_prompt_timers').all() as JsonRow[];
+        for (const row of rows) {
+          const envelope = JSON.parse(row.data) as TimerEnvelope;
+          const timer = envelope.timer;
+          if (envelope.deleted || timer.sessionId !== from) continue;
+          if (!['active', 'paused', 'blocked'].includes(timer.status)) continue;
+          timer.sessionId = to;
+          if (timer.sourceSessionId === from) timer.sourceSessionId = to;
+          timer.revision++;
+          timer.updatedAt = now;
+          if (timer.status === 'blocked' && authCurrent(envelope.auth)) {
+            timer.status = 'active';
+            timer.lastError = null;
+            timer.nextRunAt = now + timer.intervalMinutes * 60_000;
+            delete envelope.retriesExhausted;
+          }
+          if (envelope.deliveryId) {
+            const delivery = this.delivery(envelope.deliveryId);
+            if (delivery.state === 'pending') {
+              delivery.recipientSessionId = to;
+              if (delivery.senderSessionId === from) delivery.senderSessionId = to;
+              delivery.timerRevision = timer.revision;
+              this.saveDelivery(delivery);
+            } else if (['dispatching', 'uncertain'].includes(delivery.state)) {
+              detached.push(delivery.id);
+              envelope.deliveryId = null;
+              if (timer.status === 'active' && timer.nextRunAt === null)
+                timer.nextRunAt = now + timer.intervalMinutes * 60_000;
+            } else envelope.deliveryId = null;
+          }
+          this.save(envelope);
+          timers.push(timer.id);
+        }
+        for (const delivery of this.deliveries(['pending'])) {
+          if (delivery.recipientSessionId !== from || delivery.timerId) continue;
+          if (
+            delivery.kind === 'pr-monitor' &&
+            !(delivery.pr && prFollows(delivery.pr.subscriptionId))
+          )
+            continue;
+          delivery.recipientSessionId = to;
+          this.saveDelivery(delivery);
+          queuedMessages++;
+        }
+        return { timers, queuedMessages, detached };
+      })
+      .immediate();
+  }
+  /** One queued agent message addressed to a former seat term follows the
+   * seat to its current term, under its original identity. */
+  retargetDelivery(id: string, to: string): boolean {
+    return this.db
+      .transaction(() => {
+        const delivery = this.delivery(id);
+        if (delivery.state !== 'pending' || delivery.kind !== 'agent') return false;
+        this.assertSessionOpen(to);
+        delivery.recipientSessionId = to;
+        this.saveDelivery(delivery);
+        return true;
+      })
+      .immediate();
+  }
+  /** Logins behind this chat's live timers: the operator's standing consent to
+   * automated prompts there. Read-only; the caller rechecks currency. */
+  timerAuths(sessionId: string): AuthSession[] {
+    return this.list(sessionId)
+      .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status))
+      .map((timer) => ({ ...this.envelope(timer.id).auth }));
+  }
+  /**
+   * End a due check-in without a model turn (its seat's ledgers are unchanged
+   * since the last delivered check-in). The next check-in is scheduled as if
+   * this one ran; nothing is sent and the run count is unchanged.
+   */
+  skipTimerDelivery(id: string, reason: string, now = Date.now()): boolean {
+    return this.db
+      .transaction(() => {
+        const delivery = this.delivery(id);
+        if (delivery.kind !== 'timer' || delivery.state !== 'pending' || !delivery.timerId)
+          return false;
+        const envelope = this.envelope(delivery.timerId),
+          timer = envelope.timer;
+        if (envelope.deliveryId !== id || timer.status !== 'active') return false;
+        delivery.state = 'cancelled';
+        delivery.error = reason;
+        this.saveDelivery(delivery);
+        envelope.deliveryId = null;
+        timer.revision++;
+        timer.updatedAt = now;
+        timer.nextRunAt = now + timer.intervalMinutes * 60_000;
+        this.save(envelope);
+        return true;
       })
       .immediate();
   }

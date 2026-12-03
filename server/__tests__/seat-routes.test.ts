@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
 import request from 'supertest';
-import { afterEach, beforeEach, expect, it } from 'vitest';
-import { SeatStore } from '../seat-store.js';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { SeatError, SeatStore } from '../seat-store.js';
 import { seatRouter } from '../seat-routes.js';
 import type { SeatSnapshotSink } from '../seat-snapshot.js';
 
@@ -165,4 +165,98 @@ it('reports failures with structured codes and keeps the current term on a faile
     .expect(409);
   authorized = false;
   await request(app).get('/api/seats').expect(403);
+});
+
+it('serves rotation state, the chat banner contract and Start it now under the operator login', async () => {
+  const login = { id: 'operator-login', expiresAt: Date.now() + 3_600_000 };
+  const status = {
+    seat: 'cos',
+    term: 1,
+    termChatId: 'term-1',
+    context: 0.4,
+    stuckSince: 1000,
+    rotatesAt: 301_000,
+    waiting: null,
+    rotation: null,
+    settleAvailable: false as const,
+  };
+  const rotation = {
+    status: vi.fn(() => status),
+    startNow: vi.fn((seatId: string) => ({ id: 'rotation-1', seat: seatId, state: 'planned' })),
+  };
+  const rotating = express();
+  rotating.use(express.json());
+  rotating.use(
+    '/api/seats',
+    seatRouter({
+      seats,
+      sink,
+      needsYou: (seat, scope) => ({
+        ledger: 'needs_you',
+        seat,
+        scope,
+        generatedAt: 1,
+        count: 0,
+        items: [],
+      }),
+      operatorAuth: (_req, res, next) => {
+        res.locals.authSession = login;
+        next();
+      },
+      telosItemExists: () => true,
+      rotation: () => rotation as never,
+    }),
+  );
+  await request(rotating)
+    .post('/api/seats')
+    .send({ id: 'cos', title: 'PR train', telosItemId: '9023449ff7a06d01' })
+    .expect(201);
+  // Creating the seat is the operator's consent to automatic rotation.
+  expect(seats.rotationAuthority('cos')).toEqual(login);
+  await request(rotating)
+    .post('/api/seats/cos/terms')
+    .send({
+      chatId: 'term-1',
+      reason: 'bound',
+      expectedTerm: 0,
+      requestId: '6a3f1c52-5a0e-4d0e-9e5b-3d7d1d2f4a10',
+    })
+    .expect(201);
+
+  const banner = await request(rotating).get('/api/seats/by-chat/term-1').expect(200);
+  expect(banner.body).toEqual({
+    role: {
+      seat: 'cos',
+      title: 'PR train',
+      role: 'term',
+      term: 1,
+      currentTerm: 1,
+      currentChatId: 'term-1',
+    },
+    rotation: status,
+  });
+  expect((await request(rotating).get('/api/seats/by-chat/other').expect(200)).body).toEqual({
+    role: null,
+    rotation: null,
+  });
+  const read = await request(rotating).get('/api/seats/cos/rotation').expect(200);
+  expect(read.body).toEqual({
+    status,
+    available: true,
+    receipts: [],
+    checkIns: { delivered: 0, skipped: 0 },
+  });
+  expect(read.headers['cache-control']).toBe('no-store');
+  await request(rotating).post('/api/seats/cos/rotate').send({}).expect(202);
+  expect(rotation.startNow).toHaveBeenCalledWith('cos', login);
+  await request(rotating).post('/api/seats/missing/rotate').send({}).expect(202);
+  rotation.startNow.mockImplementationOnce(() => {
+    throw new SeatError('seat_term_missing', 'No chat holds this seat yet', { seat: 'x' });
+  });
+  const refused = await request(rotating).post('/api/seats/x/rotate').send({}).expect(409);
+  expect(refused.body).toMatchObject({ status: 'refused', code: 'seat_term_missing' });
+});
+
+it('reports rotation unavailable until the prompt queue starts', async () => {
+  await request(app).post('/api/seats/cos/rotate').send({}).expect(503);
 });

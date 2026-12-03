@@ -1,8 +1,16 @@
 import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import {
+  SEAT_ADDRESS_PREFIX,
   STORED_SEAT_LEDGERS,
+  seatHandoverId,
   seatLedgerEntrySchemas,
+  type SeatChatRole,
+  type SeatRotation,
+  type SeatRotationMoves,
+  type SeatRotationReceipt,
+  type SeatRotationState,
+  type SeatRotationTrigger,
   type SeatLedgerEntry,
   type SeatLedgerEntryInput,
   type SeatLedgerView,
@@ -28,7 +36,9 @@ export type SeatErrorCode =
   | 'ledger_revision_conflict'
   | 'ledger_request_conflict'
   | 'ledger_entry_invalid'
-  | 'handover_ledgers_changed';
+  | 'handover_ledgers_changed'
+  | 'seat_term_missing'
+  | 'seat_rotation_conflict';
 
 export class SeatError extends Error {
   constructor(
@@ -151,6 +161,27 @@ export class SeatStore {
         PRIMARY KEY (seat_id, ledger, key)
       );
       CREATE INDEX IF NOT EXISTS seat_ledger_rows_worker ON seat_ledger_rows(ledger, key);
+      CREATE TABLE IF NOT EXISTS seat_rotations (
+        id TEXT PRIMARY KEY, seat_id TEXT NOT NULL REFERENCES seats(id),
+        from_term INTEGER NOT NULL, from_chat_id TEXT NOT NULL, trigger TEXT NOT NULL,
+        reason TEXT NOT NULL, state TEXT NOT NULL, new_chat_id TEXT,
+        term_request_id TEXT NOT NULL, plan TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, next_attempt_at INTEGER,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, receipt TEXT, moves TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS seat_rotations_open
+        ON seat_rotations(seat_id) WHERE state NOT IN ('completed','superseded');
+      CREATE UNIQUE INDEX IF NOT EXISTS seat_rotations_from
+        ON seat_rotations(seat_id, from_term) WHERE state <> 'superseded';
+      CREATE TABLE IF NOT EXISTS seat_rotation_authority (
+        seat_id TEXT PRIMARY KEY REFERENCES seats(id), auth TEXT NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS seat_checkins (
+        seat_id TEXT NOT NULL REFERENCES seats(id), timer_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, delivery_id TEXT NOT NULL, updated_at INTEGER NOT NULL,
+        delivered INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (seat_id, timer_id)
+      );
     `);
   }
 
@@ -594,4 +625,380 @@ export class SeatStore {
       })
       .immediate();
   }
+
+  /** This chat's term in a seat (workers excluded), preferring a current term. */
+  chatRole(chatId: string): SeatChatRole | null {
+    const row = this.db
+      .prepare(
+        'SELECT seat_id, term, ended_at FROM seat_terms WHERE chat_id=? ORDER BY ended_at IS NOT NULL, term DESC LIMIT 1',
+      )
+      .get(chatId) as { seat_id: string; term: number; ended_at: number | null } | undefined;
+    if (!row) return null;
+    const seat = this.seat(row.seat_id);
+    return {
+      seat: seat.id,
+      title: seat.title,
+      role: row.ended_at === null ? 'term' : 'former_term',
+      term: row.term,
+      currentTerm: seat.currentTerm?.term ?? null,
+      currentChatId: seat.currentTerm?.chatId ?? null,
+    };
+  }
+
+  /**
+   * Route a peer address to the seat's current term. `seat:<id>` names the seat;
+   * a former term's chat id forwards to whoever holds the seat now. Returns null
+   * for every other address (including the current term itself), which callers
+   * deliver unchanged. A seat without a current term is refused.
+   */
+  routeRecipient(address: string): {
+    seat: string;
+    term: number;
+    chatId: string;
+    forwardedFrom: string;
+  } | null {
+    let seatId: string;
+    if (address.startsWith(SEAT_ADDRESS_PREFIX)) seatId = address.slice(SEAT_ADDRESS_PREFIX.length);
+    else {
+      const role = this.chatRole(address);
+      if (!role || role.role === 'term') return null;
+      seatId = role.seat;
+    }
+    const seat = this.seat(seatId);
+    if (!seat.currentTerm)
+      throw new SeatError('seat_term_missing', 'No chat holds this seat yet', { seat: seat.id });
+    return {
+      seat: seat.id,
+      term: seat.currentTerm.term,
+      chatId: seat.currentTerm.chatId,
+      forwardedFrom: address,
+    };
+  }
+
+  /**
+   * Plan a rotation from the current term. Idempotent: an open rotation for the
+   * seat is returned unchanged (a restart, a second trigger or a second tap never
+   * creates another). Refused if `fromTerm` is no longer current.
+   */
+  planRotation(input: {
+    id: string;
+    seatId: string;
+    fromTerm: number;
+    trigger: SeatRotationTrigger;
+    reason: string;
+    termRequestId: string;
+    plan: Record<string, unknown>;
+  }): { rotation: SeatRotation; created: boolean } {
+    return this.db
+      .transaction(() => {
+        const open = this.openRotation(input.seatId);
+        if (open) return { rotation: open, created: false };
+        const seat = this.seat(input.seatId);
+        if (!seat.currentTerm || seat.currentTerm.term !== input.fromTerm)
+          throw new SeatError('seat_term_conflict', 'The seat term changed; reread the seat', {
+            seat: seat.id,
+            currentTerm: seat.currentTerm?.term ?? 0,
+          });
+        const prior = this.db
+          .prepare(
+            "SELECT id FROM seat_rotations WHERE seat_id=? AND from_term=? AND state <> 'superseded'",
+          )
+          .get(seat.id, input.fromTerm) as { id: string } | undefined;
+        if (prior)
+          throw new SeatError('seat_rotation_conflict', 'This term already rotated', {
+            seat: seat.id,
+            rotationId: prior.id,
+          });
+        const at = this.now();
+        this.db
+          .prepare(
+            'INSERT INTO seat_rotations (id, seat_id, from_term, from_chat_id, trigger, reason, state, term_request_id, plan, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+          )
+          .run(
+            input.id,
+            seat.id,
+            input.fromTerm,
+            seat.currentTerm.chatId,
+            input.trigger,
+            input.reason.trim().slice(0, 500),
+            'planned',
+            input.termRequestId,
+            JSON.stringify(input.plan),
+            at,
+            at,
+          );
+        return { rotation: this.rotation(input.id), created: true };
+      })
+      .immediate();
+  }
+
+  rotation(id: string): SeatRotation {
+    const row = this.db.prepare('SELECT * FROM seat_rotations WHERE id=?').get(id) as
+      RotationRow | undefined;
+    if (!row) throw new SeatError('seat_not_found', 'Rotation not found', { rotationId: id });
+    return rotation(row);
+  }
+
+  /** The rotation's opaque plan (launch identity), retained for restart recovery. */
+  rotationPlan<T>(id: string): {
+    plan: T;
+    termRequestId: string;
+    moves: SeatRotationMoves;
+  } {
+    const row = this.db
+      .prepare('SELECT plan, term_request_id, moves FROM seat_rotations WHERE id=?')
+      .get(id) as { plan: string; term_request_id: string; moves: string | null } | undefined;
+    if (!row) throw new SeatError('seat_not_found', 'Rotation not found', { rotationId: id });
+    return {
+      plan: JSON.parse(row.plan) as T,
+      termRequestId: row.term_request_id,
+      moves: row.moves
+        ? (JSON.parse(row.moves) as SeatRotationMoves)
+        : { timers: [], queuedMessages: 0, prSubscriptions: [], autoFixRevoked: [], prSkipped: [] },
+    };
+  }
+
+  /** Freeze the launch plan. Only before the first launch attempt: every retry
+   * and restart must reuse the identity it was launched with. */
+  updateRotationPlan(id: string, plan: Record<string, unknown>) {
+    const changed = this.db
+      .prepare("UPDATE seat_rotations SET plan=?, updated_at=? WHERE id=? AND state='planned'")
+      .run(JSON.stringify(plan), this.now(), id).changes;
+    if (!changed)
+      throw new SeatError('seat_rotation_conflict', 'The rotation already launched', {
+        rotationId: id,
+      });
+  }
+
+  /** Accumulate what moved (each move step is idempotent; repeats add nothing). */
+  recordRotationMoves(id: string, add: Partial<SeatRotationMoves>) {
+    this.db
+      .transaction(() => {
+        const { moves } = this.rotationPlan(id);
+        const union = (a: string[], b: string[] = []) => [...new Set([...a, ...b])];
+        const next: SeatRotationMoves = {
+          timers: union(moves.timers, add.timers),
+          queuedMessages: moves.queuedMessages + (add.queuedMessages ?? 0),
+          prSubscriptions: union(moves.prSubscriptions, add.prSubscriptions),
+          autoFixRevoked: union(moves.autoFixRevoked, add.autoFixRevoked),
+          prSkipped: [
+            ...moves.prSkipped,
+            ...(add.prSkipped ?? []).filter(
+              (entry) => !moves.prSkipped.some((prior) => prior.id === entry.id),
+            ),
+          ],
+        };
+        this.db
+          .prepare('UPDATE seat_rotations SET moves=?, updated_at=? WHERE id=?')
+          .run(JSON.stringify(next), this.now(), id);
+      })
+      .immediate();
+  }
+
+  openRotation(seatId: string): SeatRotation | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM seat_rotations WHERE seat_id=? AND state NOT IN ('completed','superseded')",
+      )
+      .get(seatId) as RotationRow | undefined;
+    return row ? rotation(row) : null;
+  }
+
+  latestRotation(seatId: string): SeatRotation | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM seat_rotations WHERE seat_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+      )
+      .get(seatId) as RotationRow | undefined;
+    return row ? rotation(row) : null;
+  }
+
+  openRotations(): SeatRotation[] {
+    return (
+      this.db
+        .prepare("SELECT * FROM seat_rotations WHERE state NOT IN ('completed','superseded')")
+        .all() as RotationRow[]
+    ).map(rotation);
+  }
+
+  /** Every receipt for the seat's term history (oldest first). */
+  rotationReceipts(seatId: string): SeatRotationReceipt[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT receipt FROM seat_rotations WHERE seat_id=? AND state='completed' AND receipt IS NOT NULL ORDER BY from_term",
+        )
+        .all(seatId) as { receipt: string }[]
+    ).map((row) => JSON.parse(row.receipt) as SeatRotationReceipt);
+  }
+
+  /**
+   * Advance a rotation from an expected state. A stale caller (another tick or
+   * a restart that already advanced it) is refused, never overwrites.
+   */
+  updateRotation(
+    id: string,
+    from: SeatRotationState | SeatRotationState[],
+    patch: {
+      state?: SeatRotationState;
+      newChatId?: string;
+      termRequestId?: string;
+      attempt?: boolean;
+      lastError?: { code: string; message: string } | null;
+      nextAttemptAt?: number | null;
+      receipt?: SeatRotationReceipt;
+    },
+  ): SeatRotation {
+    return this.db
+      .transaction(() => {
+        const current = this.rotation(id);
+        const allowed = Array.isArray(from) ? from : [from];
+        if (!allowed.includes(current.state))
+          throw new SeatError('seat_rotation_conflict', 'The rotation changed; reread it', {
+            rotationId: id,
+            state: current.state,
+          });
+        if (patch.newChatId && current.newChatId && current.newChatId !== patch.newChatId)
+          throw new SeatError('seat_rotation_conflict', 'The rotation already has its new chat', {
+            rotationId: id,
+          });
+        const at = this.now();
+        this.db
+          .prepare(
+            `UPDATE seat_rotations SET state=coalesce(?, state), new_chat_id=coalesce(?, new_chat_id),
+             term_request_id=coalesce(?, term_request_id), attempts=attempts+?,
+             last_error=CASE WHEN ? THEN ? ELSE last_error END,
+             next_attempt_at=CASE WHEN ? THEN ? ELSE next_attempt_at END,
+             receipt=coalesce(?, receipt), updated_at=? WHERE id=?`,
+          )
+          .run(
+            patch.state ?? null,
+            patch.newChatId ?? null,
+            patch.termRequestId ?? null,
+            patch.attempt ? 1 : 0,
+            patch.lastError !== undefined ? 1 : 0,
+            patch.lastError ? JSON.stringify({ ...patch.lastError, at }) : null,
+            patch.nextAttemptAt !== undefined ? 1 : 0,
+            patch.nextAttemptAt ?? null,
+            patch.receipt ? JSON.stringify(patch.receipt) : null,
+            at,
+            id,
+          );
+        return this.rotation(id);
+      })
+      .immediate();
+  }
+
+  /**
+   * The operator login under which this seat's automatic rotation runs. Set by
+   * an interactive operator action on the seat (create, bind or rotate); the
+   * rotation never invents authority. Not a credential: an id and its expiry.
+   */
+  setRotationAuthority(seatId: string, auth: { id: string; expiresAt: number }) {
+    this.seat(seatId);
+    this.db
+      .prepare(
+        'INSERT INTO seat_rotation_authority VALUES (?,?,?) ON CONFLICT(seat_id) DO UPDATE SET auth=excluded.auth, updated_at=excluded.updated_at',
+      )
+      .run(seatId, JSON.stringify({ id: auth.id, expiresAt: auth.expiresAt }), this.now());
+  }
+
+  rotationAuthority(seatId: string): { id: string; expiresAt: number } | null {
+    const row = this.db
+      .prepare('SELECT auth FROM seat_rotation_authority WHERE seat_id=?')
+      .get(seatId) as { auth: string } | undefined;
+    return row ? (JSON.parse(row.auth) as { id: string; expiresAt: number }) : null;
+  }
+
+  /** The ledger fingerprint the last delivered check-in for this timer saw. */
+  checkIn(seatId: string, timerId: string): { fingerprint: string; deliveryId: string } | null {
+    const row = this.db
+      .prepare('SELECT fingerprint, delivery_id FROM seat_checkins WHERE seat_id=? AND timer_id=?')
+      .get(seatId, timerId) as { fingerprint: string; delivery_id: string } | undefined;
+    return row ? { fingerprint: row.fingerprint, deliveryId: row.delivery_id } : null;
+  }
+
+  /** A check-in is about to be delivered with this fingerprint. Recorded once
+   * per delivery, so a retried delivery is not counted (or skipped) twice. */
+  recordCheckIn(seatId: string, timerId: string, fingerprint: string, deliveryId: string) {
+    this.db
+      .prepare(
+        `INSERT INTO seat_checkins (seat_id, timer_id, fingerprint, delivery_id, updated_at, delivered)
+         VALUES (?,?,?,?,?,1) ON CONFLICT(seat_id, timer_id) DO UPDATE SET
+         delivered=delivered + (delivery_id <> excluded.delivery_id),
+         fingerprint=excluded.fingerprint, delivery_id=excluded.delivery_id, updated_at=excluded.updated_at`,
+      )
+      .run(seatId, timerId, fingerprint, deliveryId, this.now());
+  }
+
+  recordCheckInSkipped(seatId: string, timerId: string) {
+    this.db
+      .prepare(
+        'UPDATE seat_checkins SET skipped=skipped+1, updated_at=? WHERE seat_id=? AND timer_id=?',
+      )
+      .run(this.now(), seatId, timerId);
+  }
+
+  /** Measured check-in cost: delivered check-ins used a model turn, skipped did not. */
+  checkInCounts(seatId: string): { delivered: number; skipped: number } {
+    const row = this.db
+      .prepare(
+        'SELECT coalesce(sum(delivered),0) AS delivered, coalesce(sum(skipped),0) AS skipped FROM seat_checkins WHERE seat_id=?',
+      )
+      .get(seatId) as { delivered: number; skipped: number };
+    return row;
+  }
+
+  /**
+   * Ledger revisions written by anyone other than `chatId` (the term itself).
+   * A check-in compares these: the seat's own writes are not news to it.
+   */
+  externalRevisions(seatId: string, chatId: string): LedgerRevisions {
+    const rows = this.db
+      .prepare(
+        'SELECT ledger, MAX(revision) AS revision FROM seat_ledger_writes WHERE seat_id=? AND updated_by<>? GROUP BY ledger',
+      )
+      .all(seatId, chatId) as { ledger: StoredSeatLedgerName; revision: number }[];
+    const result = Object.fromEntries(
+      STORED_SEAT_LEDGERS.map((name) => [name, 0]),
+    ) as LedgerRevisions;
+    for (const row of rows) result[row.ledger] = row.revision;
+    return result;
+  }
+}
+
+interface RotationRow {
+  id: string;
+  seat_id: string;
+  from_term: number;
+  from_chat_id: string;
+  trigger: SeatRotationTrigger;
+  reason: string;
+  state: SeatRotationState;
+  new_chat_id: string | null;
+  attempts: number;
+  last_error: string | null;
+  next_attempt_at: number | null;
+  created_at: number;
+  updated_at: number;
+  receipt: string | null;
+}
+function rotation(row: RotationRow): SeatRotation {
+  return {
+    id: row.id,
+    handoverId: seatHandoverId(row.id),
+    seat: row.seat_id,
+    fromTerm: row.from_term,
+    fromChatId: row.from_chat_id,
+    trigger: row.trigger,
+    reason: row.reason,
+    state: row.state,
+    newChatId: row.new_chat_id,
+    attempts: row.attempts,
+    lastError: row.last_error ? JSON.parse(row.last_error) : null,
+    nextAttemptAt: row.next_attempt_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    receipt: row.receipt ? JSON.parse(row.receipt) : null,
+  };
 }

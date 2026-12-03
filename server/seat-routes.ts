@@ -13,6 +13,8 @@ import {
   SeatSnapshotError,
   type SeatSnapshotSink,
 } from './seat-snapshot.js';
+import type { SeatRotationService } from './seat-rotation.js';
+import type { AuthSession } from './interactive-auth-core.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('seat-routes');
@@ -42,6 +44,14 @@ export interface SeatRouteDeps {
   /** The snapshot destination must exist before a seat can rely on it at handover. */
   telosItemExists(itemId: string): boolean;
   changed?(seatId: string): void;
+  /** Automatic term rotation, once the prompt queue it moves check-ins in runs. */
+  rotation?(): SeatRotationService | undefined;
+}
+
+/** The interactive operator login of this request (set by operatorAuth). */
+function operatorLogin(res: Parameters<RequestHandler>[1]): AuthSession | null {
+  const auth = res.locals.authSession as AuthSession | undefined;
+  return auth && typeof auth.id === 'string' && typeof auth.expiresAt === 'number' ? auth : null;
 }
 
 function summary(deps: SeatRouteDeps, id: string): SeatSummary {
@@ -107,9 +117,25 @@ export function seatRouter(deps: SeatRouteDeps) {
           message: 'Handover snapshots need an existing Telos item',
           telosItemId: body.data.telosItemId,
         });
-      res.status(201).json(deps.seats.createSeat(body.data));
+      const seat = deps.seats.createSeat(body.data);
+      // Creating the seat is the operator's consent to its automatic rotation.
+      const login = operatorLogin(res);
+      if (login) deps.seats.setRotationAuthority(seat.id, login);
+      res.status(201).json(seat);
     } catch (error) {
       fail(res, error, 'seat_create', body.data.id);
+    }
+  });
+  /** The banner contract: is this chat a seat term, and is its seat rotating? */
+  router.get('/by-chat/:chatId', (req, res) => {
+    const chatId = z.string().min(1).max(200).safeParse(req.params.chatId);
+    if (!chatId.success) return res.status(400).json({ status: 'refused', code: 'chat_invalid' });
+    try {
+      const role = deps.seats.chatRole(chatId.data);
+      if (!role) return res.json({ role: null, rotation: null });
+      res.json({ role, rotation: deps.rotation?.()?.status(role.seat) ?? null });
+    } catch (error) {
+      fail(res, error, 'seat_chat_role', undefined);
     }
   });
   router.get('/:id', (req, res) => {
@@ -169,9 +195,43 @@ export function seatRouter(deps: SeatRouteDeps) {
         ...(seat.currentTerm ? { needsYou: deps.needsYou(id, 'all') } : {}),
       });
       if (!result.replayed) deps.changed?.(id);
+      const login = operatorLogin(res);
+      if (login) deps.seats.setRotationAuthority(id, login);
       res.status(result.replayed ? 200 : 201).json(result);
     } catch (error) {
       fail(res, error, 'seat_term_start', id);
+    }
+  });
+  /** Rotation state for the seat row, Today card, stuck banner and Seat info. */
+  router.get('/:id/rotation', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    try {
+      deps.seats.seat(id);
+      const rotation = deps.rotation?.();
+      res.json({
+        status: rotation?.status(id) ?? null,
+        available: !!rotation,
+        receipts: deps.seats.rotationReceipts(id),
+        checkIns: deps.seats.checkInCounts(id),
+      });
+    } catch (error) {
+      fail(res, error, 'seat_rotation_read', id);
+    }
+  });
+  /** "Start it now" (stuck banner) / "Start new term now" (Seat info). No
+   * approval: the operator is present, and their login becomes the seat's
+   * rotation authority. Idempotent: an open rotation is returned, not doubled. */
+  router.post('/:id/rotate', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const rotation = deps.rotation?.();
+    if (!rotation)
+      return res.status(503).json({ status: 'failed', code: 'seat_rotation_unavailable' });
+    const login = operatorLogin(res);
+    if (!login) return res.status(403).json({ status: 'refused', code: 'operator_login_required' });
+    try {
+      res.status(202).json(rotation.startNow(id, login));
+    } catch (error) {
+      fail(res, error, 'seat_rotation_start', id);
     }
   });
   router.post('/:id/snapshot', (req, res) => {

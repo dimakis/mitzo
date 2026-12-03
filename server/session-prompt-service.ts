@@ -46,7 +46,7 @@ class PrWakeCancelled extends Error {
 /** Why a due prompt is waiting. `uncertain_command` needs the recipient's own
  * receipt reconciliation; nothing here resends or settles it. */
 export type SessionPromptDeferral =
-  'recipient_busy' | 'recipient_executing' | 'uncertain_command' | 'maintenance';
+  'recipient_busy' | 'recipient_executing' | 'uncertain_command' | 'maintenance' | 'seat_rotation';
 /** Stable per-timer request ID derived from one operator request (UUID form). */
 function derivedRequestId(requestId: string, timerId: string) {
   const hex = createHash('sha256').update(`${requestId}:${timerId}`).digest('hex');
@@ -78,9 +78,22 @@ export function sessionPromptReceipt(delivery: SessionPromptDelivery) {
   };
 }
 
+/**
+ * Chief of Staff seat integration. `route` resolves a seat address
+ * (`seat:<id>`) or a former term's chat to the seat's current term, so peers
+ * keep reaching the seat across rotations. `checkIn` decides whether a due
+ * timer for a seat term would see anything new; an unchanged check-in ends
+ * without a model turn.
+ */
+export interface SessionPromptSeatHooks {
+  route(address: string): { chatId: string; forwardedFrom: string; seat: string } | null;
+  checkIn(delivery: SessionPromptDelivery): 'deliver' | 'skip';
+}
+
 /** One durable scheduler, shared by human and agent entry points. Timers never
  * keep a model alive; the ordinary command owner admits each eventual prompt. */
 export class SessionPromptService {
+  private seatHooks?: SessionPromptSeatHooks;
   private ticking?: Promise<void>;
   private clock?: ReturnType<typeof setInterval>;
   private closed = false;
@@ -102,6 +115,87 @@ export class SessionPromptService {
         403,
       );
   }
+  setSeatHooks(hooks: SessionPromptSeatHooks | undefined) {
+    this.seatHooks = hooks;
+  }
+  /** Seat addresses and former terms resolve to the current term. A routing
+   * failure (no term holds the seat) is reported, never delivered elsewhere. */
+  private route<T extends { sessionId: string }>(input: T) {
+    const routed = this.seatHooks?.route(input.sessionId) ?? null;
+    if (!routed) return { input, forwardedFrom: null as string | null };
+    log.info('Session prompt routed to the current seat term', {
+      stage: 'route',
+      code: 'seat_recipient_forwarded',
+      seat: routed.seat,
+      from: routed.forwardedFrom,
+      sessionId: routed.chatId,
+    });
+    return { input: { ...input, sessionId: routed.chatId }, forwardedFrom: routed.forwardedFrom };
+  }
+  /**
+   * A queued prompt still addressed to a former seat term never runs there: an
+   * agent message follows the seat to its current term (same identity); a
+   * check-in or PR wake waits until the rotation moves it with its timer or
+   * subscription.
+   */
+  private heldForSeat(delivery: SessionPromptDelivery): boolean {
+    if (!this.seatHooks) return false;
+    let routed: ReturnType<SessionPromptSeatHooks['route']>;
+    try {
+      routed = this.seatHooks.route(delivery.recipientSessionId);
+    } catch (error) {
+      log.warn('Seat routing unavailable; holding the prompt', {
+        stage: 'route',
+        code: 'seat_route_unavailable',
+        ...deliveryFields(delivery),
+        cause: diagnosticCause(error),
+      });
+      this.noteDeferral(delivery, 'seat_rotation');
+      return true;
+    }
+    if (!routed) return false;
+    if (delivery.kind === 'agent' && this.store.retargetDelivery(delivery.id, routed.chatId)) {
+      log.info('Queued message forwarded to the current seat term', {
+        stage: 'route',
+        code: 'seat_recipient_forwarded',
+        ...deliveryFields(delivery),
+        seat: routed.seat,
+        to: routed.chatId,
+      });
+      return true;
+    }
+    this.noteDeferral(delivery, 'seat_rotation');
+    return true;
+  }
+  /** True when this due seat check-in was ended without a model turn. */
+  private checkInUnchanged(delivery: SessionPromptDelivery): boolean {
+    if (delivery.kind !== 'timer' || delivery.manual || !this.seatHooks) return false;
+    let verdict: 'deliver' | 'skip';
+    try {
+      verdict = this.seatHooks.checkIn(delivery);
+    } catch (error) {
+      // Unknown seat state never suppresses a check-in.
+      log.warn('Seat check-in comparison unavailable; delivering', {
+        stage: 'seat_checkin',
+        code: 'seat_checkin_compare_failed',
+        ...deliveryFields(delivery),
+        cause: diagnosticCause(error),
+      });
+      return false;
+    }
+    if (verdict !== 'skip') return false;
+    const skipped = this.store.skipTimerDelivery(
+      delivery.id,
+      'Skipped: the seat ledgers are unchanged since the last check-in. No model turn was used.',
+    );
+    if (skipped)
+      log.info('Seat check-in skipped without a model turn', {
+        stage: 'seat_checkin',
+        code: 'seat_checkin_skipped',
+        ...deliveryFields(delivery),
+      });
+    return skipped;
+  }
   list(sessionId?: string) {
     return this.store.list(sessionId);
   }
@@ -118,7 +212,7 @@ export class SessionPromptService {
     sourceSessionId: string | null,
     assertCurrent?: () => void,
   ) {
-    const input = SessionTimerCreateSchema.parse(raw);
+    const { input } = this.route(SessionTimerCreateSchema.parse(raw));
     this.authorize(auth);
     await this.port.inspect(input.sessionId, auth);
     assertCurrent?.();
@@ -139,14 +233,17 @@ export class SessionPromptService {
     return timer;
   }
   async send(raw: unknown, auth: AuthSession, sourceSessionId: string, assertCurrent?: () => void) {
-    const input = SessionMessageSendSchema.parse(raw);
+    const { input, forwardedFrom } = this.route(SessionMessageSendSchema.parse(raw));
     this.authorize(auth);
     await this.port.inspect(sourceSessionId, auth);
     await this.port.inspect(input.sessionId, auth);
     assertCurrent?.();
     this.authorize(auth);
     const original = this.store.message(input, auth, sourceSessionId);
-    return sessionPromptReceipt(this.store.delivery(original.id));
+    return {
+      ...sessionPromptReceipt(this.store.delivery(original.id)),
+      ...(forwardedFrom ? { forwardedFrom } : {}),
+    };
   }
   start() {
     if (this.clock || this.closed) return;
@@ -393,6 +490,10 @@ export class SessionPromptService {
     let claimed = false;
     let deferred = false;
     try {
+      if (this.heldForSeat(delivery)) {
+        deferred = true;
+        return;
+      }
       const pr = this.prVerdict(delivery);
       if (pr === 'defer') return;
       if (pr !== 'ready') throw new PrWakeCancelled(pr.cancel);
@@ -418,7 +519,8 @@ export class SessionPromptService {
         deferred = true;
         return;
       }
-      claimed = this.store.claim(delivery.id);
+      if (this.checkInUnchanged(delivery)) return;
+      claimed = this.store.claim(delivery.id, delivery.recipientSessionId);
       if (!claimed) return;
       current();
       await this.port.deliver(delivery, controller.signal, current);

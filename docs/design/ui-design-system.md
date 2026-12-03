@@ -3290,3 +3290,25 @@ warning. While the seat store is unavailable, Needs you reads Inbox directly
 with the same conservative answer rule, so approvals stay reachable. Offline
 captures cover phone and desktop, dark and light, ready, review and unavailable
 states (`tests/offline/cos-seat.spec.ts`).
+
+### Seat term banner (term rotation)
+
+A seat term chat shows `SeatTermBanner` under the chat header controls on phone
+and desktop; ordinary chats show nothing. It is one quiet token-styled strip
+(`cos-seat.css`, tone from `data-tone`), not a card or dialog, and its copy comes
+only from `lib/seat-term-banner.ts`:
+
+- **Former term:** muted, "Term N of <seat> ended · read-only", with **Open
+  current term**. Sending in that chat is refused with the same link.
+- **Stuck turn:** danger tone, `role="alert"`, the time the outcome became
+  unconfirmed and when the automatic new term starts ("in N min"). **Start it
+  now** is enabled; **Settle and continue** stays visibly disabled with its
+  reason until settling a stuck seat turn is supported. The stuck turn is never
+  retried.
+- **Rotation failed:** warning tone, "New term failed · retrying" with the
+  reason, next attempt time and that the chat stays holder until a receipt
+  exists; **Retry now** starts the same rotation.
+- **Rotation in progress:** info tone with the handover id.
+
+Buttons are at least 44px, keep the focus ring and wrap below the text on
+narrow phones. A failed Start it now shows its reason inline.
