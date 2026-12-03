@@ -1,20 +1,25 @@
 import { useCallback } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import type { SeatLedgerName, SeatSummary } from '@mitzo/protocol';
-import { useCosSeatsWhen, useSeatChatMembership } from './useCosSeat';
+import { useCosSeatsWhen } from './useCosSeat';
 import { isSeatLedgerName } from '../lib/cos-seat';
 
-/** The current-term seat this chat holds, if any (the seat chat). */
-export function useChatSeat(chatId: string | null): SeatSummary | null {
-  const membership = useSeatChatMembership(chatId);
-  const held =
-    membership.value?.chatId === chatId
-      ? membership.value?.memberships.find((entry) => entry.role === 'term')
-      : undefined;
-  const seats = useCosSeatsWhen(!!held);
-  if (!held || seats.value?.status !== 'ready') return null;
-  const summary = seats.value.summaries.find((entry) => entry.seat.id === held.seat);
-  return summary && summary.seat.currentTerm?.chatId === chatId ? summary : null;
+const NO_SEATS: readonly SeatSummary[] = [];
+
+/**
+ * One seat-list read for a chat screen: every seat (for the seat row's roles
+ * and requests) and the seat whose current term is this chat, if any.
+ */
+export function useChatSeats(chatId: string | null): {
+  summaries: readonly SeatSummary[];
+  seat: SeatSummary | null;
+} {
+  const seats = useCosSeatsWhen(!!chatId);
+  const summaries = seats.value?.status === 'ready' ? seats.value.summaries : NO_SEATS;
+  const seat = chatId
+    ? (summaries.find((summary) => summary.seat.currentTerm?.chatId === chatId) ?? null)
+    : null;
+  return { summaries, seat };
 }
 
 /** The `ledgers` query parameter owned by the seat chat (Today counts link to it). */

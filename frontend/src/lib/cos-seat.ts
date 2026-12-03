@@ -1,6 +1,8 @@
 import {
   SEAT_LEDGERS,
   SEAT_ROTATION_CONTEXT_PERCENT,
+  type SeatBindingRequest,
+  type SeatChatMembership,
   type SeatLedgerName,
   type SeatSummary,
 } from '@mitzo/protocol';
@@ -65,6 +67,34 @@ export function cosSeatReadFrom(status: number, body: unknown): CosSeatRead {
   return body.seats.length
     ? { status: 'ready', summaries: body.seats as SeatSummary[] }
     : { status: 'not_set_up' };
+}
+
+/**
+ * A chat's seats and roles, derived from the seat list a screen already reads
+ * (no per-chat request): current term, former term, worker, and its pending
+ * binding requests.
+ */
+export function chatSeatMembership(
+  summaries: readonly SeatSummary[],
+  chatId: string,
+): SeatChatMembership {
+  const memberships: SeatChatMembership['memberships'] = [];
+  const requests: SeatBindingRequest[] = [];
+  for (const summary of summaries) {
+    const seat = summary.seat.id;
+    const current = summary.seat.currentTerm;
+    const former = summary.formerTerms?.filter((entry) => entry.chatId === chatId) ?? [];
+    if (current?.chatId === chatId) memberships.push({ seat, role: 'term', term: current.term });
+    else if (former.length)
+      memberships.push({
+        seat,
+        role: 'former_term',
+        term: Math.max(...former.map((entry) => entry.term)),
+      });
+    else if (summary.workerChatIds?.includes(chatId)) memberships.push({ seat, role: 'worker' });
+    requests.push(...(summary.bindingRequests ?? []).filter((entry) => entry.chatId === chatId));
+  }
+  return { chatId, memberships, requests };
 }
 
 export function cosSeatChatPath(summary: SeatSummary): string | null {

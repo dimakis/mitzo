@@ -346,20 +346,6 @@ async function serve(page: Page, scenario: Scenario) {
       if (path === '/api/seats/mitzo') return route.fulfill({ json: seatDetail });
       const ledger = path.match(/^\/api\/seats\/mitzo\/ledgers\/(\w+)$/)?.[1];
       if (ledger && storedLedgers[ledger]) return route.fulfill({ json: storedLedgers[ledger] });
-      const chat = path.match(/^\/api\/seats\/chat\/(.+)$/)?.[1];
-      if (chat)
-        return route.fulfill({
-          json: {
-            chatId: decodeURIComponent(chat),
-            memberships:
-              chat === 'seat-term-3'
-                ? [{ seat: 'mitzo', role: 'term', term: 3 }]
-                : chat === 'worker-symposium'
-                  ? [{ seat: 'mitzo', role: 'worker' }]
-                  : [],
-            requests: [],
-          },
-        });
       if (route.request().method() === 'POST' && path.startsWith('/api/seats/')) {
         posts.push({ path, body: route.request().postDataJSON() });
         return route.fulfill({ status: 201, json: { term: { term: 1 } } });

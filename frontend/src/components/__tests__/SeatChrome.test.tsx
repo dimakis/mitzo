@@ -257,13 +257,10 @@ describe('SeatLedgers', () => {
 
 describe('SeatChatRow', () => {
   it('shows Ledgers, Term N with the 75% meter and the next check-in for the term chat', async () => {
-    route('GET', '/api/seats/chat/chat%2F16a7bade', {
-      chatId: 'chat/16a7bade',
-      memberships: [{ seat: 'mitzo', role: 'term', term: 3 }],
-      requests: [],
-    });
     const onOpenLedgers = vi.fn();
-    render(<SeatChatRow chatId="chat/16a7bade" onOpenLedgers={onOpenLedgers} />);
+    render(
+      <SeatChatRow chatId="chat/16a7bade" summaries={seats.seats} onOpenLedgers={onOpenLedgers} />,
+    );
     await settle();
     const row = screen.getByRole('group', { name: 'Mitzo seat' });
     fireEvent.click(within(row).getByRole('button', { name: /Ledgers/ }));
@@ -280,36 +277,54 @@ describe('SeatChatRow', () => {
     );
   });
 
-  it('renders nothing for an ordinary chat, and asks the operator about a pending request', async () => {
-    route('GET', '/api/seats/chat/plain', { chatId: 'plain', memberships: [], requests: [] });
-    const view = render(<SeatChatRow chatId="plain" onOpenLedgers={() => {}} />);
+  it('renders nothing for an ordinary chat and makes no request for it', async () => {
+    const view = render(
+      <SeatChatRow chatId="plain" summaries={seats.seats} onOpenLedgers={() => {}} />,
+    );
     await settle();
     expect(view.container.textContent).toBe('');
+    expect(api.calls).toEqual([]);
+  });
+
+  it('shows former-term and worker chips from the seat list', async () => {
+    const withMembers = {
+      ...seatSummaryFixture,
+      workerChatIds: ['w1'],
+      formerTerms: [{ chatId: 'old-term', term: 2 }],
+    };
+    render(<SeatChatRow chatId="old-term" summaries={[withMembers]} onOpenLedgers={() => {}} />);
+    expect(
+      screen.getByRole('button', { name: /Mitzo · Term 2 ended · read-only history/ }),
+    ).toBeTruthy();
     cleanup();
-    route('GET', '/api/seats/chat/fcc83bb0', {
-      chatId: 'fcc83bb0',
-      memberships: [],
-      requests: [
+    render(<SeatChatRow chatId="w1" summaries={[withMembers]} onOpenLedgers={() => {}} />);
+    expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
+  });
+
+  it('asks the operator about a pending binding request', async () => {
+    const requesting = {
+      ...seatSummaryFixture,
+      bindingRequests: [
         {
           id: '11111111-1111-4111-8111-111111111111',
           seat: 'mitzo',
           chatId: 'fcc83bb0',
-          role: 'term',
+          role: 'term' as const,
           workerRole: null,
           reason: 'PR-train orchestrator',
           predecessors: [{ chatId: '380edb39', name: 'Marge' }],
           requestedAt: 1,
-          status: 'pending',
+          status: 'pending' as const,
           decidedAt: null,
           result: null,
         },
       ],
-    });
+    };
     route('POST', '/api/seats/bindings/11111111-1111-4111-8111-111111111111/decision', {}, 409);
     api.routes['POST /api/seats/bindings/11111111-1111-4111-8111-111111111111/decision'].body = {
       code: 'seat_snapshot_target_missing',
     };
-    render(<SeatChatRow chatId="fcc83bb0" onOpenLedgers={() => {}} />);
+    render(<SeatChatRow chatId="fcc83bb0" summaries={[requesting]} onOpenLedgers={() => {}} />);
     await settle();
     const banner = screen.getByRole('region', { name: 'Mitzo seat request' });
     expect(banner.textContent).toMatch(/This chat asks to become the Mitzo term/);

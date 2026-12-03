@@ -5,7 +5,6 @@ import {
   type MitzoNotification,
   type NeedsYouView,
   type NotificationFeed,
-  type SeatChatMembership,
   type SeatDetail,
   type SeatLedgerName,
   type SeatLedgerView,
@@ -63,10 +62,7 @@ export function useCosSeats(): LiveRead<CosSeatRead> {
   return useLiveRead(readCosSeat, { events: [SEATS_CHANGED, NOTIFICATIONS_CHANGED] });
 }
 
-/**
- * Seat summaries only while `enabled` (for example, only in a chat that belongs
- * to a seat), so ordinary chats do not pay for the Needs you aggregation.
- */
+/** The seat list only while `enabled` (a new, unsaved chat can't hold a seat). */
 export function useCosSeatsWhen(enabled: boolean): LiveRead<CosSeatRead | null> {
   const load = useCallback(
     (signal: AbortSignal) => (enabled ? readCosSeat(signal) : Promise.resolve(null)),
@@ -129,32 +125,6 @@ export function useSeatLedger(
     events: ledger === 'needs_you' ? [SEATS_CHANGED, NOTIFICATIONS_CHANGED] : [SEATS_CHANGED],
     key: `${seatId ?? ''}:${ledger}`,
   });
-}
-
-/** This chat's seats and roles plus its binding requests. */
-export function useSeatChatMembership(chatId: string | null): LiveRead<SeatChatMembership | null> {
-  const load = useCallback(
-    async (signal: AbortSignal): Promise<SeatChatMembership | null> => {
-      if (!chatId) return null;
-      const response = await apiFetch(`${COS_SEATS_PATH}/chat/${encodeURIComponent(chatId)}`, {
-        signal,
-      });
-      // A server without the seat store: no seat chrome, not an error banner.
-      if (response.status === 404) return { chatId, memberships: [], requests: [] };
-      const body: unknown = await response.json().catch(() => undefined);
-      const value = body as Partial<SeatChatMembership> | undefined;
-      if (
-        !response.ok ||
-        !value ||
-        !Array.isArray(value.memberships) ||
-        !Array.isArray(value.requests)
-      )
-        throw new Error(seatErrorMessage(body, response.status));
-      return value as SeatChatMembership;
-    },
-    [chatId],
-  );
-  return useLiveRead(load, { events: [SEATS_CHANGED], key: chatId ?? '' });
 }
 
 /** Every session timer; seat check-ins are the term chat's active timers. */

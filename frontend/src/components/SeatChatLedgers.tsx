@@ -2,7 +2,7 @@ import { useState } from 'react';
 import type { SeatSummary } from '@mitzo/protocol';
 import { SeatLedgersPage, SeatLedgersPanel, type SeatLedgerViewMode } from './SeatLedgers';
 import { SeatChatRow } from './SeatChatRow';
-import { useChatSeat, useSeatLedgerParam } from '../hooks/useSeatChat';
+import { useChatSeats, useSeatLedgerParam } from '../hooks/useSeatChat';
 
 /** Phone: the Ledgers page over the seat chat while `ledgers` is set. */
 export function SeatLedgersPageHost({ summary }: { summary: SeatSummary | null }) {
@@ -23,12 +23,12 @@ export function SeatLedgersPageHost({ summary }: { summary: SeatSummary | null }
 
 /** Phone seat chrome: the seat row under the header and the Ledgers page. */
 export function SeatChatChrome({ chatId }: { chatId: string | null }) {
-  const summary = useChatSeat(chatId);
+  const { summaries, seat } = useChatSeats(chatId);
   const { open } = useSeatLedgerParam();
   return (
     <>
-      <SeatChatRow chatId={chatId} onOpenLedgers={() => open('needs_you')} />
-      <SeatLedgersPageHost summary={summary} />
+      <SeatChatRow chatId={chatId} summaries={summaries} onOpenLedgers={() => open('needs_you')} />
+      <SeatLedgersPageHost summary={seat} />
     </>
   );
 }

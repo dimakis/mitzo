@@ -249,8 +249,10 @@ into the artifact.
   needs-you count, **Term N** with a context meter and a tick at 75%, and the
   next check-in (the term chat's soonest active timer; seat-owned check-ins
   arrive with rotation). Former terms and workers get one chip; a pending
-  binding request shows its approval banner. Other chats render nothing and
-  make one membership read.
+  binding request shows its approval banner. Roles come from the one
+  `GET /api/seats` read per saved chat (`workerChatIds`, `formerTerms`,
+  `bindingRequests`); a new chat reads nothing. Other chats render nothing.
+  `GET /api/seats/chat/:chatId` returns the same roles for API clients.
 - **Ledgers:** `?ledgers=<name>` opens a page over the chat on phone (Back or
   Escape returns) and the right panel on desktop. Five ledger buttons with
   counts, a You / Agents switch (Agents shows the structured record the Ledger

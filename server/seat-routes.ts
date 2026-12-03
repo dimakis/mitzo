@@ -68,6 +68,11 @@ function summary(deps: SeatRouteDeps, id: string): SeatSummary {
   return {
     seat,
     bindingRequests: deps.seats.bindingRequests({ seatId: id, pending: true }),
+    workerChatIds: deps.seats.ledger(id, 'workers').entries.map((entry) => entry.key),
+    formerTerms: deps.seats
+      .terms(id)
+      .filter((term) => term.endedAt !== null)
+      .map((term) => ({ chatId: term.chatId, term: term.term })),
     ledgerRevisions: deps.seats.ledgerRevisions(id),
     counts: {
       needsYou: deps.needsYou(id, 'all').count,

@@ -2,15 +2,9 @@ import { useState } from 'react';
 import type { SeatBindingRequest, SeatChatMembership, SeatSummary } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
 import { SeatMeter } from './SeatMeter';
-import {
-  nextCheckIn,
-  seatMutation,
-  useCosSeats,
-  useSeatChatMembership,
-  useSessionTimerList,
-} from '../hooks/useCosSeat';
+import { nextCheckIn, seatMutation, useSessionTimerList } from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
-import { SEAT_ROTATION_PERCENT, formatClock, shortId } from '../lib/cos-seat';
+import { SEAT_ROTATION_PERCENT, chatSeatMembership, formatClock, shortId } from '../lib/cos-seat';
 import { openSeatInfo } from '../lib/seat-dialogs';
 import { readContextUsage } from '../lib/context-usage';
 import '../styles/cos-seat.css';
@@ -93,15 +87,16 @@ export function BindingRequestBanner({
  */
 export function SeatChatRow({
   chatId,
+  summaries,
   onOpenLedgers,
 }: {
   chatId: string | null;
+  /** The seat list the chat screen already reads; no per-chat request. */
+  summaries: readonly SeatSummary[];
   onOpenLedgers: () => void;
 }) {
-  // One small read for every chat; seat summaries and timers load only for members.
-  const membership = useSeatChatMembership(chatId);
-  const value = membership.value;
-  if (!chatId || !value || value.chatId !== chatId) return null;
+  if (!chatId) return null;
+  const value = chatSeatMembership(summaries, chatId);
   const pending = value.requests.filter((request) => request.status === 'pending');
   if (!value.memberships.length && !pending.length) return null;
   return (
@@ -109,28 +104,30 @@ export function SeatChatRow({
       chatId={chatId}
       membership={value}
       pending={pending}
+      summaries={summaries}
       onOpenLedgers={onOpenLedgers}
     />
   );
 }
 
+/** Mounted only for seat chats, so timers and the chat list load only there. */
 function SeatChatRowBody({
   chatId,
   membership: value,
   pending,
+  summaries,
   onOpenLedgers,
 }: {
   chatId: string;
   membership: SeatChatMembership;
   pending: SeatBindingRequest[];
+  summaries: readonly SeatSummary[];
   onOpenLedgers: () => void;
 }) {
-  const seats = useCosSeats();
   const timers = useSessionTimerList();
   // The shared, cached chat list carries each chat's latest context use.
   const { sessions } = useSessionList();
   const contextUsage = sessions.find((session) => session.id === chatId)?.contextUsage;
-  const summaries = seats.value?.status === 'ready' ? seats.value.summaries : [];
   const usage = readContextUsage(contextUsage)?.percentage ?? null;
   const checkIn = nextCheckIn(timers.value, chatId);
   return (

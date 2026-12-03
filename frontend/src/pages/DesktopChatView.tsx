@@ -31,7 +31,7 @@ import { AgentLibraryChatLink } from '../components/AgentLibraryChatSource';
 import { markAgentBuilderAssigned } from '../lib/agent-builder-chat';
 import { TelosSourceWorkLink } from '../components/TelosSourceWorkLink';
 import { SeatChatRow } from '../components/SeatChatRow';
-import { useChatSeat, useSeatLedgerParam } from '../hooks/useSeatChat';
+import { useChatSeats, useSeatLedgerParam } from '../hooks/useSeatChat';
 import { SeatLedgersPanelHost } from '../components/SeatChatLedgers';
 import { SharedConversationAgents as ConversationAgents } from '../components/SharedConversation';
 import { conversationRepositoryLabel } from '../lib/conversation-repository-label';
@@ -150,7 +150,7 @@ function DesktopChatViewContent() {
   const tokens = useTokens();
   const activeSessionId = useMitzoStore((s) => s.sessions.active);
   // The seat chat shows its ledgers in the right panel (mockup v002).
-  const chatSeat = useChatSeat(activeSessionId);
+  const { summaries: chatSeats, seat: chatSeat } = useChatSeats(activeSessionId);
   const seatLedgerParam = useSeatLedgerParam();
   const historyPages = useHistoryPages(activeSessionId);
   const sessionMetadataRevision = useMitzoStore((s) => s.sessionMetadataRevision);
@@ -1878,6 +1878,7 @@ function DesktopChatViewContent() {
             {!isSymposium && (
               <SeatChatRow
                 chatId={activeSessionId}
+                summaries={chatSeats}
                 onOpenLedgers={() => seatLedgerParam.open(seatLedgerParam.ledger ?? 'needs_you')}
               />
             )}

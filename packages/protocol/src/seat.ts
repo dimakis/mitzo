@@ -313,6 +313,9 @@ export interface SeatSummary {
   counts: { needsYou: number; mergeQueue: number; openIncidents: number; workers: number };
   /** Pending agent binding requests awaiting the operator. */
   bindingRequests?: SeatBindingRequest[];
+  /** Registered worker chats and ended terms, so a chat finds its seat role from this list. */
+  workerChatIds?: string[];
+  formerTerms?: Array<{ chatId: string; term: number }>;
 }
 /** `GET /api/seats/:id`: the summary plus term history, predecessors and readable labels. */
 export interface SeatDetail extends SeatSummary {
