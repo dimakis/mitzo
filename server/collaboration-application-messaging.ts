@@ -24,6 +24,10 @@ import {
 import { compileCollaborationContext } from './collaboration-context-compiler.js';
 import { createCollaborationContextSource } from './collaboration-context-source.js';
 import { createLogger } from './logger.js';
+import {
+  ReplyProjectionRetry,
+  type ReplyProjectionIdentity,
+} from './collaboration-reply-projection-retry.js';
 import { preparePromptContext } from './collaboration-prompt-context.js';
 import { CollaborationApplicationForwarding } from './collaboration-application-forwarding.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
@@ -129,6 +133,7 @@ export class ApplicationCollaborationMessaging {
     private readonly store: EventStore,
     private readonly port: OrdinarySessionPromptPort,
     private readonly forwarding = new CollaborationApplicationForwarding(store),
+    private readonly projectionRetry = new ReplyProjectionRetry(),
   ) {}
 
   private current(auth: AuthSession, signal?: AbortSignal) {
@@ -1029,6 +1034,21 @@ export class ApplicationCollaborationMessaging {
     if (currentView.membershipRevision !== view.membershipRevision)
       throw new CollaborationContractError('conflict');
     for (const renew of renewals) renew();
+    // Finished replies whose projection was abandoned stay visible as named
+    // refusals instead of silently missing from the transcript.
+    for (const failure of this.projectionRetry.abandoned(group, 16)) {
+      if (result.refusals.length >= 16) break;
+      if (
+        !currentView.participantSessionIds.includes(failure.sessionId) ||
+        result.refusals.some((r) => r.deliveryId === failure.deliveryId)
+      )
+        continue;
+      result.refusals.push({
+        deliveryId: failure.deliveryId,
+        sessionId: failure.sessionId,
+        code: 'reply_projection_failed',
+      });
+    }
     if (Buffer.byteLength(JSON.stringify(result), 'utf8') > promptByteLimit)
       throw new CollaborationContractError('capacity_refused');
     return result;
@@ -1066,34 +1086,18 @@ export class ApplicationCollaborationMessaging {
           const command = this.store.getSendCommand(delivery.commandId);
           if (command?.sessionId !== delivery.sessionId || command.error) continue;
           for (const messageId of this.replySources(delivery.sessionId, delivery.commandId)) {
+            const identity = {
+              collaborationId: group,
+              deliveryId: delivery.deliveryId,
+              sessionId: delivery.sessionId,
+              commandId: delivery.commandId,
+              messageId,
+            };
+            // A refused source backs off instead of being re-evaluated on every read.
+            if (!this.projectionRetry.due(identity)) continue;
             try {
-              const source = this.store.readOrdinaryFinalizedReply(delivery.sessionId, messageId);
-              if (!source || !source.blocks.length) continue;
-              if (
-                ordinaryReplySourceCommand(this.store, delivery.sessionId, source.messageId) !==
-                delivery.commandId
-              )
-                continue;
-              const key = createHash('sha256')
-                .update(`${group}:${delivery.deliveryId}:${source.messageId}`)
-                .digest('hex');
-              const requestId = `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(13, 16)}-8${key.slice(17, 20)}-${key.slice(20, 32)}`;
-              replies.record(group, {
-                requestId,
-                messageId: message.messageId,
-                deliveryId: delivery.deliveryId,
-                source: {
-                  conversationId: delivery.sessionId,
-                  commandId: delivery.commandId,
-                  messageId: source.messageId,
-                  throughSequence: source.sequence,
-                  blockIds: source.blocks.map((b) => b.blockId),
-                },
-              });
-              // The reply owner verifies the mapping's pinned execution before
-              // promoting acceptance. Never consult ambiguous unpinned history.
-              if (['queued', 'uncertain'].includes(delivery.status))
-                this.receipt(group, message, delivery.deliveryId, 'delivered', delivery.commandId);
+              this.projectFinalizedReply(group, replies, message, delivery, messageId);
+              this.projectionRetry.succeeded(identity);
             } catch (error) {
               // Refuse just this retained source. Storage/programming failures remain observable.
               if (
@@ -1106,20 +1110,84 @@ export class ApplicationCollaborationMessaging {
                 ].includes(error.code)
               )
                 throw error;
-              log.warn('Could not project finalized collaboration reply', {
-                code: error.code,
-                stage: 'reply_projection',
-                collaborationId: group,
-                sessionId: delivery.sessionId,
-                commandId: delivery.commandId,
-                messageId,
-              });
+              this.refuseProjection(identity, error);
             }
           }
         }
       }
       if (page.length < 50) break;
     }
+  }
+
+  private projectFinalizedReply(
+    group: string,
+    replies: OrdinaryCollaborationReplies,
+    message: CollaborationMessage,
+    delivery: CollaborationDelivery,
+    messageId: string,
+  ) {
+    if (!delivery.commandId) return;
+    const source = this.store.readOrdinaryFinalizedReply(delivery.sessionId, messageId);
+    if (!source || !source.blocks.length) return;
+    if (
+      ordinaryReplySourceCommand(this.store, delivery.sessionId, source.messageId) !==
+      delivery.commandId
+    )
+      return;
+    const key = createHash('sha256')
+      .update(`${group}:${delivery.deliveryId}:${source.messageId}`)
+      .digest('hex');
+    const requestId = `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(13, 16)}-8${key.slice(17, 20)}-${key.slice(20, 32)}`;
+    replies.record(group, {
+      requestId,
+      messageId: message.messageId,
+      deliveryId: delivery.deliveryId,
+      source: {
+        conversationId: delivery.sessionId,
+        commandId: delivery.commandId,
+        messageId: source.messageId,
+        throughSequence: source.sequence,
+        blockIds: source.blocks.map((b) => b.blockId),
+      },
+    });
+    // The reply owner verifies the mapping's pinned execution before
+    // promoting acceptance. Never consult ambiguous unpinned history.
+    if (['queued', 'uncertain'].includes(delivery.status))
+      this.receipt(group, message, delivery.deliveryId, 'delivered', delivery.commandId);
+  }
+
+  /** Log the first refusal (and any change of cause) once, retry with bounded
+   * backoff, then report one named abandonment that keeps the original cause. */
+  private refuseProjection(identity: ReplyProjectionIdentity, error: CollaborationContractError) {
+    const outcome = this.projectionRetry.failed(identity, error.code);
+    const fields = {
+      stage: 'reply_projection',
+      collaborationId: identity.collaborationId,
+      sessionId: identity.sessionId,
+      commandId: identity.commandId,
+      messageId: identity.messageId,
+      deliveryId: identity.deliveryId,
+      attempt: outcome.attempts,
+      ...(error.message !== error.code ? { detail: error.message.slice(0, 200) } : {}),
+    };
+    if (outcome.state === 'abandoned')
+      log.error('Collaboration reply projection abandoned', {
+        ...fields,
+        code: 'collaboration_reply_projection_abandoned',
+        cause: error.code,
+      });
+    else if (outcome.first || outcome.codeChanged)
+      log.warn('Could not project finalized collaboration reply', {
+        ...fields,
+        code: error.code,
+        retryInMs: outcome.retryInMs,
+      });
+    else
+      log.debug('Could not project finalized collaboration reply', {
+        ...fields,
+        code: error.code,
+        retryInMs: outcome.retryInMs,
+      });
   }
 
   private *replySources(sessionId: string, commandId: string) {

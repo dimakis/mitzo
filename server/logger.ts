@@ -3,6 +3,7 @@ import pino from 'pino';
 import type { DestinationStream, LoggerOptions, TransportTargetOptions } from 'pino';
 import { trace, context } from '@opentelemetry/api';
 import { resilientLogDestination } from './logger-transport.js';
+import { boundedLogDestination, RepeatedLogGuard, repeatedLogKey } from './log-guard.js';
 
 type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -77,7 +78,8 @@ function buildProductionDestination(level: LogLevel): DestinationStream {
 
   // A factory lets the destination replace a worker that failed on a write
   // error such as ENOSPC instead of staying on the stderr fallback forever.
-  return resilientLogDestination(() => pino.transport({ targets }));
+  // Cap each entry before it reaches any target; Loki refuses entries over 256 KiB.
+  return boundedLogDestination(resilientLogDestination(() => pino.transport({ targets })));
 }
 
 /**
@@ -120,12 +122,39 @@ export interface Logger {
   error: (message: string, ctx?: Record<string, unknown>) => void;
 }
 
-export function createLogger(module: string): Logger {
-  const child = getRootLogger().child({ module });
+/** Shared across modules so one flood cannot evade the bound by module. */
+let repeatGuard: RepeatedLogGuard | null = null;
+
+function getRepeatGuard(): RepeatedLogGuard {
+  if (!repeatGuard) {
+    const guard = new RepeatedLogGuard();
+    repeatGuard = guard;
+    // Report counts for repeats that stopped, without keeping the process alive.
+    setInterval(() => guard.sweep(), 15_000).unref();
+  }
+  return repeatGuard;
+}
+
+type Child = Pick<pino.Logger, 'debug' | 'info' | 'warn' | 'error'>;
+
+/**
+ * Wrap a pino child. Identical warnings/errors are rate-limited: the first is
+ * always written with its full context; later repeats within the window are
+ * reported as one entry carrying `repeatedCount`. Exported for testing.
+ */
+export function _wrapLogger(module: string, child: Child, guard: RepeatedLogGuard): Logger {
+  const guarded = (level: 'warn' | 'error') => (message: string, ctx?: Record<string, unknown>) =>
+    guard.log(repeatedLogKey(module, level, message, ctx), (extra) =>
+      child[level](extra ? { ...ctx, ...extra } : (ctx ?? {}), message),
+    );
   return {
     debug: (message: string, ctx?: Record<string, unknown>) => child.debug(ctx ?? {}, message),
     info: (message: string, ctx?: Record<string, unknown>) => child.info(ctx ?? {}, message),
-    warn: (message: string, ctx?: Record<string, unknown>) => child.warn(ctx ?? {}, message),
-    error: (message: string, ctx?: Record<string, unknown>) => child.error(ctx ?? {}, message),
+    warn: guarded('warn'),
+    error: guarded('error'),
   };
+}
+
+export function createLogger(module: string): Logger {
+  return _wrapLogger(module, getRootLogger().child({ module }), getRepeatGuard());
 }
