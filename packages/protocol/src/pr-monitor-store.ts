@@ -6,6 +6,7 @@ import {
   PrMonitorSnapshotSchema,
   PrMonitorFindingSchema,
   PrMonitorAuthoritySchema,
+  PR_MONITOR_TERMINAL_KINDS,
   type PrMonitorAuthority,
   type PrMonitorSubscription,
   type PrMonitorObservation,
@@ -25,6 +26,9 @@ export const PR_MONITOR_OPERATOR_CAP = 100;
 /** Terminal rows listed after every renewable subscription. */
 export const PR_MONITOR_LIST_HISTORY = 20;
 const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
+/** Bounds on the observer-chosen interval between observations of an open PR. */
+export const PR_MONITOR_MIN_REFRESH_MS = 30_000;
+export const PR_MONITOR_MAX_REFRESH_MS = 900_000;
 function boundedEvents(events: PrMonitorEvent[]): PrMonitorEvent[] {
   const selected: PrMonitorEvent[] = [];
   let references = 0;
@@ -345,6 +349,23 @@ export class PrMonitorStore {
       }
     })();
   }
+  /** Bring a watching subscription's next observation forward to `now` (for
+   * example after a push to its head branch). Grants nothing, changes no
+   * revision and never revives a paused, stopped or finished Watch. Returns
+   * whether the refresh was brought forward. */
+  refreshSoon(operatorId: string, conversationId: string, id: string, now: number): boolean {
+    return this.db.transaction(() => {
+      const view = this.find(operatorId, conversationId, id);
+      const s = view?.subscription;
+      if (!view || !s || s.lifecycle !== 'watching') return false;
+      if (s.nextRefreshAt !== null && s.nextRefreshAt <= now) return false;
+      // A backoff (rate limit, quota, busy chat) keeps its own schedule.
+      if (view.refreshState !== 'current' && view.refreshState !== 'stale') return false;
+      s.nextRefreshAt = now;
+      this.save(view);
+      return true;
+    })();
+  }
   private save(view: PrMonitorObservation) {
     this.db
       .prepare('UPDATE pr_monitor_subscriptions SET data=? WHERE id=?')
@@ -457,6 +478,9 @@ export class PrMonitorStore {
     snapshot: PrMonitorSnapshot;
     findings: PrMonitorFinding[];
     baseline: boolean;
+    /** Delay until the next observation of an open PR (default one minute). The
+     * observer shortens it while CI runs and lengthens it once the head settles. */
+    refreshAfterMs?: number;
     assertCurrent(): void;
   }): PrMonitorObservation {
     const snapshot = PrMonitorSnapshotSchema.parse(input.snapshot);
@@ -476,7 +500,10 @@ export class PrMonitorStore {
       const generation = (s.head?.generation ?? 0) + (changed ? 1 : 0);
       s.head = { sha: snapshot.headSha, baseSha: snapshot.baseSha, generation };
       const selected = new Set<string>();
-      for (const finding of snapshot.state === 'open' ? findings : []) {
+      // A finished PR keeps only its own terminal milestone (merged/closed).
+      for (const finding of snapshot.state === 'open'
+        ? findings
+        : findings.filter((f) => PR_MONITOR_TERMINAL_KINDS.includes(f.kind))) {
         const sourceIds = [...new Set(finding.sourceIds)].sort();
         const eventId = prMonitorDigest([
           1,
@@ -564,7 +591,11 @@ export class PrMonitorStore {
       s.snapshotRevision++;
       s.lastAttemptAt = now;
       s.lastSuccessfulRefreshAt = now;
-      s.nextRefreshAt = snapshot.state === 'open' ? now + 60000 : null;
+      const refreshAfterMs = Math.min(
+        PR_MONITOR_MAX_REFRESH_MS,
+        Math.max(PR_MONITOR_MIN_REFRESH_MS, input.refreshAfterMs ?? 60000),
+      );
+      s.nextRefreshAt = snapshot.state === 'open' ? now + refreshAfterMs : null;
       if (snapshot.state !== 'open') s.lifecycle = snapshot.state;
       view.snapshot = snapshot;
       view.refreshState = 'current';

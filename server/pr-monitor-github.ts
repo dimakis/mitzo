@@ -3,6 +3,8 @@ import { parsePrMonitorCentaur } from './pr-monitor-centaur.js';
 import { prMonitorAuthors, type PrMonitorAuthorPolicy } from './pr-monitor-author-policy.js';
 import type { PrMonitorReadPort, PrMonitorReadRequest } from './pr-monitor-observer.js';
 import type { GitHubReadResponse } from './github-read-response.js';
+import { createLogger } from './logger.js';
+const log = createLogger('pr-monitor');
 const number = z.number().int().positive(),
   sha = z.string().regex(/^[a-f0-9]{40}$/),
   reference = z.string().min(1).max(200);
@@ -12,6 +14,9 @@ export const githubMonitorPullSchema = z.object({
   title: z.string().max(1024),
   state: z.enum(['open', 'closed']),
   merged: z.boolean().nullable(),
+  // Computed lazily by GitHub: null until known. Absent in older fixtures.
+  mergeable: z.boolean().nullable().optional(),
+  mergeable_state: z.string().max(40).optional(),
   head: z.object({ sha }),
   base: z.object({
     sha,
@@ -53,6 +58,21 @@ const comment = z.object({
   user: z.object({ login: reference }),
   body: z.string(),
 });
+const reviewComment = z.object({
+  id: number,
+  in_reply_to_id: number.optional(),
+  original_commit_id: sha,
+  created_at: z.iso.datetime(),
+  user: z.object({ login: reference }),
+});
+/** Completed runs whose conclusion needs no job-level evidence: no failure can
+ * hide inside them, so their jobs are not read (one request saved per run). */
+const SETTLED_RUN: Record<string, 'passed' | 'skipped' | 'neutral' | 'cancelled'> = {
+  success: 'passed',
+  skipped: 'skipped',
+  neutral: 'neutral',
+  cancelled: 'cancelled',
+};
 const report = z.strictObject({
   version: z.literal(1),
   headSha: sha,
@@ -123,6 +143,8 @@ export function createPrMonitorGitHubReader(options: {
           baseSha: p.base.sha,
           title: p.title,
           state: p.merged ? 'merged' : p.state,
+          mergeable: p.mergeable ?? null,
+          conflict: p.state === 'open' && p.mergeable === false && p.mergeable_state === 'dirty',
         },
       };
     }
@@ -141,6 +163,22 @@ export function createPrMonitorGitHubReader(options: {
       const items = [];
       for (const r of runs.workflow_runs) {
         if (r.head_sha !== request.headSha) throw Error('incomplete');
+        const settled = r.status === 'completed' ? SETTLED_RUN[r.conclusion ?? ''] : undefined;
+        if (settled) {
+          items.push({
+            id: `run:${r.id}`,
+            headSha: r.head_sha,
+            workflowId: `workflow:${r.workflow_id}`,
+            slot: `workflow:${r.workflow_id}`,
+            runId: String(r.id),
+            runNumber: r.run_number,
+            attempt: r.run_attempt,
+            status: settled,
+            completedAt: null,
+          });
+          if (items.length > 100) throw Error('incomplete');
+          continue;
+        }
         const result = await get(
           `${root}/actions/runs/${r.id}/attempts/${r.run_attempt}/jobs?per_page=100&page=1`,
         );
@@ -215,6 +253,7 @@ export function createPrMonitorGitHubReader(options: {
       if (r.state === 'PENDING') continue;
       let findings: z.infer<typeof report>['findings'] = [];
       let state = r.state.toLowerCase();
+      let verdict: string | undefined;
       if (
         r.commit_id === request.headSha &&
         authors.has(r.user.login.toLowerCase()) &&
@@ -226,6 +265,7 @@ export function createPrMonitorGitHubReader(options: {
             if (centaur.headSha !== r.commit_id) continue;
             findings = centaur.findings;
             state = centaur.state;
+            verdict = centaur.verdict;
           } else if (r.state === 'CHANGES_REQUESTED') {
             const parsed = report.parse(JSON.parse(r.body ?? ''));
             if (parsed.headSha !== r.commit_id) throw Error('mismatch');
@@ -244,6 +284,7 @@ export function createPrMonitorGitHubReader(options: {
         revision: r.submitted_at,
         state,
         findings,
+        ...(verdict ? { verdict } : {}),
       });
     }
     const commentsResponse = await get(
@@ -255,22 +296,60 @@ export function createPrMonitorGitHubReader(options: {
       if (!authors.has(c.user.login.toLowerCase())) continue;
       const marker = /^<!-- centaur:sha:([a-f0-9]{40}) -->/.exec(c.body)?.[1];
       if (marker !== request.headSha) continue;
-      const parsed = parsePrMonitorCentaur(c.body);
+      let parsed: ReturnType<typeof parsePrMonitorCentaur>;
+      try {
+        parsed = parsePrMonitorCentaur(c.body);
+      } catch (error) {
+        // One malformed report must not blind the whole Watch (CI, merge state
+        // and later reports). It is skipped visibly; a later report replaces it.
+        log.warn('Centaur report on the current head could not be parsed', {
+          stage: 'read',
+          code: 'centaur_report_unparsed',
+          cause: error instanceof Error ? error.message : 'unknown',
+          subscriptionId: request.subscription.id,
+          conversationId: request.subscription.conversationId,
+          commentId: c.id,
+        });
+        continue;
+      }
       if (!parsed) continue;
       items.push({
         id: String(c.id),
         source: 'comment',
-        headSha: parsed.headSha!,
+        headSha: parsed.headSha,
         author: c.user.login,
         revision: c.updated_at,
         state: parsed.state,
         findings: parsed.findings,
+        verdict: parsed.verdict,
+      });
+    }
+    // New review threads opened on this head (top-level inline comments). REST
+    // exposes no thread resolution, so each new thread wakes once, not until resolved.
+    const threadsResponse = await get(
+      `${root}/pulls/${g.pr}/comments?per_page=100&page=${request.page}`,
+    );
+    if (threadsResponse.status !== 200) return threadsResponse;
+    const threads = z.array(reviewComment).max(100).parse(threadsResponse.data);
+    for (const t of threads) {
+      if (t.in_reply_to_id !== undefined || t.original_commit_id !== request.headSha) continue;
+      items.push({
+        id: String(t.id),
+        source: 'thread',
+        headSha: t.original_commit_id,
+        author: t.user.login,
+        revision: t.created_at,
+        state: 'commented',
+        findings: [],
       });
     }
     if (items.length > 100) throw Error('incomplete');
     return {
       ...response,
-      data: { items, hasNext: reviews.length === 100 || comments.length === 100 },
+      data: {
+        items,
+        hasNext: reviews.length === 100 || comments.length === 100 || threads.length === 100,
+      },
     };
   };
 }

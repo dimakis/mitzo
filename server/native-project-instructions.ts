@@ -1,6 +1,9 @@
 /** Only for routes whose own shell carries the operator's GitHub login (Local Mac
  * Claude SDK and Local Mac Codex). AttachRepositoryCheckout never uses that login.
  * Kept in this dependency-free module, which native runtimes load directly. */
+/** PR status guidance shared by the Claude SDK and native Codex instructions. */
+export const PR_WATCH_STATUS_GUIDANCE =
+  'PR status: after you push, Mitzo PR Watch registers any open PR for the branch (whatever route opened it) and wakes this chat on CI red or green, Centaur verdicts, new review threads, conflicts and merge or close. End the turn and rely on those wakes; never use the Monitor tool, sleep loops, gh run watch, gh pr checks --watch or repeated gh reads to wait for PR status. GitHub REST quota is shared by every chat, Mitzo and Centaur: for a one-off check use gh pr view --json statusCheckRollup or gh pr checks (one GraphQL query).';
 export const PRIVATE_REPOSITORY_CLONE_FALLBACK =
   'Private repositories only: if AttachRepositoryCheckout reports mirror_fetch_failed for a private repository and this chat has the operator’s GitHub login, clone it natively into this workspace instead (gh repo clone OWNER/REPO .repository-tasks/<name>), then run npm run setup:dev -- --install there for a Mitzo checkout. Use the tool for every public repository.';
 

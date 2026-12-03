@@ -472,7 +472,7 @@ it('completes a head with several workflow runs through the actual GitHub reader
   expect(f.view().snapshot).toMatchObject({ complete: true, ci: 'failed' });
   // Principal attestation brackets the collection: opening and closing PR reads only.
   expect(endpoints.filter((e) => e.endsWith('/user'))).toHaveLength(2);
-  expect(endpoints).toHaveLength(7 + runs.length);
+  expect(endpoints).toHaveLength(8 + runs.length);
   expect(endpoints.length).toBeLessThanOrEqual(PR_MONITOR_MAX_REQUESTS);
 });
 it('backs off a primary rate-limit 403 until its reset instead of stopping the Watch', async () => {

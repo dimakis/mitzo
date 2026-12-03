@@ -1,6 +1,12 @@
 import { z } from 'zod';
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { PrMonitorDiagnostic, PrMonitorFinding, PrMonitorSubscription } from '@mitzo/protocol';
+import type {
+  PrMonitorDiagnostic,
+  PrMonitorFinding,
+  PrMonitorSnapshot,
+  PrMonitorSubscription,
+} from '@mitzo/protocol';
 import { GITHUB_READ_BACKGROUND_BURST, type EventStore } from './event-store.js';
 import { createLogger } from './logger.js';
 import { prMonitorAuthors, type PrMonitorAuthorPolicy } from './pr-monitor-author-policy.js';
@@ -18,6 +24,10 @@ const pullSchema = z.object({
   baseSha: sha,
   title: z.string().max(1024),
   state: z.enum(['open', 'closed', 'merged']),
+  // GitHub computes mergeability lazily; it may change between the bracketing
+  // reads without the head or base moving, so it is not part of PR identity.
+  mergeable: z.boolean().nullable().optional(),
+  conflict: z.boolean().optional(),
 });
 const ciSchema = z.object({
   id: ref,
@@ -31,12 +41,13 @@ const ciSchema = z.object({
   completedAt: z.iso.datetime().nullable(),
 });
 const reviewSchema = z.object({
-  source: z.enum(['review', 'comment']).default('review'),
+  source: z.enum(['review', 'comment', 'thread']).default('review'),
   id: ref,
   headSha: sha,
   author: ref,
   revision: z.iso.datetime(),
   state: z.enum(['changes_requested', 'approved', 'dismissed', 'commented']),
+  verdict: z.enum(['merge', 'fix', 'human_decision']).optional(),
   findings: z
     .array(z.object({ id: ref, revision: ref, blocking: z.boolean(), resolved: z.boolean() }))
     .max(100),
@@ -96,10 +107,29 @@ type Options = {
   eligibleAuthors: PrMonitorAuthorPolicy;
   now?: () => number;
 };
-/** Actual GitHub requests per collection. One head costs 7 + N requests for N
- * workflow runs (opening/closing PR reads with principal attestation, one runs
- * page, N job pages, one reviews and one comments page), so this admits typical multi-workflow
- * heads. Principal quota admission still bounds the hourly rate. */
+/** Observation cadence for an open PR. Something is about to change while CI
+ * runs or GitHub is still computing mergeability (1 min); a head with settled
+ * CI and no review verdict yet waits for Centaur (2 min); a fully settled head
+ * only waits for a human, a push or a merge (10 min). A push detected in the
+ * owning chat's checkout brings the next observation forward immediately. */
+export const PR_MONITOR_REFRESH_ACTIVE_MS = 60_000;
+export const PR_MONITOR_REFRESH_AWAITING_REVIEW_MS = 120_000;
+export const PR_MONITOR_REFRESH_SETTLED_MS = 600_000;
+export function prMonitorRefreshAfter(input: {
+  ci: PrMonitorSnapshot['ci'];
+  verdict: PrMonitorSnapshot['verdict'];
+  mergeable: boolean | null;
+}): number {
+  if (input.ci === 'pending' || input.mergeable === null) return PR_MONITOR_REFRESH_ACTIVE_MS;
+  if (!input.verdict) return PR_MONITOR_REFRESH_AWAITING_REVIEW_MS;
+  return PR_MONITOR_REFRESH_SETTLED_MS;
+}
+/** Actual GitHub requests per collection. One head costs 8 + N requests for N
+ * workflow runs that are running or did not succeed (opening/closing PR reads
+ * with principal attestation, one runs page, N job pages, one reviews, one
+ * issue-comments and one review-comments page). Runs that completed with
+ * success, skipped, neutral or cancelled need no job page. This admits typical
+ * multi-workflow heads; principal quota admission still bounds the hourly rate. */
 // A whole collection must fit the quota's per-epoch background burst.
 export const PR_MONITOR_MAX_REQUESTS = GITHUB_READ_BACKGROUND_BURST;
 class ObservationFailure extends Error {
@@ -264,8 +294,10 @@ export class PrMonitorObserver {
       const reviews =
         opening.state === 'open' ? (await pages('reviews')).map((r) => reviewSchema.parse(r)) : [];
       const closing = pullSchema.parse(await read('pr'));
-      const openingIdentity = { ...opening, title: '' };
-      const closingIdentity = { ...closing, title: '' };
+      const identity = ({ title: _t, mergeable: _m, conflict: _c, ...rest }: typeof opening) =>
+        rest;
+      const openingIdentity = identity(opening);
+      const closingIdentity = identity(closing);
       if (!isDeepStrictEqual(openingIdentity, closingIdentity))
         throw new ObservationFailure('head_changed', 60000);
       const latest = new Map<string, z.infer<typeof ciSchema>>();
@@ -332,7 +364,22 @@ export class PrMonitorObserver {
         }
       const currentReviews = new Map<string, z.infer<typeof reviewSchema>>();
       const authors = prMonitorAuthors(this.options.eligibleAuthors, s);
+      const pull = `${url}/pull/${s.github.pr}`;
       for (const review of reviews) {
+        if (review.source === 'thread') {
+          // A new inline review thread on this head, from any reviewer.
+          if (review.headSha !== opening.headSha) continue;
+          findings.push({
+            kind: 'review_thread',
+            sourceIds: [`thread:${review.id}`],
+            summary: 'A new review thread was opened on this head.',
+            references: [
+              { kind: 'comment', id: review.id, url: `${pull}#discussion_r${review.id}` },
+            ],
+            truncated: false,
+          });
+          continue;
+        }
         if (review.state === 'commented') continue;
         if (review.headSha !== opening.headSha || !authors.has(review.author.toLowerCase()))
           continue;
@@ -342,7 +389,31 @@ export class PrMonitorObserver {
         else if (prior.revision === review.revision && !isDeepStrictEqual(prior, review))
           throw new ObservationFailure('incomplete', 60000);
       }
-      for (const review of currentReviews.values())
+      const reviewReference = (review: z.infer<typeof reviewSchema>) => ({
+        kind: review.source === 'comment' ? ('comment' as const) : ('review' as const),
+        id: review.id,
+        url:
+          review.source === 'comment'
+            ? `${pull}#issuecomment-${review.id}`
+            : `${pull}/reviews/${encodeURIComponent(review.id)}`,
+      });
+      // The newest eligible verdict on this head (Centaur publishes one per head).
+      const verdict =
+        [...currentReviews.values()]
+          .filter((r) => r.verdict)
+          .sort((a, b) => (a.revision < b.revision ? 1 : -1))[0]?.verdict ?? null;
+      for (const review of currentReviews.values()) {
+        if (review.state === 'approved')
+          findings.push({
+            kind: 'review_approved',
+            sourceIds: [`${review.source}:${review.id}:${review.headSha}:${review.revision}`],
+            summary:
+              review.verdict === 'merge'
+                ? 'Centaur recommends merge for this head.'
+                : 'Eligible current-head review approved this head.',
+            references: [reviewReference(review)],
+            truncated: false,
+          });
         if (review.state === 'changes_requested')
           for (const finding of review.findings)
             if (finding.blocking && !finding.resolved)
@@ -351,19 +422,55 @@ export class PrMonitorObserver {
                 sourceIds: [
                   `${review.source}:${review.id}:${review.headSha}:${review.revision}:${finding.id}:${finding.revision}`,
                 ],
-                summary: 'Eligible current-head review has an unresolved blocking finding.',
-                references: [
-                  {
-                    kind: review.source,
-                    id: review.id,
-                    url:
-                      review.source === 'comment'
-                        ? `${url}/pull/${s.github.pr}#issuecomment-${review.id}`
-                        : `${url}/pull/${s.github.pr}/reviews/${encodeURIComponent(review.id)}`,
-                  },
-                ],
+                summary:
+                  review.verdict === 'human_decision'
+                    ? 'Centaur asks for a human decision: earlier blocking findings remain.'
+                    : 'Eligible current-head review has an unresolved blocking finding.',
+                references: [reviewReference(review)],
                 truncated: false,
               });
+      }
+      const jobs = [...latest.values()];
+      const ciState: PrMonitorSnapshot['ci'] = jobs.some((j) => j.status === 'failed')
+        ? 'failed'
+        : jobs.some((j) => j.status === 'pending')
+          ? 'pending'
+          : jobs.length
+            ? jobs.every((j) => j.status === 'passed')
+              ? 'passed'
+              : 'partial'
+            : 'none';
+      if (opening.state === 'open' && ciState === 'passed')
+        findings.push({
+          kind: 'ci_passed',
+          sourceIds: [
+            `ci-passed:${createHash('sha256')
+              .update(JSON.stringify(jobs.map((j) => `${j.runId}:${j.attempt}:${j.id}`).sort()))
+              .digest('hex')}`,
+          ],
+          summary: 'All current-head CI jobs passed.',
+          references: [],
+          truncated: false,
+        });
+      if (opening.state === 'open' && closing.conflict)
+        findings.push({
+          kind: 'merge_conflict',
+          sourceIds: [`conflict:${opening.headSha}`],
+          summary: 'GitHub reports a merge conflict with the base branch.',
+          references: [],
+          truncated: false,
+        });
+      if (closing.state !== 'open')
+        findings.push({
+          kind: closing.state === 'merged' ? 'pr_merged' : 'pr_closed',
+          sourceIds: [`${closing.state}:${closing.headSha}`],
+          summary:
+            closing.state === 'merged'
+              ? 'The pull request was merged.'
+              : 'The pull request was closed without merging.',
+          references: [],
+          truncated: false,
+        });
       stage = 'publish';
       this.options.store.publish({
         claim,
@@ -381,18 +488,17 @@ export class PrMonitorObserver {
           baseSha: opening.baseSha,
           complete: true,
           observedAt: this.now(),
-          ci: [...latest.values()].some((j) => j.status === 'failed')
-            ? 'failed'
-            : [...latest.values()].some((j) => j.status === 'pending')
-              ? 'pending'
-              : latest.size
-                ? [...latest.values()].every((j) => j.status === 'passed')
-                  ? 'passed'
-                  : 'partial'
-                : 'none',
+          ci: ciState,
           review: findings.some((f) => f.kind === 'review_actionable') ? 'actionable' : 'none',
+          verdict,
+          mergeable: closing.mergeable ?? null,
         },
         findings,
+        refreshAfterMs: prMonitorRefreshAfter({
+          ci: ciState,
+          verdict,
+          mergeable: closing.mergeable ?? null,
+        }),
         assertCurrent,
       });
     } catch (error) {

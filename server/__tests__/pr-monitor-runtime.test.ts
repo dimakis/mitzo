@@ -126,18 +126,18 @@ it.each([0, 3, 5, 10, 11])(
     );
     await runtime.reconcileDue();
     // Opening and closing PR reads attest the principal (2 each); the runs page,
-    // reviews and comments cost one each, plus one job page per workflow run.
+    // reviews, issue comments and review comments cost one each, plus one job page per running workflow run.
     const view = store.prMonitor.read('ordinary:user', 'chat', id);
     // A fresh quota epoch's background burst admits one whole collection, so
     // multi-workflow heads complete right after each reset (#1427).
-    expect(7 + workflows).toBeLessThanOrEqual(PR_MONITOR_MAX_REQUESTS);
+    expect(8 + workflows).toBeLessThanOrEqual(PR_MONITOR_MAX_REQUESTS);
     expect(view.refreshState).toBe('current');
     expect(view.snapshot?.headSha).toBe(head);
     expect(view.counters.modelTurns).toBe(0);
-    expect(transport).toHaveBeenCalledTimes(7 + workflows);
-    expect(store.githubReadQuota.inspect('github:42').charged).toBe(7 + workflows);
+    expect(transport).toHaveBeenCalledTimes(8 + workflows);
+    expect(store.githubReadQuota.inspect('github:42').charged).toBe(8 + workflows);
     await runtime.close();
     await runtime.reconcileDue();
-    expect(transport).toHaveBeenCalledTimes(7 + workflows);
+    expect(transport).toHaveBeenCalledTimes(8 + workflows);
   },
 );
