@@ -43,6 +43,8 @@ export default defineConfig({
     // Removes inherited service/credential variables and points REPO_PATH and
     // HOME at per-run temporary directories before any worker starts.
     globalSetup: [resolve(__dirname, 'tests/support/isolated-test-environment.ts')],
+    // Every worker refuses loopback connections to live local service ports.
+    setupFiles: [resolve(__dirname, 'tests/support/live-service-port-guard.ts')],
     sequence: { sequencer: CiUnitSequencer },
     // The native/configuration adapter reads literal values from the shared
     // stylesheet; do not replace its ?raw import with Vitest's empty CSS stub.
