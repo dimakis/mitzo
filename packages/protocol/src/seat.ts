@@ -30,6 +30,53 @@ export const STORED_SEAT_LEDGERS = [
 export const StoredSeatLedgerName = z.enum(STORED_SEAT_LEDGERS);
 export type StoredSeatLedgerName = z.infer<typeof StoredSeatLedgerName>;
 
+/**
+ * Data labels (permanent-seats.md, 28 Nov). Every ledger entry carries one;
+ * it defaults to the seat's class. `confidential` needs a per-grant record
+ * that does not exist yet, so every seat refuses it today.
+ */
+export const SEAT_LABELS = ['work', 'personal', 'confidential'] as const;
+export const SeatLabel = z.enum(SEAT_LABELS);
+export type SeatLabel = z.infer<typeof SeatLabel>;
+/** The account class a seat serves. Work may read personal; personal never reads work. */
+export const SeatClass = z.enum(['work', 'personal']);
+export type SeatClass = z.infer<typeof SeatClass>;
+export function seatReadableLabels(seatClass: SeatClass): SeatLabel[] {
+  return seatClass === 'work' ? ['work', 'personal'] : ['personal'];
+}
+
+/**
+ * The three permanent seats (Dimitri, 28 Nov 2026). Each rotates through terms
+ * and never ends. Mitzo is listed first: it owns the merge queue.
+ */
+export const PERMANENT_SEATS = [
+  {
+    id: 'mitzo',
+    title: 'Mitzo',
+    scope: 'Project owner: all Mitzo work and the merge queue',
+    seatClass: 'work',
+  },
+  {
+    id: 'work-cos',
+    title: 'Work CoS',
+    scope: 'Work: Telos, sessions, pull requests and the work calendar',
+    seatClass: 'work',
+  },
+  {
+    id: 'personal-cos',
+    title: 'Personal CoS',
+    scope: 'Personal life. Never reads work data',
+    seatClass: 'personal',
+  },
+] as const satisfies ReadonlyArray<{
+  id: string;
+  title: string;
+  scope: string;
+  seatClass: SeatClass;
+}>;
+/** New term at this share of the context window (accepted spec, slice 4 automates it). */
+export const SEAT_ROTATION_CONTEXT_PERCENT = 75;
+
 const text = (max: number) => z.string().trim().min(1).max(max);
 const sha = z.string().regex(/^[a-f0-9]{7,64}$/);
 const pr = z.strictObject({
@@ -99,6 +146,9 @@ export const SeatLedgerEntryInput = z.strictObject({
     .describe('Stable row identity, for example dimakis/mitzo#1496 or a worker chat id.'),
   op: z.enum(['upsert', 'close']).default('upsert'),
   data: z.record(z.string(), z.unknown()).optional(),
+  label: SeatLabel.optional().describe(
+    "Data label; defaults to the seat's class. A personal seat refuses work; confidential is refused until grants exist.",
+  ),
 });
 export type SeatLedgerEntryInput = z.input<typeof SeatLedgerEntryInput>;
 
@@ -106,9 +156,11 @@ export interface SeatLedgerEntry<L extends StoredSeatLedgerName = StoredSeatLedg
   key: string;
   /** Ledger revision of the write that last set this row. */
   revision: number;
+  /** Writing chat id, or `operator` for a change made in the Mitzo UI. */
   updatedBy: string;
   updatedAt: number;
   source: string;
+  label: SeatLabel;
   data: SeatLedgerEntryData[L];
 }
 /** Spec record: `{ledger, seat, term, revision, updatedBy, updatedAt, entries[], source}`. */
@@ -120,7 +172,7 @@ export interface SeatLedgerWrite {
   updatedBy: string;
   updatedAt: number;
   source: string;
-  entries: Array<{ key: string; op: 'upsert' | 'close'; data?: unknown }>;
+  entries: Array<{ key: string; op: 'upsert' | 'close'; data?: unknown; label?: SeatLabel }>;
 }
 export interface SeatLedgerView<L extends StoredSeatLedgerName = StoredSeatLedgerName> {
   ledger: L;
@@ -153,10 +205,55 @@ export interface SeatSnapshotReceipt {
 export interface SeatRecord {
   id: string;
   title: string;
-  /** Telos item that receives handover snapshots. */
-  telosItemId: string;
+  /** What the seat owns, shown in Seat info. */
+  scope: string;
+  seatClass: SeatClass;
+  /** One of PERMANENT_SEATS; permanent seats are created by Mitzo and never end. */
+  permanent: boolean;
+  /**
+   * Telos item that receives handover snapshots. Null until the operator sets
+   * it; a first term needs none, a later handover is refused without it.
+   */
+  telosItemId: string | null;
   createdAt: number;
   currentTerm: SeatTerm | null;
+}
+/** A chat that held the role by hand before the seat existed (no receipt). */
+export interface SeatPredecessor {
+  chatId: string;
+  name: string;
+  note: string;
+  recordedAt: number;
+}
+export const SeatPredecessorInput = z.strictObject({
+  chatId: text(200),
+  name: text(80),
+  note: text(500).optional(),
+});
+export type SeatPredecessorInput = z.infer<typeof SeatPredecessorInput>;
+/**
+ * An agent's request to become a seat's term or worker. Nothing changes until
+ * the operator approves it in Mitzo.
+ */
+export interface SeatBindingRequest {
+  id: string;
+  seat: string;
+  chatId: string;
+  role: 'term' | 'worker';
+  workerRole: string | null;
+  reason: string;
+  predecessors: SeatPredecessorInput[];
+  requestedAt: number;
+  status: 'pending' | 'approved' | 'declined';
+  decidedAt: number | null;
+  /** Term number or workers revision the approval created. */
+  result: { term?: number; workersRevision?: number } | null;
+}
+/** A chat's relationship to every seat, for the seat row and ⋯ menu. */
+export interface SeatChatMembership {
+  chatId: string;
+  memberships: Array<{ seat: string; role: 'term' | 'former_term' | 'worker'; term?: number }>;
+  requests: SeatBindingRequest[];
 }
 
 /** Needs you: a read-time projection of pending Inbox notifications. */
@@ -214,6 +311,17 @@ export interface SeatSummary {
   seat: SeatRecord;
   ledgerRevisions: Record<StoredSeatLedgerName, number>;
   counts: { needsYou: number; mergeQueue: number; openIncidents: number; workers: number };
+  /** Pending agent binding requests awaiting the operator. */
+  bindingRequests?: SeatBindingRequest[];
+  /** Registered worker chats and ended terms, so a chat finds its seat role from this list. */
+  workerChatIds?: string[];
+  formerTerms?: Array<{ chatId: string; term: number }>;
+}
+/** `GET /api/seats/:id`: the summary plus term history, predecessors and readable labels. */
+export interface SeatDetail extends SeatSummary {
+  terms: SeatTerm[];
+  predecessors: SeatPredecessor[];
+  readableLabels: SeatLabel[];
 }
 
 /**
@@ -221,8 +329,23 @@ export interface SeatSummary {
  * it; `parseLedgerToolInput` enforces the per-action requirements.
  */
 export const LedgerToolInput = z.strictObject({
-  action: z.enum(['read', 'append']),
-  seatId: text(80).optional().describe('Omit when this chat belongs to exactly one seat.'),
+  action: z.enum(['read', 'append', 'request_binding']),
+  seatId: text(80)
+    .optional()
+    .describe(
+      'Omit when this chat belongs to exactly one seat. request_binding: required (mitzo, work-cos or personal-cos).',
+    ),
+  role: z
+    .enum(['term', 'worker'])
+    .optional()
+    .describe('request_binding: become the current term, or register as a worker.'),
+  workerRole: text(120).optional().describe('request_binding worker: what this worker does.'),
+  reason: text(500).optional().describe('request_binding: why, shown to the operator.'),
+  predecessors: z
+    .array(SeatPredecessorInput)
+    .max(10)
+    .optional()
+    .describe('request_binding term: chats that held the role by hand before the seat existed.'),
   ledger: z
     .union([SeatLedgerName, z.literal('all')])
     .optional()
@@ -271,13 +394,46 @@ export type LedgerAppendRequest = {
   source: string;
   entries: Array<z.infer<typeof SeatLedgerEntryInput>>;
 };
+export type LedgerBindingRequest = {
+  action: 'request_binding';
+  seatId: string;
+  role: 'term' | 'worker';
+  workerRole?: string;
+  reason: string;
+  requestId: string;
+  predecessors: SeatPredecessorInput[];
+};
 export function parseLedgerToolInput(
   input: unknown,
-): { ok: true; request: LedgerReadRequest | LedgerAppendRequest } | { ok: false; issue: string } {
+):
+  | { ok: true; request: LedgerReadRequest | LedgerAppendRequest | LedgerBindingRequest }
+  | { ok: false; issue: string } {
   const parsed = LedgerToolInput.safeParse(input);
   if (!parsed.success)
     return { ok: false, issue: parsed.error.issues[0]?.message ?? 'Invalid input' };
   const value = parsed.data;
+  if (value.action !== 'request_binding' && (value.role || value.workerRole || value.predecessors))
+    return { ok: false, issue: 'role, workerRole and predecessors belong to request_binding' };
+  if (value.action === 'request_binding') {
+    if (!value.seatId || !value.role || !value.reason || !value.requestId)
+      return { ok: false, issue: 'request_binding needs seatId, role, reason and requestId' };
+    if (value.ledger || value.entries || value.expectedRevision !== undefined)
+      return { ok: false, issue: 'request_binding takes no ledger, entries or expectedRevision' };
+    if (value.role === 'worker' && value.predecessors?.length)
+      return { ok: false, issue: 'predecessors apply to a term request' };
+    return {
+      ok: true,
+      request: {
+        action: 'request_binding',
+        seatId: value.seatId,
+        role: value.role,
+        workerRole: value.workerRole,
+        reason: value.reason,
+        requestId: value.requestId,
+        predecessors: value.predecessors ?? [],
+      },
+    };
+  }
   if (value.action === 'read') {
     if (value.expectedRevision !== undefined || value.entries || value.requestId)
       return { ok: false, issue: 'read takes no expectedRevision, requestId or entries' };

@@ -243,6 +243,59 @@ it('keeps Ask mode read-only at SDK admission and inside the handler', async () 
   expect(seats.ledger('cos', 'incidents').revision).toBe(0);
 });
 
+it('lets a non-member ask to bind, raising one operator approval and changing nothing', async () => {
+  release();
+  const requested: string[] = [];
+  release = installSeatLedgerRuntime({
+    seats,
+    needsYou: (seat, scope) => ({
+      ledger: 'needs_you',
+      seat,
+      scope,
+      generatedAt: 1,
+      count: 0,
+      items: [],
+    }),
+    bindingRequested: (request) => requested.push(`${request.seat}:${request.role}`),
+  });
+  const ask = {
+    action: 'request_binding',
+    seatId: 'cos',
+    role: 'worker',
+    workerRole: 'PR worker',
+    reason: 'Owns the Symposium PRs',
+    requestId: '88888888-8888-4888-8888-888888888888',
+  };
+  const first = await ledger('stranger', ask);
+  expect(first).toMatchObject({
+    isError: false,
+    body: { status: 'pending', replayed: false, request: { chatId: 'stranger', role: 'worker' } },
+  });
+  expect(requested).toEqual(['cos:worker']);
+  expect(seats.memberships('stranger')).toEqual([]);
+  // The exact retry reports status and raises no second approval.
+  expect((await ledger('stranger', ask)).body).toMatchObject({ status: 'pending', replayed: true });
+  expect(requested).toHaveLength(1);
+  // Still not a member: reading is refused.
+  expect((await ledger('stranger', { action: 'read' })).body).toMatchObject({
+    code: 'seat_membership_missing',
+  });
+  // Ask mode keeps request_binding out, like append.
+  sessions.stranger.mode = 'ask';
+  const denied = credentialSdkPermission(
+    'mcp__mitzo-connections__Ledger',
+    ask,
+    'client-stranger',
+    registry,
+    sessions.stranger,
+  );
+  expect(denied?.behavior).toBe('deny');
+  sessions.stranger.mode = 'auto';
+  expect(
+    (await ledger('stranger', { action: 'request_binding', seatId: 'cos', role: 'term' })).body,
+  ).toMatchObject({ code: 'ledger_input_invalid' });
+});
+
 it('reports an unavailable store rather than an empty ledger', async () => {
   release();
   const result = await ledger('term-1', { action: 'read' });

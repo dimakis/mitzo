@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { UiIcon } from './UiIcon';
 import { DesktopNav } from './DesktopNav';
 import { MitzoBrand } from './MitzoBrand';
@@ -14,6 +14,8 @@ export interface DesktopShellProps {
   statusBar?: ReactNode;
   rightDefaultCollapsed?: boolean;
   leftDefaultCollapsed?: boolean;
+  /** Expand the right panel whenever this value becomes non-null or changes. */
+  rightOpenRequest?: string | null;
 }
 
 const STORAGE_KEY_LEFT = 'mitzo-sidebar-left-collapsed';
@@ -29,6 +31,7 @@ export function DesktopShell({
   statusBar,
   rightDefaultCollapsed = false,
   leftDefaultCollapsed = false,
+  rightOpenRequest = null,
 }: DesktopShellProps) {
   const [railCollapsed, setRailCollapsed, railUnavailable] = useLayoutPreference(
     'mitzo-navigation-collapsed',
@@ -48,6 +51,11 @@ export function DesktopShell({
     decodeCollapsed,
     encodeCollapsed,
   );
+  useEffect(() => {
+    if (rightOpenRequest) setRightCollapsed(false);
+    // Only a new request opens the panel; the user may collapse it again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rightOpenRequest]);
   const modes: PanelModes = {
     navigation: railCollapsed ? 'collapsed' : 'expanded',
     conversations: !left ? 'absent' : leftCollapsed ? 'collapsed' : 'expanded',

@@ -1,0 +1,717 @@
+import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
+import type { SeatDetail, SeatLedgerView, SeatSummary } from '@mitzo/protocol';
+import { HomeDialog } from './HomeDialog';
+import { UiIcon } from './UiIcon';
+import { SeatMeter } from './SeatMeter';
+import { BindingRequestBanner } from './SeatChatRow';
+import {
+  nextCheckIn,
+  seatMutation,
+  useCosSeats,
+  useSeatDetail,
+  useSeatLedger,
+  useSessionTimerList,
+} from '../hooks/useCosSeat';
+import { useSessionList } from '../hooks/useSessionList';
+import { SEAT_ROTATION_PERCENT, formatClock, shortId } from '../lib/cos-seat';
+import { closeSeatDialog, useSeatDialog } from '../lib/seat-dialogs';
+import { createBrowserId } from '../lib/browser-crypto';
+import { readContextUsage } from '../lib/context-usage';
+import { recordTitle } from '../lib/record-title';
+import type { Session } from '../types/chat';
+import '../styles/cos-seat.css';
+
+const GUARDRAILS: Array<[string, string]> = [
+  ['No built-in sub-agents from the seat', 'Workers are separate chats with their own sessions.'],
+  ['Short commands', 'Each command under 60 s; long work goes to workers.'],
+  [
+    'Merges only through the exact-head gate',
+    'Green CI and Centaur merge on the exact head, no open blockers. No admin merge, no deploy.',
+  ],
+  ['Writes only to its ledgers and its own chat', 'Workers own their PRs.'],
+];
+
+function chatName(sessions: readonly Session[], id: string) {
+  const title = recordTitle(sessions.find((session) => session.id === id)?.summary || '');
+  return title || `chat ${shortId(id)}`;
+}
+
+/** A chat chooser over recent chats; the value is a chat id. */
+function ChatSelect({
+  id,
+  label,
+  sessions,
+  exclude,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  sessions: readonly Session[];
+  exclude: ReadonlySet<string>;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const options = [...sessions]
+    .filter((session) => !exclude.has(session.id))
+    .sort((a, b) => b.lastModified - a.lastModified)
+    .slice(0, 60);
+  return (
+    <label className="seat-field" htmlFor={id}>
+      <span>{label}</span>
+      <select id={id} value={value} onChange={(event) => onChange(event.target.value)}>
+        <option value="">Choose a chat</option>
+        {options.map((session) => (
+          <option key={session.id} value={session.id}>
+            {recordTitle(session.summary || '') || 'Untitled chat'} · {shortId(session.id)}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+/** One confirmable term change, with a request id kept for an exact retry. */
+function useTermBinding(summary: SeatSummary) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [done, setDone] = useState('');
+  const pending = useRef<{ chatId: string; requestId: string } | null>(null);
+  async function bind(chatId: string) {
+    if (pending.current?.chatId !== chatId)
+      pending.current = { chatId, requestId: createBrowserId() };
+    setBusy(true);
+    setError('');
+    setDone('');
+    try {
+      const result = await seatMutation<{ term: { term: number } }>(
+        `/${encodeURIComponent(summary.seat.id)}/terms`,
+        {
+          chatId,
+          reason: 'Bound by the operator in Mitzo',
+          expectedTerm: summary.seat.currentTerm?.term ?? 0,
+          requestId: pending.current.requestId,
+        },
+      );
+      pending.current = null;
+      setDone(`Term ${result.term.term} started.`);
+      return true;
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'The term change was not confirmed.');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  return { bind, busy, error, done };
+}
+
+function termEffect(summary: SeatSummary, chat: string) {
+  const current = summary.seat.currentTerm;
+  return current
+    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. The check-in timer stays on the old chat until rotation moves it (slice 4).`
+    : `${chat} becomes Term 1. It can read and write all five ledgers.`;
+}
+
+function SnapshotItemForm({ detail }: { detail: SeatDetail }) {
+  const [value, setValue] = useState(detail.seat.telosItemId ?? '');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setMessage(null);
+    try {
+      await seatMutation(
+        `/${encodeURIComponent(detail.seat.id)}`,
+        { telosItemId: value.trim() },
+        'PATCH',
+      );
+      setMessage({ error: false, text: 'Saved.' });
+    } catch (failure) {
+      setMessage({ error: true, text: failure instanceof Error ? failure.message : 'Not saved.' });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <form className="seat-inline-form" onSubmit={(event) => void save(event)}>
+      <label className="seat-field" htmlFor={`seat-snapshot-${detail.seat.id}`}>
+        <span>Telos item for handover snapshots</span>
+        <input
+          id={`seat-snapshot-${detail.seat.id}`}
+          value={value}
+          placeholder="Telos item id"
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => setValue(event.target.value)}
+        />
+      </label>
+      <button type="submit" className="home-secondary" disabled={busy || !value.trim()}>
+        Save
+      </button>
+      {message && (
+        <p
+          className={message.error ? 'seat-error' : 'seat-success'}
+          role={message.error ? 'alert' : 'status'}
+        >
+          {message.text}
+        </p>
+      )}
+    </form>
+  );
+}
+
+function WorkersSection({
+  detail,
+  sessions,
+}: {
+  detail: SeatDetail;
+  sessions: readonly Session[];
+}) {
+  const workers = useSeatLedger(detail.seat.id, 'workers');
+  const [chatId, setChatId] = useState('');
+  const [role, setRole] = useState('Worker');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
+  const request = useRef<{ key: string; id: string } | null>(null);
+  const rows = (workers.value as SeatLedgerView<'workers'> | null)?.entries ?? [];
+  async function run(path: string, body: Record<string, unknown>, key: string, ok: string) {
+    if (request.current?.key !== key) request.current = { key, id: createBrowserId() };
+    setBusy(true);
+    setMessage(null);
+    try {
+      await seatMutation(path, { ...body, requestId: request.current.id });
+      request.current = null;
+      setMessage({ error: false, text: ok });
+      return true;
+    } catch (failure) {
+      setMessage({
+        error: true,
+        text: failure instanceof Error ? failure.message : 'Not confirmed.',
+      });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  const base = `/${encodeURIComponent(detail.seat.id)}/workers`;
+  return (
+    <section aria-labelledby={`seat-workers-${detail.seat.id}`}>
+      <h3 id={`seat-workers-${detail.seat.id}`}>Workers</h3>
+      {workers.error && !workers.value && (
+        <p className="seat-error" role="alert">
+          Workers couldn’t be read: {workers.error}
+        </p>
+      )}
+      {rows.length ? (
+        <ul className="seat-list">
+          {rows.map((row) => (
+            <li key={row.key}>
+              <span>
+                <Link to={`/chat/${encodeURIComponent(row.data.chatId)}`}>
+                  {chatName(sessions, row.data.chatId)}
+                </Link>
+                <small>
+                  {row.data.role} · {row.data.state}
+                  {row.data.lastReport ? ` · ${row.data.lastReport}` : ''}
+                </small>
+              </span>
+              <button
+                type="button"
+                className="home-secondary"
+                disabled={busy}
+                aria-label={`Remove worker ${chatName(sessions, row.data.chatId)}`}
+                onClick={() =>
+                  void run(
+                    `${base}/remove`,
+                    { chatId: row.data.chatId },
+                    `remove:${row.data.chatId}`,
+                    'Worker removed. Its earlier reports stay in history.',
+                  )
+                }
+              >
+                Remove
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        workers.value && <p className="workspace-muted">No workers registered.</p>
+      )}
+      <form
+        className="seat-inline-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void run(
+            base,
+            { chatId, role: role.trim() },
+            `add:${chatId}:${role}`,
+            'Worker registered.',
+          ).then((ok) => ok && setChatId(''));
+        }}
+      >
+        <ChatSelect
+          id={`seat-worker-chat-${detail.seat.id}`}
+          label="Register a worker chat"
+          sessions={sessions}
+          exclude={new Set([...rows.map((row) => row.key), detail.seat.currentTerm?.chatId ?? ''])}
+          value={chatId}
+          onChange={setChatId}
+        />
+        <label className="seat-field" htmlFor={`seat-worker-role-${detail.seat.id}`}>
+          <span>Role</span>
+          <input
+            id={`seat-worker-role-${detail.seat.id}`}
+            value={role}
+            maxLength={120}
+            onChange={(event) => setRole(event.target.value)}
+          />
+        </label>
+        <button type="submit" className="home-secondary" disabled={busy || !chatId || !role.trim()}>
+          Register worker
+        </button>
+      </form>
+      {message && (
+        <p
+          className={message.error ? 'seat-error' : 'seat-success'}
+          role={message.error ? 'alert' : 'status'}
+        >
+          {message.text}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: readonly Session[] }) {
+  const timers = useSessionTimerList();
+  const [chatId, setChatId] = useState('');
+  const [confirming, setConfirming] = useState(false);
+  const binding = useTermBinding(detail);
+  const current = detail.seat.currentTerm;
+  const termChat = current ? sessions.find((session) => session.id === current.chatId) : undefined;
+  const usage = readContextUsage(termChat?.contextUsage)?.percentage ?? null;
+  const checkIn = nextCheckIn(timers.value, current?.chatId);
+  const needsSnapshotItem = !!current && !detail.seat.telosItemId;
+  const history = [...detail.terms].sort((a, b) => b.term - a.term);
+  const personal = detail.seat.seatClass === 'personal';
+  return (
+    <div className="seat-info">
+      <p className="workspace-muted">
+        The seat outlives any one chat. Terms rotate; ledgers, check-ins and decisions stay with the
+        seat.
+      </p>
+      <dl className="seat-kv">
+        <div>
+          <dt>Scope</dt>
+          <dd>{detail.seat.scope || 'Not described'}</dd>
+        </div>
+        <div>
+          <dt>Labels</dt>
+          <dd>
+            {personal
+              ? 'Personal data only. Chats that have joined a work seat can’t join.'
+              : 'Work and personal data. Chats that have joined a personal seat can’t join.'}{' '}
+            Confidential data needs a per-grant record, which isn’t available yet.
+          </dd>
+        </div>
+        <div>
+          <dt>Current term</dt>
+          <dd>
+            {current ? (
+              <>
+                Term {current.term} ·{' '}
+                <Link to={`/chat/${encodeURIComponent(current.chatId)}`}>
+                  {chatName(sessions, current.chatId)}
+                </Link>{' '}
+                · since {formatClock(current.startedAt)}
+              </>
+            ) : (
+              'No chat holds the seat.'
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>Context</dt>
+          <dd>
+            {usage === null ? 'Not reported' : `${usage}%`} · new term at {SEAT_ROTATION_PERCENT}%
+          </dd>
+        </div>
+      </dl>
+      {current && <SeatMeter percentage={usage} size="large" />}
+      <dl className="seat-kv">
+        <div>
+          <dt>Rotation</dt>
+          <dd>
+            At {SEAT_ROTATION_PERCENT}% context, before the first compaction, or 5 minutes after a
+            stuck turn. Automatic rotation isn’t live yet; until it is, choose the next chat below.
+          </dd>
+        </div>
+        <div>
+          <dt>Check-ins</dt>
+          <dd>
+            {checkIn?.nextRunAt
+              ? `Next ${formatClock(checkIn.nextRunAt)} · every ${checkIn.intervalMinutes} min (term chat timer)`
+              : timers.error && !timers.value
+                ? 'Timers couldn’t be read.'
+                : 'No check-in timer on the term chat.'}
+          </dd>
+        </div>
+        <div>
+          <dt>Snapshots</dt>
+          <dd>
+            {detail.seat.telosItemId
+              ? `Saved to Telos item ${detail.seat.telosItemId} at each handover.`
+              : 'No Telos item yet. Term 1 needs none; a later handover does.'}
+          </dd>
+        </div>
+      </dl>
+      <SnapshotItemForm key={detail.seat.telosItemId ?? ''} detail={detail} />
+
+      {!!detail.bindingRequests?.length && (
+        <section aria-labelledby={`seat-requests-${detail.seat.id}`}>
+          <h3 id={`seat-requests-${detail.seat.id}`}>Requests from chats</h3>
+          {detail.bindingRequests.map((request) => (
+            <BindingRequestBanner
+              key={request.id}
+              request={request}
+              seats={[detail]}
+              requester={{ title: chatName(sessions, request.chatId) }}
+            />
+          ))}
+        </section>
+      )}
+
+      <section aria-labelledby={`seat-bind-${detail.seat.id}`}>
+        <h3 id={`seat-bind-${detail.seat.id}`}>
+          {current ? 'Start a new term' : 'Choose the term chat'}
+        </h3>
+        <ChatSelect
+          id={`seat-term-chat-${detail.seat.id}`}
+          label="Chat"
+          sessions={sessions}
+          exclude={new Set(current ? [current.chatId] : [])}
+          value={chatId}
+          onChange={(value) => {
+            setChatId(value);
+            setConfirming(false);
+          }}
+        />
+        {needsSnapshotItem && (
+          <p className="workspace-muted">Set the Telos item for snapshots above first.</p>
+        )}
+        {confirming && chatId ? (
+          <div className="seat-confirm" role="group" aria-label="Confirm term change">
+            <p>{termEffect(detail, chatName(sessions, chatId))}</p>
+            <div className="seat-banner-actions">
+              <button
+                type="button"
+                className="seat-primary"
+                disabled={binding.busy}
+                onClick={() =>
+                  void binding.bind(chatId).then((ok) => {
+                    if (ok) {
+                      setConfirming(false);
+                      setChatId('');
+                    }
+                  })
+                }
+              >
+                Make it the {detail.seat.title} term
+              </button>
+              <button type="button" className="home-secondary" onClick={() => setConfirming(false)}>
+                Back
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="home-secondary"
+            disabled={!chatId || needsSnapshotItem}
+            onClick={() => setConfirming(true)}
+          >
+            Continue
+          </button>
+        )}
+        {binding.error && (
+          <p className="seat-error" role="alert">
+            {binding.error}
+          </p>
+        )}
+        {binding.done && (
+          <p className="seat-success" role="status">
+            {binding.done}
+          </p>
+        )}
+      </section>
+
+      <WorkersSection detail={detail} sessions={sessions} />
+
+      <section aria-labelledby={`seat-guardrails-${detail.seat.id}`}>
+        <h3 id={`seat-guardrails-${detail.seat.id}`}>Guardrails</h3>
+        <ul className="seat-guardrails">
+          {GUARDRAILS.map(([title, detailText]) => (
+            <li key={title}>
+              <UiIcon name="shield" size={16} />
+              <span>
+                <b>{title}</b>
+                <small>{detailText}</small>
+              </span>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section aria-labelledby={`seat-terms-${detail.seat.id}`}>
+        <h3 id={`seat-terms-${detail.seat.id}`}>Term history</h3>
+        <ol className="seat-list seat-terms" aria-label="Terms">
+          {history.map((term) => (
+            <li key={term.term}>
+              <span>
+                <b>
+                  Term {term.term} ·{' '}
+                  <Link to={`/chat/${encodeURIComponent(term.chatId)}`}>
+                    {chatName(sessions, term.chatId)}
+                  </Link>
+                </b>
+                <small>
+                  {formatClock(term.startedAt)}
+                  {term.endedAt ? ` – ${formatClock(term.endedAt)}` : ' · current'} · {term.reason}
+                  {term.snapshot
+                    ? ` · receipt: snapshot ${shortId(term.snapshot.artifactId)} r${term.snapshot.revision}`
+                    : term.endedAt
+                      ? ' · no snapshot receipt'
+                      : ''}
+                </small>
+              </span>
+            </li>
+          ))}
+          {detail.predecessors.map((entry) => (
+            <li key={entry.chatId} data-predecessor="">
+              <span>
+                <b>
+                  Before the seat · {entry.name} <code>{shortId(entry.chatId)}</code>
+                </b>
+                <small>{entry.note}</small>
+              </span>
+            </li>
+          ))}
+        </ol>
+        {!history.length && !detail.predecessors.length && (
+          <p className="workspace-muted">No terms yet.</p>
+        )}
+      </section>
+    </div>
+  );
+}
+
+export function SeatInfoDialog({ seatId, onClose }: { seatId: string; onClose: () => void }) {
+  const detail = useSeatDetail(seatId);
+  const { sessions } = useSessionList();
+  const title = detail.value ? `${detail.value.seat.title} seat` : 'Seat info';
+  return (
+    <HomeDialog title={title} onClose={onClose} className="seat-dialog">
+      {detail.error && (
+        <div className="workspace-load-error" role="alert">
+          <span>
+            {detail.value ? 'Couldn’t refresh the seat. Showing the last copy.' : detail.error}
+          </span>
+          <button type="button" onClick={detail.refresh}>
+            Try again
+          </button>
+        </div>
+      )}
+      {!detail.value && !detail.error && <p className="workspace-muted">Reading the seat…</p>}
+      {detail.value && <SeatInfoBody detail={detail.value} sessions={sessions} />}
+    </HomeDialog>
+  );
+}
+
+/** The chat ⋯ menu's "Seat…": make this chat a seat's term or worker. */
+export function SeatBindDialog({
+  chatId,
+  chatTitle,
+  onClose,
+}: {
+  chatId: string;
+  chatTitle: string;
+  onClose: () => void;
+}) {
+  const seats = useCosSeats();
+  const [choice, setChoice] = useState<{ seat: string; role: 'term' | 'worker' } | null>(null);
+  const [role, setRole] = useState('Worker');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
+  const request = useRef<{ key: string; id: string } | null>(null);
+  const summaries = useMemo(
+    () => (seats.value?.status === 'ready' ? seats.value.summaries : []),
+    [seats.value],
+  );
+  const selected = summaries.find((summary) => summary.seat.id === choice?.seat);
+  async function confirm() {
+    if (!choice || !selected) return;
+    const key = `${choice.seat}:${choice.role}:${role}`;
+    if (request.current?.key !== key) request.current = { key, id: createBrowserId() };
+    setBusy(true);
+    setMessage(null);
+    try {
+      if (choice.role === 'term') {
+        const result = await seatMutation<{ term: { term: number } }>(
+          `/${encodeURIComponent(choice.seat)}/terms`,
+          {
+            chatId,
+            reason: 'Bound from the chat menu in Mitzo',
+            expectedTerm: selected.seat.currentTerm?.term ?? 0,
+            requestId: request.current.id,
+          },
+        );
+        setMessage({
+          error: false,
+          text: `This chat is now ${selected.seat.title} Term ${result.term.term}.`,
+        });
+      } else {
+        await seatMutation(`/${encodeURIComponent(choice.seat)}/workers`, {
+          chatId,
+          role: role.trim(),
+          requestId: request.current.id,
+        });
+        setMessage({ error: false, text: `This chat is now a ${selected.seat.title} worker.` });
+      }
+      request.current = null;
+      setChoice(null);
+    } catch (failure) {
+      setMessage({
+        error: true,
+        text: failure instanceof Error ? failure.message : 'Not confirmed.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <HomeDialog
+      title="Seat"
+      ariaLabel={`Seat for ${chatTitle}`}
+      onClose={onClose}
+      className="seat-dialog"
+      onBack={choice ? () => setChoice(null) : undefined}
+    >
+      <p className="workspace-muted">{chatTitle}</p>
+      {seats.value?.status !== 'ready' && (
+        <p
+          className={seats.error ? 'seat-error' : 'workspace-muted'}
+          role={seats.error ? 'alert' : undefined}
+        >
+          {seats.error || (seats.loading ? 'Reading the seats…' : 'The seat store is unavailable.')}
+        </p>
+      )}
+      {choice && selected ? (
+        <div className="seat-confirm" role="group" aria-label="Confirm">
+          <p>
+            {choice.role === 'term'
+              ? termEffect(selected, 'This chat')
+              : `This chat can then read ${selected.seat.title}’s stored ledgers and append its own Workers report.`}
+          </p>
+          {choice.role === 'worker' && (
+            <label className="seat-field" htmlFor="seat-bind-role">
+              <span>Role</span>
+              <input
+                id="seat-bind-role"
+                value={role}
+                maxLength={120}
+                onChange={(event) => setRole(event.target.value)}
+              />
+            </label>
+          )}
+          <div className="seat-banner-actions">
+            <button
+              type="button"
+              className="seat-primary"
+              disabled={busy || (choice.role === 'worker' && !role.trim())}
+              onClick={() => void confirm()}
+            >
+              {choice.role === 'term'
+                ? `Make this chat the ${selected.seat.title} term`
+                : `Register as ${selected.seat.title} worker`}
+            </button>
+            <button type="button" className="home-secondary" onClick={() => setChoice(null)}>
+              Back
+            </button>
+          </div>
+        </div>
+      ) : (
+        <ul className="seat-list seat-bind-list">
+          {summaries.map((summary) => {
+            const holds = summary.seat.currentTerm?.chatId === chatId;
+            return (
+              <li key={summary.seat.id}>
+                <span>
+                  <b>{summary.seat.title}</b>
+                  <small>
+                    {holds
+                      ? `This chat holds Term ${summary.seat.currentTerm!.term}.`
+                      : summary.seat.currentTerm
+                        ? `Term ${summary.seat.currentTerm.term} · ${shortId(summary.seat.currentTerm.chatId)}`
+                        : 'No term yet'}
+                  </small>
+                </span>
+                <span className="seat-bind-actions">
+                  <button
+                    type="button"
+                    className="home-secondary"
+                    disabled={holds}
+                    onClick={() => {
+                      setMessage(null);
+                      setChoice({ seat: summary.seat.id, role: 'term' });
+                    }}
+                  >
+                    Make this chat the {summary.seat.title} term
+                  </button>
+                  <button
+                    type="button"
+                    className="home-secondary"
+                    disabled={holds}
+                    aria-label={`Register as ${summary.seat.title} worker`}
+                    onClick={() => {
+                      setMessage(null);
+                      setChoice({ seat: summary.seat.id, role: 'worker' });
+                    }}
+                  >
+                    Register as worker
+                  </button>
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {message && (
+        <p
+          className={message.error ? 'seat-error' : 'seat-success'}
+          role={message.error ? 'alert' : 'status'}
+        >
+          {message.text}
+        </p>
+      )}
+    </HomeDialog>
+  );
+}
+
+/** Mounted once in the app; owns whichever seat dialog is open. */
+export function SeatDialogHost() {
+  const state = useSeatDialog();
+  if (!state) return null;
+  return state.kind === 'info' ? (
+    <SeatInfoDialog key={state.seatId} seatId={state.seatId} onClose={closeSeatDialog} />
+  ) : (
+    <SeatBindDialog
+      key={state.chatId}
+      chatId={state.chatId}
+      chatTitle={state.chatTitle}
+      onClose={closeSeatDialog}
+    />
+  );
+}

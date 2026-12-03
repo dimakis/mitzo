@@ -47,7 +47,7 @@ vi.mock('../../hooks/useAttentionFeed', () => ({
 vi.mock('../../lib/event-bus-singleton', () => ({ eventBus: { on: () => () => {} } }));
 // The seat card owns its reads and has its own suite (CosSeatCard.test.tsx).
 vi.mock('../../components/CosSeatCard', () => ({
-  CosSeatCard: () => <section aria-label="Chief of Staff seat" />,
+  CosSeatsSection: () => <section aria-label="Seats" />,
 }));
 vi.mock('../../lib/api-fetch', () => ({
   invalidateTodoReads: vi.fn(),
@@ -106,7 +106,7 @@ describe('Today', () => {
     expect(screen.getByRole('button', { name: 'Add pin' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Manage pins' })).toBeTruthy();
     // The seat card sits above Pinned to Today (mockup v002, location A).
-    const seat = screen.getByRole('region', { name: 'Chief of Staff seat' });
+    const seat = screen.getByRole('region', { name: 'Seats' });
     expect(
       seat.compareDocumentPosition(screen.getByRole('button', { name: 'Add pin' })) &
         Node.DOCUMENT_POSITION_FOLLOWING,
