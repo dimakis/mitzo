@@ -203,6 +203,13 @@ const reviewLabels: Record<string, string> = {
   actionable: 'Review findings to address',
   partial: 'Review partly reported',
 };
+/** Centaur's recommendation for the current head (a review result, not a merge
+ * authorization: merging still needs green CI and the exact-head merge gate). */
+const verdictLabels: Record<'merge' | 'fix' | 'human_decision', string> = {
+  merge: 'Centaur: merge',
+  fix: 'Centaur: fix requested',
+  human_decision: 'Centaur: human decision needed',
+};
 /** #1439's honest wording, adopted everywhere by the accepted v008 design. */
 export const PR_RETAINED_EVIDENCE_LABEL = 'Retained evidence · may be stale';
 export const PR_FIRST_OBSERVATION_LABEL = 'Waiting for first observation';
@@ -400,11 +407,14 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
           'Merge when ready needs its own landing authorization through the exact-head merge gate. This server has no landing owner yet.',
       };
 
+  const verdict = snap?.verdict ?? null;
+  const conflict = snap?.state === 'open' && snap.mergeable === false;
   const ready =
     !closed &&
     snap?.state === 'open' &&
     ci === 'passed' &&
     review === 'none' &&
+    !conflict &&
     freshness.state === 'current';
   const delivery = view.delivery
     ? {
@@ -427,6 +437,8 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     else if (watch.state === 'expired') needsYouReason = watch.detail;
     else if (delivery?.alert) needsYouReason = delivery.label;
     else if (mergeWhenReady.state === 'disarmed') needsYouReason = mergeWhenReady.detail;
+    else if (verdict === 'human_decision' && freshness.state === 'current')
+      needsYouReason = 'Centaur asks for a human decision.';
     else if (ready && mergeWhenReady.state !== 'armed')
       needsYouReason = 'Ready for your merge decision.';
   }
@@ -434,7 +446,10 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     ? 'done'
     : stopped
       ? 'stopped'
-      : ci === 'failed' || freshness.state === 'dependency' || freshness.state === 'error'
+      : ci === 'failed' ||
+          conflict ||
+          freshness.state === 'dependency' ||
+          freshness.state === 'error'
         ? 'failing'
         : needsYouReason
           ? 'needs_you'
@@ -457,18 +472,27 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     needsYou: needsYouReason !== null,
     needsYouReason,
     ci: { state: ci, label: snap ? ciLabels[ci] : 'Unknown' },
-    review: { state: review, label: snap ? (reviewLabels[review] ?? review) : 'Unknown' },
+    review: {
+      state: verdict ? `centaur_${verdict}` : review,
+      label: !snap
+        ? 'Unknown'
+        : verdict
+          ? verdictLabels[verdict]
+          : (reviewLabels[review] ?? review),
+    },
     merge: {
-      state: merged ? 'merged' : (snap?.state ?? 'unknown'),
+      state: merged ? 'merged' : conflict ? 'conflict' : (snap?.state ?? 'unknown'),
       label: merged
         ? 'Merged'
         : snap?.state === 'closed'
           ? 'Closed without merge'
-          : mergeWhenReady.state === 'armed'
-            ? 'Merge armed'
-            : snap
-              ? 'Open, not merged'
-              : 'Unknown',
+          : conflict
+            ? 'Merge conflict with base'
+            : mergeWhenReady.state === 'armed'
+              ? 'Merge armed'
+              : snap
+                ? 'Open, not merged'
+                : 'Unknown',
     },
     freshness,
     watch,

@@ -253,16 +253,18 @@ it('collects actual Centaur review and issue-comment reports with exact source i
                   user: { login: 'attacker' },
                 },
               ]
-            : [
-                {
-                  id: 41,
-                  commit_id: head,
-                  state: 'COMMENTED',
-                  submitted_at: '2026-11-21T12:00:00Z',
-                  body,
-                  user: { login: 'trusted' },
-                },
-              ],
+            : endpoint.includes('/comments')
+              ? []
+              : [
+                  {
+                    id: 41,
+                    commit_id: head,
+                    state: 'COMMENTED',
+                    submitted_at: '2026-11-21T12:00:00Z',
+                    body,
+                    user: { login: 'trusted' },
+                  },
+                ],
     }),
   });
   const result = await reader(request('reviews'));

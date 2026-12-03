@@ -12,6 +12,8 @@ import {
   workSeatFixture,
 } from '../../test-utils/cos-seat-fixtures';
 import type { Session } from '../../types/chat';
+import { prProjectionFixture } from '../../test-utils/pr-watch-fixture';
+import { resetPrWatchStore } from '../../lib/pr-watch-store';
 
 const api = vi.hoisted(() => ({
   routes: {} as Record<string, { status: number; body: unknown }>,
@@ -160,6 +162,8 @@ beforeEach(() => {
   };
   api.routes = {};
   api.calls = [];
+  resetPrWatchStore();
+  route('GET', '/api/pr-monitor', { observedAt: at, truncated: false, items: [] });
   route('GET', '/api/seats', seats);
   route('GET', '/api/seats/mitzo', detail);
   route('GET', '/api/seats/mitzo/ledgers/merge_queue', mergeQueue);
@@ -240,6 +244,41 @@ describe('SeatLedgers', () => {
     expect(screen.getByText('Approve Bash: npm test')).toBeTruthy();
     expect(screen.getByText(/View of Inbox across every chat · live/)).toBeTruthy();
     expect(screen.getByRole('link', { name: /Open Inbox/ }).getAttribute('href')).toBe('/inbox');
+  });
+
+  it('shows live PR Watch status beside the matching merge-queue row', async () => {
+    const projection = prProjectionFixture({ pr: 1442, ci: 'passed', conversationId: 'w1' });
+    projection.snapshot = { ...projection.snapshot!, verdict: 'merge', mergeable: true };
+    // A stopped duplicate Watch of the same PR in another chat never wins.
+    const stopped = prProjectionFixture({
+      pr: 1442,
+      ci: 'failed',
+      conversationId: 'next',
+      id: '6c1e8d2f-3a4b-4c5d-9e0f-1a2b3c4d5e6f',
+      watch: 'revoked',
+    });
+    route('GET', '/api/pr-monitor', {
+      observedAt: Date.now(),
+      truncated: false,
+      items: [
+        { conversationId: 'next', conversationTitle: 'Next orchestrator', projection: stopped },
+        { conversationId: 'w1', conversationTitle: 'Symposium PRs', projection },
+      ],
+    });
+    render(
+      <MemoryRouter>
+        <Harness />
+      </MemoryRouter>,
+    );
+    await settle();
+    await settle();
+    const row = screen.getByRole('link', { name: /#1442 Symposium transcript origin/ });
+    expect(row.textContent).toContain('PR Watch');
+    expect(row.textContent).toContain('All checks passed');
+    expect(row.textContent).toContain('Centaur: merge');
+    expect(row.getAttribute('href')).toBe(
+      `/pull-requests/w1/${encodeURIComponent(projection.subscription.id)}`,
+    );
   });
 
   it('reports an unreadable ledger instead of an empty one', async () => {

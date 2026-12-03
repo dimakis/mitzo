@@ -6,6 +6,7 @@ import {
   PrMonitorSnapshotSchema,
   PrMonitorFindingSchema,
   PrMonitorAuthoritySchema,
+  PR_MONITOR_TERMINAL_KINDS,
   type PrMonitorAuthority,
   type PrMonitorSubscription,
   type PrMonitorObservation,
@@ -25,6 +26,13 @@ export const PR_MONITOR_OPERATOR_CAP = 100;
 /** Terminal rows listed after every renewable subscription. */
 export const PR_MONITOR_LIST_HISTORY = 20;
 const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
+/** Bounds on the observer-chosen interval between observations of an open PR. */
+export const PR_MONITOR_MIN_REFRESH_MS = 30_000;
+export const PR_MONITOR_MAX_REFRESH_MS = 900_000;
+/** A merged/closed PR's final wake is normally decided within minutes, which
+ * retires its outbox. Older finished outboxes are never offered for delivery,
+ * so a wake that could not be decided cannot slow collection indefinitely. */
+export const PR_MONITOR_FINISHED_OUTBOX_MS = 86_400_000;
 function boundedEvents(events: PrMonitorEvent[]): PrMonitorEvent[] {
   const selected: PrMonitorEvent[] = [];
   let references = 0;
@@ -306,9 +314,11 @@ export class PrMonitorStore {
           `SELECT operator_id,conversation_id,id FROM pr_monitor_subscriptions
            WHERE json_extract(data,'$.outbox') IS NOT NULL AND json_extract(data,'$.outbox.availableAt')<=?
              AND (json_extract(data,'$.outbox.availableAt')>? OR (json_extract(data,'$.outbox.availableAt')=? AND id>?))
+             AND NOT (json_extract(data,'$.subscription.lifecycle') IN ('merged','closed')
+               AND json_extract(data,'$.outbox.availableAt')<?)
            ORDER BY json_extract(data,'$.outbox.availableAt'),id LIMIT ?`,
         )
-        .all(now, at, at, id, limit) as {
+        .all(now, at, at, id, now - PR_MONITOR_FINISHED_OUTBOX_MS, limit) as {
         operator_id: string;
         conversation_id: string;
         id: string;
@@ -343,6 +353,47 @@ export class PrMonitorStore {
         this.save(view);
         this.leases.invalidate(r.id);
       }
+    })();
+  }
+  /** Bring a watching subscription's next observation forward to `now` (for
+   * example after a push to its head branch). Grants nothing, changes no
+   * revision and never revives a paused, stopped or finished Watch. Returns
+   * whether the refresh was brought forward. */
+  refreshSoon(operatorId: string, conversationId: string, id: string, now: number): boolean {
+    return this.db.transaction(() => {
+      const view = this.find(operatorId, conversationId, id);
+      const s = view?.subscription;
+      if (!view || !s || s.lifecycle !== 'watching') return false;
+      if (s.nextRefreshAt !== null && s.nextRefreshAt <= now) return false;
+      // A backoff (rate limit, quota, busy chat) keeps its own schedule.
+      if (view.refreshState !== 'current' && view.refreshState !== 'stale') return false;
+      s.nextRefreshAt = now;
+      this.save(view);
+      return true;
+    })();
+  }
+  /** Retire a merged/closed subscription's outbox once its final wake has been
+   * recorded (or nothing in it can wake). Nothing observes a finished PR again,
+   * so a retained outbox would be re-read by every wake collection forever.
+   * Only the exact outbox the caller saw is cleared. */
+  clearFinishedOutbox(
+    operatorId: string,
+    conversationId: string,
+    id: string,
+    eventIds: readonly string[],
+  ): boolean {
+    return this.db.transaction(() => {
+      const view = this.find(operatorId, conversationId, id);
+      const lifecycle = view?.subscription.lifecycle;
+      if (!view?.outbox || (lifecycle !== 'merged' && lifecycle !== 'closed')) return false;
+      if (
+        view.outbox.eventIds.length !== eventIds.length ||
+        view.outbox.eventIds.some((eventId, i) => eventId !== eventIds[i])
+      )
+        return false;
+      view.outbox = null;
+      this.save(view);
+      return true;
     })();
   }
   private save(view: PrMonitorObservation) {
@@ -457,6 +508,9 @@ export class PrMonitorStore {
     snapshot: PrMonitorSnapshot;
     findings: PrMonitorFinding[];
     baseline: boolean;
+    /** Delay until the next observation of an open PR (default one minute). The
+     * observer shortens it while CI runs and lengthens it once the head settles. */
+    refreshAfterMs?: number;
     assertCurrent(): void;
   }): PrMonitorObservation {
     const snapshot = PrMonitorSnapshotSchema.parse(input.snapshot);
@@ -476,7 +530,10 @@ export class PrMonitorStore {
       const generation = (s.head?.generation ?? 0) + (changed ? 1 : 0);
       s.head = { sha: snapshot.headSha, baseSha: snapshot.baseSha, generation };
       const selected = new Set<string>();
-      for (const finding of snapshot.state === 'open' ? findings : []) {
+      // A finished PR keeps only its own terminal milestone (merged/closed).
+      for (const finding of snapshot.state === 'open'
+        ? findings
+        : findings.filter((f) => PR_MONITOR_TERMINAL_KINDS.includes(f.kind))) {
         const sourceIds = [...new Set(finding.sourceIds)].sort();
         const eventId = prMonitorDigest([
           1,
@@ -564,7 +621,11 @@ export class PrMonitorStore {
       s.snapshotRevision++;
       s.lastAttemptAt = now;
       s.lastSuccessfulRefreshAt = now;
-      s.nextRefreshAt = snapshot.state === 'open' ? now + 60000 : null;
+      const refreshAfterMs = Math.min(
+        PR_MONITOR_MAX_REFRESH_MS,
+        Math.max(PR_MONITOR_MIN_REFRESH_MS, input.refreshAfterMs ?? 60000),
+      );
+      s.nextRefreshAt = snapshot.state === 'open' ? now + refreshAfterMs : null;
       if (snapshot.state !== 'open') s.lifecycle = snapshot.state;
       view.snapshot = snapshot;
       view.refreshState = 'current';
