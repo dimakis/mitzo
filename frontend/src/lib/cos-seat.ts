@@ -84,14 +84,15 @@ export function chatSeatMembership(
     const seat = summary.seat.id;
     const current = summary.seat.currentTerm;
     const former = summary.formerTerms?.filter((entry) => entry.chatId === chatId) ?? [];
+    // Same precedence as the server's authority: term, then worker, then former term.
     if (current?.chatId === chatId) memberships.push({ seat, role: 'term', term: current.term });
+    else if (summary.workerChatIds?.includes(chatId)) memberships.push({ seat, role: 'worker' });
     else if (former.length)
       memberships.push({
         seat,
         role: 'former_term',
         term: Math.max(...former.map((entry) => entry.term)),
       });
-    else if (summary.workerChatIds?.includes(chatId)) memberships.push({ seat, role: 'worker' });
     requests.push(...(summary.bindingRequests ?? []).filter((entry) => entry.chatId === chatId));
   }
   return { chatId, memberships, requests };

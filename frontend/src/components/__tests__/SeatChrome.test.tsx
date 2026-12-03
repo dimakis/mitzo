@@ -299,6 +299,12 @@ describe('SeatChatRow', () => {
     cleanup();
     render(<SeatChatRow chatId="w1" summaries={[withMembers]} onOpenLedgers={() => {}} />);
     expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
+    cleanup();
+    // An ended term re-registered as a worker can write ledgers: show worker, as the server does.
+    const both = { ...withMembers, workerChatIds: ['old-term'] };
+    render(<SeatChatRow chatId="old-term" summaries={[both]} onOpenLedgers={() => {}} />);
+    expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
+    expect(screen.queryByText(/read-only history/)).toBeNull();
   });
 
   it('asks the operator about a pending binding request', async () => {
@@ -341,6 +347,44 @@ describe('SeatChatRow', () => {
 });
 
 describe('Seat info', () => {
+  it('names the requesting chat when a binding request is reviewed from Seat info', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...detail,
+      bindingRequests: [
+        {
+          id: '22222222-2222-4222-8222-222222222222',
+          seat: 'mitzo',
+          chatId: 'next',
+          role: 'term',
+          workerRole: null,
+          reason: 'PR-train orchestrator',
+          predecessors: [],
+          requestedAt: 1,
+          status: 'pending',
+          decidedAt: null,
+          result: null,
+        },
+      ],
+    });
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const banner = screen.getByRole('region', {
+      name: 'Mitzo seat request from Next orchestrator',
+    });
+    expect(banner.textContent).toMatch(/^Next orchestrator \(next\) asks to become the Mitzo term/);
+    expect(banner.textContent).not.toMatch(/This chat/);
+    expect(
+      within(banner).getByRole('link', { name: 'Open Next orchestrator' }).getAttribute('href'),
+    ).toBe('/chat/next');
+    expect(
+      within(banner).getByRole('button', { name: 'Make Next orchestrator the Mitzo term' }),
+    ).toBeTruthy();
+  });
+
   it('shows term history with receipts, predecessors, workers, check-ins and guardrails', async () => {
     render(
       <MemoryRouter>

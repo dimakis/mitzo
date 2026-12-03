@@ -36,8 +36,15 @@ Enforced now:
   (`ledger_label_forbidden`), because no grant record exists yet.
 - A personal seat's Needs you is always its own chats (scope `seat`), because
   Inbox spans work chats.
-- A chat that is or was a term or worker of a work seat cannot join a personal
-  seat (`seat_label_conflict`). Work seats accept chats from personal seats.
+- A chat stays in one class for life (`seat_label_conflict`): once it has been a
+  term or worker of a work seat it can't join a personal seat, and the reverse.
+  A chat in both classes could read work ledgers and write them into personal
+  ones under a personal label, so "work may read personal" applies to data
+  (work seats accept personal-labelled entries), not to sharing a chat. Join
+  history is durable (`seat_chat_history`, backfilled from terms and workers
+  writes), so removing a worker doesn't clear it. The rule covers operator
+  registration, approved requests, term handovers (checked before any
+  snapshot is saved) and a term adding worker rows through the Ledger tool.
 - One chat holds at most one current term (`seat_term_held_elsewhere`).
 
 Not yet enforced (documented gap): Mitzo has no account class, so it cannot

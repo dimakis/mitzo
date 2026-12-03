@@ -374,7 +374,12 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         <section aria-labelledby={`seat-requests-${detail.seat.id}`}>
           <h3 id={`seat-requests-${detail.seat.id}`}>Requests from chats</h3>
           {detail.bindingRequests.map((request) => (
-            <BindingRequestBanner key={request.id} request={request} seats={[detail]} />
+            <BindingRequestBanner
+              key={request.id}
+              request={request}
+              seats={[detail]}
+              requester={{ title: chatName(sessions, request.chatId) }}
+            />
           ))}
         </section>
       )}

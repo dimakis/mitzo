@@ -221,6 +221,9 @@ export function handoverSeat(input: {
       seat: seat.id,
       currentTerm: current,
     });
+  // Refuse a chat that can't hold the seat before saving a snapshot for a
+  // rotation that would never happen; startTerm checks again in its transaction.
+  input.seats.assertCanJoin(seat.id, input.newChatId, 'term');
   const start = {
     seatId: input.seatId,
     chatId: input.newChatId,

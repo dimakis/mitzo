@@ -222,7 +222,22 @@ export class SeatStore {
         decided_at INTEGER, result TEXT
       );
       CREATE INDEX IF NOT EXISTS seat_binding_requests_chat ON seat_binding_requests(chat_id);
+      CREATE TABLE IF NOT EXISTS seat_chat_history (
+        seat_id TEXT NOT NULL REFERENCES seats(id), chat_id TEXT NOT NULL,
+        joined_at INTEGER NOT NULL,
+        PRIMARY KEY (seat_id, chat_id)
+      );
+      CREATE INDEX IF NOT EXISTS seat_chat_history_chat ON seat_chat_history(chat_id);
     `);
+    // Backfill durable join history from terms and every workers write so far.
+    this.db.exec(
+      'INSERT OR IGNORE INTO seat_chat_history (seat_id, chat_id, joined_at) SELECT seat_id, chat_id, started_at FROM seat_terms',
+    );
+    for (const row of this.db
+      .prepare("SELECT seat_id, updated_at, entries FROM seat_ledger_writes WHERE ledger='workers'")
+      .all() as Array<{ seat_id: string; updated_at: number; entries: string }>)
+      for (const entry of JSON.parse(row.entries) as Array<{ key: string; op: string }>)
+        if (entry.op === 'upsert') this.recordJoin(row.seat_id, entry.key, row.updated_at);
     // Slice 3 columns on databases created by slice 1.
     const add = (table: string, column: string, definition: string) => {
       const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -321,26 +336,45 @@ export class SeatStore {
     return this.predecessors(id);
   }
 
+  /** Every seat this chat has ever joined as a term or worker (survives removal). */
+  joinedSeats(chatId: string): string[] {
+    return (
+      this.db
+        .prepare('SELECT seat_id FROM seat_chat_history WHERE chat_id=? ORDER BY joined_at')
+        .all(chatId) as { seat_id: string }[]
+    ).map((row) => row.seat_id);
+  }
+
+  private recordJoin(seatId: string, chatId: string, at: number) {
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO seat_chat_history (seat_id, chat_id, joined_at) VALUES (?,?,?)',
+      )
+      .run(seatId, chatId, at);
+  }
+
   /**
-   * Label policy for joining a seat (permanent-seats.md, 28 Nov): a personal
-   * seat must not see work data, so a chat that is or was part of a work seat
-   * cannot join a personal one. Work seats may take chats from personal seats.
-   * One chat holds at most one current term.
+   * Label policy for joining a seat (permanent-seats.md, 28 Nov). A personal
+   * seat must never see work data, and a chat in both classes could carry work
+   * ledgers into personal ones. So a chat stays in one class for life: once it
+   * has joined a work seat it can't join a personal seat, and the reverse.
+   * Work seats may still hold personal-labelled entries. History is durable,
+   * so removing a worker doesn't clear it. One chat holds one current term.
    */
   assertCanJoin(id: string, chatId: string, role: 'term' | 'worker'): void {
     const seat = this.seat(id);
     const memberships = this.memberships(chatId);
-    if (seat.seatClass === 'personal') {
-      const work = memberships.find(
-        (entry) => entry.seat !== seat.id && this.seat(entry.seat).seatClass === 'work',
+    const other = this.joinedSeats(chatId).find(
+      (joined) => joined !== seat.id && this.seat(joined).seatClass !== seat.seatClass,
+    );
+    if (other)
+      throw new SeatError(
+        'seat_label_conflict',
+        seat.seatClass === 'personal'
+          ? 'A chat that has seen work data cannot join a personal seat'
+          : 'A chat that has been part of a personal seat cannot join a work seat',
+        { seat: seat.id, chatId, conflictingSeat: other },
       );
-      if (work)
-        throw new SeatError(
-          'seat_label_conflict',
-          'A chat that has seen work data cannot join a personal seat',
-          { seat: seat.id, chatId, conflictingSeat: work.seat },
-        );
-    }
     if (seat.currentTerm?.chatId === chatId)
       throw new SeatError('seat_already_member', 'This chat already holds the seat', {
         seat: seat.id,
@@ -659,6 +693,7 @@ export class SeatStore {
             input.reason.trim().slice(0, 500),
             input.requestId,
           );
+        this.recordJoin(seat.id, input.chatId, at);
         return this.seat(seat.id).currentTerm!;
       })
       .immediate();
@@ -988,6 +1023,20 @@ export class SeatStore {
                 : 'Only the seat term and its workers write ledgers',
             { seat: seat.id, ledger, chatId: input.chatId, role: role ?? null },
           );
+        // A term adding worker rows is held to the same class rule as the operator.
+        if (ledger === 'workers')
+          for (const entry of entries) {
+            if (entry.op !== 'upsert') continue;
+            const other = this.joinedSeats(entry.key).find(
+              (joined) => joined !== seat.id && this.seat(joined).seatClass !== seat.seatClass,
+            );
+            if (other)
+              throw new SeatError(
+                'seat_label_conflict',
+                'This worker chat belongs to a seat of the other class',
+                { seat: seat.id, chatId: entry.key, conflictingSeat: other },
+              );
+          }
         const current = this.ledgerRevisions(seat.id)[ledger];
         if (current !== input.expectedRevision)
           throw new SeatError(
@@ -1028,7 +1077,8 @@ export class SeatStore {
         );
         for (const entry of entries)
           if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
-          else
+          else {
+            if (ledger === 'workers') this.recordJoin(seat.id, entry.key, at);
             upsert.run(
               seat.id,
               ledger,
@@ -1040,6 +1090,7 @@ export class SeatStore {
               JSON.stringify(entry.data),
               ('label' in entry && entry.label) || seat.seatClass,
             );
+          }
         return {
           status: 'appended',
           seat: seat.id,

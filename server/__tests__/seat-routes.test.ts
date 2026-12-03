@@ -215,10 +215,21 @@ it('binds terms, workers and predecessors and decides agent binding requests', a
     .send({ ...worker, requestId: crypto.randomUUID() })
     .expect(409);
   expect(conflict.body).toMatchObject({ code: 'seat_label_conflict' });
+  // The seat list carries chat roles for the seat row: workers and ended terms.
+  const mitzo = async () =>
+    (await request(app).get('/api/seats').expect(200)).body.seats.find(
+      (entry: { seat: { id: string } }) => entry.seat.id === 'mitzo',
+    );
+  expect(await mitzo()).toMatchObject({
+    workerChatIds: ['w1'],
+    formerTerms: [{ chatId: 'fcc83bb0', term: 1 }],
+    seat: { currentTerm: { term: 2, chatId: 'term-2' } },
+  });
   await request(app)
     .post('/api/seats/mitzo/workers/remove')
     .send({ chatId: 'w1', requestId: crypto.randomUUID() })
     .expect(200);
+  expect((await mitzo()).workerChatIds).toEqual([]);
   await request(app)
     .post('/api/seats/mitzo/predecessors')
     .send({ predecessors: [{ chatId: '4db5a298', name: 'Ronald' }] })

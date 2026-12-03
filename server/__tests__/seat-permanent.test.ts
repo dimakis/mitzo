@@ -161,13 +161,61 @@ describe('label policy', () => {
     expect(refusal(() => term('personal-cos', 'mitzo-term', 1))).toMatchObject({
       code: 'seat_label_conflict',
     });
-    // Work may read personal: the personal term can also work for the Work CoS.
-    store.registerWorker({
-      seatId: 'work-cos',
-      chatId: 'personal-term',
-      role: 'calendar',
-      requestId: uuid(),
-    });
+    // The reverse too: a personal chat can't carry work ledgers back into personal ones.
+    expect(
+      refusal(() =>
+        store.registerWorker({
+          seatId: 'work-cos',
+          chatId: 'personal-term',
+          role: 'calendar',
+          requestId: uuid(),
+        }),
+      ),
+    ).toMatchObject({ code: 'seat_label_conflict', conflictingSeat: 'personal-cos' });
+  });
+
+  it('remembers removed workers, and holds a term’s own worker writes to the same rule', () => {
+    store.registerWorker({ seatId: 'mitzo', chatId: 'w-gone', role: 'x', requestId: uuid() });
+    store.removeWorker({ seatId: 'mitzo', chatId: 'w-gone', requestId: uuid() });
+    expect(store.memberships('w-gone')).toEqual([]);
+    expect(store.joinedSeats('w-gone')).toEqual(['mitzo']);
+    expect(
+      refusal(() =>
+        store.registerWorker({
+          seatId: 'personal-cos',
+          chatId: 'w-gone',
+          role: 'x',
+          requestId: uuid(),
+        }),
+      ),
+    ).toMatchObject({ code: 'seat_label_conflict' });
+    expect(
+      refusal(() =>
+        store.append({
+          seatId: 'personal-cos',
+          ledger: 'workers',
+          chatId: 'personal-term',
+          expectedRevision: 0,
+          requestId: uuid(),
+          source: 'term adds a worker',
+          entries: [{ key: 'w-gone', data: { chatId: 'w-gone', role: 'x', state: 'idle' } }],
+        }),
+      ),
+    ).toMatchObject({ code: 'seat_label_conflict', chatId: 'w-gone' });
+    expect(store.ledgerRevisions('personal-cos').workers).toBe(0);
+  });
+
+  it('rebuilds join history from an existing database', () => {
+    store.registerWorker({ seatId: 'mitzo', chatId: 'w-old', role: 'x', requestId: uuid() });
+    store.removeWorker({ seatId: 'mitzo', chatId: 'w-old', requestId: uuid() });
+    const path = join(dir, 'seats.db');
+    store.close();
+    const raw = new Database(path);
+    raw.exec('DELETE FROM seat_chat_history');
+    raw.close();
+    store = new SeatStore(path, () => ++clock);
+    expect(store.joinedSeats('w-old')).toEqual(['mitzo']);
+    expect(store.joinedSeats('mitzo-term')).toEqual(['mitzo']);
   });
 
   it('lets one chat hold only one current term', () => {
@@ -327,6 +375,28 @@ describe('binding and workers', () => {
         requestId: uuid(),
       });
     expect(refusal(handover)).toMatchObject({ code: 'seat_snapshot_target_missing' });
+    // A chat that can't hold the seat is refused before any snapshot is saved.
+    store.setSnapshotItem('mitzo', '9023449ff7a06d01');
+    let saved = 0;
+    const counting = () => {
+      saved += 1;
+      return sink();
+    };
+    term('personal-cos', 'personal-holder');
+    expect(
+      refusal(() =>
+        handoverSeat({
+          seats: store,
+          seatId: 'mitzo',
+          sink: counting,
+          newChatId: 'personal-holder',
+          expectedTerm: 1,
+          reason: 'rotate',
+          requestId: uuid(),
+        }),
+      ),
+    ).toMatchObject({ code: 'seat_label_conflict' });
+    expect(saved).toBe(0);
     expect(store.seat('mitzo').currentTerm?.chatId).toBe('term-1');
     store.setSnapshotItem('mitzo', '9023449ff7a06d01');
     expect(handover()).toMatchObject({

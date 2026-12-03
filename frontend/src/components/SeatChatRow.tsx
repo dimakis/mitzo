@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import type { SeatBindingRequest, SeatChatMembership, SeatSummary } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
 import { SeatMeter } from './SeatMeter';
@@ -9,18 +10,27 @@ import { openSeatInfo } from '../lib/seat-dialogs';
 import { readContextUsage } from '../lib/context-usage';
 import '../styles/cos-seat.css';
 
+/**
+ * An agent's request to join a seat, with Approve and Decline. In the
+ * requesting chat it says "this chat"; elsewhere (Seat info) pass `requester`
+ * so the operator sees which chat gains seat authority, with a link to it.
+ */
 export function BindingRequestBanner({
   request,
   seats,
+  requester,
 }: {
   request: SeatBindingRequest;
   seats: readonly SeatSummary[];
+  requester?: { title: string };
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const seat = seats.find((entry) => entry.seat.id === request.seat);
   const title = seat?.seat.title ?? request.seat;
   const current = seat?.seat.currentTerm;
+  const who = requester ? `${requester.title} (${shortId(request.chatId)})` : 'This chat';
+  const target = requester ? requester.title : 'this chat';
   async function decide(decision: 'approve' | 'decline') {
     setBusy(true);
     setError('');
@@ -33,14 +43,26 @@ export function BindingRequestBanner({
     }
   }
   return (
-    <div className="seat-banner" role="region" aria-label={`${title} seat request`}>
+    <div
+      className="seat-banner"
+      role="region"
+      aria-label={
+        requester ? `${title} seat request from ${requester.title}` : `${title} seat request`
+      }
+    >
       <p>
         <b>
           {request.role === 'term'
-            ? `This chat asks to become the ${title} term.`
-            : `This chat asks to be registered as a ${title} worker${request.workerRole ? ` (${request.workerRole})` : ''}.`}
+            ? `${who} asks to become the ${title} term.`
+            : `${who} asks to be registered as a ${title} worker${request.workerRole ? ` (${request.workerRole})` : ''}.`}
         </b>{' '}
         {request.reason}
+        {requester && (
+          <>
+            {' '}
+            <Link to={`/chat/${encodeURIComponent(request.chatId)}`}>Open {requester.title}</Link>
+          </>
+        )}
       </p>
       <p className="workspace-muted">
         {request.role === 'term'
@@ -64,7 +86,11 @@ export function BindingRequestBanner({
           disabled={busy}
           onClick={() => void decide('approve')}
         >
-          {request.role === 'term' ? `Make this chat the ${title} term` : 'Register worker'}
+          {request.role === 'term'
+            ? `Make ${target} the ${title} term`
+            : requester
+              ? `Register ${requester.title} as worker`
+              : 'Register worker'}
         </button>
         <button
           type="button"
