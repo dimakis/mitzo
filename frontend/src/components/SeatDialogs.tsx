@@ -312,8 +312,8 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dt>Labels</dt>
           <dd>
             {personal
-              ? 'Personal data only. Chats that have seen work data can’t join.'
-              : 'Work and personal data.'}{' '}
+              ? 'Personal data only. Chats that have joined a work seat can’t join.'
+              : 'Work and personal data. Chats that have joined a personal seat can’t join.'}{' '}
             Confidential data needs a per-grant record, which isn’t available yet.
           </dd>
         </div>

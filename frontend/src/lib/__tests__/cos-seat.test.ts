@@ -57,7 +57,26 @@ describe('cosSeatReadFrom', () => {
   });
 
   it('explains seat refusals and labels authors', () => {
-    expect(seatErrorMessage({ code: 'seat_label_conflict' }, 409)).toMatch(/personal seat/);
+    // The class rule runs both ways: the server's message names the direction.
+    expect(
+      seatErrorMessage(
+        {
+          code: 'seat_label_conflict',
+          message: 'A chat that has been part of a personal seat cannot join a work seat',
+        },
+        409,
+      ),
+    ).toBe('A chat that has been part of a personal seat cannot join a work seat.');
+    expect(
+      seatErrorMessage(
+        {
+          code: 'seat_label_conflict',
+          message: 'A chat that has seen work data cannot join a personal seat',
+        },
+        409,
+      ),
+    ).toBe('A chat that has seen work data cannot join a personal seat.');
+    expect(seatErrorMessage({ code: 'seat_label_conflict' }, 409)).toMatch(/other class/);
     expect(seatErrorMessage({ code: 'other', message: 'Specific' }, 409)).toBe('Specific');
     expect(seatErrorMessage(undefined, 502)).toMatch(/Nothing was confirmed/);
     const titles = new Map([['abc', 'Frank']]);

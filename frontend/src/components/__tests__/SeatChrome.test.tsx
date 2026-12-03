@@ -448,7 +448,15 @@ describe('Seat info', () => {
 describe('Chat ⋯ menu: Seat', () => {
   it('makes this chat a seat term or worker after a confirmation step', async () => {
     route('POST', '/api/seats/work-cos/terms', { term: { term: 1 } }, 201);
-    route('POST', '/api/seats/personal-cos/workers', { code: 'seat_label_conflict' }, 409);
+    route(
+      'POST',
+      '/api/seats/personal-cos/workers',
+      {
+        code: 'seat_label_conflict',
+        message: 'A chat that has seen work data cannot join a personal seat',
+      },
+      409,
+    );
     render(<SeatBindDialog chatId="next" chatTitle="Next orchestrator" onClose={() => {}} />);
     await settle();
     const dialog = screen.getByRole('dialog', { name: 'Seat for Next orchestrator' });
@@ -476,7 +484,28 @@ describe('Chat ⋯ menu: Seat', () => {
         within(dialog).getByRole('button', { name: 'Register as Personal CoS worker' }),
       );
     });
-    expect(within(dialog).getByRole('alert').textContent).toMatch(/can’t join a personal seat/);
+    expect(within(dialog).getByRole('alert').textContent).toBe(
+      'A chat that has seen work data cannot join a personal seat.',
+    );
+    // The other direction names the work seat, not a personal one.
+    route(
+      'POST',
+      '/api/seats/mitzo/workers',
+      {
+        code: 'seat_label_conflict',
+        message: 'A chat that has been part of a personal seat cannot join a work seat',
+      },
+      409,
+    );
+    // The dialog header and the confirm step both offer Back; either returns to the list.
+    fireEvent.click(within(dialog).getAllByRole('button', { name: 'Back' })[0]);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Register as Mitzo worker' }));
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Register as Mitzo worker' }));
+    });
+    expect(within(dialog).getByRole('alert').textContent).toBe(
+      'A chat that has been part of a personal seat cannot join a work seat.',
+    );
   });
 });
 

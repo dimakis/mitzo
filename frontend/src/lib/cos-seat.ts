@@ -146,8 +146,12 @@ export function formatClock(at: number, now = Date.now()): string {
 /** Readable refusal from a seat route; never an empty or silent success. */
 export function seatErrorMessage(body: unknown, status: number): string {
   const code = record(body) && typeof body.code === 'string' ? body.code : null;
+  // The label conflict runs both ways; the server's message names the direction.
+  if (code === 'seat_label_conflict')
+    return record(body) && typeof body.message === 'string'
+      ? `${body.message}.`
+      : 'This chat belongs to a seat of the other class (work or personal), so it can’t join this one.';
   const known: Record<string, string> = {
-    seat_label_conflict: 'This chat has seen work data, so it can’t join a personal seat.',
     seat_term_held_elsewhere: 'This chat already holds another seat. End that term first.',
     seat_already_member: 'This chat already belongs to the seat.',
     seat_term_conflict: 'The seat changed while you were deciding. Check it and try again.',
