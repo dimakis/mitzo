@@ -271,10 +271,16 @@ export function SeatLedgers({
   // from the same shared overview read as All pull requests (no extra GitHub reads).
   usePrWatchRefresh({ overview: ledger === 'merge_queue' });
   const { sorted: prStatuses } = usePrOverviewStatuses();
-  const watched = useMemo(
-    () => new Map(prStatuses.map((status) => [status.reference.toLowerCase(), status])),
-    [prStatuses],
-  );
+  // The same PR can be watched in several chats; statuses arrive most urgent
+  // first, so the first one per PR wins (never a stopped or finished duplicate).
+  const watched = useMemo(() => {
+    const byReference = new Map<string, PrMonitorStatus>();
+    for (const status of prStatuses) {
+      const key = status.reference.toLowerCase();
+      if (!byReference.has(key)) byReference.set(key, status);
+    }
+    return byReference;
+  }, [prStatuses]);
   // After a switch the previous ledger's value stays until the new read lands; never mix them.
   const view = read.value?.ledger === ledger ? read.value : null;
   return (

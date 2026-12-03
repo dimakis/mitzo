@@ -338,9 +338,17 @@ it('reports merge conflicts and only new top-level review threads on the current
     id: n,
     original_commit_id: head,
     created_at: '2026-12-03T10:00:00Z',
-    user: { login: 'reviewer' },
+    user: { login: 'trusted' },
     ...extra,
   });
+  const centaurReview = {
+    id: 900,
+    commit_id: head,
+    state: 'COMMENTED',
+    submitted_at: '2026-12-03T09:00:00Z',
+    user: { login: 'trusted' },
+    body: `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **1** issue(s).\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`,
+  };
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
     observeQuota: () => undefined,
@@ -350,13 +358,19 @@ it('reports merge conflicts and only new top-level review threads on the current
       headers: {},
       data: endpoint.endsWith('pulls/7')
         ? current
-        : endpoint.includes('pulls/7/comments')
-          ? [
-              thread(501),
-              thread(502, { in_reply_to_id: 501 }),
-              thread(503, { original_commit_id: base }),
-            ]
-          : [],
+        : endpoint.includes('pulls/7/reviews')
+          ? [centaurReview]
+          : endpoint.includes('pulls/7/comments')
+            ? [
+                thread(501),
+                thread(502, { in_reply_to_id: 501 }),
+                thread(503, { original_commit_id: base }),
+                // Untrusted text from anyone else never wakes the chat.
+                thread(504, { user: { login: 'drive-by' } }),
+                // Inline comments of the Centaur review repeat its report.
+                thread(505, { pull_request_review_id: 900 }),
+              ]
+            : [],
     }),
   });
   expect((await reader(repoRequest('pr'))).data).toMatchObject({
@@ -371,10 +385,20 @@ it('reports merge conflicts and only new top-level review threads on the current
   expect((await reader(repoRequest('reviews'))).data).toEqual({
     items: [
       {
+        id: '900',
+        source: 'review',
+        headSha: head,
+        author: 'trusted',
+        revision: '2026-12-03T09:00:00Z',
+        state: 'approved',
+        verdict: 'merge',
+        findings: [],
+      },
+      {
         id: '501',
         source: 'thread',
         headSha: head,
-        author: 'reviewer',
+        author: 'trusted',
         revision: '2026-12-03T10:00:00Z',
         state: 'commented',
         findings: [],

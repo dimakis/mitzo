@@ -71,6 +71,7 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
   const now = ports.now ?? Date.now;
   const entries = new Map<string, Entry>();
   const nudged = new Map<string, number>();
+  const unreadable = new Set<string>();
   let lastScan = -Infinity;
   let running: Promise<void> | undefined;
   let closed = false;
@@ -109,7 +110,14 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
       let branches: PushedBranch[];
       try {
         branches = await ports.pushedBranches(chat.cwd!);
+        unreadable.delete(chat.conversationId);
       } catch (error) {
+        // Reported once until the checkout reads again; its retained discovery
+        // state is kept so recovery does not look like a new push.
+        for (const key of entries.keys())
+          if (JSON.parse(key)[0] === chat.conversationId) seen.add(key);
+        if (unreadable.has(chat.conversationId)) continue;
+        unreadable.add(chat.conversationId);
         log.warn('Chat checkout could not be inspected for pushed branches', {
           stage: 'discover',
           code: 'checkout_unreadable',
@@ -283,6 +291,28 @@ const git = async (directory: string, args: string[]) =>
     })
   ).stdout;
 
+/** Whether this checkout pushed the remote-tracking ref's current value. A
+ * `git fetch` or `gh pr checkout` of another chat's PR also moves the ref, and
+ * must not make this chat its Watch owner; only `git push` records
+ * "update by push" in the ref's reflog. Without a reflog, nothing is claimed. */
+export async function pushedFromHere(directory: string, branch: string): Promise<boolean> {
+  try {
+    const subject = await git(directory, [
+      'log',
+      '-g',
+      '-1',
+      '--format=%gs',
+      `refs/remotes/origin/${branch}`,
+      '--',
+    ]);
+    return subject.trim().startsWith('update by push');
+  } catch {
+    // No reflog for this ref (for example core.logAllRefUpdates=false): an
+    // expected absence that only means no push is attributed.
+    return false;
+  }
+}
+
 /** Git checkouts owned by a chat: its working directory and repositories
  * attached under `.repository-tasks/` (bounded). Read-only, no network. */
 export async function readPushedBranches(cwd: string): Promise<PushedBranch[]> {
@@ -319,7 +349,8 @@ export async function readPushedBranches(cwd: string): Promise<PushedBranch[]> {
       'refs/heads',
       'refs/remotes/origin',
     ]);
-    result.push(...pushedBranchesFromRefs(directory, repository, refs));
+    for (const candidate of pushedBranchesFromRefs(directory, repository, refs))
+      if (await pushedFromHere(directory, candidate.branch)) result.push(candidate);
   }
   return result;
 }

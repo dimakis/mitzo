@@ -249,10 +249,21 @@ describe('SeatLedgers', () => {
   it('shows live PR Watch status beside the matching merge-queue row', async () => {
     const projection = prProjectionFixture({ pr: 1442, ci: 'passed', conversationId: 'w1' });
     projection.snapshot = { ...projection.snapshot!, verdict: 'merge', mergeable: true };
+    // A stopped duplicate Watch of the same PR in another chat never wins.
+    const stopped = prProjectionFixture({
+      pr: 1442,
+      ci: 'failed',
+      conversationId: 'next',
+      id: '6c1e8d2f-3a4b-4c5d-9e0f-1a2b3c4d5e6f',
+      watch: 'revoked',
+    });
     route('GET', '/api/pr-monitor', {
       observedAt: Date.now(),
       truncated: false,
-      items: [{ conversationId: 'w1', conversationTitle: 'Symposium PRs', projection }],
+      items: [
+        { conversationId: 'next', conversationTitle: 'Next orchestrator', projection: stopped },
+        { conversationId: 'w1', conversationTitle: 'Symposium PRs', projection },
+      ],
     });
     render(
       <MemoryRouter>

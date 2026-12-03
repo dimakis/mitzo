@@ -359,6 +359,12 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
     expect(
       f.prompts.deliveries().filter((d) => d.state === 'cancelled').length,
     ).toBeGreaterThanOrEqual(1);
+    // Once its final wake is recorded, the finished PR's outbox is retired so
+    // later wake collections never re-read it.
+    await f.service.tick();
+    expect(f.s.read(OP, CHAT, f.id).outbox).toBeNull();
+    expect(f.s.wakeCandidates(Date.now() + 3_600_000)).toEqual([]);
+    expect(f.port.deliver).toHaveBeenCalledTimes(1);
   });
 
   it('names milestone wakes (CI green, merge verdict) with their own next step', async () => {

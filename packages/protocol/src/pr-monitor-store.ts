@@ -29,6 +29,10 @@ const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
 /** Bounds on the observer-chosen interval between observations of an open PR. */
 export const PR_MONITOR_MIN_REFRESH_MS = 30_000;
 export const PR_MONITOR_MAX_REFRESH_MS = 900_000;
+/** A merged/closed PR's final wake is normally decided within minutes, which
+ * retires its outbox. Older finished outboxes are never offered for delivery,
+ * so a wake that could not be decided cannot slow collection indefinitely. */
+export const PR_MONITOR_FINISHED_OUTBOX_MS = 86_400_000;
 function boundedEvents(events: PrMonitorEvent[]): PrMonitorEvent[] {
   const selected: PrMonitorEvent[] = [];
   let references = 0;
@@ -310,9 +314,11 @@ export class PrMonitorStore {
           `SELECT operator_id,conversation_id,id FROM pr_monitor_subscriptions
            WHERE json_extract(data,'$.outbox') IS NOT NULL AND json_extract(data,'$.outbox.availableAt')<=?
              AND (json_extract(data,'$.outbox.availableAt')>? OR (json_extract(data,'$.outbox.availableAt')=? AND id>?))
+             AND NOT (json_extract(data,'$.subscription.lifecycle') IN ('merged','closed')
+               AND json_extract(data,'$.outbox.availableAt')<?)
            ORDER BY json_extract(data,'$.outbox.availableAt'),id LIMIT ?`,
         )
-        .all(now, at, at, id, limit) as {
+        .all(now, at, at, id, now - PR_MONITOR_FINISHED_OUTBOX_MS, limit) as {
         operator_id: string;
         conversation_id: string;
         id: string;
@@ -362,6 +368,30 @@ export class PrMonitorStore {
       // A backoff (rate limit, quota, busy chat) keeps its own schedule.
       if (view.refreshState !== 'current' && view.refreshState !== 'stale') return false;
       s.nextRefreshAt = now;
+      this.save(view);
+      return true;
+    })();
+  }
+  /** Retire a merged/closed subscription's outbox once its final wake has been
+   * recorded (or nothing in it can wake). Nothing observes a finished PR again,
+   * so a retained outbox would be re-read by every wake collection forever.
+   * Only the exact outbox the caller saw is cleared. */
+  clearFinishedOutbox(
+    operatorId: string,
+    conversationId: string,
+    id: string,
+    eventIds: readonly string[],
+  ): boolean {
+    return this.db.transaction(() => {
+      const view = this.find(operatorId, conversationId, id);
+      const lifecycle = view?.subscription.lifecycle;
+      if (!view?.outbox || (lifecycle !== 'merged' && lifecycle !== 'closed')) return false;
+      if (
+        view.outbox.eventIds.length !== eventIds.length ||
+        view.outbox.eventIds.some((eventId, i) => eventId !== eventIds[i])
+      )
+        return false;
+      view.outbox = null;
       this.save(view);
       return true;
     })();

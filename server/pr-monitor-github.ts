@@ -64,15 +64,19 @@ const reviewComment = z.object({
   original_commit_id: sha,
   created_at: z.iso.datetime(),
   user: z.object({ login: reference }),
+  pull_request_review_id: number.nullable().optional(),
 });
 /** Completed runs whose conclusion needs no job-level evidence: no failure can
- * hide inside them, so their jobs are not read (one request saved per run). */
-const SETTLED_RUN: Record<string, 'passed' | 'skipped' | 'neutral' | 'cancelled'> = {
+ * hide inside them, so their jobs are not read (one request saved per run). A
+ * cancelled run is read: a job may have failed before the cancellation. */
+const SETTLED_RUN: Record<string, 'passed' | 'skipped' | 'neutral'> = {
   success: 'passed',
   skipped: 'skipped',
   neutral: 'neutral',
-  cancelled: 'cancelled',
 };
+/** Malformed Centaur reports already logged (comment id and revision), so a
+ * report that stays on the head is reported once, not on every observation. */
+const unparsedReported = new Set<string>();
 const report = z.strictObject({
   version: z.literal(1),
   headSha: sha,
@@ -249,6 +253,8 @@ export function createPrMonitorGitHubReader(options: {
     const reviews = z.array(review).max(100).parse(response.data),
       items = [];
     const authors = prMonitorAuthors(options.eligibleAuthors ?? [], request.subscription);
+    // Inline comments attached to a Centaur review restate that report.
+    const centaurReviews = new Set<number>();
     for (const r of reviews) {
       if (r.state === 'PENDING') continue;
       let findings: z.infer<typeof report>['findings'] = [];
@@ -263,6 +269,7 @@ export function createPrMonitorGitHubReader(options: {
           const centaur = parsePrMonitorCentaur(r.body ?? '');
           if (centaur) {
             if (centaur.headSha !== r.commit_id) continue;
+            centaurReviews.add(r.id);
             findings = centaur.findings;
             state = centaur.state;
             verdict = centaur.verdict;
@@ -302,6 +309,10 @@ export function createPrMonitorGitHubReader(options: {
       } catch (error) {
         // One malformed report must not blind the whole Watch (CI, merge state
         // and later reports). It is skipped visibly; a later report replaces it.
+        const revision = `${c.id}:${c.updated_at}`;
+        if (unparsedReported.has(revision)) continue;
+        if (unparsedReported.size >= 1000) unparsedReported.clear();
+        unparsedReported.add(revision);
         log.warn('Centaur report on the current head could not be parsed', {
           stage: 'read',
           code: 'centaur_report_unparsed',
@@ -324,8 +335,11 @@ export function createPrMonitorGitHubReader(options: {
         verdict: parsed.verdict,
       });
     }
-    // New review threads opened on this head (top-level inline comments). REST
-    // exposes no thread resolution, so each new thread wakes once, not until resolved.
+    // New review threads opened on this head (top-level inline comments) by an
+    // eligible reviewer, like every other review finding: anyone else's thread
+    // is untrusted text and never wakes the chat. Threads that belong to a
+    // Centaur review repeat its report. REST exposes no thread resolution, so
+    // each new thread wakes once, not until resolved.
     const threadsResponse = await get(
       `${root}/pulls/${g.pr}/comments?per_page=100&page=${request.page}`,
     );
@@ -333,6 +347,8 @@ export function createPrMonitorGitHubReader(options: {
     const threads = z.array(reviewComment).max(100).parse(threadsResponse.data);
     for (const t of threads) {
       if (t.in_reply_to_id !== undefined || t.original_commit_id !== request.headSha) continue;
+      if (!authors.has(t.user.login.toLowerCase())) continue;
+      if (t.pull_request_review_id && centaurReviews.has(t.pull_request_review_id)) continue;
       items.push({
         id: String(t.id),
         source: 'thread',

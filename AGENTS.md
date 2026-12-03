@@ -129,7 +129,11 @@ wakes. Do not run the Monitor tool, `sleep` loops, `gh run watch`, `gh pr checks
 --watch` or repeated `gh` reads to wait for PR status: they duplicate GitHub
 calls per chat, stop on restart and are invisible to the operator. The Watch
 shows in the chat's Links & access and in All pull requests; the operator can
-Stop it there. When you must read once, make one bounded read. `gh pr view --json
+Stop it there. Registration needs exactly one read-only GitHub connection for
+the repository, so it can be absent: if no PR Watch wake arrives within about
+30 minutes of pushing, make one bounded read, then schedule a later check-in
+instead of looping. Only a push from the chat's own checkout registers a
+Watch; fetching or checking out another chat's PR does not. `gh pr view --json
 state,headRefOid,statusCheckRollup` and `gh pr checks` are single GraphQL
 queries (a separate budget); avoid the REST combination of `pulls/N`,
 `commits/SHA/check-runs` and `commits/SHA/status`, and avoid `gh run watch` /

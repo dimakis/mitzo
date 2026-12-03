@@ -211,15 +211,22 @@ it('reads pushed branches from a real checkout and its attached repositories', a
     })
       .toString()
       .trim();
-  const repo = (cwd: string, remote: string, branch: string) => {
+  const repo = (cwd: string, remote: string, branch: string, how = 'update by push') => {
     mkdirSync(cwd, { recursive: true });
     git(cwd, 'init', '-q', '--template=', '-b', branch);
     git(cwd, 'remote', 'add', 'origin', remote);
     git(cwd, 'commit', '-q', '--allow-empty', '-m', 'work');
-    // What `git push origin HEAD` records locally, without a network.
-    git(cwd, 'update-ref', `refs/remotes/origin/${branch}`, 'HEAD');
+    // What `git push origin HEAD` (or a fetch) records locally, without a network.
+    git(cwd, 'update-ref', '-m', how, `refs/remotes/origin/${branch}`, 'HEAD');
     return git(cwd, 'rev-parse', 'HEAD');
   };
+  // A reviewer chat that fetched/checked out another chat's PR branch.
+  repo(
+    join(root, '.repository-tasks', 'reviewing'),
+    'https://github.com/dimakis/mitzo.git',
+    'feat/someone-else',
+    'fetch: storing head',
+  );
   const main = repo(root, 'https://github.com/owner/workspace.git', 'task/one');
   const nested = repo(
     join(root, '.repository-tasks', 'mitzo'),

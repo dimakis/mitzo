@@ -176,10 +176,23 @@ export function createPrMonitorDelivery(options: {
       for (const view of page) {
         const s = view.subscription;
         if (view.refreshState !== 'current' || !view.outbox) continue;
-        const current = currentEvents(view, view.outbox.eventIds);
-        if (!current?.length) continue;
+        const outboxIds = view.outbox.eventIds;
+        // A finished PR is never observed again: once its outbox cannot (or no
+        // longer needs to) wake anyone, retire it so it is not re-read forever.
+        const retire = () => {
+          if (finished(s.lifecycle))
+            options.store.clearFinishedOutbox(s.operatorId, s.conversationId, s.id, outboxIds);
+        };
+        const current = currentEvents(view, outboxIds);
+        if (!current?.length) {
+          retire();
+          continue;
+        }
         const terminal = finished(s.lifecycle) && terminalOnly(current);
-        if (s.lifecycle !== 'watching' && !terminal) continue;
+        if (s.lifecycle !== 'watching' && !terminal) {
+          retire();
+          continue;
+        }
         const watchRevision = s.watch?.revision ?? 0;
         const fresh = new Set(
           unrecorded(
@@ -188,6 +201,8 @@ export function createPrMonitorDelivery(options: {
           ),
         );
         // The wake names only events not yet woken: text and receipt agree.
+        // Empty can also mean an earlier wake for this head is unreconciled, so
+        // a terminal outbox is retired by check(), once its own wake is decided.
         const events = current.filter((e) => fresh.has(e.id));
         if (!events.length) continue;
         const granted = authority(view, now);
@@ -234,11 +249,24 @@ export function createPrMonitorDelivery(options: {
       if (finished(lifecycle) && !terminal) return { cancel: 'stale_head' };
       if (lifecycle !== 'watching' && !terminal) return { cancel: 'conversation_unavailable' };
       if (!events || view.subscription.head?.sha !== pr.headSha) return { cancel: 'stale_head' };
+      // A finished PR is never observed again: once its final wake is decided
+      // (admitted or refused), retire the outbox so collection stops re-reading it.
+      const decided = <T>(verdict: T): T => {
+        const outbox = view.outbox;
+        if (terminal && outbox && outbox.eventIds.every((id) => pr.eventIds.includes(id)))
+          options.store.clearFinishedOutbox(
+            view.subscription.operatorId,
+            view.subscription.conversationId,
+            view.subscription.id,
+            outbox.eventIds,
+          );
+        return verdict;
+      };
       // A transient read failure or busy chat keeps the wake queued, not lost.
       if (view.refreshState !== 'current') return 'defer';
       const runtime = execution(view.subscription, terminal);
       if (runtime === 'busy') return 'defer';
-      if (runtime !== 'ready') return { cancel: runtime };
+      if (runtime !== 'ready') return decided({ cancel: runtime });
       // Without the queue's count a standing wake cannot prove the cap: hold it.
       // A merged/closed milestone happens at most once per PR and is exempt.
       if (
@@ -248,7 +276,7 @@ export function createPrMonitorDelivery(options: {
           recentWakes(delivery.recipientSessionId, now - 3_600_000) >= PR_WAKE_STANDING_HOURLY_CAP)
       )
         return 'defer';
-      return 'ready';
+      return decided('ready' as const);
     },
   };
 }
