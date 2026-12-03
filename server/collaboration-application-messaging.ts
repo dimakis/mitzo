@@ -1040,6 +1040,7 @@ export class ApplicationCollaborationMessaging {
       if (result.refusals.length >= 16) break;
       if (
         !currentView.participantSessionIds.includes(failure.sessionId) ||
+        currentView.unavailableParticipantSessionIds.includes(failure.sessionId) ||
         result.refusals.some((r) => r.deliveryId === failure.deliveryId)
       )
         continue;
@@ -1128,7 +1129,9 @@ export class ApplicationCollaborationMessaging {
   ) {
     if (!delivery.commandId) return;
     const source = this.store.readOrdinaryFinalizedReply(delivery.sessionId, messageId);
-    if (!source || !source.blocks.length) return;
+    // A text block that never received content is no visible reply, like the
+    // streaming reader; retrying it could only end in a false failure alert.
+    if (!source || !source.blocks.some((block) => block.content.length)) return;
     if (
       ordinaryReplySourceCommand(this.store, delivery.sessionId, source.messageId) !==
       delivery.commandId

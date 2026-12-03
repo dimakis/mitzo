@@ -143,10 +143,15 @@ type Child = Pick<pino.Logger, 'debug' | 'info' | 'warn' | 'error'>;
  * reported as one entry carrying `repeatedCount`. Exported for testing.
  */
 export function _wrapLogger(module: string, child: Child, guard: RepeatedLogGuard): Logger {
-  const guarded = (level: 'warn' | 'error') => (message: string, ctx?: Record<string, unknown>) =>
-    guard.log(repeatedLogKey(module, level, message, ctx), (extra) =>
-      child[level](extra ? { ...ctx, ...extra } : (ctx ?? {}), message),
+  const guarded = (level: 'warn' | 'error') => (message: string, ctx?: Record<string, unknown>) => {
+    // A repeat summary is written later, from another request or a timer. Pin
+    // it to the trace of the latest suppressed occurrence (log fields override
+    // the mixin; undefined clears an unrelated active span).
+    const { trace_id, span_id } = otelMixin();
+    return guard.log(repeatedLogKey(module, level, message, ctx), (extra) =>
+      child[level](extra ? { ...ctx, trace_id, span_id, ...extra } : (ctx ?? {}), message),
     );
+  };
   return {
     debug: (message: string, ctx?: Record<string, unknown>) => child.debug(ctx ?? {}, message),
     info: (message: string, ctx?: Record<string, unknown>) => child.info(ctx ?? {}, message),

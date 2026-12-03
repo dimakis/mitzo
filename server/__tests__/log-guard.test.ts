@@ -110,6 +110,41 @@ describe('RepeatedLogGuard', () => {
     expect(guard.size).toBe(2);
   });
 
+  it('pins a repeat summary to the trace of the suppressed occurrence', async () => {
+    const { trace } = await import('@opentelemetry/api');
+    const { NodeTracerProvider } = await import('@opentelemetry/sdk-trace-node');
+    const provider = new NodeTracerProvider();
+    provider.register();
+    const clock = { now: 0 };
+    const guard = new RepeatedLogGuard({ windowMs: 1_000, now: () => clock.now });
+    const { log, lines } = fileLogger('traced', guard);
+    const tracer = trace.getTracer('test');
+    const span = (name: string, run: () => void) =>
+      tracer.startActiveSpan(name, (active) => {
+        run();
+        active.end();
+        return active.spanContext();
+      });
+    span('first', () => log.warn('repeated', { code: 'x' }));
+    const suppressed = span('suppressed', () => log.warn('repeated', { code: 'x' }));
+    clock.now = 2_000;
+    // Another request's warning closes the window inside its own span.
+    span('unrelated', () => log.warn('other'));
+    const summary = lines().find((line) => line.repeatedCount === 1);
+    expect(summary).toMatchObject({
+      msg: 'repeated',
+      trace_id: suppressed.traceId,
+      span_id: suppressed.spanId,
+    });
+    // A timer sweep outside any span still carries the suppressed trace.
+    log.warn('repeated', { code: 'x' });
+    clock.now = 4_000;
+    guard.sweep();
+    expect(lines().at(-1)).toMatchObject({ repeatedCount: 1 });
+    expect(lines().at(-1)).not.toHaveProperty('trace_id');
+    await provider.shutdown();
+  });
+
   it('does not key contexts that cannot be serialized', () => {
     const circular: Record<string, unknown> = {};
     circular.self = circular;

@@ -1183,11 +1183,14 @@ it.each([
   );
 });
 
-it('refuses an empty finalized answer without poisoning subsequent reads', () => {
+it('skips an empty finalized answer as absent without poisoning subsequent reads', () => {
   retainedPrompt();
   finalizedAnswer('');
   expect(() => owner.reconcile(auth, group)).not.toThrow();
   expect(store.collaborationConversation.view(group).messages).toHaveLength(1);
+  // No visible text is absence, not a refusal that could end in a false alert.
+  expect(diagnostics.warn).not.toHaveBeenCalled();
+  expect(owner.progress(auth, group).refusals).toEqual([]);
   finalizedAnswer('Later eligible answer');
   owner.reconcile(auth, group);
   expect(store.collaborationConversation.view(group).messages.at(-1)?.text).toBe(
@@ -1434,10 +1437,13 @@ it('converges once a concurrently changing source settles, projecting the reply 
   ]);
 });
 
+/** Over the shared message limit: a finished reply that can never be projected. */
+const oversized = 'x'.repeat(100_001);
+
 it('bounds retries of a permanently refused source and surfaces a named failure', () => {
   const clock = withClock({ maxAttempts: 3, baseDelayMs: 1_000 });
   const { delivery } = retainedPrompt();
-  const refused = finalizedAnswer('');
+  const refused = finalizedAnswer(oversized);
   // Every attempt (each refusal) reports exactly once, at warn, debug or error.
   const attempts = () =>
     [
@@ -1458,7 +1464,7 @@ it('bounds retries of a permanently refused source and surfaces a named failure'
     'Collaboration reply projection abandoned',
     expect.objectContaining({
       code: 'collaboration_reply_projection_abandoned',
-      cause: 'reply_unavailable',
+      cause: 'capacity_refused',
       attempt: 3,
       collaborationId: group,
       deliveryId: delivery.deliveryId,
@@ -1474,6 +1480,9 @@ it('bounds retries of a permanently refused source and surfaces a named failure'
   expect(store.collaborationConversation.view(group).messages.at(-1)?.text).toBe(
     'Later eligible answer',
   );
+  // An unavailable participant's abandoned source is not alerted, like its live text.
+  store.hideSession('two');
+  expect(owner.progress(auth, group).refusals).toEqual([]);
 });
 
 it('keeps projection log volume bounded under production-like polling', () => {
@@ -1481,7 +1490,7 @@ it('keeps projection log volume bounded under production-like polling', () => {
   retainedPrompt();
   // The production Symposium: 71 mapped sources over several turns, one refused.
   for (let i = 0; i < 70; i++) toolOnlyMessage();
-  finalizedAnswer('');
+  finalizedAnswer(oversized);
   finalizedAnswer('Answer');
   // One client polling every 1.5 seconds for ten minutes.
   for (let poll = 0; poll < 400; poll++) {
