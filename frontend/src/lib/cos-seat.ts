@@ -1,13 +1,20 @@
-import type { SeatLedgerName, SeatSummary } from '@mitzo/protocol';
+import {
+  SEAT_LEDGERS,
+  SEAT_ROTATION_CONTEXT_PERCENT,
+  type SeatLedgerName,
+  type SeatSummary,
+} from '@mitzo/protocol';
 
 /**
- * Client view of the Chief of Staff (CoS) seat, read from the slice 1 seat
- * store (`/api/seats`, docs/features/cos-seat.md). The Today card and pinned
- * Chats row consume `CosSeatRead` and never parse store replies themselves.
+ * Client view of the permanent seats (Mitzo, Work CoS, Personal CoS), read from
+ * the seat store (`/api/seats`, docs/features/cos-seat.md). Today, the pinned
+ * Chats rows, the seat row and Seat info consume these helpers and never parse
+ * store replies themselves.
  *
- * "Seat" here means the CoS seat, not a Symposium seat.
+ * "Seat" here means a permanent CoS seat, not a Symposium seat.
  */
 export const COS_SEATS_PATH = '/api/seats';
+export const SEAT_ROTATION_PERCENT = SEAT_ROTATION_CONTEXT_PERCENT;
 
 export const COS_LEDGER_NAMES: Record<SeatLedgerName, string> = {
   needs_you: 'Needs you',
@@ -16,9 +23,14 @@ export const COS_LEDGER_NAMES: Record<SeatLedgerName, string> = {
   decisions: 'Decisions',
   incidents: 'Incidents',
 };
+export const COS_LEDGER_ORDER: readonly SeatLedgerName[] = SEAT_LEDGERS;
+
+export function isSeatLedgerName(value: unknown): value is SeatLedgerName {
+  return typeof value === 'string' && (SEAT_LEDGERS as readonly string[]).includes(value);
+}
 
 export type CosSeatRead =
-  | { status: 'ready'; summary: SeatSummary }
+  | { status: 'ready'; summaries: SeatSummary[] }
   | { status: 'not_set_up' }
   | { status: 'unavailable'; reason: 'store_missing' | 'store_error' | 'invalid_response' };
 
@@ -41,7 +53,7 @@ export function isSeatSummary(value: unknown): value is SeatSummary {
   );
 }
 
-/** Classify one `GET /api/seats` reply. The oldest seat is the Chief of Staff seat. */
+/** Classify one `GET /api/seats` reply. The server orders seats (Mitzo first). */
 export function cosSeatReadFrom(status: number, body: unknown): CosSeatRead {
   // A server without the seat store has no route: unavailable, not "no seat".
   if (status === 404) return { status: 'unavailable', reason: 'store_missing' };
@@ -50,8 +62,9 @@ export function cosSeatReadFrom(status: number, body: unknown): CosSeatRead {
     return { status: 'unavailable', reason: 'invalid_response' };
   if (!body.seats.every(isSeatSummary))
     return { status: 'unavailable', reason: 'invalid_response' };
-  const [summary] = [...body.seats].sort((a, b) => a.seat.createdAt - b.seat.createdAt);
-  return summary ? { status: 'ready', summary } : { status: 'not_set_up' };
+  return body.seats.length
+    ? { status: 'ready', summaries: body.seats as SeatSummary[] }
+    : { status: 'not_set_up' };
 }
 
 export function cosSeatChatPath(summary: SeatSummary): string | null {
@@ -73,3 +86,49 @@ export const COS_UNAVAILABLE_COPY: Record<
   store_error: 'Mitzo couldn’t read the seat store.',
   invalid_response: 'The seat store returned data this app can’t read.',
 };
+
+/** Who wrote a ledger: a chat title, a short chat id, or the operator. */
+export function authorLabel(
+  updatedBy: string | null,
+  chatTitles: ReadonlyMap<string, string>,
+): string {
+  if (!updatedBy) return 'nobody yet';
+  if (updatedBy === 'operator') return 'you (Mitzo)';
+  return chatTitles.get(updatedBy) || `chat ${shortId(updatedBy)}`;
+}
+
+export function shortId(id: string): string {
+  return id.length > 8 ? id.slice(0, 8) : id;
+}
+
+export function formatClock(at: number, now = Date.now()): string {
+  const date = new Date(at);
+  const sameDay = new Date(now).toDateString() === date.toDateString();
+  return date.toLocaleString(
+    [],
+    sameDay
+      ? { hour: '2-digit', minute: '2-digit' }
+      : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' },
+  );
+}
+
+/** Readable refusal from a seat route; never an empty or silent success. */
+export function seatErrorMessage(body: unknown, status: number): string {
+  const code = record(body) && typeof body.code === 'string' ? body.code : null;
+  const known: Record<string, string> = {
+    seat_label_conflict: 'This chat has seen work data, so it can’t join a personal seat.',
+    seat_term_held_elsewhere: 'This chat already holds another seat. End that term first.',
+    seat_already_member: 'This chat already belongs to the seat.',
+    seat_term_conflict: 'The seat changed while you were deciding. Check it and try again.',
+    seat_snapshot_target_missing:
+      'Set the Telos item for handover snapshots in Seat info before starting a new term.',
+    seat_snapshot_failed: 'The handover snapshot wasn’t saved to Telos, so the term didn’t change.',
+    handover_ledgers_changed: 'The ledgers changed during the handover. Try again.',
+    binding_not_pending: 'This request was already decided.',
+    telos_item_not_found: 'That Telos item doesn’t exist.',
+    seat_store_unavailable: 'The seat store is unavailable. Nothing was changed.',
+  };
+  if (code && known[code]) return known[code];
+  const message = record(body) && typeof body.message === 'string' ? body.message : null;
+  return message ?? `The seat request failed (${status}). Nothing was confirmed.`;
+}

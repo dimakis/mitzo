@@ -3256,19 +3256,35 @@ Async results belong to their original chat/review scope. Withdrawn envelopes
 remain in a separate per-command archive, outside active outbox capacity; they
 are not accepted-delivery markers and cannot clear the composer.
 
-## Chief of Staff seat entry points (CoS seat mockup v002, location A)
+## Permanent seat entry points (CoS seat mockup v002, location A)
 
-Today shows one Chief of Staff seat card above Pinned to Today. The card is a
-distinct actionable unit approved in mockup v002: state badge, term, the term
-chat's name and context use, then Needs you, Merge queue and Incidents counts
-and **Open seat** / **Ledgers**. Counts link to the term chat with a `ledgers`
-parameter that the seat chat's Ledgers page/panel owns. Check-ins and stuck-turn
-state appear once term rotation reports them; the card never invents them.
-Chats and the desktop session panel pin the seat as their first row, reusing
-the pinned-row geometry with the outline `seat` (briefcase) icon. No tab or rail
+Today shows three compact seat cards (Mitzo, Work CoS, Personal CoS) above
+Pinned to Today: stacked on phone, one row of three from 900px. Each card is a
+distinct actionable unit approved in mockup v002: state badge, a Seat info
+button, term, the term chat's name, context use (with the shared seat meter)
+and next check-in, then Needs you, Merge queue and Incidents counts and **Open
+seat** / **Ledgers**, or **Choose a chat** when no term exists. Counts link to
+the term chat with a `ledgers` parameter that the seat chat's Ledgers
+page/panel owns. Stuck-turn state appears once term rotation reports it; the
+card never invents it. One Needs you list follows the cards. Chats and the
+desktop session panel pin the three seats as their first rows, reusing the
+pinned-row geometry with the outline `seat` (briefcase) icon. No tab or rail
 item is added.
 
-Needs you inside the card is the one place for every pending approval, question
+Inside the term chat a seat row sits under the header like the Telos context
+row: 44px chips for **Ledgers** (needs-you count), **Term N** with the seat
+meter (a 2px tick at 75%, warning colour from 65%) and the next check-in. The
+header, Conversation status rail and composer are unchanged. Ledgers is a
+fixed page over the chat on phone (Back or Escape, focus starts on its
+heading) and the desktop right panel while the term chat is open; ledger and
+You/Agents switches are `aria-pressed` buttons, rows follow the Inbox row
+pattern and a muted provenance line names revision, last writer and time.
+Seat info and the chat ⋯ menu's **Seat…** reuse `HomeDialog`; every term or
+worker change shows its effect and needs an explicit confirm, and refusals
+stay visible as alerts. A chat's pending binding request is a warning banner
+under the header with the same confirm.
+
+Needs you below the cards is the one place for every pending approval, question
 and Inbox request across chats. It uses rows, not nested cards: what is asked,
 a one-line excerpt, the chat name, type, age and expiry, soonest deadline first,
 with expiry under two minutes marked urgent. Each row has a 44px jump to its

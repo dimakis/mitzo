@@ -5,7 +5,7 @@ import { useSessionList } from '../hooks/useSessionList';
 import { useSessionSearch } from '../hooks/useSessionSearch';
 import { useHomePreferences } from '../hooks/useHomePreferences';
 import { HomePins } from '../components/HomePins';
-import { CosSeatCard } from '../components/CosSeatCard';
+import { CosSeatsSection } from '../components/CosSeatCard';
 import { DailyQuoteLink } from '../components/DailyQuoteLink';
 import { recordTitle } from '../lib/record-title';
 import '../styles/home.css';
@@ -136,7 +136,7 @@ export function Today() {
       ) : (
         <div className="today-home-grid">
           <div>
-            <CosSeatCard sessions={sessions} />
+            <CosSeatsSection sessions={sessions} />
             <HomePins sessions={sessions} />
             <section className="today-section" aria-labelledby="recent-title">
               <div className="workspace-section-heading">

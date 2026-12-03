@@ -1,11 +1,24 @@
 import { useCallback } from 'react';
-import type { MitzoNotification, NeedsYouView, NotificationFeed } from '@mitzo/protocol';
+import { z } from 'zod';
+import {
+  SessionTimerSchema,
+  type MitzoNotification,
+  type NeedsYouView,
+  type NotificationFeed,
+  type SeatChatMembership,
+  type SeatDetail,
+  type SeatLedgerName,
+  type SeatLedgerView,
+  type SessionTimer,
+} from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
 import { readApiJson } from '../lib/api-json-read';
 import {
   COS_SEATS_PATH,
   COS_UNAVAILABLE_COPY,
   cosSeatReadFrom,
+  isSeatSummary,
+  seatErrorMessage,
   type CosSeatRead,
 } from '../lib/cos-seat';
 import { useLiveRead, type LiveRead } from './useLiveRead';
@@ -45,9 +58,151 @@ async function readCosSeat(signal: AbortSignal): Promise<CosSeatRead> {
   return read;
 }
 
-/** The Chief of Staff seat summary, kept current while visible. */
-export function useCosSeat(): LiveRead<CosSeatRead> {
-  return useLiveRead(readCosSeat, { events: [SEATS_CHANGED] });
+/** Every seat summary (Mitzo, Work CoS, Personal CoS), kept current while visible. */
+export function useCosSeats(): LiveRead<CosSeatRead> {
+  return useLiveRead(readCosSeat, { events: [SEATS_CHANGED, NOTIFICATIONS_CHANGED] });
+}
+
+/**
+ * Seat summaries only while `enabled` (for example, only in a chat that belongs
+ * to a seat), so ordinary chats do not pay for the Needs you aggregation.
+ */
+export function useCosSeatsWhen(enabled: boolean): LiveRead<CosSeatRead | null> {
+  const load = useCallback(
+    (signal: AbortSignal) => (enabled ? readCosSeat(signal) : Promise.resolve(null)),
+    [enabled],
+  );
+  return useLiveRead<CosSeatRead | null>(load, {
+    events: enabled ? [SEATS_CHANGED, NOTIFICATIONS_CHANGED] : [],
+    key: enabled ? 'on' : 'off',
+  });
+}
+
+/** Seat info: summary, term history, predecessors and readable labels. */
+export function useSeatDetail(seatId: string | null): LiveRead<SeatDetail | null> {
+  const load = useCallback(
+    async (signal: AbortSignal): Promise<SeatDetail | null> => {
+      if (!seatId) return null;
+      const detail = await readApiJson<unknown>(
+        `${COS_SEATS_PATH}/${encodeURIComponent(seatId)}`,
+        signal,
+      );
+      if (
+        !isSeatSummary(detail) ||
+        !Array.isArray((detail as Partial<SeatDetail>).terms) ||
+        !Array.isArray((detail as Partial<SeatDetail>).predecessors)
+      )
+        throw new Error('The seat store returned seat details this app can’t read.');
+      return detail as SeatDetail;
+    },
+    [seatId],
+  );
+  return useLiveRead(load, { events: [SEATS_CHANGED], key: seatId ?? '' });
+}
+
+export type SeatLedgerRead = SeatLedgerView | NeedsYouView;
+
+/** One ledger as the store holds it (Needs you is the live Inbox view). */
+export function useSeatLedger(
+  seatId: string | null,
+  ledger: SeatLedgerName,
+): LiveRead<SeatLedgerRead | null> {
+  const load = useCallback(
+    async (signal: AbortSignal): Promise<SeatLedgerRead | null> => {
+      if (!seatId) return null;
+      const view = await readApiJson<Partial<SeatLedgerView> & Partial<NeedsYouView>>(
+        `${COS_SEATS_PATH}/${encodeURIComponent(seatId)}/ledgers/${ledger}`,
+        signal,
+      );
+      const valid =
+        view &&
+        view.ledger === ledger &&
+        (ledger === 'needs_you'
+          ? Array.isArray(view.items)
+          : Array.isArray(view.entries) && typeof view.revision === 'number');
+      if (!valid) throw new Error('The seat store returned a ledger this app can’t read.');
+      return view as SeatLedgerRead;
+    },
+    [seatId, ledger],
+  );
+  return useLiveRead(load, {
+    events: ledger === 'needs_you' ? [SEATS_CHANGED, NOTIFICATIONS_CHANGED] : [SEATS_CHANGED],
+    key: `${seatId ?? ''}:${ledger}`,
+  });
+}
+
+/** This chat's seats and roles plus its binding requests. */
+export function useSeatChatMembership(chatId: string | null): LiveRead<SeatChatMembership | null> {
+  const load = useCallback(
+    async (signal: AbortSignal): Promise<SeatChatMembership | null> => {
+      if (!chatId) return null;
+      const response = await apiFetch(`${COS_SEATS_PATH}/chat/${encodeURIComponent(chatId)}`, {
+        signal,
+      });
+      // A server without the seat store: no seat chrome, not an error banner.
+      if (response.status === 404) return { chatId, memberships: [], requests: [] };
+      const body: unknown = await response.json().catch(() => undefined);
+      const value = body as Partial<SeatChatMembership> | undefined;
+      if (
+        !response.ok ||
+        !value ||
+        !Array.isArray(value.memberships) ||
+        !Array.isArray(value.requests)
+      )
+        throw new Error(seatErrorMessage(body, response.status));
+      return value as SeatChatMembership;
+    },
+    [chatId],
+  );
+  return useLiveRead(load, { events: [SEATS_CHANGED], key: chatId ?? '' });
+}
+
+/** Every session timer; seat check-ins are the term chat's active timers. */
+export function useSessionTimerList(): LiveRead<SessionTimer[]> {
+  const load = useCallback(async (signal: AbortSignal): Promise<SessionTimer[]> => {
+    const body = await readApiJson<unknown>('/api/session-timers', signal);
+    const parsed = z.array(SessionTimerSchema).safeParse(body);
+    if (!parsed.success) throw new Error('Mitzo returned timers this app can’t read.');
+    return parsed.data;
+  }, []);
+  // Timers broadcast no change event; the visible-only interval keeps it current.
+  return useLiveRead(load, { intervalMs: 60_000 });
+}
+
+/** The soonest active timer for a chat, or null. */
+export function nextCheckIn(timers: readonly SessionTimer[] | null, chatId: string | undefined) {
+  if (!timers || !chatId) return null;
+  return (
+    timers
+      .filter((timer) => timer.sessionId === chatId && timer.status === 'active' && timer.nextRunAt)
+      .sort((a, b) => a.nextRunAt! - b.nextRunAt!)[0] ?? null
+  );
+}
+
+/**
+ * One operator seat mutation. Resolves with the reply body; rejects with a
+ * readable message. Callers keep the request id for an exact retry.
+ */
+export async function seatMutation<T>(
+  path: string,
+  body: unknown,
+  method: 'POST' | 'PATCH' = 'POST',
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await apiFetch(`${COS_SEATS_PATH}${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (error) {
+    throw new Error('Mitzo couldn’t be reached. The change is unconfirmed; check and retry.', {
+      cause: error,
+    });
+  }
+  const reply: unknown = await response.json().catch(() => undefined);
+  if (!response.ok) throw new Error(seatErrorMessage(reply, response.status));
+  return reply as T;
 }
 
 export interface InboxNeeds {

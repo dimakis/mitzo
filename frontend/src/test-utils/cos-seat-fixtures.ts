@@ -1,10 +1,13 @@
 import type { MitzoNotification, NeedsYouItem, SeatSummary } from '@mitzo/protocol';
 
-/** One `GET /api/seats` summary (slice 1 contract, docs/features/cos-seat.md). */
+/** One `GET /api/seats` summary (docs/features/cos-seat.md): the Mitzo seat. */
 export const seatSummaryFixture: SeatSummary = {
   seat: {
-    id: 'chief-of-staff',
-    title: 'Chief of Staff',
+    id: 'mitzo',
+    title: 'Mitzo',
+    scope: 'Project owner: all Mitzo work and the merge queue',
+    seatClass: 'work',
+    permanent: true,
     telosItemId: '9023449ff7a06d01',
     createdAt: 1,
     currentTerm: {
@@ -19,6 +22,35 @@ export const seatSummaryFixture: SeatSummary = {
   },
   ledgerRevisions: { merge_queue: 41, workers: 7, decisions: 12, incidents: 9 },
   counts: { needsYou: 1, mergeQueue: 3, openIncidents: 1, workers: 5 },
+  bindingRequests: [],
+};
+
+/** The other two permanent seats, without terms. */
+export const workSeatFixture: SeatSummary = {
+  seat: {
+    id: 'work-cos',
+    title: 'Work CoS',
+    scope: 'Work: Telos, sessions, pull requests and the work calendar',
+    seatClass: 'work',
+    permanent: true,
+    telosItemId: null,
+    createdAt: 1,
+    currentTerm: null,
+  },
+  ledgerRevisions: { merge_queue: 0, workers: 0, decisions: 0, incidents: 0 },
+  counts: { needsYou: 1, mergeQueue: 0, openIncidents: 0, workers: 0 },
+  bindingRequests: [],
+};
+export const personalSeatFixture: SeatSummary = {
+  ...workSeatFixture,
+  seat: {
+    ...workSeatFixture.seat,
+    id: 'personal-cos',
+    title: 'Personal CoS',
+    scope: 'Personal life. Never reads work data',
+    seatClass: 'personal',
+  },
+  counts: { needsYou: 0, mergeQueue: 0, openIncidents: 0, workers: 0 },
 };
 
 /** A pending session approval as the notifications feed returns it. */
