@@ -31,7 +31,10 @@ const log = createLogger('seat-rotation-runtime');
 
 /** The current term's reusable configuration: the new term runs on the same
  * Local Mac account, model, thinking, agent profile, host and permission mode. */
-export function seatTermLaunchConfig(events: EventStore, chatId: string): SessionLaunchConfig {
+export function seatTermLaunchConfig(
+  events: Pick<EventStore, 'getSession' | 'getSessionRuntimeBinding'>,
+  chatId: string,
+): SessionLaunchConfig {
   const meta = events.getSession(chatId);
   const binding = events.getSessionRuntimeBinding(chatId);
   if (!meta || meta.isHidden) throw Error('The current term chat is unavailable.');
@@ -113,13 +116,24 @@ export function observeSeatTerm(
 /** Launch the new term through the reviewed StartSession owner, under the
  * seat's operator login. The launch identity derives from the rotation id. */
 export function createSeatTermLauncher(deps: {
-  events: EventStore;
+  events: Pick<EventStore, 'getSession' | 'getSessionRuntimeBinding' | 'getSendCommand'>;
+  /** A live runtime owns this chat (its startup or a turn is running). */
+  isLive(chatId: string): boolean;
   port: () => Promise<SessionLaunchPort>;
   bindOperator(connectionId: string, auth: AuthSession): () => void;
   isLoginCurrent(auth: AuthSession): boolean;
   now?: () => number;
 }): SeatTermLauncher {
-  const record = (launch: SeatTermLaunch): RetainedSessionLaunch => {
+  /**
+   * The retained launch record the reviewed owner reads. `starting` only while
+   * this process runs the attempt; any later read is of an attempt that is no
+   * longer running here (`failed`), so the owner's inspect does not report a
+   * dead attempt as in flight.
+   */
+  const record = (
+    launch: SeatTermLaunch,
+    state: RetainedSessionLaunch['state'] = 'starting',
+  ): RetainedSessionLaunch => {
     const at = deps.now?.() ?? Date.now();
     const proposalId = derivedUuid(`seat-rotation:${launch.rotationId}:proposal`);
     return {
@@ -130,7 +144,7 @@ export function createSeatTermLauncher(deps: {
       prompt: launch.prompt,
       configuration: SessionLaunchConfigSchema.parse(launch.config),
       revision: 1,
-      state: 'starting',
+      state,
       childSessionId: launch.childSessionId,
       createdAt: at,
       updatedAt: at,
@@ -171,14 +185,39 @@ export function createSeatTermLauncher(deps: {
     },
     async inspect(launch) {
       const port = await deps.port();
-      const seen = await withAuthority(launch, (authority) =>
-        port.inspect(record(launch), authority),
-      );
-      return {
-        childSessionId: seen.childSessionId ?? null,
-        accepted: seen.accepted,
-        uncertain: !!seen.uncertain,
-      };
+      const retained = record(launch, 'failed');
+      const commandId = retained.commandId!;
+      return withAuthority(launch, async (authority) => {
+        const seen = await port.inspect(retained, authority);
+        const child = seen.childSessionId ?? launch.childSessionId ?? null;
+        if (seen.accepted) return { childSessionId: child, state: 'accepted' as const };
+        // The owner records the first command before any dispatch effect.
+        const command = deps.events.getSendCommand(commandId);
+        if (command && (!child || command.sessionId === child))
+          return {
+            childSessionId: command.sessionId ?? child,
+            state: command.error ? ('admission_failed' as const) : ('admitted' as const),
+          };
+        if (child && deps.isLive(child))
+          return { childSessionId: child, state: 'in_flight' as const };
+        if (!port.canResume)
+          return {
+            childSessionId: child,
+            state: 'blocked' as const,
+            reason: 'This launch owner cannot prove a startup admitted nothing.',
+          };
+        try {
+          // The owner's own proof: no live child, no native history, no command.
+          await port.canResume(retained, authority);
+          return { childSessionId: child, state: 'resumable' as const };
+        } catch (error) {
+          return {
+            childSessionId: child,
+            state: 'blocked' as const,
+            reason: error instanceof Error ? error.message : 'The startup cannot be resumed.',
+          };
+        }
+      });
     },
     async resume(launch) {
       const port = await deps.port();
@@ -251,17 +290,19 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
     seats,
     launcher: createSeatTermLauncher({
       events,
+      isLive: (chatId) => !!registry.findBySessionId(chatId),
       port: deps.launchPort,
       bindOperator: deps.bindOperator,
       isLoginCurrent: deps.isLoginCurrent,
     }),
     observe: (chatId, startedAt) => observeSeatTerm(events, registry, chatId, startedAt),
-    authority(seatId, termChatId) {
+    authority(seatId, chatIds) {
       // The seat's own operator consent first, then the logins behind its
-      // check-in timers. Only a current login; the most durable wins.
+      // check-in timers (in the old term, or the new one once they moved).
+      // Only a current login; the most durable wins.
       const candidates = [
         seats.rotationAuthority(seatId),
-        ...prompts.store.timerAuths(termChatId),
+        ...chatIds.flatMap((chatId) => prompts.store.timerAuths(chatId)),
       ].filter((auth): auth is AuthSession => !!auth && deps.isLoginCurrent(auth));
       return candidates.sort((a, b) => b.expiresAt - a.expiresAt)[0] ?? null;
     },
@@ -317,6 +358,8 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
   });
   const hooks: SessionPromptSeatHooks = {
     route: (address) => seats.routeRecipient(address),
+    prFollows: (subscriptionId, chatId) =>
+      !!events.prMonitor.find('ordinary:user', chatId, subscriptionId),
     checkIn: (delivery) =>
       seatCheckInVerdict({
         seats,

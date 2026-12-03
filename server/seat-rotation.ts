@@ -22,6 +22,10 @@ import type { AuthSession } from './interactive-auth-core.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('seat-rotation');
+/** A prepared chat may start for this long before it is reported as stalled. */
+export const SEAT_LAUNCH_IN_FLIGHT_LIMIT_MS = 15 * 60_000;
+/** PR Watch may wait this long for the new term before an Incident is opened. */
+export const SEAT_PR_WATCH_MOVE_GRACE_MS = 30 * 60_000;
 
 /** What Mitzo can observe about the term chat, without reading its transcript. */
 export interface SeatTermObservation {
@@ -48,15 +52,27 @@ export interface SeatTermLauncher<Config = unknown> {
    * is dispatched, then dispatch the handover as that first command. A throw
    * from `onPrepared` aborts before dispatch. */
   start(launch: SeatTermLaunch<Config>): Promise<void>;
-  /** Read-only: the chat this rotation prepared, and whether its handover was
-   * accepted. `uncertain` means an attempt may still be in flight. */
-  inspect(launch: SeatTermLaunch<Config>): Promise<{
-    childSessionId: string | null;
-    accepted: boolean;
-    uncertain: boolean;
-  }>;
+  /**
+   * Read-only, for a launch this process is not running (after a failure or a
+   * restart): the chat it prepared and its retained state.
+   *
+   * - `accepted`: the handover command was acknowledged by the provider.
+   * - `admitted`: the handover command was admitted into the chat (its turn
+   *   may still be running, or its outcome is the chat's own to settle).
+   * - `admission_failed`: the handover command was recorded with a failure.
+   *   The original identity cannot be reused.
+   * - `in_flight`: the prepared chat has a live runtime; never start another.
+   * - `resumable`: provably nothing was admitted; resume the same identity.
+   * - `blocked`: the launch owner refuses to resume it (`reason`).
+   */
+  inspect(launch: SeatTermLaunch<Config>): Promise<SeatTermLaunchInspection>;
   /** Resume a launch that provably admitted nothing, under its original identity. */
   resume(launch: SeatTermLaunch<Config>): Promise<void>;
+}
+export interface SeatTermLaunchInspection {
+  childSessionId: string | null;
+  state: 'accepted' | 'admitted' | 'admission_failed' | 'in_flight' | 'resumable' | 'blocked';
+  reason?: string;
 }
 export interface SeatTermLaunch<Config = unknown> {
   rotationId: string;
@@ -73,8 +89,9 @@ export interface SeatRotationPorts {
   seats: SeatStore;
   launcher: SeatTermLauncher;
   observe(chatId: string, termStartedAt: number): SeatTermObservation;
-  /** A current operator login for the seat's automatic work, or null. */
-  authority(seatId: string, termChatId: string): AuthSession | null;
+  /** A current operator login for the seat's automatic work, or null. The
+   * chats are the old term and, once committed, the new one (timers move). */
+  authority(seatId: string, chatIds: string[]): AuthSession | null;
   /** handoverSeat bound to the host's Telos snapshot sink and Needs you. */
   handover(input: {
     seatId: string;
@@ -97,7 +114,8 @@ export interface SeatRotationPorts {
     detached: string[];
   };
   /** `pending`: subscriptions remain but the new chat cannot be bound yet
-   * (its first turn is still running); retried, nothing is lost meanwhile. */
+   * (its first turn is still running). Retried after the rotation completes;
+   * an Incident is opened if it stays pending past SEAT_PR_WATCH_MOVE_GRACE_MS. */
   movePrWatch(
     from: string,
     to: string,
@@ -124,6 +142,8 @@ export class SeatRotationFailure extends Error {
       | 'login_required'
       | 'launch_unavailable'
       | 'launch_failed'
+      | 'launch_blocked'
+      | 'launch_stalled'
       | 'seat_snapshot_failed'
       | 'seat_store_unavailable',
     message: string,
@@ -281,6 +301,7 @@ export function buildSeatHandover(input: {
     '',
     '## What moved with the seat',
     '- The seat check-in timers, queued messages and PR Watch subscriptions now target this chat. Auto-fix is not carried; re-enable it here if needed.',
+    '- Do not recreate the check-in timer. If none exists, schedule one with SchedulePrompt and seatCheckIn: true (an unchanged check-in then costs no model turn).',
     `- Workers keep reporting to the seat: messages to Term ${input.fromTerm.term} or to \`seat:${seat.id}\` reach this chat.`,
     '',
     '## Rules',
@@ -339,6 +360,8 @@ export class SeatRotationService {
     let seats: SeatRecord[];
     try {
       for (const rotation of this.ports.seats.openRotations()) await this.advance(rotation.id);
+      for (const rotation of this.ports.seats.prWatchPendingRotations())
+        this.retryPrWatch(rotation);
       seats = this.ports.seats.seats();
     } catch (error) {
       log.error('Seat rotation tick failed', {
@@ -500,7 +523,10 @@ export class SeatRotationService {
           else return this.supersede(rotation, current);
         }
       }
-      const auth = this.ports.authority(rotation.seat, rotation.fromChatId);
+      const auth = this.ports.authority(
+        rotation.seat,
+        rotation.newChatId ? [rotation.fromChatId, rotation.newChatId] : [rotation.fromChatId],
+      );
       if (!auth)
         throw new SeatRotationFailure(
           'login_required',
@@ -513,33 +539,73 @@ export class SeatRotationService {
           attempt: true,
         });
         await this.ports.launcher.start(this.launch(rotation, frozen, auth));
-        return this.finish(rotation.id);
+        return this.finish(rotation.id, 'admitted');
       }
+      // Not running in this process (a failure or a restart): read the launch
+      // owner's retained state and never start a second attempt blindly.
       rotation = seats.updateRotation(rotation.id, rotation.state, { attempt: true });
       const frozen = seats.rotationPlan<FrozenPlan>(rotation.id).plan;
-      const launch = this.launch(rotation, frozen, auth);
-      const seen = await this.ports.launcher.inspect(launch);
-      if (seen.childSessionId) this.prepared(rotation.id, seen.childSessionId);
-      if (seen.accepted) return this.finish(rotation.id);
-      if (seen.uncertain) {
-        // An attempt may still be admitting its first command. Never start a
-        // second one; look again shortly.
-        seats.updateRotation(rotation.id, seats.rotation(rotation.id).state, {
-          nextAttemptAt: this.now() + 60_000,
-        });
-        log.info('Seat rotation waiting for its new chat to confirm', {
-          stage: 'seat_rotation_inspect',
-          code: 'seat_rotation_launch_uncertain',
-          seatId: rotation.seat,
-          rotationId: rotation.id,
-        });
-        return;
+      const seen = await this.ports.launcher.inspect(this.launch(rotation, frozen, auth));
+      const child = seen.childSessionId ?? rotation.newChatId;
+      switch (seen.state) {
+        case 'accepted':
+        case 'admitted':
+        case 'admission_failed':
+          if (!child)
+            throw new SeatRotationFailure(
+              'launch_failed',
+              'The handover command exists but its chat is unknown.',
+            );
+          // The handover reached its chat: commit (idempotent) and complete.
+          // The command's own outcome belongs to that chat, like any turn.
+          this.prepared(rotation.id, child);
+          return this.finish(
+            rotation.id,
+            seen.state === 'admission_failed' ? 'failed' : seen.state,
+          );
+        case 'in_flight':
+          return this.waitInFlight(rotation);
+        case 'resumable':
+          await this.ports.launcher.resume(this.launch(seats.rotation(rotation.id), frozen, auth));
+          return this.finish(rotation.id, 'admitted');
+        default:
+          throw new SeatRotationFailure(
+            'launch_blocked',
+            seen.reason ?? 'The launch owner refused to resume the new chat.',
+          );
       }
-      await this.ports.launcher.resume(this.launch(seats.rotation(rotation.id), frozen, auth));
-      return this.finish(rotation.id);
     } catch (error) {
       this.fail(rotationId, error);
     }
+  }
+
+  /**
+   * The prepared chat has a live runtime (its startup or handover is running in
+   * a chat the operator opened). Look again shortly; after
+   * SEAT_LAUNCH_IN_FLIGHT_LIMIT_MS it is reported as stalled (Incident) and
+   * keeps being checked, never relaunched.
+   */
+  private waitInFlight(rotation: SeatRotation) {
+    const since =
+      rotation.lastError?.code === 'launch_in_flight' ? rotation.lastError.at : this.now();
+    if (this.now() - since >= SEAT_LAUNCH_IN_FLIGHT_LIMIT_MS)
+      throw new SeatRotationFailure(
+        'launch_stalled',
+        'The new chat has been starting for more than 15 minutes. Open it to check its status.',
+      );
+    if (rotation.lastError?.code !== 'launch_in_flight')
+      log.info('Seat rotation waiting for its new chat to finish starting', {
+        stage: 'seat_rotation_inspect',
+        code: 'seat_rotation_launch_in_flight',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+      });
+    this.ports.seats.updateRotation(rotation.id, rotation.state, {
+      nextAttemptAt: this.now() + 60_000,
+      ...(rotation.lastError?.code === 'launch_in_flight'
+        ? {}
+        : { lastError: { code: 'launch_in_flight', message: 'The new chat is still starting.' } }),
+    });
   }
 
   private supersede(rotation: SeatRotation, current: SeatTerm | null) {
@@ -678,18 +744,24 @@ export class SeatRotationService {
     }
   }
 
-  /** Returns false while PR Watch is waiting for the new chat (its first turn
-   * must finish before its execution can be bound). Check-ins move regardless. */
-  private move(rotation: SeatRotation, to: string): boolean {
+  /**
+   * Move check-ins and PR Watch from the old term to `to`. Idempotent. PR
+   * Watch can bind the new chat only once its first command is consumed; until
+   * then the move stays pending (recorded with its start time) and is retried
+   * by later ticks without holding the rotation open.
+   */
+  private move(rotation: SeatRotation, to: string) {
     // PR Watch first: its queued wakes follow only subscriptions already moved.
     const pr = this.ports.movePrWatch(rotation.fromChatId, to);
     const checkIns = this.ports.moveCheckIns(rotation.fromChatId, to);
+    const { moves: before } = this.ports.seats.rotationPlan(rotation.id);
     const moves: Partial<SeatRotationMoves> = {
       timers: checkIns.timers,
       queuedMessages: checkIns.queuedMessages,
       prSubscriptions: pr.moved,
       autoFixRevoked: pr.autoFixRevoked,
       prSkipped: pr.skipped,
+      prPendingSince: pr.pending ? (before.prPendingSince ?? this.now()) : null,
     };
     this.ports.seats.recordRotationMoves(rotation.id, moves);
     if (checkIns.timers.length || checkIns.queuedMessages || pr.moved.length || pr.skipped.length)
@@ -706,11 +778,71 @@ export class SeatRotationService {
         prSubscriptions: pr.moved.length,
         autoFixRevoked: pr.autoFixRevoked.length,
         prSkipped: pr.skipped.length,
+        prPending: pr.pending,
       });
     return !pr.pending;
   }
 
-  private finish(rotationId: string) {
+  /**
+   * A completed rotation whose PR Watch could not bind the new chat yet. The
+   * target is the seat's current term (a later rotation may have happened).
+   * Past SEAT_PR_WATCH_MOVE_GRACE_MS it opens an Incident and keeps retrying;
+   * the Incident resolves when the move lands. Never blocks any trigger.
+   */
+  private retryPrWatch(rotation: SeatRotation) {
+    const seats = this.ports.seats;
+    try {
+      const to = seats.seat(rotation.seat).currentTerm?.chatId;
+      if (!to) return;
+      const { moves } = seats.rotationPlan(rotation.id);
+      const since = moves.prPendingSince ?? this.now();
+      const done = this.move(rotation, to);
+      const key = `seat-pr-watch-${rotation.handoverId}`;
+      if (done) {
+        if (moves.prIncident) {
+          this.writeIncident(rotation.seat, key, `${rotation.id}:pr-watch:resolved`, {
+            incident: `PR Watch moved to the current term (handover ${rotation.handoverId})`,
+            action: 'Its subscriptions now wake the current term.',
+            status: 'resolved',
+          });
+          seats.recordRotationMoves(rotation.id, { prIncident: false });
+        }
+        return;
+      }
+      if (!moves.prIncident && this.now() - since >= SEAT_PR_WATCH_MOVE_GRACE_MS) {
+        this.writeIncident(rotation.seat, key, `${rotation.id}:pr-watch:open`, {
+          incident: `PR Watch has not moved to the new term (handover ${rotation.handoverId})`,
+          cause:
+            'The new term chat cannot be bound yet: its first command is not settled, or the chat is unavailable.',
+          action: `Mitzo keeps retrying. Wakes for these PRs wait until then; open the new term chat to check it.`,
+          status: 'open',
+        });
+        seats.recordRotationMoves(rotation.id, { prIncident: true });
+        log.warn('Seat PR Watch move still pending', {
+          stage: 'seat_rotation_move',
+          code: 'seat_rotation_pr_watch_stalled',
+          seatId: rotation.seat,
+          rotationId: rotation.id,
+          pendingSince: since,
+        });
+      }
+    } catch (error) {
+      log.error('Seat PR Watch move failed', {
+        stage: 'seat_rotation_move',
+        code: 'seat_rotation_pr_watch_failed',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        err: error,
+      });
+    }
+  }
+
+  /**
+   * The new term holds the seat and its handover command reached it: record
+   * the receipt. Check-ins move now; PR Watch may still be pending (retried
+   * separately), so a stuck new term can rotate again without waiting.
+   */
+  private finish(rotationId: string, handover: SeatRotationReceipt['handover']) {
     const seats = this.ports.seats;
     const rotation = seats.rotation(rotationId);
     if (rotation.state !== 'term_committed' || !rotation.newChatId)
@@ -718,19 +850,7 @@ export class SeatRotationService {
         'launch_failed',
         'The new chat finished starting without being committed as the term.',
       );
-    if (!this.move(rotation, rotation.newChatId)) {
-      // Normal while the handover turn runs: not a failure, no Incident.
-      seats.updateRotation(rotation.id, 'term_committed', {
-        nextAttemptAt: this.now() + 30_000,
-      });
-      log.info('Seat rotation waiting to move PR Watch until the new term is idle', {
-        stage: 'seat_rotation_move',
-        code: 'seat_rotation_pr_watch_waiting',
-        seatId: rotation.seat,
-        rotationId: rotation.id,
-      });
-      return;
-    }
+    this.move(rotation, rotation.newChatId);
     const terms = seats.terms(rotation.seat);
     const ended = terms.find((t) => t.term === rotation.fromTerm);
     const next = terms.find((t) => t.chatId === rotation.newChatId && t.term > rotation.fromTerm);
@@ -749,6 +869,7 @@ export class SeatRotationService {
       completedAt: this.now(),
       ledgerRevisions: ended?.ledgerRevisions ?? null,
       snapshot: ended?.snapshot ?? null,
+      handover,
       moves,
     };
     seats.updateRotation(rotation.id, 'term_committed', {
@@ -757,7 +878,19 @@ export class SeatRotationService {
       lastError: null,
       nextAttemptAt: null,
     });
-    if (rotation.lastError) this.incident(rotation, null);
+    if (rotation.lastError && rotation.lastError.code !== 'launch_in_flight')
+      this.incident(rotation, null);
+    if (handover === 'failed')
+      this.writeIncident(
+        rotation.seat,
+        `seat-handover-${rotation.handoverId}`,
+        `${rotation.id}:handover-failed`,
+        {
+          incident: `Term ${receipt.toTerm} holds the seat, but its handover message failed (handover ${rotation.handoverId})`,
+          action: `Open the Term ${receipt.toTerm} chat and retry its first message. Its ledgers and check-ins are already in place.`,
+          status: 'open',
+        },
+      );
     log.info('Seat term rotation completed', {
       stage: 'seat_rotation_complete',
       code: 'seat_rotation_completed',
@@ -767,6 +900,8 @@ export class SeatRotationService {
       fromTerm: receipt.fromTerm,
       toTerm: receipt.toTerm,
       chatId: receipt.toChatId,
+      handover,
+      prWatchPending: moves.prPendingSince !== null && moves.prPendingSince !== undefined,
       snapshotArtifactId: receipt.snapshot?.artifactId ?? null,
       snapshotRevision: receipt.snapshot?.revision ?? null,
     });
@@ -821,17 +956,22 @@ export class SeatRotationService {
         err: writeError,
       });
     }
-    log.error('Seat term rotation failed; the current term stays holder', {
-      stage: 'seat_rotation_step',
-      code,
-      seatId: rotation.seat,
-      rotationId,
-      handoverId: rotation.handoverId,
-      state: rotation.state,
-      attempt: rotation.attempts,
-      nextAttemptAt,
-      err: error,
-    });
+    log.error(
+      rotation.state === 'term_committed'
+        ? 'Seat term rotation failed after the new term took the seat'
+        : 'Seat term rotation failed; the current term stays holder',
+      {
+        stage: 'seat_rotation_step',
+        code,
+        seatId: rotation.seat,
+        rotationId,
+        handoverId: rotation.handoverId,
+        state: rotation.state,
+        attempt: rotation.attempts,
+        nextAttemptAt,
+        err: error,
+      },
+    );
     this.incident(rotation, { code, message, nextAttemptAt });
     this.ports.changed?.(rotation.seat);
   }
@@ -841,35 +981,49 @@ export class SeatRotationService {
     rotation: SeatRotation,
     failure: { code: string; message: string; nextAttemptAt: number } | null,
   ) {
-    const seats = this.ports.seats;
-    try {
-      const holder = seats.seat(rotation.seat).currentTerm;
-      if (!holder) return;
-      const key = `seat-rotation-${rotation.handoverId}`;
-      const data = failure
+    const committed = rotation.state === 'term_committed';
+    this.writeIncident(
+      rotation.seat,
+      `seat-rotation-${rotation.handoverId}`,
+      `${rotation.id}:incident:${failure ? `${rotation.attempts}:${failure.code}` : 'resolved'}`,
+      failure
         ? {
             incident: `New term failed · retrying (handover ${rotation.handoverId})`,
             cause: `${failure.code}: ${failure.message}`,
-            action: `Mitzo retries at ${new Date(failure.nextAttemptAt).toISOString()}. Term ${rotation.fromTerm} stays the holder until a receipt exists.`,
-            status: 'open' as const,
+            action: committed
+              ? `Term ${rotation.fromTerm + 1} already holds the seat; Mitzo retries finishing its start at ${new Date(failure.nextAttemptAt).toISOString()}.`
+              : `Mitzo retries at ${new Date(failure.nextAttemptAt).toISOString()}. Term ${rotation.fromTerm} stays the holder until a receipt exists.`,
+            status: 'open',
           }
         : {
             incident: `New term failed · resolved (handover ${rotation.handoverId})`,
             action: `Term ${rotation.fromTerm + 1} started on a later attempt.`,
-            status: 'resolved' as const,
-          };
+            status: 'resolved',
+          },
+    );
+  }
+
+  /** Append one Incident row as the seat's current holder (idempotent per seed). */
+  private writeIncident(
+    seatId: string,
+    key: string,
+    seed: string,
+    data: { incident: string; cause?: string; action?: string; status: 'open' | 'resolved' },
+  ) {
+    const seats = this.ports.seats;
+    try {
+      const holder = seats.seat(seatId).currentTerm;
+      if (!holder) return;
       for (let attempt = 0; attempt < 2; attempt++) {
-        const revision = seats.ledgerRevisions(rotation.seat).incidents;
+        const revision = seats.ledgerRevisions(seatId).incidents;
         try {
           seats.append({
-            seatId: rotation.seat,
+            seatId,
             ledger: 'incidents',
             chatId: holder.chatId,
             expectedRevision: revision,
-            requestId: derivedUuid(
-              `${rotation.id}:incident:${failure ? `${rotation.attempts}:${failure.code}` : 'resolved'}`,
-            ),
-            source: `Mitzo term rotation ${rotation.handoverId}`,
+            requestId: derivedUuid(seed),
+            source: 'Mitzo term rotation',
             entries: [{ key, data }],
           });
           return;
@@ -882,8 +1036,8 @@ export class SeatRotationService {
       log.error('Seat rotation Incident could not be recorded', {
         stage: 'seat_rotation_incident',
         code: 'seat_incident_write_failed',
-        seatId: rotation.seat,
-        rotationId: rotation.id,
+        seatId,
+        key,
         err: error,
       });
     }

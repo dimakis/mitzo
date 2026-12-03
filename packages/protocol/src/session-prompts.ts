@@ -11,6 +11,12 @@ export const SessionTimerCreateSchema = z.strictObject({
   intervalMinutes: interval,
   startImmediately: z.boolean().default(false),
   maxRuns: maxRuns.default(null),
+  seatCheckIn: z
+    .boolean()
+    .optional()
+    .describe(
+      'Chief of Staff seat check-in: when true, a scheduled run is skipped without a model turn while the seat ledgers and Needs you are unchanged. Leave unset for any other reminder.',
+    ),
 });
 export const SessionTimerChangeSchema = z.strictObject({
   requestId: z.uuid(),
@@ -36,6 +42,8 @@ export const SessionTimerSchema = z.strictObject({
   lastRunAt: z.number().nullable(),
   runCount: z.number().int().nonnegative(),
   lastError: z.string().nullable(),
+  /** Opted in as a seat check-in: unchanged runs cost no model turn. */
+  seatCheckIn: z.boolean().optional(),
 });
 export const SessionMessageSendSchema = z.strictObject({
   requestId: z.uuid(),

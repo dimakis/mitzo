@@ -1,38 +1,20 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { apiFetch } from '../lib/api-fetch';
-import { seatTermBannerModel, type SeatChatRead } from '../lib/seat-term-banner';
-import { useLiveRead } from '../hooks/useLiveRead';
+import { useEffect, useState } from 'react';
+import type { SeatSummary } from '@mitzo/protocol';
+import { seatMutation } from '../hooks/useCosSeat';
+import { seatTermBannerModel } from '../lib/seat-term-banner';
 import '../styles/cos-seat.css';
 
-async function readSeatChat(chatId: string, signal: AbortSignal): Promise<SeatChatRead> {
-  const response = await apiFetch(`/api/seats/by-chat/${encodeURIComponent(chatId)}`, { signal });
-  // No seat store on this server (older build): not a seat chat.
-  if (response.status === 404) return { role: null, rotation: null };
-  if (!response.ok) throw new Error(`Seat state unavailable (${response.status})`);
-  return (await response.json()) as SeatChatRead;
-}
-
 /**
- * Chief of Staff term state inside a chat: a read-only notice on former terms,
- * and on the current term the stuck-turn banner (automatic rotation time, Start
- * it now, Settle and continue disabled) or a failed rotation that is retrying.
+ * Term rotation state in the seat's term chat: the stuck-turn banner (when the
+ * automatic new term starts, Start it now, Settle and continue disabled), a
+ * failed rotation that is retrying, or a rotation in progress. It reads the
+ * rotation state the seat list already carries; it makes no request of its own.
  */
-export function SeatTermBanner({ chatId }: { chatId: string | null | undefined }) {
-  const load = useCallback(
-    (signal: AbortSignal) =>
-      chatId ? readSeatChat(chatId, signal) : Promise.resolve({ role: null, rotation: null }),
-    [chatId],
-  );
-  const read = useLiveRead(load, {
-    intervalMs: 15_000,
-    events: ['seats_changed'],
-    key: chatId ?? '',
-  });
+export function SeatTermBanner({ summary }: { summary: SeatSummary }) {
   const [now, setNow] = useState(() => Date.now());
   const [starting, setStarting] = useState(false);
-  const [startError, setStartError] = useState<string | null>(null);
-  const model = seatTermBannerModel(read.value, now);
+  const [error, setError] = useState('');
+  const model = seatTermBannerModel(summary, now);
   const ticking = model?.kind === 'stuck' || model?.kind === 'failed';
   useEffect(() => {
     if (!ticking) return;
@@ -40,73 +22,56 @@ export function SeatTermBanner({ chatId }: { chatId: string | null | undefined }
     return () => clearInterval(timer);
   }, [ticking]);
   if (!model) return null;
-  const seat = read.value?.role?.seat;
+  const seat = summary.seat;
   async function startNow() {
-    if (!seat) return;
     setStarting(true);
-    setStartError(null);
+    setError('');
     try {
-      const response = await apiFetch(`/api/seats/${encodeURIComponent(seat)}/rotate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { message?: string } | null;
-        throw new Error(body?.message ?? `The new term could not be started (${response.status}).`);
-      }
-      read.refresh();
-    } catch (error) {
-      setStartError(error instanceof Error ? error.message : 'The new term could not be started.');
+      await seatMutation(`/${encodeURIComponent(seat.id)}/rotate`, {});
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'The new term was not confirmed.');
     } finally {
       setStarting(false);
     }
   }
   return (
-    <section
-      className="seat-term-banner"
+    <div
+      className="seat-banner"
       data-tone={model.tone}
       role={model.tone === 'danger' ? 'alert' : 'status'}
-      aria-live="polite"
+      aria-label={`${seat.title} term rotation`}
     >
-      <div className="seat-term-banner-text">
-        <strong>{model.title}</strong>
-        <span>{model.detail}</span>
-        {startError && <span className="seat-term-banner-error">{startError}</span>}
-      </div>
-      {model.kind === 'former' && model.href && (
-        <Link className="seat-term-banner-action" to={model.href}>
-          Open current term
-        </Link>
+      <p>
+        <b>{model.title}</b> {model.detail}
+      </p>
+      {error && (
+        <p className="seat-error" role="alert">
+          {error}
+        </p>
       )}
       {(model.kind === 'stuck' || model.kind === 'failed') && (
-        <div className="seat-term-banner-actions">
+        <div className="seat-banner-actions">
           <button
             type="button"
-            className="seat-term-banner-action"
-            onClick={() => void startNow()}
+            className="seat-primary"
             disabled={starting}
+            onClick={() => void startNow()}
           >
             {starting ? 'Starting…' : model.action}
           </button>
           {model.kind === 'stuck' && (
             <button
               type="button"
-              className="seat-term-banner-action"
+              className="home-secondary"
               disabled
               title={model.settleDisabledReason}
-              aria-describedby={`seat-settle-${seat}`}
+              aria-description={model.settleDisabledReason}
             >
               Settle and continue
             </button>
           )}
-          {model.kind === 'stuck' && (
-            <span id={`seat-settle-${seat}`} className="sr-only">
-              {model.settleDisabledReason}
-            </span>
-          )}
         </div>
       )}
-    </section>
+    </div>
   );
 }

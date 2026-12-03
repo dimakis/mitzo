@@ -262,6 +262,7 @@ export class SessionPromptStore {
         lastRunAt: null,
         runCount: 0,
         lastError: null,
+        ...(input.seatCheckIn ? { seatCheckIn: true } : {}),
       };
       this.save({ timer, auth: { ...auth }, deliveryId: null });
       return timer;
@@ -846,13 +847,15 @@ export class SessionPromptStore {
       })
       .immediate();
   }
-  /** One queued agent message addressed to a former seat term follows the
-   * seat to its current term, under its original identity. */
+  /** A queued agent message (or a PR wake whose subscription moved) addressed
+   * to a former seat term follows the seat to its current term, under its
+   * original identity. */
   retargetDelivery(id: string, to: string): boolean {
     return this.db
       .transaction(() => {
         const delivery = this.delivery(id);
-        if (delivery.state !== 'pending' || delivery.kind !== 'agent') return false;
+        if (delivery.state !== 'pending' || !['agent', 'pr-monitor'].includes(delivery.kind))
+          return false;
         this.assertSessionOpen(to);
         delivery.recipientSessionId = to;
         this.saveDelivery(delivery);

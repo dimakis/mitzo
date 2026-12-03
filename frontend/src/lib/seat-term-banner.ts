@@ -1,13 +1,6 @@
-import type { SeatChatRole, SeatRotationStatus } from '@mitzo/protocol';
-
-/** GET /api/seats/by-chat/:chatId */
-export interface SeatChatRead {
-  role: SeatChatRole | null;
-  rotation: SeatRotationStatus | null;
-}
+import type { SeatSummary } from '@mitzo/protocol';
 
 export type SeatTermBannerModel =
-  | { kind: 'former'; tone: 'muted'; title: string; detail: string; href: string | null }
   | {
       kind: 'stuck';
       tone: 'danger';
@@ -31,42 +24,34 @@ function inMinutes(ms: number, now: number) {
 }
 
 /**
- * What a seat term chat shows above the conversation. Former terms are
- * read-only and link their successor. The current term shows a stuck turn
- * (with the automatic rotation time), a failed rotation that is retrying, or a
- * rotation in progress. Nothing otherwise.
+ * The term chat's rotation banner, from the rotation state the seat list
+ * already carries (no extra request): a stuck turn with the automatic rotation
+ * time, a failed rotation that is retrying, or a rotation in progress.
  */
 export function seatTermBannerModel(
-  read: SeatChatRead | null,
+  summary: Pick<SeatSummary, 'rotation'> | null | undefined,
   now = Date.now(),
 ): SeatTermBannerModel | null {
-  const role = read?.role;
-  if (!role) return null;
-  if (role.role === 'former_term')
-    return {
-      kind: 'former',
-      tone: 'muted',
-      title: `Term ${role.term} of ${role.title} ended · read-only`,
-      detail: role.currentChatId
-        ? `Messages to this chat go to Term ${role.currentTerm}.`
-        : 'No chat holds the seat right now.',
-      href: role.currentChatId ? `/chat/${encodeURIComponent(role.currentChatId)}` : null,
-    };
-  const status = read?.rotation;
+  const status = summary?.rotation;
   if (!status) return null;
   const rotation = status.rotation;
   const open = rotation && !['completed', 'superseded'].includes(rotation.state);
-  if (open && rotation.lastError)
+  const failed = open && rotation.lastError && rotation.lastError.code !== 'launch_in_flight';
+  if (failed)
     return {
       kind: 'failed',
       tone: 'warning',
       title: 'New term failed · retrying',
-      detail: `${rotation.lastError.message} Next attempt ${
+      detail: `${rotation.lastError!.message} Next attempt ${
         rotation.nextAttemptAt ? `at ${clock(rotation.nextAttemptAt)}` : 'now'
-      }. This chat stays the seat holder until a receipt exists (handover ${rotation.handoverId}).`,
+      }. ${
+        rotation.state === 'term_committed'
+          ? `Term ${rotation.fromTerm + 1} already holds the seat`
+          : 'This chat stays the seat holder until a receipt exists'
+      } (handover ${rotation.handoverId}).`,
       action: 'Retry now',
     };
-  if (status.stuckSince !== null && status.rotatesAt !== null)
+  if (status.stuckSince !== null && status.rotatesAt !== null && !open)
     return {
       kind: 'stuck',
       tone: 'danger',

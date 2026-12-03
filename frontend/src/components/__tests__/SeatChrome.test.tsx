@@ -1,0 +1,558 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import type { SeatDetail } from '@mitzo/protocol';
+import { SeatLedgers } from '../SeatLedgers';
+import { SeatChatRow } from '../SeatChatRow';
+import { SeatBindDialog, SeatInfoDialog } from '../SeatDialogs';
+import {
+  personalSeatFixture,
+  seatSummaryFixture,
+  workSeatFixture,
+} from '../../test-utils/cos-seat-fixtures';
+import type { Session } from '../../types/chat';
+
+const api = vi.hoisted(() => ({
+  routes: {} as Record<string, { status: number; body: unknown }>,
+  calls: [] as { url: string; method: string; body: unknown }[],
+}));
+vi.mock('../../lib/api-fetch', () => ({
+  AUTH_LOST_EVENT: 'mitzo:auth-lost',
+  AUTH_RESTORED_EVENT: 'mitzo:auth-restored',
+  apiFetch: async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
+    api.calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    const route = api.routes[`${method} ${url}`];
+    if (!route) throw new Error(`unexpected ${method} ${url}`);
+    return { ok: route.status < 300, status: route.status, json: async () => route.body };
+  },
+}));
+vi.mock('../../lib/event-bus-singleton', () => ({
+  eventBus: { on: () => () => {}, onConnectionChange: () => () => {} },
+}));
+const sessions = [
+  {
+    id: 'chat/16a7bade',
+    summary: 'Frank',
+    lastModified: 3,
+    contextUsage: {
+      used: 70_000,
+      limits: { contextWindow: 100_000, source: 'provider', stale: false },
+    },
+  },
+  { id: 'w1', summary: 'Symposium PRs', lastModified: 2 },
+  { id: 'next', summary: 'Next orchestrator', lastModified: 1 },
+] as Session[];
+vi.mock('../../hooks/useSessionList', () => ({ useSessionList: () => ({ sessions }) }));
+vi.mock('../../lib/browser-crypto', () => ({ createBrowserId: () => 'req-1' }));
+
+const at = Date.parse('2026-12-02T14:52:00Z');
+const seats = { seats: [seatSummaryFixture, workSeatFixture, personalSeatFixture] };
+const mergeQueue = {
+  ledger: 'merge_queue',
+  seat: 'mitzo',
+  revision: 41,
+  updatedBy: 'chat/16a7bade',
+  updatedAt: at,
+  entries: [
+    {
+      key: 'dimakis/mitzo#1442',
+      revision: 41,
+      updatedBy: 'chat/16a7bade',
+      updatedAt: at,
+      source: 'PR Watch',
+      label: 'work',
+      data: {
+        pr: { repo: 'dimakis/mitzo', number: 1442 },
+        title: 'Symposium transcript origin',
+        order: 1,
+        head: '891dcd1fabc',
+        ci: 'green',
+        centaurOnHead: 'pending',
+        gate: 'waiting',
+      },
+    },
+  ],
+};
+const workers = {
+  ledger: 'workers',
+  seat: 'mitzo',
+  revision: 7,
+  updatedBy: 'operator',
+  updatedAt: at,
+  entries: [
+    {
+      key: 'w1',
+      revision: 7,
+      updatedBy: 'operator',
+      updatedAt: at,
+      source: 'Registered by the operator in Mitzo',
+      label: 'work',
+      data: { chatId: 'w1', role: 'PR worker', owns: ['#1442'], state: 'busy' },
+    },
+  ],
+};
+const needsYou = {
+  ledger: 'needs_you',
+  seat: 'mitzo',
+  scope: 'all',
+  generatedAt: at,
+  count: 1,
+  items: [
+    {
+      id: 'permission:p1',
+      kind: 'approval',
+      title: 'Approve Bash: npm test',
+      detail: 'npm test',
+      relation: 'worker',
+      chat: { id: 'w1', title: 'Symposium PRs', href: '/chat/w1' },
+      createdAt: at - 60_000,
+      ageMs: 60_000,
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      inboxHref: null,
+    },
+  ],
+};
+const detail: SeatDetail = {
+  ...seatSummaryFixture,
+  terms: [
+    {
+      term: 2,
+      chatId: 'old-term',
+      startedAt: at - 86_400_000,
+      endedAt: at - 3_600_000,
+      reason: 'Bound by the operator in Mitzo',
+      ledgerRevisions: { merge_queue: 40, workers: 7, decisions: 1, incidents: 2 },
+      snapshot: {
+        artifactId: 'abcdef0123456789abcdef0123456789',
+        revision: 2,
+        sha256: 'f'.repeat(64),
+        itemId: '9023449ff7a06d01',
+        savedAt: at - 3_600_000,
+      },
+    },
+    { ...seatSummaryFixture.seat.currentTerm!, term: 3, startedAt: at - 3_600_000 },
+  ],
+  predecessors: [
+    { chatId: '380edb39', name: 'Marge', note: 'Manual pre-seat term · no receipt', recordedAt: 1 },
+    { chatId: '4db5a298', name: 'Ronald', note: 'Lost to a stuck turn', recordedAt: 2 },
+  ],
+  readableLabels: ['work', 'personal'],
+};
+
+function route(method: string, url: string, body: unknown, status = 200) {
+  api.routes[`${method} ${url}`] = { status, body };
+}
+async function settle() {
+  await act(async () => {});
+  await act(async () => {});
+}
+
+beforeEach(() => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.setAttribute('open', '');
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.removeAttribute('open');
+  };
+  api.routes = {};
+  api.calls = [];
+  route('GET', '/api/seats', seats);
+  route('GET', '/api/seats/mitzo', detail);
+  route('GET', '/api/seats/mitzo/ledgers/merge_queue', mergeQueue);
+  route('GET', '/api/seats/mitzo/ledgers/workers', workers);
+  route('GET', '/api/seats/mitzo/ledgers/needs_you', needsYou);
+  route('GET', '/api/session-timers', [
+    {
+      id: 't1',
+      sessionId: 'chat/16a7bade',
+      prompt: 'Check in',
+      intervalMinutes: 30,
+      maxRuns: null,
+      revision: 1,
+      status: 'active',
+      createdBy: 'user',
+      sourceSessionId: null,
+      createdAt: 1,
+      updatedAt: 1,
+      nextRunAt: at + 30 * 60_000,
+      lastRunAt: null,
+      runCount: 0,
+      lastError: null,
+    },
+  ]);
+});
+afterEach(cleanup);
+
+describe('SeatLedgers', () => {
+  function Harness() {
+    const [ledger, setLedger] = useStateLedger();
+    return (
+      <SeatLedgers
+        summary={seatSummaryFixture}
+        ledger={ledger.ledger}
+        mode={ledger.mode}
+        onLedger={(value) => setLedger({ ...ledger, ledger: value })}
+        onMode={(value) => setLedger({ ...ledger, mode: value })}
+      />
+    );
+  }
+  it('switches ledgers and views, with provenance and the agents’ structured record', async () => {
+    render(
+      <MemoryRouter>
+        <Harness />
+      </MemoryRouter>,
+    );
+    await settle();
+    const ledgers = screen.getByRole('group', { name: 'Ledgers' });
+    expect(
+      within(ledgers)
+        .getAllByRole('button')
+        .map((button) => button.getAttribute('aria-label')),
+    ).toEqual(['Needs you, 1', 'Merge queue, 3', 'Workers, 5', 'Decisions', 'Incidents, 1']);
+    expect(
+      screen.getByRole('button', { name: 'Merge queue, 3' }).getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(screen.getByText('1. #1442 Symposium transcript origin')).toBeTruthy();
+    expect(screen.getByText('waiting')).toBeTruthy();
+    expect(
+      screen.getByText(/Revision 41 · last written by Frank · .* · every write is kept/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Workers, 5' }));
+    await settle();
+    expect(screen.getByRole('link', { name: /Symposium PRs/ }).getAttribute('href')).toBe(
+      '/chat/w1',
+    );
+    expect(screen.getByText(/last written by you \(Mitzo\)/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Agents' }));
+    const record = JSON.parse(screen.getByLabelText('Structured ledger record').textContent!);
+    expect(record).toMatchObject({ ledger: 'workers', seat: 'mitzo', term: 3, revision: 7 });
+    expect(record.entries[0].data.chatId).toBe('w1');
+
+    fireEvent.click(screen.getByRole('button', { name: 'You' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Needs you, 1' }));
+    await settle();
+    expect(screen.getByText('Approve Bash: npm test')).toBeTruthy();
+    expect(screen.getByText(/View of Inbox across every chat · live/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Open Inbox/ }).getAttribute('href')).toBe('/inbox');
+  });
+
+  it('reports an unreadable ledger instead of an empty one', async () => {
+    route('GET', '/api/seats/mitzo/ledgers/merge_queue', { error: 'boom' }, 503);
+    render(
+      <MemoryRouter>
+        <Harness />
+      </MemoryRouter>,
+    );
+    await settle();
+    expect(screen.getByRole('alert').textContent).toMatch(/Merge queue couldn’t be read/);
+    expect(screen.queryByText('Nothing in Merge queue yet.')).toBeNull();
+  });
+});
+
+describe('SeatChatRow', () => {
+  it('shows Ledgers, Term N with the 75% meter and the next check-in for the term chat', async () => {
+    const onOpenLedgers = vi.fn();
+    render(
+      <SeatChatRow chatId="chat/16a7bade" summaries={seats.seats} onOpenLedgers={onOpenLedgers} />,
+    );
+    await settle();
+    const row = screen.getByRole('group', { name: 'Mitzo seat' });
+    fireEvent.click(within(row).getByRole('button', { name: /Ledgers/ }));
+    expect(onOpenLedgers).toHaveBeenCalled();
+    expect(within(row).getByText('1 needs you')).toBeTruthy();
+    const term = within(row).getByRole('button', {
+      name: 'Mitzo seat info: term 3, 70% context, new term at 75%',
+    });
+    expect(term.hasAttribute('data-warn')).toBe(true);
+    const tick = term.querySelector('.seat-meter b') as HTMLElement;
+    expect(tick.style.getPropertyValue('--seat-meter-tick')).toBe('75%');
+    expect(within(row).getByRole('button', { name: /next check-in/ }).textContent).toMatch(
+      /^Check-in /,
+    );
+  });
+
+  it('renders nothing for an ordinary chat and makes no request for it', async () => {
+    const view = render(
+      <SeatChatRow chatId="plain" summaries={seats.seats} onOpenLedgers={() => {}} />,
+    );
+    await settle();
+    expect(view.container.textContent).toBe('');
+    expect(api.calls).toEqual([]);
+  });
+
+  it('shows former-term and worker chips from the seat list', async () => {
+    const withMembers = {
+      ...seatSummaryFixture,
+      workerChatIds: ['w1'],
+      formerTerms: [{ chatId: 'old-term', term: 2 }],
+    };
+    render(
+      <MemoryRouter>
+        <SeatChatRow chatId="old-term" summaries={[withMembers]} onOpenLedgers={() => {}} />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.getByRole('button', { name: /Mitzo · Term 2 ended · read-only history/ }),
+    ).toBeTruthy();
+    // A former term links the chat that holds the seat now.
+    expect(screen.getByRole('link', { name: 'Open Term 3' }).getAttribute('href')).toBe(
+      '/chat/chat%2F16a7bade',
+    );
+    cleanup();
+    render(<SeatChatRow chatId="w1" summaries={[withMembers]} onOpenLedgers={() => {}} />);
+    expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
+    cleanup();
+    // An ended term re-registered as a worker can write ledgers: show worker, as the server does.
+    const both = { ...withMembers, workerChatIds: ['old-term'] };
+    render(<SeatChatRow chatId="old-term" summaries={[both]} onOpenLedgers={() => {}} />);
+    expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
+    expect(screen.queryByText(/read-only history/)).toBeNull();
+  });
+
+  it('shows a stuck seat turn with its rotation time, Start it now and a disabled Settle', async () => {
+    const stuckSince = Date.now() - 2 * 60_000;
+    const stuck = {
+      ...seatSummaryFixture,
+      rotation: {
+        seat: 'mitzo',
+        term: 3,
+        termChatId: 'chat/16a7bade',
+        context: 0.7,
+        stuckSince,
+        rotatesAt: stuckSince + 5 * 60_000,
+        waiting: null,
+        rotation: null,
+        settleAvailable: false as const,
+      },
+    };
+    route('POST', '/api/seats/mitzo/rotate', { id: 'r1' }, 202);
+    render(<SeatChatRow chatId="chat/16a7bade" summaries={[stuck]} onOpenLedgers={() => {}} />);
+    await settle();
+    const banner = screen.getByRole('alert', { name: 'Mitzo term rotation' });
+    expect(banner.textContent).toMatch(/This seat turn is stuck/);
+    expect(banner.textContent).toMatch(/Term 4 starts automatically at .* \(in 3 min\)/);
+    const settleButton = within(banner).getByRole('button', { name: 'Settle and continue' });
+    expect((settleButton as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(within(banner).getByRole('button', { name: 'Start it now' }));
+    });
+    expect(api.calls.at(-1)).toMatchObject({ method: 'POST', url: '/api/seats/mitzo/rotate' });
+  });
+
+  it('asks the operator about a pending binding request', async () => {
+    const requesting = {
+      ...seatSummaryFixture,
+      bindingRequests: [
+        {
+          id: '11111111-1111-4111-8111-111111111111',
+          seat: 'mitzo',
+          chatId: 'fcc83bb0',
+          role: 'term' as const,
+          workerRole: null,
+          reason: 'PR-train orchestrator',
+          predecessors: [{ chatId: '380edb39', name: 'Marge' }],
+          requestedAt: 1,
+          status: 'pending' as const,
+          decidedAt: null,
+          result: null,
+        },
+      ],
+    };
+    route('POST', '/api/seats/bindings/11111111-1111-4111-8111-111111111111/decision', {}, 409);
+    api.routes['POST /api/seats/bindings/11111111-1111-4111-8111-111111111111/decision'].body = {
+      code: 'seat_snapshot_target_missing',
+    };
+    render(<SeatChatRow chatId="fcc83bb0" summaries={[requesting]} onOpenLedgers={() => {}} />);
+    await settle();
+    const banner = screen.getByRole('region', { name: 'Mitzo seat request' });
+    expect(banner.textContent).toMatch(/This chat asks to become the Mitzo term/);
+    expect(banner.textContent).toMatch(/Term 4 starts here/);
+    expect(banner.textContent).toMatch(/Records Marge as manual pre-seat terms/);
+    await act(async () => {
+      fireEvent.click(
+        within(banner).getByRole('button', { name: 'Make this chat the Mitzo term' }),
+      );
+    });
+    expect(api.calls.at(-1)).toMatchObject({ method: 'POST', body: { decision: 'approve' } });
+    expect(within(banner).getByRole('alert').textContent).toMatch(/Telos item for handover/);
+  });
+});
+
+describe('Seat info', () => {
+  it('names the requesting chat when a binding request is reviewed from Seat info', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...detail,
+      bindingRequests: [
+        {
+          id: '22222222-2222-4222-8222-222222222222',
+          seat: 'mitzo',
+          chatId: 'next',
+          role: 'term',
+          workerRole: null,
+          reason: 'PR-train orchestrator',
+          predecessors: [],
+          requestedAt: 1,
+          status: 'pending',
+          decidedAt: null,
+          result: null,
+        },
+      ],
+    });
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const banner = screen.getByRole('region', {
+      name: 'Mitzo seat request from Next orchestrator',
+    });
+    expect(banner.textContent).toMatch(/^Next orchestrator \(next\) asks to become the Mitzo term/);
+    expect(banner.textContent).not.toMatch(/This chat/);
+    expect(
+      within(banner).getByRole('link', { name: 'Open Next orchestrator' }).getAttribute('href'),
+    ).toBe('/chat/next');
+    expect(
+      within(banner).getByRole('button', { name: 'Make Next orchestrator the Mitzo term' }),
+    ).toBeTruthy();
+  });
+
+  it('shows term history with receipts, predecessors, workers, check-ins and guardrails', async () => {
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    expect(within(dialog).getByText(/70% · new term at 75%/)).toBeTruthy();
+    expect(within(dialog).getByText(/every 30 min \(term chat timer\)/)).toBeTruthy();
+    expect(within(dialog).getByText('Merges only through the exact-head gate')).toBeTruthy();
+    const terms = within(dialog).getByRole('list', { name: 'Terms' });
+    const items = within(terms).getAllByRole('listitem');
+    expect(items.map((item) => item.textContent?.split(' · ')[0])).toEqual([
+      'Term 3',
+      'Term 2',
+      'Before the seat',
+      'Before the seat',
+    ]);
+    expect(items[1].textContent).toMatch(/receipt: snapshot abcdef01 r2/);
+    expect(items[2].textContent).toMatch(/Marge.*380edb39.*no receipt/);
+    expect(
+      within(dialog).getByRole('button', { name: 'Remove worker Symposium PRs' }),
+    ).toBeTruthy();
+  });
+
+  it('binds a chosen chat as the next term only after confirmation, with a stable request id', async () => {
+    route('POST', '/api/seats/mitzo/terms', { term: { term: 4 } }, 201);
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    const select = within(dialog).getByLabelText('Chat');
+    // The current holder is not offered.
+    expect(within(select).queryByText(/Frank/)).toBeNull();
+    fireEvent.change(select, { target: { value: 'next' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    expect(api.calls.some((call) => call.method === 'POST')).toBe(false);
+    const confirm = within(dialog).getByRole('group', { name: 'Confirm term change' });
+    expect(confirm.textContent).toMatch(/Next orchestrator becomes Term 4/);
+    await act(async () => {
+      fireEvent.click(within(confirm).getByRole('button', { name: 'Make it the Mitzo term' }));
+    });
+    expect(api.calls.at(-1)).toEqual({
+      url: '/api/seats/mitzo/terms',
+      method: 'POST',
+      body: {
+        chatId: 'next',
+        reason: 'Bound by the operator in Mitzo',
+        expectedTerm: 3,
+        requestId: 'req-1',
+      },
+    });
+    expect(within(dialog).getByRole('status').textContent).toBe('Term 4 started.');
+  });
+});
+
+describe('Chat ⋯ menu: Seat', () => {
+  it('makes this chat a seat term or worker after a confirmation step', async () => {
+    route('POST', '/api/seats/work-cos/terms', { term: { term: 1 } }, 201);
+    route(
+      'POST',
+      '/api/seats/personal-cos/workers',
+      {
+        code: 'seat_label_conflict',
+        message: 'A chat that has seen work data cannot join a personal seat',
+      },
+      409,
+    );
+    render(<SeatBindDialog chatId="next" chatTitle="Next orchestrator" onClose={() => {}} />);
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Seat for Next orchestrator' });
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Make this chat the Work CoS term' }),
+    );
+    expect(within(dialog).getByText(/This chat becomes Term 1/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Make this chat the Work CoS term' }),
+      );
+    });
+    expect(api.calls.at(-1)).toMatchObject({
+      url: '/api/seats/work-cos/terms',
+      body: { chatId: 'next', expectedTerm: 0 },
+    });
+    expect(within(dialog).getByRole('status').textContent).toBe(
+      'This chat is now Work CoS Term 1.',
+    );
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Register as Personal CoS worker' }),
+    );
+    await act(async () => {
+      fireEvent.click(
+        within(dialog).getByRole('button', { name: 'Register as Personal CoS worker' }),
+      );
+    });
+    expect(within(dialog).getByRole('alert').textContent).toBe(
+      'A chat that has seen work data cannot join a personal seat.',
+    );
+    // The other direction names the work seat, not a personal one.
+    route(
+      'POST',
+      '/api/seats/mitzo/workers',
+      {
+        code: 'seat_label_conflict',
+        message: 'A chat that has been part of a personal seat cannot join a work seat',
+      },
+      409,
+    );
+    // The dialog header and the confirm step both offer Back; either returns to the list.
+    fireEvent.click(within(dialog).getAllByRole('button', { name: 'Back' })[0]);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Register as Mitzo worker' }));
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Register as Mitzo worker' }));
+    });
+    expect(within(dialog).getByRole('alert').textContent).toBe(
+      'A chat that has been part of a personal seat cannot join a work seat.',
+    );
+  });
+});
+
+import { useState } from 'react';
+import type { SeatLedgerName } from '@mitzo/protocol';
+import type { SeatLedgerViewMode } from '../SeatLedgers';
+function useStateLedger() {
+  return useState<{ ledger: SeatLedgerName; mode: SeatLedgerViewMode }>({
+    ledger: 'merge_queue',
+    mode: 'you',
+  });
+}

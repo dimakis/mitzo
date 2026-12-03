@@ -1815,6 +1815,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../__tests__/sdk-turn-query.test.ts',
   '../__tests__/sdk-user-steering.test.ts',
   '../__tests__/seat-needs-you.test.ts',
+  '../__tests__/seat-rotation-launcher.test.ts',
   '../__tests__/seat-rotation.test.ts',
   '../__tests__/seat-routes.test.ts',
   '../__tests__/seat-snapshot.test.ts',

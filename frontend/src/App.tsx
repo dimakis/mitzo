@@ -30,6 +30,7 @@ import {
   TaskBoard,
 } from './route-pages';
 import { NotificationProvider } from './components/NotificationProvider';
+import { SeatDialogHost } from './components/SeatDialogs';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { AttentionFeed } from './components/AttentionFeed';
@@ -425,6 +426,7 @@ export function App() {
                 />
               </SuspenseRoutes>
             </MobileShell>
+            <SeatDialogHost />
           </NotificationProvider>
         </BrowserRouter>
       </div>

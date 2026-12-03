@@ -1,53 +1,69 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { SeatSummary } from '@mitzo/protocol';
+import type { SeatSummary, SessionTimer } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
 import { NeedsYouList } from './NeedsYouList';
-import { useCosSeat, useInboxNeeds, useSeatNeedsYou } from '../hooks/useCosSeat';
+import { SeatMeter } from './SeatMeter';
+import {
+  nextCheckIn,
+  useCosSeats,
+  useInboxNeeds,
+  useSeatNeedsYou,
+  useSessionTimerList,
+} from '../hooks/useCosSeat';
 import {
   COS_LEDGER_NAMES,
   COS_UNAVAILABLE_COPY,
   cosLedgerPath,
   cosSeatChatPath,
+  formatClock,
   type CosSeatRead,
 } from '../lib/cos-seat';
+import { openSeatInfo } from '../lib/seat-dialogs';
 import { readContextUsage } from '../lib/context-usage';
 import { formatAge } from '../lib/needs-you';
 import { recordTitle } from '../lib/record-title';
+import { seatTermBannerModel } from '../lib/seat-term-banner';
 import type { Session } from '../types/chat';
 import '../styles/cos-seat.css';
 
 type Tone = 'success' | 'info' | 'warning' | 'muted';
 
 /**
- * The seat's state as far as Mitzo knows it: the store's current term and
- * that chat's activity. Stuck-turn detection belongs to term rotation and is
- * not inferred here.
+ * A seat's state as far as Mitzo knows it: the store's current term and that
+ * chat's activity, plus term rotation's view (stuck turn, failed rotation).
  */
 function seatStatus(
-  read: CosSeatRead | null,
-  loading: boolean,
+  summary: SeatSummary,
   termChat: Session | undefined,
 ): { label: string; tone: Tone } {
-  if (read?.status === 'ready') {
-    if (!read.summary.seat.currentTerm) return { label: 'No term', tone: 'warning' };
-    return termChat?.isActive
-      ? { label: 'Working', tone: 'info' }
-      : { label: 'Ready', tone: 'success' };
-  }
-  if (read?.status === 'not_set_up') return { label: 'Not set up', tone: 'muted' };
-  if (!read && loading) return { label: 'Checking', tone: 'muted' };
-  return { label: 'Unavailable', tone: 'warning' };
+  if (summary.bindingRequests?.length) return { label: 'Request waiting', tone: 'warning' };
+  if (!summary.seat.currentTerm) return { label: 'No term', tone: 'warning' };
+  const rotation = seatTermBannerModel(summary);
+  if (rotation?.kind === 'failed') return { label: 'New term failed · retrying', tone: 'warning' };
+  if (rotation?.kind === 'stuck') return { label: 'Stuck', tone: 'warning' };
+  if (rotation?.kind === 'rotating') return { label: 'Starting new term', tone: 'info' };
+  return termChat?.isActive
+    ? { label: 'Working', tone: 'info' }
+    : { label: 'Ready', tone: 'success' };
 }
 
-function seatMeta(summary: SeatSummary, termChat: Session | undefined): string {
+function seatMeta(
+  summary: SeatSummary,
+  termChat: Session | undefined,
+  checkIn: SessionTimer | null,
+): string {
   const term = summary.seat.currentTerm;
-  if (!term) return 'No chat holds the seat yet.';
+  if (!term)
+    return summary.bindingRequests?.length
+      ? 'A chat asks to hold this seat. Review it in Seat info.'
+      : 'No chat holds the seat yet.';
   const percentage = readContextUsage(termChat?.contextUsage)?.percentage;
   return [
     `Term ${term.term}`,
     recordTitle(termChat?.summary || '') || 'Untitled chat',
     percentage == null ? 'context not reported' : `context ${percentage}%`,
+    ...(checkIn?.nextRunAt ? [`check-in ${formatClock(checkIn.nextRunAt)}`] : []),
   ].join(' · ');
 }
 
@@ -105,13 +121,153 @@ function Count({
   );
 }
 
-/** Today's Chief of Staff seat card (CoS seat mockup v002, location A). */
-export function CosSeatCard({ sessions }: { sessions: readonly Session[] }) {
-  const seat = useCosSeat();
-  const read = seat.value;
-  const summary = read?.status === 'ready' ? read.summary : null;
-  const seatView = useSeatNeedsYou(summary?.seat.id ?? null);
+/** One compact seat card on Today (CoS seat mockup v002, location A; three seats). */
+export function CosSeatCard({
+  summary,
+  termChat,
+  checkIn,
+  onShowNeeds,
+}: {
+  summary: SeatSummary;
+  termChat: Session | undefined;
+  checkIn: SessionTimer | null;
+  onShowNeeds: () => void;
+}) {
+  const status = seatStatus(summary, termChat);
+  const titleId = `cos-seat-title-${summary.seat.id}`;
+  const chat = cosSeatChatPath(summary);
+  const usage = readContextUsage(termChat?.contextUsage)?.percentage ?? null;
+  return (
+    <section className="cos-seat-card" aria-labelledby={titleId} data-tone={status.tone}>
+      <div className="cos-seat-head">
+        <span className="cos-seat-icon" aria-hidden="true">
+          <UiIcon name="seat" />
+        </span>
+        <h2 id={titleId}>{summary.seat.title}</h2>
+        <span className="cos-seat-state" data-tone={status.tone}>
+          {status.label}
+        </span>
+        <button
+          type="button"
+          className="cos-seat-info"
+          aria-label={`${summary.seat.title} seat info`}
+          onClick={() => openSeatInfo(summary.seat.id)}
+        >
+          <UiIcon name="info" size={20} />
+        </button>
+      </div>
+      <p className="cos-seat-meta">{seatMeta(summary, termChat, checkIn)}</p>
+      {summary.seat.currentTerm && <SeatMeter percentage={usage} />}
+      <div className="cos-seat-counts" role="group" aria-label={`${summary.seat.title} ledgers`}>
+        <Count
+          value={summary.counts.needsYou}
+          label={COS_LEDGER_NAMES.needs_you}
+          to={cosLedgerPath(summary, 'needs_you')}
+          onSelect={onShowNeeds}
+        />
+        <Count
+          value={summary.counts.mergeQueue}
+          label={COS_LEDGER_NAMES.merge_queue}
+          to={cosLedgerPath(summary, 'merge_queue')}
+        />
+        <Count
+          value={summary.counts.openIncidents}
+          label={COS_LEDGER_NAMES.incidents}
+          to={cosLedgerPath(summary, 'incidents')}
+        />
+      </div>
+      <div className="cos-seat-actions">
+        {chat ? (
+          <>
+            <Link className="cos-seat-primary" to={chat} aria-label={`Open ${summary.seat.title}`}>
+              Open seat
+            </Link>
+            <Link
+              className="home-secondary"
+              to={cosLedgerPath(summary)!}
+              aria-label={`${summary.seat.title} ledgers`}
+            >
+              Ledgers
+            </Link>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="home-secondary"
+            onClick={() => openSeatInfo(summary.seat.id)}
+          >
+            {summary.bindingRequests?.length ? 'Review request' : 'Choose a chat'}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** A status card while the store is unavailable, loading or empty. */
+function SeatsStatus({
+  read,
+  loading,
+  error,
+  stale,
+  onRetry,
+}: {
+  read: CosSeatRead | null;
+  loading: boolean;
+  error: string | null;
+  stale: boolean;
+  onRetry: () => void;
+}) {
+  let label = 'Unavailable';
+  let tone: Tone = 'warning';
+  let detail = error || COS_UNAVAILABLE_COPY.store_error;
+  if (read?.status === 'not_set_up') {
+    label = 'Not set up';
+    tone = 'muted';
+    detail = 'No seats have been set up yet.';
+  } else if (read?.status === 'unavailable') detail = COS_UNAVAILABLE_COPY[read.reason];
+  else if (!read && loading) {
+    label = 'Checking';
+    tone = 'muted';
+    detail = 'Reading the seat store…';
+  }
+  const failed = label === 'Unavailable';
+  return (
+    <section className="cos-seat-card" aria-labelledby="cos-seats-status" data-tone={tone}>
+      <div className="cos-seat-head">
+        <span className="cos-seat-icon" aria-hidden="true">
+          <UiIcon name="seat" />
+        </span>
+        <h2 id="cos-seats-status">Seats</h2>
+        <span className="cos-seat-state" data-tone={tone}>
+          {label}
+        </span>
+      </div>
+      <p className="cos-seat-meta">{detail}</p>
+      {(failed || stale) && (
+        <div className="workspace-load-error cos-seat-failure" role="alert">
+          <span>
+            Seat details and ledgers are unavailable. Requests below still come from your chats.
+          </span>
+          <button type="button" onClick={onRetry}>
+            Try again
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** Today: the three permanent seats, then every pending request across chats. */
+export function CosSeatsSection({ sessions }: { sessions: readonly Session[] }) {
+  const seats = useCosSeats();
+  const read = seats.value;
+  const summaries = read?.status === 'ready' ? read.summaries : null;
+  // Needs you across every chat comes from a work seat (a personal seat sees only its own).
+  const allScopeSeat = summaries?.find((summary) => summary.seat.seatClass !== 'personal') ?? null;
+  const seatView = useSeatNeedsYou(allScopeSeat?.seat.id ?? null);
   const inbox = useInboxNeeds();
+  const timers = useSessionTimerList();
   const [now, setNow] = useState(() => Date.now());
   const needsHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -123,77 +279,53 @@ export function CosSeatCard({ sessions }: { sessions: readonly Session[] }) {
       new Map(sessions.map((session) => [session.id, recordTitle(session.summary || '')] as const)),
     [sessions],
   );
-  const termChatId = summary?.seat.currentTerm?.chatId;
-  const termChat = termChatId ? sessions.find((session) => session.id === termChatId) : undefined;
-  const status = seatStatus(read, seat.loading, termChat);
-  const needsCount = seatView.value?.count ?? inbox.value?.total ?? null;
-
-  let detail: string;
-  if (summary) detail = seatMeta(summary, termChat);
-  else if (read?.status === 'not_set_up') detail = 'No Chief of Staff seat has been set up yet.';
-  else if (read?.status === 'unavailable') detail = COS_UNAVAILABLE_COPY[read.reason];
-  else if (seat.loading) detail = 'Reading the seat store…';
-  else detail = seat.error || COS_UNAVAILABLE_COPY.store_error;
-  const failed = read?.status === 'unavailable' || (!read && !seat.loading && !!seat.error);
-
   return (
-    <section className="cos-seat-card" aria-labelledby="cos-seat-title" data-tone={status.tone}>
-      <div className="cos-seat-head">
-        <span className="cos-seat-icon" aria-hidden="true">
-          <UiIcon name="seat" />
-        </span>
-        <h2 id="cos-seat-title">Chief of Staff</h2>
-        <span className="cos-seat-state" data-tone={status.tone}>
-          {status.label}
-        </span>
-      </div>
-      <p className="cos-seat-meta">{detail}</p>
-      {(failed || (summary && seat.error)) && (
-        <div className="workspace-load-error cos-seat-failure" role="alert">
-          <span>
-            {summary
-              ? `Couldn’t refresh the seat. Last updated ${formatAge(seat.fetchedAt ?? now, now)}.`
-              : 'Seat details and ledgers are unavailable. Requests below still come from your chats.'}
-          </span>
-          <button type="button" onClick={seat.refresh}>
-            Try again
-          </button>
-        </div>
+    <div className="cos-seats">
+      {summaries ? (
+        <>
+          {seats.error && (
+            <div className="workspace-load-error cos-seat-failure" role="alert">
+              <span>
+                Couldn’t refresh the seats. Last updated {formatAge(seats.fetchedAt ?? now, now)}.
+              </span>
+              <button type="button" onClick={seats.refresh}>
+                Try again
+              </button>
+            </div>
+          )}
+          <div className="cos-seat-grid">
+            {summaries.map((summary) => {
+              const termId = summary.seat.currentTerm?.chatId;
+              return (
+                <CosSeatCard
+                  key={summary.seat.id}
+                  summary={summary}
+                  termChat={termId ? sessions.find((session) => session.id === termId) : undefined}
+                  checkIn={nextCheckIn(timers.value, termId)}
+                  onShowNeeds={() => needsHeading.current?.focus()}
+                />
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <SeatsStatus
+          read={read}
+          loading={seats.loading}
+          error={seats.error}
+          stale={!!seats.error && !!read}
+          onRetry={seats.refresh}
+        />
       )}
-      <div className="cos-seat-counts" role="group" aria-label="Seat ledgers">
-        <Count
-          value={needsCount}
-          label={COS_LEDGER_NAMES.needs_you}
-          onSelect={() => needsHeading.current?.focus()}
-        />
-        <Count
-          value={summary ? summary.counts.mergeQueue : null}
-          label={COS_LEDGER_NAMES.merge_queue}
-          to={summary && cosLedgerPath(summary, 'merge_queue')}
-        />
-        <Count
-          value={summary ? summary.counts.openIncidents : null}
-          label={COS_LEDGER_NAMES.incidents}
-          to={summary && cosLedgerPath(summary, 'incidents')}
+      <div className="cos-seat-needs">
+        <NeedsYouList
+          ref={needsHeading}
+          seatView={seatView}
+          inbox={inbox}
+          chatTitles={chatTitles}
+          now={now}
         />
       </div>
-      {summary && cosSeatChatPath(summary) && (
-        <div className="cos-seat-actions">
-          <Link className="cos-seat-primary" to={cosSeatChatPath(summary)!}>
-            Open seat
-          </Link>
-          <Link className="home-secondary" to={cosLedgerPath(summary)!}>
-            Ledgers
-          </Link>
-        </div>
-      )}
-      <NeedsYouList
-        ref={needsHeading}
-        seatView={seatView}
-        inbox={inbox}
-        chatTitles={chatTitles}
-        now={now}
-      />
-    </section>
+    </div>
   );
 }

@@ -88,6 +88,8 @@ export function sessionPromptReceipt(delivery: SessionPromptDelivery) {
 export interface SessionPromptSeatHooks {
   route(address: string): { chatId: string; forwardedFrom: string; seat: string } | null;
   checkIn(delivery: SessionPromptDelivery): 'deliver' | 'skip';
+  /** The PR subscription now lives in this chat (moved with the seat). */
+  prFollows?(subscriptionId: string, chatId: string): boolean;
 }
 
 /** One durable scheduler, shared by human and agent entry points. Timers never
@@ -118,10 +120,35 @@ export class SessionPromptService {
   setSeatHooks(hooks: SessionPromptSeatHooks | undefined) {
     this.seatHooks = hooks;
   }
-  /** Seat addresses and former terms resolve to the current term. A routing
-   * failure (no term holds the seat) is reported, never delivered elsewhere. */
+  private seatRouteWarned = false;
+  /**
+   * Resolve a seat address or former term. Only a positive identification
+   * changes delivery: an unreadable seat store delivers unchanged (logged once
+   * until it recovers). A seat that no chat holds is refused.
+   */
+  private seatRoute(address: string): ReturnType<SessionPromptSeatHooks['route']> {
+    if (!this.seatHooks) return null;
+    try {
+      const routed = this.seatHooks.route(address);
+      this.seatRouteWarned = false;
+      return routed;
+    } catch (error) {
+      if ((error as { code?: string }).code === 'seat_term_missing')
+        throw new SessionPromptError('No chat holds this seat yet.', 422);
+      if (!this.seatRouteWarned)
+        log.warn('Seat routing unavailable; delivering unchanged', {
+          stage: 'route',
+          code: 'seat_route_unavailable',
+          sessionId: address,
+          cause: diagnosticCause(error),
+        });
+      this.seatRouteWarned = true;
+      return null;
+    }
+  }
+  /** Seat addresses and former terms resolve to the current term. */
   private route<T extends { sessionId: string }>(input: T) {
-    const routed = this.seatHooks?.route(input.sessionId) ?? null;
+    const routed = this.seatRoute(input.sessionId);
     if (!routed) return { input, forwardedFrom: null as string | null };
     log.info('Session prompt routed to the current seat term', {
       stage: 'route',
@@ -133,43 +160,43 @@ export class SessionPromptService {
     return { input: { ...input, sessionId: routed.chatId }, forwardedFrom: routed.forwardedFrom };
   }
   /**
-   * A queued prompt still addressed to a former seat term never runs there: an
-   * agent message follows the seat to its current term (same identity); a
-   * check-in or PR wake waits until the rotation moves it with its timer or
-   * subscription.
+   * A queued prompt still addressed to a former seat term never runs there. An
+   * agent message, or a PR wake whose subscription already moved, follows the
+   * seat to its current term under its original identity. Otherwise the route
+   * is returned: the prompt waits for the rotation to move it (a check-in
+   * timer, or a PR wake whose subscription has not moved yet).
    */
-  private heldForSeat(delivery: SessionPromptDelivery): boolean {
-    if (!this.seatHooks) return false;
+  private forwardForSeat(delivery: SessionPromptDelivery) {
     let routed: ReturnType<SessionPromptSeatHooks['route']>;
     try {
-      routed = this.seatHooks.route(delivery.recipientSessionId);
-    } catch (error) {
-      log.warn('Seat routing unavailable; holding the prompt', {
-        stage: 'route',
-        code: 'seat_route_unavailable',
-        ...deliveryFields(delivery),
-        cause: diagnosticCause(error),
-      });
-      this.noteDeferral(delivery, 'seat_rotation');
-      return true;
+      routed = this.seatRoute(delivery.recipientSessionId);
+    } catch {
+      routed = null; // A former term always has a successor; nothing to hold.
     }
-    if (!routed) return false;
-    if (delivery.kind === 'agent' && this.store.retargetDelivery(delivery.id, routed.chatId)) {
-      log.info('Queued message forwarded to the current seat term', {
+    if (!routed) return { forwarded: false, routed: null };
+    const follows =
+      delivery.kind === 'agent' ||
+      (delivery.kind === 'pr-monitor' &&
+        !!delivery.pr &&
+        !!this.seatHooks?.prFollows?.(delivery.pr.subscriptionId, routed.chatId));
+    if (follows && this.store.retargetDelivery(delivery.id, routed.chatId)) {
+      log.info('Queued prompt forwarded to the current seat term', {
         stage: 'route',
         code: 'seat_recipient_forwarded',
         ...deliveryFields(delivery),
         seat: routed.seat,
         to: routed.chatId,
       });
-      return true;
+      return { forwarded: true, routed };
     }
-    this.noteDeferral(delivery, 'seat_rotation');
-    return true;
+    return { forwarded: false, routed };
   }
   /** True when this due seat check-in was ended without a model turn. */
   private checkInUnchanged(delivery: SessionPromptDelivery): boolean {
-    if (delivery.kind !== 'timer' || delivery.manual || !this.seatHooks) return false;
+    if (delivery.kind !== 'timer' || delivery.manual || !this.seatHooks || !delivery.timerId)
+      return false;
+    // Only timers that opted in as seat check-ins; other reminders always run.
+    if (!this.store.get(delivery.timerId).seatCheckIn) return false;
     let verdict: 'deliver' | 'skip';
     try {
       verdict = this.seatHooks.checkIn(delivery);
@@ -490,13 +517,21 @@ export class SessionPromptService {
     let claimed = false;
     let deferred = false;
     try {
-      if (this.heldForSeat(delivery)) {
+      const seat = this.forwardForSeat(delivery);
+      if (seat.forwarded) {
         deferred = true;
         return;
       }
+      // A PR wake's own fence runs first: one left behind by a rotation ends
+      // with its fence reason instead of waiting for a move that never comes.
       const pr = this.prVerdict(delivery);
       if (pr === 'defer') return;
       if (pr !== 'ready') throw new PrWakeCancelled(pr.cancel);
+      if (seat.routed) {
+        this.noteDeferral(delivery, 'seat_rotation');
+        deferred = true;
+        return;
+      }
       const current = () => {
         controller.signal.throwIfAborted();
         // Re-fence PR authority, head and binding across every await. Once

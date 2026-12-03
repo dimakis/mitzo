@@ -1,42 +1,31 @@
+import type { SeatSummary } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
 import { useNotifications } from './NotificationProvider';
-import { useCosSeat } from '../hooks/useCosSeat';
+import { useCosSeats } from '../hooks/useCosSeat';
+import { openSeatInfo } from '../lib/seat-dialogs';
 import '../styles/cos-seat.css';
 
-/**
- * The Chief of Staff seat pinned as the first row in Chats and the desktop
- * session panel. Hidden only when the store reports that no seat exists; an
- * unreachable store stays visible as a status row (Today explains and retries).
- */
-export function CosSeatPinnedRow({
-  activeChatId,
-  onOpen,
+function SeatRow({
+  title,
+  parts,
+  alert,
+  selected,
+  onSelect,
 }: {
-  activeChatId?: string;
-  onOpen: (chatId: string) => void;
+  title: string;
+  parts: string[];
+  alert: boolean;
+  selected: boolean;
+  onSelect?: () => void;
 }) {
-  const seat = useCosSeat();
-  const inboxNeeds = useNotifications()?.feed?.needsYou;
-  const read = seat.value;
-  if (read?.status === 'not_set_up') return null;
-  const summary = read?.status === 'ready' ? read.summary : null;
-  const term = summary?.seat.currentTerm ?? null;
-  const parts: string[] = [];
-  if (summary) parts.push(term ? `Seat · Term ${term.term}` : 'Seat · no term');
-  else parts.push(!read && seat.loading ? 'Seat · checking' : 'Seat unavailable');
-  // The seat's own count covers every chat; Inbox's count is the fallback.
-  const needsYou = summary ? summary.counts.needsYou : inboxNeeds;
-  if (needsYou !== undefined) parts.push(`${needsYou} need${needsYou === 1 ? 's' : ''} you`);
-  const alert = summary ? !term : read?.status === 'unavailable' || !seat.loading;
-  const selected = !!term && activeChatId === term.chatId;
-  const label = `Chief of Staff, ${parts.join(', ')}`;
+  const label = `${title}, ${parts.join(', ')}`;
   const content = (
     <>
       <span className="cos-seat-row-icon" aria-hidden="true">
         <UiIcon name="seat" size={20} />
       </span>
       <span className="cos-seat-row-text">
-        <span>Chief of Staff</span>
+        <span>{title}</span>
         <small data-alert={alert || undefined}>{parts.join(' · ')}</small>
       </span>
       <span className="cos-seat-row-pin" aria-hidden="true">
@@ -46,13 +35,13 @@ export function CosSeatPinnedRow({
   );
   return (
     <div className="cos-seat-row" data-selected={selected}>
-      {term ? (
+      {onSelect ? (
         <button
           type="button"
           className="cos-seat-row-select"
           aria-current={selected || undefined}
           aria-label={label}
-          onClick={() => onOpen(term.chatId)}
+          onClick={onSelect}
         >
           {content}
         </button>
@@ -62,5 +51,62 @@ export function CosSeatPinnedRow({
         </div>
       )}
     </div>
+  );
+}
+
+function parts(summary: SeatSummary): string[] {
+  const term = summary.seat.currentTerm;
+  const needs = summary.counts.needsYou;
+  return [
+    term ? `Seat · Term ${term.term}` : 'Seat · no term',
+    `${needs} need${needs === 1 ? 's' : ''} you`,
+    ...(summary.bindingRequests?.length ? ['request waiting'] : []),
+  ];
+}
+
+/**
+ * The permanent seats pinned as the first rows in Chats and the desktop session
+ * panel. A seat with a term opens its chat; one without opens Seat info to choose
+ * a chat. Hidden only when the store reports that no seat exists; an unreachable
+ * store stays visible as one status row (Today explains and retries).
+ */
+export function CosSeatPinnedRow({
+  activeChatId,
+  onOpen,
+}: {
+  activeChatId?: string;
+  onOpen: (chatId: string) => void;
+}) {
+  const seats = useCosSeats();
+  const inboxNeeds = useNotifications()?.feed?.needsYou;
+  const read = seats.value;
+  if (read?.status === 'not_set_up') return null;
+  if (read?.status !== 'ready') {
+    const status = !read && seats.loading ? 'Seats · checking' : 'Seats unavailable';
+    return (
+      <SeatRow
+        title="Seats"
+        parts={[status, ...(inboxNeeds !== undefined ? [`${inboxNeeds} need you`] : [])]}
+        alert={!seats.loading || read?.status === 'unavailable'}
+        selected={false}
+      />
+    );
+  }
+  return (
+    <>
+      {read.summaries.map((summary) => {
+        const term = summary.seat.currentTerm;
+        return (
+          <SeatRow
+            key={summary.seat.id}
+            title={summary.seat.title}
+            parts={parts(summary)}
+            alert={!term || !!summary.bindingRequests?.length}
+            selected={!!term && activeChatId === term.chatId}
+            onSelect={term ? () => onOpen(term.chatId) : () => openSeatInfo(summary.seat.id)}
+          />
+        );
+      })}
+    </>
   );
 }
