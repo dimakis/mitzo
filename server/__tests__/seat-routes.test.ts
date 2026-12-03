@@ -118,6 +118,134 @@ it('creates a seat, starts terms with a snapshot at handover, and serves summari
   expect(retry.body).toEqual({ ...second.body, replayed: true });
 });
 
+it('binds terms, workers and predecessors and decides agent binding requests', async () => {
+  const settled: string[] = [];
+  const changed: string[] = [];
+  app = express();
+  app.use(express.json());
+  app.use(
+    '/api/seats',
+    seatRouter({
+      seats,
+      sink,
+      needsYou: (seat, scope) => ({
+        ledger: 'needs_you',
+        seat,
+        scope,
+        generatedAt: 1,
+        count: 0,
+        items: [],
+      }),
+      operatorAuth: (_req, _res, next) => next(),
+      telosItemExists: (itemId) => itemId === '9023449ff7a06d01',
+      changed: (seat) => changed.push(seat),
+      bindingDecided: (request) => settled.push(`${request.id}:${request.status}`),
+    }),
+  );
+  seats.ensurePermanentSeats();
+  const list = await request(app).get('/api/seats').expect(200);
+  expect(list.body.seats.map((entry: { seat: { id: string } }) => entry.seat.id)).toEqual([
+    'mitzo',
+    'work-cos',
+    'personal-cos',
+  ]);
+
+  // An agent asks; the operator approves; predecessors are recorded.
+  const id = crypto.randomUUID();
+  seats.requestBinding({
+    id,
+    seatId: 'mitzo',
+    chatId: 'fcc83bb0',
+    role: 'term',
+    reason: 'PR-train orchestrator',
+    predecessors: [{ chatId: '380edb39', name: 'Marge' }],
+  });
+  const pending = await request(app).get('/api/seats/mitzo').expect(200);
+  expect(pending.body).toMatchObject({
+    bindingRequests: [{ id, status: 'pending' }],
+    readableLabels: ['work', 'personal'],
+    terms: [],
+  });
+  const approved = await request(app)
+    .post(`/api/seats/bindings/${id}/decision`)
+    .send({ decision: 'approve' })
+    .expect(200);
+  expect(approved.body).toMatchObject({ status: 'approved', result: { term: 1 } });
+  expect(settled).toEqual([`${id}:approved`]);
+  await request(app)
+    .post(`/api/seats/bindings/${id}/decision`)
+    .send({ decision: 'decline' })
+    .expect(409);
+  const detail = await request(app).get('/api/seats/mitzo').expect(200);
+  expect(detail.body).toMatchObject({
+    seat: { currentTerm: { term: 1, chatId: 'fcc83bb0' } },
+    predecessors: [{ chatId: '380edb39', name: 'Marge' }],
+    bindingRequests: [],
+  });
+  const membership = await request(app).get('/api/seats/chat/fcc83bb0').expect(200);
+  expect(membership.body).toMatchObject({
+    memberships: [{ seat: 'mitzo', role: 'term', term: 1 }],
+  });
+
+  // Rotation needs the snapshot item; the operator sets it, then binds.
+  const rotate = {
+    chatId: 'term-2',
+    reason: 'manual rotation',
+    expectedTerm: 1,
+    requestId: crypto.randomUUID(),
+  };
+  const blocked = await request(app).post('/api/seats/mitzo/terms').send(rotate).expect(409);
+  expect(blocked.body).toMatchObject({ code: 'seat_snapshot_target_missing' });
+  await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ telosItemId: 'deadbeefdeadbeef' })
+    .expect(400);
+  await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ telosItemId: '9023449ff7a06d01' })
+    .expect(200);
+  await request(app).post('/api/seats/mitzo/terms').send(rotate).expect(201);
+
+  // Workers: register, replay, refuse the label conflict, remove.
+  const worker = { chatId: 'w1', role: 'Symposium PRs', requestId: crypto.randomUUID() };
+  await request(app).post('/api/seats/mitzo/workers').send(worker).expect(201);
+  await request(app).post('/api/seats/mitzo/workers').send(worker).expect(200);
+  const conflict = await request(app)
+    .post('/api/seats/personal-cos/workers')
+    .send({ ...worker, requestId: crypto.randomUUID() })
+    .expect(409);
+  expect(conflict.body).toMatchObject({ code: 'seat_label_conflict' });
+  await request(app)
+    .post('/api/seats/mitzo/workers/remove')
+    .send({ chatId: 'w1', requestId: crypto.randomUUID() })
+    .expect(200);
+  await request(app)
+    .post('/api/seats/mitzo/predecessors')
+    .send({ predecessors: [{ chatId: '4db5a298', name: 'Ronald' }] })
+    .expect(200);
+  expect(seats.predecessors('mitzo')).toHaveLength(2);
+
+  // A declined worker request changes nothing.
+  const declined = crypto.randomUUID();
+  seats.requestBinding({
+    id: declined,
+    seatId: 'work-cos',
+    chatId: 'w9',
+    role: 'worker',
+    reason: 'x',
+  });
+  await request(app)
+    .post(`/api/seats/bindings/${declined}/decision`)
+    .send({ decision: 'decline' })
+    .expect(200);
+  expect(seats.memberships('w9')).toEqual([]);
+  await request(app)
+    .post(`/api/seats/bindings/${crypto.randomUUID()}/decision`)
+    .send({ decision: 'approve' })
+    .expect(404);
+  expect(changed.length).toBeGreaterThan(4);
+});
+
 it('refuses a seat whose Telos snapshot item does not exist', async () => {
   const refused = await request(app)
     .post('/api/seats')
