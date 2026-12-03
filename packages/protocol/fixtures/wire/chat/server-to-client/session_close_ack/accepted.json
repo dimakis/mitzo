@@ -1,0 +1,13 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "session_close_ack",
+  "source": "synthetic",
+  "description": "Close request accepted.",
+  "message": {
+    "type": "session_close_ack",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "accepted": true
+  }
+}

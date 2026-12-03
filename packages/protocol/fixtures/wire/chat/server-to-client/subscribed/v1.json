@@ -1,0 +1,13 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "subscribed",
+  "source": "synthetic",
+  "description": "v1 handler: subscribed to a session.",
+  "message": {
+    "type": "subscribed",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "running": false
+  }
+}

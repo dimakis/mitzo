@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "agent_message",
+  "source": "synthetic",
+  "description": "A peer agent message projected into the transcript.",
+  "message": {
+    "type": "agent_message",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 19,
+    "projection": {
+      "messageId": "agent-msg-fixture-1",
+      "text": "Done."
+    }
+  }
+}

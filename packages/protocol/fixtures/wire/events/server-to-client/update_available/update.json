@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "update_available",
+  "source": "synthetic",
+  "description": "A newer server build is available.",
+  "message": {
+    "event": "update_available",
+    "data": {}
+  }
+}

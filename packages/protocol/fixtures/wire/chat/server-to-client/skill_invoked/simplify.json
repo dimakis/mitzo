@@ -1,0 +1,13 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "skill_invoked",
+  "source": "synthetic",
+  "description": "A skill was invoked.",
+  "message": {
+    "type": "skill_invoked",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "skill": "simplify"
+  }
+}

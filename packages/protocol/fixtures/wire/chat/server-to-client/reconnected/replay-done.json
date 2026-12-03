@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "reconnected",
+  "source": "synthetic",
+  "description": "Legacy end of reconnect replay.",
+  "message": {
+    "type": "reconnected",
+    "sessions": ["00000000-0000-4000-8000-00000000a001"]
+  }
+}
