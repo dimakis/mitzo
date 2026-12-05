@@ -58,4 +58,74 @@ export default tseslint.config(
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
     },
   },
+
+  // Client boundary: the apps reach the server only through packages/client.
+  // REST calls are ratcheted by scripts/__tests__/client-boundary.test.ts.
+  // See docs/protocol/client-boundary.md.
+  {
+    files: ['frontend/src/**/*.{ts,tsx}'],
+    ignores: [
+      'frontend/src/**/__tests__/**',
+      'frontend/src/**/*.test.{ts,tsx}',
+      'frontend/src/test-utils/**',
+      // Offline UI preview: mocks the network, not shipped.
+      'frontend/src/preview/**',
+    ],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        { name: 'fetch', message: 'Call the server through packages/client (or apiFetch).' },
+        { name: 'WebSocket', message: 'Chat sockets belong to packages/client.' },
+        { name: 'EventSource', message: 'Event streams belong to packages/client.' },
+      ],
+      'no-restricted-properties': [
+        'error',
+        ...['window', 'globalThis', 'self'].flatMap((object) =>
+          ['fetch', 'WebSocket', 'EventSource'].map((property) => ({
+            object,
+            property,
+            message: 'The apps reach the server only through packages/client.',
+          })),
+        ),
+      ],
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['**/server/**', '@mitzo/harness', '@mitzo/harness/*'],
+              message: 'Server code is not part of the client; share types via @mitzo/protocol.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    // Justified direct transport use. Do not add to this list.
+    files: [
+      'frontend/src/lib/api-fetch.ts', // the apiFetch implementation itself
+      'frontend/src/client-store.ts', // injects the socket factory into packages/client
+      // Yapper, the separate local voice service, is not the Mitzo protocol.
+      'frontend/src/hooks/useVoice.ts',
+      'frontend/src/lib/tts.ts',
+      'frontend/src/lib/yapper-ws.ts',
+    ],
+    rules: { 'no-restricted-globals': 'off', 'no-restricted-properties': 'off' },
+  },
+  {
+    // Ratchet baseline: existing bypasses. Remove entries as they move behind
+    // packages/client; never add one.
+    files: [
+      'frontend/src/lib/client-diagnostics.ts',
+      'frontend/src/lib/biometric.ts',
+      'frontend/src/types/connections-access.ts',
+      'frontend/src/components/ReusableAccessGrants.tsx',
+    ],
+    rules: {
+      'no-restricted-globals': 'off',
+      'no-restricted-properties': 'off',
+      'no-restricted-imports': 'off',
+    },
+  },
 );
