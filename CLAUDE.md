@@ -350,6 +350,44 @@ applies to every coding agent, delegated subagent, automated fixer and reviewer.
   increasing timeouts; never hide regressions by weakening assertions, required
   coverage or operation deadlines. Pure prose/reversible low-impact changes need
   no new tests unless they change a behavioral contract requiring verification.
+- Every unit test is held to the **Unit test duration budget** below; CI
+  enforces it.
+
+### Unit test duration budget
+
+Every passed test in the Linux unit shards must finish within **2000 ms**
+unless `scripts/ci-unit-duration-exemptions.json` names that exact test with a
+written reason. `unit-validation` enforces this from the shard JSON reports
+(`scripts/ci-unit-duration-budget.mjs`). It also fails exemptions that no longer
+match a test, and lists the slowest 30 tests in the job summary.
+
+- **Never simulate elapsed time with real work.** Loops of reconciles, polls or
+  retries standing in for minutes of wall-clock time belong in a fake clock
+  (`vi.useFakeTimers()` / injected `now()`) or in direct assertions on each state
+  step. Prove a bound per step; do not replay N iterations to watch it hold.
+  Real `setTimeout` waits are the same defect.
+- **Fix before exempting.** Shrink N, reuse fixtures, or move the variant to a
+  cheaper layer. Exemptions are for tests whose cost is the behavior: real
+  subprocesses, real Vitest/Playwright/git runs, durable restart or real
+  deadline proofs. Each entry needs a reason key from the file's `reasons` map.
+  Reviewers treat a new exemption as a cost-growth claim requiring evidence.
+- **Do not raise timeouts or the budget to pass the gate.** Diagnose the cost.
+- **Stale exemptions** (renamed, moved or deleted tests) also fail the gate:
+  update or remove the entry in the same PR that changes the test.
+- **Recovery from a load-only overrun:** the failing check annotation and job
+  summary name each test and its duration. If a test is normally far below the
+  budget, re-run the whole workflow ("Re-run all jobs"). Re-running only
+  `unit-validation` re-reads the same shard reports and fails again. A test that
+  overruns twice is a cost regression: fix it or exempt it with a reason.
+- **Why 2000 ms, wall-clock:** it is 40% of Vitest's 5 s default timeout. A test
+  can only trip it when it is already within 2.5x of timing out, which loaded
+  runners routinely reach. #1531 (~1.9 s locally) is the incident that set this
+  rule. The threshold is generous rather than CPU-normalised: tests unrelated to
+  the budget sit far below it, so runner load cannot turn them into new failures.
+  Tests between 1000 ms and the budget appear in the summary's watch list.
+- Check locally:
+  `npx vitest run <files> --reporter=json --outputFile=r.json` and read each
+  `assertionResults[].duration`. CI on Linux is typically slower than a laptop.
 
 ### Running Tests
 

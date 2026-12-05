@@ -28,13 +28,25 @@ function fixture() {
     numPassedTests: 100,
     numFailedTests: 0,
     numFailedTestSuites: 0,
-    testResults: [{ name: file, status: 'passed' }],
+    testResults: [
+      {
+        name: file,
+        status: 'passed',
+        assertionResults: [{ fullName: 'case', status: 'passed', duration: 5 }],
+      },
+    ],
   }));
   const needs: Record<string, { result: string }> = {
     core: { result: 'success' },
     unit: { result: 'success' },
   };
+  // The repository's exemptions name real tests; fixtures supply their own.
+  const exemptions = {
+    reasons: {} as Record<string, string>,
+    exemptions: [] as { file: string; test: string; reason: string }[],
+  };
   function write() {
+    writeFileSync(join(root, 'exemptions.json'), JSON.stringify(exemptions));
     reports.forEach((report, index) => {
       writeFileSync(join(root, `report-${index + 1}.json`), JSON.stringify(report));
       writeFileSync(
@@ -44,13 +56,13 @@ function fixture() {
     });
   }
   function run() {
-    return spawnSync(process.execPath, [script, root], {
+    return spawnSync(process.execPath, [script, root, join(root, 'exemptions.json')], {
       encoding: 'utf8',
       env: { ...process.env, CI_CORE_NEEDS: JSON.stringify(needs) },
     });
   }
   write();
-  return { root, files, reports, needs, write, run, transferred };
+  return { root, files, reports, needs, exemptions, write, run, transferred };
 }
 
 describe('required core CI gate', () => {
@@ -58,6 +70,47 @@ describe('required core CI gate', () => {
     const result = fixture().run();
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('400 passed tests across 4 files');
+    expect(result.stdout).toContain('### Unit test duration budget');
+  });
+
+  it('fails an over-budget test until a reviewed exemption names it, and fails stale exemptions', () => {
+    const f = fixture();
+    f.reports[2].testResults[0].assertionResults[0].duration = 2500;
+    f.write();
+    const over = f.run();
+    expect(over.status).toBe(1);
+    expect(over.stderr).toContain('1 unit tests exceeded the 2000 ms duration budget');
+    expect(over.stdout).toContain('2500 ms `test-3.test.ts` › case');
+
+    f.exemptions.reasons['real-subprocess'] = 'Spawns a real child process to prove its exit path.';
+    f.exemptions.exemptions.push({
+      file: 'test-3.test.ts',
+      test: 'case',
+      reason: 'real-subprocess',
+    });
+    f.write();
+    const exempted = f.run();
+    expect(exempted.status, exempted.stderr).toBe(0);
+    expect(exempted.stdout).toContain('| real-subprocess |');
+
+    f.exemptions.exemptions.push({
+      file: 'test-3.test.ts',
+      test: 'renamed',
+      reason: 'real-subprocess',
+    });
+    f.write();
+    const stale = f.run();
+    expect(stale.status).toBe(1);
+    expect(stale.stderr).toContain('1 exemptions are stale');
+  });
+
+  it('rejects shard evidence without per-test results', () => {
+    const f = fixture();
+    delete (f.reports[1].testResults[0] as { assertionResults?: unknown }).assertionResults;
+    f.write();
+    const result = f.run();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Missing per-test results');
   });
 
   it.each(['failure', 'cancelled', 'skipped', ''])('rejects job result %j', (result) => {
