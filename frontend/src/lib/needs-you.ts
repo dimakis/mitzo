@@ -34,6 +34,7 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   question: 'Question',
   inbox: 'Inbox',
   resume: 'Timers',
+  merge_ready: 'Merge queue',
 };
 export const needsYouType = (entry: NeedsYouEntry) => TYPE_LABELS[entry.kind];
 

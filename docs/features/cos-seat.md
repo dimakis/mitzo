@@ -270,9 +270,76 @@ into the artifact.
   workers (register/remove), guardrails, and term history with snapshot
   receipts and pre-seat predecessors.
 
+## PR Watch and worker feeds (slice 5)
+
+Telos slice `5d4d4bbe2be9e585`. The Merge queue and Workers ledgers fill
+themselves; no agent polls GitHub for them.
+
+### Merge queue from PR Watch
+
+Every published PR Watch observation (`PrMonitorObserver` `published` hook,
+`server/seat-pr-feed.ts`) updates one row, keyed `owner/name#number`, in the
+seat that owns the PR's chat:
+
+- **Which seat:** the seat whose current term the chat holds, else the one
+  seat it is a worker of. A chat in no seat feeds nothing. A worker belongs to
+  one seat (`seat_worker_elsewhere` otherwise), so a PR is never in two queues.
+  A worker that changes seat takes its rows with it.
+- **One owner per PR:** the chat that watches it. Another member watching the
+  same PR (often the term) never displaces a worker owner; a worker takes a
+  row over from the term.
+- **Fields** (`MergeQueueEntryData`): `head`, `ci` (as the gate reads it: every
+  current job passed, skipped or neutral is green; failed or cancelled is red),
+  `centaurOnHead` (the Centaur report on this head: `merge`, `fix`,
+  `human_decision` or `none`), `threads`, `mergeable` (`yes`/`no`/`unknown`),
+  `gateReady`, `readySince`, `ownerChatId`, `openedAt`, `title`, and `gate`
+  (`ready`, `blocked`, `waiting`). Fields a term set by hand (`order`,
+  `deploy`, `note`, `postDeployChecks`, `deployReadySha`) are kept.
+- **gateReady** is true only when the PR is open, CI is green, Centaur says
+  `merge` on this head, no blocking review is open, GitHub reports it
+  mergeable, and no review thread was opened on this head. Merges still go only
+  through the exact-head gate (`python3 -m mgmt_lib.pr_merge_gate`), which
+  re-reads everything.
+- **Threads, honestly:** GitHub's REST API has no thread resolution, and the
+  shared quota owner does not admit GraphQL. `threads` counts top-level review
+  threads opened on the current head by anyone (inline comments of a Centaur
+  review excluded, as they repeat its report). A thread resolved without a new
+  push still counts, so the row errs towards "not ready"; threads left on an
+  older head are not counted, and the gate catches them.
+- **Rows close** when the PR merges or closes, or its owner chat is deleted.
+- **Cost:** no new GitHub requests. `created_at` and the thread count come from
+  responses PR Watch already reads. An observation that changes nothing writes
+  nothing (no revision, no SSE). Writes are attributed to `pr-watch`, a host-only
+  author that may write only Merge queue rows keyed by their own PR; tool input
+  cannot claim it.
+- **Reconciliation:** at start and after seat membership changes, the feed
+  replays stored observations (local reads only) and closes rows whose owner
+  left the seat.
+- **Wakes:** the feed never wakes a chat. PR Watch already wakes the owner on
+  real events; a seat term reads the ledger at check-in.
+
+### Workers from reports and the runtime
+
+Workers still append their own row with the Ledger tool, now with optional
+`task`, `telosItemId` and `prs`. Reads of the Workers ledger (HTTP and Ledger
+tool) add `runtime[chatId]`, derived at read time and never stored: `state`
+(`busy` while a turn runs or waits on you, `idle` with a live session and no
+turn, `offline` with no live session), `lastActivityAt`, `title`, the chat's
+Telos item and the PRs it owns in the Merge queue.
+
+### Needs you: owners away from ready PRs
+
+When gate-ready PRs wait on an owner chat that is idle or offline, Needs you
+shows one `merge_ready` item per owner: "Owner offline: N PRs ready to merge"
+(or "Owner idle: …") with a one-tap jump to that chat. A PR counts after it has
+been ready for 5 minutes (so an in-flight PR Watch wake can land first) and only
+while its Watch is running with evidence under 30 minutes old. The item belongs
+to the seat, so a personal seat only sees its own chats.
+
 ## Not in this slice
 
-Automatic rotation triggers and moving check-ins with the seat (slice 4), the
-PR Watch and worker feeds (slice 5), account-class enforcement and confidential
-grants (see Labels). Binding the existing orchestrator is an operator step after
-deploy, not a migration.
+Automatic rotation triggers and moving check-ins with the seat (slice 4),
+account-class enforcement and confidential grants (see Labels). Slice 5 does not
+open Incidents or propose replacements for stuck workers, and does not compute a
+"Deploy N ready" SHA. Binding the existing orchestrator is an operator step
+after deploy, not a migration.

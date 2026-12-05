@@ -46,7 +46,7 @@ export function seatSnapshotFilename(seatId: string) {
 }
 
 function needsYouCounts(view: NeedsYouView) {
-  const byKind = { approval: 0, question: 0, inbox: 0, resume: 0 };
+  const byKind = { approval: 0, question: 0, inbox: 0, resume: 0, merge_ready: 0 };
   const byRelation = { seat: 0, worker: 0, unlinked: 0 };
   for (const item of view.items) {
     byKind[item.kind] += 1;

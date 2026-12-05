@@ -125,6 +125,7 @@ export function authorLabel(
 ): string {
   if (!updatedBy) return 'nobody yet';
   if (updatedBy === 'operator') return 'you (Mitzo)';
+  if (updatedBy === 'pr-watch') return 'PR Watch';
   return chatTitles.get(updatedBy) || `chat ${shortId(updatedBy)}`;
 }
 

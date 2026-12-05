@@ -3,8 +3,10 @@ import Database from 'better-sqlite3';
 import {
   PERMANENT_SEATS,
   STORED_SEAT_LEDGERS,
+  mergeQueueKey,
   seatLedgerEntrySchemas,
   seatReadableLabels,
+  type SeatLedgerEntryData,
   type SeatBindingRequest,
   type SeatChatMembership,
   type SeatClass,
@@ -44,6 +46,7 @@ export type SeatErrorCode =
   | 'binding_not_found'
   | 'binding_not_pending'
   | 'binding_request_conflict'
+  | 'seat_worker_elsewhere'
   | 'handover_ledgers_changed';
 
 export class SeatError extends Error {
@@ -99,6 +102,12 @@ const seatId = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const HISTORY_LIMIT = 50;
 /** Author of a change made by the signed-in operator in the Mitzo UI. */
 export const OPERATOR_AUTHOR = 'operator';
+/**
+ * Author of Merge queue rows filled from PR Watch observations (slice 5). Only
+ * host composition writes as it (`system: 'pr-watch'`), never tool input, and
+ * only Merge queue rows keyed by their own PR.
+ */
+export const PR_WATCH_AUTHOR = 'pr-watch';
 /** The single pre-permanent seat slice 1 shipped; folded into `mitzo` when empty. */
 const LEGACY_SEAT_ID = 'chief-of-staff';
 
@@ -380,6 +389,7 @@ export class SeatStore {
         seat: seat.id,
         chatId,
       });
+    if (role === 'worker') this.assertSingleWorkerSeat(seat.id, chatId);
     if (role === 'term') {
       const held = memberships.find((entry) => entry.seat !== seat.id && entry.role === 'term');
       if (held)
@@ -389,6 +399,36 @@ export class SeatStore {
           heldSeat: held.seat,
         });
     }
+  }
+
+  /**
+   * A worker registers to one seat: its PRs and reports feed exactly one Merge
+   * queue and Workers ledger. Remove it from the other seat first.
+   */
+  private assertSingleWorkerSeat(seatId: string, chatId: string) {
+    const other = this.memberships(chatId).find(
+      (entry) => entry.seat !== seatId && entry.role === 'worker',
+    );
+    if (other)
+      throw new SeatError(
+        'seat_worker_elsewhere',
+        'This chat is already a worker of another seat',
+        {
+          seat: seatId,
+          chatId,
+          workerSeat: other.seat,
+        },
+      );
+  }
+
+  /** The seat whose Merge queue receives this chat's PRs: the seat it holds
+   * the current term of, else the one seat it works for. */
+  feedSeat(chatId: string): string | null {
+    const memberships = this.memberships(chatId);
+    const term = memberships.find((entry) => entry.role === 'term');
+    if (term) return term.seat;
+    const workers = memberships.filter((entry) => entry.role === 'worker');
+    return workers.length === 1 ? workers[0]!.seat : null;
   }
 
   /**
@@ -529,6 +569,11 @@ export class SeatStore {
 
   close() {
     this.db.close();
+  }
+
+  /** Run a read-then-append as one write transaction (host feeds only). */
+  transact<T>(work: () => T): T {
+    return this.db.transaction(work).immediate();
   }
 
   createSeat(input: {
@@ -907,6 +952,8 @@ export class SeatStore {
     entries: SeatLedgerEntryInput[];
     /** Set only by operator-authenticated routes, never from tool input. */
     operator?: boolean;
+    /** Set only by host composition (the PR Watch feed), never from tool input. */
+    system?: typeof PR_WATCH_AUTHOR;
   }): AppendReceipt {
     if (input.ledger === 'needs_you')
       throw new SeatError(
@@ -962,6 +1009,26 @@ export class SeatStore {
         seat: input.seatId,
         ledger,
       });
+    if (
+      input.system &&
+      (input.operator ||
+        input.chatId !== PR_WATCH_AUTHOR ||
+        ledger !== 'merge_queue' ||
+        entries.some((entry) =>
+          entry.op === 'close'
+            ? !/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/.test(entry.key)
+            : entry.key !==
+              mergeQueueKey(
+                (entry.data as SeatLedgerEntryData['merge_queue']).pr.repo,
+                (entry.data as SeatLedgerEntryData['merge_queue']).pr.number,
+              ),
+        ))
+    )
+      throw new SeatError(
+        'ledger_writer_unauthorized',
+        'PR Watch writes only Merge queue rows keyed by their own pull request',
+        { seat: input.seatId, ledger },
+      );
     if (new Set(entries.map((entry) => entry.key)).size !== entries.length)
       throw new SeatError('ledger_entry_invalid', 'A write may change each key once', { ledger });
     const fingerprint = createHash('sha256')
@@ -1013,7 +1080,7 @@ export class SeatStore {
               entry.key === input.chatId &&
               (entry.data as { chatId: string }).chatId === input.chatId,
           );
-        if (role !== 'term' && !ownReport && !input.operator)
+        if (role !== 'term' && !ownReport && !input.operator && !input.system)
           throw new SeatError(
             'ledger_writer_unauthorized',
             role === 'worker'
@@ -1036,6 +1103,9 @@ export class SeatStore {
                 'This worker chat belongs to a seat of the other class',
                 { seat: seat.id, chatId: entry.key, conflictingSeat: other },
               );
+            // A new worker row: the chat may work for one seat only.
+            if (!this.memberships(entry.key).some((m) => m.seat === seat.id && m.role === 'worker'))
+              this.assertSingleWorkerSeat(seat.id, entry.key);
           }
         const current = this.ledgerRevisions(seat.id)[ledger];
         if (current !== input.expectedRevision)

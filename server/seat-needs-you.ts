@@ -118,6 +118,12 @@ export function needsYouView(input: {
   sessionTitle: (sessionId: string) => string | undefined;
   /** Blocked timers the operator may resume (none, or unavailable, is fine). */
   blockedTimers?: () => SessionTimer[];
+  /** Seat-derived items (merge-ready PRs whose owner is idle or offline). */
+  seatItems?: (context: {
+    termChats: ReadonlySet<string>;
+    workerChats: ReadonlySet<string>;
+    now: number;
+  }) => NeedsYouItem[];
   scope?: NeedsYouScope;
   now?: number;
 }): NeedsYouView {
@@ -198,6 +204,7 @@ export function needsYouView(input: {
         now,
       ),
     )
+    .concat(input.seatItems?.({ termChats, workerChats, now }) ?? [])
     .filter((item) => scope === 'all' || item.relation !== 'unlinked')
     .sort(
       (a, b) =>

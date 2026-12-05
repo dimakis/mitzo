@@ -311,9 +311,89 @@ function seatView(items: ReturnType<typeof requests>) {
   };
 }
 
+/** Merge queue and Workers as PR Watch and the runtime fill them (slice 5). */
+const fedRow = (number: number, title: string, owner: string, data: object) =>
+  ({
+    key: `dimakis/mitzo#${number}`,
+    revision: 3,
+    updatedBy: 'pr-watch',
+    updatedAt: writtenAt,
+    source: 'PR Watch: ready',
+    label: 'work',
+    data: {
+      pr: { repo: 'dimakis/mitzo', number },
+      title,
+      ownerChatId: owner,
+      openedAt: writtenAt - 26 * 3_600_000,
+      ...data,
+    },
+  }) as const;
+const fedLedgers: Record<string, object> = {
+  merge_queue: {
+    ledger: 'merge_queue',
+    seat: 'mitzo',
+    revision: 52,
+    updatedBy: 'pr-watch',
+    updatedAt: writtenAt,
+    entries: [
+      fedRow(1528, 'Automatic term rotation with handover receipts', 'worker-telos', {
+        head: '7d41c09be2f35a6f8f0d1e4b9c2a7e5d3f1b0c8a',
+        ci: 'green',
+        centaurOnHead: 'merge',
+        gate: 'ready',
+        threads: 0,
+        mergeable: 'yes',
+        gateReady: true,
+        readySince: writtenAt - 40 * 60_000,
+      }),
+      fedRow(1531, 'PR Watch feeds the Merge queue and Workers ledgers', 'worker-symposium', {
+        head: '3c9e1f7a5b2d4c6e8f0a1b3c5d7e9f1a2b4c6d8e',
+        ci: 'green',
+        centaurOnHead: 'none',
+        gate: 'waiting',
+        threads: 0,
+        mergeable: 'yes',
+        gateReady: false,
+      }),
+      fedRow(1533, 'User-managed seats', 'worker-symposium', {
+        head: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+        ci: 'red',
+        centaurOnHead: 'fix',
+        gate: 'blocked',
+        threads: 2,
+        mergeable: 'no',
+        gateReady: false,
+      }),
+    ],
+  },
+  workers: {
+    ...(storedLedgers.workers as object),
+    runtime: {
+      'worker-symposium': {
+        chatId: 'worker-symposium',
+        title: 'Deploy 2 worker: Symposium PRs with a deliberately long chat title',
+        state: 'busy',
+        lastActivityAt: writtenAt - 2 * 60_000,
+        telosItemId: '5d4d4bbe2be9e585',
+        prs: ['dimakis/mitzo#1531', 'dimakis/mitzo#1533'],
+      },
+      'worker-telos': {
+        chatId: 'worker-telos',
+        title: 'Deploy 2 worker: Telos first-owner',
+        state: 'offline',
+        lastActivityAt: writtenAt - 3 * 3_600_000,
+        telosItemId: '146e3ebad3de9797',
+        prs: ['dimakis/mitzo#1528'],
+      },
+    },
+  },
+};
+
 interface Scenario {
   seat: { status: number; body?: unknown };
   needs: 'ok' | 'fail';
+  /** Replaces the stored ledgers this scenario serves. */
+  ledgers?: Record<string, object>;
 }
 const posts: Array<{ path: string; body: unknown }> = [];
 async function serve(page: Page, scenario: Scenario) {
@@ -345,7 +425,8 @@ async function serve(page: Page, scenario: Scenario) {
           : route.fulfill({ json: seatView(pending()) });
       if (path === '/api/seats/mitzo') return route.fulfill({ json: seatDetail });
       const ledger = path.match(/^\/api\/seats\/mitzo\/ledgers\/(\w+)$/)?.[1];
-      if (ledger && storedLedgers[ledger]) return route.fulfill({ json: storedLedgers[ledger] });
+      const ledgers = { ...storedLedgers, ...scenario.ledgers };
+      if (ledger && ledgers[ledger]) return route.fulfill({ json: ledgers[ledger] });
       if (route.request().method() === 'POST' && path.startsWith('/api/seats/')) {
         posts.push({ path, body: route.request().postDataJSON() });
         return route.fulfill({ status: 201, json: { term: { term: 1 } } });
@@ -630,6 +711,59 @@ test('the seat chat shows its row, Ledgers (page on phone, panel on desktop) and
   await page.keyboard.press('Escape');
   await expect(info).toHaveCount(0);
   await expect(term).toBeFocused();
+});
+
+test('PR Watch fills the Merge queue and the runtime fills Workers', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  await serve(page, {
+    seat: { status: 200, body: { seats: allSeats } },
+    needs: 'ok',
+    ledgers: fedLedgers,
+  });
+  if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/chat/seat-term-3?ledgers=merge_queue');
+  const surface = isMobile
+    ? page.getByRole('region', { name: 'Ledgers', exact: true })
+    : page.getByRole('region', { name: 'Mitzo ledgers', exact: true });
+  const rows = surface.locator('.seat-merge-row');
+  await expect(rows).toHaveCount(3);
+  // Gate-ready first, with the gate facts, owner chat and age.
+  await expect(rows.first()).toContainText('#1528 Automatic term rotation');
+  await expect(rows.first()).toContainText(
+    '7d41c09b CI green · Centaur merge · 0 threads on head · mergeable · opened 1d ago',
+  );
+  await expect(rows.first().getByText('gate ready')).toBeVisible();
+  await expect(rows.first().getByRole('link', { name: /Open owner chat/ })).toHaveAttribute(
+    'href',
+    '/chat/worker-telos',
+  );
+  await expect(rows.nth(2)).toContainText('CI red · Centaur fix · 2 threads on head · conflict');
+  await expect(surface.getByText(/last written by PR Watch/)).toBeVisible();
+  // Owner links keep a 44px touch target.
+  for (const link of await surface.getByRole('link', { name: /Open owner chat/ }).all())
+    expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  await noHorizontalOverflow(page);
+  await page.screenshot({
+    path: testInfo.outputPath(
+      isMobile ? 'cos-seat-merge-queue-fed.png' : 'cos-seat-merge-queue-fed-desktop.png',
+    ),
+  });
+
+  await surface.getByRole('button', { name: /^Workers/ }).click();
+  const worker = surface.getByRole('link', { name: /Symposium PRs/ });
+  await expect(worker).toContainText('Telos 5d4d4bbe2be9e585 · #1531, #1533');
+  await expect(worker.getByText('busy', { exact: true })).toBeVisible();
+  await expect(
+    surface.getByRole('link', { name: /Telos first-owner/ }).getByText('offline', { exact: true }),
+  ).toBeVisible();
+  await noHorizontalOverflow(page);
+  await page.screenshot({
+    path: testInfo.outputPath(
+      isMobile ? 'cos-seat-workers-fed.png' : 'cos-seat-workers-fed-desktop.png',
+    ),
+  });
 });
 
 test('a chat ⋯ menu makes the chat a seat term after confirmation', async ({
