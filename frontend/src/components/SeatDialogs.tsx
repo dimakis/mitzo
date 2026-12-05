@@ -116,7 +116,7 @@ function useTermBinding(summary: SeatSummary) {
 function termEffect(summary: SeatSummary, chat: string) {
   const current = summary.seat.currentTerm;
   return current
-    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. The check-in timer stays on the old chat until rotation moves it (slice 4).`
+    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. Its check-in timers, queued messages and PR Watch then move to ${chat}.`
     : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.`;
 }
 
@@ -395,9 +395,9 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dt>Rotation</dt>
           <dd>
             {rotation.mode === 'auto'
-              ? `Automatic at ${rotation.contextPercent}% context, before the first compaction, or 5 minutes after a stuck turn.`
-              : `You start each new term; Mitzo shows it as due at ${rotation.contextPercent}% context.`}{' '}
-            Automatic rotation isn’t live yet; until it is, choose the next chat below.
+              ? `Automatic at ${rotation.contextPercent}% context or after a compaction, at an idle check-in once the term has run 2 hours, or 5 minutes after a stuck turn. No approval; check-ins and PR Watch move with the seat.`
+              : `You start each new term (Start it now in the seat chat); Mitzo shows it as due at ${rotation.contextPercent}% context, after a compaction or a stuck turn.`}{' '}
+            To choose the next chat yourself, use the chooser below.
           </dd>
         </div>
         <div>

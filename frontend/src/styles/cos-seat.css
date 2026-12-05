@@ -582,6 +582,15 @@
   background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface));
   font-size: var(--text-sm);
 }
+/* Term rotation: a stuck turn is danger, a rotation in progress is info. */
+.seat-banner[data-tone='danger'] {
+  border-color: color-mix(in srgb, var(--color-danger) 45%, var(--color-border));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--color-surface));
+}
+.seat-banner[data-tone='info'] {
+  border-color: color-mix(in srgb, var(--color-info) 45%, var(--color-border));
+  background: color-mix(in srgb, var(--color-info) 8%, var(--color-surface));
+}
 .seat-banner p {
   margin: 0 0 var(--space-2);
   overflow-wrap: anywhere;
