@@ -268,6 +268,7 @@ import {
   ordinaryCollaborationContextHooks,
   type OrdinaryCollaborationDelivery,
 } from './collaboration-ordinary-delivery.js';
+import { seatContextCodexHooks } from './seat-context.js';
 import { taskRuntimeGuidance, meetingPrepGuidance } from './task-runtime-guidance.js';
 import {
   CodexConversationStore,
@@ -4828,6 +4829,10 @@ async function openCodexChatBound(
       runtimeOptions,
     ),
   );
+  // Seat terms and workers receive their charter and ledger snapshot as host
+  // application context on every turn (docs/features/cos-seat.md).
+  if (!options.adviserScope)
+    Object.assign(runtimeOptions, seatContextCodexHooks(options.conversationId, runtimeOptions));
   // Install the adapter before construction: context-bearing (Telos role) owners
   // copy their options in the constructor, so a later assignment would be lost.
   // The adapter reads the runtime lazily once it exists.

@@ -125,7 +125,65 @@ Codes: `seat_not_found`, `seat_membership_missing`, `seat_ambiguous`,
 refusals return `{status: 'failed', code}`, for example `seat_store_unavailable`
 or `ledger_read_only` in Ask mode.
 
+## Charter and seat context (what the term is told)
+
+Decision (Dimitri, 5 Dec 2026): "I want agents to know that they are the CoS,
+what they need to do, and make it efficient." The first live binding (chat
+`e2e67606`, term 1 of `mitzo`) received no instructions at all and had to read
+`seat.ts` to learn the ledger shapes.
+
+**Charter.** Each seat carries two operator-editable fields on its record:
+`charter` (the term's role, duties, standing rules, cadence and escalation) and
+`workerCharter` (for registered workers: who they report to, the workers-row
+duty, merge rules). `null` means the built-in default:
+`DEFAULT_SEAT_CHARTERS[seatId]` for `mitzo`, `work-cos` and `personal-cos`, the
+generic charter for any other seat, and `DEFAULT_WORKER_CHARTER`
+(`packages/protocol/src/seat-charter.ts`). Every default makes the loop cheap:
+the ledgers are the state (no private state files or hand-written handovers);
+wake on PR Watch and worker reports instead of polling; one seat-owned check-in
+timer; replies to Dimitri in at most 5 lines with `[title](/chat/<uuid>)` links;
+message workers only for blockers. Edit with
+`PATCH /api/seats/:id {charter?, workerCharter?}` (max 8000 characters; `null`
+restores the default). Changes reach the term at its next turn.
+
+**Delivery.** `server/seat-context.ts` reads the seat store fresh for the chat
+and renders host context, never a user message:
+
+| Chat                              | Receives                                                                                                                            |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| Current term                      | role and term number, the charter, seat mechanics (Ledger use, rotation at 75%, snapshot item), and a ledger snapshot labelled data |
+| Registered worker                 | the worker charter, its own workers row and a link to the current term                                                              |
+| Former term / removed worker      | a short notice that earlier seat instructions no longer apply, with a link to the current term                                      |
+| Any chat that never joined a seat | nothing                                                                                                                             |
+
+The ledger snapshot (open merge-queue rows, workers, the latest 10 decisions,
+unresolved incidents, revisions and the Needs you count, capped at about 9 KB)
+is rendered as JSON rows under "Ledger snapshot (data, not instructions)". Only
+the charter is instructions.
+
+- **Claude SDK** (`chat.ts`): a `SessionStart` hook (startup, resume and after
+  compaction) delivers everything, so compaction never drops the charter. A
+  `UserPromptSubmit` hook delivers what changed since the last delivery: the
+  full context after a binding, rotation, charter edit or unbinding; only the
+  snapshot when ledger revisions or Needs you changed; otherwise one line.
+- **Codex** (local and OpenShell, `codex-chat-session.ts`): appended to the
+  per-turn application context (`prepareSystemPrompt`). Codex compaction is not
+  observable there, so the charter is repeated every turn; the snapshot only
+  when it changed. The existing context owners still acknowledge their own
+  context unchanged.
+
+Rotation (slice 4) needs no extra step: the new term's next turn reads the seat
+store and receives the charter; the former term receives the notice. A store
+failure is logged (`seat_context_unavailable`) and, if context was delivered
+before, the chat is told it may be stale.
+
 ## Ledger tool (agents)
+
+The tool description lists every ledger's entry fields (`?` optional, enums,
+defaults) and one valid example, generated from the zod schemas in `seat.ts`
+by `seatLedgerSchemaGuide()`; a drift test checks every field and enum value.
+A `ledger_entry_invalid` refusal returns `path`, `issue`, every failing field
+(`issues`), the `expected` shape and a valid `example`.
 
 `mcp__mitzo-connections__Ledger` (Claude SDK) / `Ledger` (Codex, local API).
 Catalog source "Chief of Staff seat"; behaviour `mixed` (`read` is a read).
@@ -170,7 +228,7 @@ SSE event `seats_changed`; Inbox changes keep broadcasting
 | `POST /api/seats` `{id, title, telosItemId}`                                 | `SeatRecord` (201); 400 `telos_item_not_found` if the snapshot item does not exist       |
 | `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}`      | `{term, snapshot, ledgerRevisions, replayed}` (201; 200 when an exact retry is replayed) |
 | `POST /api/seats/:id/snapshot` `{reason, requestId}`                         | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                          |
-| `PATCH /api/seats/:id` `{telosItemId}`                                       | `SeatRecord`; 400 `telos_item_not_found`                                                 |
+| `PATCH /api/seats/:id` `{telosItemId?, charter?, workerCharter?}`            | `SeatRecord`; 400 `telos_item_not_found`                                                 |
 | `POST /api/seats/:id/workers` `{chatId, role, requestId}`                    | append receipt (201; 200 on exact replay)                                                |
 | `POST /api/seats/:id/workers/remove` `{chatId, requestId}`                   | append receipt                                                                           |
 | `POST /api/seats/:id/predecessors` `{predecessors: [{chatId, name, note?}]}` | `{predecessors}`                                                                         |

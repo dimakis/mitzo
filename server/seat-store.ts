@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import {
   PERMANENT_SEATS,
+  SEAT_LEDGER_ENTRY_EXAMPLES,
   STORED_SEAT_LEDGERS,
+  describeSeatLedgerEntry,
   seatLedgerEntrySchemas,
   seatReadableLabels,
   type SeatBindingRequest,
@@ -111,6 +113,8 @@ interface SeatRow {
   seat_class: SeatClass;
   permanent: number;
   sort: number;
+  charter: string | null;
+  worker_charter: string | null;
 }
 interface BindingRow {
   id: string;
@@ -249,6 +253,9 @@ export class SeatStore {
     add('seats', 'permanent', 'INTEGER NOT NULL DEFAULT 0');
     add('seats', 'sort', 'INTEGER NOT NULL DEFAULT 1000');
     add('seat_ledger_rows', 'label', "TEXT NOT NULL DEFAULT 'work'");
+    // Seat charters: null means the built-in default (seat-charter.ts).
+    add('seats', 'charter', 'TEXT');
+    add('seats', 'worker_charter', 'TEXT');
   }
 
   /**
@@ -298,6 +305,32 @@ export class SeatStore {
   setSnapshotItem(id: string, telosItemId: string): SeatRecord {
     this.seat(id);
     this.db.prepare('UPDATE seats SET telos_item_id=? WHERE id=?').run(telosItemId, id);
+    return this.seat(id);
+  }
+
+  /**
+   * Edit the seat's charters. A string replaces it; null restores the built-in
+   * default; an omitted field is unchanged. Delivered to the term (and workers)
+   * from their next turn.
+   */
+  setCharter(
+    id: string,
+    input: { charter?: string | null; workerCharter?: string | null },
+  ): SeatRecord {
+    this.seat(id);
+    const update = this.db.prepare(
+      `UPDATE seats SET
+         charter=CASE WHEN ? THEN ? ELSE charter END,
+         worker_charter=CASE WHEN ? THEN ? ELSE worker_charter END
+       WHERE id=?`,
+    );
+    update.run(
+      input.charter !== undefined ? 1 : 0,
+      input.charter?.trim() || null,
+      input.workerCharter !== undefined ? 1 : 0,
+      input.workerCharter?.trim() || null,
+      id,
+    );
     return this.seat(id);
   }
 
@@ -579,6 +612,8 @@ export class SeatStore {
       seatClass: row.seat_class,
       permanent: row.permanent === 1,
       telosItemId: row.telos_item_id || null,
+      charter: row.charter ?? null,
+      workerCharter: row.worker_charter ?? null,
       createdAt: row.created_at,
       currentTerm: current ? term(current) : null,
     };
@@ -941,6 +976,14 @@ export class SeatStore {
           index,
           path: parsed.error.issues[0]?.path.join('.') ?? '',
           issue: parsed.error.issues[0]?.message ?? 'invalid',
+          // Every failing field, the expected shape and a valid example, so
+          // the caller can fix the write without reading the source.
+          issues: parsed.error.issues.slice(0, 10).map((item) => ({
+            path: item.path.join('.'),
+            issue: item.message,
+          })),
+          expected: describeSeatLedgerEntry(ledger),
+          example: SEAT_LEDGER_ENTRY_EXAMPLES[ledger],
         });
       // One worker identity: membership, own-report checks and Needs you all read it.
       if (ledger === 'workers' && (parsed.data as { chatId: string }).chatId !== entry.key)
@@ -948,6 +991,7 @@ export class SeatStore {
           ledger,
           index,
           path: 'chatId',
+          example: SEAT_LEDGER_ENTRY_EXAMPLES.workers,
         });
       // An explicit label is part of the write record; the seat class is the default.
       return {

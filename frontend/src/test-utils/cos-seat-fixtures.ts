@@ -9,6 +9,8 @@ export const seatSummaryFixture: SeatSummary = {
     seatClass: 'work',
     permanent: true,
     telosItemId: '9023449ff7a06d01',
+    charter: null,
+    workerCharter: null,
     createdAt: 1,
     currentTerm: {
       term: 3,
@@ -34,6 +36,8 @@ export const workSeatFixture: SeatSummary = {
     seatClass: 'work',
     permanent: true,
     telosItemId: null,
+    charter: null,
+    workerCharter: null,
     createdAt: 1,
     currentTerm: null,
   },

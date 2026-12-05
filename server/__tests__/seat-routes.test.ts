@@ -257,6 +257,39 @@ it('binds terms, workers and predecessors and decides agent binding requests', a
   expect(changed.length).toBeGreaterThan(4);
 });
 
+it('edits the seat charters (null restores the default) without touching the snapshot item', async () => {
+  seats.ensurePermanentSeats();
+  await request(app).patch('/api/seats/mitzo').send({}).expect(400);
+  await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: 'x'.repeat(8001) })
+    .expect(400);
+  const edited = await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: '  Only merge on Tuesdays.  ', workerCharter: 'Report daily.' })
+    .expect(200);
+  expect(edited.body).toMatchObject({
+    charter: 'Only merge on Tuesdays.',
+    workerCharter: 'Report daily.',
+    telosItemId: null,
+  });
+  const reset = await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: null, telosItemId: '9023449ff7a06d01' })
+    .expect(200);
+  expect(reset.body).toMatchObject({
+    charter: null,
+    workerCharter: 'Report daily.',
+    telosItemId: '9023449ff7a06d01',
+  });
+  // An unknown snapshot item refuses the whole edit.
+  await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: 'changed', telosItemId: 'deadbeefdeadbeef' })
+    .expect(400);
+  expect(seats.seat('mitzo').charter).toBeNull();
+});
+
 it('refuses a seat whose Telos snapshot item does not exist', async () => {
   const refused = await request(app)
     .post('/api/seats')

@@ -215,6 +215,13 @@ export interface SeatRecord {
    * it; a first term needs none, a later handover is refused without it.
    */
   telosItemId: string | null;
+  /**
+   * Operator-edited term charter (seat-charter.ts); null uses the built-in
+   * default for this seat id, or the generic charter.
+   */
+  charter: string | null;
+  /** Operator-edited charter for registered workers; null uses the default. */
+  workerCharter: string | null;
   createdAt: number;
   currentTerm: SeatTerm | null;
 }

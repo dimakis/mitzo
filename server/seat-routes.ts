@@ -2,6 +2,7 @@ import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import {
   NeedsYouScope,
+  SeatCharterInput,
   SeatLedgerName,
   SeatPredecessorInput,
   seatReadableLabels,
@@ -38,7 +39,16 @@ const snapshotBody = z.strictObject({
   reason: z.string().trim().min(1).max(500),
   requestId: z.uuid(),
 });
-const patchBody = z.strictObject({ telosItemId: z.string().regex(/^[a-z0-9]{8,64}$/) });
+// Snapshot item and/or charters; at least one field.
+const patchBody = z
+  .strictObject({
+    telosItemId: z
+      .string()
+      .regex(/^[a-z0-9]{8,64}$/)
+      .optional(),
+    ...SeatCharterInput.shape,
+  })
+  .refine((body) => Object.values(body).some((value) => value !== undefined));
 const workerBody = z.strictObject({
   chatId,
   role: z.string().trim().min(1).max(120),
@@ -248,14 +258,18 @@ export function seatRouter(deps: SeatRouteDeps) {
     const body = patchBody.safeParse(req.body);
     if (!body.success) return res.status(400).json({ status: 'refused', code: 'seat_invalid' });
     try {
-      if (!deps.telosItemExists(body.data.telosItemId))
+      const { telosItemId, charter, workerCharter } = body.data;
+      if (telosItemId !== undefined && !deps.telosItemExists(telosItemId))
         return res.status(400).json({
           status: 'refused',
           code: 'telos_item_not_found',
           message: 'Handover snapshots need an existing Telos item',
-          telosItemId: body.data.telosItemId,
+          telosItemId,
         });
-      const seat = deps.seats.setSnapshotItem(id, body.data.telosItemId);
+      let seat = deps.seats.seat(id);
+      if (charter !== undefined || workerCharter !== undefined)
+        seat = deps.seats.setCharter(id, { charter, workerCharter });
+      if (telosItemId !== undefined) seat = deps.seats.setSnapshotItem(id, telosItemId);
       deps.changed?.(id);
       res.json(seat);
     } catch (error) {
