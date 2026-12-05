@@ -965,7 +965,7 @@ it.each([false, true])(
 );
 
 it.each(['agent', 'auto'] as const)(
-  'reads assigned Telos work without a card in %s while mutations and Ask keep theirs',
+  'reads and notes assigned Telos work without a card in %s; status follows the mode table and Ask keeps its card',
   async (mode) => {
     const f = await fixture();
     assignLead(f);
@@ -980,18 +980,28 @@ it.each(['agent', 'auto'] as const)(
     expect(f.cards).toEqual([]);
     const update = {
       itemId: 'studio',
-      requestId: 'carded-progress',
+      requestId: 'uncarded-note',
       expectedRevision: read.item.revision,
       note: 'Fixture evidence',
     };
     expect((await f.call('TelosUpdateItem', update)).isError).toBe(false);
-    expect(f.cards).toEqual(['mcp__telos__TelosUpdateItem']);
+    expect(f.cards).toEqual([]);
+    const fresh = f.value(await f.call('TelosGetItem', { itemId: 'studio' }));
+    const status = {
+      ...update,
+      requestId: 'status-progress',
+      expectedRevision: fresh.item.revision,
+      status: 'acknowledged',
+    };
+    expect((await f.call('TelosUpdateItem', status)).isError).toBe(false);
+    const statusCards = mode === 'agent' ? ['mcp__telos__TelosUpdateItem'] : [];
+    expect(f.cards).toEqual(statusCards);
     f.session.mode = 'ask';
     expect((await f.call('TelosGetItem', { itemId: 'studio' })).isError).toBe(false);
-    expect(f.cards).toEqual(['mcp__telos__TelosUpdateItem', 'mcp__telos__TelosGetItem']);
+    expect(f.cards).toEqual([...statusCards, 'mcp__telos__TelosGetItem']);
     const denied = await f.call('TelosUpdateItem', { ...update, requestId: 'ask-progress' });
     expect(denied.isError).toBe(true);
-    expect(f.cards).toHaveLength(2);
+    expect(f.cards).toHaveLength(statusCards.length + 1);
   },
 );
 
@@ -1012,6 +1022,8 @@ it('reuses an operator progress grant for assigned-lead updates, as the Codex ro
       itemId: 'studio',
       requestId,
       expectedRevision: read.item.revision,
+      // A status change keeps its Agent card; plain notes no longer need one.
+      status: 'acknowledged',
       note: `Evidence ${requestId}`,
     });
   };
@@ -1021,6 +1033,116 @@ it('reuses an operator progress grant for assigned-lead updates, as the Codex ro
   await grants.revoke(f.actor.id, 'planning', grant.id);
   expect((await progress('after-revoke')).isError).toBe(false);
   expect(f.cards).toEqual(['mcp__telos__TelosUpdateItem']);
+});
+
+it('Auto mode admits routine Telos writes without cards; governed, Ask and revoked calls do not', async () => {
+  const f = await fixture();
+  assignLead(f);
+  f.session.mode = 'auto';
+  const revision = async (itemId: string) =>
+    f.value(await f.call('TelosManageItem', { operation: 'read', itemId, view: 'overview' })).item
+      .revision as string;
+  const progress = await f.call('TelosManageItem', {
+    operation: 'update',
+    itemId: 'studio',
+    requestId: 'auto-note',
+    expectedRevision: await revision('studio'),
+    note: 'Auto evidence',
+  });
+  expect(progress.isError, JSON.stringify(progress.content)).toBe(false);
+  const status = await f.call('TelosUpdateItem', {
+    itemId: 'studio',
+    requestId: 'auto-status',
+    expectedRevision: await revision('studio'),
+    status: 'acknowledged',
+    note: 'Auto status',
+  });
+  expect(status.isError, JSON.stringify(status.content)).toBe(false);
+  const saved = await f.call('TelosSaveArtifact', {
+    itemId: 'studio',
+    requestId: 'auto-save',
+    filename: 'auto.md',
+    title: 'Auto draft',
+    content: 'Exact auto bytes',
+  });
+  expect(saved.isError, JSON.stringify(saved.content)).toBe(false);
+  const childInput = (requestId: string, parentId = 'studio') => ({
+    requestId,
+    summary: 'Auto child',
+    intent: 'Decompose',
+    rationale: 'Linked lead',
+    acceptanceCriteria: ['Exists'],
+    note: 'Routine decomposition',
+    parentId,
+  });
+  const created = await f.call('TelosCreateChild', {
+    ...childInput('auto-child'),
+    expectedParentRevision: await revision('studio'),
+  });
+  expect(created.isError, JSON.stringify(created.content)).toBe(false);
+  expect(f.cards).toEqual([]);
+  // Canonical history attributes each admitted write to this chat.
+  expect(
+    f.db
+      .prepare("SELECT DISTINCT session_id FROM telos_item_updates WHERE item_id='studio'")
+      .all()
+      .map((row) => (row as { session_id: string }).session_id),
+  ).toEqual(['planning']);
+  // Governed lifecycle and unrelated creation keep their card in Auto.
+  f.deny();
+  const childId = f.value(created).item.id as string;
+  expect(
+    (
+      await f.call('TelosManageItem', {
+        operation: 'archive',
+        itemId: childId,
+        requestId: 'auto-archive',
+        expectedRevision: await revision(childId),
+      })
+    ).isError,
+  ).toBe(true);
+  expect(
+    (
+      await f.call('TelosCreateFeature', {
+        requestId: 'auto-feature',
+        summary: 'Standalone',
+        intent: 'I',
+        rationale: 'R',
+        acceptanceCriteria: ['A'],
+        note: 'N',
+      })
+    ).isError,
+  ).toBe(true);
+  expect(f.cards).toEqual(['mcp__telos__TelosManageItem', 'mcp__telos__TelosCreateFeature']);
+  // Ask denies the same routine write without a card; Auto again admits it next call.
+  f.session.mode = 'ask';
+  const note = async (requestId: string) =>
+    f.call('TelosManageItem', {
+      operation: 'update',
+      itemId: 'studio',
+      requestId,
+      expectedRevision: await revision('studio'),
+      note: 'Mode switch',
+    });
+  expect((await note('ask-note')).isError).toBe(true);
+  f.session.mode = 'auto';
+  expect((await note('auto-again')).isError).toBe(false);
+  expect(f.cards).toHaveLength(2);
+  // Revoked runtime authority still refuses before any effect.
+  const expectedRevision = await revision('studio');
+  f.retire();
+  const retired = await f.call('TelosManageItem', {
+    operation: 'update',
+    itemId: 'studio',
+    requestId: 'after-retire',
+    expectedRevision,
+    note: 'Must not be saved',
+  });
+  expect(retired.isError).toBe(true);
+  expect(
+    f.db.prepare("SELECT 1 FROM telos_item_updates WHERE request_id='after-retire'").get(),
+  ).toBeUndefined();
+  expect(f.cards).toHaveLength(2);
 });
 
 it('grants further saves to the assigned item after one card, until the role is reassigned', async () => {
@@ -1145,6 +1267,8 @@ it.each([false, true])(
       itemId: 'studio',
       requestId: 'expired-progress',
       expectedRevision: read.item.revision,
+      // Agent cards status changes; a plain note would proceed without one.
+      status: 'acknowledged',
       note: 'Must not be saved',
     };
     for (const [name, input] of [

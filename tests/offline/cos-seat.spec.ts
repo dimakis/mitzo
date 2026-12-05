@@ -24,7 +24,12 @@ const seat = {
     title: 'Mitzo',
     scope: 'Project owner: all Mitzo work and the merge queue',
     seatClass: 'work',
-    permanent: true,
+    readableLabels: ['work', 'personal'],
+    rotation: { mode: 'auto', contextPercent: 75 },
+    symposiumProfileId: null,
+    order: 0,
+    archivedAt: null,
+    revision: 0,
     telosItemId: '9023449ff7a06d01',
     createdAt: Date.now() - 3 * 86_400_000,
     currentTerm: {
@@ -47,7 +52,12 @@ const vacant = (id: string, title: string, scope: string, seatClass: string, nee
     title,
     scope,
     seatClass,
-    permanent: true,
+    readableLabels: seatClass === 'personal' ? ['personal'] : ['work', 'personal'],
+    rotation: { mode: 'auto', contextPercent: 75 },
+    symposiumProfileId: null,
+    order: 0,
+    archivedAt: null,
+    revision: 0,
     telosItemId: null,
     createdAt: Date.now() - 3 * 86_400_000,
     currentTerm: null,
@@ -431,6 +441,103 @@ async function noHorizontalOverflow(page: Page) {
     true,
   );
 }
+
+test('Today lays out eight seats; Manage seats reorders, archives and adds one', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  // User-managed seats (slice 6): any number, any titles, in the operator's order.
+  const many = [
+    seat,
+    ...Array.from({ length: 7 }, (_, index) =>
+      vacant(
+        `seat-${index + 2}`,
+        index === 2 ? 'Health and training Chief of Staff' : `Seat ${index + 2}`,
+        'A user-defined seat',
+        index % 2 ? 'personal' : 'work',
+        index % 3,
+      ),
+    ),
+  ];
+  await serve(page, { seat: { status: 200, body: { seats: many } }, needs: 'ok' });
+  const writes: Array<{ method: string; path: string; body: unknown }> = [];
+  await page.route(
+    (url) => url.pathname === '/api/seats' || url.pathname.startsWith('/api/seats/seat-'),
+    async (route) => {
+      const url = new URL(route.request().url());
+      const method = route.request().method();
+      if (method === 'GET' && url.pathname === '/api/seats')
+        return route.fulfill({ json: { seats: many } });
+      writes.push({ method, path: url.pathname, body: route.request().postDataJSON() });
+      if (url.pathname === '/api/seats')
+        return route.fulfill({
+          status: 201,
+          json: { ...vacant('garden', 'Garden', '', 'personal', 0).seat, order: 8 },
+        });
+      return route.fulfill({ json: many[3].seat });
+    },
+  );
+  await page.route('**/api/seats/order', async (route) => {
+    writes.push({ method: 'POST', path: '/api/seats/order', body: route.request().postDataJSON() });
+    return route.fulfill({ json: { seats: many.map((entry) => entry.seat) } });
+  });
+  await page.route('**/api/symposium/profiles', (route) => route.fulfill({ json: [] }));
+  if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+
+  const cards = page.locator('.cos-seat-grid > .cos-seat-card');
+  await expect(cards).toHaveCount(8);
+  // Card geometry for any number of seats is covered by the Today layout tests (PR #1537).
+  await expect(
+    page.getByRole('heading', { name: 'Health and training Chief of Staff' }),
+  ).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-today-eight.png'), fullPage: true });
+
+  await page.getByRole('button', { name: 'Manage seats' }).click();
+  const manager = page.getByRole('dialog', { name: 'Manage seats' });
+  await expect(
+    manager.getByRole('list', { name: 'Seats in order' }).getByRole('listitem'),
+  ).toHaveCount(8);
+  const moveDown = manager.getByRole('button', { name: 'Move Seat 2 down' });
+  expect((await moveDown.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-manage.png'), fullPage: true });
+  await moveDown.click();
+  await expect(manager.getByRole('status')).toHaveText('Seat 2 moved.');
+  const order = many.map((entry) => entry.seat.id);
+  [order[1], order[2]] = [order[2], order[1]];
+  expect(writes.at(-1)).toEqual({ method: 'POST', path: '/api/seats/order', body: { order } });
+
+  await manager.getByRole('button', { name: 'Archive Seat 5' }).click();
+  await expect(manager.getByRole('status')).toContainText('Seat 5 is archived');
+  expect(writes.at(-1)).toMatchObject({ method: 'POST', path: '/api/seats/seat-5/archive' });
+
+  await manager.getByRole('button', { name: 'Add a seat' }).click();
+  const editor = page.getByRole('dialog', { name: 'Add a seat' });
+  await editor.getByLabel('Title').fill('Garden');
+  await editor.getByRole('radio', { name: /Personal/ }).check();
+  await expect(
+    editor.getByText('Personal only. A personal seat can’t read work data.'),
+  ).toBeVisible();
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-add.png'), fullPage: true });
+  await editor.getByRole('button', { name: 'Add seat' }).click();
+  await expect(page.getByRole('dialog', { name: 'Manage seats' })).toBeVisible();
+  expect(writes.at(-1)).toEqual({
+    method: 'POST',
+    path: '/api/seats',
+    body: {
+      title: 'Garden',
+      scope: '',
+      seatClass: 'personal',
+      readableLabels: ['personal'],
+      rotation: { mode: 'auto', contextPercent: 75 },
+      symposiumProfileId: null,
+    },
+  });
+  await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-manage-light.png'), fullPage: true });
+});
 
 test('Today shows the three seats and gathers every waiting request with a one-tap jump', async ({
   page,

@@ -26,6 +26,7 @@ const COLLECTION_ROUTES = new Set([
   '/settings',
   '/settings/updates',
   '/settings/backups',
+  '/disk',
   '/settings/notifications',
   '/calendar',
   '/notifications',

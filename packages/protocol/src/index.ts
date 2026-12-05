@@ -376,6 +376,15 @@ export {
   runtimeFailureMessage,
 } from './runtime-failure.js';
 export type { RuntimeFailure, SessionRuntimeFailureCode } from './runtime-failure.js';
+export {
+  DISK_FLOOR_DETAIL,
+  DISK_FLOOR_ITEM_ID,
+  DISK_PAGE_PATH,
+  diskFloorTitle,
+  formatDiskGb,
+  parseDiskFloorReading,
+} from './disk-floor.js';
+export type { DiskFloorReading } from './disk-floor.js';
 export * from './ordinary-command-timeouts.js';
 
 export * from './profile-builder.js';

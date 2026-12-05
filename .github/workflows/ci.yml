@@ -1168,6 +1168,47 @@ jobs:
           CI_CORE_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci-unit-gate.mjs unit-results
 
+  # Black-box client-protocol scenarios against a real server process with a
+  # stub model (tests/parity/README.md). Not yet a required check.
+  parity:
+    needs: [changes, preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.changes.outputs.draft != 'true' }}
+    name: Parity scenarios (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    env:
+      NODE_OPTIONS: --max-old-space-size=1024
+      PARITY_LOG_DIR: ${{ github.workspace }}/parity-logs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-node
+        with:
+          node-version: ${{ env.MITZO_CI_NODE_VERSION }}
+      - name: Prepare Linux SDK sandbox prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap socat
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+          if sudo sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Run parity scenarios
+        run: npm run test:parity -- --reporter=default --reporter=github-actions
+      - name: Retain server logs from a failed run
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: parity-logs-${{ github.sha }}-${{ github.run_attempt }}
+          path: parity-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
   ci:
     name: ci
     needs:
