@@ -262,8 +262,9 @@ export type NeedsYouScope = z.infer<typeof NeedsYouScope>;
 export interface NeedsYouItem {
   /** Notification id (the Inbox row this view is derived from). */
   id: string;
-  /** resume: timers Mitzo stopped retrying, offered as one operator resume. */
-  kind: 'approval' | 'question' | 'inbox' | 'resume';
+  /** resume: timers Mitzo stopped retrying, offered as one operator resume.
+   * disk: free space is below the floor, so new chats, workspaces and sub-agents are refused. */
+  kind: 'approval' | 'question' | 'inbox' | 'resume' | 'disk';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -297,6 +298,8 @@ export interface NeedsYouItem {
     path: string;
     timers: Array<{ id: string; expectedRevision: number; sessionId: string }>;
   };
+  /** kind `disk` only: the live reading and the page showing what can be reclaimed. */
+  disk?: { freeBytes: number; floorBytes: number; href: string };
 }
 export interface NeedsYouView {
   ledger: 'needs_you';
