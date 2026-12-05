@@ -186,9 +186,13 @@ it('keeps injected SDK environment out of trusted bootstrap, quotes argv and fre
   expect(payload.env).not.toHaveProperty('AUTH_PASSPHRASE');
   expect(payload.env).not.toHaveProperty('MITZO_INTERNAL_TOKEN');
   expect(payload.command).toBe("'/usr/bin/printf' 'a'\\''b' '$(cat /private/controller.json)'");
+  // With no selected account directory the provider's own default config
+  // directory and global config file are the only home stores re-allowed.
   expect(payload.config.filesystem.allowRead).toEqual([
     payload.env!.GIT_TEMPLATE_DIR,
     payload.env!.TMPDIR,
+    canonical(join(homedir(), '.claude')),
+    canonical(join(homedir(), '.claude.json')),
   ]);
   expect(payload.config.filesystem.denyRead).toEqual(expect.arrayContaining(boundary.deniedRoots));
   expect(payload.config.filesystem.denyWrite).toEqual(expect.arrayContaining(boundary.deniedRoots));

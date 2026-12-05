@@ -1,0 +1,99 @@
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative } from 'node:path';
+
+export type HomeCredentialStoreKind = 'directory' | 'file';
+
+/**
+ * Operator credential and private-history stores under $HOME that no chat
+ * sandbox may read or list. Every chat route (Local Mac Claude SDK outer
+ * sandbox, Local Mac Codex native profiles and TaskExecution runs) denies the
+ * whole subtree of each entry, including the entry itself, so neither reading
+ * a file nor listing a directory works.
+ *
+ * Deny-by-default: an entry stays denied for every chat unless the launching
+ * controller re-allows the exact path its own provider process needs (the
+ * selected account's config directory or credential file). A chat never needs
+ * another account's store, the operator's SSH/GPG keys, cloud CLI logins or
+ * shell histories; GitHub reaches it through the Mitzo broker and GH_TOKEN.
+ *
+ * Add new stores here rather than to a single route so the routes cannot drift.
+ * The kind only shapes regression fixtures; enforcement is a subtree deny for
+ * either kind. Missing entries are harmless.
+ */
+export const HOME_CREDENTIAL_STORES: ReadonlyArray<
+  readonly [relativePath: string, kind: HomeCredentialStoreKind]
+> = Object.freeze([
+  // Keys, signing and password managers.
+  ['.ssh', 'directory'],
+  ['.gnupg', 'directory'],
+  ['.password-store', 'directory'],
+  ['.config/op', 'directory'],
+  ['Library/Keychains', 'directory'],
+  // Model accounts and Mitzo private state.
+  ['.claude-mitzo-accounts', 'directory'],
+  ['.claude', 'directory'],
+  ['.claude.json', 'file'],
+  ['.claude.json.backup', 'file'],
+  ['.codex', 'directory'],
+  ['.mitzo', 'directory'],
+  ['.cursor/mcp.json', 'file'],
+  // Source hosting and package registries.
+  ['.config/gh', 'directory'],
+  ['.config/hub', 'file'],
+  ['.git-credentials', 'file'],
+  ['.config/git/credentials', 'file'],
+  ['.netrc', 'file'],
+  ['.npmrc', 'file'],
+  ['.yarnrc.yml', 'file'],
+  ['.pypirc', 'file'],
+  ['.gem/credentials', 'file'],
+  ['.cargo/credentials', 'file'],
+  ['.cargo/credentials.toml', 'file'],
+  ['.m2/settings-security.xml', 'file'],
+  // Cloud, cluster and infrastructure logins.
+  ['.aws', 'directory'],
+  ['.azure', 'directory'],
+  ['.config/gcloud', 'directory'],
+  ['.boto', 'file'],
+  ['.oci', 'directory'],
+  ['.kube', 'directory'],
+  ['.docker', 'directory'],
+  ['.vault-token', 'file'],
+  ['.terraform.d', 'directory'],
+  ['.config/openshell', 'directory'],
+  ['.config/gws', 'directory'],
+  // Browser sessions.
+  ['Library/Cookies', 'directory'],
+  ['Library/Application Support/Google/Chrome', 'directory'],
+  ['Library/Application Support/Firefox', 'directory'],
+  ['Library/Application Support/BraveSoftware', 'directory'],
+  ['Library/Application Support/Microsoft Edge', 'directory'],
+  ['Library/Application Support/Arc', 'directory'],
+  // Shell and REPL histories routinely capture pasted tokens.
+  ['.zsh_history', 'file'],
+  ['.zsh_sessions', 'directory'],
+  ['.bash_history', 'file'],
+  ['.bash_sessions', 'directory'],
+  ['.python_history', 'file'],
+  ['.node_repl_history', 'file'],
+  ['.psql_history', 'file'],
+  ['.mysql_history', 'file'],
+  ['.sqlite_history', 'file'],
+  ['.lesshst', 'file'],
+  ['.viminfo', 'file'],
+]);
+
+/** Absolute (not yet canonicalized) store paths for one home directory. */
+export function homeCredentialStoreRoots(home: string = homedir()): string[] {
+  if (!isAbsolute(home)) throw new Error('Home directory must be absolute');
+  return HOME_CREDENTIAL_STORES.map(([entry]) => join(home, entry));
+}
+
+/** True when `path` is one of `roots` or lies inside one. Callers pass
+ * canonical paths for both sides. */
+export function withinHomeCredentialStore(path: string, roots: readonly string[]): boolean {
+  return roots.some((root) => {
+    const child = relative(root, path);
+    return child === '' || (child !== '..' && !child.startsWith('../') && !isAbsolute(child));
+  });
+}

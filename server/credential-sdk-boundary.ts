@@ -62,6 +62,7 @@ import { canonical, AuthoritySnapshot, validatePath } from './sandbox-authority.
 import { getCredentialConnectionsRuntime } from './credential-connections-runtime.js';
 import type { SandboxWorkerPayload } from './sandboxed-command-worker.js';
 import { telosPrivateStorageRoots } from './telos-private-paths.js';
+import { homeCredentialStoreRoots, withinHomeCredentialStore } from './home-credential-stores.js';
 import {
   workspaceRuntimeAuthorityPaths,
   workspaceRuntimePrivateFiles,
@@ -255,6 +256,12 @@ function createSdkBoundary(
   const privateEnvironmentPatterns = ['.env.before-runtime-*', '.env.runtime-*'].map((name) =>
     join(environmentRoot, name),
   );
+  // Operator credential stores are read- and list-denied for every launch,
+  // independent of Keychain enrollment. Writes are already default-denied.
+  const homeCredentialRoots = Object.freeze([
+    ...new Set(homeCredentialStoreRoots(homedir()).map(canonical)),
+  ]);
+  homeCredentialRoots.forEach(validatePath);
   let readProjection: Readonly<SdkRepositoryReadProjection> | undefined;
   return {
     credentialIsolation,
@@ -312,6 +319,34 @@ function createSdkBoundary(
       for (const root of writableRoots)
         if (root !== '/' && (root !== accountDirectory || existsSync(root)))
           authority.capture(root);
+      // Deny-by-default home credential stores. Only this provider's own
+      // workspace, account directory, global config file (when no account
+      // directory was selected) and Vertex credential file are re-allowed;
+      // sibling accounts and every other store stay unreadable and unlistable.
+      const providerPaths = runtimeOnly
+        ? []
+        : [
+            ...writableRoots,
+            ...(options.env?.CLAUDE_CONFIG_DIR
+              ? []
+              : [join(options.env?.HOME ?? homedir(), '.claude.json')]),
+            ...(options.env?.GOOGLE_APPLICATION_CREDENTIALS
+              ? [options.env.GOOGLE_APPLICATION_CREDENTIALS]
+              : []),
+          ]
+            .filter((path) => isAbsolute(path))
+            .map(canonical);
+      const homeReadDenials = runtimeOnly ? [] : homeCredentialRoots;
+      const homeReadAllowances = providerPaths.filter((path) =>
+        withinHomeCredentialStore(path, homeReadDenials),
+      );
+      homeReadAllowances.forEach(validatePath);
+      // Writes are already outside allowWrite; also refuse them explicitly
+      // unless the store holds this launch's own writable account directory.
+      const homeWriteDenials = homeReadDenials.filter(
+        (root) =>
+          !writableRoots.some((path) => path !== '/' && withinHomeCredentialStore(path, [root])),
+      );
       const cleanup = () => {
         for (const path of [temporary, scratch]) {
           try {
@@ -418,18 +453,20 @@ function createSdkBoundary(
           filesystem: {
             denyRead: [
               ...launchDeniedRoots,
+              ...homeReadDenials,
               ...privateEnvironmentPatterns,
               ...sessions.legacyPatterns,
               sessions.root,
               temporary,
             ],
-            allowRead: [gitTemplate, scratch],
+            allowRead: [gitTemplate, scratch, ...homeReadAllowances],
             allowWrite: writableRoots,
             // The worker adds an immutable OS fence around Git metadata:
             // only repositories inside this launch's workspace may change.
             allowGitConfig: true,
             denyWrite: [
               ...launchDeniedRoots,
+              ...homeWriteDenials,
               ...privateEnvironmentPatterns,
               ...runtime.writeRoots,
               ...selectedWriteRoots,
@@ -516,7 +553,14 @@ function createSdkBoundary(
           });
         });
         transfer.end(JSON.stringify(payload));
-        const literalDenials = Object.freeze([...launchDeniedRoots, sessions.root, temporary]);
+        // The read projection omits this provider's own account re-allowance;
+        // repository helpers never need a model account or credential store.
+        const literalDenials = Object.freeze([
+          ...launchDeniedRoots,
+          ...homeReadDenials,
+          sessions.root,
+          temporary,
+        ]);
         const patternDenials = Object.freeze([
           ...privateEnvironmentPatterns,
           ...sessions.legacyPatterns,

@@ -658,6 +658,19 @@ jobs:
             throw new Error('Both SDK modes and the task runner must develop a repository through the real OS sandbox; skips are not qualification');
           }
           NODE
+      - name: Verify home credential store canaries stay unreadable through the real SDK sandbox
+        if: ${{ !cancelled() }}
+        env:
+          MITZO_TEST_OS_SANDBOX: '1'
+        run: |
+          npx vitest run server/__tests__/home-credential-canary.native.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=test-results/home-credential-canary.json
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const result = JSON.parse(readFileSync('test-results/home-credential-canary.json', 'utf8'));
+          if (!result.success || result.numPassedTests !== 3 || result.numPendingTests !== 0) {
+            throw new Error('All three home credential canary checks must execute through the real OS sandbox; skips are not qualification');
+          }
+          NODE
       - name: Verify Claude repository allocation under ancestor swaps
         if: ${{ !cancelled() }}
         env:
@@ -712,6 +725,7 @@ jobs:
           path: |
             test-results/claude-repository-setup.json
             test-results/claude-repository-allocation.json
+            test-results/home-credential-canary.json
             test-results/standalone-task-proofs.json
             test-results/native-repository-workflows-processes/
             test-results/native-repository-workflows/

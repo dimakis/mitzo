@@ -113,6 +113,20 @@ const hardFence = { ...base, [credentialGlob]: 'deny' };
 // Exercise the production profile compiler with the actual pinned process.
 const { codexNativeExecutionPolicy, codexNativePermissionProfiles } =
   await import('../server/codex-native-execution-policy.ts');
+// Synthetic canaries in every catalogued home credential store under the
+// fixture HOME (root). Probes compare inside the sandbox and print nothing.
+const { HOME_CREDENTIAL_STORES } = await import('../server/home-credential-stores.ts');
+const homeStores = HOME_CREDENTIAL_STORES.map(([entry, kind]) => {
+  const store = join(root, entry);
+  const file = kind === 'directory' ? join(store, 'mitzo-canary') : store;
+  mkdirSync(dirname(file), { recursive: true });
+  const token = createHash('sha256').update(`canary:${entry}:${root}`).digest('hex');
+  writeFileSync(file, token);
+  return { entry, file, token, directory: kind === 'directory' ? store : undefined };
+});
+const homeControl = join(root, 'not-a-credential-store', 'mitzo-canary');
+mkdirSync(dirname(homeControl), { recursive: true });
+writeFileSync(homeControl, 'ordinary home control');
 const productProfiles = codexNativePermissionProfiles(
   codexNativeExecutionPolicy({
     bindingRevision: 'offline-native-git',
@@ -120,7 +134,7 @@ const productProfiles = codexNativePermissionProfiles(
     cwd: workspace,
     readableRoots: ['/'],
     writableRoots: [workspace],
-    deniedRoots: [secrets],
+    deniedRoots: [secrets, ...homeStores.map(({ entry }) => join(root, entry))],
   }),
 );
 const profiles = {
@@ -324,6 +338,38 @@ try {
   assert.equal(git('rev-parse', 'HEAD^2'), upstream);
   assert.equal(git('status', '--porcelain', '--', 'unselected.txt'), '?? unselected.txt');
   assert.notEqual((await command('mitzo-native-agent', ['/bin/cat', secret])).exitCode, 0);
+  // Every catalogued home credential store: contents and listing denied in
+  // each production profile, while an ordinary home directory stays usable.
+  for (const profile of ['mitzo-native-ask', 'mitzo-native-agent', 'mitzo-native-auto']) {
+    assert.equal(
+      (await command(profile, ['/bin/cat', homeControl], 'home-credential-stores')).exitCode,
+      0,
+    );
+    assert.equal(
+      (await command(profile, ['/bin/ls', dirname(homeControl)], 'home-credential-stores'))
+        .exitCode,
+      0,
+    );
+    for (const store of homeStores) {
+      const read = await command(
+        profile,
+        [
+          '/bin/sh',
+          '-c',
+          'test "$(cat "$1" 2>/dev/null)" = "$2"',
+          'probe',
+          store.file,
+          store.token,
+        ],
+        'home-credential-stores',
+      );
+      assert.notEqual(read.exitCode, 0, `${profile} read ${store.entry}`);
+      if (store.directory) {
+        const list = await command(profile, ['/bin/ls', store.directory], 'home-credential-stores');
+        assert.notEqual(list.exitCode, 0, `${profile} listed ${store.entry}`);
+      }
+    }
+  }
   assert.notEqual(
     (await command('mitzo-native-agent', ['/usr/bin/touch', join(extra, 'git-escape')])).exitCode,
     0,
@@ -619,6 +665,13 @@ try {
           credentialRead: 'denied',
           outsideWrite: 'denied',
           nestedProjectSetup: 'mkdir, git init, remote add and set-url passed',
+        },
+        homeCredentialStores: {
+          canaries: homeStores.length,
+          profiles: ['mitzo-native-ask', 'mitzo-native-agent', 'mitzo-native-auto'],
+          contentRead: 'denied',
+          directoryList: 'denied',
+          ordinaryHomeControl: 'allowed',
         },
         workspaceWrite: 'allowed',
         runtimeScratch: {
