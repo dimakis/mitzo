@@ -97,7 +97,8 @@ export const MergeQueueEntryData = z.strictObject({
   deployReadySha: sha.optional(),
   postDeployChecks: z.array(text(240)).max(20).optional(),
   note: text(1000).optional(),
-  // Filled by the PR Watch feed (slice 5); a term may also set them by hand.
+  // Filled by the PR Watch feed (slice 5). Only PR Watch sets these; any
+  // other writer's values are replaced by the row's current ones.
   /** Open review threads on the head (see docs: GitHub REST shows no resolution). */
   threads: z.number().int().nonnegative().optional(),
   mergeable: z.enum(['yes', 'no', 'unknown']).optional(),
@@ -347,6 +348,8 @@ export interface NeedsYouView {
   count: number;
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
+  /** Seat-derived sources that failed for this read; their items are missing. */
+  unavailable?: Array<'merge_ready'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;

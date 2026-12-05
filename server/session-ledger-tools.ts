@@ -36,7 +36,7 @@ export interface SeatLedgerRuntime {
   seats: SeatStore;
   needsYou(seatId: string, scope: NeedsYouScope): NeedsYouView;
   /** Called after a committed append (not on replay); UI refresh only. */
-  changed?(seatId: string): void;
+  changed?(seatId: string, ledger?: StoredSeatLedgerName): void;
   /** A stored ledger as shown to readers (Workers gain live runtime state). */
   ledgerView?(seatId: string, ledger: StoredSeatLedgerName): SeatLedgerView;
   /** A new binding request: raise an Inbox approval for the operator. */
@@ -166,7 +166,7 @@ export function sessionLedgerTools(
           });
           if (receipt.status === 'appended') {
             try {
-              selected!.changed?.(receipt.seat);
+              selected!.changed?.(receipt.seat, receipt.ledger);
             } catch (cause) {
               log.warn('Seat change broadcast failed', {
                 stage: 'seat_ledger_broadcast',

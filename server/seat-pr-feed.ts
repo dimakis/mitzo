@@ -152,22 +152,39 @@ export function createSeatPrFeed(deps: {
     return written;
   }
 
-  /** Close this chat's rows for the PR in every seat except `keep`. */
-  function closeElsewhere(key: string, chatId: string, keep: string | null, reason: string) {
+  /**
+   * Close feed rows in every seat (except `keep`) that match. A row is the
+   * feed's when it carries `ownerChatId`, which only PR Watch may set; who last
+   * wrote it (often the term, annotating order or a note) does not matter.
+   */
+  function closeRows(
+    reason: string,
+    match: (row: MergeQueueEntry, seatId: string) => boolean,
+    keep: string | null = null,
+  ) {
     for (const seat of deps.seats.seats()) {
       if (seat.id === keep) continue;
-      write(seat.id, reason, (rows) => {
-        const row = rows.get(key);
-        return row && row.updatedBy === PR_WATCH_AUTHOR && row.data.ownerChatId === chatId
-          ? [{ key, op: 'close' }]
-          : [];
-      });
+      write(seat.id, reason, (rows) =>
+        [...rows.values()]
+          .filter((row) => row.data.ownerChatId !== undefined && match(row, seat.id))
+          .map((row) => ({ key: row.key, op: 'close' as const })),
+      );
     }
   }
 
   function apply(view: PrMonitorObservation): void {
     const chatId = view.subscription.conversationId;
     const key = keyOf(view);
+    const lifecycle = view.subscription.lifecycle;
+    // Deleted chat, or a Watch no longer running: the seat has no current
+    // evidence for this owner's PR, so its row closes wherever it is.
+    if (lifecycle === 'removed' || lifecycle === 'paused' || lifecycle === 'unavailable') {
+      closeRows(
+        lifecycle === 'removed' ? 'PR Watch: owner chat deleted' : 'PR Watch: stopped watching',
+        (row) => row.key === key && row.data.ownerChatId === chatId,
+      );
+      return;
+    }
     const seatId = deps.seats.feedSeat(chatId);
     if (!seatId && deps.seats.memberships(chatId).some((entry) => entry.role === 'worker'))
       reportOnce(`ambiguous:${chatId}`, 'PR Watch feed skipped a chat in several seats', {
@@ -176,30 +193,32 @@ export function createSeatPrFeed(deps: {
         chatId,
       });
     // A chat that moved seats takes its PRs with it.
-    closeElsewhere(key, chatId, seatId, 'PR Watch: owner chat left the seat');
+    closeRows(
+      'PR Watch: owner chat left the seat',
+      (row) => row.key === key && row.data.ownerChatId === chatId,
+      seatId,
+    );
     if (!seatId) return;
-    const removed = view.subscription.lifecycle === 'removed';
-    const live = removed ? null : mergeQueueLive(view, chatId);
-    if (!live && !removed) return;
+    const live = mergeQueueLive(view, chatId);
+    if (!live) return;
     const head = view.snapshot?.headSha.slice(0, 12) ?? 'unknown';
-    const finished = !live || live.gate === 'merged' || live.gate === 'dropped';
-    const source = removed
-      ? 'PR Watch: owner chat deleted'
-      : finished
-        ? `PR Watch: ${live!.gate === 'merged' ? 'merged' : 'closed'} at ${head}`
-        : `PR Watch: ${live!.gate} at ${head}`;
+    const finished = live.gate === 'merged' || live.gate === 'dropped';
+    const source = finished
+      ? `PR Watch: ${live.gate === 'merged' ? 'merged' : 'closed'} at ${head}`
+      : `PR Watch: ${live.gate} at ${head}`;
     write(seatId, source, (rows) => {
       const existing = rows.get(key);
+      // Merged or closed is final whoever observed it.
+      if (finished) return existing ? [{ key, op: 'close' }] : [];
       const owner = existing?.data.ownerChatId;
-      // One owner per PR. Another chat watching the same PR (often the seat
-      // term) never displaces a member owner, but a worker takes it from the term.
+      // One owner per PR. Another chat watching the same open PR (often the
+      // seat term) never displaces a member owner; a worker takes it from the term.
       if (owner && owner !== chatId && deps.seats.feedSeat(owner) === seatId) {
         const term = deps.seats.seat(seatId).currentTerm?.chatId;
         if (!(owner === term && deps.seats.memberships(chatId).some((m) => m.role === 'worker')))
           return [];
       }
-      if (finished) return existing ? [{ key, op: 'close' }] : [];
-      const readySince = live!.gateReady
+      const readySince = live.gateReady
         ? existing?.data.gateReady && existing.data.readySince !== undefined
           ? existing.data.readySince
           : now()
@@ -209,9 +228,9 @@ export function createSeatPrFeed(deps: {
       for (const field of FED_OPTIONAL_FIELDS) delete kept[field];
       const data: MergeQueueRow = {
         ...kept,
-        ...live!,
+        ...live,
         // A PR Watch title is never blank; keep a hand title only when it is.
-        ...(!live!.title && existing?.data.title ? { title: existing.data.title } : {}),
+        ...(!live.title && existing?.data.title ? { title: existing.data.title } : {}),
         ...(readySince !== undefined ? { readySince } : {}),
       };
       if (existing && isDeepStrictEqual(existing.data, data)) return [];
@@ -235,32 +254,42 @@ export function createSeatPrFeed(deps: {
       }
     },
     /**
-     * Reconcile from stored observations only (no GitHub read): after start
-     * and when seat membership changes, so a newly registered worker's PRs
-     * appear and a removed worker's rows close without waiting for a push.
+     * A chat was deleted: close every row it owns now. Deletion stops its
+     * Watches without publishing, so the published hook never sees it.
+     */
+    chatDeleted(chatId: string): void {
+      try {
+        closeRows('PR Watch: owner chat deleted', (row) => row.data.ownerChatId === chatId);
+      } catch (error) {
+        log.error('Merge queue rows of a deleted chat could not be closed', {
+          stage: 'seat_feed_delete',
+          code: error instanceof SeatError ? error.code : 'seat_feed_failed',
+          conversationId: chatId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    /**
+     * Reconcile from stored observations only (no GitHub read), after start
+     * and when seat membership changes: a newly registered worker's PRs appear,
+     * a removed worker's rows close, and rows of stopped Watches close. Every
+     * stored observation is applied by lifecycle (open evidence only from
+     * running Watches), so a row closed by hand never returns from a stopped one.
      */
     sync(views: Iterable<PrMonitorObservation>): void {
       for (const view of views) this.observed(view);
-      for (const seat of deps.seats.seats())
-        try {
-          write(seat.id, 'PR Watch: owner chat left the seat', (rows) =>
-            [...rows.values()]
-              .filter(
-                (row) =>
-                  row.updatedBy === PR_WATCH_AUTHOR &&
-                  row.data.ownerChatId !== undefined &&
-                  deps.seats.feedSeat(row.data.ownerChatId) !== seat.id,
-              )
-              .map((row) => ({ key: row.key, op: 'close' as const })),
-          );
-        } catch (error) {
-          log.error('Merge queue membership reconciliation failed', {
-            stage: 'seat_feed_sync',
-            code: error instanceof SeatError ? error.code : 'seat_feed_failed',
-            seatId: seat.id,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
+      try {
+        closeRows(
+          'PR Watch: owner chat left the seat',
+          (row, seatId) => deps.seats.feedSeat(row.data.ownerChatId!) !== seatId,
+        );
+      } catch (error) {
+        log.error('Merge queue membership reconciliation failed', {
+          stage: 'seat_feed_sync',
+          code: error instanceof SeatError ? error.code : 'seat_feed_failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     },
   };
 }

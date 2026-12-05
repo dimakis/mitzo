@@ -108,6 +108,15 @@ export const OPERATOR_AUTHOR = 'operator';
  * only Merge queue rows keyed by their own PR.
  */
 export const PR_WATCH_AUTHOR = 'pr-watch';
+/** Merge queue fields only PR Watch sets; other writers keep the row's values. */
+export const PR_WATCH_FIELDS = [
+  'threads',
+  'mergeable',
+  'gateReady',
+  'readySince',
+  'ownerChatId',
+  'openedAt',
+] as const;
 /** The single pre-permanent seat slice 1 shipped; folded into `mitzo` when empty. */
 const LEGACY_SEAT_ID = 'chief-of-staff';
 
@@ -1119,6 +1128,23 @@ export class SeatStore {
               currentRevision: current,
             },
           );
+        // The ready signal must reflect observed evidence: only PR Watch sets
+        // its fields. Anyone else's write keeps the row's current values (so a
+        // term can annotate order or a note on a copy of the row) or drops them.
+        if (ledger === 'merge_queue' && !input.system)
+          for (const entry of entries) {
+            if (entry.op !== 'upsert') continue;
+            const data = entry.data as Record<string, unknown>;
+            const prior = this.db
+              .prepare(
+                "SELECT data FROM seat_ledger_rows WHERE seat_id=? AND ledger='merge_queue' AND key=?",
+              )
+              .get(seat.id, entry.key) as { data: string } | undefined;
+            const kept = prior ? (JSON.parse(prior.data) as Record<string, unknown>) : {};
+            for (const field of PR_WATCH_FIELDS)
+              if (kept[field] === undefined) delete data[field];
+              else data[field] = kept[field];
+          }
         const revision = current + 1;
         const at = this.now();
         const termNumber = seat.currentTerm?.term ?? 0;

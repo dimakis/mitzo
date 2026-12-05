@@ -306,15 +306,28 @@ seat that owns the PR's chat:
   review excluded, as they repeat its report). A thread resolved without a new
   push still counts, so the row errs towards "not ready"; threads left on an
   older head are not counted, and the gate catches them.
-- **Rows close** when the PR merges or closes, or its owner chat is deleted.
+- **Only PR Watch sets the ready signal:** `threads`, `mergeable`, `gateReady`,
+  `readySince`, `ownerChatId` and `openedAt` are PR Watch's. Any other writer
+  (a term annotating order or a note on a copy of the row) keeps the row's
+  current values for them, or none on a hand-written row. Only `gateReady`
+  earns the "gate ready" badge. A row is the feed's when it carries
+  `ownerChatId`, whoever last wrote it.
+- **Rows close** when the PR merges or closes (whichever member observed it),
+  when the owner's Watch stops (paused or unavailable), and when the owner
+  chat is deleted (deletion stops Watches without publishing, so the deletion
+  path closes the chat's rows directly).
 - **Cost:** no new GitHub requests. `created_at` and the thread count come from
   responses PR Watch already reads. An observation that changes nothing writes
   nothing (no revision, no SSE). Writes are attributed to `pr-watch`, a host-only
   author that may write only Merge queue rows keyed by their own PR; tool input
   cannot claim it.
-- **Reconciliation:** at start and after seat membership changes, the feed
-  replays stored observations (local reads only) and closes rows whose owner
-  left the seat.
+- **Reconciliation:** at start and after seat membership changes (operator
+  routes, or a term writing Workers rows), the feed replays stored observations
+  (local reads only, first 200 subscriptions, truncation logged) by lifecycle
+  and closes rows whose owner left the seat. Other ledger writes do not sync.
+- **Failure isolation:** a failing merge-ready source never hides Inbox
+  requests in Needs you; the view lists it in `unavailable` and logs
+  `merge_ready_unavailable`.
 - **Wakes:** the feed never wakes a chat. PR Watch already wakes the owner on
   real events; a seat term reads the ledger at check-in.
 

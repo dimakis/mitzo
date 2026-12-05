@@ -752,12 +752,15 @@ test('PR Watch fills the Merge queue and the runtime fills Workers', async ({
   });
 
   await surface.getByRole('button', { name: /^Workers/ }).click();
-  const worker = surface.getByRole('link', { name: /Symposium PRs/ });
+  // Worker rows only (the chat behind the page also names these chats).
+  const workerRows = surface.locator('.seat-ledger-rows .seat-ledger-row-main');
+  const worker = workerRows.filter({ hasText: 'Telos 5d4d4bbe2be9e585' });
+  await expect(worker).toContainText('Symposium PRs');
   await expect(worker).toContainText('Telos 5d4d4bbe2be9e585 · #1531, #1533');
   await expect(worker.getByText('busy', { exact: true })).toBeVisible();
-  await expect(
-    surface.getByRole('link', { name: /Telos first-owner/ }).getByText('offline', { exact: true }),
-  ).toBeVisible();
+  const away = workerRows.filter({ hasText: 'Telos 146e3ebad3de9797' });
+  await expect(away).toContainText('Telos first-owner');
+  await expect(away.getByText('offline', { exact: true })).toBeVisible();
   await noHorizontalOverflow(page);
   await page.screenshot({
     path: testInfo.outputPath(

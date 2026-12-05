@@ -3948,7 +3948,12 @@ const resourceRemovals = new SessionResourceRemovalService({
   cancelPrompts: (id) => getSessionPrompts().cancelSession(id),
   restorePrompts: (id) => getSessionPrompts().store.keepSession(id),
   // Called only once release is underway; preparation merely paused them.
-  releasePassive: (id) => prMonitorController.stopConversation(id, 'deleted'),
+  releasePassive: (id) => {
+    prMonitorController.stopConversation(id, 'deleted');
+    // Deletion stops Watches without publishing, so close the chat's Merge
+    // queue rows here (logged, never thrown, inside the feed).
+    seatPrFeedRef.current?.chatDeleted(id);
+  },
 });
 const localRemoval = createLocalSessionRemoval({
   events: eventStore,
@@ -5959,10 +5964,16 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
     seatFeedSyncTimer = undefined;
     try {
       const store = eventStore.prMonitor;
+      const rows = store.listOperator('ordinary:user', 200);
+      // Renewable Watches are listed first, so truncation only drops old
+      // finished rows; still say so rather than reconcile silently in part.
+      if (rows[0]?.truncated)
+        log.warn('Merge queue sync read only the first 200 PR Watch subscriptions', {
+          stage: 'seat_feed_sync',
+          code: 'seat_feed_sync_truncated',
+        });
       seatPrFeedRef.current?.sync(
-        store
-          .listOperator('ordinary:user', 200)
-          .map((row) => store.read('ordinary:user', row.conversationId, row.id)),
+        rows.map((row) => store.read('ordinary:user', row.conversationId, row.id)),
       );
     } catch (error) {
       log.error('Merge queue sync from PR Watch failed', {
@@ -6021,9 +6032,10 @@ installSeatLedgerRuntime({
   seats: seatStore,
   needsYou: seatNeedsYou,
   ledgerView: seatLedgerView,
-  changed: () => {
+  changed: (_seatId, ledger) => {
     sseRegistry.broadcast('seats_changed', {});
-    scheduleSeatFeedSync();
+    // Only membership (a term adding or removing worker rows) moves PRs between seats.
+    if (ledger === 'workers') scheduleSeatFeedSync();
   },
   bindingRequested: (request) => {
     notificationCenter.seatBindingRequest({

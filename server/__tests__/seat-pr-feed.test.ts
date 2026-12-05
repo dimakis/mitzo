@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { PrMonitorObservation, PrMonitorSnapshot, SessionActivity } from '@mitzo/protocol';
+import type {
+  PrMonitorObservation,
+  PrMonitorSnapshot,
+  PrMonitorSubscription,
+  SessionActivity,
+} from '@mitzo/protocol';
+import { EventStore } from '../../packages/protocol/src/event-store.js';
 import { PR_WATCH_AUTHOR, SeatError, SeatStore } from '../seat-store.js';
 import {
   MERGE_READY_GRACE_MS,
@@ -62,6 +68,61 @@ function observation(
     },
   } as unknown as PrMonitorObservation;
 }
+
+/** A stored PR Watch subscription (paused, as created) for the real store. */
+const prSubscription = (chatId: string, pr: number): PrMonitorSubscription => ({
+  version: 1,
+  id: '9c6bb0d4-081f-4f55-86f8-60c703452053',
+  revision: 1,
+  operatorId: 'ordinary:user',
+  conversationId: chatId,
+  github: {
+    connectionId: '9c6bb0d4-081f-4f55-86f8-60c703452053',
+    identityRevision: '1',
+    repositoryId: 'repo',
+    prNodeId: `pr-${pr}`,
+    owner: 'dimakis',
+    name: 'mitzo',
+    pr,
+  },
+  head: null,
+  execution: {
+    binding: {
+      version: 2,
+      account: { accountId: 'a', provider: 'openai-codex', profileRevision: '1' },
+      harness: { implementation: 'codex' },
+      execution: { location: 'local', targetId: 'mac', targetRevision: '1' },
+    },
+    selectionRevision: '1',
+    profileRevision: '1',
+    workspaceId: 'w',
+  },
+  watch: null,
+  autoFix: null,
+  merge: null,
+  lifecycle: 'paused',
+  lastAttemptAt: null,
+  lastSuccessfulRefreshAt: null,
+  nextRefreshAt: null,
+  snapshotRevision: 0,
+  eligibilityRevision: 0,
+  eligibilityDigest: '0'.repeat(64),
+});
+
+/** The term rewrites a Merge queue row by hand (a copy of the row plus a patch). */
+const annotate = (seatId: string, chatId: string, key: string, patch: object) => {
+  const view = store.ledger(seatId, 'merge_queue');
+  const existing = view.entries.find((row) => row.key === key)?.data ?? {};
+  return store.append({
+    seatId,
+    ledger: 'merge_queue',
+    chatId,
+    expectedRevision: view.revision,
+    requestId: uuid(),
+    source: 'term annotation',
+    entries: [{ key, data: { ...existing, ...patch } }],
+  });
+};
 
 const term = (seatId: string, chatId: string, expectedTerm = 0) =>
   store.startTerm({ seatId, chatId, reason: 'bound', expectedTerm, requestId: uuid() });
@@ -237,10 +298,14 @@ describe('PR Watch feed', () => {
     ).toMatchObject({ code: 'seat_worker_elsewhere' });
   });
 
-  it("moves a worker's rows with it when it changes seats", () => {
+  it("moves a worker's rows with it when it changes seats, even after the term annotated them", () => {
+    term('mitzo', 't');
     worker('mitzo', 'w');
     const feed = createSeatPrFeed({ seats: store });
     feed.observed(observation('w', 1));
+    // The term annotates the row, so the term (not PR Watch) last wrote it.
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { note: 'after #1504' });
+    expect(queue('mitzo').entries[0]!.updatedBy).toBe('t');
     store.removeWorker({ seatId: 'mitzo', chatId: 'w', requestId: uuid() });
     worker('work-cos', 'w');
     feed.sync([observation('w', 1)]);
@@ -263,6 +328,70 @@ describe('PR Watch feed', () => {
     const revision = queue('mitzo').revision;
     feed.observed(observation('t', 1, { ciGate: 'red' }));
     expect(queue('mitzo').revision).toBe(revision);
+    // Merged is final whoever observed it (the owner's Watch may be stopped).
+    feed.observed(observation('t', 1, { state: 'merged' }));
+    expect(queue('mitzo').entries).toEqual([]);
+  });
+
+  it("closes a row when its owner's Watch stops, and a stopped Watch never brings it back", () => {
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    feed.observed(observation('w', 2));
+    feed.sync([observation('w', 1, {}, 'paused'), observation('w', 2, {}, 'unavailable')]);
+    expect(queue('mitzo').entries).toEqual([]);
+    expect(store.history('mitzo', 'merge_queue').writes.at(-1)!.source).toBe(
+      'PR Watch: stopped watching',
+    );
+    const revision = queue('mitzo').revision;
+    feed.sync([observation('w', 1, {}, 'paused')]);
+    expect(queue('mitzo').revision).toBe(revision);
+  });
+
+  it('closes a deleted chat’s rows through the real PR Watch store and on deletion', () => {
+    worker('mitzo', 'w');
+    const events = new EventStore(':memory:');
+    try {
+      events.upsertSession({ sessionId: 'w' });
+      const subscription = prSubscription('w', 1);
+      events.prMonitor.create('create', subscription);
+      const feed = createSeatPrFeed({ seats: store });
+      feed.observed(observation('w', 1));
+      feed.observed(observation('w', 2));
+      events.prMonitor.stopConversation('w', 'deleted');
+      // Deletion publishes nothing; a sync of the stored state closes the row.
+      feed.sync(events.prMonitor.list('ordinary:user', 'w'));
+      expect(queue('mitzo').entries.map((row) => row.key)).toEqual(['dimakis/mitzo#2']);
+      // The deletion hook closes every row the chat owns.
+      feed.chatDeleted('w');
+      expect(queue('mitzo').entries).toEqual([]);
+    } finally {
+      events.close();
+    }
+  });
+
+  it('lets only PR Watch set the ready signal; a term annotation keeps the observed values', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    // A hand row cannot claim to be gate-ready or owned.
+    annotate('mitzo', 't', 'dimakis/mitzo#7', {
+      pr: { repo: 'dimakis/mitzo', number: 7 },
+      gate: 'ready',
+      gateReady: true,
+      readySince: 1,
+      ownerChatId: 'w',
+    });
+    expect(queue('mitzo').entries[0]!.data).not.toHaveProperty('gateReady');
+    expect(queue('mitzo').entries[0]!.data).not.toHaveProperty('ownerChatId');
+    const feed = createSeatPrFeed({ seats: store, now: () => 42 });
+    feed.observed(observation('w', 1, { threads: 1 }));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { gateReady: true, threads: 0, note: 'ship it' });
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      gateReady: false,
+      threads: 1,
+      ownerChatId: 'w',
+      note: 'ship it',
+    });
   });
 
   it('allows PR Watch to write only Merge queue rows keyed by their own PR', () => {
@@ -413,5 +542,37 @@ describe('Workers runtime and Needs you', () => {
       ['gone', 'Owner offline: 2 PRs ready to merge'],
       ['idle', 'Owner offline: 1 PR ready to merge'],
     ]);
+  });
+
+  it('keeps Inbox requests in Needs you when the merge-ready source fails, and marks it unavailable', () => {
+    const view = needsYouView({
+      seatId: 'mitzo',
+      seats: store,
+      inbox: {
+        reconcile: () => undefined,
+        store: {
+          inboxFeed: () => ({
+            items: [
+              {
+                id: 'n1',
+                kind: 'approval',
+                title: 'Approve Bash: npm test',
+                body: 'npm test',
+                createdAt: 1,
+                resolvedAt: null,
+              } as never,
+            ],
+            total: 1,
+          }),
+        },
+      },
+      sessionTitle: () => undefined,
+      seatItems: () => {
+        throw new Error('unreadable PR Watch row');
+      },
+      now: 10,
+    });
+    expect(view.items.map((item) => item.id)).toEqual(['n1']);
+    expect(view.unavailable).toEqual(['merge_ready']);
   });
 });

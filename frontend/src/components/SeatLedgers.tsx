@@ -135,7 +135,8 @@ function MergeQueueRow({
     data.deploy ?? null,
     data.deployReadySha ? `ready ${data.deployReadySha.slice(0, 8)}` : null,
   ].filter(Boolean);
-  const ready = data.gateReady ?? data.gate === 'ready';
+  // Only PR Watch evidence earns the 'gate ready' badge; a hand row shows its own gate.
+  const ready = data.gateReady === true;
   const title = `${data.order !== undefined ? `${data.order}. ` : ''}#${data.pr.number}${data.title ? ` ${data.title}` : ''}`;
   const body = (
     <>
@@ -161,10 +162,7 @@ function MergeQueueRow({
             ))}
         </small>
       </span>
-      <State
-        value={ready ? 'ready' : data.gate}
-        label={ready ? 'gate ready' : data.gate === 'ready' ? 'not ready' : data.gate}
-      />
+      <State value={ready ? 'ready' : data.gate} label={ready ? 'gate ready' : data.gate} />
       <span className="seat-ledger-row-go" aria-hidden="true">
         <UiIcon name="forward" size={16} />
       </span>
@@ -316,7 +314,7 @@ function provenance(
 ) {
   if (ledger === 'needs_you') {
     const needs = view as NeedsYouView;
-    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}`;
+    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}${needs.unavailable?.includes('merge_ready') ? ' · ready PRs couldn’t be checked' : ''}`;
   }
   const stored = view as SeatLedgerView;
   if (!stored.revision) return 'No writes yet. Agents append through the Ledger tool.';
