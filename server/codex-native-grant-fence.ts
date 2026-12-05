@@ -2,6 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { NativeApprovalRequest } from './codex-native-permission-protocol.js';
+import { operatorCredentialStoreRoots } from './home-credential-stores.js';
 
 function canonical(path: string): string {
   if (!isAbsolute(path) || path.includes('\0') || resolve(path) !== path)
@@ -110,7 +111,9 @@ export function nativeGrantFence(
     }
   }
   const capture = () => {
-    const denied = deniedRoots.map(canonical);
+    // The full credential-store catalog, including absent stores the bounded
+    // native policy omits: a grant can never pre-authorize a future store.
+    const denied = [...deniedRoots, ...operatorCredentialStoreRoots()].map(canonical);
     const protectedWrites = writeProtectedRoots.map(canonical);
     return grants.map(({ path, write }) => {
       const target = canonical(path);

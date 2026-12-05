@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { TASK_EXECUTION_INSTRUCTIONS } from './task-execution-definitions.js';
 import { PR_WATCH_STATUS_GUIDANCE } from './native-project-instructions.js';
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { canonical } from './sandbox-authority.js';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { MitzoMode, AccountBinding } from '@mitzo/protocol';
 import type { ManagedSession } from './session-registry.js';
@@ -12,6 +14,28 @@ import {
   workspaceRuntimeSelectorEntries,
 } from './workspace-runtime-private-paths.js';
 import { codexNativeExecutionPolicy } from './codex-native-execution-policy.js';
+import { homeCredentialStoreRoots } from './home-credential-stores.js';
+
+/** Native policy root lists are bounded (256 entries, 64 KiB) through every
+ * persisted snapshot and native helper. The home credential catalog therefore
+ * enters a native policy only for stores that exist: an absent store has no
+ * content to read, Codex writes stay confined to the workspace, and a store
+ * created later changes the recomposed policy, which forces fresh admission
+ * before the next native command. The grant fence and host file guards keep
+ * checking the full catalog. Every non-catalog private root is always kept;
+ * an uninspectable store (any error but ENOENT) stays denied. */
+export function presentCredentialStoreDenials(roots: readonly string[]): string[] {
+  const catalog = new Set(homeCredentialStoreRoots(homedir()).map(canonical));
+  return roots.filter((root) => {
+    if (!catalog.has(root)) return true;
+    try {
+      lstatSync(root);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  });
+}
 
 /** Reuses the admitted host tool owner's actual scope: Read is host-readable
  * except private roots; Bash omits a narrower readableRoots policy. An explicit
@@ -67,7 +91,7 @@ export function composeOwnedLocalNativeExecutionPolicyForWorkspace(
   // One fresh complete snapshot for this composition only. Every invocation
   // reloads the actual profile roots and retained/configured private roots.
   const privatePaths = privateCodexPathSnapshot(loadAccountProfiles().privateCodexRoots());
-  const deniedRoots = privatePaths.roots;
+  const deniedRoots = presentCredentialStoreDenials(privatePaths.roots);
   const workspaces = [...selection.workspaceRoots];
   const selectors = workspaceRuntimeSelectorEntries();
   const contains = (root: string, path: string) => {

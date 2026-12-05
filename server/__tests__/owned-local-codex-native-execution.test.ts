@@ -201,10 +201,10 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
   expect(thread.developerInstructions).not.toContain(
     'Another repository needs its own verified preparation',
   );
-  // The host gh config store is a credential store: denied, never granted.
-  const threadConfig = JSON.stringify(thread.config);
-  expect(threadConfig).toMatch(/\.config\/gh":"deny"/);
-  expect(threadConfig).not.toMatch(/\.config\/gh[^"]*":"(?:read|write)"/);
+  // The host gh config store is a credential store: never granted. (It is in
+  // the profile's deny entries only when it exists; the grant fence below
+  // refuses it either way.)
+  expect(JSON.stringify(thread.config)).not.toMatch(/\.config\/gh[^"]*":"(?:read|write)"/);
   // The sandbox cannot read the Keychain, so the host login reaches native
   // commands only through this private thread frame, never argv or prompts.
   expect(

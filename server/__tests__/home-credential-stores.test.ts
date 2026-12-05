@@ -12,6 +12,10 @@ import {
   codexNativePermissionProfiles,
 } from '../codex-native-execution-policy.js';
 import { HOME_CREDENTIAL_STORES, homeCredentialStoreRoots } from '../home-credential-stores.js';
+import { presentCredentialStoreDenials } from '../owned-local-codex-native-policy.js';
+import { nativeGrantFence } from '../codex-native-grant-fence.js';
+import { NativeApprovalRequestSchema } from '../codex-native-permission-protocol.js';
+import { writeFileSync } from 'node:fs';
 
 const mocked = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock('node:child_process', async (original) => ({
@@ -184,4 +188,47 @@ it('Codex native profiles and TaskExecution roots deny every home store, includi
   } finally {
     rmSync(workspace, { recursive: true, force: true });
   }
+});
+
+it('native policy carries only present stores, keeps other private roots, and fits the root bound', () => {
+  const home = homedir();
+  const present = join(home, '.ssh');
+  const presentFile = join(home, '.netrc');
+  mkdirSync(present, { recursive: true });
+  writeFileSync(presentFile, 'synthetic');
+  const other = join(home, 'retained-private-root');
+  try {
+    const catalog = homeCredentialStoreRoots(home).map(canonical);
+    const kept = presentCredentialStoreDenials([...catalog, canonical(other)]);
+    expect(kept).toEqual(
+      expect.arrayContaining([canonical(present), canonical(presentFile), canonical(other)]),
+    );
+    expect(kept).not.toContain(canonical(join(home, '.aws')));
+    // Even with every store present, the catalog leaves most of the 256-root
+    // native bound for retained private roots.
+    expect(catalog.length).toBeLessThanOrEqual(96);
+  } finally {
+    rmSync(present, { recursive: true, force: true });
+    rmSync(presentFile, { force: true });
+  }
+});
+
+it('the native grant fence refuses absent stores the bounded policy omits', () => {
+  const absent = join(homedir(), '.aws');
+  rmSync(absent, { recursive: true, force: true });
+  const request = NativeApprovalRequestSchema.parse({
+    method: 'item/commandExecution/requestApproval',
+    id: 'absent-store',
+    params: {
+      threadId: 'thread',
+      turnId: 'turn',
+      itemId: 'item',
+      startedAtMs: Date.now(),
+      kind: 'command',
+      environmentId: 'local',
+      command: 'aws sts get-caller-identity',
+      additionalPermissions: { network: null, fileSystem: { read: [absent], write: null } },
+    },
+  });
+  expect(() => nativeGrantFence(request, [], [])).toThrow(/protected filesystem boundary/);
 });
