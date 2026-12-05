@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import {
+  SEAT_LEDGER_ENTRY_EXAMPLES,
+  describeSeatLedgerEntry,
   DEFAULT_SEAT_ROTATION_POLICY,
   DEFAULT_SEAT_SEEDS,
   SEAT_ID_PATTERN,
@@ -146,6 +148,8 @@ interface SeatRow {
   seat_class: SeatClass;
   permanent: number;
   sort: number;
+  charter: string | null;
+  worker_charter: string | null;
   archived_at: number | null;
   readable_labels: string | null;
   rotation: string | null;
@@ -290,6 +294,9 @@ export class SeatStore {
     add('seats', 'permanent', 'INTEGER NOT NULL DEFAULT 0');
     add('seats', 'sort', 'INTEGER NOT NULL DEFAULT 1000');
     add('seat_ledger_rows', 'label', "TEXT NOT NULL DEFAULT 'work'");
+    // Seat charters: null means the built-in default (seat-charter.ts).
+    add('seats', 'charter', 'TEXT');
+    add('seats', 'worker_charter', 'TEXT');
     // Slice 6: user-managed seats. Null policy columns mean the class defaults.
     add('seats', 'archived_at', 'INTEGER');
     add('seats', 'readable_labels', 'TEXT');
@@ -614,6 +621,8 @@ export class SeatStore {
     readableLabels?: SeatCreateInput['readableLabels'];
     rotation?: SeatRotationPolicy;
     symposiumProfileId?: string | null;
+    charter?: string | null;
+    workerCharter?: string | null;
   }): SeatRecord {
     const seatClass = input.seatClass ?? 'work';
     const labels = this.labelPolicy(seatClass, input.readableLabels);
@@ -637,7 +646,8 @@ export class SeatStore {
         const created = this.db
           .prepare(
             `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class,
-               sort, readable_labels, rotation, symposium_profile_id) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+               sort, readable_labels, rotation, symposium_profile_id, charter, worker_charter)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
           )
           .run(
             id,
@@ -650,6 +660,8 @@ export class SeatStore {
             JSON.stringify(labels),
             rotation ? JSON.stringify(rotation) : null,
             input.symposiumProfileId ?? null,
+            input.charter?.trim() || null,
+            input.workerCharter?.trim() || null,
           ).changes;
         if (!created) throw new SeatError('seat_exists', 'Seat already exists', { seat: id });
         return this.seat(id);
@@ -735,7 +747,8 @@ export class SeatStore {
         this.db
           .prepare(
             `UPDATE seats SET title=?, scope=?, seat_class=?, readable_labels=?, rotation=?,
-               symposium_profile_id=?, telos_item_id=?, revision=revision+1 WHERE id=?`,
+               symposium_profile_id=?, telos_item_id=?, charter=?, worker_charter=?,
+               revision=revision+1 WHERE id=?`,
           )
           .run(
             title,
@@ -747,6 +760,11 @@ export class SeatStore {
               ? seat.symposiumProfileId
               : input.symposiumProfileId,
             input.telosItemId === undefined ? (seat.telosItemId ?? '') : (input.telosItemId ?? ''),
+            // Charters: a string replaces, null restores the default, omitted keeps.
+            input.charter === undefined ? seat.charter : (input.charter?.trim() ?? null),
+            input.workerCharter === undefined
+              ? seat.workerCharter
+              : (input.workerCharter?.trim() ?? null),
             id,
           );
         return this.seat(id);
@@ -897,6 +915,8 @@ export class SeatStore {
       archivedAt: row.archived_at ?? null,
       revision: row.revision ?? 0,
       telosItemId: row.telos_item_id || null,
+      charter: row.charter ?? null,
+      workerCharter: row.worker_charter ?? null,
       createdAt: row.created_at,
       currentTerm: current ? term(current) : null,
     };
@@ -1266,6 +1286,14 @@ export class SeatStore {
           index,
           path: parsed.error.issues[0]?.path.join('.') ?? '',
           issue: parsed.error.issues[0]?.message ?? 'invalid',
+          // Every failing field, the expected shape and a valid example, so
+          // the caller can fix the write without reading the source.
+          issues: parsed.error.issues.slice(0, 10).map((item) => ({
+            path: item.path.join('.'),
+            issue: item.message,
+          })),
+          expected: describeSeatLedgerEntry(ledger),
+          example: SEAT_LEDGER_ENTRY_EXAMPLES[ledger],
         });
       // One worker identity: membership, own-report checks and Needs you all read it.
       if (ledger === 'workers' && (parsed.data as { chatId: string }).chatId !== entry.key)
@@ -1273,6 +1301,7 @@ export class SeatStore {
           ledger,
           index,
           path: 'chatId',
+          example: SEAT_LEDGER_ENTRY_EXAMPLES.workers,
         });
       // An explicit label is part of the write record; the seat class is the default.
       return {
