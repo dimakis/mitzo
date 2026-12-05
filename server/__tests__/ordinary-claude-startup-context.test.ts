@@ -42,6 +42,7 @@ vi.mock('../hook-bridge.js', async (original) => ({
   loadProjectHooks: vi.fn(),
 }));
 
+const TASK_RULES = '# Task rules\nKeep the admitted branch.';
 const cleanups: Array<() => void | Promise<void>> = [];
 beforeEach(() => {
   resetOfflineUserEnvironment();
@@ -96,8 +97,15 @@ async function fixture(personal: boolean, consumeInput = false) {
     credentialIsolation: true,
   } as never);
   const knowledge = await import('../published-host-knowledge.js');
-  const first = hostKnowledgePublication(f.root, 'a', 'Accepted shared memory');
-  const second = hostKnowledgePublication(f.root, 'b', 'Next accepted shared memory');
+  // The task checkout is an MGMT checkout: its AGENTS.md is the published one.
+  const first = hostKnowledgePublication(f.root, 'a', 'Accepted shared memory', '0644', TASK_RULES);
+  const second = hostKnowledgePublication(
+    f.root,
+    'b',
+    'Next accepted shared memory',
+    '0644',
+    TASK_RULES,
+  );
   const reconcile = vi.fn().mockResolvedValueOnce(first).mockResolvedValue(second);
   // Startup reaching publication reconcile is an event, not a deadline: a loaded
   // CI shard can take longer than vi.waitFor's 1 s default to get there.
@@ -173,10 +181,7 @@ async function fixture(personal: boolean, consumeInput = false) {
       );
       return;
     }
-    await writeFile(
-      join(selected.workspace.directory!, 'AGENTS.md'),
-      '# Task rules\nKeep the admitted branch.',
-    );
+    await writeFile(join(selected.workspace.directory!, 'AGENTS.md'), TASK_RULES);
     const authority = new OrdinaryLocalVertexSdkAuthority({
       store: f.events,
       custody: f.events.getOrdinaryLocalVertexCustody(selected.sessionId)!,
@@ -432,6 +437,14 @@ it.each([false, true])(
     expect(append(0)).toContain(x.first.sourceCommit);
     expect(append(0)).toContain('ReadKnowledge with action published');
     expect(append(0)).toContain('PrepareLocalRepository');
+    // Prompt snapshot (ordinary chat, MGMT workspace): AGENTS.md once, as the
+    // published copy; no lead-only Telos tool guidance; no redundant pointer
+    // to re-read CLAUDE.md and .cursor/rules/ beside the injected context.
+    expect(append(0).split(TASK_RULES)).toHaveLength(2);
+    expect(append(0)).not.toContain('# Project instructions');
+    expect(append(0)).not.toContain('Read CLAUDE.md and .cursor/rules/');
+    expect(append(0)).not.toMatch(/[Uu]se TelosGetItem|[Uu]se TelosUpdateItem/);
+    expect(append(0)).toContain('Ordinary chats use TelosManageItem read/update.');
     expect(x.calls[0].settingSources).toEqual([]);
     // Native per-account/per-checkout memory would strand learning where other
     // accounts and engines cannot reach it; CaptureMemoryCandidate is the path.
