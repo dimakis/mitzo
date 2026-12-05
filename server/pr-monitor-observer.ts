@@ -80,6 +80,8 @@ const reviewSchema = z.object({
   revision: z.iso.datetime(),
   state: z.enum(['changes_requested', 'approved', 'dismissed', 'commented']),
   verdict: z.enum(['merge', 'fix', 'human_decision']).optional(),
+  /** Issues the Centaur report lists, follow-ups included (absent when unstated). */
+  issues: z.number().int().nonnegative().optional(),
   findings: z
     .array(z.object({ id: ref, revision: ref, blocking: z.boolean(), resolved: z.boolean() }))
     .max(100),
@@ -456,10 +458,12 @@ export class PrMonitorObserver {
             : `${pull}/reviews/${encodeURIComponent(review.id)}`,
       });
       // The newest eligible verdict on this head (Centaur publishes one per head).
-      const verdict =
-        [...currentReviews.values()]
-          .filter((r) => r.verdict)
-          .sort((a, b) => (a.revision < b.revision ? 1 : -1))[0]?.verdict ?? null;
+      const newestVerdict = [...currentReviews.values()]
+        .filter((r) => r.verdict)
+        .sort((a, b) => (a.revision < b.revision ? 1 : -1))[0];
+      const verdict = newestVerdict?.verdict ?? null;
+      // Issues that report lists, follow-ups included; null when it states none.
+      const centaurIssues = newestVerdict ? (newestVerdict.issues ?? null) : undefined;
       for (const review of currentReviews.values()) {
         if (review.state === 'approved')
           findings.push({
@@ -561,6 +565,7 @@ export class PrMonitorObserver {
           ...(opening.state === 'open' ? { checks } : {}),
           ...(gate !== undefined ? { gate } : {}),
           ...(threads !== undefined ? { threads } : {}),
+          ...(centaurIssues !== undefined ? { centaurIssues } : {}),
         },
         findings,
         refreshAfterMs: prMonitorRefreshAfter({

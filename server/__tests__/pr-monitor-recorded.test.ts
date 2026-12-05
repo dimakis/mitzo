@@ -189,6 +189,7 @@ it('publishes complete evidence for a real gate-ready dimakis/mitzo PR head', as
     ci: 'passed',
     checks: { total: 34, passed: 34, failed: 0, pending: 0 },
     verdict: 'merge',
+    centaurIssues: 0,
     gate: 'success',
     threads: 0,
     mergeable: true,
@@ -199,7 +200,7 @@ it('publishes complete evidence for a real gate-ready dimakis/mitzo PR head', as
   expect(w.endpoints.filter((e) => e !== '/user')).toHaveLength(7);
   const status = w.status();
   expect(status.ci.label).toBe('All 34 checks passed');
-  expect(status.review.label).toBe('Centaur: merge');
+  expect(status.review.label).toBe('Centaur: LGTM, no issues found');
   expect(status.gate.label).toBe('Centaur final LGTM: success');
   expect(status.gateReady).toEqual({ ready: true, label: 'Gate-ready for this head' });
 });
@@ -232,6 +233,51 @@ it('treats the real startup_failure gate run as absent and reports running and f
   expect(status.ci.label).toBe('6 of 29 checks failing');
   expect(status.gateReady.ready).toBe(false);
   expect(status.gateReady.label).toContain('green CI');
+});
+
+it('is not gate-ready for a merge verdict with follow-ups or a review thread on the head', async () => {
+  // Dimitri's merge rule: only "LGTM — no issues found" with 0 threads merges.
+  const base = pr1529();
+  const reviews = (base.reviews as { commit_id: string; body: string }[]).map((r) =>
+    r.commit_id === base.pull.head.sha
+      ? {
+          ...r,
+          body: r.body
+            .replace('LGTM — no issues found.', 'Found **2** issue(s).')
+            .replace('- Non-blocking follow-ups: 0', '- Non-blocking follow-ups: 2'),
+        }
+      : r,
+  );
+  const followUps = watch({ ...base, reviews });
+  await followUps.observe();
+  expect(followUps.view().snapshot).toMatchObject({ verdict: 'merge', centaurIssues: 2 });
+  const status = followUps.status();
+  expect(status.review).toEqual({
+    state: 'centaur_merge_followups',
+    label: 'Centaur: merge, 2 follow-ups open',
+  });
+  expect(status.gateReady).toEqual({
+    ready: false,
+    label: 'Waiting for 2 Centaur follow-ups fixed',
+  });
+
+  const thread = watch({
+    ...base,
+    threads: [
+      {
+        id: 1,
+        original_commit_id: base.pull.head.sha,
+        created_at: '2026-12-03T03:40:00Z',
+        user: { login: 'someone' },
+      },
+    ],
+  });
+  await thread.observe();
+  expect(thread.view().snapshot).toMatchObject({ centaurIssues: 0, threads: 1 });
+  expect(thread.status().gateReady).toEqual({
+    ready: false,
+    label: 'Waiting for review threads resolved',
+  });
 });
 
 it('keeps the latest live run per check name over cancelled or superseded duplicates', async () => {

@@ -40,6 +40,7 @@ async function serve(page: Page, theme: string) {
   // 34 check runs, Centaur merge verdict and final LGTM, no threads).
   Object.assign(ready.snapshot!, {
     verdict: 'merge',
+    centaurIssues: 0,
     mergeable: true,
     checks: { total: 34, passed: 34, failed: 0, pending: 0 },
     gate: 'success',
@@ -231,7 +232,7 @@ for (const theme of ['dark', 'light'])
     await expect(card.locator('code')).toHaveText(PR_FIXTURE_HEAD.slice(0, 7));
     await expect(card).toContainText('Current · last successful refresh 1 min ago');
     await expect(card).toContainText('All 34 checks passed');
-    await expect(card).toContainText('Centaur: merge');
+    await expect(card).toContainText('Centaur: LGTM, no issues found');
     await expect(card).toContainText('Centaur final LGTM: success');
     await expect(card).toContainText('No review threads on this head');
     await expect(card).toContainText('Gate-ready for this head');

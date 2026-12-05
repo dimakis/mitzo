@@ -402,6 +402,7 @@ it('reports merge conflicts and only new top-level review threads on the current
         revision: '2026-12-03T09:00:00Z',
         state: 'approved',
         verdict: 'merge',
+        issues: 1,
         findings: [],
       },
       {

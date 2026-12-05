@@ -59,6 +59,9 @@ export function readPrStatus(input: PrStatusInput, callerConversationId: string,
       state: snap?.state ?? null,
       ci: { state: status.ci.state, label: status.ci.label, checks: snap?.checks ?? null },
       centaurVerdict: snap?.verdict ?? null,
+      // Issues the current Centaur report lists (follow-ups included); the merge
+      // rule needs 0 ("LGTM — no issues found"). Null when unstated.
+      centaurIssues: snap?.centaurIssues ?? null,
       centaurFinalLgtm: snap?.gate ?? null,
       reviewThreadsOnHead: snap?.threads ?? null,
       mergeable: snap?.mergeable ?? null,

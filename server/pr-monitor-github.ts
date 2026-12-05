@@ -264,6 +264,7 @@ export function createPrMonitorGitHubReader(options: {
       let findings: z.infer<typeof report>['findings'] = [];
       let state = r.state.toLowerCase();
       let verdict: string | undefined;
+      let issues: number | null | undefined;
       if (
         r.commit_id === request.headSha &&
         authors.has(r.user.login.toLowerCase()) &&
@@ -284,6 +285,7 @@ export function createPrMonitorGitHubReader(options: {
           findings = centaur.findings;
           state = centaur.state;
           verdict = centaur.verdict;
+          issues = centaur.issues;
         } else if (r.state === 'CHANGES_REQUESTED') {
           // Free text never becomes a finding; only the bounded report does.
           let parsed: z.infer<typeof report>;
@@ -308,6 +310,7 @@ export function createPrMonitorGitHubReader(options: {
         state,
         findings,
         ...(verdict ? { verdict } : {}),
+        ...(issues !== undefined && issues !== null ? { issues } : {}),
       });
     }
     const commentsResponse = await get(
@@ -338,6 +341,7 @@ export function createPrMonitorGitHubReader(options: {
         state: parsed.state,
         findings: parsed.findings,
         verdict: parsed.verdict,
+        ...(parsed.issues !== null ? { issues: parsed.issues } : {}),
       });
     }
     // New review threads opened on this head (top-level inline comments) by an

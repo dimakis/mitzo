@@ -190,6 +190,10 @@ export const PrMonitorSnapshotSchema = z.strictObject({
   gate: z.enum(['success', 'pending', 'failure', 'error']).nullable().optional(),
   /** Top-level review threads opened on this head. REST exposes no resolution. */
   threads: z.number().int().nonnegative().optional(),
+  /** Issues listed by the current Centaur report, non-blocking follow-ups
+   * included. 0 means "LGTM — no issues found"; null when the report states no
+   * count. The merge rule requires 0, so a merge verdict with follow-ups is not clean. */
+  centaurIssues: z.number().int().nonnegative().nullable().optional(),
 });
 export type PrMonitorSnapshot = z.infer<typeof PrMonitorSnapshotSchema>;
 export type PrMonitorEvent = PrMonitorFinding & {

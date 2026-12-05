@@ -508,12 +508,22 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     needsYouReason,
     ci: { state: ci, label: snap ? ciLabel(ci, snap.checks) : 'Unknown' },
     review: {
-      state: verdict ? `centaur_${verdict}` : review,
+      // A merge verdict that still lists follow-ups is not a clean LGTM.
+      state:
+        verdict === 'merge' && snap?.centaurIssues
+          ? 'centaur_merge_followups'
+          : verdict
+            ? `centaur_${verdict}`
+            : review,
       label: !snap
         ? 'Unknown'
-        : verdict
-          ? verdictLabels[verdict]
-          : (reviewLabels[review] ?? review),
+        : verdict === 'merge' && snap.centaurIssues === 0
+          ? 'Centaur: LGTM, no issues found'
+          : verdict === 'merge' && snap.centaurIssues
+            ? `Centaur: merge, ${snap.centaurIssues} follow-up${snap.centaurIssues === 1 ? '' : 's'} open`
+            : verdict
+              ? verdictLabels[verdict]
+              : (reviewLabels[review] ?? review),
     },
     merge: {
       state: merged ? 'merged' : conflict ? 'conflict' : (snap?.state ?? 'unknown'),
@@ -554,6 +564,8 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
       ci,
       verdict,
       gate: snap?.gate ?? null,
+      centaurIssues: snap?.centaurIssues,
+      threads: snap?.threads,
       mergeable: snap?.mergeable ?? null,
       current: freshness.state === 'current',
     }),
@@ -584,6 +596,8 @@ function gateReadiness(input: {
   ci: string;
   verdict: string | null;
   gate: string | null;
+  centaurIssues: number | null | undefined;
+  threads: number | undefined;
   mergeable: boolean | null;
   current: boolean;
 }): { ready: boolean; label: string } {
@@ -591,7 +605,18 @@ function gateReadiness(input: {
   const missing: string[] = [];
   if (input.ci !== 'passed') missing.push('green CI');
   if (input.verdict !== 'merge') missing.push('Centaur merge verdict');
+  // Dimitri's merge rule (2026-12-05, enforced by pr_merge_gate): Centaur must
+  // report "LGTM — no issues found"; a merge verdict with follow-ups is not clean.
+  else if (input.centaurIssues !== 0)
+    missing.push(
+      input.centaurIssues
+        ? `${input.centaurIssues} Centaur follow-ups fixed`
+        : 'a clean Centaur LGTM',
+    );
   if (input.gate !== 'success') missing.push('Centaur final LGTM');
+  // REST exposes no thread resolution, so any thread on the head holds readiness.
+  if (input.threads !== 0)
+    missing.push(input.threads ? 'review threads resolved' : 'thread evidence');
   if (input.mergeable !== true) missing.push('mergeable');
   if (!input.current) missing.push('current evidence');
   return missing.length
