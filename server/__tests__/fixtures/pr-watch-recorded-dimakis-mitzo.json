@@ -1,0 +1,1185 @@
+{
+  "note": "Recorded from dimakis/mitzo on 2026-12-05 via the GitHub REST endpoints PR Watch reads; trimmed to the fields it parses.",
+  "pr1529": {
+    "pull": {
+      "node_id": "PR_kwDOR2Rn9s8AAAABTuIXXg",
+      "number": 1529,
+      "title": "feat(seats): three permanent seats, chat binding, seat row, Ledgers and Seat info",
+      "state": "closed",
+      "merged": true,
+      "mergeable": null,
+      "mergeable_state": "unknown",
+      "head": {
+        "sha": "2f0ab012714390f854e200bd6acb5c4a05dca702"
+      },
+      "base": {
+        "sha": "d4af46f09a8dbceeb0a8f14d13cb23f24ef340e1",
+        "repo": {
+          "node_id": "R_kgDOR2Rn9g",
+          "name": "mitzo",
+          "owner": {
+            "login": "dimakis"
+          }
+        }
+      }
+    },
+    "checkRuns": {
+      "total_count": 34,
+      "check_runs": [
+        {
+          "id": 143997448118,
+          "name": "ci",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:57:23Z",
+          "completed_at": "2026-12-03T03:57:38Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143997448118",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143997310954,
+          "name": "Complete joined acceptance coverage",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:57:03Z",
+          "completed_at": "2026-12-03T03:57:21Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143997310954",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994407044,
+          "name": "Compile and source preflight",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:29:41Z",
+          "completed_at": "2026-12-03T03:33:03Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994407044",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994403502,
+          "name": "Telos joined acceptance (macOS 2/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:06Z",
+          "completed_at": "2026-12-03T03:38:38Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994403502",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994402677,
+          "name": "Build shared frontend assets",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:29:51Z",
+          "completed_at": "2026-12-03T03:33:23Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994402677",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994402026,
+          "name": "Browser interaction tests",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:05Z",
+          "completed_at": "2026-12-03T03:39:34Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994402026",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994388590,
+          "name": "Select CI jobs",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:29:41Z",
+          "completed_at": "2026-12-03T03:29:49Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994388590",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994385575,
+          "name": "Telos supplemental owner journeys (Linux 2/2)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:05Z",
+          "completed_at": "2026-12-03T03:38:40Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994385575",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994383364,
+          "name": "Telos supplemental owner journeys (Linux 1/2)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:05Z",
+          "completed_at": "2026-12-03T03:37:57Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994383364",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994342341,
+          "name": "Connections browser regression",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:49:13Z",
+          "completed_at": "2026-12-03T03:49:22Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994342341",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994340921,
+          "name": "Offline layouts (desktop-chromium 3/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:47:39Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994340921",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994340459,
+          "name": "Offline layouts (mobile-chromium 2/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:49:11Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994340459",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994340396,
+          "name": "unit-validation",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:48:58Z",
+          "completed_at": "2026-12-03T03:49:21Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994340396",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994340288,
+          "name": "Offline layouts (mobile-chromium 3/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:46:26Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994340288",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994340286,
+          "name": "Offline layouts (desktop-chromium 2/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:49:03Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994340286",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994340193,
+          "name": "Offline layouts (desktop-chromium 1/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:24Z",
+          "completed_at": "2026-12-03T03:46:06Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994340193",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339517,
+          "name": "Offline layouts (mobile-chromium 1/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:49:09Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339517",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339498,
+          "name": "Core checks",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:37:05Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339498",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339471,
+          "name": "Unit tests (4/4)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:24Z",
+          "completed_at": "2026-12-03T03:44:27Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339471",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339351,
+          "name": "Native Swift tests and builds",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:45:22Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339351",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339343,
+          "name": "Complete prepared consumer coverage",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:45:42Z",
+          "completed_at": "2026-12-03T03:45:58Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339343",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339290,
+          "name": "Offline layouts (mobile-webkit 4/4)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:47:23Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339290",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339282,
+          "name": "Unit tests (2/4)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:45:36Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339282",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339253,
+          "name": "Offline layouts (mobile-webkit 1/4)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:24Z",
+          "completed_at": "2026-12-03T03:48:23Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339253",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994339029,
+          "name": "Composed prepared repository consumers (Linux delivery)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:06Z",
+          "completed_at": "2026-12-03T03:40:53Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994339029",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994338887,
+          "name": "Unit tests (3/4)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:25Z",
+          "completed_at": "2026-12-03T03:48:56Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994338887",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994338809,
+          "name": "Offline layouts (mobile-webkit 2/4)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:24Z",
+          "completed_at": "2026-12-03T03:44:37Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994338809",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994338635,
+          "name": "Unit tests (1/4)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:24Z",
+          "completed_at": "2026-12-03T03:44:24Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994338635",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994338561,
+          "name": "Telos joined acceptance (macOS 3/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:05Z",
+          "completed_at": "2026-12-03T03:40:48Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994338561",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994338459,
+          "name": "Offline layouts (mobile-webkit 3/4)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:26Z",
+          "completed_at": "2026-12-03T03:45:35Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994338459",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994338025,
+          "name": "Native repository and authorization workflows",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:06Z",
+          "completed_at": "2026-12-03T03:46:14Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994338025",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994337601,
+          "name": "Composed prepared repository consumers (Linux publication)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:33:05Z",
+          "completed_at": "2026-12-03T03:45:40Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994337601",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143994336330,
+          "name": "Telos joined acceptance (macOS 1/3)",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:49:58Z",
+          "completed_at": "2026-12-03T03:57:01Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028065150/job/143994336330",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127190022622
+          }
+        },
+        {
+          "id": 143987926689,
+          "name": "signal",
+          "head_sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-03T03:34:35Z",
+          "completed_at": "2026-12-03T03:34:38Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47028698329/job/143987926689",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 127191634865
+          }
+        }
+      ]
+    },
+    "status": {
+      "sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+      "state": "success",
+      "total_count": 1,
+      "statuses": [
+        {
+          "id": 60514758870,
+          "context": "Centaur final LGTM",
+          "state": "success",
+          "updated_at": "2026-12-03T03:34:53Z"
+        }
+      ]
+    },
+    "reviews": [
+      {
+        "id": 6163060147,
+        "commit_id": "0c726d87439a1ce3331f8fe808659753e90b8bd6",
+        "state": "COMMENTED",
+        "submitted_at": "2026-12-03T03:10:06Z",
+        "user": {
+          "login": "dimakis"
+        },
+        "body": "<!-- centaur:sha:0c726d87439a1ce3331f8fe808659753e90b8bd6 -->\n## Centaur Review\n\nFound **1** issue(s) (1 warning).\n\n### Convergence\n**Recommendation:** `fix` — All blocking findings are new and marked fixable.\n\n- New blocking findings: 1\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n- Verified resolved findings: 4\n\n\n### `frontend/src/lib/cos-seat.ts`\n_This delta fixes all six earlier findings. One problem is new: the frontend still explains `seat_label_conflict` only as a work-to-personal refusal, so refusals in the new personal-to-work direction show a false reason. The fixes: class rule in both directions, durable `seat_chat_history` with backfill, the class check on a term's worker writes, the join check before handover snapshots, requester-named banners in Seat info, worker-before-former-term precedence, and route tests for the projection._\n\n- 🟡 **bugs** (L150) `CEN-76A5BDB9E7CD`: This delta makes `seat_label_conflict` work in both directions, but `seatErrorMessage` still maps every case to 'This chat has seen work data, so it can’t join a personal seat.' It returns that known-code text before it looks at the server's message. If the operator tries to register a Personal CoS term or worker on Mitzo or Work CoS (Seat info, the ⋯ menu Seat dialog, or approving a binding), the alert gives a false reason and names the wrong kind of seat. The server already sends the right message ('A chat that has been part of a personal seat cannot join a work seat'). Fix: write direction-neutral copy, or prefer the server message for this code. Add a frontend test for the work-seat direction. The Seat info Labels text for work seats ('Work and personal data.') could also say that chats that have joined a personal seat can't join. `[fixable]` `[blocking]`\n\n\n<!-- centaur:job:dimakis/mitzo:1529:0c726d87439a1ce3331f8fe808659753e90b8bd6:0 -->\n\nReview result only. Merging also requires green CI for this exact head."
+      },
+      {
+        "id": 6163272226,
+        "commit_id": "2f0ab012714390f854e200bd6acb5c4a05dca702",
+        "state": "COMMENTED",
+        "submitted_at": "2026-12-03T03:34:29Z",
+        "user": {
+          "login": "dimakis"
+        },
+        "body": "<!-- centaur:sha:2f0ab012714390f854e200bd6acb5c4a05dca702 -->\n## Centaur Review\n\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** `merge` — No blocking in-scope findings remain.\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n- Verified resolved findings: 1\n\n\n<!-- centaur:job:dimakis/mitzo:1529:2f0ab012714390f854e200bd6acb5c4a05dca702:0 -->\n\nReview result only. Merging also requires green CI for this exact head."
+      }
+    ],
+    "comments": [
+      {
+        "id": 7365481577,
+        "updated_at": "2026-12-03T02:27:27Z",
+        "user": {
+          "login": "dimakis"
+        },
+        "body": "<!-- centaur:sha:1c030736e278e8a4f82f52b9cf51032f6b78488f -->\n## Centaur Review\n\nFound **4** issue(s) (3 warning).\n\n### Convergence\n**Recommendation:** `fix` — All blocking findings are new and marked fixable.\n\n- New blocking findings: 3\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 1\n- Repeated/deferred findings: 0\n- Verified resolved findings: 0\n\n\n### `server/seat-store.ts`\n_The permanent seats, binding routes and seat chat UI largely hold together, but three issues should block merge. First, a personal-seat chat can still join a work seat and read work data. Second, removing a worker erases the history the personal-seat check relies on. Third, Seat info asks the operator to approve binding requests without saying which chat is asking. A smaller follow-up: a refused handover can still write a Telos snapshot._\n\n- 🟡 **unsafe_assumptions** (L330) `CEN-4FCEF190ECD1`: The label check only runs in one direction. `assertCanJoin` stops chats with work-seat history from joining a personal seat. It does not stop the current Personal CoS term (or a personal worker) from joining a work seat. `seat-permanent.test.ts` does exactly this: it registers `personal-term` as a `work-cos` worker. That chat can then run `Ledger read seatId=work-cos` and see work data while it is still the personal term. It can also copy that data into personal ledgers, where it gets the default `personal` label. This breaks the stated rule that Personal CoS never reads work data. Fix: refuse to bind a chat with current personal-seat membership to a work seat, or end that membership first. Alternatively, record the policy decision explicitly. `[fixable]` `[blocking]`\n- 🟡 **bugs** (L760) `CEN-5FC1C35B8667`: The docs promise that a chat that 'is or was a term or worker of a work seat cannot join a personal seat'. `assertCanJoin` checks `memberships()`, which reads worker status from the current `seat_ledger_rows`. `removeWorker` (and a worker's own `close`) deletes that row. After removal, a chat that read work ledgers as a worker can register with, or become the term of, `personal-cos`. Former workers need a durable membership record, for example derived from `seat_ledger_writes` worker entries or a separate history table, so the personal-seat check covers them. `[fixable]` `[blocking]`\n\n\n### `frontend/src/components/SeatDialogs.tsx`\n_The permanent seats, binding routes and seat chat UI largely hold together, but three issues should block merge. First, a personal-seat chat can still join a work seat and read work data. Second, removing a worker erases the history the personal-seat check relies on. Third, Seat info asks the operator to approve binding requests without saying which chat is asking. A smaller follow-up: a refused handover can still write a Telos snapshot._\n\n- 🟡 **bugs** (L383) `CEN-9137C8F8A083`: Seat info lists pending requests under 'Requests from chats' using `BindingRequestBanner`. That banner was written for the requesting chat's own view: it says 'This chat asks to become the … term' and the button says 'Make this chat the … term'. It never shows `request.chatId` or the chat's name. From Seat info, and from the Today card's 'Review request' button, the operator can approve giving seat authority to an unidentified chat. The UI contract requires readable chat names for new relationships. Add a mode for use outside the requesting chat that names the requesting chat (title plus short id, with a link) and changes the copy and button text. `[fixable]` `[blocking]`\n\n\n### `server/seat-snapshot.ts`\n_The permanent seats, binding routes and seat chat UI largely hold together, but three issues should block merge. First, a personal-seat chat can still join a work seat and read work data. Second, removing a worker erases the history the personal-seat check relies on. Third, Seat info asks the operator to approve binding requests without saying which chat is asking. A smaller follow-up: a refused handover can still write a Telos snapshot._\n\n- 🔵 **bugs** (L238) `CEN-B955E989F4AE`: `handoverSeat` only checks `expectedTerm` before writing the snapshot. The new join checks (`seat_label_conflict`, `seat_term_held_elsewhere`, `seat_already_member`) run later, inside `startTerm`. A refused handover still saves a Telos snapshot revision for a rotation that never happened. This hits stale approvals and operator binds in particular. Run `assertCanJoin` before `snapshotSeat`; keep the in-transaction check as well. `[fixable]` `[follow-up]`\n\n\n<!-- centaur:job:dimakis/mitzo:1529:1c030736e278e8a4f82f52b9cf51032f6b78488f:0 -->\n\nReview result only. Merging also requires green CI for this exact head."
+      },
+      {
+        "id": 7365937832,
+        "updated_at": "2026-12-03T02:51:35Z",
+        "user": {
+          "login": "dimakis"
+        },
+        "body": "<!-- centaur:sha:876aac503deb1688e8e67df3f47413114baa0e56 -->\n## Centaur Review\n\nFound **5** issue(s) (4 warning).\n\n### Convergence\n**Recommendation:** `human_decision` — Previously reported blocking findings remain unresolved.\n\n- New blocking findings: 1\n- Unresolved blocking findings: 3\n- Non-blocking follow-ups: 1\n- Repeated/deferred findings: 3\n- Verified resolved findings: 0\n\n\n### `frontend/src/lib/cos-seat.ts`\n_The delta moves seat-row membership from the per-chat endpoint into the shared `GET /api/seats` list, but the client puts `former_term` ahead of `worker`, which the server does not. A re-registered worker is therefore shown as 'read-only history'. The three earlier blocking findings (label direction, durable worker history, unnamed requester in Seat info) aren't addressed by this delta._\n\n- 🟡 **bugs** (L88) `CEN-846A606849DD`: `chatSeatMembership` puts `former_term` ahead of `worker`. The server's `SeatStore.memberships()` does the opposite: a current worker row replaces `former_term`, and Ledger authorization uses that order. `assertCanJoin` only refuses current holders, so an ended term can be registered as a worker of the same seat. That chat can still read and append ledgers, but the seat row now labels it '<Seat> · Term N ended · read-only history'. Before this delta, the row used the server's `/api/seats/chat/:id` result, which correctly showed a worker. The UI now understates the chat's authority to the operator. Fix: check `workerChatIds` before `formerTerms`, matching the server, and add a test with a chat that is both. `[fixable]` `[blocking]`\n\n\n### `server/seat-routes.ts`\n_The delta moves seat-row membership from the per-chat endpoint into the shared `GET /api/seats` list, but the client puts `former_term` ahead of `worker`, which the server does not. A re-registered worker is therefore shown as 'read-only history'. The three earlier blocking findings (label direction, durable worker history, unnamed requester in Seat info) aren't addressed by this delta._\n\n- 🔵 **missing_tests** (L71) `CEN-D13D6C76139D`: The seat row now gets roles only from the new `SeatSummary.workerChatIds`/`formerTerms` fields. No server test covers them: `seat-routes.test.ts` doesn't assert them in `GET /api/seats`, for example after a worker is removed or a term ends. The frontend tests use hand-built fixtures, so a projection error on the server (closed worker rows, open terms) would slip through. `[fixable]` `[follow-up]`\n\n\n### `server/seat-store.ts`\n_The delta moves seat-row membership from the per-chat endpoint into the shared `GET /api/seats` list, but the client puts `former_term` ahead of `worker`, which the server does not. A re-registered worker is therefore shown as 'read-only history'. The three earlier blocking findings (label direction, durable worker history, unnamed requester in Seat info) aren't addressed by this delta._\n\n- 🟡 **unsafe_assumptions** (L330) `CEN-4FCEF190ECD1`: This delta doesn't change it: `assertCanJoin` still allows the current Personal CoS term or a personal worker to join a work seat. That chat can then read work ledgers and copy their data into personal ledgers. `[fixable]` `[blocking]`\n- 🟡 **bugs** (L668) `CEN-5FC1C35B8667`: This delta doesn't change it: `memberships()` still gets worker status from current `seat_ledger_rows`. Once a work-seat worker is removed, it can join `personal-cos`. The new `workerChatIds` projection has the same limit. `[fixable]` `[blocking]`\n\n\n### `frontend/src/components/SeatDialogs.tsx`\n_The delta moves seat-row membership from the per-chat endpoint into the shared `GET /api/seats` list, but the client puts `former_term` ahead of `worker`, which the server does not. A re-registered worker is therefore shown as 'read-only history'. The three earlier blocking findings (label direction, durable worker history, unnamed requester in Seat info) aren't addressed by this delta._\n\n- 🟡 **bugs** (L377) `CEN-9137C8F8A083`: This delta doesn't change it: Seat info still shows pending requests with `BindingRequestBanner`, which uses 'This chat asks…' and 'Make this chat the … term'. It never names the requesting chat, so the operator approves seat authority for a chat they can't identify. `[fixable]` `[blocking]`\n\n\n<!-- centaur:job:dimakis/mitzo:1529:876aac503deb1688e8e67df3f47413114baa0e56:0 -->\n\nReview result only. Merging also requires green CI for this exact head."
+      },
+      {
+        "id": 7366558294,
+        "updated_at": "2026-12-03T03:25:52Z",
+        "user": {
+          "login": "dimakis"
+        },
+        "body": "Centaur re-review skipped for `0c726d87`: this head already has a Centaur verdict. The `centaur:rereview` label was added by @dimakis. The request label has been removed; an operator can request a review directly if this is wrong."
+      }
+    ],
+    "threads": [
+      {
+        "id": 4779384735,
+        "original_commit_id": "0c726d87439a1ce3331f8fe808659753e90b8bd6",
+        "created_at": "2026-12-03T03:10:06Z",
+        "user": {
+          "login": "dimakis"
+        },
+        "pull_request_review_id": 6163060147
+      }
+    ]
+  },
+  "pr1526": {
+    "pull": {
+      "node_id": "PR_kwDOR2Rn9s8AAAABTnfSOw",
+      "number": 1526,
+      "title": "fix(disk): show \"Not enough disk\" in chats and Needs you instead of a broken chat",
+      "state": "open",
+      "merged": false,
+      "mergeable": true,
+      "mergeable_state": "blocked",
+      "head": {
+        "sha": "4e204956d85d22036e9808d1b6130311617617a2"
+      },
+      "base": {
+        "sha": "f2f694241e27d6fff3b0a5540efcbefc6a431ca7",
+        "repo": {
+          "node_id": "R_kgDOR2Rn9g",
+          "name": "mitzo",
+          "owner": {
+            "login": "dimakis"
+          }
+        }
+      }
+    },
+    "checkRuns": {
+      "total_count": 29,
+      "check_runs": [
+        {
+          "id": 145701497888,
+          "name": "Complete prepared consumer coverage",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "queued",
+          "conclusion": null,
+          "started_at": "2026-12-05T14:09:23Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145701497888",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905057,
+          "name": "Offline layouts (mobile-webkit 4/4)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T14:04:16Z",
+          "completed_at": "2026-12-05T14:16:41Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905057",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905056,
+          "name": "Unit tests (2/4)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "in_progress",
+          "conclusion": null,
+          "started_at": "2026-12-05T14:14:06Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905056",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905039,
+          "name": "Offline layouts (desktop-chromium 1/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T14:01:21Z",
+          "completed_at": "2026-12-05T14:13:43Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905039",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905036,
+          "name": "Offline layouts (mobile-chromium 2/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "in_progress",
+          "conclusion": null,
+          "started_at": "2026-12-05T14:04:52Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905036",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905030,
+          "name": "Offline layouts (mobile-webkit 3/4)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T14:03:53Z",
+          "completed_at": "2026-12-05T14:15:39Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905030",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905024,
+          "name": "Offline layouts (mobile-webkit 2/4)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "in_progress",
+          "conclusion": null,
+          "started_at": "2026-12-05T14:09:05Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905024",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905021,
+          "name": "Offline layouts (mobile-chromium 1/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-12-05T14:01:30Z",
+          "completed_at": "2026-12-05T14:15:52Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905021",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905019,
+          "name": "Offline layouts (mobile-chromium 3/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-12-05T14:02:00Z",
+          "completed_at": "2026-12-05T14:15:07Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905019",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905015,
+          "name": "Offline layouts (desktop-chromium 3/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "in_progress",
+          "conclusion": null,
+          "started_at": "2026-12-05T14:13:01Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905015",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697905000,
+          "name": "Offline layouts (desktop-chromium 2/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-12-05T14:00:09Z",
+          "completed_at": "2026-12-05T14:12:48Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697905000",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697904968,
+          "name": "Offline layouts (mobile-webkit 1/4)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-12-05T13:57:28Z",
+          "completed_at": "2026-12-05T14:09:42Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697904968",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697904962,
+          "name": "Unit tests (3/4)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-12-05T14:01:25Z",
+          "completed_at": "2026-12-05T14:11:53Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697904962",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697904960,
+          "name": "Unit tests (4/4)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "in_progress",
+          "conclusion": null,
+          "started_at": "2026-12-05T14:11:00Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697904960",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697904949,
+          "name": "Unit tests (1/4)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "in_progress",
+          "conclusion": null,
+          "started_at": "2026-12-05T14:03:56Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697904949",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697904946,
+          "name": "Core checks",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "failure",
+          "started_at": "2026-12-05T13:59:14Z",
+          "completed_at": "2026-12-05T14:03:55Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697904946",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697904945,
+          "name": "Native Swift tests and builds",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "queued",
+          "conclusion": null,
+          "started_at": "2026-12-05T13:56:41Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697904945",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697434047,
+          "name": "Telos supplemental owner journeys (Linux 2/2)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:55:58Z",
+          "completed_at": "2026-12-05T14:03:32Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697434047",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697434025,
+          "name": "Telos joined acceptance (macOS 2/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:56:51Z",
+          "completed_at": "2026-12-05T14:03:12Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697434025",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697434020,
+          "name": "Telos joined acceptance (macOS 1/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "queued",
+          "conclusion": null,
+          "started_at": "2026-12-05T13:54:58Z",
+          "completed_at": null,
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697434020",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697434012,
+          "name": "Native repository and authorization workflows",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T14:03:14Z",
+          "completed_at": "2026-12-05T14:15:50Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697434012",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697434001,
+          "name": "Telos joined acceptance (macOS 3/3)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T14:02:41Z",
+          "completed_at": "2026-12-05T14:11:56Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697434001",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697433973,
+          "name": "Composed prepared repository consumers (Linux publication)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:55:17Z",
+          "completed_at": "2026-12-05T14:09:23Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697433973",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697433970,
+          "name": "Composed prepared repository consumers (Linux delivery)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:55:12Z",
+          "completed_at": "2026-12-05T14:03:51Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697433970",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697433950,
+          "name": "Telos supplemental owner journeys (Linux 1/2)",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:55:10Z",
+          "completed_at": "2026-12-05T14:00:06Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697433950",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145697433916,
+          "name": "Browser interaction tests",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:55:07Z",
+          "completed_at": "2026-12-05T14:01:59Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145697433916",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145696824895,
+          "name": "Build shared frontend assets",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:53:15Z",
+          "completed_at": "2026-12-05T13:56:41Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145696824895",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145695909437,
+          "name": "Select CI jobs",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:52:36Z",
+          "completed_at": "2026-12-05T13:52:44Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145695909437",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        },
+        {
+          "id": 145695909108,
+          "name": "Compile and source preflight",
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "success",
+          "started_at": "2026-12-05T13:52:27Z",
+          "completed_at": "2026-12-05T13:54:57Z",
+          "html_url": "https://github.com/dimakis/mitzo/actions/runs/47527079118/job/145695909108",
+          "app": {
+            "id": 15368
+          },
+          "check_suite": {
+            "id": 128516192341
+          }
+        }
+      ]
+    },
+    "status": {
+      "sha": "4e204956d85d22036e9808d1b6130311617617a2",
+      "state": "pending",
+      "total_count": 1,
+      "statuses": [
+        {
+          "id": 60748174570,
+          "context": "Centaur final LGTM",
+          "state": "pending",
+          "updated_at": "2026-12-05T14:12:31Z"
+        }
+      ]
+    },
+    "workflowRuns": {
+      "total_count": 2,
+      "workflow_runs": [
+        {
+          "id": 47527079129,
+          "name": "Centaur merge gate",
+          "workflow_id": 373322971,
+          "run_number": 7644,
+          "run_attempt": 1,
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "completed",
+          "conclusion": "startup_failure",
+          "event": "pull_request_target"
+        },
+        {
+          "id": 47527079118,
+          "name": "CI",
+          "workflow_id": 254576135,
+          "run_number": 8931,
+          "run_attempt": 1,
+          "head_sha": "4e204956d85d22036e9808d1b6130311617617a2",
+          "status": "queued",
+          "conclusion": null,
+          "event": "pull_request"
+        }
+      ]
+    },
+    "startupFailureJobs": {
+      "total_count": 0,
+      "jobs": []
+    }
+  }
+}

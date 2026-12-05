@@ -177,6 +177,19 @@ export const PrMonitorSnapshotSchema = z.strictObject({
   verdict: z.enum(['merge', 'fix', 'human_decision']).nullable().optional(),
   /** False when GitHub reports a merge conflict with the base; null while unknown. */
   mergeable: z.boolean().nullable().optional(),
+  /** Latest check run per name plus commit statuses (gate excluded). */
+  checks: z
+    .strictObject({
+      total: z.number().int().nonnegative(),
+      passed: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      pending: z.number().int().nonnegative(),
+    })
+    .optional(),
+  /** The commit-specific "Centaur final LGTM" status; null when not reported. */
+  gate: z.enum(['success', 'pending', 'failure', 'error']).nullable().optional(),
+  /** Top-level review threads opened on this head. REST exposes no resolution. */
+  threads: z.number().int().nonnegative().optional(),
 });
 export type PrMonitorSnapshot = z.infer<typeof PrMonitorSnapshotSchema>;
 export type PrMonitorEvent = PrMonitorFinding & {
@@ -205,7 +218,13 @@ export type PrMonitorDiagnostic = {
     | 'quota_delayed';
   stage: 'read' | 'publish' | 'reconcile';
   nextRefreshAt: number | null;
+  /** Stable machine cause for incomplete/read failures, e.g. "ci_check_head_mismatch". */
+  cause?: string;
+  /** The response field the cause refers to, e.g. "check_runs[3].head_sha". */
+  field?: string;
 };
+export const PR_MONITOR_CAUSE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+export const PR_MONITOR_FIELD_PATTERN = /^[A-Za-z0-9_.[\]]{1,120}$/;
 /** Observation outbox only. Delivery owns command allocation and native receipts. */
 export type PrMonitorObservation = {
   compactedEvents: number;

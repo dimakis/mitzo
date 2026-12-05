@@ -405,39 +405,26 @@ it.each(['merged', 'closed'] as const)(
 it('completes a head with several workflow runs through the actual GitHub reader budget', async () => {
   const f = fixture();
   const runs = Array.from({ length: 6 }, (_, i) => ({
-    id: 100 + i,
-    workflow_id: 10 + i,
-    run_number: 1,
-    run_attempt: 1,
+    id: 1000 + i,
+    name: `test ${i}`,
     head_sha: head,
     status: 'completed',
+    conclusion: i === 3 ? 'failure' : 'success',
+    started_at: '2026-11-21T11:00:00Z',
+    completed_at: '2026-11-21T12:00:00Z',
+    html_url: `https://github.com/owner/repo/actions/runs/${100 + i}/job/${1000 + i}`,
+    app: { id: 15368 },
+    check_suite: { id: 100 + i },
   }));
   const endpoints: string[] = [];
   const transport = vi.fn(async (endpoint: string) => {
     endpoints.push(endpoint);
     const data = endpoint.endsWith('/user')
       ? { id: 42 }
-      : endpoint.includes('/jobs')
-        ? (() => {
-            const run = Number(/runs\/(\d+)\//.exec(endpoint)![1]);
-            return {
-              total_count: 1,
-              jobs: [
-                {
-                  id: run * 10,
-                  name: 'test',
-                  status: 'completed',
-                  conclusion: run === 103 ? 'failure' : 'success',
-                  head_sha: head,
-                  run_id: run,
-                  run_attempt: 1,
-                  completed_at: '2026-11-21T12:00:00Z',
-                },
-              ],
-            };
-          })()
-        : endpoint.includes('/actions/runs')
-          ? { total_count: runs.length, workflow_runs: runs }
+      : endpoint.includes('/status?')
+        ? { sha: head, total_count: 0, statuses: [] }
+        : endpoint.includes('/check-runs')
+          ? { total_count: runs.length, check_runs: runs }
           : endpoint.includes('/reviews') || endpoint.includes('/comments')
             ? []
             : {
@@ -472,7 +459,8 @@ it('completes a head with several workflow runs through the actual GitHub reader
   expect(f.view().snapshot).toMatchObject({ complete: true, ci: 'failed' });
   // Principal attestation brackets the collection: opening and closing PR reads only.
   expect(endpoints.filter((e) => e.endsWith('/user'))).toHaveLength(2);
-  expect(endpoints).toHaveLength(8 + runs.length);
+  // One check-runs page and one status read, whatever the number of workflows.
+  expect(endpoints).toHaveLength(9);
   expect(endpoints.length).toBeLessThanOrEqual(PR_MONITOR_MAX_REQUESTS);
 });
 it('backs off a primary rate-limit 403 until its reset instead of stopping the Watch', async () => {

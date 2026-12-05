@@ -31,6 +31,7 @@ import {
 } from './auth.js';
 import { createApplicationPrMonitor } from './pr-monitor-application.js';
 import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
+import { setPrStatusSource } from './pr-status-tool.js';
 import {
   executeTrustedGitHubReadResponse,
   installTrustedGitHubReadQuota,
@@ -4064,6 +4065,14 @@ const prMonitorVisibleSession = (id: string) => {
   );
 };
 const prMonitorSessionTitle = (id: string) => eventStore.getSession(id)?.summary ?? undefined;
+// One shared PR status source for every session's agent (PrStatus tool).
+setPrStatusSource({
+  rows: () =>
+    prMonitorController.cachedOverview(prMonitorVisibleSession).map((row) => ({
+      ...row,
+      title: prMonitorSessionTitle(row.conversationId) ?? null,
+    })),
+});
 mountObservedRouter(
   app,
   '/api/sessions/:id/access-grants',

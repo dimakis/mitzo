@@ -4,6 +4,7 @@ import { prMonitorAuthors, type PrMonitorAuthorPolicy } from './pr-monitor-autho
 import type { PrMonitorReadPort, PrMonitorReadRequest } from './pr-monitor-observer.js';
 import type { GitHubReadResponse } from './github-read-response.js';
 import { createLogger } from './logger.js';
+import { incomplete } from './pr-monitor-incomplete.js';
 const log = createLogger('pr-monitor');
 const number = z.number().int().positive(),
   sha = z.string().regex(/^[a-f0-9]{40}$/),
@@ -23,27 +24,49 @@ export const githubMonitorPullSchema = z.object({
     repo: z.object({ node_id: reference, name: reference, owner: z.object({ login: reference }) }),
   }),
 });
-const run = z.object({
+const checkRun = z.object({
   id: number,
-  workflow_id: number,
-  run_number: number,
-  run_attempt: number,
+  name: z.string().min(1).max(200),
   head_sha: sha,
-  status: z
-    .enum(['queued', 'waiting', 'pending', 'requested', 'in_progress', 'completed'])
-    .optional(),
-  conclusion: z.string().nullable().optional(),
-});
-const job = z.object({
-  id: number,
-  name: z.string().min(1).max(150),
-  status: z.enum(['queued', 'waiting', 'pending', 'in_progress', 'completed']),
-  conclusion: z.string().nullable(),
-  head_sha: sha,
-  run_id: number,
-  run_attempt: number,
+  status: z.string().max(40),
+  conclusion: z.string().max(40).nullable(),
+  started_at: z.string().nullable().optional(),
   completed_at: z.string().nullable(),
+  html_url: z.string().max(500).nullable().optional(),
+  app: z.object({ id: number }).nullable().optional(),
+  check_suite: z.object({ id: number }).nullable().optional(),
 });
+const commitStatus = z.object({
+  id: number,
+  context: z.string().min(1).max(255),
+  state: z.enum(['success', 'pending', 'failure', 'error']),
+  updated_at: z.string(),
+});
+/** The commit status the repository's Centaur merge gate publishes. */
+export const CENTAUR_GATE_CONTEXT = 'Centaur final LGTM';
+/** Every non-completed status (queued, waiting, requested, pending, in_progress)
+ * is pending; an unknown completed conclusion is refused, never guessed. */
+function checkStatus(status: string, conclusion: string | null) {
+  if (status !== 'completed') return 'pending' as const;
+  switch (conclusion) {
+    case 'success':
+      return 'passed' as const;
+    case 'failure':
+    case 'timed_out':
+    case 'action_required':
+    case 'startup_failure':
+      return 'failed' as const;
+    case 'cancelled':
+    case 'stale':
+      return 'cancelled' as const;
+    case 'skipped':
+      return 'skipped' as const;
+    case 'neutral':
+      return 'neutral' as const;
+    default:
+      return null;
+  }
+}
 const review = z.object({
   id: number,
   commit_id: sha,
@@ -66,14 +89,6 @@ const reviewComment = z.object({
   user: z.object({ login: reference }),
   pull_request_review_id: number.nullable().optional(),
 });
-/** Completed runs whose conclusion needs no job-level evidence: no failure can
- * hide inside them, so their jobs are not read (one request saved per run). A
- * cancelled run is read: a job may have failed before the cancellation. */
-const SETTLED_RUN: Record<string, 'passed' | 'skipped' | 'neutral'> = {
-  success: 'passed',
-  skipped: 'skipped',
-  neutral: 'neutral',
-};
 /** Malformed Centaur reports already logged (comment id and revision), so a
  * report that stays on the head is reported once, not on every observation. */
 const unparsedReported = new Set<string>();
@@ -152,101 +167,90 @@ export function createPrMonitorGitHubReader(options: {
         },
       };
     }
-    if (!request.headSha) throw Error('incomplete');
+    if (!request.headSha) throw incomplete('head_unknown', 'headSha');
     if (request.resource === 'ci') {
+      // Check runs are what GitHub's PR checks show: one per job, any app, with
+      // filter=latest dropping re-run attempts. A workflow that never started
+      // (startup_failure, e.g. a pull_request_target gate) creates no check run,
+      // so it neither blinds the Watch nor reads as a failed job. This replaced
+      // the runs+jobs walk, whose completed zero-job runs made every
+      // observation of dimakis/mitzo PRs incomplete.
       const response = await get(
-        `${root}/actions/runs?head_sha=${request.headSha}&per_page=100&page=${request.page}`,
+        `${root}/commits/${request.headSha}/check-runs?filter=latest&per_page=100&page=${request.page}`,
       );
       if (response.status !== 200) return response;
-      const runs = z
+      const page = z
         .object({
           total_count: z.number().int().nonnegative(),
-          workflow_runs: z.array(run).max(100),
+          check_runs: z.array(checkRun).max(100),
         })
         .parse(response.data);
-      const items = [];
-      for (const r of runs.workflow_runs) {
-        if (r.head_sha !== request.headSha) throw Error('incomplete');
-        const settled = r.status === 'completed' ? SETTLED_RUN[r.conclusion ?? ''] : undefined;
-        if (settled) {
+      const items: Record<string, unknown>[] = [];
+      page.check_runs.forEach((c, index) => {
+        if (c.head_sha !== request.headSha)
+          throw incomplete('ci_check_head_mismatch', `check_runs[${index}].head_sha`);
+        const status = checkStatus(c.status, c.conclusion);
+        if (!status)
+          throw incomplete('ci_check_conclusion_unknown', `check_runs[${index}].conclusion`);
+        items.push({
+          id: String(c.id),
+          headSha: c.head_sha,
+          // One slot per app and check name: duplicate suites (re-triggered or
+          // concurrency-cancelled workflow runs) collapse to the latest live run.
+          slot: `check:${c.app?.id ?? 0}:${c.name}`,
+          runId: String(c.check_suite?.id ?? c.id),
+          runNumber: 1,
+          attempt: 1,
+          rank: Date.parse(c.started_at ?? c.completed_at ?? '') || 0,
+          ...(c.html_url && /^https:\/\/github\.com\/[^?#]+$/.test(c.html_url)
+            ? { url: c.html_url }
+            : {}),
+          status,
+          completedAt: c.completed_at,
+        });
+      });
+      let gate: string | null | undefined;
+      if (request.page === 1) {
+        // Commit statuses arrive once per head: latest per context. The
+        // commit-specific Centaur gate is reported separately, not as CI.
+        const statusResponse = await get(`${root}/commits/${request.headSha}/status?per_page=100`);
+        if (statusResponse.status !== 200) return statusResponse;
+        const combined = z
+          .object({
+            sha,
+            total_count: z.number().int().nonnegative(),
+            statuses: z.array(commitStatus).max(100),
+          })
+          .parse(statusResponse.data);
+        if (combined.sha !== request.headSha) throw incomplete('status_head_mismatch', 'sha');
+        if (combined.total_count > combined.statuses.length)
+          throw incomplete('status_page_truncated', 'statuses');
+        gate = null;
+        for (const s of combined.statuses) {
+          if (s.context === CENTAUR_GATE_CONTEXT) {
+            gate = s.state;
+            continue;
+          }
           items.push({
-            id: `run:${r.id}`,
-            headSha: r.head_sha,
-            workflowId: `workflow:${r.workflow_id}`,
-            slot: `workflow:${r.workflow_id}`,
-            runId: String(r.id),
-            runNumber: r.run_number,
-            attempt: r.run_attempt,
-            status: settled,
-            completedAt: null,
+            id: `status:${s.id}`,
+            headSha: request.headSha,
+            slot: `status:${s.context}`,
+            runId: `status:${s.id}`,
+            runNumber: 1,
+            attempt: 1,
+            status: s.state === 'success' ? 'passed' : s.state === 'pending' ? 'pending' : 'failed',
+            completedAt: s.state === 'pending' ? null : s.updated_at,
           });
-          if (items.length > 100) throw Error('incomplete');
-          continue;
-        }
-        const result = await get(
-          `${root}/actions/runs/${r.id}/attempts/${r.run_attempt}/jobs?per_page=100&page=1`,
-        );
-        if (result.status !== 200) return result;
-        const jobs = z
-          .object({ total_count: z.number().int().nonnegative(), jobs: z.array(job).max(100) })
-          .parse(result.data);
-        if (jobs.total_count !== jobs.jobs.length) throw Error('incomplete');
-        if (jobs.jobs.length === 0) {
-          // A newer queued run must suppress old failures even before jobs exist.
-          // Completed empty runs cannot provide exact failure job references.
-          if (!r.status || r.status === 'completed') throw Error('incomplete');
-          items.push({
-            id: `run:${r.id}`,
-            headSha: r.head_sha,
-            workflowId: `workflow:${r.workflow_id}`,
-            slot: `workflow:${r.workflow_id}`,
-            runId: String(r.id),
-            runNumber: r.run_number,
-            attempt: r.run_attempt,
-            status: 'pending',
-            completedAt: null,
-          });
-        }
-        for (const j of jobs.jobs) {
-          if (
-            j.head_sha !== request.headSha ||
-            j.run_id !== r.id ||
-            j.run_attempt !== r.run_attempt
-          )
-            throw Error('incomplete');
-          const conclusion = j.conclusion;
-          const status =
-            j.status !== 'completed'
-              ? 'pending'
-              : conclusion === 'success'
-                ? 'passed'
-                : ['failure', 'timed_out', 'action_required', 'startup_failure'].includes(
-                      conclusion ?? '',
-                    )
-                  ? 'failed'
-                  : conclusion === 'cancelled'
-                    ? 'cancelled'
-                    : conclusion === 'skipped'
-                      ? 'skipped'
-                      : conclusion === 'neutral'
-                        ? 'neutral'
-                        : null;
-          if (!status) throw Error('incomplete');
-          items.push({
-            id: String(j.id),
-            headSha: j.head_sha,
-            workflowId: `workflow:${r.workflow_id}`,
-            slot: `workflow:${r.workflow_id}/job:${j.name}`,
-            runId: String(r.id),
-            runNumber: r.run_number,
-            attempt: r.run_attempt,
-            status,
-            completedAt: j.completed_at,
-          });
-          if (items.length > 100) throw Error('incomplete');
         }
       }
-      return { ...response, data: { items, hasNext: runs.total_count > request.page * 100 } };
+      return {
+        ...response,
+        data: {
+          items,
+          hasNext: page.total_count > request.page * 100,
+          ...(gate !== undefined ? { gate } : {}),
+        },
+      };
     }
     const response = await get(`${root}/pulls/${g.pr}/reviews?per_page=100&page=${request.page}`);
     if (response.status !== 200) return response;
@@ -255,7 +259,7 @@ export function createPrMonitorGitHubReader(options: {
     const authors = prMonitorAuthors(options.eligibleAuthors ?? [], request.subscription);
     // Inline comments attached to a Centaur review restate that report.
     const centaurReviews = new Set<number>();
-    for (const r of reviews) {
+    for (const [reviewIndex, r] of reviews.entries()) {
       if (r.state === 'PENDING') continue;
       let findings: z.infer<typeof report>['findings'] = [];
       let state = r.state.toLowerCase();
@@ -265,24 +269,36 @@ export function createPrMonitorGitHubReader(options: {
         authors.has(r.user.login.toLowerCase()) &&
         r.state !== 'DISMISSED'
       ) {
+        let centaur: ReturnType<typeof parsePrMonitorCentaur>;
         try {
-          const centaur = parsePrMonitorCentaur(r.body ?? '');
-          if (centaur) {
-            if (centaur.headSha !== r.commit_id) continue;
-            centaurReviews.add(r.id);
-            findings = centaur.findings;
-            state = centaur.state;
-            verdict = centaur.verdict;
-          } else if (r.state === 'CHANGES_REQUESTED') {
-            const parsed = report.parse(JSON.parse(r.body ?? ''));
-            if (parsed.headSha !== r.commit_id) throw Error('mismatch');
-            findings = parsed.findings;
+          centaur = parsePrMonitorCentaur(r.body ?? '');
+        } catch (error) {
+          // Same policy as issue-comment reports: a malformed Centaur review is
+          // skipped visibly and never blinds CI, merge state or later reports.
+          reportUnparsed(request, `review:${r.id}:${r.submitted_at}`, error, { reviewId: r.id });
+          continue;
+        }
+        if (centaur) {
+          if (centaur.headSha !== r.commit_id) continue;
+          centaurReviews.add(r.id);
+          findings = centaur.findings;
+          state = centaur.state;
+          verdict = centaur.verdict;
+        } else if (r.state === 'CHANGES_REQUESTED') {
+          // Free text never becomes a finding; only the bounded report does.
+          let parsed: z.infer<typeof report>;
+          try {
+            parsed = report.parse(JSON.parse(r.body ?? ''));
+          } catch {
+            throw incomplete('review_report_unstructured', `reviews[${reviewIndex}].body`);
           }
-        } catch {
-          throw Error('incomplete');
+          if (parsed.headSha !== r.commit_id)
+            throw incomplete('review_report_head_mismatch', `reviews[${reviewIndex}].body`);
+          findings = parsed.findings;
         }
       }
-      if (!r.submitted_at) throw Error('incomplete');
+      if (!r.submitted_at)
+        throw incomplete('review_submitted_at_missing', `reviews[${reviewIndex}].submitted_at`);
       items.push({
         id: String(r.id),
         source: 'review',
@@ -309,18 +325,7 @@ export function createPrMonitorGitHubReader(options: {
       } catch (error) {
         // One malformed report must not blind the whole Watch (CI, merge state
         // and later reports). It is skipped visibly; a later report replaces it.
-        const revision = `${c.id}:${c.updated_at}`;
-        if (unparsedReported.has(revision)) continue;
-        if (unparsedReported.size >= 1000) unparsedReported.clear();
-        unparsedReported.add(revision);
-        log.warn('Centaur report on the current head could not be parsed', {
-          stage: 'read',
-          code: 'centaur_report_unparsed',
-          cause: error instanceof Error ? error.message : 'unknown',
-          subscriptionId: request.subscription.id,
-          conversationId: request.subscription.conversationId,
-          commentId: c.id,
-        });
+        reportUnparsed(request, `comment:${c.id}:${c.updated_at}`, error, { commentId: c.id });
         continue;
       }
       if (!parsed) continue;
@@ -345,8 +350,10 @@ export function createPrMonitorGitHubReader(options: {
     );
     if (threadsResponse.status !== 200) return threadsResponse;
     const threads = z.array(reviewComment).max(100).parse(threadsResponse.data);
+    let headThreads = 0;
     for (const t of threads) {
       if (t.in_reply_to_id !== undefined || t.original_commit_id !== request.headSha) continue;
+      headThreads++;
       if (!authors.has(t.user.login.toLowerCase())) continue;
       if (t.pull_request_review_id && centaurReviews.has(t.pull_request_review_id)) continue;
       items.push({
@@ -359,13 +366,33 @@ export function createPrMonitorGitHubReader(options: {
         findings: [],
       });
     }
-    if (items.length > 100) throw Error('incomplete');
+    if (items.length > 100) throw incomplete('review_items_overflow', 'items');
     return {
       ...response,
       data: {
         items,
         hasNext: reviews.length === 100 || comments.length === 100 || threads.length === 100,
+        threads: headThreads,
       },
     };
   };
+}
+
+function reportUnparsed(
+  request: PrMonitorReadRequest,
+  revision: string,
+  error: unknown,
+  source: { commentId: number } | { reviewId: number },
+) {
+  if (unparsedReported.has(revision)) return;
+  if (unparsedReported.size >= 1000) unparsedReported.clear();
+  unparsedReported.add(revision);
+  log.warn('Centaur report on the current head could not be parsed', {
+    stage: 'read',
+    code: 'centaur_report_unparsed',
+    cause: error instanceof Error ? error.message : 'unknown',
+    subscriptionId: request.subscription.id,
+    conversationId: request.subscription.conversationId,
+    ...source,
+  });
 }

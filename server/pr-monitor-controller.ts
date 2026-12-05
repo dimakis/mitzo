@@ -584,6 +584,19 @@ export function createPrMonitorController(options: Options) {
           })),
       };
     },
+    /** The same cross-chat view for the agent PrStatus tool: retained evidence
+     * only, no GitHub read and no control. The calling chat's runtime and tool
+     * policy are checked by the tool owner. */
+    cachedOverview: (visible: (conversationId: string) => boolean, limit = 200) =>
+      options.eventStore.prMonitor
+        .listOperator('ordinary:user', limit)
+        .filter((r) => visible(r.conversationId))
+        .map((r) => ({
+          conversationId: r.conversationId,
+          projection: withDelivery(
+            options.eventStore.prMonitor.projection('ordinary:user', r.conversationId, r.id),
+          ),
+        })),
     reconcileDue: runtime.reconcileDue,
     stopConversation: runtime.stopConversation,
     close: async () => {
