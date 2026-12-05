@@ -122,12 +122,42 @@ export const PrMonitorReferenceSchema = z.strictObject({
         !u.username &&
         !u.password &&
         !u.search &&
-        (!u.hash || /^#issuecomment-[1-9][0-9]*$/.test(u.hash))
+        (!u.hash || /^#(?:issuecomment-|discussion_r)[1-9][0-9]*$/.test(u.hash))
       );
     }),
 });
+/** Wake-worthy PR evidence on the current head. Problems (CI failure, review
+ * findings, conflict, new thread) and milestones (CI green, merge verdict, PR
+ * merged/closed) both wake the owning chat; each identity wakes once. */
+export const PrMonitorFindingKindSchema = z.enum([
+  'ci_failure',
+  'review_actionable',
+  'ci_passed',
+  'review_approved',
+  'merge_conflict',
+  'review_thread',
+  'pr_merged',
+  'pr_closed',
+]);
+export type PrMonitorFindingKind = z.infer<typeof PrMonitorFindingKindSchema>;
+/** Short human labels shared by wake text and the PR Watch UI. */
+export const PR_MONITOR_EVENT_LABELS: Record<PrMonitorFindingKind, string> = {
+  ci_failure: 'CI failed',
+  review_actionable: 'Review needs changes',
+  ci_passed: 'CI passed',
+  review_approved: 'Review recommends merge',
+  merge_conflict: 'Merge conflict',
+  review_thread: 'New review thread',
+  pr_merged: 'Merged',
+  pr_closed: 'Closed',
+};
+/** Findings that remain deliverable after the PR leaves the open state. */
+export const PR_MONITOR_TERMINAL_KINDS: readonly PrMonitorFindingKind[] = [
+  'pr_merged',
+  'pr_closed',
+];
 export const PrMonitorFindingSchema = z.strictObject({
-  kind: z.enum(['ci_failure', 'review_actionable']),
+  kind: PrMonitorFindingKindSchema,
   sourceIds: z.array(reference).min(1).max(20),
   summary: z.string().max(4096),
   references: z.array(PrMonitorReferenceSchema).max(20),
@@ -143,6 +173,10 @@ export const PrMonitorSnapshotSchema = z.strictObject({
   observedAt: timestamp,
   ci: z.enum(['none', 'pending', 'passed', 'failed', 'partial']),
   review: z.enum(['none', 'pending', 'actionable', 'partial']),
+  /** Latest eligible Centaur recommendation on this head, when one exists. */
+  verdict: z.enum(['merge', 'fix', 'human_decision']).nullable().optional(),
+  /** False when GitHub reports a merge conflict with the base; null while unknown. */
+  mergeable: z.boolean().nullable().optional(),
 });
 export type PrMonitorSnapshot = z.infer<typeof PrMonitorSnapshotSchema>;
 export type PrMonitorEvent = PrMonitorFinding & {

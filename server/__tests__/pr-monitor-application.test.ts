@@ -124,3 +124,56 @@ it('binds agent-publish auto-Watch to the chat owner login, live runtime owner f
     eventStore.close();
   }
 });
+
+it('scans live chats for pushed branches on the passive tick and looks them up as the owner', async () => {
+  const { createApplicationPrMonitor } = await import('../pr-monitor-application.js');
+  const { EventStore } = await import('../../packages/protocol/src/event-store.js');
+  const eventStore = new EventStore(':memory:');
+  eventStore.upsertSession({ sessionId: 'chat' });
+  let now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const operatorSession = vi.fn((id: string) => ({ id, expiresAt: now + 60000 }));
+  const pushedBranches = vi.fn(async (cwd: string) => [
+    {
+      directory: cwd,
+      repository: 'owner/repo',
+      branch: 'feat/x',
+      headSha: 'a'.repeat(40),
+      committedAt: now,
+    },
+  ]);
+  const monitor = createApplicationPrMonitor({
+    eventStore,
+    registry: {
+      findBySessionId: () => ({ session: { ordinaryRuntimeOwner: { authSessionId: 'live' } } }),
+      getActiveSessions: () => [{ sessionId: 'chat', cwd: 'workspace-dir' }],
+    } as never,
+    accounts: () => ({ resume: (b) => b }),
+    connections: () => null,
+    auth: {
+      hasPersistentRevocationAuthority: () => true,
+      isLoginCurrent: () => true,
+      isInteractive: () => true,
+    },
+    read: vi.fn(),
+    eligibleAuthors: ['owner'],
+    operatorSession,
+    pushedBranches,
+  });
+  try {
+    await monitor.reconcileDue();
+    await monitor.discovery.tick();
+    expect(pushedBranches).toHaveBeenCalledWith('workspace-dir');
+    expect(operatorSession).not.toHaveBeenCalled();
+    now += 60_000;
+    await monitor.reconcileDue();
+    await monitor.discovery.tick();
+    // The lookup runs under the chat's own operator login, then stops at the
+    // missing connection runtime without any GitHub read.
+    expect(operatorSession).toHaveBeenCalledWith('live');
+  } finally {
+    clock.mockRestore();
+    await monitor.close();
+    eventStore.close();
+  }
+});

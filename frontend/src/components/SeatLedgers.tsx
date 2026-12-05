@@ -2,12 +2,15 @@ import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import type {
   NeedsYouView,
+  PrMonitorStatus,
   SeatLedgerEntry,
   SeatLedgerName,
   SeatLedgerView,
   SeatSummary,
 } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
+import { prPagePath, usePrOverviewStatuses } from '../lib/pr-watch-presentation';
+import { usePrWatchRefresh } from '../lib/pr-watch-store';
 import { useSeatLedger, type SeatLedgerRead } from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
 import {
@@ -103,11 +106,14 @@ function LedgerRows({
   view,
   chatTitles,
   now,
+  watched,
 }: {
   ledger: SeatLedgerName;
   view: SeatLedgerRead;
   chatTitles: ReadonlyMap<string, string>;
   now: number;
+  /** PR Watch statuses keyed by lower-case `owner/name#number`. */
+  watched?: ReadonlyMap<string, PrMonitorStatus>;
 }) {
   const chat = (id: string) => chatTitles.get(id) || `chat ${shortId(id)}`;
   let rows: ReactNode[];
@@ -124,21 +130,37 @@ function LedgerRows({
   else if (ledger === 'merge_queue')
     rows = [...entries(view, 'merge_queue')]
       .sort((a, b) => (a.data.order ?? 1e9) - (b.data.order ?? 1e9) || a.key.localeCompare(b.key))
-      .map(({ key, data }) => (
-        <Row
-          key={key}
-          title={`${data.order !== undefined ? `${data.order}. ` : ''}#${data.pr.number}${data.title ? ` ${data.title}` : ''}`}
-          meta={
-            <>
-              {data.head && <code>{data.head.slice(0, 8)}</code>} CI {data.ci} · Centaur{' '}
-              {data.centaurOnHead.replace(/_/g, ' ')}
-              {data.deploy ? ` · ${data.deploy}` : ''}
-              {data.deployReadySha ? ` · ready ${data.deployReadySha.slice(0, 8)}` : ''}
-            </>
-          }
-          end={<State value={data.gate} />}
-        />
-      ));
+      .map(({ key, data }) => {
+        // Live PR Watch evidence for the same PR, beside the agent-written row.
+        const live = watched?.get(`${data.pr.repo}#${data.pr.number}`.toLowerCase());
+        return (
+          <Row
+            key={key}
+            title={`${data.order !== undefined ? `${data.order}. ` : ''}#${data.pr.number}${data.title ? ` ${data.title}` : ''}`}
+            meta={
+              <>
+                {data.head && <code>{data.head.slice(0, 8)}</code>} CI {data.ci} · Centaur{' '}
+                {data.centaurOnHead.replace(/_/g, ' ')}
+                {data.deploy ? ` · ${data.deploy}` : ''}
+                {data.deployReadySha ? ` · ready ${data.deployReadySha.slice(0, 8)}` : ''}
+                {live && (
+                  <span className="seat-ledger-live">
+                    {' '}
+                    · PR Watch {live.headShort && <code>{live.headShort}</code>} {live.ci.label} ·{' '}
+                    {live.review.label}
+                    {live.merge.state === 'conflict' || live.merge.state === 'merged'
+                      ? ` · ${live.merge.label}`
+                      : ''}{' '}
+                    · {live.freshness.label}
+                  </span>
+                )}
+              </>
+            }
+            end={<State value={data.gate} />}
+            to={live ? prPagePath(live) : undefined}
+          />
+        );
+      });
   else if (ledger === 'workers')
     rows = entries(view, 'workers').map(({ key, data, updatedAt }) => (
       <Row
@@ -245,6 +267,20 @@ export function SeatLedgers({
     [sessions],
   );
   const now = Date.now();
+  // The merge queue shows live PR Watch status beside each agent-written row,
+  // from the same shared overview read as All pull requests (no extra GitHub reads).
+  usePrWatchRefresh({ overview: ledger === 'merge_queue' });
+  const { sorted: prStatuses } = usePrOverviewStatuses();
+  // The same PR can be watched in several chats; statuses arrive most urgent
+  // first, so the first one per PR wins (never a stopped or finished duplicate).
+  const watched = useMemo(() => {
+    const byReference = new Map<string, PrMonitorStatus>();
+    for (const status of prStatuses) {
+      const key = status.reference.toLowerCase();
+      if (!byReference.has(key)) byReference.set(key, status);
+    }
+    return byReference;
+  }, [prStatuses]);
   // After a switch the previous ledger's value stays until the new read lands; never mix them.
   const view = read.value?.ledger === ledger ? read.value : null;
   return (
@@ -310,7 +346,13 @@ export function SeatLedgers({
             </>
           ) : (
             <>
-              <LedgerRows ledger={ledger} view={view} chatTitles={chatTitles} now={now} />
+              <LedgerRows
+                ledger={ledger}
+                view={view}
+                chatTitles={chatTitles}
+                now={now}
+                watched={ledger === 'merge_queue' ? watched : undefined}
+              />
               {ledger === 'needs_you' && (
                 <Link className="seat-ledger-inbox" to="/inbox">
                   Open Inbox <UiIcon name="forward" size={16} />

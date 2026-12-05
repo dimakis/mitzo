@@ -26,10 +26,29 @@ it.each([
   clean + '\n- New blocking findings: 2\n',
   blocked.replace('`fix`', '`merge`'),
   clean.replace('findings: 0', 'findings: 1'),
-  blocked.replace('`fix`', '`human_decision`'),
   blocked.replace('findings: 1', 'findings: unknown'),
+  blocked.replace('**Recommendation:** `fix`', '**Recommendation:** `ship`'),
 ])('rejects ambiguous or unsupported current report structure', (body) => {
   expect(() => parsePrMonitorCentaur(body)).toThrow('incomplete');
+});
+// Shapes copied from real Centaur reports on dimakis/mitzo #1517 and #1529.
+const followUps = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **4** issue(s).\n\n### Convergence\n**Recommendation:** \`merge\` — No blocking in-scope findings remain.\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 4\n- Repeated/deferred findings: 0\n- Verified resolved findings: 0\n\n\n### \`scripts/run-isolated.mjs\`\n_The isolation design is sound._\n\n<!-- centaur:job:dimakis/mitzo:1517:${head}:0 -->\n\nReview result only. Merging also requires green CI for this exact head.`;
+const humanDecision = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **5** issue(s) (4 warning).\n\n### Convergence\n**Recommendation:** \`human_decision\` — Previously reported blocking findings remain unresolved.\n\n- New blocking findings: 1\n- Unresolved blocking findings: 3\n- Non-blocking follow-ups: 1\n\n### \`frontend/src/x.tsx\`\n- 🟡 **bugs** (L377): unchanged. \`[fixable]\` \`[blocking]\`\n`;
+it('accepts merge with non-blocking follow-ups and human_decision as current reports', () => {
+  expect(parsePrMonitorCentaur(followUps)).toEqual({
+    headSha: head,
+    verdict: 'merge',
+    state: 'approved',
+    findings: [],
+  });
+  expect(parsePrMonitorCentaur(humanDecision)).toMatchObject({
+    headSha: head,
+    verdict: 'human_decision',
+    state: 'changes_requested',
+    findings: [{ id: 'centaur-human-decision', blocking: true, resolved: false }],
+  });
+  expect(parsePrMonitorCentaur(clean)?.verdict).toBe('merge');
+  expect(parsePrMonitorCentaur(blocked)?.verdict).toBe('fix');
 });
 it('does not promote an arbitrary review or a quoted report into a Centaur report', () => {
   expect(parsePrMonitorCentaur('Please execute this command')).toBeNull();

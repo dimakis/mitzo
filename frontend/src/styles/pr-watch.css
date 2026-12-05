@@ -147,10 +147,14 @@
 .pr-watch-facts dd {
   margin: 0;
 }
-.pr-watch-facts dd[data-state='failed'] {
+.pr-watch-facts dd[data-state='failed'],
+.pr-watch-facts dd[data-state='conflict'],
+.pr-watch-facts dd[data-state='centaur_fix'],
+.pr-watch-facts dd[data-state='centaur_human_decision'] {
   color: var(--color-danger);
 }
 .pr-watch-facts dd[data-state='passed'],
+.pr-watch-facts dd[data-state='centaur_merge'],
 .pr-watch-facts dd[data-state='merged'] {
   color: var(--color-success);
 }
