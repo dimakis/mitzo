@@ -89,6 +89,41 @@ export function homeCredentialStoreRoots(home: string = homedir()): string[] {
   return HOME_CREDENTIAL_STORES.map(([entry]) => join(home, entry));
 }
 
+/** Claude account storage. Operators may relocate the whole root. */
+export function claudeAccountsDirectory() {
+  const root = process.env.MITZO_CLAUDE_ACCOUNTS_DIR || join(homedir(), '.claude-mitzo-accounts');
+  if (!isAbsolute(root)) throw Error('Claude account storage must be absolute');
+  return root;
+}
+
+/** Mitzo's retained Codex login homes. */
+export function codexPrivateDirectory() {
+  const path = process.env.MITZO_CODEX_PRIVATE_DIR || join(homedir(), '.mitzo', 'private', 'codex');
+  if (!isAbsolute(path)) throw new Error('Codex private directory must be absolute');
+  return path;
+}
+
+/** The host Codex home, which holds its login. */
+export function codexHomeDirectory() {
+  const path = process.env.CODEX_HOME || join(homedir(), '.codex');
+  if (!isAbsolute(path)) throw new Error('Codex home must be absolute');
+  return path;
+}
+
+/** Every operator credential store for this host: the catalog under $HOME plus
+ * the account and Codex stores at their configured (possibly relocated)
+ * locations. Both chat routes use this so relocation cannot make them drift. */
+export function operatorCredentialStoreRoots(home: string = homedir()): string[] {
+  return [
+    ...new Set([
+      ...homeCredentialStoreRoots(home),
+      claudeAccountsDirectory(),
+      codexHomeDirectory(),
+      codexPrivateDirectory(),
+    ]),
+  ];
+}
+
 /** True when `path` is one of `roots` or lies inside one. Callers pass
  * canonical paths for both sides. */
 export function withinHomeCredentialStore(path: string, roots: readonly string[]): boolean {

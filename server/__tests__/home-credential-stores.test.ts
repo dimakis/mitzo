@@ -113,6 +113,35 @@ it.each(['0', '1'] as const)(
   },
 );
 
+it('denies relocated account and Codex stores on both routes, re-allowing only the own account', () => {
+  const relocated = join(homedir(), 'relocated-operator-stores');
+  const accounts = join(relocated, 'claude-accounts');
+  const own = join(accounts, 'claude-own');
+  const codexHome = join(relocated, 'codex-home');
+  const codexPrivate = join(relocated, 'codex-private');
+  for (const path of [own, join(accounts, 'claude-other'), codexHome, codexPrivate])
+    mkdirSync(path, { recursive: true });
+  vi.stubEnv('MITZO_CLAUDE_ACCOUNTS_DIR', accounts);
+  vi.stubEnv('CODEX_HOME', codexHome);
+  vi.stubEnv('MITZO_CODEX_PRIVATE_DIR', codexPrivate);
+  try {
+    const { filesystem, projection } = sdkPolicy({ CLAUDE_CONFIG_DIR: own }, '1');
+    for (const store of [accounts, codexHome, codexPrivate].map(canonical)) {
+      expect(filesystem.denyRead).toContain(store);
+      expect(projection.deniedRoots).toContain(store);
+    }
+    expect(filesystem.allowRead).toContain(canonical(own));
+    expect(filesystem.allowRead).not.toContain(canonical(accounts));
+    expect(filesystem.allowRead).not.toContain(canonical(join(accounts, 'claude-other')));
+    const snapshot = privateCodexPathSnapshot();
+    for (const path of [join(accounts, 'claude-other', 'x'), join(codexHome, 'auth.json')])
+      expect(snapshot.isPrivate(path)).toBe(true);
+    expect(snapshot.isPrivate(join(codexPrivate, 'x'))).toBe(true);
+  } finally {
+    rmSync(relocated, { recursive: true, force: true });
+  }
+});
+
 it('re-allows a Vertex provider only its own credential file and default config', () => {
   const adc = join(homedir(), '.config', 'gcloud', 'application_default_credentials.json');
   const { filesystem } = sdkPolicy({ GOOGLE_APPLICATION_CREDENTIALS: adc }, '1');

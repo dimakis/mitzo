@@ -62,7 +62,10 @@ import { canonical, AuthoritySnapshot, validatePath } from './sandbox-authority.
 import { getCredentialConnectionsRuntime } from './credential-connections-runtime.js';
 import type { SandboxWorkerPayload } from './sandboxed-command-worker.js';
 import { telosPrivateStorageRoots } from './telos-private-paths.js';
-import { homeCredentialStoreRoots, withinHomeCredentialStore } from './home-credential-stores.js';
+import {
+  operatorCredentialStoreRoots,
+  withinHomeCredentialStore,
+} from './home-credential-stores.js';
 import {
   workspaceRuntimeAuthorityPaths,
   workspaceRuntimePrivateFiles,
@@ -259,7 +262,7 @@ function createSdkBoundary(
   // Operator credential stores are read- and list-denied for every launch,
   // independent of Keychain enrollment. Writes are already default-denied.
   const homeCredentialRoots = Object.freeze([
-    ...new Set(homeCredentialStoreRoots(homedir()).map(canonical)),
+    ...new Set(operatorCredentialStoreRoots(homedir()).map(canonical)),
   ]);
   homeCredentialRoots.forEach(validatePath);
   let readProjection: Readonly<SdkRepositoryReadProjection> | undefined;

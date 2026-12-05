@@ -4,13 +4,13 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { telosPrivateStorageRoots } from './telos-private-paths.js';
-import { claudeAccountsDirectory } from './claude-account-store.js';
-import { homeCredentialStoreRoots } from './home-credential-stores.js';
-export function codexPrivateDirectory() {
-  const path = process.env.MITZO_CODEX_PRIVATE_DIR || join(homedir(), '.mitzo', 'private', 'codex');
-  if (!isAbsolute(path)) throw new Error('Codex private directory must be absolute');
-  return path;
-}
+import {
+  claudeAccountsDirectory,
+  codexHomeDirectory,
+  codexPrivateDirectory,
+  operatorCredentialStoreRoots,
+} from './home-credential-stores.js';
+export { codexPrivateDirectory } from './home-credential-stores.js';
 function canonical(path: string): string {
   const full = resolve(path);
   try {
@@ -49,13 +49,13 @@ export function privateCodexRoots(extraRoots: string[] = []): string[] {
   protectCodexProfileRoots([claudeAccountsDirectory()]);
   return [
     codexPrivateDirectory(),
-    process.env.CODEX_HOME || join(homedir(), '.codex'),
+    codexHomeDirectory(),
     ...observedProfileRoots,
     ...extraRoots,
     // Shared with the Claude SDK outer sandbox. Native gh receives the host
     // login as GH_TOKEN and tolerates an unreadable config directory, so
     // ~/.config/gh stays denied on every route.
-    ...homeCredentialStoreRoots(homedir()),
+    ...operatorCredentialStoreRoots(homedir()),
     join(process.cwd(), '.env'),
     ...(process.env.MITZO_KEYCHAIN_HELPER ? [process.env.MITZO_KEYCHAIN_HELPER] : []),
     ...(process.env.MITZO_KEYCHAIN_CONNECTIONS_DIR

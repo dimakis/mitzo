@@ -1,6 +1,5 @@
 import Database from 'better-sqlite3';
 import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { registerWorkspaceRuntimeAuthorityPaths } from './workspace-runtime-private-paths.js';
@@ -52,11 +51,10 @@ const Account = ClaudeIdentity.extend({
   verifiedAt: z.number(),
 });
 export type ManagedClaudeAccount = z.infer<typeof Account>;
-export function claudeAccountsDirectory() {
-  const root = process.env.MITZO_CLAUDE_ACCOUNTS_DIR || join(homedir(), '.claude-mitzo-accounts');
-  if (!isAbsolute(root)) throw Error('Claude account storage must be absolute');
-  return root;
-}
+// Resolved beside the credential-store catalog so every chat sandbox denies
+// the configured (possibly relocated) account root.
+import { claudeAccountsDirectory } from './home-credential-stores.js';
+export { claudeAccountsDirectory };
 
 /** Native credentials/history remain in per-account directories. This journal contains metadata only. */
 export class ClaudeAccountStore {
