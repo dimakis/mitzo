@@ -13,7 +13,7 @@
 
 .disk-page .disk-floor--below,
 .disk-page .disk-error {
-  color: var(--danger, #b42318);
+  color: var(--color-danger);
 }
 
 .disk-page .disk-list {
@@ -28,7 +28,7 @@
   justify-content: space-between;
   gap: 0.25rem 0.75rem;
   padding: 0.5rem 0;
-  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-bottom: 1px solid var(--border);
 }
 
 .disk-page .disk-list-main {
