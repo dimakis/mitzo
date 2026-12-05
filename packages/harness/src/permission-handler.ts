@@ -234,6 +234,13 @@ export function buildPermissionHandler(
       forcePrompt?: boolean;
       /** Allow a forced prompt to honor an explicit session-wide grant. */
       allowSessionGrant?: boolean;
+      /**
+       * Host-owned mode policy admission (never from tool input or a permission
+       * response). Applies only after mode, skill, workspace and authority checks
+       * pass, is re-observed synchronously at admission, and records a `policy`
+       * audit event carrying `scope` so no admitted call is silent.
+       */
+      hostPolicy?: { readonly scope: string; isCurrent(): boolean };
       /** Server-owned operation/service identity; never taken from a permission response. */
       sessionGrantKey?: string;
       /** Trusted host-owned correlated grant; shared mode, skill and workspace
@@ -588,6 +595,29 @@ export function buildPermissionHandler(
       !opts.forcePrompt &&
       shouldAutoAllow(toolName, effectivePermissionMode(session))
     ) {
+      return { behavior: 'allow', updatedInput: _toolInput };
+    }
+
+    const hostPolicy = opts.hostPolicy;
+    if (
+      hostPolicy &&
+      !questions &&
+      !nativeApproval &&
+      !telosReview &&
+      !onDecision &&
+      typeof hostPolicy.scope === 'string' &&
+      hostPolicy.scope.trim() &&
+      hostPolicy.isCurrent() === true
+    ) {
+      recordPermissionAudit({
+        phase: 'policy',
+        time: Date.now(),
+        sessionId: session.sessionId,
+        toolName,
+        toolUseID: opts.toolUseID,
+        approvalScope: hostPolicy.scope,
+        outcome: 'allowed',
+      });
       return { behavior: 'allow', updatedInput: _toolInput };
     }
 

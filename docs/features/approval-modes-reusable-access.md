@@ -56,7 +56,60 @@ It does not grant general brief edits, archive/delete, source adoption, child
 creation or lead assignment. The native Local Codex lead must still have its
 current canonical role and item relationship. Consent is rechecked inside the
 canonical mutation guard; revision conflicts and unfinished descendants remain
-blocking. Other routes retain their existing approval behavior.
+blocking. Since 5 December 2026 the session mode below admits routine Telos
+writes on every route; this per-item grant still removes the Agent-mode card for
+status changes.
+
+## Telos operations by session mode
+
+As of 5 December 2026 (Dimitri's direction: Auto must not raise cards for routine
+Telos progress, which were expiring and losing updates while he was away), the
+session mode governs routine Telos writes the same way it governs workspace edits.
+One pure classifier, `server/telos-operation-policy.ts`, maps each call to an
+operation class and each class × mode to _proceed_ or _review_. The shared
+`decideTelosApproval` consumes it for every route: Claude SDK (`telos-sdk-tools.ts`),
+the stdio Telos MCP server path in `chat.ts`, and Codex native, backlog and
+OpenShell routes in `codex-chat-session.ts`.
+
+| Operation class   | Calls                                                                                                                                                                                                                                                         | Ask    | Agent   | Auto    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ------- | ------- |
+| `read`            | `TelosGetItem`, `TelosListItems`, `TelosSearchItems`, `TelosFindArtifacts`, `TelosReadArtifact`, `TelosManageItem`/`TelosManageTeam` read, `TelosWorkControl` read/inbox                                                                                      | card\* | proceed | proceed |
+| `progress_note`   | `TelosUpdateItem` / `TelosManageItem update` without `status`                                                                                                                                                                                                 | deny   | proceed | proceed |
+| `progress_status` | `TelosUpdateItem` / `TelosManageItem update` with `active`, `acknowledged` or `completed`                                                                                                                                                                     | deny   | card    | proceed |
+| `artifact_save`   | `TelosSaveArtifact`                                                                                                                                                                                                                                           | deny   | card    | proceed |
+| `child_linked`    | `TelosCreateChild` under a parent the chat is linked to: a work link (origin, lead, advisor, worker, reviewer) or creator on the parent or any ancestor                                                                                                       | deny   | card    | proceed |
+| `create_other`    | `TelosCreateChild` under an unlinked parent; `TelosCreateFeature`                                                                                                                                                                                             | deny   | card    | card    |
+| `governed`        | `TelosManageItem` edit/archive/unarchive/restore; `TelosManageTeam` mutations; `TelosCreateSession` (including `replaceOwner`); `TelosStartSlice`; `TelosWorkControl` request/acknowledge/release; `TelosCreateOutcome`; `TelosAdoptSource`; any unknown tool | deny   | card    | card    |
+
+\* Ask keeps its existing read card on the reviewed routes; Ask's harness ceiling
+denies every mutation before any card or grant.
+
+Admission rules:
+
+- _Proceed_ passes a host-owned `hostPolicy` to the shared permission handler.
+  It applies only after the Ask ceiling, skill policy, workspace guard and
+  session/runtime authority checks pass, and is re-observed synchronously at
+  admission. A mode change (including a pending lower mode) during the check
+  falls back to the card; a change between calls applies on the next call.
+  Revoked or replaced session authority still denies.
+- Each admitted call records a `policy` permission audit event in the session's
+  event history (`approvalScope: telos-mode:<mode>:<class>`, session ID, tool and
+  call ID; no arguments). Canonical item updates and creations also record the
+  originating conversation, so nothing proceeds silently.
+- _Proceed_ never creates or reuses a session grant. Revision conflicts,
+  unfinished-descendant checks, assigned-lead scope for `TelosGetItem` /
+  `TelosUpdateItem`, LifeOps exclusion and canonical mutation guards are
+  unchanged. Source adoption and outcome creation keep their exact reviewed receipt.
+- Progress updates are not limited to linked items: a worker routinely records
+  evidence on its parent outcome. Creation is limited to linked parents because it
+  expands the backlog; creating under an unrelated item still asks. Revisit if
+  Dimitri wants Auto to cover any item.
+
+Regressions: `server/__tests__/telos-mode-policy.test.ts` (classifier table and
+the real shared handler: Auto/Agent/Ask, mode change, in-flight downgrade,
+revoked authority, audit), `telos-sdk-tools.test.ts` (end-to-end Claude SDK route
+against the canonical store) and `codex-chat-session.test.ts` (Codex backlog route
+receives the same policy and keeps archive carded).
 
 All broader scopes expire within eight hours and end on server restart. The UI
 shows the resource, reuse scope, actual enrolled sessions, absolute expiry and
