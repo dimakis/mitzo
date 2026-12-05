@@ -79,6 +79,10 @@ it('loads and refuses in a DOM suite when NODE_ENV=production is inherited', () 
     {
       cwd: root,
       encoding: 'utf8',
+      // spawnSync blocks this worker, so the test timeout cannot fire: bound
+      // the child itself, and report a hang with whatever it printed.
+      timeout: 50_000,
+      killSignal: 'SIGKILL',
       env: {
         PATH: process.env.PATH,
         ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
@@ -86,7 +90,9 @@ it('loads and refuses in a DOM suite when NODE_ENV=production is inherited', () 
       },
     },
   );
-  expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
+  const output = `${run.stdout}\n${run.stderr}`;
+  expect(run.error, `child Vitest did not finish: ${output}`).toBeUndefined();
+  expect(run.status, output).toBe(0);
   expect(run.stdout).toContain('1 passed');
 }, 60_000);
 
