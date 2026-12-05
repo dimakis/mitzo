@@ -2071,6 +2071,7 @@ function DesktopChatViewContent() {
                   />
                   <ToolLibraryStatus
                     sessionId={conversationScopeBlocked ? null : activeSessionId}
+                    initial={localRuntime.toolLibrary}
                   />
                   <CodexQueueStatus
                     sessionId={conversationScopeBlocked ? null : activeSessionId}

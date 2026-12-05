@@ -185,6 +185,8 @@ export function useExplicitLocalChat(
     agentProfile?: AgentLibraryVersion;
     agentContext?: AgentContextSnapshot;
     nativeConstraint?: NativeContinuationConstraint;
+    /** Unvalidated Tool Library degradation; ToolLibraryStatus parses it. */
+    toolLibrary?: unknown;
   } | null>(null);
   const currentMeta =
     meta?.sessionId === sessionId && meta.workspaceRevision === workspaceRevision ? meta : null;
@@ -459,6 +461,7 @@ export function useExplicitLocalChat(
               ? repository.data
               : undefined,
           mode: body.mode,
+          toolLibrary: body.toolLibrary,
         });
         setMetadataLoadingForSession(null);
       })
@@ -668,6 +671,7 @@ export function useExplicitLocalChat(
     agentContext: currentMeta?.agentContext,
     mode: currentMeta?.mode,
     nativeConstraint: currentMeta?.nativeConstraint,
+    toolLibrary: metadataPending ? undefined : currentMeta?.toolLibrary,
     accountNeedsConfirmation,
     visible,
     selectedLocal,

@@ -38,8 +38,16 @@ function toolLibraryStatusMessage(missing: readonly MissingSource[]): string {
   }, so ${plural ? 'their' : 'its'} tools are unavailable in this chat. Other tools still work.`;
 }
 
-/** Tool Library degradation for the selected running chat, with one Retry. */
-export function ToolLibraryStatus({ sessionId }: { sessionId: string | null }) {
+/** Tool Library degradation for the selected running chat, with one Retry.
+ * `initial` is the status carried by the chat's existing metadata read; the
+ * dedicated status endpoint is read only after a live status change. */
+export function ToolLibraryStatus({
+  sessionId,
+  initial,
+}: {
+  sessionId: string | null;
+  initial?: unknown;
+}) {
   const [status, setStatus] = useState<{ sessionId: string; value: Status } | null>(null);
   const [error, setError] = useState<{ sessionId: string; message: string } | null>(null);
   const [retrying, setRetrying] = useState<string | null>(null);
@@ -48,7 +56,13 @@ export function ToolLibraryStatus({ sessionId }: { sessionId: string | null }) {
   scope.current = sessionId;
 
   useEffect(() => {
-    if (!sessionId) return;
+    const value = parseStatus(initial);
+    if (sessionId && value) setStatus({ sessionId, value });
+  }, [sessionId, initial]);
+
+  useEffect(() => {
+    // Metadata seeds the status; only a live change needs its own read.
+    if (!sessionId || serial === 0) return;
     const controller = new AbortController();
     void apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/tool-library`, {
       signal: controller.signal,
@@ -73,15 +87,8 @@ export function ToolLibraryStatus({ sessionId }: { sessionId: string | null }) {
   }, [sessionId, serial]);
 
   useEffect(() => {
-    const refresh = () => setSerial((value) => value + 1);
-    const off = eventBus.on('tool_library_status', refresh);
-    const connected = eventBus.onConnectionChange((value) => {
-      if (value) refresh();
-    });
-    return () => {
-      off();
-      connected();
-    };
+    const off = eventBus.on('tool_library_status', () => setSerial((value) => value + 1));
+    return () => off();
   }, []);
 
   const retry = useCallback(async () => {

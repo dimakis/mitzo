@@ -4461,8 +4461,16 @@ async function readSessionMetadata(req: express.Request<{ id: string }>, res: ex
       // Unknown presence must not be presented as a historical Responses source.
     }
   }
+  // A running chat that started without some Tool Library sources names them
+  // for its own operator; healthy and ended chats add nothing.
+  const toolLibraryOwnerView = toolLibraryOwner(meta.sessionId, res.locals.authSession?.id);
+  const toolLibrary =
+    toolLibraryOwnerView.session && toolLibraryOwnerView.allowed
+      ? readToolLibraryStatus(toolLibraryOwnerView.session)
+      : undefined;
   res.json({
     sessionId: meta.sessionId,
+    ...(toolLibrary?.unavailable.length ? { toolLibrary } : {}),
     ...(hasNativeCodexConversation !== undefined ? { hasNativeCodexConversation } : {}),
     ...(Number.isSafeInteger(meta.createdAt) &&
     meta.createdAt >= 0 &&

@@ -2087,7 +2087,10 @@ function ChatViewContent() {
                     : undefined
                 }
               />
-              <ToolLibraryStatus sessionId={conversationScopeBlocked ? null : activeSessionId} />
+              <ToolLibraryStatus
+                sessionId={conversationScopeBlocked ? null : activeSessionId}
+                initial={localRuntime.toolLibrary}
+              />
               <CodexQueueStatus
                 sessionId={conversationScopeBlocked ? null : activeSessionId}
                 deliveryStatus={
