@@ -89,13 +89,17 @@ Admission rules:
 - _Proceed_ passes a host-owned `hostPolicy` to the shared permission handler.
   It applies only after the Ask ceiling, skill policy, workspace guard and
   session/runtime authority checks pass, and is re-observed synchronously at
-  admission. A mode change (including a pending lower mode) during the check
-  falls back to the card; a change between calls applies on the next call.
-  Revoked or replaced session authority still denies.
-- Each admitted call records a `policy` permission audit event in the session's
+  admission. If the mode drops during the check (including a pending lower
+  mode), the handler refuses without a card and `decideTelosApproval` re-decides
+  once through the ordinary path, so retained per-item consents apply and one
+  call shows at most one card. A drop after admission re-decides the same way. A
+  change between calls applies on the next call. Revoked or replaced session
+  authority still denies.
+- Each admitted write records a `policy` permission audit event in the session's
   event history (`approvalScope: telos-mode:<mode>:<class>`, session ID, tool and
   call ID; no arguments). Canonical item updates and creations also record the
-  originating conversation, so nothing proceeds silently.
+  originating conversation, so nothing proceeds silently. Reads keep only the
+  handler's existing `evaluated` event, so read-heavy agents do not grow history.
 - _Proceed_ never creates or reuses a session grant. Revision conflicts,
   unfinished-descendant checks, assigned-lead scope for `TelosGetItem` /
   `TelosUpdateItem`, LifeOps exclusion and canonical mutation guards are
@@ -106,10 +110,13 @@ Admission rules:
   Dimitri wants Auto to cover any item.
 
 Regressions: `server/__tests__/telos-mode-policy.test.ts` (classifier table and
-the real shared handler: Auto/Agent/Ask, mode change, in-flight downgrade,
-revoked authority, audit), `telos-sdk-tools.test.ts` (end-to-end Claude SDK route
-against the canonical store) and `codex-chat-session.test.ts` (Codex backlog route
-receives the same policy and keeps archive carded).
+the real shared handler: Auto/Agent/Ask, mode change, in-flight downgrade with
+deny/approve/retained-grant variants, revoked authority, audit; the stdio route
+helper `decideTelosStdioPermission` used by `chat.ts`, including reviewed
+outcome/source cards; the OpenShell routes' base options),
+`telos-sdk-tools.test.ts` (end-to-end Claude SDK route against the canonical
+store) and `codex-chat-session.test.ts` (Codex backlog and OpenShell routes
+receive the same policy; archive and Agent status stay carded).
 
 All broader scopes expire within eight hours and end on server restart. The UI
 shows the resource, reuse scope, actual enrolled sessions, absolute expiry and

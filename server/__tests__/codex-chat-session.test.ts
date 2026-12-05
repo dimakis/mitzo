@@ -1297,6 +1297,39 @@ it('does not advertise unavailable host tools to an OpenShell runtime', async ()
     'http://localhost:3101/api/internal/telos/items/update',
     expect.objectContaining({ body: JSON.stringify(updateInput) }),
   );
+  // The OpenShell item and artifact routes take the shared mode policy: Auto
+  // admits progress and saves through hostPolicy without a session grant;
+  // Agent keeps the existing status card.
+  session.mode = 'auto';
+  try {
+    for (const [name, input, scope] of [
+      ['TelosUpdateItem', updateInput, 'telos-mode:auto:progress_status'],
+      ['TelosSaveArtifact', artifactInput, 'telos-mode:auto:artifact_save'],
+    ] as const) {
+      mocks.permissionHandler.mockResolvedValueOnce({ behavior: 'allow', updatedInput: input });
+      fetch.mockResolvedValueOnce(new Response(JSON.stringify(updateReceipt)));
+      expect((await executeTool(name, input, new AbortController().signal)).isError).toBe(false);
+      const options = mocks.permissionHandler.mock.calls.at(-1)![2];
+      expect(options).toMatchObject({
+        forcePrompt: true,
+        allowSessionGrant: false,
+        hostPolicy: { scope },
+      });
+      expect(options.hostPolicy.isCurrent()).toBe(true);
+    }
+    session.mode = 'agent';
+    mocks.permissionHandler.mockResolvedValueOnce({ behavior: 'deny', message: 'Denied' });
+    expect(
+      (await executeTool('TelosUpdateItem', updateInput, new AbortController().signal)).isError,
+    ).toBe(true);
+    expect(mocks.permissionHandler.mock.calls.at(-1)![2]).toMatchObject({
+      forcePrompt: true,
+      allowSessionGrant: true,
+    });
+    expect(mocks.permissionHandler.mock.calls.at(-1)![2].hostPolicy).toBeUndefined();
+  } finally {
+    session.mode = 'agent';
+  }
   expect(mocks.conversationOptions?.systemPrompt).toContain('before handover');
   mocks.useTls = false;
   chat.close();

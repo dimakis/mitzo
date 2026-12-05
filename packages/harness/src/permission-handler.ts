@@ -238,9 +238,11 @@ export function buildPermissionHandler(
        * Host-owned mode policy admission (never from tool input or a permission
        * response). Applies only after mode, skill, workspace and authority checks
        * pass, is re-observed synchronously at admission, and records a `policy`
-       * audit event carrying `scope` so no admitted call is silent.
+       * audit event carrying `scope` (unless `audit` is false, for reads that
+       * keep only their `evaluated` event). A lapsed policy refuses without a
+       * card so the caller can re-evaluate once.
        */
-      hostPolicy?: { readonly scope: string; isCurrent(): boolean };
+      hostPolicy?: { readonly scope: string; readonly audit?: boolean; isCurrent(): boolean };
       /** Server-owned operation/service identity; never taken from a permission response. */
       sessionGrantKey?: string;
       /** Trusted host-owned correlated grant; shared mode, skill and workspace
@@ -599,26 +601,30 @@ export function buildPermissionHandler(
     }
 
     const hostPolicy = opts.hostPolicy;
-    if (
-      hostPolicy &&
-      !questions &&
-      !nativeApproval &&
-      !telosReview &&
-      !onDecision &&
-      typeof hostPolicy.scope === 'string' &&
-      hostPolicy.scope.trim() &&
-      hostPolicy.isCurrent() === true
-    ) {
-      recordPermissionAudit({
-        phase: 'policy',
-        time: Date.now(),
-        sessionId: session.sessionId,
-        toolName,
-        toolUseID: opts.toolUseID,
-        approvalScope: hostPolicy.scope,
-        outcome: 'allowed',
-      });
-      return { behavior: 'allow', updatedInput: _toolInput };
+    if (hostPolicy && !questions && !nativeApproval && !telosReview && !onDecision) {
+      if (
+        typeof hostPolicy.scope === 'string' &&
+        hostPolicy.scope.trim() &&
+        hostPolicy.isCurrent() === true
+      ) {
+        if (hostPolicy.audit !== false)
+          recordPermissionAudit({
+            phase: 'policy',
+            time: Date.now(),
+            sessionId: session.sessionId,
+            toolName,
+            toolUseID: opts.toolUseID,
+            approvalScope: hostPolicy.scope,
+            outcome: 'allowed',
+          });
+        return { behavior: 'allow', updatedInput: _toolInput };
+      }
+      // A lapsed policy never becomes a card here: the caller re-evaluates
+      // through its ordinary path, so one call cannot show two cards.
+      return {
+        behavior: 'deny',
+        message: 'Session mode changed during approval; re-evaluating this request.',
+      };
     }
 
     // A user session grant satisfies a forced ask prompt, while mode, skill and

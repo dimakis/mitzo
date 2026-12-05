@@ -3,7 +3,7 @@ import {
   ordinarySdkTelosTools,
 } from './ordinary-sdk-helper-registration.js';
 import { createTelosSdkServer, telosSdkPermission } from './telos-sdk-tools.js';
-import { decideTelosApproval } from './telos-approval-policy.js';
+import { decideTelosStdioPermission } from './telos-approval-policy.js';
 import { ClaudeTurnAttribution } from './claude-turn-attribution.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { telosBacklogInstructions } from './telos-backlog-tools.js';
@@ -3285,10 +3285,8 @@ async function _startChatInner(
           if (keychain && !opts.forcePrompt) return keychain;
           // The stdio Telos MCP server has no in-process owner; its calls take
           // the same shared mode policy here as every other Telos route.
-          if (!keychain && !opts.forcePrompt && name.startsWith('mcp__telos__'))
-            return await decideTelosApproval(session, name, input, (scope) =>
-              existingDecision(name, input, { ...opts, ...scope }),
-            );
+          if (!keychain)
+            return await decideTelosStdioPermission(session, name, input, opts, existingDecision);
           return await existingDecision(name, input, opts);
         } finally {
           // Permissions can wait for a human while accepted Knowledge changes.
