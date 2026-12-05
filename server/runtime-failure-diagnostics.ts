@@ -58,6 +58,25 @@ export function annotateMcpSourceFailure(cause: unknown, failure: McpSourceFailu
   if (!mcpSourceFailures.has(error)) mcpSourceFailures.set(error, { ...failure });
   return error;
 }
+const catalogPolicyFailures = new WeakSet<Error>();
+/** A host catalog limit or malformed catalog refused discovery (not a source I/O). */
+export function catalogPolicyFailure(message: string): Error {
+  const error = new Error(message);
+  catalogPolicyFailures.add(error);
+  return error;
+}
+/** True only when Tool Library discovery itself failed: an attributed source
+ * failure or a host catalog policy refusal. Cancellation and authority loss are not. */
+export function isToolDiscoveryFailure(cause: unknown): boolean {
+  const seen = new Set<Error>();
+  for (let depth = 0; depth < 16 && cause instanceof Error && !seen.has(cause); depth++) {
+    seen.add(cause);
+    if (mcpSourceFailures.has(cause) || catalogPolicyFailures.has(cause)) return true;
+    cause = cause.cause;
+  }
+  return false;
+}
+
 /** The MCP SDK reports its own request deadline as McpError -32001. */
 export function isMcpTimeout(cause: unknown): boolean {
   const seen = new Set<Error>();

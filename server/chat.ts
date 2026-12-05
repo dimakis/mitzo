@@ -479,6 +479,7 @@ import { createLogger } from './logger.js';
 import { withSpan, withSpanAsync } from './tracing.js';
 import {
   annotateAuthorityFailure,
+  isToolDiscoveryFailure,
   recordRuntimeFailure,
   runtimeFailureDiagnostics,
 } from './runtime-failure-diagnostics.js';
@@ -3472,12 +3473,13 @@ async function _startChatInner(
       // check below covers both it and Tool Library discovery before use.
       if (!sdkStartupContext) await authorizeSdkContext(abortController.signal);
       await prepareSdkStartupContext(abortController.signal);
-      // Per-source discovery failures degrade inside the library. A rejection here
-      // is the whole catalog (host limits, cancellation or authority), so name it.
+      // Per-source discovery failures degrade inside the library. Only a failure
+      // of discovery itself (an attributed source or a host catalog limit) is
+      // named tool_discovery_failed; cancellation and authority loss keep theirs.
       const sdkToolLibrary = await sdkToolLibraryPending?.catch((cause: unknown) => {
-        throw findSessionRuntimeError(cause)
-          ? cause
-          : new SessionRuntimeError('tool_discovery_failed', { cause });
+        throw !findSessionRuntimeError(cause) && isToolDiscoveryFailure(cause)
+          ? new SessionRuntimeError('tool_discovery_failed', { cause })
+          : cause;
       });
       if (sdkToolLibrary) bindToolLibraryStatus(session, sdkToolLibrary);
       await authorizeSdkContext(abortController.signal);

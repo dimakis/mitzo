@@ -70,6 +70,10 @@ export function bindToolLibraryStatus(
   publish();
 }
 
+export function hasToolLibraryStatus(session: ManagedSession): boolean {
+  return bindings.has(session);
+}
+
 export function readToolLibraryStatus(session: ManagedSession | undefined): ToolLibraryStatus {
   return project(session ? bindings.get(session) : undefined, !!session && bindings.has(session));
 }

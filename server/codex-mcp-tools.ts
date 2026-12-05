@@ -10,6 +10,7 @@ import { CodexToolFailure, codexToolFailureResult } from './codex-tool-failure.j
 import { createLogger } from './logger.js';
 import {
   annotateMcpSourceFailure,
+  catalogPolicyFailure,
   isMcpTimeout,
   runtimeFailureDiagnostics,
 } from './runtime-failure-diagnostics.js';
@@ -309,6 +310,10 @@ export async function connectCodexMcpTools(
           const reason = isMcpTimeout(error) ? 'timeout' : 'failed';
           if (stage) annotateMcpSourceFailure(error, { sourceId: source.id, stage, reason });
           if (!options.isolateSourceFailures || !stage || closed || signal.aborted) throw error;
+          // The connector also rechecks runtime authority. Authority or ownership
+          // loss is never a source outage: fail the whole discovery instead.
+          // The authority error itself is rethrown so it keeps its classification.
+          options.assertRuntimeCurrent?.();
           // Release this source's reservations so the omitted catalog grants nothing.
           catalogBytes -= reservedBytes;
           catalogCount -= reservedCount;
@@ -320,7 +325,7 @@ export async function connectCodexMcpTools(
             reason,
             ...runtimeFailureDiagnostics(error),
           });
-          if (acquired)
+          if (acquired) {
             await closePeer(acquired).catch((cleanupError: unknown) => {
               createLogger('mcp').warn('MCP source cleanup failed', {
                 code: 'mcp_cleanup_failed',
@@ -329,6 +334,11 @@ export async function connectCodexMcpTools(
                 ...runtimeFailureDiagnostics(cleanupError),
               });
             });
+            // Its shutdown is settled and reported; a later close() of the
+            // healthy sources must not rethrow this omitted source's cleanup.
+            const index = peers.indexOf(acquired);
+            if (index >= 0) peers.splice(index, 1);
+          }
           unavailable.push({ server, sourceId: source.id, stage, reason });
           return [];
         }
@@ -371,7 +381,7 @@ export async function connectCodexMcpTools(
           do {
             signal.throwIfAborted();
             options.assertRuntimeCurrent?.();
-            if (++pages > 100) throw new Error('MCP pagination limit exceeded');
+            if (++pages > 100) throw catalogPolicyFailure('MCP pagination limit exceeded');
             ioStage = 'list_tools';
             const page = await observeMcpStartup('list_tools', source, () =>
               peer.listTools(cursor),
@@ -389,7 +399,7 @@ export async function connectCodexMcpTools(
                   ? JSON.stringify([config.librarySourceId, tool.name])
                   : canonical,
               );
-              if (wireNames.has(wire)) throw new Error('Duplicate MCP tool');
+              if (wireNames.has(wire)) throw catalogPolicyFailure('Duplicate MCP tool');
               wireNames.add(wire);
               reservedWires.push(wire);
               const discovery = {
@@ -407,10 +417,10 @@ export async function connectCodexMcpTools(
               const bytes = Buffer.byteLength(JSON.stringify(discovery)) + (catalogCount ? 1 : 0);
               catalogBytes += bytes;
               reservedBytes += bytes;
-              if (catalogBytes > 1048576) throw new Error('MCP definitions too large');
+              if (catalogBytes > 1048576) throw catalogPolicyFailure('MCP definitions too large');
               catalogCount++;
               reservedCount++;
-              if (catalogCount > 1000) throw new Error('MCP tool catalog too large');
+              if (catalogCount > 1000) throw catalogPolicyFailure('MCP tool catalog too large');
               catalog.push({
                 wire,
                 canonical,
@@ -426,7 +436,7 @@ export async function connectCodexMcpTools(
               });
             }
             cursor = page.nextCursor;
-            if (cursor && seen.has(cursor)) throw new Error('Repeated MCP cursor');
+            if (cursor && seen.has(cursor)) throw catalogPolicyFailure('Repeated MCP cursor');
             if (cursor) seen.add(cursor);
           } while (cursor);
           return catalog;
@@ -446,7 +456,7 @@ export async function connectCodexMcpTools(
     // Preserve the final bound even if a peer retained and mutated an earlier
     // schema object while another source's asynchronous discovery was pending.
     if (Buffer.byteLength(JSON.stringify(discovered)) > 1048576)
-      throw new Error('MCP definitions too large');
+      throw catalogPolicyFailure('MCP definitions too large');
     options.signal.throwIfAborted();
     options.assertRuntimeCurrent?.();
   } catch (error) {

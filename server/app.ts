@@ -6,7 +6,11 @@ import {
   canResumeOwnedLocalVertexDriver,
 } from './ordinary-local-vertex-entry.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
-import { readToolLibraryStatus, retryToolLibrary } from './tool-library-status.js';
+import {
+  hasToolLibraryStatus,
+  readToolLibraryStatus,
+  retryToolLibrary,
+} from './tool-library-status.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
 import { reconcilableLocalCodexCommand } from './retained-local-codex-effects.js';
 import { sessionMetadataDiagnostic } from './session-metadata-error.js';
@@ -4112,7 +4116,8 @@ mountObservedRouter(
  * Tool Library at its next start, so it reports no live status. */
 function toolLibraryOwner(sessionId: string, authSessionId: string | undefined) {
   const session = registry.findBySessionId(sessionId)?.session;
-  if (!session) return { session: undefined, allowed: true };
+  // A chat without a Tool Library binding reports the same as an ended one.
+  if (!session || !hasToolLibraryStatus(session)) return { session: undefined, allowed: true };
   const owner = session.ordinaryRuntimeOwner?.authSessionId ?? session.ownedLocalAuthSessionId;
   return {
     session,

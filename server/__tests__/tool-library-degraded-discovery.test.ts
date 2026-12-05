@@ -5,8 +5,11 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { SessionRegistry } from '@mitzo/harness';
 import { createSdkToolLibrary } from '../tool-library-sdk.js';
-import { connectCodexMcpTools, mcpSourceId } from '../codex-mcp-tools.js';
-import { runtimeFailureDiagnostics } from '../runtime-failure-diagnostics.js';
+import { connectCodexMcpTools, mcpSourceId, mcpWireName } from '../codex-mcp-tools.js';
+import {
+  isToolDiscoveryFailure,
+  runtimeFailureDiagnostics,
+} from '../runtime-failure-diagnostics.js';
 import { bindToolLibraryStatus, readToolLibraryStatus } from '../tool-library-status.js';
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -133,4 +136,110 @@ it('starts without one slow default source, names it, and recovers it on retry',
   // Retry launched only the omitted source, and closed its discovery peer.
   expect(connect.mock.calls.slice(-1).map(([config]) => config.command)).toEqual(['jira']);
   expect(closed).toContain('jira');
+});
+
+const library = (connect: unknown, configs: Record<string, { command: string }>) => {
+  const { registry, session } = chat();
+  return createSdkToolLibrary({
+    sessionId: 'degraded-chat',
+    session,
+    registry,
+    defaultMcpServers: configs,
+    cwd: process.cwd(),
+    env: {},
+    configured: { connect } as never,
+    assertCurrent: async () => {},
+    assertCurrentSync: () => {},
+  });
+};
+
+it('keeps an omitted source’s cleanup failure from aborting startup or a retry', async () => {
+  let listFails = true;
+  const connect = vi.fn(async (config: { command: string }) => ({
+    listTools: async () => {
+      if (config.command === 'jira' && listFails) throw Error('peer closed mid-listing');
+      return { tools: [{ name: `${config.command}_search`, inputSchema: { type: 'object' } }] };
+    },
+    callTool: async () => ({ content: [] }),
+    // The omitted source's peer cannot be closed cleanly.
+    close: async () => {
+      if (config.command === 'jira') throw Error('close failed');
+    },
+  }));
+  const tools = (await library(connect, {
+    jira: { command: 'jira' },
+    files: { command: 'files' },
+  }))!;
+  expect(tools.unavailable()).toEqual([
+    expect.objectContaining({ server: 'jira', stage: 'list_tools', reason: 'failed' }),
+  ]);
+  // The recovered peer's close still fails, but the outcome and status agree.
+  listFails = false;
+  await expect(tools.retryUnavailable()).resolves.toEqual([]);
+  expect(tools.unavailable()).toEqual([]);
+  expect(tools.handles(`mcp__mitzo-tool-library__${mcpWireName('mcp__jira__jira_search')}`)).toBe(
+    true,
+  );
+});
+
+it('never isolates authority loss as a source outage', async () => {
+  let authority = true;
+  const connect = vi.fn(async (config: { command: string }) => {
+    if (config.command === 'jira') {
+      authority = false;
+      throw Error('MCP connection failed');
+    }
+    return {
+      listTools: async () => ({ tools: [] }),
+      callTool: async () => ({ content: [] }),
+      close: async () => {},
+    };
+  });
+  const failure: unknown = await connectCodexMcpTools(
+    { jira: { command: 'jira' }, files: { command: 'files' } },
+    {
+      cwd: process.cwd(),
+      env: {},
+      signal: new AbortController().signal,
+      connect: connect as never,
+      isolateSourceFailures: true,
+      assertRuntimeCurrent: () => {
+        if (!authority) throw Error('original authority revoked');
+      },
+    },
+  ).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(Error);
+  // The whole discovery fails with the authority cause, not a source outage.
+  expect(JSON.stringify(String((failure as Error).cause))).toContain('authority revoked');
+  expect(isToolDiscoveryFailure(failure)).toBe(false);
+});
+
+it('refuses a retry that would exceed the combined host catalog limit', async () => {
+  let jiraHealthy = false;
+  const connect = vi.fn(async (config: { command: string }) => {
+    if (config.command === 'jira' && !jiraHealthy) throw Error('MCP connection failed');
+    const count = config.command === 'jira' ? 600 : 500;
+    return {
+      listTools: async () => ({
+        tools: Array.from({ length: count }, (_, index) => ({
+          name: `${config.command}_${index}`,
+          inputSchema: { type: 'object' },
+        })),
+      }),
+      callTool: async () => ({ content: [] }),
+      close: async () => {},
+    };
+  });
+  const tools = (await library(connect, {
+    jira: { command: 'jira' },
+    files: { command: 'files' },
+  }))!;
+  expect(tools.allowedTools).toHaveLength(500);
+  jiraHealthy = true;
+  const refusal: unknown = await tools.retryUnavailable().catch((error: unknown) => error);
+  expect((refusal as Error).message).toBe('MCP tool catalog too large');
+  expect(isToolDiscoveryFailure(refusal)).toBe(true);
+  // Nothing from the oversized retry was published; jira is still reported missing.
+  expect(tools.handles(`mcp__mitzo-tool-library__${mcpWireName('mcp__jira__jira_0')}`)).toBe(false);
+  expect(tools.unavailable()).toEqual([expect.objectContaining({ server: 'jira' })]);
 });
