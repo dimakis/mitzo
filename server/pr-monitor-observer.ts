@@ -10,6 +10,7 @@ import type {
 import { GITHUB_READ_BACKGROUND_BURST, type EventStore } from './event-store.js';
 import { createLogger } from './logger.js';
 import { prMonitorAuthors, type PrMonitorAuthorPolicy } from './pr-monitor-author-policy.js';
+import { incomplete, prMonitorIncompleteCause } from './pr-monitor-incomplete.js';
 const log = createLogger('pr-monitor');
 
 const ref = z.string().min(1).max(200);
@@ -39,7 +40,50 @@ const ciSchema = z.object({
   attempt: z.number().int().positive(),
   status: z.enum(['pending', 'passed', 'failed', 'cancelled', 'neutral', 'skipped']),
   completedAt: z.iso.datetime().nullable(),
+  /** Check runs: start time, so duplicates of one check name collapse to the
+   * newest live run (see collapseChecks). Absent for workflow-shaped items. */
+  rank: z.number().int().nonnegative().optional(),
+  /** Check runs: app and name across suites. Only a cancelled run there is a
+   * droppable duplicate; a failure in another suite always stays visible. */
+  group: ref.optional(),
+  /** Exact GitHub page for this check, when GitHub supplied one. */
+  url: z
+    .string()
+    .regex(/^https:\/\/github\.com\/[^?#\s]+$/)
+    .max(500)
+    .optional(),
 });
+/** Latest check per slot (one check suite and name): a live or finished run
+ * beats a cancelled attempt, then the newest start wins. */
+function collapseChecks(items: z.infer<typeof ciSchema>[]) {
+  const ranked = new Map<string, z.infer<typeof ciSchema>>();
+  const rest: z.infer<typeof ciSchema>[] = [];
+  for (const item of items) {
+    if (item.rank === undefined) {
+      rest.push(item);
+      continue;
+    }
+    const prior = ranked.get(item.slot);
+    const key = (c: z.infer<typeof ciSchema>) =>
+      [c.status === 'cancelled' ? 0 : 1, c.rank ?? 0, Number(c.id) || 0] as const;
+    if (!prior) ranked.set(item.slot, item);
+    else {
+      const [a, b] = [key(item), key(prior)];
+      if (a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] > b[2]))))
+        ranked.set(item.slot, item);
+    }
+  }
+  // Across suites, a cancelled same-named run is a duplicate of a live or
+  // finished one (re-triggered or concurrency-cancelled). Anything else,
+  // including a failure next to a later pass from another workflow, stays.
+  const settled = new Set(
+    [...ranked.values()].filter((c) => c.status !== 'cancelled').map((c) => c.group),
+  );
+  const kept = [...ranked.values()].filter(
+    (c) => c.status !== 'cancelled' || c.group === undefined || !settled.has(c.group),
+  );
+  return [...rest, ...kept];
+}
 const reviewSchema = z.object({
   source: z.enum(['review', 'comment', 'thread']).default('review'),
   id: ref,
@@ -48,11 +92,21 @@ const reviewSchema = z.object({
   revision: z.iso.datetime(),
   state: z.enum(['changes_requested', 'approved', 'dismissed', 'commented']),
   verdict: z.enum(['merge', 'fix', 'human_decision']).optional(),
+  /** Issues the Centaur report lists, follow-ups included (absent when unstated). */
+  issues: z.number().int().nonnegative().optional(),
   findings: z
     .array(z.object({ id: ref, revision: ref, blocking: z.boolean(), resolved: z.boolean() }))
     .max(100),
 });
-const pageSchema = z.object({ items: z.array(z.unknown()).max(100), hasNext: z.boolean() });
+// A CI page holds up to 100 check runs plus up to 100 commit statuses.
+const pageSchema = z.object({
+  items: z.array(z.unknown()).max(200),
+  hasNext: z.boolean(),
+  /** "Centaur final LGTM" commit status; null when not reported (first CI page). */
+  gate: z.enum(['success', 'pending', 'failure', 'error', 'unverified']).nullable().optional(),
+  /** Top-level review threads on the head (reviews pages). */
+  threads: z.number().int().nonnegative().optional(),
+});
 export type PrMonitorReadRequest = {
   method: 'GET';
   resource: 'pr' | 'ci' | 'reviews';
@@ -136,10 +190,13 @@ class ObservationFailure extends Error {
   constructor(
     readonly code: PrMonitorDiagnostic['code'],
     readonly delay: number | null,
+    readonly detail: { cause?: string; field?: string } = {},
   ) {
     super(code);
   }
 }
+const incompleteFailure = (cause: string, field: string) =>
+  new ObservationFailure('incomplete', 60000, prMonitorIncompleteCause(incomplete(cause, field)));
 const lostCustody = (error: unknown) =>
   error instanceof Error &&
   ['observation_claim_lost', 'revision_conflict', 'subscription_unavailable'].includes(
@@ -227,7 +284,8 @@ export class PrMonitorObserver {
         headSha?: string,
       ) => {
         assertCurrent();
-        if (++requests > PR_MONITOR_MAX_REQUESTS) throw new ObservationFailure('incomplete', 60000);
+        if (++requests > PR_MONITOR_MAX_REQUESTS)
+          throw incompleteFailure('request_budget_exceeded', 'requests');
         const request: PrMonitorReadRequest = {
           method: 'GET',
           resource,
@@ -243,7 +301,7 @@ export class PrMonitorObserver {
           reserveAdditional: () => {
             assertCurrent();
             if (++requests > PR_MONITOR_MAX_REQUESTS)
-              throw new ObservationFailure('incomplete', 60000);
+              throw incompleteFailure('request_budget_exceeded', 'requests');
             return this.options.reserve(request);
           },
         };
@@ -268,7 +326,7 @@ export class PrMonitorObserver {
           throw new ObservationFailure('connection_unavailable', null);
         if (response.status !== 200) throw new ObservationFailure('read_failed', 60000);
         if (Buffer.byteLength(JSON.stringify(response.data)) > request.maxBytes)
-          throw new ObservationFailure('incomplete', 60000);
+          throw incompleteFailure('response_too_large', resource);
         return response.data;
       };
       const opening = pullSchema.parse(await read('pr'));
@@ -280,17 +338,26 @@ export class PrMonitorObserver {
         opening.name.toLowerCase() !== s.github.name.toLowerCase()
       )
         throw new ObservationFailure('connection_unavailable', null);
+      // Gate and thread evidence stay undefined when a server/reader does not
+      // supply them, so the UI says "not read" instead of inventing "none".
+      let gate: z.infer<typeof pageSchema>['gate'];
+      let threads: number | undefined;
       const pages = async (resource: 'ci' | 'reviews') => {
         const items: unknown[] = [];
         for (let page = 1; ; page++) {
           if (requests >= PR_MONITOR_MAX_REQUESTS - 2)
-            throw new ObservationFailure('incomplete', 60000);
+            throw incompleteFailure('request_budget_exceeded', `${resource}.page`);
           const parsed = pageSchema.parse(await read(resource, page, opening.headSha));
           items.push(...parsed.items);
+          if (parsed.gate !== undefined) gate = parsed.gate;
+          if (parsed.threads !== undefined) threads = (threads ?? 0) + parsed.threads;
           if (!parsed.hasNext) return items;
         }
       };
-      const ci = opening.state === 'open' ? (await pages('ci')).map((c) => ciSchema.parse(c)) : [];
+      const ci =
+        opening.state === 'open'
+          ? collapseChecks((await pages('ci')).map((c) => ciSchema.parse(c)))
+          : [];
       const reviews =
         opening.state === 'open' ? (await pages('reviews')).map((r) => reviewSchema.parse(r)) : [];
       const closing = pullSchema.parse(await read('pr'));
@@ -310,7 +377,7 @@ export class PrMonitorObserver {
           previous.runNumber === candidate.runNumber &&
           previous.runId !== candidate.runId
         )
-          throw new ObservationFailure('incomplete', 60000);
+          throw incompleteFailure('ci_duplicate_run_number', 'ci.runNumber');
         if (
           !previous ||
           candidate.runNumber > previous.runNumber ||
@@ -320,7 +387,7 @@ export class PrMonitorObserver {
       }
       for (const candidate of ci) {
         if (candidate.headSha !== opening.headSha)
-          throw new ObservationFailure('incomplete', 60000);
+          throw incompleteFailure('ci_head_mismatch', 'ci.headSha');
         const newest = candidate.workflowId ? workflowRuns.get(candidate.workflowId) : undefined;
         if (
           newest &&
@@ -329,7 +396,7 @@ export class PrMonitorObserver {
           continue;
         const prior = latest.get(candidate.slot);
         if (prior && prior.runNumber === candidate.runNumber && prior.runId !== candidate.runId)
-          throw new ObservationFailure('incomplete', 60000);
+          throw incompleteFailure('ci_duplicate_slot', 'ci.slot');
         if (
           !prior ||
           candidate.runNumber > prior.runNumber ||
@@ -341,13 +408,14 @@ export class PrMonitorObserver {
           candidate.attempt === prior.attempt &&
           !isDeepStrictEqual(candidate, prior)
         )
-          throw new ObservationFailure('incomplete', 60000);
+          throw incompleteFailure('ci_duplicate_slot', 'ci.slot');
       }
       const findings: PrMonitorFinding[] = [];
       const url = `https://github.com/${s.github.owner}/${s.github.name}`;
       for (const job of latest.values())
         if (job.status === 'failed') {
-          if (!job.completedAt) throw new ObservationFailure('incomplete', 60000);
+          if (!job.completedAt)
+            throw incompleteFailure('ci_failure_without_completion', 'ci.completedAt');
           findings.push({
             kind: 'ci_failure',
             sourceIds: [`${job.runId}:${job.attempt}:${job.id}:${job.completedAt}:failed`],
@@ -356,7 +424,11 @@ export class PrMonitorObserver {
               {
                 kind: 'job',
                 id: job.id,
-                url: `${url}/actions/runs/${encodeURIComponent(job.runId)}/job/${encodeURIComponent(job.id)}`,
+                url:
+                  job.url ??
+                  (job.slot.startsWith('status:')
+                    ? `${url}/commit/${opening.headSha}`
+                    : `${url}/actions/runs/${encodeURIComponent(job.runId)}/job/${encodeURIComponent(job.id)}`),
               },
             ],
             truncated: false,
@@ -387,7 +459,7 @@ export class PrMonitorObserver {
         const prior = currentReviews.get(author);
         if (!prior || review.revision > prior.revision) currentReviews.set(author, review);
         else if (prior.revision === review.revision && !isDeepStrictEqual(prior, review))
-          throw new ObservationFailure('incomplete', 60000);
+          throw incompleteFailure('review_duplicate_revision', 'reviews.revision');
       }
       const reviewReference = (review: z.infer<typeof reviewSchema>) => ({
         kind: review.source === 'comment' ? ('comment' as const) : ('review' as const),
@@ -398,10 +470,12 @@ export class PrMonitorObserver {
             : `${pull}/reviews/${encodeURIComponent(review.id)}`,
       });
       // The newest eligible verdict on this head (Centaur publishes one per head).
-      const verdict =
-        [...currentReviews.values()]
-          .filter((r) => r.verdict)
-          .sort((a, b) => (a.revision < b.revision ? 1 : -1))[0]?.verdict ?? null;
+      const newestVerdict = [...currentReviews.values()]
+        .filter((r) => r.verdict)
+        .sort((a, b) => (a.revision < b.revision ? 1 : -1))[0];
+      const verdict = newestVerdict?.verdict ?? null;
+      // Issues that report lists, follow-ups included; null when it states none.
+      const centaurIssues = newestVerdict ? (newestVerdict.issues ?? null) : undefined;
       for (const review of currentReviews.values()) {
         if (review.state === 'approved')
           findings.push({
@@ -436,10 +510,18 @@ export class PrMonitorObserver {
         : jobs.some((j) => j.status === 'pending')
           ? 'pending'
           : jobs.length
-            ? jobs.every((j) => j.status === 'passed')
+            ? // GitHub counts skipped and neutral checks as passing; cancelled is not.
+              jobs.some((j) => j.status === 'passed') &&
+              jobs.every((j) => ['passed', 'skipped', 'neutral'].includes(j.status))
               ? 'passed'
               : 'partial'
             : 'none';
+      const checks = {
+        total: jobs.length,
+        passed: jobs.filter((j) => ['passed', 'skipped', 'neutral'].includes(j.status)).length,
+        failed: jobs.filter((j) => j.status === 'failed').length,
+        pending: jobs.filter((j) => j.status === 'pending').length,
+      };
       if (opening.state === 'open' && ciState === 'passed')
         findings.push({
           kind: 'ci_passed',
@@ -492,6 +574,10 @@ export class PrMonitorObserver {
           review: findings.some((f) => f.kind === 'review_actionable') ? 'actionable' : 'none',
           verdict,
           mergeable: closing.mergeable ?? null,
+          ...(opening.state === 'open' ? { checks } : {}),
+          ...(gate !== undefined ? { gate } : {}),
+          ...(threads !== undefined ? { threads } : {}),
+          ...(centaurIssues !== undefined ? { centaurIssues } : {}),
         },
         findings,
         refreshAfterMs: prMonitorRefreshAfter({
@@ -531,6 +617,12 @@ export class PrMonitorObserver {
           : new ObservationFailure(
               known ?? 'incomplete',
               known?.endsWith('unavailable') ? null : 60000,
+              known
+                ? {}
+                : {
+                    cause: 'unclassified',
+                    ...prMonitorIncompleteCause(error),
+                  },
             );
       try {
         this.options.store.fail({
@@ -545,11 +637,17 @@ export class PrMonitorObserver {
             code: failure.code,
             stage,
             nextRefreshAt: failure.delay === null ? null : this.now() + failure.delay,
+            ...failure.detail,
           },
         });
         log.warn('PR observation could not publish complete evidence', {
           stage,
           code: failure.code,
+          // Stable cause and response field (never response text), so an
+          // incomplete observation is diagnosable from the log alone.
+          cause: failure.detail.cause,
+          field: failure.detail.field,
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
           causeCode: storageCode(error),
           subscriptionId: s.id,
           conversationId: s.conversationId,

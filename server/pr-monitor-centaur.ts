@@ -41,9 +41,23 @@ export function parsePrMonitorCentaur(body: string) {
   // A merge verdict with blocking findings contradicts itself.
   if (recommendation === 'merge' && blocking) throw Error('incomplete');
   const actionable = recommendation !== 'merge';
+  // Reported issues, including non-blocking follow-ups. The merge rule needs
+  // zero ("LGTM — no issues found"); a merge verdict with follow-ups is not
+  // clean. Null when the report states no count either way.
+  const found = /Found \*\*(0|[1-9][0-9]{0,3})\*\* issue/.exec(body)?.[1];
+  const followUps = /^- Non-blocking follow-ups: (0|[1-9][0-9]{0,3})[ \t]*\r?$/m.exec(tail)?.[1];
+  const issues =
+    found !== undefined
+      ? Number(found)
+      : /no issues found/i.test(body)
+        ? 0
+        : followUps !== undefined && !blocking
+          ? Number(followUps)
+          : null;
   return {
     headSha: marker[1],
     verdict: recommendation,
+    issues,
     state: actionable ? ('changes_requested' as const) : ('approved' as const),
     findings: actionable
       ? [

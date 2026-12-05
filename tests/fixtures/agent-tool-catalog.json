@@ -528,6 +528,17 @@
     "requirement": "Existing session permissions, cancellation and runtime admission apply."
   },
   {
+    "id": "mitzo:PrStatus",
+    "version": 1,
+    "name": "PrStatus",
+    "description": "Read PR Watch's cached GitHub state for watched pull requests: head, CI checks, Centaur verdict and final LGTM gate, review threads, mergeability, gate-readiness and freshness. Served from PR Watch's shared observation cache: it makes no GitHub call and needs no approval. Filter by repository (OWNER/REPO) and pr. Use this and PR Watch wakes instead of gh polling loops, sleep loops or Monitor. A pushed branch with an open PR is watched automatically; an unwatched PR returns watched: false. This is status evidence only: merging still requires the exact-head merge gate.",
+    "source": "Session automation",
+    "required": false,
+    "behavior": "read",
+    "routes": ["local-api", "codex", "codex-owned-local", "claude-sdk"],
+    "requirement": "Existing session permissions, cancellation and runtime admission apply."
+  },
+  {
     "id": "mitzo:SearchPastSessions",
     "version": 1,
     "name": "SearchPastSessions",

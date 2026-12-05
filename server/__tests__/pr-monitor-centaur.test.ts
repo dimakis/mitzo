@@ -40,6 +40,8 @@ it('accepts merge with non-blocking follow-ups and human_decision as current rep
     verdict: 'merge',
     state: 'approved',
     findings: [],
+    // A merge verdict that still lists follow-ups is not a clean LGTM.
+    issues: 4,
   });
   expect(parsePrMonitorCentaur(humanDecision)).toMatchObject({
     headSha: head,
@@ -48,6 +50,11 @@ it('accepts merge with non-blocking follow-ups and human_decision as current rep
     findings: [{ id: 'centaur-human-decision', blocking: true, resolved: false }],
   });
   expect(parsePrMonitorCentaur(clean)?.verdict).toBe('merge');
+  expect(parsePrMonitorCentaur(humanDecision)?.issues).toBe(5);
+  expect(
+    parsePrMonitorCentaur(followUps.replace('Found **4** issue(s).', 'LGTM — no issues found.'))
+      ?.issues,
+  ).toBe(0);
   expect(parsePrMonitorCentaur(blocked)?.verdict).toBe('fix');
 });
 it('does not promote an arbitrary review or a quoted report into a Centaur report', () => {
