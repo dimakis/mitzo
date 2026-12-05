@@ -47,9 +47,13 @@ export function useParityServer() {
     for (const client of clients.splice(0)) client.close();
   });
   afterAll(async () => {
-    if (!state.server) return;
-    await state.server.dispose();
-    await state.model.close();
+    // The stub model closes even when server creation or disposal failed, so a
+    // setup failure cannot leave its listener holding the worker open.
+    try {
+      await state.server?.dispose();
+    } finally {
+      await state.model?.close();
+    }
   });
 
   return {
@@ -73,10 +77,11 @@ export function useParityServer() {
     },
     /**
      * Report, without asserting, whether anything this server started is still
-     * alive: the server's process group and each recorded Claude Code group
+     * alive: the server's process group and each recorded Claude Code process
      * (signal 0 probes only; nothing is signalled). Claude Code's children can
      * leave their group (setsid, double fork), which a group probe cannot see,
-     * so this is information, not proof of cleanup.
+     * and a recorded PID can be reused by an unrelated process, so this is
+     * information, not proof of cleanup.
      */
     async survivors(label: string) {
       const recorded = (await readFile(`${state.server.root}/cli-pids`, 'utf8').catch(() => ''))
@@ -116,20 +121,32 @@ export function knownDivergence(
   today: string,
   scenario: () => Promise<() => void | Promise<void>>,
   timeout?: number,
+  /**
+   * For a divergence that depends on a race: run the scenario up to this many
+   * times. It holds if any attempt reproduces it, and is reported fixed only
+   * when none does.
+   */
+  attempts = 1,
 ) {
   it(
     `${title} [known divergence: ${today}]`,
     async () => {
-      const check = await scenario();
-      let failure: unknown;
-      try {
-        await check();
-      } catch (error) {
-        failure = error;
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        const check = await scenario();
+        let failure: unknown;
+        try {
+          await check();
+        } catch (error) {
+          failure = error;
+        }
+        if (failure) {
+          if ((failure as Error).name !== 'AssertionError') throw failure;
+          return;
+        }
       }
-      if (!failure)
-        throw new Error(`Known divergence no longer reproduces; make it a plain test: ${title}`);
-      if ((failure as Error).name !== 'AssertionError') throw failure;
+      throw new Error(
+        `Known divergence no longer reproduces in ${attempts} attempt(s); make it a plain test: ${title}`,
+      );
     },
     timeout,
   );

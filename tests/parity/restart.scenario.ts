@@ -30,8 +30,6 @@ describe.skipIf(!parityAvailable)('server restart', () => {
     const mark = device.wire.length;
     await parity.server.kill();
     await parity.survivors(`after crash ${label}`);
-    // Only processes this server started, and only those recorded.
-    await parity.server.killOrphanedCli();
     await parity.server.start();
     await device.until(
       () =>

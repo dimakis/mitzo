@@ -2,7 +2,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createServer, type Server } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { claudeExecutable, claudeExecutableAvailable } from './parity-server.js';
+import { checkoutServesTls, claudeExecutable, claudeExecutableAvailable } from './parity-server.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../../..');
@@ -15,6 +15,17 @@ export default async function parityPreconditions() {
   assertHooksUnreachableFromProduction();
   await assertNetworkFenceRefuses();
   assertClaudeExecutable();
+  assertPlainHttpCheckout();
+}
+
+/** The harness and its network fence speak plain HTTP on the server's one port. */
+function assertPlainHttpCheckout() {
+  if (checkoutServesTls())
+    throw new Error(
+      'This checkout has certs/cert.pem and certs/key.pem, so a Mitzo server started from it ' +
+        'serves HTTPS on PORT and plain HTTP on PORT + 1. The parity suite needs plain HTTP: ' +
+        'run it from a checkout without certs/.',
+    );
 }
 
 /** The SDK module hook and test entry are loaded only by tests/parity. */

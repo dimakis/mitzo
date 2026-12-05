@@ -9,7 +9,9 @@ export default mergeConfig(base, {
   test: {
     include: ['tests/parity/**/*.scenario.ts'],
     globalSetup: [resolve(__dirname, 'support/global-setup.ts')],
-    maxWorkers: 4,
+    // Each worker runs a server and Claude Code processes. Locally the
+    // repository rule is one worker; CI runners take four.
+    maxWorkers: process.env.CI ? 4 : 1,
     testTimeout: 60_000,
     hookTimeout: 90_000,
   },

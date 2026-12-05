@@ -113,7 +113,8 @@ describe.skipIf(!parityAvailable)('session lifecycle', () => {
   // A prompt is sequenced before its answer and shown once (kernel-v1 §3: the
   // log is the order). With a fast model the first user_message is sequenced
   // after the answer's message_start; the client then shows the first prompt
-  // from history and again below the answer.
+  // from history and again below the answer. The ordering is a race inside
+  // the server, so up to five fresh chats are tried before calling it fixed.
   knownDivergence(
     'a new chat sequences its prompt before the answer and shows it once',
     'the first prompt follows the answer and appears twice',
@@ -132,6 +133,8 @@ describe.skipIf(!parityAvailable)('session lifecycle', () => {
         expect(device.state().messages.messages.map((m) => m.role)).toEqual(['user', 'assistant']);
       };
     },
+    60_000,
+    5,
   );
 
   it('runs a message sent during a turn after it, never two turns at once', async () => {

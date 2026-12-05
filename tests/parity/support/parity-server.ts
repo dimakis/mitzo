@@ -5,11 +5,19 @@ import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
-const repoRoot = resolve(dirname(new URL(import.meta.url).pathname), '../../..');
+export const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+
+/**
+ * Mitzo serves HTTPS on PORT and plain HTTP on PORT + 1 when the checkout
+ * has certs/cert.pem and certs/key.pem (localServerUsesTls). The parity
+ * server and its network fence speak plain HTTP on one port only.
+ */
+export const checkoutServesTls = () =>
+  existsSync(join(repoRoot, 'certs', 'cert.pem')) && existsSync(join(repoRoot, 'certs', 'key.pem'));
 
 /** A child killed by a signal keeps exitCode null; alive only when both are null. */
 const running = (process: ChildProcess) => process.exitCode === null && process.signalCode === null;
@@ -38,7 +46,8 @@ async function freePort(): Promise<number> {
         probe.close(() => done(value));
       });
     });
-    if (!RESERVED_PORTS.has(port) && !RESERVED_PORTS.has(port - 1)) return port;
+    // The server may also bind PORT + 1 for its plain listener.
+    if (!RESERVED_PORTS.has(port) && !RESERVED_PORTS.has(port + 1)) return port;
   }
 }
 
@@ -145,31 +154,21 @@ export async function createParityServer(options: { modelUrl: string }) {
     );
   }
 
-  /** Every process the server started is in its own group; the CLI groups too. */
+  /**
+   * The only processes the harness ever signals: the server's own process
+   * group, which the harness created by starting the server detached, and
+   * only while the server is known to be running. Claude Code processes are
+   * spawned inside that group (no detached spawn), so a crash takes them too.
+   * Anything that leaves the group (setsid, double fork) is reported by
+   * `survivors()`, never signalled.
+   */
   function killTree(signal: NodeJS.Signals) {
-    if (!child?.pid) return;
+    if (!child?.pid || !running(child)) return;
     try {
       process.kill(-child.pid, signal);
     } catch (error) {
       if (!['ESRCH', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
     }
-  }
-  /**
-   * Claude Code processes this server started, as recorded by the SDK stub.
-   * The server may spawn them in its own group or detached in their own, so a
-   * crash can leave them. Only recorded processes (and the groups they lead)
-   * are signalled, never a process found by name.
-   */
-  async function killCliGroups() {
-    const recorded = await readFile(env.PARITY_CLI_PID_FILE!, 'utf8').catch(() => '');
-    for (const pid of recorded.split('\n').filter(Boolean).map(Number))
-      for (const target of [-pid, pid])
-        try {
-          process.kill(target, 'SIGKILL');
-        } catch (error) {
-          if (!['ESRCH', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? ''))
-            throw error;
-        }
   }
 
   return {
@@ -214,11 +213,8 @@ export async function createParityServer(options: { modelUrl: string }) {
       clearTimeout(timer);
     },
     log: () => readFile(logPath(generation), 'utf8').catch(() => ''),
-    /** End Claude Code processes a crashed server left behind. */
-    killOrphanedCli: () => killCliGroups(),
     async dispose() {
       await this.kill();
-      await killCliGroups();
       // Opt-in evidence for debugging and CI artifacts: the server's own logs.
       const keep = process.env.PARITY_LOG_DIR;
       if (keep) {
