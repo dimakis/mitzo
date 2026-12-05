@@ -1,8 +1,4 @@
-import {
-  findReportableRuntimeFailure,
-  findSessionRuntimeError,
-  SessionRuntimeError,
-} from './session-runtime-error.js';
+import { findReportableRuntimeFailure, SessionRuntimeError } from './session-runtime-error.js';
 import { codexRuntimeErrorTelemetry } from './codex-runtime-diagnostics.js';
 import {
   annotateAuthorityFailure,
@@ -1117,13 +1113,9 @@ function createOwnedCodexEntryRouter(
           findReportableRuntimeFailure(preparationFailure) ??
           new SessionRuntimeError('runtime_unavailable', { cause: preparationFailure });
         const span = trace.getActiveSpan();
-        if (span)
-          recordRuntimeFailure(
-            span,
-            findSessionRuntimeError(preparationFailure) === retainedFailure
-              ? preparationFailure
-              : retainedFailure,
-          );
+        // The span names the reported failure and keeps the failing stage from the
+        // original chain (for example claude.owned_startup), as the log line does.
+        if (span) recordRuntimeFailure(span, preparationFailure, retainedFailure);
         let state: string | undefined;
         let receiptObservationUnavailable = false;
         try {

@@ -8,6 +8,8 @@ export interface DiskStatusView {
   unmeasuredBuckets: string[];
   bucketsMeasuredAt: string | null;
   retention: RetentionView | null;
+  /** Configured mode, known before any sweep runs; null when not reported. */
+  retentionMode: 'apply' | 'report' | 'off' | null;
 }
 export interface RetentionView {
   mode: string;
@@ -93,5 +95,11 @@ export function parseDiskStatus(body: unknown): DiskStatusView {
     unmeasuredBuckets,
     bucketsMeasuredAt: str(usage?.bucketsMeasuredAt),
     retention,
+    retentionMode:
+      root.retentionMode === 'apply' ||
+      root.retentionMode === 'report' ||
+      root.retentionMode === 'off'
+        ? root.retentionMode
+        : null,
   };
 }

@@ -77,8 +77,9 @@ export function DiskView() {
             <h2 id="disk-reclaim">What can be reclaimed</h2>
             {!retention ? (
               <p className="workspace-muted">
-                No retention sweep has run since Mitzo started. It runs 10 minutes after start, then
-                every 6 hours.
+                {value.retentionMode === 'off'
+                  ? 'Disk retention is turned off on this Mitzo, so nothing is reclaimed automatically.'
+                  : 'No retention sweep has run since Mitzo started. It runs 10 minutes after start, then every 6 hours.'}
               </p>
             ) : (
               <>

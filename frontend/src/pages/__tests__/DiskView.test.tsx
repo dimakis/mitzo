@@ -131,4 +131,18 @@ describe('DiskView', () => {
     expect(screen.getByRole('alert').textContent).toContain('Disk status unavailable');
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
   });
+
+  it('says retention is turned off instead of promising a sweep', async () => {
+    api.status = 200;
+    api.body = { ...status, retention: null, retentionPreview: null, retentionMode: 'off' };
+    render(
+      <MemoryRouter>
+        <DiskView />
+      </MemoryRouter>,
+    );
+    await act(async () => {});
+    await act(async () => {});
+    expect(screen.getByText(/Disk retention is turned off/)).toBeTruthy();
+    expect(screen.queryByText(/runs 10 minutes after start/)).toBeNull();
+  });
 });

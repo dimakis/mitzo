@@ -4,6 +4,7 @@ import { act, cleanup, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { DiskFloorNotice } from '../DiskFloorNotice';
 import { DiskFloorProvider } from '../DiskFloorProvider';
+import { DiskFloorContext } from '../../hooks/useDiskFloor';
 
 const api = vi.hoisted(() => ({
   floor: { status: 200, body: {} as unknown },
@@ -29,13 +30,14 @@ vi.mock('../../lib/event-bus-singleton', () => ({
 const GiB = 1024 ** 3;
 const below = { freeBytes: 19.1 * GiB, totalBytes: 926 * GiB, floorBytes: 20 * GiB };
 
-async function show(router = true) {
-  const notice = (
-    <DiskFloorProvider>
-      <DiskFloorNotice />
-    </DiskFloorProvider>
+async function show(path = '/chat/s1') {
+  render(
+    <MemoryRouter initialEntries={[path]}>
+      <DiskFloorProvider>
+        <DiskFloorNotice />
+      </DiskFloorProvider>
+    </MemoryRouter>,
   );
-  render(router ? <MemoryRouter>{notice}</MemoryRouter> : notice);
   await act(async () => {});
   await act(async () => {});
 }
@@ -72,11 +74,22 @@ describe('DiskFloorNotice', () => {
   });
 
   it('still links to the Disk page when the composer renders outside a router', async () => {
-    api.floor = { status: 200, body: { floor: { ...below, belowFloor: true } } };
-    await show(false);
+    render(
+      <DiskFloorContext.Provider value={{ ...below, belowFloor: true }}>
+        <DiskFloorNotice />
+      </DiskFloorContext.Provider>,
+    );
+    await act(async () => {});
     expect(
       screen.getByRole('link', { name: 'See what can be reclaimed' }).getAttribute('href'),
     ).toBe('/disk');
+  });
+
+  it('makes no request while signed out on /login (a 401 there would mark auth lost)', async () => {
+    api.floor = { status: 200, body: { floor: { ...below, belowFloor: true } } };
+    await show('/login');
+    expect(api.calls).toEqual([]);
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it.each([

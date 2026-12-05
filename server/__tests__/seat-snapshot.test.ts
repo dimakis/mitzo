@@ -152,6 +152,44 @@ it('keeps only Needs you counts in the retained artifact, never request content'
   });
 });
 
+it('accounts for a "Not enough disk" item in the snapshot summary line', () => {
+  snapshotSeat({
+    seats,
+    seatId: 'cos',
+    sink,
+    sessionId: 'term-1',
+    requestId: '13131313-1313-4313-8313-131313131313',
+    reason: 'manual',
+    needsYou: {
+      ledger: 'needs_you',
+      seat: 'cos',
+      scope: 'all',
+      generatedAt: 0,
+      count: 1,
+      items: [
+        {
+          id: 'disk:below-floor',
+          kind: 'disk',
+          title: 'Not enough disk: 19.1 GB free, need 20 GB',
+          detail: '',
+          relation: 'unlinked',
+          chat: null,
+          createdAt: 0,
+          ageMs: 0,
+          expiresAt: null,
+          expiresInMs: null,
+          respond: null,
+          inboxHref: null,
+        },
+      ],
+    },
+  });
+  const markdown = saved.at(-1)!.bytes.toString('utf8');
+  expect(markdown).toContain(
+    '- 1 pending: 0 approvals, 0 questions, 0 Inbox items, not enough disk',
+  );
+});
+
 it('refuses a stale term before writing any snapshot, and replays an exact retry', () => {
   const handover = (expectedTerm: number, requestId: string) =>
     handoverSeat({

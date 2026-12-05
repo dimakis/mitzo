@@ -245,6 +245,8 @@ let statusProviders: {
   releaseJournal?: string;
   /** The volume the floor guards (the gauge path), read live for `floor`. */
   spacePath?: string;
+  /** Configured retention mode, known before any sweep report exists. */
+  retentionMode?: 'apply' | 'report' | 'off';
 } = {};
 /** The server registers its gauge and retention sweep here for /api/disk. */
 export function setDiskStatusProviders(next: typeof statusProviders): void {
@@ -285,6 +287,7 @@ export function currentDiskFloor(
 export async function diskStatus() {
   return {
     floor: currentDiskFloor() ?? null,
+    retentionMode: statusProviders.retentionMode ?? null,
     usage: statusProviders.usage?.() ?? null,
     retention: statusProviders.retention?.() ?? null,
     retentionPreview: statusProviders.retentionPreview?.() ?? null,
