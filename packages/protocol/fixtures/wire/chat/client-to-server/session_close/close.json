@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "session_close",
+  "source": "synthetic",
+  "description": "Close a session.",
+  "message": {
+    "type": "session_close",
+    "sessionId": "00000000-0000-4000-8000-00000000a001"
+  }
+}

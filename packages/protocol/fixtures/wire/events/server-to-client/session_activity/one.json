@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "session_activity",
+  "source": "synthetic",
+  "description": "Session activity summary.",
+  "message": {
+    "event": "session_activity",
+    "data": [
+      {
+        "sessionId": "00000000-0000-4000-8000-00000000a001",
+        "state": "working"
+      }
+    ]
+  }
+}

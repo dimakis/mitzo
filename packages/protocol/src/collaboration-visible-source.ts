@@ -97,6 +97,24 @@ function currentReplyRetracted(
     .get({ session, messageId, start });
 }
 
+/** Whether this finalized message opened any text block. Provenance is not
+ * filtered here: a non-ordinary text block still reaches the boundary guard. */
+function hasVisibleTextBlock(
+  db: Database.Database,
+  session: string,
+  messageId: string,
+  start: number,
+  end: number,
+) {
+  return !!db
+    .prepare(
+      `SELECT 1 FROM events WHERE session_id=@session AND seq>@start AND seq<@end
+    AND type='block_start' AND json_extract(payload,'$.messageId')=@messageId
+    AND json_extract(payload,'$.blockType')='text' LIMIT 1`,
+    )
+    .get({ session, messageId, start, end });
+}
+
 /** The session's first public command. A messageId qualifies by durable identity;
  * a null messageId is a legacy row whose stored public text must match exactly. */
 export interface CollaborationInitialCommand {
@@ -280,6 +298,11 @@ export function readCollaborationFinalizedReply(
   if (rows.length !== 2 || rows[0].type !== 'message_start' || rows[1].type !== 'message_end')
     fail();
   if (currentReplyRetracted(db, session, messageId, rows[0].seq)) return undefined;
+  // An ordinary turn maps every parent assistant message, including those with
+  // only thinking/tool blocks. They carry no visible reply text: report absence,
+  // like the streaming reader, instead of a changed source. Treating them as
+  // snapshot_changed made every read re-refuse them indefinitely.
+  if (!hasVisibleTextBlock(db, session, messageId, rows[0].seq, rows[1].seq)) return undefined;
   const boundary = { sequence: rows[1].seq, messageId };
   try {
     const source = createVisibleSource(db, session, boundary, null, messageId);
