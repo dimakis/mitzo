@@ -1485,20 +1485,53 @@ it('bounds retries of a permanently refused source and surfaces a named failure'
   expect(owner.progress(auth, group).refusals).toEqual([]);
 });
 
-it('keeps projection log volume bounded under production-like polling', () => {
+it('keeps projection log volume bounded across the whole retry lifecycle', () => {
+  // Default schedule (8 attempts); every step below jumps past the longest backoff,
+  // so each reconcile is exactly one retry attempt instead of simulated polling.
+  const maxDelayMs = 60_000;
   const clock = withClock();
   retainedPrompt();
   // The production Symposium: 71 mapped sources over several turns, one refused.
   for (let i = 0; i < 70; i++) toolOnlyMessage();
   finalizedAnswer(oversized);
   finalizedAnswer('Answer');
-  // One client polling every 1.5 seconds for ten minutes.
-  for (let poll = 0; poll < 400; poll++) {
+  const debugCalls = () => diagnostics.debug.mock.calls.length;
+
+  // First read: the answer projects; tool-only sources are silent (previously one
+  // warning each, 71 per read); the refused source reports once with its cause.
+  owner.reconcile(auth, group);
+  expect(store.collaborationConversation.view(group).messages.at(-1)?.text).toBe('Answer');
+  expect(projectionLogs()).toEqual([
+    [
+      'Could not project finalized collaboration reply',
+      expect.objectContaining({ code: 'capacity_refused', attempt: 1, retryInMs: 2_000 }),
+    ],
+  ]);
+
+  // Reads within the backoff window never re-evaluate the refused source.
+  const debugAfterFirstRead = debugCalls();
+  for (let i = 0; i < 3; i++) owner.reconcile(auth, group);
+  expect(projectionLogs()).toHaveLength(1);
+  expect(debugCalls()).toBe(debugAfterFirstRead);
+
+  // Each elapsed backoff is one quiet retry, until the single named abandonment.
+  for (let attempt = 2; attempt <= 8; attempt++) {
+    clock.now += maxDelayMs;
     owner.reconcile(auth, group);
-    clock.now += 1_500;
   }
-  // Previously 71 warnings per read (28,400 here). Now: the first refusal and
-  // one abandonment, each with the original cause.
   expect(projectionLogs()).toHaveLength(2);
-  expect(diagnostics.debug.mock.calls.length).toBeLessThan(10);
+  expect(diagnostics.error).toHaveBeenCalledWith(
+    'Collaboration reply projection abandoned',
+    expect.objectContaining({ cause: 'capacity_refused', attempt: 8 }),
+  );
+
+  // After abandonment, further reads (and time) add nothing at any level.
+  const debugAfterAbandon = debugCalls();
+  for (let i = 0; i < 5; i++) {
+    clock.now += maxDelayMs;
+    owner.reconcile(auth, group);
+  }
+  expect(projectionLogs()).toHaveLength(2);
+  expect(debugCalls()).toBe(debugAfterAbandon);
+  expect(debugAfterAbandon).toBeLessThan(10);
 });

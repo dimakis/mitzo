@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "message_retracted",
+  "source": "synthetic",
+  "description": "A message was retracted.",
+  "message": {
+    "type": "message_retracted",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 18,
+    "messageId": "user-msg-fixture-1"
+  }
+}
