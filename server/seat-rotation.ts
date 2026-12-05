@@ -8,6 +8,7 @@ import {
   seatHandoverId,
   STORED_SEAT_LEDGERS,
   type SeatRecord,
+  type SeatRotationPolicy,
   type SeatRotation,
   type SeatRotationMoves,
   type SeatRotationReceipt,
@@ -173,6 +174,26 @@ export function rotationDue(input: {
   observation: SeatTermObservation;
   termStartedAt: number;
   now: number;
+  /** The seat's policy (slice 6); defaults to automatic at 75%. */
+  policy?: SeatRotationPolicy;
+}): {
+  trigger: SeatRotationTrigger | null;
+  reason: string;
+  rotatesAt: number | null;
+  waiting: 'min_term' | 'busy' | 'manual' | null;
+} {
+  const due = automaticRotationDue(input);
+  // Manual seats: the same conditions make the rotation due; the operator starts it.
+  if (input.policy?.mode === 'manual' && due.trigger)
+    return { trigger: null, reason: due.reason, rotatesAt: null, waiting: 'manual' };
+  return due;
+}
+
+function automaticRotationDue(input: {
+  observation: SeatTermObservation;
+  termStartedAt: number;
+  now: number;
+  policy?: SeatRotationPolicy;
 }): {
   trigger: SeatRotationTrigger | null;
   reason: string;
@@ -180,6 +201,8 @@ export function rotationDue(input: {
   waiting: 'min_term' | 'busy' | null;
 } {
   const { observation: o, now } = input;
+  const threshold = (input.policy?.contextPercent ?? SEAT_ROTATION_CONTEXT_THRESHOLD * 100) / 100;
+  const guard = Math.max(threshold, SEAT_ROTATION_COMPACTION_GUARD);
   if (o.stuckSince !== null) {
     const rotatesAt = o.stuckSince + SEAT_STUCK_ROTATION_MS;
     return now >= rotatesAt
@@ -192,17 +215,16 @@ export function rotationDue(input: {
       : { trigger: null, reason: 'turn stuck', rotatesAt, waiting: null };
   }
   const context = o.context ?? 0;
-  const due = context >= SEAT_ROTATION_CONTEXT_THRESHOLD || o.compacted;
+  const due = context >= threshold || o.compacted;
   if (!due) return { trigger: null, reason: 'not due', rotatesAt: null, waiting: null };
-  const trigger: SeatRotationTrigger =
-    context >= SEAT_ROTATION_CONTEXT_THRESHOLD ? 'context' : 'compaction';
+  const trigger: SeatRotationTrigger = context >= threshold ? 'context' : 'compaction';
   const reason =
     trigger === 'context'
-      ? `context ${Math.round(context * 100)}% (rule: 75%)`
+      ? `context ${Math.round(context * 100)}% (rule: ${Math.round(threshold * 100)}%)`
       : 'a context compaction happened';
   if (o.busy) return { trigger: null, reason, rotatesAt: null, waiting: 'busy' };
   const minimum = input.termStartedAt + SEAT_MIN_TERM_MS;
-  if (now < minimum && context < SEAT_ROTATION_COMPACTION_GUARD)
+  if (now < minimum && context < guard)
     return { trigger: null, reason, rotatesAt: minimum, waiting: 'min_term' };
   return { trigger, reason, rotatesAt: now, waiting: null };
 }
@@ -507,7 +529,12 @@ export class SeatRotationService {
     if (!observation) return null;
     return {
       observation,
-      ...rotationDue({ observation, termStartedAt: term.startedAt, now: this.now() }),
+      ...rotationDue({
+        observation,
+        termStartedAt: term.startedAt,
+        now: this.now(),
+        policy: this.ports.seats.seat(seatId).rotation,
+      }),
     };
   }
 

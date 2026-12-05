@@ -6,7 +6,13 @@ import { SeatMeter } from './SeatMeter';
 import { SeatTermBanner } from './SeatTermBanner';
 import { nextCheckIn, seatMutation, useSessionTimerList } from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
-import { SEAT_ROTATION_PERCENT, chatSeatMembership, formatClock, shortId } from '../lib/cos-seat';
+import {
+  SEAT_ROTATION_PERCENT,
+  chatSeatMembership,
+  formatClock,
+  nextSeatTerm,
+  shortId,
+} from '../lib/cos-seat';
 import { openSeatInfo } from '../lib/seat-dialogs';
 import { readContextUsage } from '../lib/context-usage';
 import '../styles/cos-seat.css';
@@ -69,7 +75,7 @@ export function BindingRequestBanner({
         {request.role === 'term'
           ? current
             ? `Term ${current.term + 1} starts here. Term ${current.term} (chat ${shortId(current.chatId)}) becomes read-only history after its ledgers are snapshotted to Telos.`
-            : 'Term 1 starts here. Nothing else changes.'
+            : `Term ${seat ? nextSeatTerm(seat) : 1} starts here. Nothing else changes.`
           : 'It can then read the stored ledgers and append its own Workers report.'}
         {request.predecessors.length
           ? ` Records ${request.predecessors.map((entry) => entry.name).join(', ')} as manual pre-seat terms.`
@@ -108,7 +114,8 @@ export function BindingRequestBanner({
 
 /**
  * Seat chrome under the chat header (mockup v002): for the term chat, Ledgers
- * with its needs-you count, Term N with a context meter (tick at 75%) and the
+ * with its needs-you count, Term N with a context meter (tick at the seat's
+ * rotation threshold) and the
  * next check-in. Former terms and workers get one chip; pending binding
  * requests for this chat show an approval banner. Other chats render nothing.
  */
@@ -168,6 +175,7 @@ function SeatChatRowBody({
         if (entry.role === 'term' && summary?.seat.currentTerm?.chatId === chatId) {
           const term = summary.seat.currentTerm.term;
           const needs = summary.counts.needsYou;
+          const threshold = summary.seat.rotation?.contextPercent ?? SEAT_ROTATION_PERCENT;
           return (
             <Fragment key={entry.seat}>
               <SeatTermBanner summary={summary} />
@@ -184,12 +192,12 @@ function SeatChatRowBody({
                 <button
                   type="button"
                   className="seat-chip"
-                  data-warn={usage !== null && usage >= SEAT_ROTATION_PERCENT - 10 ? '' : undefined}
-                  aria-label={`${title} seat info: term ${term}, ${usage === null ? 'context not reported' : `${usage}% context`}, new term at ${SEAT_ROTATION_PERCENT}%`}
+                  data-warn={usage !== null && usage >= threshold - 10 ? '' : undefined}
+                  aria-label={`${title} seat info: term ${term}, ${usage === null ? 'context not reported' : `${usage}% context`}, new term at ${threshold}%`}
                   onClick={() => openSeatInfo(entry.seat)}
                 >
                   Term {term}
-                  <SeatMeter percentage={usage} />
+                  <SeatMeter percentage={usage} threshold={threshold} />
                   {usage === null ? '–' : `${usage}%`}
                 </button>
                 <button

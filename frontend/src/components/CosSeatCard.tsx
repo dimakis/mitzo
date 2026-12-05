@@ -19,7 +19,7 @@ import {
   formatClock,
   type CosSeatRead,
 } from '../lib/cos-seat';
-import { openSeatInfo } from '../lib/seat-dialogs';
+import { openSeatEditor, openSeatInfo, openSeatManager } from '../lib/seat-dialogs';
 import { readContextUsage } from '../lib/context-usage';
 import { formatAge } from '../lib/needs-you';
 import { recordTitle } from '../lib/record-title';
@@ -42,6 +42,7 @@ function seatStatus(
   const rotation = seatTermBannerModel(summary);
   if (rotation?.kind === 'failed') return { label: 'New term failed · retrying', tone: 'warning' };
   if (rotation?.kind === 'stuck') return { label: 'Stuck', tone: 'warning' };
+  if (rotation?.kind === 'due') return { label: 'New term due', tone: 'warning' };
   if (rotation?.kind === 'rotating') return { label: 'Starting new term', tone: 'info' };
   return termChat?.isActive
     ? { label: 'Working', tone: 'info' }
@@ -121,7 +122,7 @@ function Count({
   );
 }
 
-/** One compact seat card on Today (CoS seat mockup v002, location A; three seats). */
+/** One compact seat card on Today (CoS seat mockup v002, location A); one per seat. */
 export function CosSeatCard({
   summary,
   termChat,
@@ -157,7 +158,9 @@ export function CosSeatCard({
         </button>
       </div>
       <p className="cos-seat-meta">{seatMeta(summary, termChat, checkIn)}</p>
-      {summary.seat.currentTerm && <SeatMeter percentage={usage} />}
+      {summary.seat.currentTerm && (
+        <SeatMeter percentage={usage} threshold={summary.seat.rotation.contextPercent} />
+      )}
       <div className="cos-seat-counts" role="group" aria-label={`${summary.seat.title} ledgers`}>
         <Count
           value={summary.counts.needsYou}
@@ -222,9 +225,9 @@ function SeatsStatus({
   let tone: Tone = 'warning';
   let detail = error || COS_UNAVAILABLE_COPY.store_error;
   if (read?.status === 'not_set_up') {
-    label = 'Not set up';
+    label = 'No seats';
     tone = 'muted';
-    detail = 'No seats have been set up yet.';
+    detail = 'Add a seat to give a lasting role its own chat, ledgers and terms.';
   } else if (read?.status === 'unavailable') detail = COS_UNAVAILABLE_COPY[read.reason];
   else if (!read && loading) {
     label = 'Checking';
@@ -244,6 +247,17 @@ function SeatsStatus({
         </span>
       </div>
       <p className="cos-seat-meta">{detail}</p>
+      {read?.status === 'not_set_up' && (
+        <div className="cos-seat-actions">
+          <button type="button" className="cos-seat-primary" onClick={() => openSeatEditor(null)}>
+            Add a seat
+          </button>
+          {/* Archived seats are restored from here when no active seat is left. */}
+          <button type="button" className="home-secondary" onClick={openSeatManager}>
+            Manage seats
+          </button>
+        </div>
+      )}
       {(failed || stale) && (
         <div className="workspace-load-error cos-seat-failure" role="alert">
           <span>
@@ -258,7 +272,7 @@ function SeatsStatus({
   );
 }
 
-/** Today: the three permanent seats, then every pending request across chats. */
+/** Today: every active seat in the operator's order, then every pending request across chats. */
 export function CosSeatsSection({ sessions }: { sessions: readonly Session[] }) {
   const seats = useCosSeats();
   const read = seats.value;
@@ -293,7 +307,13 @@ export function CosSeatsSection({ sessions }: { sessions: readonly Session[] }) 
               </button>
             </div>
           )}
-          <div className="cos-seat-grid">
+          <div className="workspace-section-heading cos-seats-heading">
+            <h2 id="cos-seats-title">Seats</h2>
+            <button type="button" className="cos-seats-manage" onClick={openSeatManager}>
+              Manage seats
+            </button>
+          </div>
+          <div className="cos-seat-grid" data-count={summaries.length}>
             {summaries.map((summary) => {
               const termId = summary.seat.currentTerm?.chatId;
               return (

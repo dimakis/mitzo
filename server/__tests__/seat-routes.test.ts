@@ -51,7 +51,12 @@ afterEach(() => {
 it('creates a seat, starts terms with a snapshot at handover, and serves summaries and ledgers', async () => {
   await request(app)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' })
+    .send({
+      id: 'cos',
+      title: 'Chief of Staff',
+      seatClass: 'work',
+      telosItemId: '9023449ff7a06d01',
+    })
     .expect(201);
   const first = await request(app)
     .post('/api/seats/cos/terms')
@@ -142,7 +147,7 @@ it('binds terms, workers and predecessors and decides agent binding requests', a
       bindingDecided: (request) => settled.push(`${request.id}:${request.status}`),
     }),
   );
-  seats.ensurePermanentSeats();
+  seats.seedDefaultSeats();
   const list = await request(app).get('/api/seats').expect(200);
   expect(list.body.seats.map((entry: { seat: { id: string } }) => entry.seat.id)).toEqual([
     'mitzo',
@@ -260,7 +265,12 @@ it('binds terms, workers and predecessors and decides agent binding requests', a
 it('refuses a seat whose Telos snapshot item does not exist', async () => {
   const refused = await request(app)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'Chief of Staff', telosItemId: 'deadbeefdeadbeef' })
+    .send({
+      id: 'cos',
+      title: 'Chief of Staff',
+      seatClass: 'work',
+      telosItemId: 'deadbeefdeadbeef',
+    })
     .expect(400);
   expect(refused.body).toMatchObject({ code: 'telos_item_not_found' });
   expect(seats.seats()).toEqual([]);
@@ -300,7 +310,7 @@ it('reports failures with structured codes and keeps the current term on a faile
   await request(app).get('/api/seats/cos/ledgers/health').expect(404);
   await request(app)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'x', telosItemId: '9023449ff7a06d01' })
+    .send({ id: 'cos', title: 'x', seatClass: 'work', telosItemId: '9023449ff7a06d01' })
     .expect(409);
   authorized = false;
   await request(app).get('/api/seats').expect(403);

@@ -15,7 +15,7 @@ export function SeatTermBanner({ summary }: { summary: SeatSummary }) {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
   const model = seatTermBannerModel(summary, now);
-  const ticking = model?.kind === 'stuck' || model?.kind === 'failed';
+  const ticking = model?.kind === 'stuck' || model?.kind === 'failed' || model?.kind === 'due';
   useEffect(() => {
     if (!ticking) return;
     const timer = setInterval(() => setNow(Date.now()), 15_000);
@@ -49,7 +49,7 @@ export function SeatTermBanner({ summary }: { summary: SeatSummary }) {
           {error}
         </p>
       )}
-      {(model.kind === 'stuck' || model.kind === 'failed') && (
+      {(model.kind === 'stuck' || model.kind === 'failed' || model.kind === 'due') && (
         <div className="seat-banner-actions">
           <button
             type="button"
@@ -59,7 +59,7 @@ export function SeatTermBanner({ summary }: { summary: SeatSummary }) {
           >
             {starting ? 'Starting…' : model.action}
           </button>
-          {model.kind === 'stuck' && (
+          {(model.kind === 'stuck' || model.kind === 'due') && model.settleDisabledReason && (
             <button
               type="button"
               className="home-secondary"

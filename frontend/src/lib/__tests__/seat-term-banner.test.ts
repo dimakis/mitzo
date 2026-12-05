@@ -98,4 +98,24 @@ describe('seatTermBannerModel', () => {
       seatTermBannerModel({ rotation: status({ rotation: rotation({ state: 'completed' }) }) }),
     ).toBeNull();
   });
+
+  it('shows a manual seat’s rotation as due, never as automatic', () => {
+    expect(
+      seatTermBannerModel({ rotation: status({ waiting: 'manual', context: 0.8 }) }),
+    ).toMatchObject({
+      kind: 'due',
+      tone: 'warning',
+      title: 'New term due',
+      action: 'Start Term 5',
+    });
+    const stuck = seatTermBannerModel({
+      rotation: status({ waiting: 'manual', stuckSince: 1, rotatesAt: null }),
+    });
+    expect(stuck).toMatchObject({
+      kind: 'due',
+      tone: 'danger',
+      settleDisabledReason: SETTLE_DISABLED_REASON,
+    });
+    expect(stuck && stuck.detail).not.toMatch(/automatically/);
+  });
 });

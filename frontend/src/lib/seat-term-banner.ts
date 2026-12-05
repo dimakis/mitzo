@@ -10,6 +10,14 @@ export type SeatTermBannerModel =
       settleDisabledReason: string;
     }
   | { kind: 'failed'; tone: 'warning'; title: string; detail: string; action: string }
+  | {
+      kind: 'due';
+      tone: 'warning' | 'danger';
+      title: string;
+      detail: string;
+      action: string;
+      settleDisabledReason?: string;
+    }
   | { kind: 'rotating'; tone: 'info'; title: string; detail: string };
 
 export const SETTLE_DISABLED_REASON =
@@ -51,6 +59,22 @@ export function seatTermBannerModel(
       } (handover ${rotation.handoverId}).`,
       action: 'Retry now',
     };
+  // Manual seats (slice 6 policy): Mitzo shows the rotation as due; the operator starts it.
+  if (status.waiting === 'manual' && !open) {
+    const stuck = status.stuckSince !== null;
+    return {
+      kind: 'due',
+      tone: stuck ? 'danger' : 'warning',
+      title: stuck ? 'This seat turn is stuck · new term due' : 'New term due',
+      detail: `${
+        stuck
+          ? `Its outcome is unconfirmed since ${clock(status.stuckSince!)}. The stuck turn is not retried.`
+          : `This term reached its rotation rule${status.context !== null ? ` (context ${Math.round(status.context * 100)}%)` : ''}.`
+      } This seat starts new terms when you do.`,
+      action: `Start Term ${(status.term ?? 0) + 1}`,
+      ...(stuck ? { settleDisabledReason: SETTLE_DISABLED_REASON } : {}),
+    };
+  }
   if (status.stuckSince !== null && status.rotatesAt !== null && !open)
     return {
       kind: 'stuck',

@@ -26,6 +26,7 @@ import { seatCheckInVerdict, observeSeatTerm } from '../seat-rotation-runtime.js
 import { SessionPromptStore } from '../session-prompt-store.js';
 import { SessionPromptService, type SessionPromptPort } from '../session-prompt-service.js';
 import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
+import type { SeatRotationPolicy } from '@mitzo/protocol';
 
 const HOUR = 3_600_000;
 const cleanup: Array<() => void> = [];
@@ -1321,5 +1322,57 @@ describe('former terms: routing and moves agree', () => {
     expect(f.seats.ledger('cos', 'incidents').entries.map((entry) => entry.key)).toEqual([
       `seat-pr-watch-${f.seats.rotationReceipts('cos')[0]!.handoverId}`,
     ]);
+  });
+});
+
+describe('the seat rotation policy (slice 6)', () => {
+  const start = 1_000_000;
+  const at = (offset: number, o: Partial<SeatTermObservation>, policy?: SeatRotationPolicy) =>
+    rotationDue({
+      observation: { ...idle, ...o },
+      termStartedAt: start,
+      now: start + offset,
+      policy,
+    });
+
+  it('uses the seat contextPercent as the threshold', () => {
+    const at60 = { mode: 'auto' as const, contextPercent: 60 };
+    expect(at(3 * HOUR, { context: 0.62 }, at60)).toMatchObject({
+      trigger: 'context',
+      reason: 'context 62% (rule: 60%)',
+    });
+    expect(at(3 * HOUR, { context: 0.62 }).trigger).toBeNull();
+    const at90 = { mode: 'auto' as const, contextPercent: 90 };
+    expect(at(3 * HOUR, { context: 0.86 }, at90).trigger).toBeNull();
+    // The compaction guard never sits below the threshold.
+    expect(at(HOUR, { context: 0.91 }, at90).trigger).toBe('context');
+  });
+
+  it('manual seats never start a term themselves, stuck turns included', () => {
+    const manual = { mode: 'manual' as const, contextPercent: 75 };
+    expect(at(3 * HOUR, { context: 0.8 }, manual)).toMatchObject({
+      trigger: null,
+      waiting: 'manual',
+    });
+    expect(at(HOUR, { stuckSince: start }, manual)).toMatchObject({
+      trigger: null,
+      waiting: 'manual',
+    });
+    expect(at(3 * HOUR, { context: 0.2 }, manual).waiting).toBeNull();
+  });
+
+  it('a manual seat reports the rotation as due and rotates only on Start it now', async () => {
+    const f = fixture();
+    f.seat();
+    f.seats.updateSeat('cos', { rotation: { mode: 'manual', contextPercent: 75 } });
+    f.clock.value += 3 * HOUR;
+    f.observe({ context: 0.9 });
+    await f.service.tick();
+    expect(f.launcher.start).not.toHaveBeenCalled();
+    expect(f.service.status('cos')).toMatchObject({ waiting: 'manual', rotation: null });
+    f.service.startNow('cos', f.auth);
+    f.observe({ context: 0.05 });
+    await f.service.tick();
+    expect(f.seats.seat('cos').currentTerm).toMatchObject({ term: 2 });
   });
 });

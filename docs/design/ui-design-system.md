@@ -3258,8 +3258,12 @@ are not accepted-delivery markers and cannot clear the composer.
 
 ## Permanent seat entry points (CoS seat mockup v002, location A)
 
-Today shows three compact seat cards (Mitzo, Work CoS, Personal CoS) above
-Pinned to Today: stacked on phone, one row of three from 900px. Each card is a
+Seats are user-managed: any number, in the operator's order (Mitzo, Work CoS
+and Personal CoS are only the default seeds). Today shows a **Seats** section
+heading with a text **Manage seats** action, then one compact card per active
+seat above Pinned to Today (card geometry for any number of seats follows the
+Today layout section). No seats shows a muted status card with **Add a seat**.
+Each card is a
 distinct actionable unit approved in mockup v002: state badge, a Seat info
 button, term, the term chat's name, context use (with the shared seat meter)
 and next check-in, then Needs you, Merge queue and Incidents counts and **Open
@@ -3267,7 +3271,7 @@ seat** / **Ledgers**, or **Choose a chat** when no term exists. Counts link to
 the term chat with a `ledgers` parameter that the seat chat's Ledgers
 page/panel owns. Stuck-turn state appears once term rotation reports it; the
 card never invents it. One Needs you list follows the cards. Chats and the
-desktop session panel pin the three seats as their first rows, reusing the
+desktop session panel pin every active seat as their first rows, reusing the
 pinned-row geometry with the outline `seat` (briefcase) icon. No tab or rail
 item is added.
 
@@ -3283,6 +3287,18 @@ Seat info and the chat ⋯ menu's **Seat…** reuse `HomeDialog`; every term or
 worker change shows its effect and needs an explicit confirm, and refusals
 stay visible as alerts. A chat's pending binding request is a warning banner
 under the header with the same confirm.
+
+**Manage seats** and the seat editor reuse `HomeDialog` (page on phone, modal on
+desktop) and the `.seat-list` row pattern, not cards. Active rows carry 44px
+icon buttons to move up or down (labelled with the seat name), Edit, Archive
+and Delete; archived rows follow under their own heading with Restore. Delete
+is a two-step confirm with destructive styling; a `seat_in_use` refusal stays
+in place as an alert and offers **Archive … instead**. The editor groups class,
+labels and rotation in fieldsets with native radios, a checkbox and selects.
+The class fieldset is disabled with an explanation once the seat has history.
+A stale edit is refused, never overwritten. Seat info offers **Edit seat** and
+**Manage seats**, and an archived seat shows a muted read-only notice instead
+of the term chooser and worker form.
 
 Needs you below the cards is the one place for every pending approval, question
 and Inbox request across chats. It uses rows, not nested cards: what is asked,
@@ -3300,7 +3316,7 @@ decision stays visible with its reason and never claims an outcome.
 
 Seat data comes only through `lib/cos-seat.ts`. A missing route, store error or
 malformed reply shows **Unavailable** with unavailable counts and Try again,
-never an empty or green card; no seat shows **Not set up** and a seat without a
+never an empty or green card; no seat shows **No seats** with **Add a seat** and a seat without a
 term shows **No term**. A failed refresh keeps the last values with a stale
 warning. While the seat store is unavailable, Needs you reads Inbox directly
 with the same conservative answer rule, so approvals stay reachable. Offline

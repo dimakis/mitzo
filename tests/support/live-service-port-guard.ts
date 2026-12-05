@@ -1,4 +1,8 @@
-import net from 'node:net';
+// Loaded through the runtime, not a static import: this setup file also runs
+// in DOM environments, where vite resolves imports for the browser and (e.g.
+// under an inherited NODE_ENV=production) replaces `node:net` with an empty
+// browser stub, which fails every DOM suite before its first test.
+const net = process.getBuiltinModule('node:net') as typeof import('node:net');
 
 /**
  * Loopback ports where a developer's live services listen: Mitzo (3100, its
