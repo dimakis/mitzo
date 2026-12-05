@@ -627,6 +627,30 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           },
           headers: () => ({ 'X-Connection-ID': connection.getConnectionId() ?? '' }),
           notify(event) {
+            if (event.type === '_local_command_settled' && typeof event.clientMsgId === 'string') {
+              // The server settled this command terminally; it can never run.
+              // Release the composer and say what happened. Nothing is resent.
+              const id = event.clientMsgId;
+              pendingOptimisticMessageIds.delete(id);
+              settleDelivery(id, 'failed', 'local', true);
+              if (store.getState().localCommand?.request?.clientMsgId === id) {
+                store.setState((s) => ({
+                  messages: messagesReducer(s.messages, {
+                    type: 'COMMAND_STATE',
+                    messageId: id,
+                    commandState: 'failed',
+                  }),
+                  localCommand: null,
+                  sendError: null,
+                  sendStatus:
+                    typeof event.error === 'string'
+                      ? event.error
+                      : 'This message was not delivered. Send it again when you are ready.',
+                }));
+                visibleLocalCommandId = undefined;
+              }
+              return;
+            }
             if (
               event.type === '_local_command_withdrawn' &&
               typeof event.clientMsgId === 'string'

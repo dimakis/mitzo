@@ -6,6 +6,7 @@ import {
   canResumeOwnedLocalVertexDriver,
 } from './ordinary-local-vertex-entry.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
+import { readToolLibraryStatus, retryToolLibrary } from './tool-library-status.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
 import { reconcilableLocalCodexCommand } from './retained-local-codex-effects.js';
 import { sessionMetadataDiagnostic } from './session-metadata-error.js';
@@ -4106,6 +4107,51 @@ mountObservedRouter(
       ),
   }),
 );
+
+/** The live Claude chat's own operator only; an ended chat rediscovers its
+ * Tool Library at its next start, so it reports no live status. */
+function toolLibraryOwner(sessionId: string, authSessionId: string | undefined) {
+  const session = registry.findBySessionId(sessionId)?.session;
+  if (!session) return { session: undefined, allowed: true };
+  const owner = session.ordinaryRuntimeOwner?.authSessionId ?? session.ownedLocalAuthSessionId;
+  return {
+    session,
+    allowed: !!authSessionId && ordinaryOperatorOwnsConversation(owner, authSessionId),
+  };
+}
+app.get('/api/sessions/:id/tool-library', (req, res) => {
+  const { session, allowed } = toolLibraryOwner(req.params.id, res.locals.authSession?.id);
+  if (!allowed) {
+    res.status(403).json({ error: 'Use the original sign-in to inspect this chat’s tools.' });
+    return;
+  }
+  res.json(readToolLibraryStatus(session));
+});
+app.post('/api/sessions/:id/tool-library/retry', requireSameOriginJson, async (req, res) => {
+  const { session, allowed } = toolLibraryOwner(String(req.params.id), res.locals.authSession?.id);
+  if (!allowed) {
+    res.status(403).json({ error: 'Use the original sign-in to retry this chat’s tools.' });
+    return;
+  }
+  if (!session) {
+    res.status(409).json({
+      code: 'tool_library_not_running',
+      error: 'This chat is not running. Its tools are loaded again when you send the next message.',
+      status: readToolLibraryStatus(undefined),
+    });
+    return;
+  }
+  try {
+    res.json(await retryToolLibrary(session));
+  } catch {
+    // The retry owner logged the classified cause; existing tools stay usable.
+    res.status(503).json({
+      code: 'tool_library_retry_failed',
+      error: 'The missing tools could not be loaded. The chat keeps its other tools; retry later.',
+      status: readToolLibraryStatus(session),
+    });
+  }
+});
 
 app.get('/api/sessions/:id/meta', (req, res, next) => {
   void readSessionMetadata(req, res).catch((error: unknown) => {

@@ -17,7 +17,7 @@ import { getApiToolCatalog } from './api-tool-runtime.js';
 import type { ApiToolCatalog } from './api-tool-catalog.js';
 import { getCredentialConnectionsRuntime } from './credential-connections-runtime.js';
 import { loadMcpServers, type McpServerConfig } from './mcp-config.js';
-import { connectCodexMcpTools } from './codex-mcp-tools.js';
+import { connectCodexMcpTools, type UnavailableMcpSource } from './codex-mcp-tools.js';
 import { agentToolAllowed, bindConfiguredAgentTools } from './agent-tool-selection.js';
 import { copyCallbackOutcome, type TurnCallbackRunner } from './turn-callbacks.js';
 import { reportToolFailure } from './tool-failure-reporting.js';
@@ -63,7 +63,10 @@ export async function createSdkToolLibrary(
     if (apiRefs.length && (!service || service !== getCredentialConnectionsRuntime()))
       throw Error('Original API connection runtime unavailable');
   };
-  const admit = async (boundary: Boundary) => {
+  const admit = async (
+    boundary: Boundary,
+    sources: Record<string, McpServerConfig> = defaultSources,
+  ) => {
     current(boundary);
     const assertCurrent = () => current(boundary);
     const assertRuntimeCurrent = async () => {
@@ -105,26 +108,33 @@ export async function createSdkToolLibrary(
         })
       : undefined;
     const mcp = mcpRefs.length
-      ? await admitConfiguredTools(
-          options.configured?.catalog ?? getConfiguredToolCatalog(),
-          mcpRefs,
-          {
-            cwd: options.cwd,
-            env: options.env,
-            signal,
-            readSources: options.configured?.readSources ?? loadMcpServers,
-            connect: options.configured?.connect,
-            assertRuntimeCurrent: assertCurrent,
-          },
-        )
-      : Object.keys(defaultSources).length
+      ? {
+          ...(await admitConfiguredTools(
+            options.configured?.catalog ?? getConfiguredToolCatalog(),
+            mcpRefs,
+            {
+              cwd: options.cwd,
+              env: options.env,
+              signal,
+              readSources: options.configured?.readSources ?? loadMcpServers,
+              connect: options.configured?.connect,
+              assertRuntimeCurrent: assertCurrent,
+            },
+          )),
+          // Pinned profile definitions publish without launching a source.
+          unavailable: [] as UnavailableMcpSource[],
+        }
+      : Object.keys(sources).length
         ? {
-            ...(await connectCodexMcpTools(defaultSources, {
+            // One slow or failing default source must not abort the whole chat:
+            // it is omitted and reported, and the remaining tools stay usable.
+            ...(await connectCodexMcpTools(sources, {
               cwd: options.cwd,
               env: options.env,
               signal,
               connect: options.configured?.connect,
               assertRuntimeCurrent: assertCurrent,
+              isolateSourceFailures: true,
             })),
             admitted: [],
           }
@@ -148,13 +158,49 @@ export async function createSdkToolLibrary(
       initial.admitted.flatMap((entry) => [entry, { ...entry, wireName: prefix + entry.wireName }]),
     );
   const names = new Set(definitions.map((tool) => tool.name));
+  let unavailable: UnavailableMcpSource[] = initial.mcp?.unavailable ?? [];
+  const instances = new Set<McpServer>();
+  let retrying: Promise<UnavailableMcpSource[]> | undefined;
   return {
     allowedTools: definitions.map((tool) => prefix + tool.name),
     handles: (wire: string) => wire.startsWith(prefix) && names.has(wire.slice(prefix.length)),
+    /** Default sources discovery omitted, in configured order. */
+    unavailable: (): readonly UnavailableMcpSource[] => unavailable,
+    /** Discover only the omitted sources again. Recovered tools join the same
+     * published catalog and every live SDK server is told its list changed;
+     * nothing already published is replaced. Single-flight per chat. */
+    retryUnavailable(): Promise<UnavailableMcpSource[]> {
+      if (!unavailable.length) return Promise.resolve([]);
+      retrying ??= (async () => {
+        const retry = Object.fromEntries(
+          unavailable
+            .filter(({ server }) => defaultSources[server])
+            .map(({ server }) => [server, defaultSources[server]!]),
+        );
+        const result = await admit(options, retry);
+        try {
+          for (const definition of result.mcp?.definitions ?? []) {
+            if (names.has(definition.name)) continue;
+            definitions.push(definition);
+            names.add(definition.name);
+          }
+        } finally {
+          await result.mcp?.close();
+        }
+        unavailable = result.mcp?.unavailable ?? [];
+        for (const instance of instances)
+          if (instance.isConnected()) await instance.sendToolListChanged();
+        return unavailable;
+      })().finally(() => {
+        retrying = undefined;
+      });
+      return retrying;
+    },
     createServer(boundary: Boundary): McpSdkServerConfigWithInstance {
       const instance = new McpServer({ name: 'mitzo-tool-library', version: '1.0.0' });
+      instances.add(instance);
       // Keep the exact published JSON schemas; do not convert them into a second schema language.
-      instance.server.registerCapabilities({ tools: {} });
+      instance.server.registerCapabilities({ tools: { listChanged: true } });
       // Existing lazy admissions retain the exact named callback authority;
       // one tool's cached owner cannot lend its ceiling to another wire name.
       const admitted = new Map<string, ReturnType<typeof admit>>();
@@ -245,6 +291,7 @@ export async function createSdkToolLibrary(
         });
       });
       instance.server.onclose = () => {
+        instances.delete(instance);
         for (const pending of admitted.values())
           void pending.then(
             async (result) => {
