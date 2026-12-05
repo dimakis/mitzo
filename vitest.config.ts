@@ -26,6 +26,7 @@ export default defineConfig({
         __dirname,
         'packages/protocol/src/collaboration-forward-custody.ts',
       ),
+      '@mitzo/protocol/wire-catalog': resolve(__dirname, 'packages/protocol/src/wire-catalog.ts'),
       '@mitzo/protocol': resolve(__dirname, 'packages/protocol/src/index.ts'),
       '@mitzo/client/hooks': resolve(__dirname, 'packages/client/src/hooks/index.ts'),
       '@mitzo/client': resolve(__dirname, 'packages/client/src/index.ts'),

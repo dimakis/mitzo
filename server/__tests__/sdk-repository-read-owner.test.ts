@@ -1,7 +1,6 @@
 import { resetOfflineUserEnvironment } from './fixtures/offline-user-home.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
+import { sdkLaunchChild } from './fixtures/sdk-launch-child.js';
 import { ownedVertexRuntimeFixture } from './fixtures/owned-local-vertex-runtime.js';
 import {
   OrdinaryLocalVertexOwnedRuntime,
@@ -81,11 +80,7 @@ async function sdkRepositoryReadFixture() {
     assertToolCurrent: () => owner.assertToolEffect(selected.commandId),
     assertCurrentSync: () => owner.assertStart(selected.commandId),
   });
-  const child = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-  });
+  const child = sdkLaunchChild();
   mocked.spawn.mockReturnValue(child);
   const boundary = credentialSdkBoundary('darwin', [f.root], undefined, authority)!;
   boundary.spawnClaudeCodeProcess({

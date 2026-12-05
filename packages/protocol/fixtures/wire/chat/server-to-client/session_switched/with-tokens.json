@@ -1,0 +1,18 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "session_switched",
+  "source": "synthetic",
+  "description": "Foreground switch acknowledged with metadata.",
+  "message": {
+    "type": "session_switched",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "mode": "agent",
+    "pendingPermissions": [],
+    "tokens": {
+      "agentContext": 1200,
+      "sessionTotal": 3400
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "session_info",
+  "source": "synthetic",
+  "description": "Branch and worktree of the session.",
+  "message": {
+    "type": "session_info",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 1,
+    "branch": "session/fixture",
+    "worktree": true,
+    "wtId": "wt-fixture-1"
+  }
+}
