@@ -1,0 +1,623 @@
+import { useState, type FormEvent } from 'react';
+import {
+  DEFAULT_SEAT_ROTATION_POLICY,
+  SEAT_SCOPE_MAX,
+  SEAT_TITLE_MAX,
+  type SeatClass,
+  type SeatDetail,
+  type SeatLabel,
+  type SeatRecord,
+  type SeatRotationPolicy,
+  type SeatSummary,
+} from '@mitzo/protocol';
+import { HomeDialog } from './HomeDialog';
+import { UiIcon } from './UiIcon';
+import {
+  seatMutation,
+  useAllSeats,
+  useSeatDetail,
+  useSeatProfileOptions,
+  type SeatProfileOption,
+} from '../hooks/useCosSeat';
+import { COS_UNAVAILABLE_COPY, formatClock } from '../lib/cos-seat';
+import {
+  closeSeatDialog,
+  openSeatEditor,
+  openSeatInfo,
+  openSeatManager,
+} from '../lib/seat-dialogs';
+import '../styles/cos-seat.css';
+
+type Message = { error: boolean; text: string } | null;
+const CONTEXT_STEPS = [50, 55, 60, 65, 70, 75, 80, 85, 90];
+
+function failureText(failure: unknown) {
+  return failure instanceof Error ? failure.message : 'Not confirmed.';
+}
+
+function seatLine(seat: SeatRecord) {
+  return [
+    seat.seatClass === 'personal' ? 'Personal' : 'Work',
+    seat.archivedAt !== null
+      ? `archived ${formatClock(seat.archivedAt)}`
+      : seat.currentTerm
+        ? `Term ${seat.currentTerm.term}`
+        : 'no term',
+  ].join(' · ');
+}
+
+/** One seat row in Manage seats: order, edit, archive or restore, and delete. */
+function ManagedSeatRow({
+  seat,
+  index,
+  count,
+  busy,
+  onMove,
+  onRun,
+}: {
+  seat: SeatRecord;
+  index: number;
+  count: number;
+  busy: boolean;
+  onMove: (from: number, to: number) => void;
+  onRun: (
+    path: string,
+    method: 'POST' | 'DELETE',
+    ok: string,
+    options?: { onRefused?: (message: string) => void },
+  ) => Promise<boolean>;
+}) {
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [refused, setRefused] = useState('');
+  const archived = seat.archivedAt !== null;
+  const base = `/${encodeURIComponent(seat.id)}`;
+  return (
+    <li data-archived={archived || undefined}>
+      <span>
+        <b className="seat-manage-title">{seat.title}</b>
+        <small>{seatLine(seat)}</small>
+      </span>
+      <span className="seat-bind-actions">
+        {!archived && (
+          <>
+            <button
+              type="button"
+              className="home-secondary seat-icon-button"
+              aria-label={`Move ${seat.title} up`}
+              disabled={busy || index === 0}
+              onClick={() => onMove(index, index - 1)}
+            >
+              <UiIcon name="up" size={16} />
+            </button>
+            <button
+              type="button"
+              className="home-secondary seat-icon-button"
+              aria-label={`Move ${seat.title} down`}
+              disabled={busy || index === count - 1}
+              onClick={() => onMove(index, index + 1)}
+            >
+              <UiIcon name="down" size={16} />
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          className="home-secondary"
+          aria-label={`Edit ${seat.title}`}
+          disabled={busy}
+          onClick={() => openSeatEditor(seat.id, 'manage')}
+        >
+          Edit
+        </button>
+        <button
+          type="button"
+          className="home-secondary"
+          aria-label={`${archived ? 'Restore' : 'Archive'} ${seat.title}`}
+          disabled={busy}
+          onClick={() =>
+            void onRun(
+              `${base}/${archived ? 'unarchive' : 'archive'}`,
+              'POST',
+              archived
+                ? `${seat.title} is back. Choose a chat in Seat info to start a term.`
+                : `${seat.title} is archived. Its terms and ledgers stay as read-only history.`,
+            )
+          }
+        >
+          {archived ? 'Restore' : 'Archive'}
+        </button>
+        <button
+          type="button"
+          className="home-secondary seat-danger"
+          aria-label={`Delete ${seat.title}`}
+          disabled={busy}
+          onClick={() => {
+            setRefused('');
+            setConfirmDelete(true);
+          }}
+        >
+          Delete
+        </button>
+      </span>
+      {confirmDelete && (
+        <div className="seat-confirm" role="group" aria-label={`Delete ${seat.title}`}>
+          {refused ? (
+            <>
+              <p role="alert" className="seat-error">
+                {refused}
+              </p>
+              <div className="seat-banner-actions">
+                {!archived && (
+                  <button
+                    type="button"
+                    className="seat-primary"
+                    disabled={busy}
+                    onClick={() =>
+                      void onRun(
+                        `${base}/archive`,
+                        'POST',
+                        `${seat.title} is archived. Its terms and ledgers stay as read-only history.`,
+                      ).then((ok) => ok && setConfirmDelete(false))
+                    }
+                  >
+                    Archive {seat.title} instead
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="home-secondary"
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  Keep it
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p>
+                Delete {seat.title}? Only a seat that never held a term, a worker, a request or a
+                ledger entry can be deleted. This can’t be undone.
+              </p>
+              <div className="seat-banner-actions">
+                <button
+                  type="button"
+                  className="seat-primary seat-danger"
+                  disabled={busy}
+                  onClick={() =>
+                    void onRun(base, 'DELETE', `${seat.title} was deleted.`, {
+                      onRefused: setRefused,
+                    })
+                  }
+                >
+                  Delete {seat.title}
+                </button>
+                <button
+                  type="button"
+                  className="home-secondary"
+                  onClick={() => setConfirmDelete(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+/** Manage seats: every seat in order, then archived seats; add, reorder, archive, delete. */
+export function SeatManagerDialog({ onClose }: { onClose: () => void }) {
+  const seats = useAllSeats();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<Message>(null);
+  const summaries: SeatSummary[] = seats.value?.status === 'ready' ? seats.value.summaries : [];
+  const active = summaries.map((entry) => entry.seat).filter((seat) => seat.archivedAt === null);
+  const archived = summaries.map((entry) => entry.seat).filter((seat) => seat.archivedAt !== null);
+
+  async function run(
+    path: string,
+    method: 'POST' | 'DELETE',
+    ok: string,
+    options: { body?: unknown; onRefused?: (message: string) => void } = {},
+  ) {
+    setBusy(true);
+    setMessage(null);
+    try {
+      await seatMutation(path, options.body ?? {}, method);
+      setMessage({ error: false, text: ok });
+      seats.refresh();
+      return true;
+    } catch (failure) {
+      if (options.onRefused) options.onRefused(failureText(failure));
+      else setMessage({ error: true, text: failureText(failure) });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  function move(from: number, to: number) {
+    const order = active.map((seat) => seat.id);
+    const [moved] = order.splice(from, 1);
+    order.splice(to, 0, moved);
+    void run('/order', 'POST', `${active[from].title} moved.`, { body: { order } });
+  }
+  const unavailable =
+    seats.value?.status === 'unavailable' ? COS_UNAVAILABLE_COPY[seats.value.reason] : null;
+  return (
+    <HomeDialog title="Manage seats" onClose={onClose} className="seat-dialog">
+      <div className="seat-info">
+        <p className="workspace-muted">
+          A seat is a lasting role: its chat changes each term, its ledgers stay. Add as many as you
+          need. The order here is the order on Today and in Chats.
+        </p>
+        <button
+          type="button"
+          className="seat-primary"
+          onClick={() => openSeatEditor(null, 'manage')}
+        >
+          <UiIcon name="plus" size={16} /> Add a seat
+        </button>
+        {(seats.error || unavailable) && (
+          <div className="workspace-load-error" role="alert">
+            <span>{unavailable ?? seats.error}</span>
+            <button type="button" onClick={seats.refresh}>
+              Try again
+            </button>
+          </div>
+        )}
+        {!seats.value && !seats.error && <p className="workspace-muted">Reading the seats…</p>}
+        <section aria-labelledby="seat-manage-active">
+          <h3 id="seat-manage-active">Seats</h3>
+          {active.length ? (
+            <ol className="seat-list seat-manage-list" aria-label="Seats in order">
+              {active.map((seat, index) => (
+                <ManagedSeatRow
+                  key={seat.id}
+                  seat={seat}
+                  index={index}
+                  count={active.length}
+                  busy={busy}
+                  onMove={move}
+                  onRun={(path, method, ok, options) => run(path, method, ok, options)}
+                />
+              ))}
+            </ol>
+          ) : (
+            seats.value?.status !== 'unavailable' &&
+            !seats.loading && (
+              <p className="workspace-muted">
+                No seats. Today and Chats show none until you add one.
+              </p>
+            )
+          )}
+        </section>
+        {!!archived.length && (
+          <section aria-labelledby="seat-manage-archived">
+            <h3 id="seat-manage-archived">Archived</h3>
+            <ul className="seat-list seat-manage-list">
+              {archived.map((seat, index) => (
+                <ManagedSeatRow
+                  key={seat.id}
+                  seat={seat}
+                  index={index}
+                  count={archived.length}
+                  busy={busy}
+                  onMove={() => {}}
+                  onRun={(path, method, ok, options) => run(path, method, ok, options)}
+                />
+              ))}
+            </ul>
+          </section>
+        )}
+        {message && (
+          <p
+            className={message.error ? 'seat-error' : 'seat-success'}
+            role={message.error ? 'alert' : 'status'}
+          >
+            {message.text}
+          </p>
+        )}
+      </div>
+    </HomeDialog>
+  );
+}
+
+interface Draft {
+  title: string;
+  scope: string;
+  seatClass: SeatClass;
+  /** Work seats only: whether the seat also reads personal data. */
+  readsPersonal: boolean;
+  rotation: SeatRotationPolicy;
+  symposiumProfileId: string;
+  telosItemId: string;
+}
+
+function draftFrom(seat: SeatRecord | null): Draft {
+  return {
+    title: seat?.title ?? '',
+    scope: seat?.scope ?? '',
+    seatClass: seat?.seatClass ?? 'work',
+    readsPersonal: seat ? seat.readableLabels.includes('personal') : true,
+    rotation: seat?.rotation ?? { ...DEFAULT_SEAT_ROTATION_POLICY },
+    symposiumProfileId: seat?.symposiumProfileId ?? '',
+    telosItemId: seat?.telosItemId ?? '',
+  };
+}
+
+function labelsFor(draft: Draft): SeatLabel[] {
+  return draft.seatClass === 'personal'
+    ? ['personal']
+    : draft.readsPersonal
+      ? ['work', 'personal']
+      : ['work'];
+}
+
+function ProfileField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const profiles = useSeatProfileOptions();
+  const options: SeatProfileOption[] = profiles.value ?? [];
+  const known = !value || options.some((option) => option.profileId === value);
+  return (
+    <label className="seat-field" htmlFor="seat-edit-profile">
+      <span>Symposium profile (optional)</span>
+      <select
+        id="seat-edit-profile"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        <option value="">None</option>
+        {!known && <option value={value}>{value} (not in the library)</option>}
+        {options.map((option) => (
+          <option key={option.profileId} value={option.profileId}>
+            {option.name}
+          </option>
+        ))}
+      </select>
+      {profiles.error && !profiles.value && (
+        <small className="seat-error" role="alert">
+          Profiles couldn’t be read. The current choice is kept.
+        </small>
+      )}
+    </label>
+  );
+}
+
+/** The add/edit form. `detail` is null for a new seat. */
+function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'manage' | 'info' }) {
+  const seat = detail?.seat ?? null;
+  const [draft, setDraft] = useState<Draft>(() => draftFrom(seat));
+  // The revision this form started from: a change elsewhere is refused, never overwritten.
+  const [baseRevision] = useState(() => seat?.revision ?? 0);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<Message>(null);
+  const history = detail?.history;
+  const classLocked = !!history && Object.values(history).some((count) => count > 0);
+  const update = <K extends keyof Draft>(key: K, value: Draft[K]) =>
+    setDraft((current) => ({ ...current, [key]: value }));
+  const finish = (id: string) => {
+    if (back === 'manage') openSeatManager();
+    else openSeatInfo(id);
+  };
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setMessage(null);
+    const body = {
+      title: draft.title.trim(),
+      scope: draft.scope.trim(),
+      readableLabels: labelsFor(draft),
+      rotation: draft.rotation,
+      symposiumProfileId: draft.symposiumProfileId || null,
+      ...(draft.telosItemId.trim() ? { telosItemId: draft.telosItemId.trim() } : {}),
+    };
+    try {
+      const saved = seat
+        ? await seatMutation<SeatRecord>(
+            `/${encodeURIComponent(seat.id)}`,
+            {
+              ...body,
+              expectedRevision: baseRevision,
+              ...(draft.seatClass !== seat.seatClass ? { seatClass: draft.seatClass } : {}),
+            },
+            'PATCH',
+          )
+        : await seatMutation<SeatRecord>('', { ...body, seatClass: draft.seatClass });
+      finish(saved.id);
+    } catch (failure) {
+      setMessage({ error: true, text: failureText(failure) });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <form className="seat-info seat-edit-form" onSubmit={(event) => void save(event)}>
+      <label className="seat-field" htmlFor="seat-edit-title">
+        <span>Title</span>
+        <input
+          id="seat-edit-title"
+          value={draft.title}
+          maxLength={SEAT_TITLE_MAX}
+          autoComplete="off"
+          required
+          onChange={(event) => update('title', event.target.value)}
+        />
+      </label>
+      <label className="seat-field" htmlFor="seat-edit-scope">
+        <span>Scope: what this seat owns</span>
+        <textarea
+          id="seat-edit-scope"
+          value={draft.scope}
+          maxLength={SEAT_SCOPE_MAX}
+          rows={3}
+          onChange={(event) => update('scope', event.target.value)}
+        />
+      </label>
+      <fieldset className="seat-fieldset" disabled={classLocked}>
+        <legend>Class</legend>
+        {(['work', 'personal'] as const).map((value) => (
+          <label key={value} className="seat-choice">
+            <input
+              type="radio"
+              name="seat-class"
+              value={value}
+              checked={draft.seatClass === value}
+              onChange={() => update('seatClass', value)}
+            />
+            <span>
+              <b>{value === 'work' ? 'Work' : 'Personal'}</b>
+              <small>
+                {value === 'work'
+                  ? 'Work data; may also read personal data.'
+                  : 'Personal data only. Never sees work data, and no work chat can join.'}
+              </small>
+            </span>
+          </label>
+        ))}
+        {classLocked && (
+          <small className="workspace-muted">
+            This seat already has history, so its class is fixed. Create a new seat for the other
+            class.
+          </small>
+        )}
+      </fieldset>
+      <fieldset className="seat-fieldset">
+        <legend>Labels it reads</legend>
+        {draft.seatClass === 'personal' ? (
+          <p className="workspace-muted">Personal only. A personal seat can’t read work data.</p>
+        ) : (
+          <label className="seat-choice">
+            <input
+              type="checkbox"
+              checked={draft.readsPersonal}
+              onChange={(event) => update('readsPersonal', event.target.checked)}
+            />
+            <span>
+              <b>Also read personal data</b>
+              <small>
+                Off: work data only. Confidential data needs grants Mitzo doesn’t have yet.
+              </small>
+            </span>
+          </label>
+        )}
+      </fieldset>
+      <fieldset className="seat-fieldset">
+        <legend>Rotation</legend>
+        <div className="seat-inline-form">
+          <label className="seat-field" htmlFor="seat-edit-rotation">
+            <span>New term</span>
+            <select
+              id="seat-edit-rotation"
+              value={draft.rotation.mode}
+              onChange={(event) =>
+                update('rotation', {
+                  ...draft.rotation,
+                  mode: event.target.value as SeatRotationPolicy['mode'],
+                })
+              }
+            >
+              <option value="auto">Automatically</option>
+              <option value="manual">When I start it</option>
+            </select>
+          </label>
+          <label className="seat-field" htmlFor="seat-edit-context">
+            <span>At context use</span>
+            <select
+              id="seat-edit-context"
+              value={draft.rotation.contextPercent}
+              onChange={(event) =>
+                update('rotation', {
+                  ...draft.rotation,
+                  contextPercent: Number(event.target.value),
+                })
+              }
+            >
+              {CONTEXT_STEPS.map((percent) => (
+                <option key={percent} value={percent}>
+                  {percent}%
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      </fieldset>
+      <ProfileField
+        value={draft.symposiumProfileId}
+        onChange={(value) => update('symposiumProfileId', value)}
+      />
+      <label className="seat-field" htmlFor="seat-edit-telos">
+        <span>Telos item for handover snapshots (optional)</span>
+        <input
+          id="seat-edit-telos"
+          value={draft.telosItemId}
+          placeholder="Telos item id"
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => update('telosItemId', event.target.value)}
+        />
+      </label>
+      {message && (
+        <p className="seat-error" role="alert">
+          {message.text}
+        </p>
+      )}
+      <div className="seat-banner-actions">
+        <button type="submit" className="seat-primary" disabled={busy || !draft.title.trim()}>
+          {seat ? 'Save' : 'Add seat'}
+        </button>
+        <button
+          type="button"
+          className="home-secondary"
+          onClick={() =>
+            back === 'manage' ? openSeatManager() : seat ? openSeatInfo(seat.id) : closeSeatDialog()
+          }
+        >
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** Add a seat (seatId null) or edit one; reads the seat first so a stale edit is refused. */
+export function SeatEditorDialog({
+  seatId,
+  back,
+  onClose,
+}: {
+  seatId: string | null;
+  back?: 'manage' | 'info';
+  onClose: () => void;
+}) {
+  const detail = useSeatDetail(seatId);
+  const backTo =
+    back === 'manage'
+      ? openSeatManager
+      : back === 'info' && seatId
+        ? () => openSeatInfo(seatId)
+        : undefined;
+  const title = seatId
+    ? detail.value
+      ? `Edit ${detail.value.seat.title}`
+      : 'Edit seat'
+    : 'Add a seat';
+  return (
+    <HomeDialog title={title} onClose={onClose} className="seat-dialog" onBack={backTo}>
+      {seatId && detail.error && (
+        <div className="workspace-load-error" role="alert">
+          <span>{detail.error}</span>
+          <button type="button" onClick={detail.refresh}>
+            Try again
+          </button>
+        </div>
+      )}
+      {seatId && !detail.value && !detail.error && (
+        <p className="workspace-muted">Reading the seat…</p>
+      )}
+      {(!seatId || detail.value) && (
+        <SeatEditorForm key={detail.value?.seat.id ?? 'new'} detail={detail.value} back={back} />
+      )}
+    </HomeDialog>
+  );
+}
