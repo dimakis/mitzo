@@ -155,10 +155,15 @@ jobs:
             }
             }
             const failed = failures.length ? `: ${failures.join('; ')}` : '';
-            if (listError !== null) {
-              throw new Error('Centaur status reconciliation failed: open PR list failed ' +
-                `(${listError}); ${failures.length} PR(s) failed${failed}`);
-            }
-            if (failures.length) {
-              throw new Error(`Centaur status reconciliation failed for ${failures.length} PR(s)${failed}`);
-            }
+            const problem = listError !== null ?
+              'Centaur status reconciliation failed: open PR list failed ' +
+                `(${listError}); ${failures.length} PR(s) failed${failed}` :
+              failures.length ?
+                `Centaur status reconciliation failed for ${failures.length} PR(s)${failed}` : null;
+            // A targeted run's job is a check on the target PR. Only its own failure
+            // may fail that check; another PR's failure (for example a commit
+            // permanently at the status cap) must not turn every PR's check red.
+            // It stays visible as a run warning; full runs still fail on any error.
+            const targetFailed = failures.some(f => f.startsWith(`#${target}:`));
+            if (problem && target > 0 && !targetFailed) core.warning(problem);
+            else if (problem) throw new Error(problem);

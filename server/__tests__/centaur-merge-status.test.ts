@@ -27,6 +27,8 @@ let failingWrite = 0;
 let attemptedWrites = 0;
 // When true, listing open PRs fails (transient error or rate limit).
 let failingList = false;
+// Run warnings (core.warning) emitted during the latest execute().
+const warnings: string[] = [];
 beforeEach(() => {
   failingWrite = 0;
   attemptedWrites = 0;
@@ -82,8 +84,10 @@ async function execute(
             : [];
     },
   };
+  warnings.length = 0;
   await new Script(`(async () => {${script}})()`).runInNewContext({
     github,
+    core: { warning: (message: string) => warnings.push(String(message)) },
     process: {
       env: { CENTAUR_STATUS_APP_LOGIN: 'centaur-status[bot]', CENTAUR_REVIEWER_LOGIN: reviewer },
     },
@@ -218,18 +222,51 @@ it('keeps reconciling other PRs when one status write fails, then fails visibly'
   expect(attemptedWrites).toBe(3);
 });
 
-it('still reconciles the targeted PR when listing open PRs fails, then fails visibly', async () => {
+it('still reconciles the targeted PR when listing open PRs fails, and warns', async () => {
   // Before reconcile-all, a targeted run never listed PRs; a transient list
-  // failure must not cost the targeted wake its status.
+  // failure must not cost the targeted wake its status, nor fail the target
+  // PR's own `centaur` check. It is a visible run warning instead.
   failingList = true;
-  await expect(
-    execute([review], head, head, '', { pull_request: { number: 705 } }),
-  ).rejects.toThrow(
-    // No PR failed: the diagnostic must not count the list failure as one.
-    'Centaur status reconciliation failed: open PR list failed (Server Error); 0 PR(s) failed',
-  );
+  await execute([review], head, head, '', { pull_request: { number: 705 } });
   expect([...new Set(reconciled)]).toEqual([705]);
   expect(attemptedWrites).toBe(1);
+  // No PR failed: the diagnostic must not count the list failure as one.
+  expect(warnings).toEqual([
+    'Centaur status reconciliation failed: open PR list failed (Server Error); 0 PR(s) failed',
+  ]);
+});
+
+it('fails a full run when the open PR list fails', async () => {
+  failingList = true;
+  await expect(execute([review], head, head, '', {})).rejects.toThrow('open PR list failed');
+  expect(reconciled).toEqual([]);
+});
+
+it('warns instead of failing the targeted check when another PR fails', async () => {
+  // A targeted run's job is a check on the target PR. Another PR's failure
+  // (#1204 is permanently at GitHub's status cap) must not turn every PR's
+  // check red; it is a visible warning on the run instead.
+  failingWrite = 2;
+  await execute(
+    [review],
+    head,
+    head,
+    '',
+    { pull_request: { number: 705 } },
+    [],
+    [{ number: 704 }, { number: 706 }],
+  );
+  expect(reconciled[0]).toBe(705);
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toMatch(/#704.*maximum/);
+  expect(warnings[0]).not.toContain('#705');
+});
+
+it("fails the targeted run when the target PR's own write fails", async () => {
+  failingWrite = 1;
+  await expect(
+    execute([review], head, head, '', { pull_request: { number: 705 } }, [], [{ number: 704 }]),
+  ).rejects.toThrow(/#705.*maximum/);
 });
 
 it('rejects an invalid targeted PR before any status write', async () => {
