@@ -349,3 +349,98 @@ it('reports an unavailable store rather than an empty ledger', async () => {
   });
   release = () => {};
 });
+
+it('works with any number of seats: lists them on an unknown id and follows the label policy', async () => {
+  // Eight seats besides cos; term-1 holds cos only, so it resolves without a seatId.
+  for (let index = 0; index < 8; index += 1)
+    seats.createSeat({ title: `Seat ${index}`, seatClass: index % 2 ? 'personal' : 'work' });
+  expect((await ledger('term-1', { action: 'read', ledger: 'incidents' })).body).toMatchObject({
+    seat: { id: 'cos', readableLabels: ['work', 'personal'] },
+  });
+  const unknown = await ledger('stranger', {
+    action: 'request_binding',
+    seatId: 'work-cos',
+    role: 'term',
+    reason: 'old id',
+    requestId: '22222222-2222-4222-8222-222222222222',
+  });
+  expect(unknown.isError).toBe(true);
+  expect(unknown.body.code).toBe('seat_not_found');
+  // A chat in no seat learns no seat titles; the operator gives it the id.
+  expect(unknown.body.seats).toBeUndefined();
+  expect(unknown.body.hint).toMatch(/Seat info/);
+  // A work chat sees only work seats, never personal seat titles; and the reverse.
+  const fromWork = await ledger('term-1', {
+    action: 'request_binding',
+    seatId: 'work-cos',
+    role: 'worker',
+    reason: 'old id',
+    requestId: '55555555-5555-4555-8555-555555555555',
+  });
+  expect(fromWork.body.seats.map((seat: { id: string }) => seat.id)).toEqual([
+    'cos',
+    'seat-0',
+    'seat-2',
+    'seat-4',
+    'seat-6',
+  ]);
+  seats.startTerm({
+    seatId: 'seat-1',
+    chatId: 'stranger',
+    reason: 'personal term',
+    expectedTerm: 0,
+    requestId: crypto.randomUUID(),
+  });
+  const fromPersonal = await ledger('stranger', {
+    action: 'read',
+    seatId: 'work-cos',
+  });
+  expect(fromPersonal.body.seats).toEqual([
+    { id: 'seat-1', title: 'Seat 1', seatClass: 'personal' },
+    { id: 'seat-3', title: 'Seat 3', seatClass: 'personal' },
+    { id: 'seat-5', title: 'Seat 5', seatClass: 'personal' },
+    { id: 'seat-7', title: 'Seat 7', seatClass: 'personal' },
+  ]);
+  // Rows written before the operator narrows the policy stay out of reads.
+  await ledger('term-1', {
+    action: 'append',
+    ledger: 'incidents',
+    expectedRevision: 0,
+    requestId: '33333333-3333-4333-8333-333333333333',
+    source: 's',
+    entries: [
+      { key: 'disk', data: { incident: 'Disk', status: 'open' } },
+      { key: 'kids', label: 'personal', data: { incident: 'School run', status: 'open' } },
+    ],
+  });
+  seats.updateSeat('cos', { readableLabels: ['work'] });
+  const read = await ledger('term-1', {
+    action: 'read',
+    ledger: 'incidents',
+    historyAfterRevision: 0,
+  });
+  expect(read.body.ledgers.incidents.entries.map((entry: { key: string }) => entry.key)).toEqual([
+    'disk',
+  ]);
+  expect(read.body.history.writes[0].entries.map((entry: { key: string }) => entry.key)).toEqual([
+    'disk',
+  ]);
+  // Archived: history stays readable to the former term; writes are refused.
+  seats.archiveSeat('cos');
+  expect((await ledger('term-1', { action: 'read', ledger: 'incidents' })).body).toMatchObject({
+    role: 'former_term',
+    seat: { id: 'cos', archivedAt: expect.any(Number) },
+  });
+  expect(
+    (
+      await ledger('term-1', {
+        action: 'append',
+        ledger: 'incidents',
+        expectedRevision: 1,
+        requestId: '44444444-4444-4444-8444-444444444444',
+        source: 's',
+        entries: [{ key: 'late', data: { incident: 'Late', status: 'open' } }],
+      })
+    ).body,
+  ).toMatchObject({ code: 'seat_archived' });
+});

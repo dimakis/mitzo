@@ -92,7 +92,7 @@ it('delivers the seat charter to a Claude SDK seat term through its turn and ses
   const { installSeatLedgerRuntime } = await import('../session-ledger-tools.js');
   const { DEFAULT_SEAT_CHARTERS } = await import('@mitzo/protocol');
   const seats = new SeatStore(join(root, 'seats.db'));
-  seats.ensurePermanentSeats();
+  seats.seedDefaultSeats();
   const release = installSeatLedgerRuntime({
     seats,
     needsYou: (seat, scope) => ({

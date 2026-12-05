@@ -3,10 +3,10 @@ import { z } from 'zod';
 import {
   DEFAULT_SEAT_CHARTERS,
   DEFAULT_WORKER_CHARTER,
-  PERMANENT_SEATS,
+  DEFAULT_SEAT_SEEDS,
   SEAT_LEDGER_ENTRY_EXAMPLES,
   STORED_SEAT_LEDGERS,
-  SeatCharterInput,
+  SeatUpdateInput,
   describeSeatLedgerEntry,
   resolveSeatCharter,
   resolveWorkerCharter,
@@ -50,7 +50,7 @@ describe('Ledger entry schema guide (drift)', () => {
 
 describe('seat charters', () => {
   it('has a built-in charter for every default seat and falls back to a generic one', () => {
-    for (const seat of PERMANENT_SEATS) {
+    for (const seat of DEFAULT_SEAT_SEEDS) {
       const resolved = resolveSeatCharter({ ...seat, charter: null });
       expect(resolved).toEqual({ text: DEFAULT_SEAT_CHARTERS[seat.id], source: 'default' });
       expect(resolved.text).toContain('The ledgers ARE the seat');
@@ -84,12 +84,12 @@ describe('seat charters', () => {
   });
 
   it('accepts a replacement or null and refuses empty or oversized text', () => {
-    expect(SeatCharterInput.parse({ charter: ' x ', workerCharter: null })).toEqual({
+    expect(SeatUpdateInput.parse({ charter: ' x ', workerCharter: null })).toEqual({
       charter: 'x',
       workerCharter: null,
     });
-    expect(SeatCharterInput.safeParse({ charter: '   ' }).success).toBe(false);
-    expect(SeatCharterInput.safeParse({ charter: 'x'.repeat(8001) }).success).toBe(false);
-    expect(SeatCharterInput.safeParse({ other: 1 }).success).toBe(false);
+    expect(SeatUpdateInput.safeParse({ charter: '   ' }).success).toBe(false);
+    expect(SeatUpdateInput.safeParse({ charter: 'x'.repeat(8001) }).success).toBe(false);
+    expect(SeatUpdateInput.safeParse({ other: 1 }).success).toBe(false);
   });
 });

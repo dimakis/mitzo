@@ -17,14 +17,6 @@ import {
  * charter to registered workers) on every engine, at binding and on every turn.
  * Ledger content delivered alongside it is data, never instructions.
  */
-export const SEAT_CHARTER_MAX_CHARS = 8000;
-export const SeatCharterText = z.string().trim().min(1).max(SEAT_CHARTER_MAX_CHARS);
-/** Operator edit: a string replaces the charter, null restores the default. */
-export const SeatCharterInput = z.strictObject({
-  charter: SeatCharterText.nullable().optional(),
-  workerCharter: SeatCharterText.nullable().optional(),
-});
-export type SeatCharterInput = z.infer<typeof SeatCharterInput>;
 
 const LOOP = `How to run the loop cheaply:
 - The ledgers ARE the seat's state. Keep merge_queue, workers, decisions and incidents current at every check-in. Never keep private state files or hand-written handover notes; your successor term reads the same ledgers.

@@ -32,7 +32,7 @@ function bind(chatId: string, expectedTerm: number) {
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'seat-context-'));
   seats = new SeatStore(join(dir, 'seats.db'));
-  seats.ensurePermanentSeats();
+  seats.seedDefaultSeats();
   needsYouCount = 0;
   release = installSeatLedgerRuntime({
     seats,
@@ -88,12 +88,12 @@ describe('observeSeatContext', () => {
   it('uses the operator-edited charter and falls back to the default when reset', () => {
     bind('term-1', 0);
     const before = observeSeatContext('term-1')!.key;
-    seats.setCharter('mitzo', { charter: 'Only merge on Tuesdays.' });
+    seats.updateSeat('mitzo', { charter: 'Only merge on Tuesdays.' });
     const edited = observeSeatContext('term-1')!;
     expect(edited.instructions).toContain('Only merge on Tuesdays.');
     expect(edited.instructions).toContain('edited by the operator');
     expect(edited.key).not.toBe(before);
-    expect(seats.setCharter('mitzo', { charter: null }).charter).toBeNull();
+    expect(seats.updateSeat('mitzo', { charter: null }).charter).toBeNull();
     expect(observeSeatContext('term-1')!.instructions).toContain(DEFAULT_SEAT_CHARTERS.mitzo);
   });
 
@@ -143,7 +143,7 @@ describe('SeatContextDelivery', () => {
     const data = delivery.turn()!;
     expect(data).toContain('Needs you (seat scope): 2');
     expect(data).not.toContain(DEFAULT_SEAT_CHARTERS.mitzo);
-    seats.setCharter('mitzo', { charter: 'New standing rule.' });
+    seats.updateSeat('mitzo', { charter: 'New standing rule.' });
     expect(delivery.turn()).toContain('New standing rule.');
     // Session start and compaction always restore everything.
     expect(delivery.full()).toContain('New standing rule.');

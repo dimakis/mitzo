@@ -46,10 +46,12 @@ export function seatReadableLabels(seatClass: SeatClass): SeatLabel[] {
 }
 
 /**
- * The three permanent seats (Dimitri, 28 Nov 2026). Each rotates through terms
- * and never ends. Mitzo is listed first: it owns the merge queue.
+ * Default seats (Dimitri, 28 Nov 2026), seeded once into an empty store. They
+ * are ordinary seats: the operator can rename, edit, archive, delete or reorder
+ * them, and a deleted default is never recreated (Dimitri, 5 Dec 2026: "we
+ * should be able to add or remove as many CoS seats as we want").
  */
-export const PERMANENT_SEATS = [
+export const DEFAULT_SEAT_SEEDS = [
   {
     id: 'mitzo',
     title: 'Mitzo',
@@ -78,6 +80,86 @@ export const PERMANENT_SEATS = [
 export const SEAT_ROTATION_CONTEXT_PERCENT = 75;
 
 const text = (max: number) => z.string().trim().min(1).max(max);
+
+/**
+ * Label policy: the labels a seat reads and holds. It may narrow the class
+ * ceiling (a work seat that holds work data only) but never widen it, and it
+ * always includes the seat's own class, the default label of every entry.
+ * Returns null when the requested set breaks either rule.
+ */
+export function seatLabelPolicy(
+  seatClass: SeatClass,
+  labels?: readonly SeatLabel[] | null,
+): SeatLabel[] | null {
+  const ceiling = seatReadableLabels(seatClass);
+  if (!labels) return ceiling;
+  if (!labels.includes(seatClass) || labels.some((label) => !ceiling.includes(label))) return null;
+  return SEAT_LABELS.filter((label) => labels.includes(label));
+}
+
+/**
+ * Rotation policy (slice 6). `auto`: a new term starts at `contextPercent` of
+ * the context window or after a stuck turn (slice 4). `manual`: Mitzo shows the
+ * rotation as due and the operator starts the new term.
+ */
+export const SeatRotationPolicy = z.strictObject({
+  mode: z.enum(['auto', 'manual']),
+  contextPercent: z.number().int().min(50).max(90),
+});
+export type SeatRotationPolicy = z.infer<typeof SeatRotationPolicy>;
+export const DEFAULT_SEAT_ROTATION_POLICY: SeatRotationPolicy = {
+  mode: 'auto',
+  contextPercent: SEAT_ROTATION_CONTEXT_PERCENT,
+};
+
+export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
+const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
+const telosItemIdInput = z.string().regex(/^[a-z0-9]{8,64}$/);
+const profileIdInput = z.string().regex(/^[A-Za-z0-9][\w.:-]{0,127}$/);
+/** Seat charters (seat-charter.ts): operator instructions; null restores the default. */
+export const SEAT_CHARTER_MAX_CHARS = 8000;
+export const SeatCharterText = z.string().trim().min(1).max(SEAT_CHARTER_MAX_CHARS);
+export const SEAT_TITLE_MAX = 80;
+export const SEAT_SCOPE_MAX = 500;
+
+/** `POST /api/seats`: an operator-created seat. The id derives from the title when omitted. */
+export const SeatCreateInput = z.strictObject({
+  id: seatIdInput.optional(),
+  title: text(SEAT_TITLE_MAX),
+  scope: z.string().trim().max(SEAT_SCOPE_MAX).optional(),
+  seatClass: SeatClass,
+  readableLabels: z.array(SeatLabel).min(1).max(SEAT_LABELS.length).optional(),
+  rotation: SeatRotationPolicy.optional(),
+  symposiumProfileId: profileIdInput.nullable().optional(),
+  telosItemId: telosItemIdInput.nullable().optional(),
+  charter: SeatCharterText.nullable().optional(),
+  workerCharter: SeatCharterText.nullable().optional(),
+});
+export type SeatCreateInput = z.infer<typeof SeatCreateInput>;
+/**
+ * `PATCH /api/seats/:id`: rename or edit. `expectedRevision` (from the last
+ * read) refuses a stale edit. The class changes only while the seat has no
+ * history, so data never crosses the work/personal boundary.
+ */
+export const SeatUpdateInput = z.strictObject({
+  expectedRevision: z.number().int().nonnegative().optional(),
+  title: text(SEAT_TITLE_MAX).optional(),
+  scope: z.string().trim().max(SEAT_SCOPE_MAX).optional(),
+  seatClass: SeatClass.optional(),
+  readableLabels: z.array(SeatLabel).min(1).max(SEAT_LABELS.length).optional(),
+  rotation: SeatRotationPolicy.optional(),
+  symposiumProfileId: profileIdInput.nullable().optional(),
+  telosItemId: telosItemIdInput.nullable().optional(),
+  /** Term charter; null restores the built-in default. */
+  charter: SeatCharterText.nullable().optional(),
+  /** Worker charter; null restores the built-in default. */
+  workerCharter: SeatCharterText.nullable().optional(),
+});
+export type SeatUpdateInput = z.infer<typeof SeatUpdateInput>;
+/** `POST /api/seats/order`: every active seat id, in the new order. */
+export const SeatOrderInput = z.strictObject({
+  order: z.array(seatIdInput).max(200),
+});
 const sha = z.string().regex(/^[a-f0-9]{7,64}$/);
 const pr = z.strictObject({
   repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
@@ -208,8 +290,20 @@ export interface SeatRecord {
   /** What the seat owns, shown in Seat info. */
   scope: string;
   seatClass: SeatClass;
-  /** One of PERMANENT_SEATS; permanent seats are created by Mitzo and never end. */
-  permanent: boolean;
+  /** Label policy: what the seat reads and holds (see seatLabelPolicy). */
+  readableLabels: SeatLabel[];
+  rotation: SeatRotationPolicy;
+  /** Optional Symposium profile the seat's terms start with. */
+  symposiumProfileId: string | null;
+  /** Position in Today, Chats and the seat lists (0 first). */
+  order: number;
+  /**
+   * Archived seats keep their terms and ledgers as read-only history. They
+   * have no current term, take no writes or bindings, and leave Today and Chats.
+   */
+  archivedAt: number | null;
+  /** Increments on every operator edit; PATCH may name it to refuse a stale edit. */
+  revision: number;
   /**
    * Telos item that receives handover snapshots. Null until the operator sets
    * it; a first term needs none, a later handover is refused without it.
@@ -269,8 +363,9 @@ export type NeedsYouScope = z.infer<typeof NeedsYouScope>;
 export interface NeedsYouItem {
   /** Notification id (the Inbox row this view is derived from). */
   id: string;
-  /** resume: timers Mitzo stopped retrying, offered as one operator resume. */
-  kind: 'approval' | 'question' | 'inbox' | 'resume';
+  /** resume: timers Mitzo stopped retrying, offered as one operator resume.
+   * disk: free space is below the floor, so new chats, workspaces and sub-agents are refused. */
+  kind: 'approval' | 'question' | 'inbox' | 'resume' | 'disk';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -304,6 +399,8 @@ export interface NeedsYouItem {
     path: string;
     timers: Array<{ id: string; expectedRevision: number; sessionId: string }>;
   };
+  /** kind `disk` only: the live reading and the page showing what can be reclaimed. */
+  disk?: { freeBytes: number; floorBytes: number; href: string };
 }
 export interface NeedsYouView {
   ledger: 'needs_you';
@@ -329,6 +426,15 @@ export interface SeatDetail extends SeatSummary {
   terms: SeatTerm[];
   predecessors: SeatPredecessor[];
   readableLabels: SeatLabel[];
+  /** Rows that make the seat's history. Any history: delete is refused and the class is fixed. */
+  history?: SeatHistoryCounts;
+}
+export interface SeatHistoryCounts {
+  terms: number;
+  ledgerWrites: number;
+  chats: number;
+  predecessors: number;
+  bindingRequests: number;
 }
 
 /**
@@ -340,7 +446,7 @@ export const LedgerToolInput = z.strictObject({
   seatId: text(80)
     .optional()
     .describe(
-      'Omit when this chat belongs to exactly one seat. request_binding: required (mitzo, work-cos or personal-cos).',
+      'Omit when this chat belongs to exactly one seat. request_binding: required; seats are configured by the operator, and an unknown id is refused with the seats of your own class (the operator gives a new chat the id).',
     ),
   role: z
     .enum(['term', 'worker'])

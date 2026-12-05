@@ -3,6 +3,7 @@ import {
   ordinarySdkTelosTools,
 } from './ordinary-sdk-helper-registration.js';
 import { createTelosSdkServer, telosSdkPermission } from './telos-sdk-tools.js';
+import { decideTelosStdioPermission } from './telos-approval-policy.js';
 import { ClaudeTurnAttribution } from './claude-turn-attribution.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { telosBacklogInstructions } from './telos-backlog-tools.js';
@@ -3283,9 +3284,12 @@ async function _startChatInner(
             (options.ordinarySdkAuthority &&
               telosSdkPermission(name, input, clientId, registry, session)) ||
             credentialSdkPermission(name, input, clientId, registry, session);
-          return keychain && !opts.forcePrompt
-            ? keychain
-            : await existingDecision(name, input, opts);
+          if (keychain && !opts.forcePrompt) return keychain;
+          // The stdio Telos MCP server has no in-process owner; its calls take
+          // the same shared mode policy here as every other Telos route.
+          if (!keychain)
+            return await decideTelosStdioPermission(session, name, input, opts, existingDecision);
+          return await existingDecision(name, input, opts);
         } finally {
           // Permissions can wait for a human while accepted Knowledge changes.
           if (packBoundSdk) await authorizeSdkContext(opts.signal, undefined, 'decide');

@@ -1299,6 +1299,39 @@ it('does not advertise unavailable host tools to an OpenShell runtime', async ()
     'http://localhost:3101/api/internal/telos/items/update',
     expect.objectContaining({ body: JSON.stringify(updateInput) }),
   );
+  // The OpenShell item and artifact routes take the shared mode policy: Auto
+  // admits progress and saves through hostPolicy without a session grant;
+  // Agent keeps the existing status card.
+  session.mode = 'auto';
+  try {
+    for (const [name, input, scope] of [
+      ['TelosUpdateItem', updateInput, 'telos-mode:auto:progress_status'],
+      ['TelosSaveArtifact', artifactInput, 'telos-mode:auto:artifact_save'],
+    ] as const) {
+      mocks.permissionHandler.mockResolvedValueOnce({ behavior: 'allow', updatedInput: input });
+      fetch.mockResolvedValueOnce(new Response(JSON.stringify(updateReceipt)));
+      expect((await executeTool(name, input, new AbortController().signal)).isError).toBe(false);
+      const options = mocks.permissionHandler.mock.calls.at(-1)![2];
+      expect(options).toMatchObject({
+        forcePrompt: true,
+        allowSessionGrant: false,
+        hostPolicy: { scope },
+      });
+      expect(options.hostPolicy.isCurrent()).toBe(true);
+    }
+    session.mode = 'agent';
+    mocks.permissionHandler.mockResolvedValueOnce({ behavior: 'deny', message: 'Denied' });
+    expect(
+      (await executeTool('TelosUpdateItem', updateInput, new AbortController().signal)).isError,
+    ).toBe(true);
+    expect(mocks.permissionHandler.mock.calls.at(-1)![2]).toMatchObject({
+      forcePrompt: true,
+      allowSessionGrant: true,
+    });
+    expect(mocks.permissionHandler.mock.calls.at(-1)![2].hostPolicy).toBeUndefined();
+  } finally {
+    session.mode = 'agent';
+  }
   expect(mocks.conversationOptions?.systemPrompt).toContain('before handover');
   mocks.useTls = false;
   chat.close();
@@ -7748,6 +7781,59 @@ it.each([
           approvalScope: 'request',
         }),
       );
+      // Agent cards a child under the chat's own child; Auto admits it and a
+      // progress note through the shared mode policy, while archive stays carded.
+      const policyOf = () => mocks.permissionHandler.mock.calls.at(-1)![2].hostPolicy;
+      const revisionOf = async (itemId: string): Promise<string> =>
+        JSON.parse((await run('TelosManageItem', { operation: 'read', itemId })).content).item
+          .revision;
+      const grandchild = async (requestId: string) => ({
+        parentId: childId,
+        expectedParentRevision: await revisionOf(childId),
+        requestId,
+        summary: 'Measure one wall',
+        intent: 'Record one wall',
+        rationale: 'Split the work',
+        acceptanceCriteria: ['Wall recorded'],
+        note: 'Linked decomposition.',
+      });
+      expect((await run('TelosCreateChild', await grandchild('agent-grandchild'))).isError).toBe(
+        false,
+      );
+      expect(policyOf()).toBeUndefined();
+      f.opts.session.mode = 'auto';
+      try {
+        expect((await run('TelosCreateChild', await grandchild('auto-grandchild'))).isError).toBe(
+          false,
+        );
+        expect(policyOf()).toMatchObject({ scope: 'telos-mode:auto:child_linked' });
+        const progress = {
+          operation: 'update',
+          itemId: childId,
+          requestId: 'auto-progress',
+          expectedRevision: await revisionOf(childId),
+          note: 'Auto evidence',
+        };
+        expect((await run('TelosManageItem', progress)).isError).toBe(false);
+        expect(policyOf()).toMatchObject({ scope: 'telos-mode:auto:progress_note' });
+        expect(policyOf().isCurrent()).toBe(true);
+        f.opts.session.mode = 'agent';
+        expect(policyOf().isCurrent()).toBe(false);
+        f.opts.session.mode = 'auto';
+        await run('TelosManageItem', {
+          operation: 'archive',
+          itemId: childId,
+          requestId: 'auto-archive',
+          expectedRevision: await revisionOf(childId),
+        });
+        expect(mocks.permissionHandler.mock.calls.at(-1)![0]).toBe('TelosManageItem');
+        expect(policyOf()).toBeUndefined();
+        expect(mocks.permissionHandler.mock.calls.at(-1)![2]).toMatchObject({
+          forcePrompt: true,
+        });
+      } finally {
+        f.opts.session.mode = 'agent';
+      }
       canonical.events.upsertSession({
         sessionId: 'investigator',
         conversationSource: 'mitzo',
@@ -8726,7 +8812,7 @@ it('delivers the seat charter and ledger snapshot to a Local Codex seat term at 
   mocks.connect.mockResolvedValue({ definitions: [], close: mocks.mcpClose });
   const dir = mkdtempSync(join(tmpdir(), 'codex-seat-context-'));
   const seats = new SeatStore(join(dir, 'seats.db'));
-  seats.ensurePermanentSeats();
+  seats.seedDefaultSeats();
   const release = installSeatLedgerRuntime({
     seats,
     needsYou: (seat, scope) => ({
