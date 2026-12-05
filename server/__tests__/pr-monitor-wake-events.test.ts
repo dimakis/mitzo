@@ -272,30 +272,28 @@ it('reads CI as one check-runs page plus commit statuses, with the Centaur gate 
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
     observeQuota: () => undefined,
+    centaurStatusLogin: () => 'Centaur-Status[bot]',
     transport: async (endpoint) => {
       endpoints.push(endpoint);
       return {
         status: 200,
         headers: {},
-        data: endpoint.includes('/status?')
-          ? {
-              sha: head,
-              total_count: 2,
-              statuses: [
-                {
-                  id: 5,
-                  context: 'Centaur final LGTM',
-                  state: 'pending',
-                  updated_at: '2026-12-03T10:00:00Z',
-                },
-                {
-                  id: 6,
-                  context: 'deploy/preview',
-                  state: 'error',
-                  updated_at: '2026-12-03T10:01:00Z',
-                },
-              ],
-            }
+        data: endpoint.includes('/statuses?')
+          ? [
+              {
+                id: 5,
+                context: 'Centaur final LGTM',
+                state: 'pending',
+                updated_at: '2026-12-03T10:00:00Z',
+                creator: { login: 'centaur-status[bot]' },
+              },
+              {
+                id: 6,
+                context: 'deploy/preview',
+                state: 'error',
+                updated_at: '2026-12-03T10:01:00Z',
+              },
+            ]
           : {
               total_count: 3,
               check_runs: [1, 2, 3].map((n) => ({
@@ -317,13 +315,13 @@ it('reads CI as one check-runs page plus commit statuses, with the Centaur gate 
   const result = await reader(repoRequest('ci'));
   expect(endpoints).toEqual([
     `/repos/owner/repo/commits/${head}/check-runs?filter=latest&per_page=100&page=1`,
-    `/repos/owner/repo/commits/${head}/status?per_page=100`,
+    `/repos/owner/repo/commits/${head}/statuses?per_page=100&page=1`,
   ]);
   expect(result.data).toMatchObject({
     gate: 'pending',
     hasNext: false,
     items: [
-      { id: '91', slot: 'check:15368:job 1', status: 'passed' },
+      { id: '91', slot: 'check:15368:3:job 1', status: 'passed' },
       { id: '92', status: 'skipped' },
       { id: '93', status: 'failed', completedAt: '2026-12-03T10:00:00Z' },
       { id: 'status:6', slot: 'status:deploy/preview', status: 'failed' },

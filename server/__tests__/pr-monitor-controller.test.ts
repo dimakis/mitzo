@@ -87,8 +87,8 @@ async function fixture(
             ? []
             : endpoint.includes('/check-runs')
               ? { total_count: 0, check_runs: [] }
-              : endpoint.includes('/status?')
-                ? { sha: endpoint.split('/commits/')[1].slice(0, 40), total_count: 0, statuses: [] }
+              : endpoint.includes('/statuses?')
+                ? []
                 : {
                     node_id: 'pr-node',
                     number: 7,

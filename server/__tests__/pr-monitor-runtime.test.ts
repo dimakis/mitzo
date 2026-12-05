@@ -72,8 +72,8 @@ it.each([0, 3, 5, 10, 11])(
           ? { id: 42 }
           : endpoint.includes('/reviews') || endpoint.includes('/comments')
             ? []
-            : endpoint.includes('/status?')
-              ? { sha: head, total_count: 0, statuses: [] }
+            : endpoint.includes('/statuses?')
+              ? []
               : endpoint.includes('/check-runs')
                 ? {
                     total_count: workflows,

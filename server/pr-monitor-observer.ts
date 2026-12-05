@@ -43,6 +43,9 @@ const ciSchema = z.object({
   /** Check runs: start time, so duplicates of one check name collapse to the
    * newest live run (see collapseChecks). Absent for workflow-shaped items. */
   rank: z.number().int().nonnegative().optional(),
+  /** Check runs: app and name across suites. Only a cancelled run there is a
+   * droppable duplicate; a failure in another suite always stays visible. */
+  group: ref.optional(),
   /** Exact GitHub page for this check, when GitHub supplied one. */
   url: z
     .string()
@@ -50,8 +53,8 @@ const ciSchema = z.object({
     .max(500)
     .optional(),
 });
-/** Latest check per slot: a live or finished run beats a cancelled duplicate
- * (re-triggered or concurrency-cancelled suites), then the newest start wins. */
+/** Latest check per slot (one check suite and name): a live or finished run
+ * beats a cancelled attempt, then the newest start wins. */
 function collapseChecks(items: z.infer<typeof ciSchema>[]) {
   const ranked = new Map<string, z.infer<typeof ciSchema>>();
   const rest: z.infer<typeof ciSchema>[] = [];
@@ -70,7 +73,16 @@ function collapseChecks(items: z.infer<typeof ciSchema>[]) {
         ranked.set(item.slot, item);
     }
   }
-  return [...rest, ...ranked.values()];
+  // Across suites, a cancelled same-named run is a duplicate of a live or
+  // finished one (re-triggered or concurrency-cancelled). Anything else,
+  // including a failure next to a later pass from another workflow, stays.
+  const settled = new Set(
+    [...ranked.values()].filter((c) => c.status !== 'cancelled').map((c) => c.group),
+  );
+  const kept = [...ranked.values()].filter(
+    (c) => c.status !== 'cancelled' || c.group === undefined || !settled.has(c.group),
+  );
+  return [...rest, ...kept];
 }
 const reviewSchema = z.object({
   source: z.enum(['review', 'comment', 'thread']).default('review'),
@@ -91,7 +103,7 @@ const pageSchema = z.object({
   items: z.array(z.unknown()).max(200),
   hasNext: z.boolean(),
   /** "Centaur final LGTM" commit status; null when not reported (first CI page). */
-  gate: z.enum(['success', 'pending', 'failure', 'error']).nullable().optional(),
+  gate: z.enum(['success', 'pending', 'failure', 'error', 'unverified']).nullable().optional(),
   /** Top-level review threads on the head (reviews pages). */
   threads: z.number().int().nonnegative().optional(),
 });

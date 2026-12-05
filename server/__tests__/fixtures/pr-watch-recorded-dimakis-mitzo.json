@@ -1,5 +1,5 @@
 {
-  "note": "Recorded from dimakis/mitzo on 2026-12-05 via the GitHub REST endpoints PR Watch reads; trimmed to the fields it parses.",
+  "note": "Recorded from dimakis/mitzo on 2026-12-05 via the GitHub REST endpoints PR Watch reads (check-runs, commit statuses list, reviews, comments); trimmed to the fields it parses.",
   "pr1529": {
     "pull": {
       "node_id": "PR_kwDOR2Rn9s8AAAABTuIXXg",
@@ -572,19 +572,6 @@
         }
       ]
     },
-    "status": {
-      "sha": "2f0ab012714390f854e200bd6acb5c4a05dca702",
-      "state": "success",
-      "total_count": 1,
-      "statuses": [
-        {
-          "id": 60514758870,
-          "context": "Centaur final LGTM",
-          "state": "success",
-          "updated_at": "2026-12-03T03:34:53Z"
-        }
-      ]
-    },
     "reviews": [
       {
         "id": 6163060147,
@@ -642,6 +629,17 @@
           "login": "dimakis"
         },
         "pull_request_review_id": 6163060147
+      }
+    ],
+    "statuses": [
+      {
+        "id": 60514758870,
+        "context": "Centaur final LGTM",
+        "state": "success",
+        "updated_at": "2026-12-03T03:34:53Z",
+        "creator": {
+          "login": "dimakis-mitzo-centaur-status[bot]"
+        }
       }
     ]
   },
@@ -1137,19 +1135,6 @@
         }
       ]
     },
-    "status": {
-      "sha": "4e204956d85d22036e9808d1b6130311617617a2",
-      "state": "pending",
-      "total_count": 1,
-      "statuses": [
-        {
-          "id": 60748174570,
-          "context": "Centaur final LGTM",
-          "state": "pending",
-          "updated_at": "2026-12-05T14:12:31Z"
-        }
-      ]
-    },
     "workflowRuns": {
       "total_count": 2,
       "workflow_runs": [
@@ -1180,6 +1165,44 @@
     "startupFailureJobs": {
       "total_count": 0,
       "jobs": []
-    }
+    },
+    "statuses": [
+      {
+        "id": 60749448740,
+        "context": "Centaur final LGTM",
+        "state": "pending",
+        "updated_at": "2026-12-05T14:52:18Z",
+        "creator": {
+          "login": "dimakis-mitzo-centaur-status[bot]"
+        }
+      },
+      {
+        "id": 60748174570,
+        "context": "Centaur final LGTM",
+        "state": "pending",
+        "updated_at": "2026-12-05T14:12:31Z",
+        "creator": {
+          "login": "dimakis-mitzo-centaur-status[bot]"
+        }
+      },
+      {
+        "id": 60747850870,
+        "context": "Centaur final LGTM",
+        "state": "pending",
+        "updated_at": "2026-12-05T14:02:23Z",
+        "creator": {
+          "login": "dimakis-mitzo-centaur-status[bot]"
+        }
+      },
+      {
+        "id": 60747628097,
+        "context": "Centaur final LGTM",
+        "state": "pending",
+        "updated_at": "2026-12-05T13:55:13Z",
+        "creator": {
+          "login": "dimakis-mitzo-centaur-status[bot]"
+        }
+      }
+    ]
   }
 }

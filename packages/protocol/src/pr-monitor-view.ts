@@ -248,6 +248,7 @@ const gateLabels: Record<string, string> = {
   pending: 'Centaur final LGTM: pending',
   failure: 'Centaur final LGTM: failed',
   error: 'Centaur final LGTM: error',
+  unverified: 'Centaur final LGTM: unverified (status App identity not configured)',
 };
 const dependencyCodes = new Set([
   'authority_unavailable',
@@ -555,8 +556,8 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
         snap?.threads === undefined
           ? 'Unknown'
           : snap.threads === 0
-            ? 'No review threads on this head'
-            : `${snap.threads} review ${snap.threads === 1 ? 'thread' : 'threads'} on this head`,
+            ? 'No review threads opened on this head (resolution not read)'
+            : `${snap.threads} review ${snap.threads === 1 ? 'thread' : 'threads'} opened on this head (resolution not read)`,
     },
     gateReady: gateReadiness({
       closed,
@@ -605,23 +606,30 @@ function gateReadiness(input: {
   const missing: string[] = [];
   if (input.ci !== 'passed') missing.push('green CI');
   if (input.verdict !== 'merge') missing.push('Centaur merge verdict');
-  // Dimitri's merge rule (2026-12-05, enforced by pr_merge_gate): Centaur must
-  // report "LGTM — no issues found"; a merge verdict with follow-ups is not clean.
+  // Landing rule (operator direction 2026-12-05; enforced by MGMT's required
+  // `pr_merge_gate` since dimakis/mgmt#383): Centaur must report "LGTM — no
+  // issues found". This repository's own centaur-gate.yml status and
+  // scripts/pr-landing.mjs still accept a merge verdict with non-blocking
+  // follow-ups, so readiness here follows the stricter landing gate.
   else if (input.centaurIssues !== 0)
     missing.push(
       input.centaurIssues
         ? `${input.centaurIssues} Centaur follow-ups fixed`
         : 'a clean Centaur LGTM',
     );
-  if (input.gate !== 'success') missing.push('Centaur final LGTM');
-  // REST exposes no thread resolution, so any thread on the head holds readiness.
-  if (input.threads !== 0)
-    missing.push(input.threads ? 'review threads resolved' : 'thread evidence');
+  if (input.gate === 'unverified') missing.push('a verified Centaur final LGTM');
+  else if (input.gate !== 'success') missing.push('Centaur final LGTM');
   if (input.mergeable !== true) missing.push('mergeable');
   if (!input.current) missing.push('current evidence');
-  return missing.length
-    ? { ready: false, label: `Waiting for ${missing.join(', ')}` }
-    : { ready: true, label: 'Gate-ready for this head' };
+  if (missing.length) return { ready: false, label: `Waiting for ${missing.join(', ')}` };
+  // REST exposes no review-thread resolution: thread evidence is shown but
+  // cannot decide readiness either way. The merge gate checks resolution.
+  return {
+    ready: true,
+    label: `Gate-ready for this head · review-thread resolution not verified${
+      input.threads ? ` (${input.threads} opened on this head)` : ''
+    }`,
+  };
 }
 
 const attentionRank: Record<PrAttention, number> = {

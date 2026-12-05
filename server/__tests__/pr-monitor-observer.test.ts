@@ -421,8 +421,8 @@ it('completes a head with several workflow runs through the actual GitHub reader
     endpoints.push(endpoint);
     const data = endpoint.endsWith('/user')
       ? { id: 42 }
-      : endpoint.includes('/status?')
-        ? { sha: head, total_count: 0, statuses: [] }
+      : endpoint.includes('/statuses?')
+        ? []
         : endpoint.includes('/check-runs')
           ? { total_count: runs.length, check_runs: runs }
           : endpoint.includes('/reviews') || endpoint.includes('/comments')

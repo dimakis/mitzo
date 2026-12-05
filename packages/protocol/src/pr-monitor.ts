@@ -186,8 +186,9 @@ export const PrMonitorSnapshotSchema = z.strictObject({
       pending: z.number().int().nonnegative(),
     })
     .optional(),
-  /** The commit-specific "Centaur final LGTM" status; null when not reported. */
-  gate: z.enum(['success', 'pending', 'failure', 'error']).nullable().optional(),
+  /** The commit-specific "Centaur final LGTM" status; null when not reported. Only the
+   * dedicated status App counts; "unverified" when that App login is not configured. */
+  gate: z.enum(['success', 'pending', 'failure', 'error', 'unverified']).nullable().optional(),
   /** Top-level review threads opened on this head. REST exposes no resolution. */
   threads: z.number().int().nonnegative().optional(),
   /** Issues listed by the current Centaur report, non-blocking follow-ups

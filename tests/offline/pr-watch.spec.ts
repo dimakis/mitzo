@@ -234,7 +234,7 @@ for (const theme of ['dark', 'light'])
     await expect(card).toContainText('All 34 checks passed');
     await expect(card).toContainText('Centaur: LGTM, no issues found');
     await expect(card).toContainText('Centaur final LGTM: success');
-    await expect(card).toContainText('No review threads on this head');
+    await expect(card).toContainText('No review threads opened on this head (resolution not read)');
     await expect(card).toContainText('Gate-ready for this head');
     const watch = card.getByRole('switch', { name: 'Watch' });
     const autoFix = card.getByRole('switch', { name: 'Auto-fix flakes' });

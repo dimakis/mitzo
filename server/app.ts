@@ -4025,6 +4025,8 @@ export const prMonitorController = createApplicationPrMonitor({
   read: (endpoint, signal, assertCurrent) =>
     executeTrustedGitHubReadResponse(endpoint, signal, assertCurrent),
   eligibleAuthors: (subscription) => [prMonitorReviewer || subscription.github.owner],
+  // The repository's dedicated status App (same name as its Actions variable).
+  centaurStatusLogin: () => process.env.CENTAUR_STATUS_APP_LOGIN?.trim() || undefined,
   // Absent before the prompt queue starts: clients show wake status unavailable.
   deliveryReceipt: (id) => peekSessionPrompts()?.store.prReceipt(id),
   operatorSession: (id) => authenticatedOperatorSession(id),

@@ -25,13 +25,15 @@ type Recording = {
     base: { repo: { node_id: string } };
   };
   checkRuns: { total_count: number; check_runs: Record<string, unknown>[] };
-  status: unknown;
+  statuses: unknown[];
   reviews?: unknown[];
   comments?: unknown[];
   threads?: unknown[];
 };
 
-function watch(recording: Recording) {
+/** The repository's dedicated Centaur status App (its CENTAUR_STATUS_APP_LOGIN). */
+const STATUS_APP = 'dimakis-mitzo-centaur-status[bot]';
+function watch(recording: Recording, statusLogin: string | null = STATUS_APP) {
   const store = new EventStore(':memory:');
   stores.push(store);
   store.upsertSession({ sessionId: 'chat' });
@@ -82,8 +84,8 @@ function watch(recording: Recording) {
         ? { id: 7 }
         : endpoint.includes('/check-runs?')
           ? recording.checkRuns
-          : endpoint.includes('/status?')
-            ? recording.status
+          : endpoint.includes('/statuses?')
+            ? recording.statuses
             : endpoint.includes(`/pulls/${pr}/reviews?`)
               ? (recording.reviews ?? [])
               : endpoint.includes(`/issues/${pr}/comments?`)
@@ -106,6 +108,7 @@ function watch(recording: Recording) {
       assertConnection: () => undefined,
       observeQuota: () => undefined,
       eligibleAuthors: ['dimakis'],
+      centaurStatusLogin: () => statusLogin ?? undefined,
     }),
     reserve: () => undefined,
     now: () => now,
@@ -202,7 +205,10 @@ it('publishes complete evidence for a real gate-ready dimakis/mitzo PR head', as
   expect(status.ci.label).toBe('All 34 checks passed');
   expect(status.review.label).toBe('Centaur: LGTM, no issues found');
   expect(status.gate.label).toBe('Centaur final LGTM: success');
-  expect(status.gateReady).toEqual({ ready: true, label: 'Gate-ready for this head' });
+  expect(status.gateReady).toEqual({
+    ready: true,
+    label: 'Gate-ready for this head · review-thread resolution not verified',
+  });
 });
 
 it('treats the real startup_failure gate run as absent and reports running and failed checks', async () => {
@@ -274,10 +280,92 @@ it('is not gate-ready for a merge verdict with follow-ups or a review thread on 
   });
   await thread.observe();
   expect(thread.view().snapshot).toMatchObject({ centaurIssues: 0, threads: 1 });
+  // REST shows no resolution: thread evidence is labelled, never decisive.
+  expect(thread.status().threads.label).toBe(
+    '1 review thread opened on this head (resolution not read)',
+  );
   expect(thread.status().gateReady).toEqual({
-    ready: false,
-    label: 'Waiting for review threads resolved',
+    ready: true,
+    label:
+      'Gate-ready for this head · review-thread resolution not verified (1 opened on this head)',
   });
+});
+
+it('trusts the Centaur gate only from the dedicated status App', async () => {
+  const base = pr1529();
+  // A newer forged "success" from another identity (any statuses:write token).
+  const forged = {
+    id: 1,
+    context: 'Centaur final LGTM',
+    state: 'success',
+    updated_at: '2026-12-03T04:00:00Z',
+    creator: { login: 'someone-else' },
+  };
+  const appPending = { ...(base.statuses[0] as object), state: 'pending' };
+  const w = watch({ ...base, statuses: [forged, appPending] });
+  await w.observe();
+  expect(w.view().snapshot).toMatchObject({ gate: 'pending' });
+  expect(w.status().gateReady.ready).toBe(false);
+
+  const onlyForged = watch({ ...base, statuses: [forged] });
+  await onlyForged.observe();
+  expect(onlyForged.view().snapshot).toMatchObject({ gate: null });
+  expect(onlyForged.status().gate.label).toBe('Centaur final LGTM: not reported');
+
+  // Without a configured App login the gate is unverified and never ready.
+  const unconfigured = watch(base, null);
+  await unconfigured.observe();
+  expect(unconfigured.view().snapshot).toMatchObject({ gate: 'unverified' });
+  expect(unconfigured.status().gateReady).toEqual({
+    ready: false,
+    label: 'Waiting for a verified Centaur final LGTM',
+  });
+});
+
+it('keeps a failure visible when another workflow passes a job with the same name', async () => {
+  const base = pr1529();
+  const runs = base.checkRuns.check_runs;
+  const unit = runs.find((c) => c.name === 'Unit tests (1/4)')!;
+  // Another workflow (another check suite) with a same-named job that failed
+  // earlier; the recorded suite's job passed later.
+  const other = {
+    ...unit,
+    id: 3,
+    conclusion: 'failure',
+    started_at: '2026-12-03T00:00:00Z',
+    check_suite: { id: 99 },
+  };
+  const w = watch({
+    ...base,
+    checkRuns: { total_count: runs.length + 1, check_runs: [...runs, other] },
+  });
+  await w.observe();
+  expect(w.view().snapshot).toMatchObject({ ci: 'failed', checks: { total: 35, failed: 1 } });
+  expect(w.status().gateReady.ready).toBe(false);
+});
+
+it('hashes long check names and status contexts instead of failing the observation', async () => {
+  const base = pr1529();
+  const runs = base.checkRuns.check_runs.map((c, i) =>
+    i === 0 ? { ...c, name: 'n'.repeat(200) } : c,
+  );
+  const w = watch({
+    ...base,
+    checkRuns: { ...base.checkRuns, check_runs: runs },
+    statuses: [
+      ...base.statuses,
+      {
+        id: 2,
+        context: 'c'.repeat(255),
+        state: 'success',
+        updated_at: '2026-12-03T03:30:00Z',
+        creator: { login: 'ci-bot' },
+      },
+    ],
+  });
+  await w.observe();
+  expect(w.view().diagnostic).toBeNull();
+  expect(w.view().snapshot).toMatchObject({ ci: 'passed', checks: { total: 35, passed: 35 } });
 });
 
 it('keeps the latest live run per check name over cancelled or superseded duplicates', async () => {
@@ -322,12 +410,12 @@ it('logs and retains a stable cause and field instead of an unexplained incomple
 
   const schema = watch({
     ...base,
-    status: { ...(base.status as object), statuses: [{ id: 1, context: 'x', state: 'weird' }] },
+    statuses: [{ id: 1, context: 'x', state: 'weird', updated_at: '2026-12-03T03:30:00Z' }],
   });
   await schema.observe();
   expect(schema.view().diagnostic).toMatchObject({
     code: 'incomplete',
     cause: 'schema_mismatch',
-    field: 'statuses[0].state',
+    field: '[0].state',
   });
 });

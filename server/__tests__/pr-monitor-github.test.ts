@@ -101,12 +101,12 @@ const checkRun = (overrides: Record<string, unknown> = {}) => ({
   check_suite: { id: 77 },
   ...overrides,
 });
-const ciTransport = (checks: unknown[], statuses: unknown[] = [], statusSha = head) =>
+const ciTransport = (checks: unknown[], statuses: unknown[] = []) =>
   vi.fn(async (endpoint: string) => ({
     status: 200,
     headers: {},
-    data: endpoint.includes('/status?')
-      ? { sha: statusSha, total_count: statuses.length, statuses }
+    data: endpoint.includes('/statuses?')
+      ? statuses
       : { total_count: checks.length, check_runs: checks },
   }));
 it('counts every actual request: one check-runs page and one status read', async () => {
@@ -124,7 +124,7 @@ it('counts every actual request: one check-runs page and one status read', async
       {
         id: '10',
         status: 'failed',
-        slot: 'check:15368:test (linux)',
+        slot: 'check:15368:77:test (linux)',
         runId: '77',
         url: 'https://github.com/owner/repo/actions/runs/8/job/10',
       },
@@ -137,7 +137,7 @@ it('counts every actual request: one check-runs page and one status read', async
   expect(reserve).toHaveBeenCalledTimes(1);
   expect(transport.mock.calls.map((c) => c[0])).toEqual([
     `/repos/owner/repo/commits/${head}/check-runs?filter=latest&per_page=100&page=1`,
-    `/repos/owner/repo/commits/${head}/status?per_page=100`,
+    `/repos/owner/repo/commits/${head}/statuses?per_page=100&page=1`,
   ]);
 });
 it('retains queued and requested checks as pending', async () => {
@@ -169,8 +169,16 @@ it('refuses CI evidence it cannot trust, naming the stable cause and field', asy
     reason: 'ci_check_conclusion_unknown',
     field: 'check_runs[0].conclusion',
   });
-  await expect(read(ciTransport([checkRun()], [], base))).rejects.toMatchObject({
-    reason: 'status_head_mismatch',
+  // Status history beyond the bounded pages is refused, not truncated silently.
+  const full = Array.from({ length: 100 }, (_, i) => ({
+    id: i + 1,
+    context: `ci/${i}`,
+    state: 'success',
+    updated_at: '2026-11-21T12:00:00Z',
+  }));
+  await expect(read(ciTransport([checkRun()], full))).rejects.toMatchObject({
+    reason: 'status_pages_exceeded',
+    field: 'statuses',
   });
 });
 it('accepts only bounded structured current review findings; arbitrary commands remain non-actionable', async () => {

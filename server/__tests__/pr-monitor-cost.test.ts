@@ -91,8 +91,8 @@ function simulate(timeline: { ciDoneAt: number; verdictAt: number }) {
                   repo: { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } },
                 },
               }
-            : endpoint.includes('/status?')
-              ? { sha: head, total_count: 0, statuses: [] }
+            : endpoint.includes('/statuses?')
+              ? []
               : endpoint.includes('/check-runs')
                 ? {
                     total_count: WORKFLOWS,

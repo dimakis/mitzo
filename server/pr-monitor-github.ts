@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { parsePrMonitorCentaur } from './pr-monitor-centaur.js';
 import { prMonitorAuthors, type PrMonitorAuthorPolicy } from './pr-monitor-author-policy.js';
@@ -41,9 +42,20 @@ const commitStatus = z.object({
   context: z.string().min(1).max(255),
   state: z.enum(['success', 'pending', 'failure', 'error']),
   updated_at: z.string(),
+  creator: z.object({ login: reference }).nullable().optional(),
 });
 /** The commit status the repository's Centaur merge gate publishes. */
 export const CENTAUR_GATE_CONTEXT = 'Centaur final LGTM';
+/** Status history read per head (newest first, 100 per page). */
+const MAX_STATUS_PAGES = 3;
+/** CI slot keys fit the observer's 200-character reference; a long check name
+ * or status context is hashed rather than failing the whole observation. */
+function slotKey(prefix: string, name: string) {
+  const key = prefix + name;
+  return key.length <= 200
+    ? key
+    : `${prefix}sha256:${createHash('sha256').update(name).digest('hex')}`;
+}
 /** Every non-completed status (queued, waiting, requested, pending, in_progress)
  * is pending; an unknown completed conclusion is refused, never guessed. */
 function checkStatus(status: string, conclusion: string | null) {
@@ -116,6 +128,9 @@ export function createPrMonitorGitHubReader(options: {
   assertConnection(request: PrMonitorReadRequest): void;
   observeQuota(request: PrMonitorReadRequest, response: GitHubReadResponse): void;
   eligibleAuthors?: PrMonitorAuthorPolicy;
+  /** Login of the dedicated App that publishes the Centaur gate status (the
+   * repository's CENTAUR_STATUS_APP_LOGIN). Unset leaves the gate unverified. */
+  centaurStatusLogin?: (subscription: PrMonitorReadRequest['subscription']) => string | undefined;
 }): PrMonitorReadPort {
   return async (request) => {
     const check = () => {
@@ -192,13 +207,18 @@ export function createPrMonitorGitHubReader(options: {
         const status = checkStatus(c.status, c.conclusion);
         if (!status)
           throw incomplete('ci_check_conclusion_unknown', `check_runs[${index}].conclusion`);
+        const suite = c.check_suite?.id ?? c.id;
         items.push({
           id: String(c.id),
           headSha: c.head_sha,
-          // One slot per app and check name: duplicate suites (re-triggered or
-          // concurrency-cancelled workflow runs) collapse to the latest live run.
-          slot: `check:${c.app?.id ?? 0}:${c.name}`,
-          runId: String(c.check_suite?.id ?? c.id),
+          // One slot per check suite and name: a re-run inside one workflow run
+          // supersedes its earlier attempt, but a same-named job from another
+          // workflow (another suite) stays visible, so its failure is never hidden.
+          slot: slotKey(`check:${c.app?.id ?? 0}:${suite}:`, c.name),
+          // Same app and name across suites: only a cancelled duplicate there
+          // (re-triggered or concurrency-cancelled run) may be dropped.
+          group: slotKey(`check:${c.app?.id ?? 0}:`, c.name),
+          runId: String(suite),
           runNumber: 1,
           attempt: 1,
           rank: Date.parse(c.started_at ?? c.completed_at ?? '') || 0,
@@ -211,30 +231,39 @@ export function createPrMonitorGitHubReader(options: {
       });
       let gate: string | null | undefined;
       if (request.page === 1) {
-        // Commit statuses arrive once per head: latest per context. The
-        // commit-specific Centaur gate is reported separately, not as CI.
-        const statusResponse = await get(`${root}/commits/${request.headSha}/status?per_page=100`);
-        if (statusResponse.status !== 200) return statusResponse;
-        const combined = z
-          .object({
-            sha,
-            total_count: z.number().int().nonnegative(),
-            statuses: z.array(commitStatus).max(100),
-          })
-          .parse(statusResponse.data);
-        if (combined.sha !== request.headSha) throw incomplete('status_head_mismatch', 'sha');
-        if (combined.total_count > combined.statuses.length)
-          throw incomplete('status_page_truncated', 'statuses');
-        gate = null;
-        for (const s of combined.statuses) {
-          if (s.context === CENTAUR_GATE_CONTEXT) {
-            gate = s.state;
-            continue;
-          }
+        // Commit statuses arrive once per head. The list endpoint (newest first)
+        // carries each status's creator, which the combined endpoint omits.
+        const statuses: z.infer<typeof commitStatus>[] = [];
+        for (let statusPage = 1; ; statusPage++) {
+          if (statusPage > MAX_STATUS_PAGES) throw incomplete('status_pages_exceeded', 'statuses');
+          const statusResponse = await get(
+            `${root}/commits/${request.headSha}/statuses?per_page=100&page=${statusPage}`,
+          );
+          if (statusResponse.status !== 200) return statusResponse;
+          const listed = z.array(commitStatus).max(100).parse(statusResponse.data);
+          statuses.push(...listed);
+          if (listed.length < 100) break;
+        }
+        // The Centaur gate counts only from the dedicated status App, as branch
+        // protection and centaur-gate.yml require: anyone with statuses:write can
+        // post the same context. Without a configured App login it is unverified.
+        const appLogin = options.centaurStatusLogin?.(request.subscription)?.toLowerCase();
+        const gateStatuses = statuses.filter((s) => s.context === CENTAUR_GATE_CONTEXT);
+        gate = !gateStatuses.length
+          ? null
+          : !appLogin
+            ? 'unverified'
+            : (gateStatuses.find((s) => s.creator?.login?.toLowerCase() === appLogin)?.state ??
+              null);
+        const newest = new Set<string>();
+        for (const s of statuses) {
+          // Newest first: the first status per context is its current state.
+          if (s.context === CENTAUR_GATE_CONTEXT || newest.has(s.context)) continue;
+          newest.add(s.context);
           items.push({
             id: `status:${s.id}`,
             headSha: request.headSha,
-            slot: `status:${s.context}`,
+            slot: slotKey('status:', s.context),
             runId: `status:${s.id}`,
             runNumber: 1,
             attempt: 1,
