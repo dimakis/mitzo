@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { MitzoMode } from '@mitzo/protocol';
 import { isDeepStrictEqual } from 'node:util';
 import { SessionRuntimeError } from './session-runtime-error.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
 
 /** Trusted selected execution policy, never a repository name, prompt or client
  * request. Configured scope is distinct from observed kernel enforcement. */
@@ -181,6 +182,13 @@ export function codexNativeExecutionPolicy(input: {
     throw Error('Native read scope exposes protected storage');
   if (!deniedRoots.length || !readableRoots.length || !workspaceRoots.length)
     throw Error('Native execution scope unavailable');
+  // Refuse explicitly rather than fail later in persistence or trim denials.
+  if (
+    [readableRoots, workspaceRoots, deniedRoots, writeProtectedRoots].some(
+      (list) => list.length > MAX_NATIVE_POLICY_ROOTS,
+    )
+  )
+    throw Error('Native execution policy exceeds its root bound');
   if (
     !workspaceRoots.some((root) => contains(root, cwd)) ||
     workspaceRoots.some((root) =>
