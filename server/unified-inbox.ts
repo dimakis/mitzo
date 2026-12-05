@@ -1,10 +1,11 @@
 import { join, basename, dirname } from 'node:path';
-import { statSync, existsSync, realpathSync } from 'node:fs';
+import { statSync, existsSync, realpathSync, readdirSync } from 'node:fs';
 import { privateCodexPathSnapshot } from './codex-private-path.js';
 import { InboxQuery, type MitzoNotification } from '@mitzo/protocol';
 import { scanInboxItems, discardInboxItem } from './inbox.js';
 import { NotificationStore } from './notification-store.js';
 import { InboxScanner, type InboxSource } from './inbox-scanner.js';
+import { withSpanAsync } from './tracing.js';
 
 export function discardInboxSource(
   store: NotificationStore,
@@ -16,6 +17,35 @@ export function discardInboxSource(
   // Preserve the durable evidence and cancel delivery without relying on its in-memory file map.
   store.archiveMissingSource(`inbox:${filename}`);
   return true;
+}
+
+function statIdentity(path: string): string {
+  try {
+    const info = statSync(path, { bigint: true });
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '-';
+    throw error;
+  }
+}
+/** Cheap synchronous identity of the Inbox sources: the root and archive
+ * directories (entry additions, removals and renames) and every active
+ * candidate's stat identity (in-place edits). Synchronous on purpose: a few
+ * hundred stat calls take milliseconds, whereas queueing them on the shared
+ * libuv pool behind unrelated I/O made each read wait for other work. */
+export function sourceStamp(root: string): string {
+  const parts = [root, statIdentity(root), statIdentity(join(root, 'archive'))];
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return parts.join('\n');
+    throw error;
+  }
+  for (const name of names.sort())
+    if (basename(name) === name && !name.includes('..') && name.endsWith('.md'))
+      parts.push(`${name}=${statIdentity(join(root, name))}`);
+  return parts.join('\n');
 }
 
 function category(
@@ -38,6 +68,9 @@ export class UnifiedInbox {
   private sourceVersions = new Map<string, string>();
   private scanner = new InboxScanner();
   private pending?: Promise<boolean>;
+  /** Source stamp captured before the last completed reconciliation. */
+  private reconciledStamp?: string;
+  private archiveSnapshot?: { path: string; identity: string; items: InboxSource[] };
   constructor(
     private store: NotificationStore,
     private directory: () => string | undefined,
@@ -77,19 +110,59 @@ export class UnifiedInbox {
     const root = this.directory();
     if (!root || !existsSync(root)) return false;
     const archive = join(root, 'archive');
-    return this.reconcileSources(
+    const stamp = sourceStamp(root);
+    const changed = this.reconcileSources(
       root,
       scanInboxItems(root),
       existsSync(archive) ? scanInboxItems(archive) : [],
     );
+    // This scan bypassed the async snapshot; never reuse one older than it.
+    this.archiveSnapshot = undefined;
+    this.reconciledStamp = stamp;
+    return changed;
   }
-  reconcileAsync(): Promise<boolean> {
+  /** Read path. The ledger is the Inbox projection: serve it directly while the
+   * sources are unchanged since the last completed reconciliation. Every read
+   * still verifies the active directory (names and per-file stat identity), so
+   * a new, removed or edited request is never served stale. Archived content
+   * edits and privacy relaxations are picked up by the center's background
+   * sweep; read-time visibility always applies the current privacy policy. */
+  async refresh(): Promise<boolean> {
+    let changed = false;
+    // Bounded: a reconciliation that started after this read is as fresh as
+    // the former per-read scan, even if a producer keeps writing.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const root = this.directory();
+      if (!root) return changed;
+      if (!this.pending && this.reconciledStamp !== undefined) {
+        if (this.reconciledStamp === sourceStamp(root)) return changed;
+      }
+      changed = (await this.reconcileAsync(false)) || changed;
+    }
+    return changed;
+  }
+  /** A full reconciliation rescans every source. A partial one (read path)
+   * reuses the archive snapshot while the archive directory's entries are
+   * unchanged; archived in-place edits wait for the next full sweep. */
+  reconcileAsync(full = true): Promise<boolean> {
     if (this.pending) return this.pending;
-    this.pending = (async () => {
+    this.reconciledStamp = undefined;
+    this.pending = withSpanAsync('inbox.reconcile', {}, async (span) => {
       const root = this.directory();
       if (!root) return false;
+      // Captured before scanning: a change during the scan leaves the stamp stale.
+      const stamp = sourceStamp(root);
+      const archivePath = join(root, 'archive');
+      const archiveIdentity = statIdentity(archivePath);
+      const previous = this.archiveSnapshot;
+      const reuse =
+        !full && previous?.path === archivePath && previous.identity === archiveIdentity;
       let active = await this.scanner.scan(root);
-      const archived = await this.scanner.scan(join(root, 'archive'));
+      const archived = reuse ? previous.items : await this.scanner.scan(archivePath);
+      span.setAttribute('inbox.reconcile.full', full);
+      span.setAttribute('inbox.reconcile.archive_reused', reuse);
+      span.setAttribute('inbox.sources.active', active.length);
+      span.setAttribute('inbox.sources.archived', archived.length);
       if (root !== this.directory()) return false;
       // A local archive mutation can run between the two asynchronous scans.
       // Revalidate only possible collisions before the synchronous ledger commit;
@@ -108,8 +181,11 @@ export class UnifiedInbox {
           throw error;
         }
       });
-      return this.reconcileSources(root, active, archived);
-    })().finally(() => {
+      const changed = this.reconcileSources(root, active, archived);
+      this.archiveSnapshot = { path: archivePath, identity: archiveIdentity, items: archived };
+      this.reconciledStamp = stamp;
+      return changed;
+    }).finally(() => {
       this.pending = undefined;
     });
     return this.pending;
