@@ -3,7 +3,7 @@ import { Script } from 'node:vm';
 import { beforeEach, expect, it } from 'vitest';
 
 const head = 'a'.repeat(40);
-const body = `<!-- centaur:sha:${head} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`;
+const body = `<!-- centaur:sha:${head} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`;
 const script = readFileSync('.github/workflows/centaur-gate.yml', 'utf8')
   .split('          script: |\n')[1]
   .split('\n')
@@ -240,16 +240,40 @@ const withFindings = (summary: string, recommendation: string, newBlocking: numb
   body
     .replace('LGTM — no issues found.', summary)
     .replace('`merge`', `\`${recommendation}\``)
-    .replace('- New blocking findings: 0', `- New blocking findings: ${newBlocking}`) +
-  '- Non-blocking follow-ups: 1\n\n### `server/x.ts`\n- 🔵 **missing_tests** `[follow-up]`\n';
+    .replace('- New blocking findings: 0', `- New blocking findings: ${newBlocking}`)
+    .replace('- Non-blocking follow-ups: 0', '- Non-blocking follow-ups: 1') +
+  '\n### `server/x.ts`\n- 🔵 **missing_tests** `[follow-up]`\n';
 
-it('approves a merge verdict whose only findings are non-blocking follow-ups', async () => {
+it('rejects a merge verdict that still lists non-blocking follow-ups', async () => {
+  // Every finding, including non-blocking follow-ups, must be fixed before
+  // merge (Dimitri, 5 Dec 2026; mirrors dimakis/mgmt#383).
   for (const summary of ['Found **1** issue(s).', 'Found **2** issue(s) (1 warning).']) {
     expect(
       (await execute([{ ...review, body: withFindings(summary, 'merge', 0) }])).at(-1)?.state,
-    ).toBe('success');
+    ).toBe('failure');
   }
 });
+
+const followUps = '- Non-blocking follow-ups: 0\n';
+const deferred = '- Repeated/deferred findings: 0\n';
+// Clean LGTM header, but an open, missing, reformatted or duplicated count.
+const openOrMalformedCounts = [
+  body.replace(followUps, '- Non-blocking follow-ups: 2\n'),
+  body.replace(deferred, '- Repeated/deferred findings: 1\n'),
+  body.replace(followUps, '- Non-blocking follow-ups: 2 (style)\n'),
+  body.replace(followUps, '**Non-blocking follow-ups:** 2\n'),
+  body.replace(followUps, ''),
+  body.replace(deferred, ''),
+  body + followUps,
+  body + '\n> **Non-blocking follow-ups:** 3\n',
+];
+
+it.each(openOrMalformedCounts)(
+  'requires exactly one zero follow-up and deferred count %#',
+  async (counts) => {
+    expect((await execute([{ ...review, body: counts }])).at(-1)?.state).toBe('failure');
+  },
+);
 
 it('still rejects findings with blockers, critical findings or a non-merge verdict', async () => {
   for (const blocked of [
