@@ -26,6 +26,32 @@ export interface WorkspaceLifecycleInventory {
   truncated: boolean;
   diagnostics: Array<{ directory: string; reason: string }>;
 }
+/** Bounded log projection of an inventory. The full entry list grows with every
+ * retained worktree and exceeded Loki's entry limit; counts plus a few examples
+ * keep the operational signal. */
+export function summarizeWorkspaceLifecycleInventory(
+  inventory: WorkspaceLifecycleInventory,
+  examples = 10,
+) {
+  const dispositions: Record<string, number> = {};
+  const reasons: Record<string, number> = {};
+  for (const entry of inventory.entries) {
+    dispositions[entry.disposition] = (dispositions[entry.disposition] ?? 0) + 1;
+    for (const reason of entry.reasons) reasons[reason] = (reasons[reason] ?? 0) + 1;
+  }
+  return {
+    entryCount: inventory.entries.length,
+    truncated: inventory.truncated,
+    dispositions,
+    reasons,
+    actionable: inventory.entries
+      .filter((entry) => entry.disposition !== 'protected')
+      .slice(0, examples)
+      .map(({ directory, disposition }) => ({ directory, disposition })),
+    diagnosticCount: inventory.diagnostics.length,
+    diagnostics: inventory.diagnostics.slice(0, examples),
+  };
+}
 export function planWorkspaceRetirement(claim: WorkspaceLifecycleClaim): WorkspaceLifecycleEntry {
   const reasons: string[] = [];
   if (claim.protectedReason) reasons.push(claim.protectedReason);
