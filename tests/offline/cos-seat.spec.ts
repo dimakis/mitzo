@@ -541,14 +541,18 @@ const seatCounts: Array<[number, object[]]> = [
 ];
 const layoutWidths = [390, 768, 1024, 1340, 1920];
 
-/** Words split across lines (a mid-word break) anywhere in the Today page. */
+/**
+ * Words split across lines (a mid-word break) anywhere in the Today page. A
+ * line break after a hyphen or slash is an ordinary break opportunity (a
+ * command's `--watch` may wrap after its dashes), so those split words here.
+ */
 async function midWordBreaks(page: Page) {
   return page.locator('.today-page').evaluate((root) => {
     const broken: string[] = [];
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const text = node.textContent ?? '';
-      for (const match of text.matchAll(/\S+/g)) {
+      for (const match of text.matchAll(/[^\s‐-—/-]+/g)) {
         const range = document.createRange();
         range.setStart(node, match.index!);
         range.setEnd(node, match.index! + match[0].length);

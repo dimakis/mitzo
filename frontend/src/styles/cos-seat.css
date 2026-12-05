@@ -88,10 +88,14 @@
 .cos-seat-failure {
   padding-block: var(--space-2);
 }
-/* Three equal tiles; the card minimums (17rem grid, 85% phone row) keep labels on one line. */
+/*
+ * Three equal tiles that never clip a label: each track is at least its
+ * content's width (fonts vary by platform) and shares the rest equally. The
+ * card minimums (17rem grid, 85% phone row) leave room for all three.
+ */
 .cos-seat-counts {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(max-content, 1fr));
   gap: var(--space-2);
   margin-top: var(--space-3);
 }
