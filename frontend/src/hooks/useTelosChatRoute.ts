@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { TelosWorkApiClient } from '@mitzo/client';
+import { TelosWorkApiClient, sessionRoutes } from '@mitzo/client';
 import { useMitzoStore } from '@mitzo/client/hooks';
 import { useTelosChatWork } from './useTelosChatWork';
 import { useTelosRecords } from './useTelosRecords';
@@ -81,7 +81,7 @@ export function useTelosChatRoute(conversationId: string | null) {
     let selected: string | null = requested;
     void (async () => {
       const metadata = await apiFetch(
-        `/api/sessions/${encodeURIComponent(conversationId)}/meta`,
+        sessionRoutes.meta(conversationId),
         {
           signal: controller.signal,
         },
