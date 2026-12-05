@@ -546,6 +546,16 @@ jobs:
           python3 scripts/ci-build-output.py restore ios-web "$RUNNER_TEMP/ci-ios-web/ci-ios-web.zip"
           cd frontend && CAPACITOR_WEB_DIR=dist-ios npx cap sync ios
 
+      # fastlane lists schemes before archiving; a fresh clone once had none
+      # ("No Schemes found", 2 Dec 2026). Check the committed shared scheme
+      # through both the project and its embedded workspace.
+      - name: Require the shared App scheme for TestFlight
+        run: |
+          for container in -project=frontend/ios/App/App.xcodeproj -workspace=frontend/ios/App/App.xcodeproj/project.xcworkspace; do
+            xcodebuild -list -json "${container%%=*}" "${container#*=}" \
+              | python3 -c 'import json, sys; listing = json.load(sys.stdin); schemes = (listing.get("project") or listing.get("workspace"))["schemes"]; print(sys.argv[1], schemes); sys.exit(0 if "App" in schemes else 1)' "$container"
+          done
+
       - name: Build iPhone app with Watch companion
         id: native-notification
         if: ${{ !cancelled() }}
