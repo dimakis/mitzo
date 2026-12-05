@@ -5891,14 +5891,15 @@ mountObservedRouter(app, '/api/notifications', notificationRouter(notificationCe
 
 // --- Chief of Staff seat: ledgers outside any transcript; Needs you derives from Inbox ---
 export const seatStore = new SeatStore(join(mitzoDir, 'seats.db'));
-// Mitzo, Work CoS and Personal CoS always exist (permanent-seats.md, 28 Nov).
+// Mitzo, Work CoS and Personal CoS are seeded once (permanent-seats.md, 28 Nov);
+// after that every seat is the operator's to add, edit, archive or delete.
 try {
-  seatStore.ensurePermanentSeats();
+  seatStore.seedDefaultSeats();
 } catch (error) {
-  // Routes stay mounted and report the store state; the seats are retried at next start.
-  log.error('Permanent seats could not be created', {
+  // Routes stay mounted and report the store state; seeding is retried at next start.
+  log.error('Default seats could not be seeded', {
     err: error,
-    stage: 'seat_permanent_setup',
+    stage: 'seat_default_seed',
     code: 'seat_store_unavailable',
   });
 }
