@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "todo_update",
+  "source": "synthetic",
+  "description": "Telos work changed.",
+  "message": {
+    "event": "todo_update",
+    "data": {
+      "action": "refresh"
+    }
+  }
+}

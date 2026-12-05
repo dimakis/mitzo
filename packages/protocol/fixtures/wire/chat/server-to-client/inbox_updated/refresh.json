@@ -1,0 +1,11 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "inbox_updated",
+  "source": "synthetic",
+  "description": "Inbox changed; refresh it.",
+  "message": {
+    "type": "inbox_updated"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "subagent_block_start",
+  "source": "synthetic",
+  "description": "Subagent block begins.",
+  "message": {
+    "type": "subagent_block_start",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 30,
+    "parentBlockId": "block-fixture-2",
+    "messageId": "msg-fixture-1",
+    "blockId": "sub-block-1",
+    "blockType": "text"
+  }
+}
