@@ -76,6 +76,15 @@ describe('creating seats', () => {
     store.seedDefaultSeats();
     expect(seatIdFromTitle('  Health & Training CoS! ')).toBe('health-training-cos');
     expect(seatIdFromTitle('🙂')).toBe('seat');
+    // Route words can't become ids: /api/seats/chat/... would shadow the seat.
+    expect(['Chat', 'Order', 'Bindings'].map(seatIdFromTitle)).toEqual([
+      'chat-seat',
+      'order-seat',
+      'bindings-seat',
+    ]);
+    expect(
+      refusal(() => store.createSeat({ id: 'chat', title: 'Chat', seatClass: 'work' })),
+    ).toMatchObject({ code: 'seat_invalid' });
     const first = store.createSeat({ title: 'Health CoS', seatClass: 'personal' });
     const second = store.createSeat({ title: 'Health CoS', seatClass: 'personal' });
     expect([first.id, second.id]).toEqual(['health-cos', 'health-cos-2']);
@@ -253,6 +262,38 @@ describe('archiving and deleting', () => {
     expect(restored).toMatchObject({ archivedAt: null, currentTerm: null });
     expect(store.seats().map((entry) => entry.id)).toEqual(['mitzo', 'personal-cos', 'work-cos']);
     expect(store.ledger('work-cos', 'incidents').entries).toHaveLength(1);
+  });
+
+  it('continues term numbering after archive and restore, and its first new term replaced nothing', () => {
+    term('work-cos', 'first');
+    term('work-cos', 'second', 1);
+    store.archiveSeat('work-cos');
+    store.unarchiveSeat('work-cos');
+    const requestId = uuid();
+    const next = store.startTerm({
+      seatId: 'work-cos',
+      chatId: 'third',
+      reason: 'after restore',
+      expectedTerm: 0,
+      requestId,
+    });
+    expect(next).toMatchObject({ term: 3, chatId: 'third' });
+    expect(store.seat('work-cos').currentTerm?.term).toBe(3);
+    // An exact retry replays; the archived Term 2 was not replaced by this term.
+    expect(store.termRequest('work-cos', requestId, 'third')).toMatchObject({
+      term: { term: 3 },
+      previous: null,
+    });
+    expect(term('work-cos', 'fourth', 3).term).toBe(4);
+    expect(store.terms('work-cos').map((entry) => entry.term)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('clears the snapshot item on request and keeps it otherwise', () => {
+    store.updateSeat('mitzo', { telosItemId: '9023449ff7a06d01' });
+    store.updateSeat('mitzo', { title: 'Mitzo' });
+    expect(store.seat('mitzo').telosItemId).toBe('9023449ff7a06d01');
+    store.updateSeat('mitzo', { telosItemId: null });
+    expect(store.seat('mitzo').telosItemId).toBeNull();
   });
 
   it('refuses to delete a seat with terms or any other history, and deletes an unused one', () => {

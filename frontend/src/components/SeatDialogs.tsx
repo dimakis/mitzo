@@ -113,11 +113,16 @@ function useTermBinding(summary: SeatSummary) {
   return { bind, busy, error, done };
 }
 
+/** The last term ever held: a restored archived seat continues its numbering. */
+function lastTerm(summary: SeatSummary) {
+  return Math.max(0, ...(summary.formerTerms ?? []).map((entry) => entry.term));
+}
+
 function termEffect(summary: SeatSummary, chat: string) {
   const current = summary.seat.currentTerm;
   return current
     ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. The check-in timer stays on the old chat until rotation moves it (slice 4).`
-    : `${chat} becomes Term 1. It can read and write all five ledgers.`;
+    : `${chat} becomes Term ${lastTerm(summary) + 1}. It can read and write all five ledgers.`;
 }
 
 function SnapshotItemForm({ detail }: { detail: SeatDetail }) {
@@ -344,6 +349,12 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dd>{detail.seat.scope || 'Not described'}</dd>
         </div>
         <div>
+          <dt>Seat id</dt>
+          <dd>
+            <code>{detail.seat.id}</code> · a chat asks to join with this id
+          </dd>
+        </div>
+        <div>
           <dt>Labels</dt>
           <dd>
             {personal
@@ -383,7 +394,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           </dd>
         </div>
       </dl>
-      {current && <SeatMeter percentage={usage} size="large" />}
+      {current && <SeatMeter percentage={usage} threshold={rotation.contextPercent} size="large" />}
       <dl className="seat-kv">
         <div>
           <dt>Rotation</dt>

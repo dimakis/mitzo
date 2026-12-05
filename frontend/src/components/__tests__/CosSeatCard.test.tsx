@@ -227,6 +227,8 @@ describe('CosSeatCard seat state', () => {
       screen.getByText('Add a seat to give a lasting role its own chat, ledgers and terms.'),
     ).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Add a seat' })).toBeTruthy();
+    // Archived seats stay restorable when no active seat is left.
+    expect(screen.getByRole('button', { name: 'Manage seats' })).toBeTruthy();
     cleanup();
     const vacant = {
       ...seatSummaryFixture,

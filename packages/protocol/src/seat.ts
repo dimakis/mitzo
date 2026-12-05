@@ -144,7 +144,7 @@ export const SeatUpdateInput = z.strictObject({
   readableLabels: z.array(SeatLabel).min(1).max(SEAT_LABELS.length).optional(),
   rotation: SeatRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
-  telosItemId: telosItemIdInput.optional(),
+  telosItemId: telosItemIdInput.nullable().optional(),
 });
 export type SeatUpdateInput = z.infer<typeof SeatUpdateInput>;
 /** `POST /api/seats/order`: every active seat id, in the new order. */
@@ -427,7 +427,7 @@ export const LedgerToolInput = z.strictObject({
   seatId: text(80)
     .optional()
     .describe(
-      'Omit when this chat belongs to exactly one seat. request_binding: required; seats are configured by the operator, and an unknown id is refused with the current seat list.',
+      'Omit when this chat belongs to exactly one seat. request_binding: required; seats are configured by the operator, and an unknown id is refused with the seats of your own class (the operator gives a new chat the id).',
     ),
   role: z
     .enum(['term', 'worker'])

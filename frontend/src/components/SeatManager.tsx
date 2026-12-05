@@ -410,7 +410,12 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
       readableLabels: labelsFor(draft),
       rotation: draft.rotation,
       symposiumProfileId: draft.symposiumProfileId || null,
-      ...(draft.telosItemId.trim() ? { telosItemId: draft.telosItemId.trim() } : {}),
+      // An emptied field clears the snapshot item (a later handover then asks for one).
+      ...(draft.telosItemId.trim()
+        ? { telosItemId: draft.telosItemId.trim() }
+        : seat?.telosItemId
+          ? { telosItemId: null }
+          : {}),
     };
     try {
       const saved = seat

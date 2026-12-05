@@ -20,7 +20,10 @@ A seat is: a title, a scope description, a class (`work` or `personal`), a label
 policy, a rotation policy (`auto` or `manual`, at 50–90% context, default
 `auto` at 75%), an optional Symposium profile, an optional Telos item for
 handover snapshots, and its order. Ids are immutable: derived from the title
-when created (`Health CoS` → `health-cos`, then `health-cos-2`).
+when created (`Health CoS` → `health-cos`, then `health-cos-2`). Route words
+(`chat`, `order`, `bindings`) become `chat-seat` etc. and are refused as explicit
+ids. An edit can clear the snapshot item (`telosItemId: null`). Term numbers
+continue across archive and restore (the next term is the last one plus one).
 
 Default seeds. On an empty store Mitzo seeds three seats once
 (`SeatStore.seedDefaultSeats`, `DEFAULT_SEAT_SEEDS` in `@mitzo/protocol`, marked
@@ -166,6 +169,12 @@ or `ledger_read_only` in Ask mode.
 
 `mcp__mitzo-connections__Ledger` (Claude SDK) / `Ledger` (Codex, local API).
 Catalog source "Chief of Staff seat"; behaviour `mixed` (`read` is a read).
+
+Seat ids are not listed in the tool description (seats are user-managed). An
+unknown `seatId` is refused with `seat_not_found` plus the active seats of the
+caller's own class (`id`, `title`, `seatClass`); a chat that has joined no seat
+gets only a `hint`, because titles are operator-written and may carry work
+detail. The operator gives a new chat the id shown in Seat info.
 
 ```jsonc
 // read: current rows and revisions of every ledger, plus Needs you

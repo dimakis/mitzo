@@ -107,6 +107,8 @@ interface WriteRow {
 }
 
 const seatId = SEAT_ID_PATTERN;
+/** Words `/api/seats/<word>` routes use; a seat id can't shadow them. */
+export const RESERVED_SEAT_IDS = new Set(['chat', 'order', 'bindings']);
 /** Tables whose rows make a seat's history; a seat with any of them can't be deleted. */
 const HISTORY_TABLES = [
   ['seat_terms', 'terms'],
@@ -126,7 +128,8 @@ export function seatIdFromTitle(title: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 60)
     .replace(/-+$/, '');
-  return slug || 'seat';
+  if (!slug) return 'seat';
+  return RESERVED_SEAT_IDS.has(slug) ? `${slug}-seat` : slug;
 }
 const HISTORY_LIMIT = 50;
 /** Author of a change made by the signed-in operator in the Mitzo UI. */
@@ -620,6 +623,8 @@ export class SeatStore {
       throw new SeatError('seat_invalid', 'A seat needs a title of up to 200 characters');
     if (input.id !== undefined && !seatId.test(input.id))
       throw new SeatError('seat_invalid', 'Seat id must be lowercase letters, digits or -');
+    if (input.id !== undefined && RESERVED_SEAT_IDS.has(input.id))
+      throw new SeatError('seat_invalid', `“${input.id}” is reserved; choose another seat id`);
     return this.db
       .transaction(() => {
         let id = input.id;
@@ -741,7 +746,7 @@ export class SeatStore {
             input.symposiumProfileId === undefined
               ? seat.symposiumProfileId
               : input.symposiumProfileId,
-            input.telosItemId ?? seat.telosItemId ?? '',
+            input.telosItemId === undefined ? (seat.telosItemId ?? '') : (input.telosItemId ?? ''),
             id,
           );
         return this.seat(id);
@@ -936,9 +941,11 @@ export class SeatStore {
         'requestId was already used to start a different term',
         { seat: seatId, requestId },
       );
+    // The replaced term ended in the same transaction. A term that ended
+    // earlier (at archive, before a restore) was not replaced by this one.
     const previous = this.db
-      .prepare('SELECT * FROM seat_terms WHERE seat_id=? AND term=?')
-      .get(seatId, row.term - 1) as TermRow | undefined;
+      .prepare('SELECT * FROM seat_terms WHERE seat_id=? AND term=? AND ended_at=?')
+      .get(seatId, row.term - 1, row.started_at) as TermRow | undefined;
     return { term: term(row), previous: previous ? term(previous) : null };
   }
 
@@ -994,18 +1001,19 @@ export class SeatStore {
               seat.id,
               current,
             );
+        // Number from the last term ever held, not the current one: a restored
+        // archived seat has no current term but keeps its earlier terms.
+        const next =
+          (
+            this.db
+              .prepare('SELECT COALESCE(MAX(term), 0) AS last FROM seat_terms WHERE seat_id=?')
+              .get(seat.id) as { last: number }
+          ).last + 1;
         this.db
           .prepare(
             'INSERT INTO seat_terms (seat_id, term, chat_id, started_at, reason, request_id) VALUES (?,?,?,?,?,?)',
           )
-          .run(
-            seat.id,
-            current + 1,
-            input.chatId,
-            at,
-            input.reason.trim().slice(0, 500),
-            input.requestId,
-          );
+          .run(seat.id, next, input.chatId, at, input.reason.trim().slice(0, 500), input.requestId);
         this.recordJoin(seat.id, input.chatId, at);
         return this.seat(seat.id).currentTerm!;
       })

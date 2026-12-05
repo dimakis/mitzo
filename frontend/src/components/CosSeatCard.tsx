@@ -152,7 +152,9 @@ export function CosSeatCard({
         </button>
       </div>
       <p className="cos-seat-meta">{seatMeta(summary, termChat, checkIn)}</p>
-      {summary.seat.currentTerm && <SeatMeter percentage={usage} />}
+      {summary.seat.currentTerm && (
+        <SeatMeter percentage={usage} threshold={summary.seat.rotation.contextPercent} />
+      )}
       <div className="cos-seat-counts" role="group" aria-label={`${summary.seat.title} ledgers`}>
         <Count
           value={summary.counts.needsYou}
@@ -243,6 +245,10 @@ function SeatsStatus({
         <div className="cos-seat-actions">
           <button type="button" className="cos-seat-primary" onClick={() => openSeatEditor(null)}>
             Add a seat
+          </button>
+          {/* Archived seats are restored from here when no active seat is left. */}
+          <button type="button" className="home-secondary" onClick={openSeatManager}>
+            Manage seats
           </button>
         </div>
       )}

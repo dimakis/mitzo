@@ -322,8 +322,41 @@ it('works with any number of seats: lists them on an unknown id and follows the 
   });
   expect(unknown.isError).toBe(true);
   expect(unknown.body.code).toBe('seat_not_found');
-  expect(unknown.body.seats).toHaveLength(9);
-  expect(unknown.body.seats[8]).toEqual({ id: 'seat-7', title: 'Seat 7', seatClass: 'personal' });
+  // A chat in no seat learns no seat titles; the operator gives it the id.
+  expect(unknown.body.seats).toBeUndefined();
+  expect(unknown.body.hint).toMatch(/Seat info/);
+  // A work chat sees only work seats, never personal seat titles; and the reverse.
+  const fromWork = await ledger('term-1', {
+    action: 'request_binding',
+    seatId: 'work-cos',
+    role: 'worker',
+    reason: 'old id',
+    requestId: '55555555-5555-4555-8555-555555555555',
+  });
+  expect(fromWork.body.seats.map((seat: { id: string }) => seat.id)).toEqual([
+    'cos',
+    'seat-0',
+    'seat-2',
+    'seat-4',
+    'seat-6',
+  ]);
+  seats.startTerm({
+    seatId: 'seat-1',
+    chatId: 'stranger',
+    reason: 'personal term',
+    expectedTerm: 0,
+    requestId: crypto.randomUUID(),
+  });
+  const fromPersonal = await ledger('stranger', {
+    action: 'read',
+    seatId: 'work-cos',
+  });
+  expect(fromPersonal.body.seats).toEqual([
+    { id: 'seat-1', title: 'Seat 1', seatClass: 'personal' },
+    { id: 'seat-3', title: 'Seat 3', seatClass: 'personal' },
+    { id: 'seat-5', title: 'Seat 5', seatClass: 'personal' },
+    { id: 'seat-7', title: 'Seat 7', seatClass: 'personal' },
+  ]);
   // Rows written before the operator narrows the policy stay out of reads.
   await ledger('term-1', {
     action: 'append',

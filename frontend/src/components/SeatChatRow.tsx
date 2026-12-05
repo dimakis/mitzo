@@ -107,7 +107,8 @@ export function BindingRequestBanner({
 
 /**
  * Seat chrome under the chat header (mockup v002): for the term chat, Ledgers
- * with its needs-you count, Term N with a context meter (tick at 75%) and the
+ * with its needs-you count, Term N with a context meter (tick at the seat's
+ * rotation threshold) and the
  * next check-in. Former terms and workers get one chip; pending binding
  * requests for this chat show an approval banner. Other chats render nothing.
  */
@@ -167,6 +168,7 @@ function SeatChatRowBody({
         if (entry.role === 'term' && summary?.seat.currentTerm?.chatId === chatId) {
           const term = summary.seat.currentTerm.term;
           const needs = summary.counts.needsYou;
+          const threshold = summary.seat.rotation?.contextPercent ?? SEAT_ROTATION_PERCENT;
           return (
             <div
               key={entry.seat}
@@ -186,12 +188,12 @@ function SeatChatRowBody({
               <button
                 type="button"
                 className="seat-chip"
-                data-warn={usage !== null && usage >= SEAT_ROTATION_PERCENT - 10 ? '' : undefined}
-                aria-label={`${title} seat info: term ${term}, ${usage === null ? 'context not reported' : `${usage}% context`}, new term at ${SEAT_ROTATION_PERCENT}%`}
+                data-warn={usage !== null && usage >= threshold - 10 ? '' : undefined}
+                aria-label={`${title} seat info: term ${term}, ${usage === null ? 'context not reported' : `${usage}% context`}, new term at ${threshold}%`}
                 onClick={() => openSeatInfo(entry.seat)}
               >
                 Term {term}
-                <SeatMeter percentage={usage} />
+                <SeatMeter percentage={usage} threshold={threshold} />
                 {usage === null ? '–' : `${usage}%`}
               </button>
               <button

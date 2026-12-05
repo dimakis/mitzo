@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { SeatDetail, SeatSummary } from '@mitzo/protocol';
 import { SeatEditorDialog, SeatManagerDialog } from '../SeatManager';
+import { SeatMeter } from '../SeatMeter';
 import {
   personalSeatFixture,
   seatSummaryFixture,
@@ -234,5 +235,38 @@ describe('Seat editor', () => {
       'The seat changed while you were editing. Reopen it and try again.',
     );
     expect(dialogs.openSeatInfo).not.toHaveBeenCalled();
+  });
+
+  it('clears the snapshot item when its field is emptied', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', { ...seatSummaryFixture.seat, telosItemId: null });
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    fireEvent.change(screen.getByLabelText(/Telos item for handover snapshots/), {
+      target: { value: '' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({ telosItemId: null });
+    expect(dialogs.openSeatInfo).toHaveBeenCalledWith('mitzo');
+  });
+});
+
+describe('Seat meter', () => {
+  it('ticks and warns at the seat’s own rotation threshold', () => {
+    const { container } = render(<SeatMeter percentage={52} threshold={60} />);
+    const meter = container.querySelector('.seat-meter') as HTMLElement;
+    expect(meter.hasAttribute('data-warn')).toBe(true);
+    expect(
+      (meter.querySelector('b') as HTMLElement).style.getPropertyValue('--seat-meter-tick'),
+    ).toBe('60%');
+    cleanup();
+    const standard = render(<SeatMeter percentage={52} />).container.querySelector('.seat-meter');
+    expect(standard?.hasAttribute('data-warn')).toBe(false);
   });
 });
