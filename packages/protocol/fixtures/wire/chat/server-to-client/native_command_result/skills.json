@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "native_command_result",
+  "source": "synthetic",
+  "description": "Result of a native slash command.",
+  "message": {
+    "type": "native_command_result",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "command": "skills",
+    "content": "No skills configured."
+  }
+}

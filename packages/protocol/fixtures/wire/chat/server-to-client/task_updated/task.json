@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "task_updated",
+  "source": "synthetic",
+  "description": "One task changed.",
+  "message": {
+    "type": "task_updated",
+    "task": {
+      "id": "task-fixture-1",
+      "title": "Fixture task",
+      "status": "pending",
+      "children": []
+    }
+  }
+}

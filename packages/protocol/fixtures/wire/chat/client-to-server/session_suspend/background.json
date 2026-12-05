@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "session_suspend",
+  "source": "synthetic",
+  "description": "App moved to background; suspend tracked sessions.",
+  "message": {
+    "type": "session_suspend",
+    "sessions": [
+      {
+        "sessionId": "00000000-0000-4000-8000-00000000a001",
+        "lastSeq": 15
+      }
+    ]
+  }
+}
