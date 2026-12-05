@@ -221,6 +221,33 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
   expect(String(thread.developerInstructions)).not.toContain('gho_fixtureHostLogin');
   expect(thread.developerInstructions).toContain('gh api user --jq .login');
   expect(thread.developerInstructions).not.toContain('credential store is readable');
+  // Native gh needs only network: the login arrives as GH_TOKEN. A request to
+  // read the gh config store is a credential-store grant and is refused by the
+  // fence without ever reaching the user.
+  {
+    const before = approvals().length;
+    const refused = await callbacks!.onRequest(
+      'item/commandExecution/requestApproval',
+      {
+        threadId: 'real-host-thread',
+        turnId: 'real-host-turn',
+        itemId: 'native-gh-config-store',
+        startedAtMs: Date.now(),
+        kind: 'command',
+        environmentId: 'local',
+        command: 'gh pr checks 358 --repo owner/repo',
+        additionalPermissions: {
+          network: { enabled: true },
+          fileSystem: { read: [join(homedir(), '.config', 'gh')], write: null },
+        },
+        availableDecisions: ['accept', 'decline'],
+      },
+      new AbortController().signal,
+      { requestId: 'native-gh-config-store', registerResponseFence: () => {} },
+    );
+    expect(refused).toEqual({ decision: 'decline' });
+    expect(approvals().length).toBe(before);
+  }
   const project = join(f.root, 'new projects', 'example');
   for (const operation of [
     {
@@ -228,7 +255,7 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
       command: 'gh pr checks 358 --repo owner/repo',
       additionalPermissions: {
         network: { enabled: true },
-        fileSystem: { read: [join(homedir(), '.config', 'gh')], write: null },
+        fileSystem: null,
       },
     },
     {
