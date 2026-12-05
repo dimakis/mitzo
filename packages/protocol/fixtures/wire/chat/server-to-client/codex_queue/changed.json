@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "codex_queue",
+  "source": "synthetic",
+  "description": "Codex queue changed for the session.",
+  "message": {
+    "type": "codex_queue",
+    "sessionId": "00000000-0000-4000-8000-00000000a001"
+  }
+}

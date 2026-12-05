@@ -650,7 +650,9 @@ export const CollaborationProgressSchema = z.strictObject({
       z.strictObject({
         deliveryId: z.uuid(),
         sessionId: id,
-        code: z.enum(['capacity_refused', 'reply_unavailable']),
+        /** reply_projection_failed: a finished reply was refused repeatedly and
+         * is no longer retried by this host process. */
+        code: z.enum(['capacity_refused', 'reply_unavailable', 'reply_projection_failed']),
       }),
     )
     .max(16),

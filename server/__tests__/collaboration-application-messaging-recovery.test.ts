@@ -12,7 +12,8 @@ import {
 } from '../collaboration-ordinary-replies.js';
 import { OrdinaryCollaborationReview } from '../collaboration-review-owner.js';
 import { createCollaborationContextSource } from '../collaboration-context-source.js';
-import type { CollaborationSnapshotSelection } from '@mitzo/protocol';
+import { CollaborationContractError, type CollaborationSnapshotSelection } from '@mitzo/protocol';
+import { ReplyProjectionRetry } from '../collaboration-reply-projection-retry.js';
 import { registerSymposiumSourceOutput } from './fixtures/symposium-source-output.js';
 
 vi.mock('../auth.js', () => ({
@@ -65,7 +66,7 @@ function port(
 }
 
 beforeEach(() => {
-  diagnostics.warn.mockClear();
+  for (const level of Object.values(diagnostics)) level.mockClear();
   store = new EventStore(':memory:');
   group = randomUUID();
   prompts = [];
@@ -1182,11 +1183,14 @@ it.each([
   );
 });
 
-it('refuses an empty finalized answer without poisoning subsequent reads', () => {
+it('skips an empty finalized answer as absent without poisoning subsequent reads', () => {
   retainedPrompt();
   finalizedAnswer('');
   expect(() => owner.reconcile(auth, group)).not.toThrow();
   expect(store.collaborationConversation.view(group).messages).toHaveLength(1);
+  // No visible text is absence, not a refusal that could end in a false alert.
+  expect(diagnostics.warn).not.toHaveBeenCalled();
+  expect(owner.progress(auth, group).refusals).toEqual([]);
   finalizedAnswer('Later eligible answer');
   owner.reconcile(auth, group);
   expect(store.collaborationConversation.view(group).messages.at(-1)?.text).toBe(
@@ -1351,3 +1355,150 @@ it.each(['hide', 'unlink'] as const)(
     expect(store.collaborationConversation.view(group).messages).toHaveLength(1);
   },
 );
+
+/** A Claude-style ordinary turn maps every parent assistant message to its
+ * command, including messages that carry only thinking/tool blocks. */
+function toolOnlyMessage(commandId = 'initial-two') {
+  const messageId = randomUUID();
+  const source = { commandId, messageId, providerThreadId: 'thread', providerTurnId: 'turn' };
+  recordOrdinaryReplySource(
+    store,
+    'two',
+    source,
+    captureOrdinaryReplyExecution(store, 'two', source),
+  );
+  store.append('two', 'message_start', { messageId });
+  store.append('two', 'block_start', { messageId, blockId: 'think', blockType: 'thinking' });
+  store.append('two', 'block_end', { messageId, blockId: 'think' });
+  store.append('two', 'block_start', { messageId, blockId: 'tool', blockType: 'tool_use' });
+  store.append('two', 'block_end', { messageId, blockId: 'tool' });
+  store.append('two', 'message_end', { messageId });
+  return messageId;
+}
+
+it('skips tool-only messages of a finalized turn without a refusal on every read', () => {
+  retainedPrompt();
+  for (let i = 0; i < 8; i++) toolOnlyMessage();
+  finalizedAnswer('Final answer after tools');
+  for (let read = 0; read < 25; read++) owner.reconcile(auth, group);
+  const messages = store.collaborationConversation.view(group).messages;
+  expect(messages.map((m) => m.text)).toEqual(['Reply', 'Final answer after tools']);
+  expect(diagnostics.warn).not.toHaveBeenCalledWith(
+    'Could not project finalized collaboration reply',
+    expect.anything(),
+  );
+});
+
+function withClock(options: { maxAttempts?: number; baseDelayMs?: number } = {}) {
+  const clock = { now: 1_000_000 };
+  owner.close();
+  owner = new ApplicationCollaborationMessaging(
+    store,
+    port(async (prompt) => {
+      prompts.push(prompt);
+    }),
+    undefined,
+    new ReplyProjectionRetry({ ...options, maxDelayMs: 60_000, now: () => clock.now }),
+  );
+  return clock;
+}
+const projectionLogs = () =>
+  [...diagnostics.warn.mock.calls, ...diagnostics.error.mock.calls].filter(([message]) =>
+    /collaboration reply/i.test(String(message)),
+  );
+
+it('converges once a concurrently changing source settles, projecting the reply exactly once', () => {
+  const clock = withClock({ baseDelayMs: 1_000 });
+  retainedPrompt();
+  toolOnlyMessage();
+  const answer = finalizedAnswer('Settled answer');
+  const read = store.readOrdinaryFinalizedReply.bind(store);
+  let changes = 2;
+  // The source moves between the read and the projection twice, then settles.
+  vi.spyOn(store, 'readOrdinaryFinalizedReply').mockImplementation((sessionId, messageId) => {
+    if (messageId === answer.messageId && changes-- > 0)
+      throw new CollaborationContractError('snapshot_changed');
+    return read(sessionId, messageId);
+  });
+  for (let tick = 0; tick < 20; tick++) {
+    owner.reconcile(auth, group);
+    // More tool-only work keeps arriving while the reply is reconciled.
+    if (tick < 5) toolOnlyMessage();
+    clock.now += 1_500;
+  }
+  const texts = store.collaborationConversation.view(group).messages.map((m) => m.text);
+  expect(texts).toEqual(['Reply', 'Settled answer']);
+  // One named warning for the first refusal; the retry and success are quiet.
+  expect(projectionLogs()).toEqual([
+    [
+      'Could not project finalized collaboration reply',
+      expect.objectContaining({ code: 'snapshot_changed', attempt: 1, retryInMs: 1_000 }),
+    ],
+  ]);
+});
+
+/** Over the shared message limit: a finished reply that can never be projected. */
+const oversized = 'x'.repeat(100_001);
+
+it('bounds retries of a permanently refused source and surfaces a named failure', () => {
+  const clock = withClock({ maxAttempts: 3, baseDelayMs: 1_000 });
+  const { delivery } = retainedPrompt();
+  const refused = finalizedAnswer(oversized);
+  // Every attempt (each refusal) reports exactly once, at warn, debug or error.
+  const attempts = () =>
+    [
+      ...diagnostics.warn.mock.calls,
+      ...diagnostics.debug.mock.calls,
+      ...diagnostics.error.mock.calls,
+    ].filter(([, fields]) => fields?.messageId === refused.messageId).length;
+  // Polling without elapsed time never re-evaluates the refused source.
+  for (let i = 0; i < 50; i++) owner.reconcile(auth, group);
+  expect(attempts()).toBe(1);
+  for (let i = 0; i < 200; i++) {
+    clock.now += 1_500;
+    owner.reconcile(auth, group);
+  }
+  expect(attempts()).toBe(3);
+  expect(diagnostics.error).toHaveBeenCalledTimes(1);
+  expect(diagnostics.error).toHaveBeenCalledWith(
+    'Collaboration reply projection abandoned',
+    expect.objectContaining({
+      code: 'collaboration_reply_projection_abandoned',
+      cause: 'capacity_refused',
+      attempt: 3,
+      collaborationId: group,
+      deliveryId: delivery.deliveryId,
+      messageId: refused.messageId,
+    }),
+  );
+  expect(owner.progress(auth, group).refusals).toEqual([
+    { deliveryId: delivery.deliveryId, sessionId: 'two', code: 'reply_projection_failed' },
+  ]);
+  // A later eligible answer of the same turn still projects.
+  finalizedAnswer('Later eligible answer');
+  owner.reconcile(auth, group);
+  expect(store.collaborationConversation.view(group).messages.at(-1)?.text).toBe(
+    'Later eligible answer',
+  );
+  // An unavailable participant's abandoned source is not alerted, like its live text.
+  store.hideSession('two');
+  expect(owner.progress(auth, group).refusals).toEqual([]);
+});
+
+it('keeps projection log volume bounded under production-like polling', () => {
+  const clock = withClock();
+  retainedPrompt();
+  // The production Symposium: 71 mapped sources over several turns, one refused.
+  for (let i = 0; i < 70; i++) toolOnlyMessage();
+  finalizedAnswer(oversized);
+  finalizedAnswer('Answer');
+  // One client polling every 1.5 seconds for ten minutes.
+  for (let poll = 0; poll < 400; poll++) {
+    owner.reconcile(auth, group);
+    clock.now += 1_500;
+  }
+  // Previously 71 warnings per read (28,400 here). Now: the first refusal and
+  // one abandonment, each with the original cause.
+  expect(projectionLogs()).toHaveLength(2);
+  expect(diagnostics.debug.mock.calls.length).toBeLessThan(10);
+});

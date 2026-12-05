@@ -90,6 +90,7 @@ import {
 } from './repository-workspace-runtime.js';
 import {
   inventoryWorkspaceLifecycle,
+  summarizeWorkspaceLifecycleInventory,
   type WorkspaceLifecycleClaim,
 } from './workspace-lifecycle.js';
 import { setDiskStatusProviders, startDiskUsageMonitor } from './disk-guard.js';
@@ -1646,7 +1647,7 @@ checkPort(PORT).then(async (inUse) => {
           claims,
         });
         if (truncated) result.truncated = true;
-        log.info('workspace lifecycle inventory', { ...result });
+        log.info('workspace lifecycle inventory', summarizeWorkspaceLifecycleInventory(result));
       },
       onError: (label, phase, err) => {
         log.warn(`${phase} worktree cleanup failed for ${label}`, {

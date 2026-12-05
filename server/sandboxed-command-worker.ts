@@ -2,6 +2,7 @@ import { privateRepositoryCheckoutCommand } from './private-repository-checkout.
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { Writable } from 'node:stream';
+import { Socket } from 'node:net';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
@@ -45,6 +46,39 @@ export interface SandboxWorkerPayload {
  * here so the worker's compiled module closure gains no controller-side import;
  * host-github-credential.ts mirrors it and a test pins the two together. */
 export const HOST_GITHUB_TOKEN_TRANSFER = 'MITZO_SDK_HOST_GITHUB_TOKEN_TRANSFER';
+
+/** The SDK launch passes its payload, which holds the target environment, on
+ * this inherited descriptor instead of a file path. credential-sdk-boundary.ts
+ * mirrors it and a test pins the two together. */
+export const SDK_LAUNCH_PAYLOAD_DESCRIPTOR = '--launch-payload-fd=3';
+const LAUNCH_PAYLOAD_LIMIT = 8 * 1024 * 1024;
+
+/** Read the launch payload to its end, then close the descriptor so it never
+ * reaches the sandboxed command. */
+export function readLaunchPayload(fd = 3): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const transfer = new Socket({ fd, readable: true, writable: false });
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    transfer.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > LAUNCH_PAYLOAD_LIMIT) {
+        transfer.destroy();
+        reject(Error('SDK launch payload exceeds its limit'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    transfer.once('error', (cause) => {
+      transfer.destroy();
+      reject(cause);
+    });
+    transfer.once('end', () => {
+      transfer.destroy();
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+  });
+}
 
 /** Remove the host GitHub transfer from the worker's own environment before
  * anything else runs, so neither the bootstrap shell nor SRT ever sees it. */
@@ -411,7 +445,12 @@ export async function runSandboxedWorker(
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const hostGithubToken = takeHostGithubTransfer();
   try {
-    const payload = JSON.parse(readFileSync(process.argv[2], 'utf8')) as SandboxWorkerPayload;
+    const source = process.argv[2];
+    const payload = JSON.parse(
+      source === SDK_LAUNCH_PAYLOAD_DESCRIPTOR
+        ? await readLaunchPayload()
+        : readFileSync(source, 'utf8'),
+    ) as SandboxWorkerPayload;
     admitHostGithubToken(payload, hostGithubToken);
     process.exitCode = await runSandboxedWorker(payload);
   } catch (error) {

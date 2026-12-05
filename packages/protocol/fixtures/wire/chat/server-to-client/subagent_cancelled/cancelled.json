@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "subagent_cancelled",
+  "source": "synthetic",
+  "description": "Subagent cancelled.",
+  "message": {
+    "type": "subagent_cancelled",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 35,
+    "parentBlockId": "block-fixture-2",
+    "messageId": "msg-fixture-1"
+  }
+}

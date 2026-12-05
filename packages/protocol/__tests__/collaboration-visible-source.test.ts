@@ -95,6 +95,25 @@ it.each([
     ).run();
   expect(() => readCollaborationFinalizedReply(db, 'one', 'answer')).toThrow('snapshot_changed');
 });
+it('reports no visible reply for a finalized thinking/tool-only message, not a changed source', () => {
+  event(1, 'message_start', { messageId: 'tools' });
+  event(2, 'block_start', { messageId: 'tools', blockId: 'reasoning', blockType: 'thinking' });
+  event(3, 'block_delta', { messageId: 'tools', blockId: 'reasoning', delta: 'PRIVATE' });
+  event(4, 'block_end', { messageId: 'tools', blockId: 'reasoning' });
+  event(5, 'block_start', { messageId: 'tools', blockId: 'call', blockType: 'tool_use' });
+  event(6, 'block_end', { messageId: 'tools', blockId: 'call' });
+  event(7, 'message_end', { messageId: 'tools' });
+  expect(readCollaborationFinalizedReply(db, 'one', 'tools')).toBeUndefined();
+  // Seat-attributed visible text still reaches the provenance guard.
+  event(8, 'message_start', { messageId: 'seat' });
+  event(9, 'block_start', { messageId: 'seat', blockId: 'visible', blockType: 'text' });
+  event(10, 'block_end', { messageId: 'seat', blockId: 'visible' });
+  event(11, 'message_end', { messageId: 'seat' });
+  db.prepare(
+    "UPDATE events SET seat_id='private-seat',symposium_provenance='{}' WHERE seq=9",
+  ).run();
+  expect(() => readCollaborationFinalizedReply(db, 'one', 'seat')).toThrow('snapshot_changed');
+});
 it('witnesses all visible messages independently of bounded page calls and ignores later appends', () => {
   for (let n = 1; n <= 60; n++) user(n * 2, `m${n}`, `Text ${n}`);
   const source = openCollaborationVisibleSource(db, 'one', { sequence: 120, messageId: 'm60' });
