@@ -71,7 +71,9 @@ describe('seat charters', () => {
   it('carries the Mitzo seat merge rules', () => {
     const mitzo = DEFAULT_SEAT_CHARTERS.mitzo;
     for (const rule of [
-      'Centaur LGTM on the exact head',
+      'ALL CI checks pass AND Centaur says "LGTM — no issues found" on the exact head',
+      'non-blocking follow-ups included',
+      '0 unresolved review threads',
       'Never admin-merge, force-push or deploy',
       'centaur:rereview',
       'StartSession proposals',
