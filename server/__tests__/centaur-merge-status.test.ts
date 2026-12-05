@@ -224,7 +224,10 @@ it('still reconciles the targeted PR when listing open PRs fails, then fails vis
   failingList = true;
   await expect(
     execute([review], head, head, '', { pull_request: { number: 705 } }),
-  ).rejects.toThrow(/open PR list.*Server Error/);
+  ).rejects.toThrow(
+    // No PR failed: the diagnostic must not count the list failure as one.
+    'Centaur status reconciliation failed: open PR list failed (Server Error); 0 PR(s) failed',
+  );
   expect([...new Set(reconciled)]).toEqual([705]);
   expect(attemptedWrites).toBe(1);
 });

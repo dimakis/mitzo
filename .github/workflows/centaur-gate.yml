@@ -71,13 +71,15 @@ jobs:
             // must not stop every later PR; the run still fails and names it.
             const failures = [];
             const numbers = target > 0 ? [target] : [];
-            // A failed list must not cost the targeted wake its own status.
+            // A failed list must not cost the targeted wake its own status. It is
+            // reported separately: it is not a failed PR.
+            let listError = null;
             try {
               const candidates = await github.paginate(github.rest.pulls.list,
                 {...repo, state: 'open', per_page: 100});
               numbers.push(...candidates.map(pr => pr.number));
             } catch (error) {
-              failures.push(`open PR list: ${error?.message ?? error}`);
+              listError = error?.message ?? String(error);
             }
             for (const number of new Set(numbers)) {
             try { await (async () => {
@@ -152,7 +154,11 @@ jobs:
               failures.push(`#${number}: ${error?.message ?? error}`);
             }
             }
+            const failed = failures.length ? `: ${failures.join('; ')}` : '';
+            if (listError !== null) {
+              throw new Error('Centaur status reconciliation failed: open PR list failed ' +
+                `(${listError}); ${failures.length} PR(s) failed${failed}`);
+            }
             if (failures.length) {
-              throw new Error(`Centaur status reconciliation failed for ${failures.length} PR(s): ` +
-                failures.join('; '));
+              throw new Error(`Centaur status reconciliation failed for ${failures.length} PR(s)${failed}`);
             }
