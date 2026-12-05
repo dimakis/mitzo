@@ -1,0 +1,19 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "reconnect",
+  "source": "synthetic",
+  "description": "Resume a tracked session from its last applied seq.",
+  "message": {
+    "type": "reconnect",
+    "supportsAppliedCursor": true,
+    "sessions": [
+      {
+        "sessionId": "00000000-0000-4000-8000-00000000a001",
+        "subscriptionId": "sub-1",
+        "lastSeq": 12
+      }
+    ]
+  }
+}

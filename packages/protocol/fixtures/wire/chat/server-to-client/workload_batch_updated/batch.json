@@ -1,0 +1,19 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "workload_batch_updated",
+  "source": "synthetic",
+  "description": "Workload batch updated.",
+  "message": {
+    "type": "workload_batch_updated",
+    "items": [
+      {
+        "id": "work-fixture-1",
+        "title": "Fixture item",
+        "status": "open"
+      }
+    ],
+    "created": 1
+  }
+}

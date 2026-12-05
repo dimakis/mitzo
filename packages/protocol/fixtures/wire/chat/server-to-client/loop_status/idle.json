@@ -1,0 +1,18 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "loop_status",
+  "source": "synthetic",
+  "description": "Task loop status.",
+  "message": {
+    "type": "loop_status",
+    "state": "idle",
+    "goalId": null,
+    "activeTaskId": null,
+    "progress": null,
+    "specMode": false,
+    "awaitingApproval": false,
+    "spawnEnabled": false
+  }
+}

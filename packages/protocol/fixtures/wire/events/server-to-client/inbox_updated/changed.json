@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "inbox_updated",
+  "source": "synthetic",
+  "description": "Inbox changed.",
+  "message": {
+    "event": "inbox_updated",
+    "data": {}
+  }
+}
