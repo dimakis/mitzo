@@ -177,6 +177,14 @@ export const PrMonitorSnapshotSchema = z.strictObject({
   verdict: z.enum(['merge', 'fix', 'human_decision']).nullable().optional(),
   /** False when GitHub reports a merge conflict with the base; null while unknown. */
   mergeable: z.boolean().nullable().optional(),
+  /** CI as the merge gate reads it: every current job passed, skipped or
+   * neutral (green); any failed or cancelled (red); running (pending); none. */
+  ciGate: z.enum(['none', 'pending', 'green', 'red']).optional(),
+  /** Top-level review threads opened on this head by anyone, excluding the
+   * inline comments of a Centaur review. REST exposes no thread resolution. */
+  threads: z.number().int().nonnegative().optional(),
+  /** When the pull request was opened. */
+  openedAt: timestamp.optional(),
 });
 export type PrMonitorSnapshot = z.infer<typeof PrMonitorSnapshotSchema>;
 export type PrMonitorEvent = PrMonitorFinding & {

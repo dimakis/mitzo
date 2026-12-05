@@ -52,6 +52,8 @@ type Options = {
     assertCurrent: () => void,
   ): Promise<GitHubReadResponse>;
   eligibleAuthors: PrMonitorAuthorPolicy;
+  /** Each published observation (seat merge-queue feed). */
+  published?: Parameters<typeof createPrMonitorObservationRuntime>[0]['published'];
   /** Latest wake receipt owned by the ordinary prompt queue; undefined when
    * that owner is unavailable, so clients report wake status as unavailable. */
   deliveryReceipt?(
@@ -182,6 +184,7 @@ export function createPrMonitorController(options: Options) {
   const runtime = createPrMonitorObservationRuntime({
     eventStore: options.eventStore,
     eligibleAuthors: options.eligibleAuthors,
+    published: options.published,
     consent: { ...options.auth, assertConversation, connection: scope },
     transport: (endpoint, signal, current, request) =>
       read(endpoint, signal, current, connectionFor(request.subscription).identity!),

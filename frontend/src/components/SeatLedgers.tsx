@@ -97,6 +97,106 @@ function Row({
   );
 }
 
+const CI_LABEL = { green: 'CI green', red: 'CI red', pending: 'CI running', unknown: 'CI unknown' };
+const CENTAUR_LABEL = {
+  merge: 'Centaur merge',
+  fix: 'Centaur fix',
+  human_decision: 'Centaur human decision',
+  pending: 'Centaur pending',
+  none: 'no Centaur verdict',
+};
+const MERGEABLE_LABEL = { yes: 'mergeable', no: 'conflict', unknown: 'mergeability unknown' };
+
+/**
+ * One PR: the facts the exact-head merge gate checks (head, CI, Centaur on the
+ * head, threads, mergeability), gate-ready yes/no, the owner chat and age. The
+ * row opens the PR; the owner link opens the chat that pushed it.
+ */
+function MergeQueueRow({
+  entry: { data, updatedBy },
+  live,
+  chat,
+  now,
+}: {
+  entry: SeatLedgerEntry<'merge_queue'>;
+  live?: PrMonitorStatus;
+  chat: (id: string) => string;
+  now: number;
+}) {
+  const fed = updatedBy === 'pr-watch';
+  const facts = [
+    CI_LABEL[data.ci],
+    CENTAUR_LABEL[data.centaurOnHead],
+    data.threads !== undefined
+      ? `${data.threads} thread${data.threads === 1 ? '' : 's'} on head`
+      : null,
+    data.mergeable ? MERGEABLE_LABEL[data.mergeable] : null,
+    data.openedAt !== undefined ? `opened ${formatAge(data.openedAt, now)}` : null,
+    data.deploy ?? null,
+    data.deployReadySha ? `ready ${data.deployReadySha.slice(0, 8)}` : null,
+  ].filter(Boolean);
+  // Only PR Watch evidence earns the 'gate ready' badge; a hand row shows its own gate.
+  const ready = data.gateReady === true;
+  const title = `${data.order !== undefined ? `${data.order}. ` : ''}#${data.pr.number}${data.title ? ` ${data.title}` : ''}`;
+  const body = (
+    <>
+      <span className="seat-ledger-row-text">
+        <span>{title}</span>
+        <small>
+          {data.head && <code>{data.head.slice(0, 8)}</code>} {facts.join(' · ')}
+          {live &&
+            (fed ? (
+              // The row already holds PR Watch's evidence; show how fresh it is.
+              <span className="seat-ledger-live"> · PR Watch {live.freshness.label}</span>
+            ) : (
+              // A row written by hand: live PR Watch status beside it.
+              <span className="seat-ledger-live">
+                {' '}
+                · PR Watch {live.headShort && <code>{live.headShort}</code>} {live.ci.label} ·{' '}
+                {live.review.label}
+                {live.merge.state === 'conflict' || live.merge.state === 'merged'
+                  ? ` · ${live.merge.label}`
+                  : ''}{' '}
+                · {live.freshness.label}
+              </span>
+            ))}
+        </small>
+      </span>
+      <State value={ready ? 'ready' : data.gate} label={ready ? 'gate ready' : data.gate} />
+      <span className="seat-ledger-row-go" aria-hidden="true">
+        <UiIcon name="forward" size={16} />
+      </span>
+    </>
+  );
+  return (
+    <li className="seat-ledger-row seat-merge-row" data-gate-ready={ready || undefined}>
+      {live ? (
+        <Link className="seat-ledger-row-main" to={prPagePath(live)}>
+          {body}
+        </Link>
+      ) : (
+        <a
+          className="seat-ledger-row-main"
+          href={`https://github.com/${data.pr.repo}/pull/${data.pr.number}`}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {body}
+        </a>
+      )}
+      {data.ownerChatId && (
+        <Link
+          className="seat-merge-owner"
+          to={`/chat/${encodeURIComponent(data.ownerChatId)}`}
+          aria-label={`Open owner chat: ${chat(data.ownerChatId)}`}
+        >
+          Owner: {chat(data.ownerChatId)}
+        </Link>
+      )}
+    </li>
+  );
+}
+
 function entries<L extends Exclude<SeatLedgerName, 'needs_you'>>(view: SeatLedgerRead, _ledger: L) {
   return (view as SeatLedgerView<L>).entries as SeatLedgerEntry<L>[];
 }
@@ -129,49 +229,53 @@ function LedgerRows({
     ));
   else if (ledger === 'merge_queue')
     rows = [...entries(view, 'merge_queue')]
-      .sort((a, b) => (a.data.order ?? 1e9) - (b.data.order ?? 1e9) || a.key.localeCompare(b.key))
-      .map(({ key, data }) => {
-        // Live PR Watch evidence for the same PR, beside the agent-written row.
-        const live = watched?.get(`${data.pr.repo}#${data.pr.number}`.toLowerCase());
-        return (
-          <Row
-            key={key}
-            title={`${data.order !== undefined ? `${data.order}. ` : ''}#${data.pr.number}${data.title ? ` ${data.title}` : ''}`}
-            meta={
-              <>
-                {data.head && <code>{data.head.slice(0, 8)}</code>} CI {data.ci} · Centaur{' '}
-                {data.centaurOnHead.replace(/_/g, ' ')}
-                {data.deploy ? ` · ${data.deploy}` : ''}
-                {data.deployReadySha ? ` · ready ${data.deployReadySha.slice(0, 8)}` : ''}
-                {live && (
-                  <span className="seat-ledger-live">
-                    {' '}
-                    · PR Watch {live.headShort && <code>{live.headShort}</code>} {live.ci.label} ·{' '}
-                    {live.review.label}
-                    {live.merge.state === 'conflict' || live.merge.state === 'merged'
-                      ? ` · ${live.merge.label}`
-                      : ''}{' '}
-                    · {live.freshness.label}
-                  </span>
-                )}
-              </>
-            }
-            end={<State value={data.gate} />}
-            to={live ? prPagePath(live) : undefined}
-          />
-        );
-      });
-  else if (ledger === 'workers')
-    rows = entries(view, 'workers').map(({ key, data, updatedAt }) => (
-      <Row
-        key={key}
-        title={chat(data.chatId)}
-        meta={`${data.role}${data.owns.length ? ` · owns ${data.owns.join(', ')}` : ''}${data.lastReport ? ` · ${data.lastReport}` : ''} · ${formatClock(updatedAt, now)}`}
-        end={<State value={data.state} />}
-        to={`/chat/${encodeURIComponent(data.chatId)}`}
-      />
-    ));
-  else if (ledger === 'decisions')
+      .sort(
+        (a, b) =>
+          (a.data.order ?? 1e9) - (b.data.order ?? 1e9) ||
+          Number(b.data.gateReady ?? false) - Number(a.data.gateReady ?? false) ||
+          a.key.localeCompare(b.key),
+      )
+      .map((entry) => (
+        <MergeQueueRow
+          key={entry.key}
+          entry={entry}
+          // Live PR Watch evidence for the same PR, beside the ledger row.
+          live={watched?.get(`${entry.data.pr.repo}#${entry.data.pr.number}`.toLowerCase())}
+          chat={chat}
+          now={now}
+        />
+      ));
+  else if (ledger === 'workers') {
+    const runtime = (view as SeatLedgerView<'workers'>).runtime ?? {};
+    rows = entries(view, 'workers').map(({ key, data, updatedAt }) => {
+      const live = runtime[data.chatId];
+      const prs = live?.prs ?? data.prs ?? [];
+      const telos = data.telosItemId ?? live?.telosItemId;
+      const lastActivity = Math.max(live?.lastActivityAt ?? 0, updatedAt);
+      return (
+        <Row
+          key={key}
+          title={live?.title ? recordTitle(live.title) : chat(data.chatId)}
+          meta={[
+            data.task ?? data.role,
+            telos ? `Telos ${telos}` : null,
+            prs.length ? prs.map((pr) => `#${pr.split('#')[1]}`).join(', ') : 'no PRs',
+            data.lastReport ? `reported: ${data.lastReport}` : null,
+            `active ${formatAge(lastActivity, now)}`,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+          end={
+            <State
+              value={live?.state ?? data.state}
+              label={live ? live.state : `${data.state} (reported)`}
+            />
+          }
+          to={`/chat/${encodeURIComponent(data.chatId)}`}
+        />
+      );
+    });
+  } else if (ledger === 'decisions')
     rows = [...entries(view, 'decisions')]
       .sort((a, b) => Date.parse(b.data.at) - Date.parse(a.data.at))
       .map(({ key, data }) => (
@@ -210,7 +314,7 @@ function provenance(
 ) {
   if (ledger === 'needs_you') {
     const needs = view as NeedsYouView;
-    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}`;
+    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}${needs.unavailable?.includes('merge_ready') ? ' · ready PRs couldn’t be checked' : ''}`;
   }
   const stored = view as SeatLedgerView;
   if (!stored.revision) return 'No writes yet. Agents append through the Ledger tool.';
