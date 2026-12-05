@@ -246,6 +246,54 @@ esac
     }
   });
 
+  it('podman-machine launchd job succeeds without restarting a running VM', () => {
+    const plist = readFileSync(resolve(ROOT, 'infra/com.mitzo.podman-machine.plist'), 'utf8');
+    const command = plist.match(/<string>-c<\/string>\s*<string>([^<]+)<\/string>/)?.[1];
+    expect(command).toBeDefined();
+    const state = mkdtempSync(resolve(tmpdir(), 'mitzo-podman-machine-job-'));
+    try {
+      const calls = resolve(state, 'calls');
+      writeFileSync(
+        resolve(state, 'podman'),
+        `#!/bin/sh
+printf '%s\n' "$*" >> "$CALLS"
+case "$1 $2" in
+  'machine inspect') [ -n "$MACHINE_STATE" ] || exit 125; echo "$MACHINE_STATE";;
+  'machine start') [ "$MACHINE_STATE" != running ] || { echo already running >&2; exit 125; };;
+esac
+`,
+        { mode: 0o755 },
+      );
+      const run = (machineState: string) => {
+        writeFileSync(calls, '');
+        const result = spawnSync('/bin/bash', ['-c', command!], {
+          env: {
+            ...process.env,
+            PATH: state + ':' + process.env.PATH,
+            CALLS: calls,
+            MACHINE_STATE: machineState,
+          },
+          encoding: 'utf8',
+        });
+        return { status: result.status, stderr: result.stderr, calls: readFileSync(calls, 'utf8') };
+      };
+
+      const running = run('running');
+      expect(running.status, running.stderr).toBe(0);
+      expect(running.calls).not.toMatch(/machine (init|start)/);
+
+      const stopped = run('stopped');
+      expect(stopped.status, stopped.stderr).toBe(0);
+      expect(stopped.calls).toContain('machine start');
+
+      const missing = run('');
+      expect(missing.status, missing.stderr).toBe(0);
+      expect(missing.calls).toMatch(/machine init[\s\S]*machine start/);
+    } finally {
+      rmSync(state, { recursive: true, force: true });
+    }
+  });
+
   it('gitignore covers all compose data volumes', () => {
     const gitignore = readFileSync(resolve(ROOT, '.gitignore'), 'utf-8');
     const compose = readFileSync(resolve(ROOT, 'docker-compose.yml'), 'utf-8');

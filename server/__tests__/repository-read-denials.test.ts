@@ -12,15 +12,22 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 it('retains only qualified private-file family denials without broadening read access', () => {
-  const input = ['/offline/.env.runtime-*', '/offline/.env.before-runtime-*'];
+  const input = [
+    '/offline/.env.runtime-*',
+    '/offline/.env.before-runtime-*',
+    '/offline/tmp/mitzo-sdk-sandbox-*',
+    '/offline/tmp/mitzo-sdk-scratch-*',
+  ];
   const result = freezeDenyOnlyReadPatterns(input);
   expect(result).toEqual(input);
   input.splice(0);
-  expect(result).toHaveLength(2);
+  expect(result).toHaveLength(4);
   expect(() => (result as string[]).splice(0)).toThrow();
   for (const invalid of [
     ['/'],
     ['/offline/*'],
+    ['/offline/mitzo-sdk-*'],
+    ['/offline/mitzo-sdk-sessions-*'],
     ['relative/.env.runtime-*'],
     ['/offline/../.env.runtime-*'],
   ])
