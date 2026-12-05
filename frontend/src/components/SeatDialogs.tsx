@@ -14,7 +14,7 @@ import {
   useSessionTimerList,
 } from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
-import { formatClock, shortId } from '../lib/cos-seat';
+import { formatClock, nextSeatTerm, shortId } from '../lib/cos-seat';
 import {
   closeSeatDialog,
   openSeatEditor,
@@ -113,16 +113,11 @@ function useTermBinding(summary: SeatSummary) {
   return { bind, busy, error, done };
 }
 
-/** The last term ever held: a restored archived seat continues its numbering. */
-function lastTerm(summary: SeatSummary) {
-  return Math.max(0, ...(summary.formerTerms ?? []).map((entry) => entry.term));
-}
-
 function termEffect(summary: SeatSummary, chat: string) {
   const current = summary.seat.currentTerm;
   return current
     ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. The check-in timer stays on the old chat until rotation moves it (slice 4).`
-    : `${chat} becomes Term ${lastTerm(summary) + 1}. It can read and write all five ledgers.`;
+    : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.`;
 }
 
 function SnapshotItemForm({ detail }: { detail: SeatDetail }) {
@@ -420,7 +415,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dd>
             {detail.seat.telosItemId
               ? `Saved to Telos item ${detail.seat.telosItemId} at each handover.`
-              : 'No Telos item yet. Term 1 needs none; a later handover does.'}
+              : 'No Telos item yet. A term that starts while none is current needs none; a handover does.'}
           </dd>
         </div>
       </dl>

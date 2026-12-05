@@ -121,6 +121,12 @@ export function chatSeatMembership(
   return { chatId, memberships, requests };
 }
 
+/** The next term number: one after the last term ever held (a restored seat continues). */
+export function nextSeatTerm(summary: SeatSummary): number {
+  const ended = (summary.formerTerms ?? []).map((entry) => entry.term);
+  return Math.max(0, summary.seat.currentTerm?.term ?? 0, ...ended) + 1;
+}
+
 export function cosSeatChatPath(summary: SeatSummary): string | null {
   const term = summary.seat.currentTerm;
   return term ? `/chat/${encodeURIComponent(term.chatId)}` : null;

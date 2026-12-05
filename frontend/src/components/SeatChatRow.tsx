@@ -5,7 +5,13 @@ import { UiIcon } from './UiIcon';
 import { SeatMeter } from './SeatMeter';
 import { nextCheckIn, seatMutation, useSessionTimerList } from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
-import { SEAT_ROTATION_PERCENT, chatSeatMembership, formatClock, shortId } from '../lib/cos-seat';
+import {
+  SEAT_ROTATION_PERCENT,
+  chatSeatMembership,
+  formatClock,
+  nextSeatTerm,
+  shortId,
+} from '../lib/cos-seat';
 import { openSeatInfo } from '../lib/seat-dialogs';
 import { readContextUsage } from '../lib/context-usage';
 import '../styles/cos-seat.css';
@@ -68,7 +74,7 @@ export function BindingRequestBanner({
         {request.role === 'term'
           ? current
             ? `Term ${current.term + 1} starts here. Term ${current.term} (chat ${shortId(current.chatId)}) becomes read-only history after its ledgers are snapshotted to Telos.`
-            : 'Term 1 starts here. Nothing else changes.'
+            : `Term ${seat ? nextSeatTerm(seat) : 1} starts here. Nothing else changes.`
           : 'It can then read the stored ledgers and append its own Workers report.'}
         {request.predecessors.length
           ? ` Records ${request.predecessors.map((entry) => entry.name).join(', ')} as manual pre-seat terms.`
