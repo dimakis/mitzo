@@ -99,6 +99,23 @@ export function evaluateDurationBudget(reports, exemptions, { root } = {}) {
 }
 
 const ms = (value) => `${Math.round(value)} ms`;
+const ANNOTATION_ROWS = 40;
+const command = (text) =>
+  text.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+
+/** One check annotation naming every failure, so it is readable without job logs. */
+export function formatDurationAnnotation(result) {
+  const rows = [
+    ...result.violations.map(
+      (test) => `${ms(test.duration)} over budget: ${test.file} › ${test.test}`,
+    ),
+    ...result.stale.map((entry) => `stale exemption: ${entry.file} › ${entry.test}`),
+  ];
+  if (!rows.length) return null;
+  const shown = rows.slice(0, ANNOTATION_ROWS);
+  if (rows.length > shown.length) shown.push(`… and ${rows.length - shown.length} more`);
+  return `::error title=Unit test duration budget::${command(shown.join('\n'))}`;
+}
 const cell = (text) => text.replaceAll('|', '\\|').replaceAll('\n', ' ');
 
 export function formatDurationSummary(result) {

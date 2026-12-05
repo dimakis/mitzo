@@ -6,6 +6,7 @@ import {
   BUDGET_MS,
   WATCH_MS,
   evaluateDurationBudget,
+  formatDurationAnnotation,
   formatDurationSummary,
   loadExemptions,
 } from '../ci-unit-duration-budget.mjs';
@@ -81,6 +82,20 @@ describe('unit test duration budget', () => {
     expect(summary).toContain('| 1 | 4000 ms | `server/x.test.ts` › slow | process |');
     expect(summary).toContain('| 2 | 2100 ms | `server/x.test.ts` › also slow | **over budget** |');
     expect(summary).toContain('Stale exemptions');
+    // Failures are readable as one check annotation without opening job logs.
+    expect(formatDurationAnnotation(result)).toBe(
+      '::error title=Unit test duration budget::2100 ms over budget: server/x.test.ts › also slow%0Astale exemption: server/x.test.ts › gone',
+    );
+  });
+
+  it('caps the failure annotation and stays silent when the budget holds', () => {
+    const many = Array.from({ length: 45 }, (_, i) => passed(`slow ${i}`, BUDGET_MS + 1));
+    const annotation = formatDurationAnnotation(evaluate([report({ 'a/x.test.ts': many })], none));
+    expect(annotation?.split('%0A')).toHaveLength(41);
+    expect(annotation).toMatch(/… and 5 more$/);
+    expect(
+      formatDurationAnnotation(evaluate([report({ 'a/x.test.ts': [passed('ok', 1)] })], none)),
+    ).toBeNull();
   });
 
   it('lists tests approaching the budget without failing them', () => {

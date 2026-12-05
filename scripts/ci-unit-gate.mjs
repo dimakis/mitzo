@@ -6,6 +6,7 @@ import { preparedConsumerCases } from './ci-prepared-consumers.mjs';
 import {
   DEFAULT_EXEMPTIONS,
   evaluateDurationBudget,
+  formatDurationAnnotation,
   formatDurationSummary,
   loadExemptions,
 } from './ci-unit-duration-budget.mjs';
@@ -75,13 +76,34 @@ try {
   const budgetSummary = formatDurationSummary(budget);
   console.log(budgetSummary);
   // TEMPORARY measurement dump for the initial exemption baseline; removed before review.
-  for (const report of reports)
-    for (const result of report.testResults)
-      for (const a of result.assertionResults)
-        if (a.status === 'passed' && a.duration >= 500)
-          console.log(`duration-measure\t${Math.round(a.duration)}\t${result.name}\t${a.fullName}`);
+  {
+    const rows = [];
+    for (const report of reports)
+      for (const result of report.testResults)
+        for (const a of result.assertionResults)
+          if (a.status === 'passed' && a.duration >= 500)
+            rows.push(
+              `${Math.round(a.duration)}\t${result.name.replace(/^.*?\/mitzo\/mitzo\//, '')}\t${a.fullName}`,
+            );
+    rows.sort((a, b) => parseInt(b) - parseInt(a));
+    const chunks = [[]];
+    for (const row of rows) {
+      const chunk = chunks.at(-1);
+      if (chunk.join('\n').length + row.length > 30000) chunks.push([row]);
+      else chunk.push(row);
+    }
+    chunks
+      .slice(0, 9)
+      .forEach((chunk, index) =>
+        console.log(
+          `::notice title=duration-measure ${index + 1}::${chunk.join('\n').replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A')}`,
+        ),
+      );
+  }
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, budgetSummary);
+  const annotation = formatDurationAnnotation(budget);
+  if (annotation) console.log(annotation);
   if (budget.violations.length || budget.stale.length)
     throw Error(
       `${budget.violations.length} unit tests exceeded the ${budget.budgetMs} ms duration budget and ${budget.stale.length} exemptions are stale; see "Unit test duration budget" in CLAUDE.md`,
