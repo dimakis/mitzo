@@ -1,5 +1,5 @@
 import type { RequestHandler } from 'express';
-import type { NotificationCenter } from './notification-center.js';
+import { errorDiagnostic, type NotificationCenter } from './notification-center.js';
 import { createLogger } from './logger.js';
 import { withSpanAsync } from './tracing.js';
 
@@ -15,8 +15,10 @@ export function reconcileInbox(center: NotificationCenter): RequestHandler {
         log.warn('Inbox refresh failed', {
           stage: 'inbox_refresh',
           code: 'inbox_refresh_failed',
-          path: req.path,
-          error: error instanceof Error ? error.message : String(error),
+          // The mount path only: record IDs embed source filenames.
+          route: req.baseUrl,
+          method: req.method,
+          ...errorDiagnostic(error),
         });
         res.status(503).json({ error: 'Inbox temporarily unavailable' });
       },

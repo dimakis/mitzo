@@ -68,7 +68,11 @@ export class UnifiedInbox {
   private sourceVersions = new Map<string, string>();
   private scanner = new InboxScanner();
   private pending?: Promise<boolean>;
-  /** Source stamp captured before the last completed reconciliation. */
+  private pendingFull = false;
+  private owedFull?: Promise<boolean>;
+  /** Source stamp captured before the last completed reconciliation. An
+   * in-flight reconciliation never clears it: while the sources still match,
+   * reads serve the projection instead of waiting on a background sweep. */
   private reconciledStamp?: string;
   private archiveSnapshot?: { path: string; identity: string; items: InboxSource[] };
   constructor(
@@ -134,9 +138,8 @@ export class UnifiedInbox {
     for (let attempt = 0; attempt < 3; attempt++) {
       const root = this.directory();
       if (!root) return changed;
-      if (!this.pending && this.reconciledStamp !== undefined) {
-        if (this.reconciledStamp === sourceStamp(root)) return changed;
-      }
+      if (this.reconciledStamp !== undefined && this.reconciledStamp === sourceStamp(root))
+        return changed;
       changed = (await this.reconcileAsync(false)) || changed;
     }
     return changed;
@@ -145,8 +148,17 @@ export class UnifiedInbox {
    * reuses the archive snapshot while the archive directory's entries are
    * unchanged; archived in-place edits wait for the next full sweep. */
   reconcileAsync(full = true): Promise<boolean> {
-    if (this.pending) return this.pending;
-    this.reconciledStamp = undefined;
+    if (this.pending) {
+      if (!full || this.pendingFull) return this.pending;
+      // A full pass is owed: never let an in-flight partial one stand in for it.
+      return (this.owedFull ??= this.pending
+        .catch(() => false)
+        .then(() => {
+          this.owedFull = undefined;
+          return this.reconcileAsync(true);
+        }));
+    }
+    this.pendingFull = full;
     this.pending = withSpanAsync('inbox.reconcile', {}, async (span) => {
       const root = this.directory();
       if (!root) return false;
@@ -185,9 +197,16 @@ export class UnifiedInbox {
       this.archiveSnapshot = { path: archivePath, identity: archiveIdentity, items: archived };
       this.reconciledStamp = stamp;
       return changed;
-    }).finally(() => {
-      this.pending = undefined;
-    });
+    })
+      .catch((error: unknown) => {
+        // The projection may be partially updated; the next read rescans.
+        this.reconciledStamp = undefined;
+        throw error;
+      })
+      .finally(() => {
+        this.pending = undefined;
+        this.pendingFull = false;
+      });
     return this.pending;
   }
   private reconcileSources(

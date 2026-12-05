@@ -18,6 +18,15 @@ const TEST_PUSH_MAX_AGE_MS = 5 * 60 * 1000;
 const INBOX_SWEEP_MS = 30 * 1000;
 /** Every 20th sweep (10 minutes) rescans all sources regardless of stamps. */
 const INBOX_FULL_SWEEP_EVERY = 20;
+/** Filesystem messages embed absolute (possibly private) paths: log only the
+ * error class and errno code. */
+export function errorDiagnostic(error: unknown): { errorName: string; errorCode: string } {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return {
+    errorName: error instanceof Error ? error.name : typeof error,
+    errorCode: typeof code === 'string' ? code : 'unknown',
+  };
+}
 export interface NotificationPush {
   title: string;
   body: string;
@@ -97,6 +106,9 @@ export class NotificationCenter {
     this.assertAvailable();
     this.asyncInboxReconciler = reconcile;
     this.inboxRefresher = refresh;
+    // Registered after start(): build the projection now rather than at the
+    // next full sweep.
+    if (this.inboxSweep) this.sweepInbox(true);
   }
   /** Read path: bring the Inbox projection current without a full rescan. */
   refreshInbox(): Promise<void> {
@@ -205,26 +217,28 @@ export class NotificationCenter {
     this.timer.unref();
     // Keep the Inbox projection warm off the request path: build it at startup,
     // pick up changed sources between reads, and periodically rescan everything
-    // (archived in-place edits, privacy relaxations). Reads never depend on it.
-    const sweep = (full: boolean) =>
-      this.asyncInboxReconciler &&
-      void (full ? this.reconcileAsync() : this.refreshInbox()).catch((error) =>
-        log.warn('Inbox background reconciliation failed', {
-          stage: 'inbox_background_reconcile',
-          code: 'inbox_background_reconcile_failed',
-          full,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
+    // (archived in-place edits, privacy relaxations). Reads never wait on it
+    // while their sources are unchanged.
     if (!this.inboxSweep) {
-      sweep(true);
+      this.sweepInbox(true);
       this.inboxSweep = setInterval(
-        () => sweep(++this.inboxSweeps % INBOX_FULL_SWEEP_EVERY === 0),
+        () => this.sweepInbox(++this.inboxSweeps % INBOX_FULL_SWEEP_EVERY === 0),
         INBOX_SWEEP_MS,
       );
       this.inboxSweep.unref();
     }
     this.changed();
+  }
+  private sweepInbox(full: boolean): void {
+    if (!this.asyncInboxReconciler || this.released) return;
+    void (full ? this.reconcileAsync() : this.refreshInbox()).catch((error: unknown) =>
+      log.warn('Inbox background reconciliation failed', {
+        stage: 'inbox_background_reconcile',
+        code: 'inbox_background_reconcile_failed',
+        full,
+        ...errorDiagnostic(error),
+      }),
+    );
   }
   close(): void {
     clearInterval(this.timer);
