@@ -83,6 +83,18 @@ export const HOME_CREDENTIAL_STORES: ReadonlyArray<
   ['.viminfo', 'file'],
 ]);
 
+/**
+ * Upper bound on any native policy root list (denied, readable, writable,
+ * workspace, write-protected) in persisted snapshots, native helper plans and
+ * composition. Denied roots are this fixed catalog (always present, so the
+ * profile is stable within a turn), configured relocations and the
+ * process-lifetime registry of retained private roots, which only grows until
+ * restart. Production policies hold under 100 roots; 512 leaves headroom while
+ * each consumer's existing byte budget (64 KiB) still bounds the payload.
+ * Composition refuses an oversized policy explicitly; nothing is trimmed.
+ */
+export const MAX_NATIVE_POLICY_ROOTS = 512;
+
 /** Absolute (not yet canonicalized) store paths for one home directory. */
 export function homeCredentialStoreRoots(home: string = homedir()): string[] {
   if (!isAbsolute(home)) throw new Error('Home directory must be absolute');

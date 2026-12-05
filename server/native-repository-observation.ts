@@ -3,6 +3,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NativeFileHelperTransport } from './native-file-operation.js';
 import { PreparedTopologySchema, preparedTopologyPython } from './native-repository-topology.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
 const path = z
   .string()
   .min(1)
@@ -37,8 +38,8 @@ const Plan = z
         maxEntries: z.number().int().min(0).max(100000).default(100000),
       })
       .optional(),
-    readableRoots: z.array(path).min(1).max(256),
-    deniedRoots: z.array(path).max(256),
+    readableRoots: z.array(path).min(1).max(MAX_NATIVE_POLICY_ROOTS),
+    deniedRoots: z.array(path).max(MAX_NATIVE_POLICY_ROOTS),
     excludedNames: z
       .array(
         z

@@ -35,10 +35,7 @@ vi.mock('../workspace-runtime-private-paths.js', () => ({
   workspaceRuntimePrivateFiles: () => [],
 }));
 import * as privatePaths from '../codex-private-path.js';
-import {
-  composeOwnedLocalNativeExecutionPolicy,
-  presentCredentialStoreDenials,
-} from '../owned-local-codex-native-policy.js';
+import { composeOwnedLocalNativeExecutionPolicy } from '../owned-local-codex-native-policy.js';
 import { codexNativePermissionProfiles } from '../codex-native-execution-policy.js';
 import { nativeGrantFence } from '../codex-native-grant-fence.js';
 import { NativeApprovalRequestSchema } from '../codex-native-permission-protocol.js';
@@ -112,9 +109,7 @@ it('denies the host gh config store while native gh keeps network and external G
         nativeGrantFence(approval([github]), policy.deniedRoots, policy.writeProtectedRoots)(),
       ).toThrow();
       expect(policy.deniedRoots).toEqual(
-        expect.arrayContaining(
-          presentCredentialStoreDenials(privatePaths.privateCodexPathSnapshot().roots),
-        ),
+        expect.arrayContaining(privatePaths.privateCodexPathSnapshot().roots),
       );
     }
     expect(privatePaths.privateCodexPathSnapshot().isPrivate(github)).toBe(true);

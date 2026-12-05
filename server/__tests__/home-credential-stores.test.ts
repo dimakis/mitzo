@@ -11,11 +11,14 @@ import {
   codexNativeExecutionPolicy,
   codexNativePermissionProfiles,
 } from '../codex-native-execution-policy.js';
-import { HOME_CREDENTIAL_STORES, homeCredentialStoreRoots } from '../home-credential-stores.js';
-import { presentCredentialStoreDenials } from '../owned-local-codex-native-policy.js';
+import {
+  HOME_CREDENTIAL_STORES,
+  MAX_NATIVE_POLICY_ROOTS,
+  homeCredentialStoreRoots,
+} from '../home-credential-stores.js';
 import { nativeGrantFence } from '../codex-native-grant-fence.js';
 import { NativeApprovalRequestSchema } from '../codex-native-permission-protocol.js';
-import { writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 
 const mocked = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock('node:child_process', async (original) => ({
@@ -190,30 +193,48 @@ it('Codex native profiles and TaskExecution roots deny every home store, includi
   }
 });
 
-it('native policy carries only present stores, keeps other private roots, and fits the root bound', () => {
+it('every native policy carries the full stable catalog within the shared root bound', () => {
   const home = homedir();
-  const present = join(home, '.ssh');
-  const presentFile = join(home, '.netrc');
-  mkdirSync(present, { recursive: true });
-  writeFileSync(presentFile, 'synthetic');
-  const other = join(home, 'retained-private-root');
+  const workspace = join(home, 'bounded-work');
+  mkdirSync(workspace, { recursive: true });
   try {
+    // Absent stores stay denied: the profile must not change when a store
+    // appears mid-turn, and nothing is readable in the meantime.
+    expect(existsSync(join(home, '.aws'))).toBe(false);
     const catalog = homeCredentialStoreRoots(home).map(canonical);
-    const kept = presentCredentialStoreDenials([...catalog, canonical(other)]);
-    expect(kept).toEqual(
-      expect.arrayContaining([canonical(present), canonical(presentFile), canonical(other)]),
+    // A long-lived process with many retained private roots still fits.
+    const retained = Array.from({ length: 256 }, (_, index) =>
+      canonical(join(home, 'retained', String(index))),
     );
-    expect(kept).not.toContain(canonical(join(home, '.aws')));
-    // Even with every store present, the catalog leaves most of the 256-root
-    // native bound for retained private roots.
-    expect(catalog.length).toBeLessThanOrEqual(96);
+    const policy = codexNativeExecutionPolicy({
+      bindingRevision: 'bounded',
+      mode: 'agent',
+      cwd: workspace,
+      readableRoots: ['/'],
+      writableRoots: [workspace],
+      deniedRoots: [...catalog, ...retained],
+    });
+    expect(policy.deniedRoots).toEqual(expect.arrayContaining(catalog));
+    expect(policy.deniedRoots.length).toBeLessThanOrEqual(MAX_NATIVE_POLICY_ROOTS);
+    // Beyond the bound, composition refuses explicitly instead of trimming.
+    expect(() =>
+      codexNativeExecutionPolicy({
+        bindingRevision: 'oversized',
+        mode: 'agent',
+        cwd: workspace,
+        readableRoots: ['/'],
+        writableRoots: [workspace],
+        deniedRoots: Array.from({ length: MAX_NATIVE_POLICY_ROOTS + 1 }, (_, index) =>
+          canonical(join(home, 'oversized', String(index))),
+        ),
+      }),
+    ).toThrow(/exceeds its root bound/);
   } finally {
-    rmSync(present, { recursive: true, force: true });
-    rmSync(presentFile, { force: true });
+    rmSync(workspace, { recursive: true, force: true });
   }
 });
 
-it('the native grant fence refuses absent stores the bounded policy omits', () => {
+it('the native grant fence refuses absent credential stores from the composed policy', () => {
   const absent = join(homedir(), '.aws');
   rmSync(absent, { recursive: true, force: true });
   const request = NativeApprovalRequestSchema.parse({
@@ -230,5 +251,7 @@ it('the native grant fence refuses absent stores the bounded policy omits', () =
       additionalPermissions: { network: null, fileSystem: { read: [absent], write: null } },
     },
   });
-  expect(() => nativeGrantFence(request, [], [])).toThrow(/protected filesystem boundary/);
+  expect(() => nativeGrantFence(request, privateCodexPathSnapshot().roots, [])).toThrow(
+    /protected filesystem boundary/,
+  );
 });

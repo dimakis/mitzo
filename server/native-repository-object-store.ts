@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { isAbsolute, resolve } from 'node:path';
 import type { NativeReadAnchor } from './native-file-operation.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
 const path = z
   .string()
   .min(1)
@@ -16,7 +17,7 @@ const Plan = z.strictObject({
   source: anchor,
   target: anchor,
   objectFormat: z.enum(['sha1', 'sha256']),
-  deniedRoots: z.array(path).max(256),
+  deniedRoots: z.array(path).max(MAX_NATIVE_POLICY_ROOTS),
 });
 const Files = z
   .array(

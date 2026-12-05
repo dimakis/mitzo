@@ -22,6 +22,7 @@ import {
   type NativePreparationObservationScratch,
   type NativePreparationObservationWitness,
 } from './native-preparation-observation.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
 
 // Python exposes openat via dir_fd on macOS/Linux. Node has no equivalent API.
 // Keep the helper embedded so tsc/deploy cannot omit a required runtime asset.
@@ -1211,7 +1212,7 @@ function directoryBatchData(value: unknown, depth = 0, count = { value: 0, bytes
   if (typeof value !== 'object' || Object.getOwnPropertySymbols(value).length)
     throw Error('Invalid directory batch data');
   const array = Array.isArray(value);
-  if (array && value.length > 256) throw Error('Invalid directory batch data');
+  if (array && value.length > MAX_NATIVE_POLICY_ROOTS) throw Error('Invalid directory batch data');
   if (!array && ![Object.prototype, null].includes(Object.getPrototypeOf(value)))
     throw Error('Invalid directory batch data');
   const descriptors = Object.getOwnPropertyDescriptors(value);
@@ -1403,7 +1404,7 @@ const validNativeReadPath = (path: unknown): path is string =>
   !path.split('/').some((part) => part === '.' || part === '..');
 /** Private fact projection only; validates and copies, never confers authority. */
 export function freezeNativeReadExclusions(value: unknown): readonly string[] {
-  if (!Array.isArray(value) || value.length > 256)
+  if (!Array.isArray(value) || value.length > MAX_NATIVE_POLICY_ROOTS)
     throw Error('Actual read exclusions unavailable');
   let bytes = 0;
   for (const path of value) {

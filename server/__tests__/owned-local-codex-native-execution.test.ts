@@ -1,8 +1,8 @@
 import { afterAll, expect, it, vi } from 'vitest';
-import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { canonical } from '../sandbox-authority.js';
+import { codexPrivateDirectory } from '../home-credential-stores.js';
 const setup = await vi.hoisted(async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
@@ -203,9 +203,9 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
   expect(thread.developerInstructions).not.toContain(
     'Another repository needs its own verified preparation',
   );
-  // The host gh config store is a credential store: never granted. (It is in
-  // the profile's deny entries only when it exists; the grant fence below
-  // refuses it either way.)
+  // The host gh config store is a credential store: always denied, never granted.
+  const ghStore = canonical(join(homedir(), '.config', 'gh'));
+  expect(JSON.stringify(thread.config)).toContain(`${JSON.stringify(ghStore)}:"deny"`);
   expect(JSON.stringify(thread.config)).not.toMatch(/\.config\/gh[^"]*":"(?:read|write)"/);
   // The sandbox cannot read the Keychain, so the host login reaches native
   // commands only through this private thread frame, never argv or prompts.
@@ -412,13 +412,12 @@ it('reads Google documents through an admitted Local Mac chat while credentials 
   expect(google.contentReads()).toHaveLength(3);
   expect(JSON.stringify(transport.send.mock.calls)).not.toContain('SECRET');
   const profiles = JSON.stringify(thread.config);
-  // This test runs against the real home, so it never creates a store there.
-  // The Codex login root is always denied; the Google CLI store is denied when
-  // present (absent stores are omitted from the bounded native policy) and is
-  // never granted. The grant fence refusing absent stores is covered in
-  // home-credential-stores.test.ts.
-  expect(profiles).toContain(`${JSON.stringify(canonical(join(setup.root, 'private')))}:"deny"`);
-  const gws = canonical(join(homedir(), '.config', 'gws'));
-  if (existsSync(gws)) expect(profiles).toContain(`${JSON.stringify(gws)}:"deny"`);
+  // The Codex login root (relocated by the fixture's chat route; use the same
+  // resolver as the policy) and the Google CLI store are always denied, present
+  // or not, and never granted.
+  expect(profiles).toContain(`${JSON.stringify(canonical(codexPrivateDirectory()))}:"deny"`);
+  expect(profiles).toContain(
+    `${JSON.stringify(canonical(join(homedir(), '.config', 'gws')))}:"deny"`,
+  );
   expect(profiles).not.toMatch(/\.config\/gws[^"]*":"(?:read|write)"/);
 }, 40000);
