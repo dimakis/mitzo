@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "reconnect_snapshot_applied",
+  "source": "synthetic",
+  "description": "Client applied the reconnect snapshot offer.",
+  "message": {
+    "type": "reconnect_snapshot_applied",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "cursor": 12,
+    "offerId": "00000000-0000-4000-8000-00000000b001"
+  }
+}

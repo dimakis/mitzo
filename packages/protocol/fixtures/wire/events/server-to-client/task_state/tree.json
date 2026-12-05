@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "task_state",
+  "source": "synthetic",
+  "description": "Task tree changed.",
+  "message": {
+    "event": "task_state",
+    "data": {
+      "type": "task_state",
+      "tasks": []
+    }
+  }
+}

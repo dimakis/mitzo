@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "session_reconnect_snapshot",
+  "source": "synthetic",
+  "description": "Authoritative state at the reconnect cursor.",
+  "message": {
+    "type": "session_reconnect_snapshot",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "cursor": 12,
+    "offerId": "00000000-0000-4000-8000-00000000b001",
+    "cursorValid": true,
+    "state": "idle",
+    "pendingPermissions": []
+  }
+}

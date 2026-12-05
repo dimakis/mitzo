@@ -1,0 +1,13 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "session_event_applied",
+  "source": "synthetic",
+  "description": "Client applied a batch of session events.",
+  "message": {
+    "type": "session_event_applied",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seqs": [13, 14, 15]
+  }
+}
