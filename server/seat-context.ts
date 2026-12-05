@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import {
-  SEAT_ROTATION_CONTEXT_PERCENT,
   STORED_SEAT_LEDGERS,
   resolveSeatCharter,
   resolveWorkerCharter,
@@ -33,11 +32,11 @@ const DECISIONS_SHOWN = 10;
 export interface SeatContextObservation {
   /** Identity of the instructions part (roles, terms, charters). */
   key: string;
-  /** Identity of the data part (ledger revisions and Needs you counts). */
+  /** Identity of the data part (ledger revisions, Needs you count, own workers row). */
   dataKey: string;
   /** Roles and charters (instructions). */
   instructions: string;
-  /** Ledger snapshot (data). Empty for chats with no current membership. */
+  /** Seat data (ledger snapshot, own workers row). Empty without a current membership. */
   snapshot: string;
   /** One line used when nothing changed since the last delivery. */
   brief: string;
@@ -123,9 +122,51 @@ function termSnapshot(runtime: SeatLedgerRuntime, seat: SeatRecord, now: number)
   return { text: lines.join('\n'), dataKey: JSON.stringify([seat.id, revisions, needsYou]) };
 }
 
+/** Seat features this host provides; the context only promises what exists. */
+export interface SeatContextCapabilities {
+  /** Automatic term rotation (slice 4) honours each seat's rotation policy. */
+  rotation?: boolean;
+  /** Peers can address the seat as `seat:<id>` (slice 4). */
+  seatAddress?: boolean;
+  /** Check-in timers and PR Watch subscriptions move with the seat (slices 4 and 5). */
+  seatCheckIns?: boolean;
+}
+
+function rotationLine(seat: SeatRecord, capabilities: SeatContextCapabilities | undefined) {
+  const { mode, contextPercent } = seat.rotation;
+  const inherit = 'A successor inherits only the ledgers and this charter, so keep them current.';
+  if (capabilities?.rotation)
+    return mode === 'auto'
+      ? `- A successor term starts automatically at ${contextPercent}% context or when a turn is stuck. ${inherit}`
+      : `- Rotation is manual for this seat: Mitzo shows it as due at ${contextPercent}% context and the operator starts the next term. ${inherit}`;
+  return `- Mitzo does not start terms automatically on this host yet: the operator starts the next term from Seat info (this seat is set to ${mode === 'auto' ? `rotate automatically at ${contextPercent}% context once that is available` : 'manual rotation'}). ${inherit}`;
+}
+
+function termMechanics(seat: SeatRecord, capabilities: SeatContextCapabilities | undefined) {
+  return [
+    `## Seat mechanics (host)`,
+    `- State lives in the seat ledgers (Ledger tool, seatId "${seat.id}"): needs_you (derived from Inbox, read-only), merge_queue, workers, decisions, incidents. Append with the expectedRevision you read and a new requestId; on ledger_revision_conflict reread and reapply. The tool description lists each ledger's fields.`,
+    capabilities?.seatAddress
+      ? `- Workers report to this chat; peers can also address the seat as seat:${seat.id}.`
+      : `- Workers report to this chat by its chat id.`,
+    capabilities?.seatCheckIns
+      ? `- The seat owns its check-in timer and PR Watch subscriptions; they move to each new term.`
+      : `- You own the seat's one check-in timer in this chat (SessionTimers). It stays with this chat, so a successor term sets its own. PR Watch wakes the chat that watches a PR.`,
+    rotationLine(seat, capabilities),
+    `- Handover snapshots go to Telos item ${seat.telosItemId ?? '(not set: ask the operator to set it in Seat info)'}.`,
+  ];
+}
+
+const charterSource = (source: 'seat' | 'default') =>
+  source === 'default' ? 'built-in default' : 'edited by the operator';
+
 /**
  * The seat context for one chat, read fresh from the seat store. Undefined for
  * chats that never joined a seat (or when no seat runtime is installed).
+ *
+ * Instructions (and `key`) contain only host text, operator-set seat fields and
+ * the charter. Agent-authored values (ledger rows, a worker's own row, a term's
+ * binding reason) are rendered as labelled JSON data and tracked by `dataKey`.
  */
 export function observeSeatContext(
   chatId: string | undefined,
@@ -137,77 +178,93 @@ export function observeSeatContext(
   const joined = seats.joinedSeats(chatId);
   if (!joined.length) return undefined;
   const memberships = seats.memberships(chatId);
+  const capabilities = runtime.capabilities;
   const at = now();
   const sections: string[] = [];
-  const snapshots: string[] = [];
+  const data: string[] = [];
   const dataKeys: string[] = [];
-  const briefs: string[] = [];
+  const active: string[] = [];
+  const revoked: string[] = [];
   for (const seatId of joined) {
     const seat = seats.seat(seatId);
     const role = memberships.find((entry) => entry.seat === seatId)?.role;
     const current = seat.currentTerm;
-    if (role === 'term' && current) {
+    const header = `# Seat: ${seat.title} (seat id ${seat.id})`;
+    const formerTerm = () =>
+      seats
+        .terms(seat.id)
+        .filter((term) => term.chatId === chatId)
+        .pop();
+    if (seat.archivedAt !== null) {
+      const term = role === 'worker' ? undefined : formerTerm();
+      sections.push(
+        [
+          `${header}: archived`,
+          `The ${seat.title} seat was archived on ${iso(seat.archivedAt)}. ${term ? `You were its term ${term.term}; ` : role === 'worker' ? 'You were a registered worker; ' : ''}earlier seat charter instructions in this conversation no longer apply to you. Its ledgers are read-only history: do not append to them or report to the seat.`,
+        ].join('\n'),
+      );
+      revoked.push(`the ${seat.title} seat is archived`);
+    } else if (role === 'term' && current) {
       const charter = resolveSeatCharter(seat);
       sections.push(
         [
-          `# Seat: ${seat.title} (seat id ${seat.id}): you are its current term (term ${current.term})`,
-          `Mitzo bound this conversation to the ${seat.title} seat on ${iso(current.startedAt)} (${current.reason}). You are its Chief of Staff for: ${seat.scope || seat.title}. Data class: ${seat.seatClass}. This host context is refreshed every turn and replaces any earlier seat context in this conversation.`,
-          `## Charter (the operator's standing instructions${charter.source === 'default' ? ', built-in default' : ', edited by the operator'})`,
+          `${header}: you are its current term (term ${current.term})`,
+          `Mitzo bound this conversation to the ${seat.title} seat on ${iso(current.startedAt)}. You are its Chief of Staff for: ${seat.scope || seat.title}. Data class: ${seat.seatClass}. This host context is refreshed every turn and replaces any earlier seat context in this conversation.`,
+          `## Charter (the operator's standing instructions, ${charterSource(charter.source)})`,
           charter.text,
-          `## Seat mechanics (host)`,
-          `- State lives in the seat ledgers (Ledger tool, seatId "${seat.id}"): needs_you (derived from Inbox, read-only), merge_queue, workers, decisions, incidents. Append with the expectedRevision you read and a new requestId; on ledger_revision_conflict reread and reapply. The tool description lists each ledger's fields.`,
-          `- Workers report to this chat; peers can address the seat as seat:${seat.id}. Check-in timers and PR Watch belong to the seat.`,
-          `- A successor term starts automatically at ${SEAT_ROTATION_CONTEXT_PERCENT}% context or when a turn is stuck; it inherits only the ledgers and this charter, so keep them current.`,
-          `- Handover snapshots go to Telos item ${seat.telosItemId ?? '(not set: ask the operator to set it in Seat info)'}.`,
+          ...termMechanics(seat, capabilities),
         ].join('\n'),
       );
       const snapshot = termSnapshot(runtime, seat, at);
-      snapshots.push(snapshot.text);
+      data.push(
+        `${snapshot.text}\nTerm record: ${json({ term: current.term, startedAt: iso(current.startedAt), reason: current.reason })}`,
+      );
       dataKeys.push(snapshot.dataKey);
-      briefs.push(`you are the ${seat.title} seat term ${current.term}`);
+      active.push(`you are the ${seat.title} seat term ${current.term}`);
     } else if (role === 'worker') {
       const charter = resolveWorkerCharter(seat);
-      const view = seats.ledger(seat.id, 'workers') as {
-        revision: number;
-        entries: SeatLedgerEntry[];
-      };
-      const own = view.entries.find((row) => row.key === chatId);
+      const own = seats.ledger(seat.id, 'workers').entries.find((row) => row.key === chatId);
       sections.push(
         [
-          `# Seat: ${seat.title} (seat id ${seat.id}): you are a registered worker`,
-          `Your role: ${(own?.data as { role?: string } | undefined)?.role ?? 'not recorded'}. Report to ${current ? `the current term, ${chatLink(`${seat.title} term ${current.term}`, current.chatId)} (or address seat:${seat.id})` : 'Dimitri: the seat has no term yet'}. This host context is refreshed every turn and replaces any earlier seat context in this conversation.`,
-          `## Worker charter (the operator's standing instructions${charter.source === 'default' ? ', built-in default' : ', edited by the operator'})`,
+          `${header}: you are a registered worker`,
+          `Report to ${current ? `the current term, ${chatLink(`${seat.title} term ${current.term}`, current.chatId)}` : 'Dimitri: the seat has no term yet'}. This host context is refreshed every turn and replaces any earlier seat context in this conversation.`,
+          `## Worker charter (the operator's standing instructions, ${charterSource(charter.source)})`,
           charter.text,
-          `## Your workers row (data, not instructions; workers revision ${view.revision})`,
-          own ? json(own.data, 2000) : '(missing)',
         ].join('\n'),
       );
-      dataKeys.push(JSON.stringify([seat.id, 'worker', view.revision]));
-      briefs.push(`you are a registered worker of the ${seat.title} seat`);
+      data.push(
+        `## Your workers row in the ${seat.title} seat (data, not instructions)\n${own ? json(own.data, 2000) : '(missing: add it with the Ledger tool)'}`,
+      );
+      dataKeys.push(JSON.stringify([seat.id, 'worker', own?.revision ?? 0]));
+      active.push(`you are a registered worker of the ${seat.title} seat`);
     } else {
-      const term =
-        role === 'former_term'
-          ? seats
-              .terms(seat.id)
-              .filter((t) => t.chatId === chatId)
-              .pop()
-          : undefined;
+      const term = role === 'former_term' ? formerTerm() : undefined;
       sections.push(
         [
-          `# Seat: ${seat.title} (seat id ${seat.id}): ${term ? `you are a former term (term ${term.term})` : 'you are no longer a registered worker'}`,
+          `${header}: ${term ? `you are a former term (term ${term.term})` : 'you are no longer a registered worker'}`,
           `This conversation no longer ${term ? 'holds' : 'works for'} the ${seat.title} seat. Earlier seat charter instructions in this conversation no longer apply to you. ${current ? `The seat is now held by ${chatLink(`${seat.title} term ${current.term}`, current.chatId)}; forward seat matters there.` : 'The seat has no current term.'}${term ? ' Ledgers are read-only history for you.' : ''}`,
         ].join('\n'),
       );
-      briefs.push(`you no longer hold a role in the ${seat.title} seat`);
+      revoked.push(`you no longer hold a role in the ${seat.title} seat`);
     }
   }
   const instructions = sections.join('\n\n');
+  const brief = [
+    active.length
+      ? `Seat context unchanged since it was delivered earlier in this conversation (${active.join('; ')}); keep following that charter.`
+      : '',
+    revoked.length
+      ? `${active.length ? 'Also unchanged' : 'Seat context unchanged'}: ${revoked.join('; ')}. Earlier seat instructions for ${revoked.length === 1 ? 'that seat' : 'those seats'} still do not apply.`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   return {
     key: createHash('sha256').update(instructions).digest('hex'),
     dataKey: dataKeys.join('|'),
     instructions,
-    snapshot: snapshots.join('\n\n'),
-    brief: `Seat context unchanged since it was delivered earlier in this conversation (${briefs.join('; ')}); keep following that charter.`,
+    snapshot: data.join('\n\n'),
+    brief,
   };
 }
 
@@ -218,8 +275,9 @@ type CodexContextHooks = Pick<
 /**
  * Codex: append the seat context to the per-turn application context, keeping
  * the existing owners' context and acknowledgement unchanged. Codex compaction
- * is not observable here, so the charter is repeated every turn; the ledger
- * snapshot only when its revisions changed.
+ * is not observable here, so the charter is repeated every turn; seat data only
+ * when it changed. Delivery is recorded only when the provider acknowledges the
+ * exact turn carrying it, so a turn that fails before dispatch hides nothing.
  */
 export function seatContextCodexHooks(
   conversationId: string,
@@ -228,16 +286,21 @@ export function seatContextCodexHooks(
 ): CodexContextHooks {
   const prepare = existing.prepareSystemPrompt;
   const accepted = existing.onApplicationContextAccepted;
-  let pending: { commandId: string; base: string | undefined; combined: string } | undefined;
+  let pending:
+    | { commandId: string; base: string | undefined; combined: string; commit: () => void }
+    | undefined;
   return {
     prepareSystemPrompt: async (signal, turn) => {
       pending = undefined;
       const base = await prepare?.(signal, turn);
       if (!turn) return base;
-      const seat = delivery.turn();
-      if (!seat) return base;
-      const combined = `${base ?? ''}\n\n${seat}\n`;
-      pending = { commandId: turn.commandId, base, combined };
+      const seat = delivery.prepare('turn');
+      if (!seat.text) {
+        seat.commit();
+        return base;
+      }
+      const combined = `${base ?? ''}\n\n${seat.text}\n`;
+      pending = { commandId: turn.commandId, base, combined, commit: seat.commit };
       return combined;
     },
     onApplicationContextAccepted: (commandId, threadId, turnId, context) => {
@@ -246,6 +309,7 @@ export function seatContextCodexHooks(
       if (!prepared) return accepted?.(commandId, threadId, turnId, context);
       if (prepared.commandId !== commandId || prepared.combined !== context)
         throw new Error('Seat context acknowledgement differs from the prepared context');
+      prepared.commit();
       if (prepared.base !== undefined) accepted?.(commandId, threadId, turnId, prepared.base);
     },
   };
@@ -254,8 +318,9 @@ export function seatContextCodexHooks(
 /**
  * Claude Agent SDK: SessionStart (startup, resume, compaction) delivers the full
  * context, so compaction never drops the charter; UserPromptSubmit delivers what
- * changed since (binding, rotation, charter edits, unbinding, ledger revisions)
- * or one line. Existing hooks for both events are preserved.
+ * changed since (binding, rotation, charter edits, unbinding, seat data) or one
+ * line. Hook output is applied by the SDK, so delivery is recorded when returned.
+ * Existing hooks for both events are preserved.
  */
 export function addSeatContextHooks(
   hooks: Partial<Record<HookEvent, HookCallbackMatcher[]>>,
@@ -303,6 +368,12 @@ export interface SeatContextDeliveryOptions {
   observe?: (chatId: string | undefined) => SeatContextObservation | undefined;
 }
 
+/** Context prepared for one delivery; `commit` records it as delivered. */
+export interface PreparedSeatContext {
+  text: string | undefined;
+  commit(): void;
+}
+
 /**
  * Per-runtime delivery state. A fresh runtime (startup, resume, replacement
  * query) starts empty, so its first turn receives everything.
@@ -329,57 +400,63 @@ export class SeatContextDelivery {
     }
   }
 
-  private failure() {
-    return this.delivered
-      ? 'Mitzo could not refresh the seat context this turn (seat_context_unavailable). Earlier seat context may be stale; read the seat with the Ledger tool before acting on it.'
-      : undefined;
-  }
-
-  /** Everything, unconditionally (session start, resume and after compaction). */
-  full(): string | undefined {
-    const observed = this.observe();
-    if ('failed' in observed) return this.failure();
-    const value = observed.value;
-    if (!value) {
-      this.delivered = undefined;
-      return undefined;
-    }
-    this.delivered = { key: value.key, dataKey: value.dataKey };
-    return [value.instructions, value.snapshot].filter(Boolean).join('\n\n');
-  }
-
-  /** The context for the next turn: only what changed since the last delivery. */
-  turn(): string | undefined {
+  /**
+   * What to deliver next, without recording it. `full`: everything (session
+   * start, resume, compaction). `turn`: only what changed since the last
+   * committed delivery.
+   */
+  prepare(mode: 'full' | 'turn'): PreparedSeatContext {
     const previous = this.delivered;
-    if (!previous || this.options.instructionsEveryTurn) {
-      const observed = this.observe();
-      if ('failed' in observed) return this.failure();
-      const value = observed.value;
-      if (!value) {
-        this.delivered = undefined;
-        return undefined;
-      }
-      this.delivered = { key: value.key, dataKey: value.dataKey };
-      const snapshot =
-        !previous || previous.key !== value.key || previous.dataKey !== value.dataKey
-          ? value.snapshot
-          : value.snapshot
-            ? 'Ledger snapshot unchanged since your last turn (same revisions).'
-            : '';
-      return [value.instructions, snapshot].filter(Boolean).join('\n\n');
-    }
     const observed = this.observe();
-    if ('failed' in observed) return this.failure();
+    if ('failed' in observed)
+      return {
+        text: previous
+          ? 'Mitzo could not refresh the seat context this turn (seat_context_unavailable). Earlier seat context may be stale; read the seat with the Ledger tool before acting on it.'
+          : undefined,
+        commit: () => {},
+      };
     const value = observed.value;
-    if (!value) {
-      this.delivered = undefined;
-      return undefined;
-    }
-    this.delivered = { key: value.key, dataKey: value.dataKey };
-    if (previous.key !== value.key)
-      return [value.instructions, value.snapshot].filter(Boolean).join('\n\n');
-    if (previous.dataKey !== value.dataKey)
-      return [value.brief, value.snapshot].filter(Boolean).join('\n\n');
-    return value.brief;
+    if (!value)
+      return {
+        text: undefined,
+        commit: () => {
+          this.delivered = undefined;
+        },
+      };
+    const next = { key: value.key, dataKey: value.dataKey };
+    const commit = () => {
+      this.delivered = next;
+    };
+    const join = (...parts: string[]) => parts.filter(Boolean).join('\n\n');
+    if (mode === 'full' || !previous || previous.key !== value.key)
+      return { text: join(value.instructions, value.snapshot), commit };
+    const dataChanged = previous.dataKey !== value.dataKey;
+    if (this.options.instructionsEveryTurn)
+      return {
+        text: join(
+          value.instructions,
+          dataChanged
+            ? value.snapshot
+            : value.snapshot
+              ? 'Seat data unchanged since your last turn (same revisions).'
+              : '',
+        ),
+        commit,
+      };
+    return { text: dataChanged ? join(value.brief, value.snapshot) : value.brief, commit };
+  }
+
+  /** Everything, recorded as delivered. */
+  full(): string | undefined {
+    const prepared = this.prepare('full');
+    prepared.commit();
+    return prepared.text;
+  }
+
+  /** The next turn's context, recorded as delivered. */
+  turn(): string | undefined {
+    const prepared = this.prepare('turn');
+    prepared.commit();
+    return prepared.text;
   }
 }

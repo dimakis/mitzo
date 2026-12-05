@@ -176,48 +176,67 @@ what they need to do, and make it efficient." The first live binding (chat
 `charter` (the term's role, duties, standing rules, cadence and escalation) and
 `workerCharter` (for registered workers: who they report to, the workers-row
 duty, merge rules). `null` means the built-in default:
-`DEFAULT_SEAT_CHARTERS[seatId]` for `mitzo`, `work-cos` and `personal-cos`, the
-generic charter for any other seat, and `DEFAULT_WORKER_CHARTER`
-(`packages/protocol/src/seat-charter.ts`). Every default makes the loop cheap:
-the ledgers are the state (no private state files or hand-written handovers);
-wake on PR Watch and worker reports instead of polling; one seat-owned check-in
-timer; replies to Dimitri in at most 5 lines with `[title](/chat/<uuid>)` links;
-message workers only for blockers. They are ordinary seat fields: set them in
-`SeatCreateInput` or edit them with `PATCH /api/seats/:id` (`SeatUpdateInput`
-`charter` / `workerCharter`, max 8000 characters; `null` restores the default;
-the edit bumps the seat revision like any other). Changes reach the term at its
-next turn.
+`DEFAULT_SEAT_CHARTERS[seatId]` for `mitzo`, `work-cos` and `personal-cos` while
+the seat still matches its seed (same id, title and class), the generic charter
+otherwise (a renamed, re-classed or recreated default seat, or any other seat),
+and `DEFAULT_WORKER_CHARTER` (`packages/protocol/src/seat-charter.ts`). Every
+default makes the loop cheap: the ledgers are the state (no private state files
+or hand-written handovers); wake on PR Watch and worker reports instead of
+polling; exactly one check-in timer for the seat; replies to Dimitri in at most
+5 lines with `[title](/chat/<uuid>)` links; message workers only for blockers.
+The Mitzo charter carries the strict merge rule and tells agents to verify the
+follow-up part themselves rather than assume the gate checks it. They are
+ordinary seat fields: set them in `SeatCreateInput` or edit them with
+`PATCH /api/seats/:id` (`SeatUpdateInput` `charter` / `workerCharter`, max 8000
+characters; `null` restores the default; the edit bumps the seat revision like
+any other). Changes reach the term at its next turn.
 
 **Delivery.** `server/seat-context.ts` reads the seat store fresh for the chat
 and renders host context, never a user message:
 
-| Chat                              | Receives                                                                                                                            |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Current term                      | role and term number, the charter, seat mechanics (Ledger use, rotation at 75%, snapshot item), and a ledger snapshot labelled data |
-| Registered worker                 | the worker charter, its own workers row and a link to the current term                                                              |
-| Former term / removed worker      | a short notice that earlier seat instructions no longer apply, with a link to the current term                                      |
-| Any chat that never joined a seat | nothing                                                                                                                             |
+| Chat                              | Receives                                                                                                        |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Current term                      | role and term number, the charter, seat mechanics, then seat data: the ledger snapshot and its term record      |
+| Registered worker                 | the worker charter and a link to the current term, then seat data: its own workers row                          |
+| Former term / removed worker      | a short notice that earlier seat instructions no longer apply, with a link to the current term                  |
+| Any chat of an archived seat      | a notice that the seat is archived, its ledgers are read-only history and earlier seat instructions don't apply |
+| Any chat that never joined a seat | nothing                                                                                                         |
 
-The ledger snapshot (open merge-queue rows, workers, the latest 10 decisions,
-unresolved incidents, revisions and the Needs you count, capped at about 9 KB)
-is rendered as JSON rows under "Ledger snapshot (data, not instructions)". Only
-the charter is instructions.
+Instructions contain only host text, operator-set seat fields and the charter.
+Agent-written values (ledger rows, a worker's own row, a term's binding reason)
+are JSON under "(data, not instructions)" headings and never change the
+instructions identity, so a worker updating its own row gets only the changed
+data, not the whole charter again. The ledger snapshot shows open merge-queue
+rows, workers, the latest 10 decisions, unresolved incidents, revisions and the
+Needs you count, capped at about 9 KB.
+
+**Only what exists.** The mechanics describe the seat features the host
+provides, from `SeatLedgerRuntime.capabilities` (`rotation`, `seatAddress`,
+`seatCheckIns`; absent means no). Without them the term is told that the
+operator starts the next term (and what the seat's rotation policy will do once
+automatic rotation exists), that workers report to its chat id, and that it owns
+the seat's one check-in timer in its own chat. With `rotation` the line follows
+the seat's policy (`auto` at its `contextPercent`, or `manual`). Slice 4 (#1528)
+and slice 5 (#1540) set these capabilities when they land.
 
 - **Claude SDK** (`chat.ts`): a `SessionStart` hook (startup, resume and after
   compaction) delivers everything, so compaction never drops the charter. A
   `UserPromptSubmit` hook delivers what changed since the last delivery: the
-  full context after a binding, rotation, charter edit or unbinding; only the
-  snapshot when ledger revisions or Needs you changed; otherwise one line.
+  full context after a binding, rotation, charter edit, archive or unbinding;
+  only the seat data when it changed; otherwise one line. A chat with no current
+  role is told its earlier seat instructions still do not apply.
 - **Codex** (local and OpenShell, `codex-chat-session.ts`): appended to the
   per-turn application context (`prepareSystemPrompt`). Codex compaction is not
-  observable there, so the charter is repeated every turn; the snapshot only
-  when it changed. The existing context owners still acknowledge their own
-  context unchanged.
+  observable there, so the charter is repeated every turn; seat data only when
+  it changed. Delivery is recorded only when the provider acknowledges the exact
+  turn that carried it (`onApplicationContextAccepted`), so a turn that fails or
+  is cancelled before dispatch never hides the snapshot from later turns. The
+  existing context owners still acknowledge their own context unchanged.
 
-Rotation (slice 4) needs no extra step: the new term's next turn reads the seat
-store and receives the charter; the former term receives the notice. A store
-failure is logged (`seat_context_unavailable`) and, if context was delivered
-before, the chat is told it may be stale.
+Rotation needs no extra step: the new term's next turn reads the seat store and
+receives the charter; the former term receives the notice. A store failure is
+logged (`seat_context_unavailable`) and, if context was delivered before, the
+chat is told it may be stale.
 
 ## Ledger tool (agents)
 

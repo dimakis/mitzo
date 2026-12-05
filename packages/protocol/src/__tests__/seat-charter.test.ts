@@ -68,6 +68,30 @@ describe('seat charters', () => {
     expect(resolveWorkerCharter({ workerCharter: null }).text).toBe(DEFAULT_WORKER_CHARTER);
   });
 
+  it('falls back to the generic charter when a default seat no longer matches its seed', () => {
+    const generic = (seat: {
+      id: string;
+      title: string;
+      scope: string;
+      seatClass: 'work' | 'personal';
+    }) => resolveSeatCharter(seat).text;
+    expect(
+      generic({ id: 'personal-cos', title: 'Personal CoS', scope: 'x', seatClass: 'work' }),
+    ).not.toBe(DEFAULT_SEAT_CHARTERS['personal-cos']);
+    const renamed = generic({ id: 'work-cos', title: 'Ops CoS', scope: 'ops', seatClass: 'work' });
+    expect(renamed).not.toContain('You are the Work Chief of Staff');
+    expect(renamed).toContain('Ops CoS');
+  });
+
+  it('never promises features this base lacks and tells agents to verify follow-ups themselves', () => {
+    for (const text of [...Object.values(DEFAULT_SEAT_CHARTERS), DEFAULT_WORKER_CHARTER]) {
+      expect(text).not.toContain('seat:<');
+      expect(text).not.toContain('moves with rotation');
+    }
+    expect(DEFAULT_SEAT_CHARTERS.mitzo).toContain('Do not assume the gate checks every part');
+    expect(DEFAULT_WORKER_CHARTER).toContain('do not assume the gate checks it');
+  });
+
   it('carries the Mitzo seat merge rules', () => {
     const mitzo = DEFAULT_SEAT_CHARTERS.mitzo;
     for (const rule of [

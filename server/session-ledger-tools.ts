@@ -20,6 +20,7 @@ import { sessionToolOperatorConnection } from './native-host-tool-operator.js';
 import { agentToolAllowed } from './agent-tool-selection.js';
 import { SeatError, type SeatStore } from './seat-store.js';
 import { createLogger } from './logger.js';
+import type { SeatContextCapabilities } from './seat-context.js';
 
 const log = createLogger('session-ledger');
 export const ledgerToolSchemas = { Ledger: LedgerToolInput };
@@ -51,6 +52,11 @@ function joinableSeats(seats: SeatStore, chatId: string) {
 
 export interface SeatLedgerRuntime {
   seats: SeatStore;
+  /**
+   * Seat features this host provides (rotation, seat addressing, seat-owned
+   * check-ins). Seat context only promises what is present; absent means no.
+   */
+  capabilities?: SeatContextCapabilities;
   needsYou(seatId: string, scope: NeedsYouScope): NeedsYouView;
   /** Called after a committed append (not on replay); UI refresh only. */
   changed?(seatId: string): void;
