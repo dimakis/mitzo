@@ -1376,3 +1376,21 @@ describe('the seat rotation policy (slice 6)', () => {
     expect(f.seats.seat('cos').currentTerm).toMatchObject({ term: 2 });
   });
 });
+
+describe('managed seats (slice 6)', () => {
+  it('deletes a never-used seat even after its rotation consent was recorded', () => {
+    const f = fixture();
+    f.seats.createSeat({ id: 'fresh', title: 'Fresh', telosItemId: 'item0004' });
+    f.seats.setRotationAuthority('fresh', f.auth);
+    f.seats.deleteSeat('fresh');
+    expect(() => f.seats.seat('fresh')).toThrow(/Seat not found/);
+  });
+
+  it('a former term of an archived seat is delivered to unchanged; the seat address is refused', () => {
+    const f = fixture();
+    f.seat();
+    f.seats.archiveSeat('cos');
+    expect(f.seats.routeRecipient('chat-a')).toBeNull();
+    expect(() => f.seats.routeRecipient('seat:cos')).toThrow(/No chat holds this seat yet/);
+  });
+});

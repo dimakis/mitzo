@@ -359,7 +359,7 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
   );
   await request(rotating)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'PR train', telosItemId: '9023449ff7a06d01' })
+    .send({ id: 'cos', title: 'PR train', seatClass: 'work', telosItemId: '9023449ff7a06d01' })
     .expect(201);
   // Creating the seat is the operator's consent to automatic rotation.
   expect(seats.rotationAuthority('cos')).toEqual(login);

@@ -852,6 +852,10 @@ export class SeatStore {
           );
         if (Object.values(history).some((count) => count > 0)) throw inUse();
         try {
+          // Rotation consent and check-in counters are settings, not history:
+          // a seat that never held a term is deleted with them.
+          this.db.prepare('DELETE FROM seat_rotation_authority WHERE seat_id=?').run(id);
+          this.db.prepare('DELETE FROM seat_checkins WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seats WHERE id=?').run(id);
         } catch (error) {
           // A table added later (for example rotation state) still references it.
@@ -1496,15 +1500,20 @@ export class SeatStore {
     forwardedFrom: string;
   } | null {
     let seatId: string;
-    if (address.startsWith(SEAT_ADDRESS_PREFIX)) seatId = address.slice(SEAT_ADDRESS_PREFIX.length);
+    const named = address.startsWith(SEAT_ADDRESS_PREFIX);
+    if (named) seatId = address.slice(SEAT_ADDRESS_PREFIX.length);
     else {
       const role = this.chatRole(address);
       if (!role || role.role === 'term') return null;
       seatId = role.seat;
     }
     const seat = this.seat(seatId);
-    if (!seat.currentTerm)
+    if (!seat.currentTerm) {
+      // A former term of a seat nobody holds (for example an archived seat) is
+      // just a chat: deliver to it unchanged. Only a seat address is refused.
+      if (!named) return null;
       throw new SeatError('seat_term_missing', 'No chat holds this seat yet', { seat: seat.id });
+    }
     return {
       seat: seat.id,
       term: seat.currentTerm.term,
