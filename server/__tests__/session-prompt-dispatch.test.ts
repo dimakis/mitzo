@@ -2,7 +2,11 @@ import { expect, it, vi } from 'vitest';
 import { EventStore } from '../event-store.js';
 import type { SessionRegistry, ConnectionRegistry } from '@mitzo/harness';
 import type { SessionPromptDelivery } from '../session-prompt-store.js';
-import { createSessionPromptPort, sessionPromptText } from '../session-prompt-dispatch.js';
+import {
+  createSessionPromptPort,
+  isOperatorCommandId,
+  sessionPromptText,
+} from '../session-prompt-dispatch.js';
 import type { OwnedOrdinaryDispatchInput } from '../ordinary-scoped-command.js';
 import { CollaborationSettingsSchema } from '@mitzo/protocol';
 
@@ -770,4 +774,72 @@ it('reconciles accepted delivery from retained evidence after its recipient chan
   } finally {
     store.close();
   }
+});
+it('makes a due timer or peer prompt wait behind the operator prompt queued in a Claude chat', async () => {
+  const x = fixture('claude-sdk');
+  const pending = vi.fn(() => ['operator-browser-id']);
+  Object.assign(x.events, { getPendingOrdinaryLocalVertexCommandIds: pending });
+  await expect(x.port.inspect('worker', x.delivery.auth)).resolves.toEqual({
+    busy: true,
+    reason: 'recipient_user_queued',
+  });
+  expect(pending).toHaveBeenCalledWith('worker');
+  // Automated prompts already in that queue keep plain FIFO order with this one.
+  pending.mockReturnValue([
+    'session-prompt:other-timer',
+    'agent-message:peer',
+    'collaboration:group-delivery',
+  ]);
+  await expect(x.port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+  pending.mockReturnValue([]);
+  await expect(x.port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+  expect(f.dispatch).not.toHaveBeenCalled();
+});
+it('reports a running turn before a queued operator prompt', async () => {
+  const x = fixture('claude-sdk');
+  const meta = x.events.getSession('worker')!;
+  vi.spyOn(x.events, 'getSession').mockReturnValue({ ...meta, executionPhase: 'RUNNING' });
+  Object.assign(x.events, { getPendingOrdinaryLocalVertexCommandIds: () => ['operator'] });
+  await expect(x.port.inspect('worker', x.delivery.auth)).resolves.toEqual({
+    busy: true,
+    reason: 'recipient_executing',
+  });
+});
+it('makes a due timer wait behind an operator prompt queued in a Codex chat', async () => {
+  const x = fixture('codex');
+  const queued = [{ id: 'operator-browser-id', preview: 'Orchestrate' }];
+  const queueOverview = vi.fn(() => ({ queued, cancelledIds: [], hasMore: false }));
+  const port = createSessionPromptPort({
+    eventStore: x.events,
+    sessionRegistry: x.registry,
+    connRegistry: x.connections,
+    ordinaryCommands: () => ({
+      settledCommandOutcome: vi.fn(),
+      targetedInterruptReceipt: vi.fn(),
+      queueOverview,
+    }),
+  });
+  await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({
+    busy: true,
+    reason: 'recipient_user_queued',
+  });
+  expect(queueOverview).toHaveBeenCalledWith('worker', { accountId: 'recipient-account' });
+  queued.splice(0, 1, { id: 'session-prompt:timer', preview: 'Check PR' });
+  await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+  // An unreadable queue is reported and does not fail the waiting prompt.
+  queueOverview.mockImplementation(() => {
+    throw Error('binding changed');
+  });
+  await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+});
+it('classifies only operator-sent commands as operator prompts', () => {
+  expect(isOperatorCommandId('9b2c4f1e-browser-id')).toBe(true);
+  expect(isOperatorCommandId('sdk-retry:abc')).toBe(true);
+  for (const automated of [
+    'session-prompt:id',
+    'agent-message:id',
+    'collaboration:id',
+    'collaboration-review:id',
+  ])
+    expect(isOperatorCommandId(automated)).toBe(false);
 });

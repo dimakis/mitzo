@@ -865,3 +865,55 @@ it('never claims or begins a dispatch that resumes after its runtime ended', asy
   expect(f.store.getExecutionAdmission('session', 'first')).toBeUndefined();
   expect(f.query.push).not.toHaveBeenCalled();
 });
+const commandStates = (store: EventStore) =>
+  store
+    .getSessionEvents('session')
+    .filter((event) => event.type === 'ordinary_command_state')
+    .map((event) => {
+      const payload = event.payload as { messageId: string; commandState: string };
+      return `${payload.messageId}:${payload.commandState}`;
+    });
+it('shows a prompt sent mid-turn as queued, then running when the turn ends and it starts', async () => {
+  const f = setup(undefined, true);
+  await f.owner.enqueue('first');
+  // Started at once on an idle query: never shown as waiting.
+  expect(commandStates(f.store)).toEqual([]);
+  f.owner.inputObserved('first-input');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  await f.owner.enqueue('second');
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first']);
+  expect(commandStates(f.store)).toEqual(['second:queued']);
+  // A repeated enqueue of the same durable command is not shown twice.
+  await f.owner.enqueue('second');
+  expect(commandStates(f.store)).toEqual(['second:queued']);
+  await f.owner.resultObserved('first-input');
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running']);
+  // A reload rebuilds the same state: the started prompt no longer reads "queued".
+  expect(
+    replayEventsToMessages([
+      ...f.store.getSessionEvents('session'),
+      {
+        seq: 0,
+        type: 'user_message',
+        payload: { v: 2, type: 'user_message', messageId: 'second', text: 'second', ts: 0 },
+      } as never,
+    ]).find((row) => row.messageId === 'second')?.commandState,
+  ).toBe('running');
+});
+it('keeps admission and dispatch when the queued display state cannot be saved', async () => {
+  const f = setup(undefined, true);
+  await f.owner.enqueue('first');
+  f.owner.inputObserved('first-input');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  const original = f.store.append.bind(f.store);
+  const append = vi.spyOn(f.store, 'append').mockImplementation((id, type, payload) => {
+    if (type === 'ordinary_command_state') throw Error('disk full');
+    return original(id, type, payload);
+  });
+  await f.owner.enqueue('second');
+  await f.owner.resultObserved('first-input');
+  append.mockRestore();
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
+  expect(commandStates(f.store)).toEqual([]);
+});

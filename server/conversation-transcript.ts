@@ -175,7 +175,7 @@ function attributeCommands(
     if (
       event.type === 'ordinary_command_state' &&
       typeof p.messageId === 'string' &&
-      ['queued', 'steering', 'steered', 'failed', 'uncertain', 'cancelled'].includes(
+      ['queued', 'running', 'steering', 'steered', 'failed', 'uncertain', 'cancelled'].includes(
         String(p.commandState),
       )
     )

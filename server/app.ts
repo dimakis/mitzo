@@ -4824,10 +4824,9 @@ mountObservedRouter(
                 commandId,
                 registry.findBySessionId(id)?.session,
               );
-      if (
-        result === 'cancelled' &&
-        eventStore.getSessionRuntimeBinding(id)?.harness.implementation === 'codex'
-      )
+      const harness = eventStore.getSessionRuntimeBinding(id)?.harness.implementation;
+      // Claude rows can show "queued" too; a cancelled one must not keep waiting.
+      if (result === 'cancelled' && (harness === 'codex' || harness === 'claude-sdk'))
         eventStore.append(id, 'ordinary_command_state', {
           messageId: commandId,
           commandState: 'cancelled',

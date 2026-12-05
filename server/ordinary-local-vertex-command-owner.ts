@@ -47,6 +47,8 @@ export class OrdinaryLocalVertexCommandOwner {
   #resultDeliveryPending = false;
   #deferredStop?: { requestId: string; resolve(): void; reject(error: unknown): void };
   #interruptTargets = new WeakMap<object, { active: ActiveSdkCommand; native: object }>();
+  /** Commands shown as waiting behind another turn; each later shows running. */
+  #shownQueued = new Set<string>();
   constructor(
     private readonly owners: {
       store: EventStore;
@@ -77,6 +79,24 @@ export class OrdinaryLocalVertexCommandOwner {
   ) {}
   activeCommandId(): string | undefined {
     return this.#active?.commandId ?? this.#dispatchingCommandId;
+  }
+  /** Display state only. A failed write never changes admission or dispatch. */
+  #showCommandState(commandId: string, commandState: 'queued' | 'running') {
+    try {
+      this.owners.store.append(this.owners.sessionId, 'ordinary_command_state', {
+        messageId: commandId,
+        commandState,
+      });
+    } catch (error) {
+      log.warn('SDK command display state could not be saved', {
+        stage: 'command_state',
+        code: 'sdk_command_state_unsaved',
+        sessionId: this.owners.sessionId,
+        commandId,
+        commandState,
+        cause: error instanceof Error ? error.name : typeof error,
+      });
+    }
   }
   #turnLifecycle(commandId: string): OrdinaryTurnLifecycle | undefined {
     const lifecycle = this.owners.turnLifecycle?.(commandId);
@@ -429,6 +449,17 @@ export class OrdinaryLocalVertexCommandOwner {
           this.#pending = [commandId, ...this.#pending.filter((id) => id !== commandId)];
         if (!this.#active) this.#paused = false;
         await this.#dispatch(preparationSignal, commandId);
+        // Durably admitted but waiting behind the current turn: say so, so
+        // the operator sees "queued" rather than an unconfirmed send.
+        if (
+          this.#active?.commandId !== commandId &&
+          this.#dispatchingCommandId !== commandId &&
+          this.#pending.includes(commandId) &&
+          !this.#shownQueued.has(commandId)
+        ) {
+          this.#shownQueued.add(commandId);
+          this.#showCommandState(commandId, 'queued');
+        }
       },
       preparationSignal,
       commandId,
@@ -666,6 +697,7 @@ export class OrdinaryLocalVertexCommandOwner {
     ).token;
     this.#active = { commandId, execution, skillContext, inputReleased: false };
     this.#dispatchingCommandId = undefined;
+    if (this.#shownQueued.delete(commandId)) this.#showCommandState(commandId, 'running');
     // No running turn exists here. SDK control calls are acknowledged before
     // yielding the next frozen user input; tool-result continuations bypass this.
     if (this.owners.query.applySettings) {
