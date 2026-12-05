@@ -5896,6 +5896,17 @@ mountObservedRouter(app, '/api/notifications', notificationRouter(notificationCe
 
 // --- Chief of Staff seat: ledgers outside any transcript; Needs you derives from Inbox ---
 export const seatStore = new SeatStore(join(mitzoDir, 'seats.db'));
+// Mitzo, Work CoS and Personal CoS always exist (permanent-seats.md, 28 Nov).
+try {
+  seatStore.ensurePermanentSeats();
+} catch (error) {
+  // Routes stay mounted and report the store state; the seats are retried at next start.
+  log.error('Permanent seats could not be created', {
+    err: error,
+    stage: 'seat_permanent_setup',
+    code: 'seat_store_unavailable',
+  });
+}
 const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
   needsYouView({
     seatId,
@@ -5931,6 +5942,15 @@ installSeatLedgerRuntime({
   seats: seatStore,
   needsYou: seatNeedsYou,
   changed: () => sseRegistry.broadcast('seats_changed', {}),
+  bindingRequested: (request) => {
+    notificationCenter.seatBindingRequest({
+      requestId: request.id,
+      sessionId: request.chatId,
+      seatTitle: seatStore.seat(request.seat).title,
+      role: request.role,
+    });
+    sseRegistry.broadcast('seats_changed', {});
+  },
 });
 mountObservedRouter(
   app,
@@ -5953,6 +5973,12 @@ mountObservedRouter(
       }
     },
     changed: () => sseRegistry.broadcast('seats_changed', {}),
+    bindingDecided: (request) =>
+      notificationCenter.resolveSeatBindingRequest(
+        request.chatId,
+        request.id,
+        request.status === 'approved' ? 'allowed' : 'denied',
+      ),
   }),
 );
 

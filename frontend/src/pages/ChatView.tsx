@@ -30,6 +30,7 @@ import { readTelosRoleIntent } from '../hooks/useTelosRoleSetup';
 import { AgentLibraryChatLink } from '../components/AgentLibraryChatSource';
 import { markAgentBuilderAssigned } from '../lib/agent-builder-chat';
 import { TelosSourceWorkLink } from '../components/TelosSourceWorkLink';
+import { SeatChatChrome } from '../components/SeatChatLedgers';
 import { SharedConversationAgents as ConversationAgents } from '../components/SharedConversation';
 import { conversationRepositoryLabel } from '../lib/conversation-repository-label';
 import { useCompactionHistory } from '../hooks/useCompactionHistory';
@@ -1880,6 +1881,7 @@ function ChatViewContent() {
           conversationId={activeSessionId ?? undefined}
           hideItemLink={!!telosRoute.data}
         />
+        {!isSymposium && <SeatChatChrome chatId={activeSessionId} />}
         <AgentLibraryChatLink sources={builderSources} />
         {builderLinkError && <p role="alert">{builderLinkError}</p>}
         {isSymposium && (

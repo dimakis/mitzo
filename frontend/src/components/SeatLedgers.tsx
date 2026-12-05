@@ -1,0 +1,433 @@
+import { useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
+import type {
+  NeedsYouView,
+  PrMonitorStatus,
+  SeatLedgerEntry,
+  SeatLedgerName,
+  SeatLedgerView,
+  SeatSummary,
+} from '@mitzo/protocol';
+import { UiIcon } from './UiIcon';
+import { prPagePath, usePrOverviewStatuses } from '../lib/pr-watch-presentation';
+import { usePrWatchRefresh } from '../lib/pr-watch-store';
+import { useSeatLedger, type SeatLedgerRead } from '../hooks/useCosSeat';
+import { useSessionList } from '../hooks/useSessionList';
+import {
+  COS_LEDGER_NAMES,
+  COS_LEDGER_ORDER,
+  authorLabel,
+  formatClock,
+  shortId,
+} from '../lib/cos-seat';
+import { formatAge } from '../lib/needs-you';
+import { recordTitle } from '../lib/record-title';
+import '../styles/cos-seat.css';
+
+export type SeatLedgerViewMode = 'you' | 'agents';
+
+const tone = (value: string): 'success' | 'info' | 'warning' | 'danger' | 'muted' =>
+  (
+    ({
+      ready: 'success',
+      merged: 'success',
+      resolved: 'success',
+      green: 'success',
+      merge: 'success',
+      live: 'success',
+      busy: 'info',
+      waiting: 'info',
+      pending: 'info',
+      mitigated: 'warning',
+      blocked: 'warning',
+      fix: 'warning',
+      human_decision: 'warning',
+      idle: 'muted',
+      offline: 'muted',
+      dropped: 'muted',
+      stuck: 'danger',
+      open: 'danger',
+      red: 'danger',
+    }) as const
+  )[value] ?? 'muted';
+
+function State({ value, label = value }: { value: string; label?: string }) {
+  return (
+    <span className="cos-seat-state" data-tone={tone(value)}>
+      {label.replace(/_/g, ' ')}
+    </span>
+  );
+}
+
+function Row({
+  title,
+  meta,
+  end,
+  to,
+}: {
+  title: ReactNode;
+  meta: ReactNode;
+  end?: ReactNode;
+  to?: string;
+}) {
+  const body = (
+    <>
+      <span className="seat-ledger-row-text">
+        <span>{title}</span>
+        <small>{meta}</small>
+      </span>
+      {end}
+      {to && (
+        <span className="seat-ledger-row-go" aria-hidden="true">
+          <UiIcon name="forward" size={16} />
+        </span>
+      )}
+    </>
+  );
+  return (
+    <li className="seat-ledger-row">
+      {to ? (
+        <Link className="seat-ledger-row-main" to={to}>
+          {body}
+        </Link>
+      ) : (
+        <div className="seat-ledger-row-main">{body}</div>
+      )}
+    </li>
+  );
+}
+
+function entries<L extends Exclude<SeatLedgerName, 'needs_you'>>(view: SeatLedgerRead, _ledger: L) {
+  return (view as SeatLedgerView<L>).entries as SeatLedgerEntry<L>[];
+}
+
+function LedgerRows({
+  ledger,
+  view,
+  chatTitles,
+  now,
+  watched,
+}: {
+  ledger: SeatLedgerName;
+  view: SeatLedgerRead;
+  chatTitles: ReadonlyMap<string, string>;
+  now: number;
+  /** PR Watch statuses keyed by lower-case `owner/name#number`. */
+  watched?: ReadonlyMap<string, PrMonitorStatus>;
+}) {
+  const chat = (id: string) => chatTitles.get(id) || `chat ${shortId(id)}`;
+  let rows: ReactNode[];
+  if (ledger === 'needs_you')
+    rows = (view as NeedsYouView).items.map((item) => (
+      <Row
+        key={item.id}
+        title={item.title}
+        meta={`${item.chat ? item.chat.title || chat(item.chat.id) : 'Inbox'} · ${item.relation === 'unlinked' ? 'other chat' : item.relation} · ${formatAge(item.createdAt, now)}`}
+        end={<State value={item.kind === 'approval' ? 'blocked' : 'pending'} label={item.kind} />}
+        to={item.chat?.href ?? item.inboxHref ?? undefined}
+      />
+    ));
+  else if (ledger === 'merge_queue')
+    rows = [...entries(view, 'merge_queue')]
+      .sort((a, b) => (a.data.order ?? 1e9) - (b.data.order ?? 1e9) || a.key.localeCompare(b.key))
+      .map(({ key, data }) => {
+        // Live PR Watch evidence for the same PR, beside the agent-written row.
+        const live = watched?.get(`${data.pr.repo}#${data.pr.number}`.toLowerCase());
+        return (
+          <Row
+            key={key}
+            title={`${data.order !== undefined ? `${data.order}. ` : ''}#${data.pr.number}${data.title ? ` ${data.title}` : ''}`}
+            meta={
+              <>
+                {data.head && <code>{data.head.slice(0, 8)}</code>} CI {data.ci} · Centaur{' '}
+                {data.centaurOnHead.replace(/_/g, ' ')}
+                {data.deploy ? ` · ${data.deploy}` : ''}
+                {data.deployReadySha ? ` · ready ${data.deployReadySha.slice(0, 8)}` : ''}
+                {live && (
+                  <span className="seat-ledger-live">
+                    {' '}
+                    · PR Watch {live.headShort && <code>{live.headShort}</code>} {live.ci.label} ·{' '}
+                    {live.review.label}
+                    {live.merge.state === 'conflict' || live.merge.state === 'merged'
+                      ? ` · ${live.merge.label}`
+                      : ''}{' '}
+                    · {live.freshness.label}
+                  </span>
+                )}
+              </>
+            }
+            end={<State value={data.gate} />}
+            to={live ? prPagePath(live) : undefined}
+          />
+        );
+      });
+  else if (ledger === 'workers')
+    rows = entries(view, 'workers').map(({ key, data, updatedAt }) => (
+      <Row
+        key={key}
+        title={chat(data.chatId)}
+        meta={`${data.role}${data.owns.length ? ` · owns ${data.owns.join(', ')}` : ''}${data.lastReport ? ` · ${data.lastReport}` : ''} · ${formatClock(updatedAt, now)}`}
+        end={<State value={data.state} />}
+        to={`/chat/${encodeURIComponent(data.chatId)}`}
+      />
+    ));
+  else if (ledger === 'decisions')
+    rows = [...entries(view, 'decisions')]
+      .sort((a, b) => Date.parse(b.data.at) - Date.parse(a.data.at))
+      .map(({ key, data }) => (
+        <Row
+          key={key}
+          title={data.decision}
+          meta={`${data.by} · ${formatClock(Date.parse(data.at), now)}${data.supersedes ? ` · supersedes ${data.supersedes}` : ''} · source message`}
+          to={`/chat/${encodeURIComponent(data.source.chatId)}`}
+        />
+      ));
+  else
+    rows = entries(view, 'incidents').map(({ key, data }) => (
+      <Row
+        key={key}
+        title={data.incident}
+        meta={`Cause: ${data.cause ?? 'unknown'} · Action: ${data.action ?? 'none yet'}`}
+        end={<State value={data.status} />}
+      />
+    ));
+  if (!rows.length)
+    return (
+      <p className="workspace-muted seat-ledger-empty">
+        {ledger === 'needs_you'
+          ? 'Nothing needs you.'
+          : `Nothing in ${COS_LEDGER_NAMES[ledger]} yet.`}
+      </p>
+    );
+  return <ul className="seat-ledger-rows">{rows}</ul>;
+}
+
+function provenance(
+  ledger: SeatLedgerName,
+  view: SeatLedgerRead,
+  chatTitles: ReadonlyMap<string, string>,
+  now: number,
+) {
+  if (ledger === 'needs_you') {
+    const needs = view as NeedsYouView;
+    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}`;
+  }
+  const stored = view as SeatLedgerView;
+  if (!stored.revision) return 'No writes yet. Agents append through the Ledger tool.';
+  return `Revision ${stored.revision} · last written by ${authorLabel(stored.updatedBy, chatTitles)} · ${formatClock(stored.updatedAt!, now)} · every write is kept`;
+}
+
+/** The structured record agents read and append through the Ledger tool. */
+function agentRecord(ledger: SeatLedgerName, view: SeatLedgerRead, summary: SeatSummary) {
+  if (ledger === 'needs_you') return view;
+  const stored = view as SeatLedgerView;
+  return {
+    ledger: stored.ledger,
+    seat: stored.seat,
+    term: summary.seat.currentTerm?.term ?? null,
+    revision: stored.revision,
+    updatedBy: stored.updatedBy,
+    updatedAt: stored.updatedAt ? new Date(stored.updatedAt).toISOString() : null,
+    entries: stored.entries,
+  };
+}
+
+function count(summary: SeatSummary, ledger: SeatLedgerName): number | null {
+  return {
+    needs_you: summary.counts.needsYou,
+    merge_queue: summary.counts.mergeQueue,
+    workers: summary.counts.workers,
+    decisions: null,
+    incidents: summary.counts.openIncidents,
+  }[ledger];
+}
+
+/**
+ * The five seat ledgers (mockup v002): a ledger switch with counts, a You /
+ * Agents switch, the rows and their provenance. Shared by the phone page and
+ * the desktop right panel.
+ */
+export function SeatLedgers({
+  summary,
+  ledger,
+  mode,
+  onLedger,
+  onMode,
+}: {
+  summary: SeatSummary;
+  ledger: SeatLedgerName;
+  mode: SeatLedgerViewMode;
+  onLedger: (ledger: SeatLedgerName) => void;
+  onMode: (mode: SeatLedgerViewMode) => void;
+}) {
+  const read = useSeatLedger(summary.seat.id, ledger);
+  const { sessions } = useSessionList();
+  const chatTitles = useMemo(
+    () => new Map(sessions.map((session) => [session.id, recordTitle(session.summary || '')])),
+    [sessions],
+  );
+  const now = Date.now();
+  // The merge queue shows live PR Watch status beside each agent-written row,
+  // from the same shared overview read as All pull requests (no extra GitHub reads).
+  usePrWatchRefresh({ overview: ledger === 'merge_queue' });
+  const { sorted: prStatuses } = usePrOverviewStatuses();
+  // The same PR can be watched in several chats; statuses arrive most urgent
+  // first, so the first one per PR wins (never a stopped or finished duplicate).
+  const watched = useMemo(() => {
+    const byReference = new Map<string, PrMonitorStatus>();
+    for (const status of prStatuses) {
+      const key = status.reference.toLowerCase();
+      if (!byReference.has(key)) byReference.set(key, status);
+    }
+    return byReference;
+  }, [prStatuses]);
+  // After a switch the previous ledger's value stays until the new read lands; never mix them.
+  const view = read.value?.ledger === ledger ? read.value : null;
+  return (
+    <div className="seat-ledgers">
+      <div className="seat-pills" role="group" aria-label="Ledgers">
+        {COS_LEDGER_ORDER.map((name) => {
+          const value = count(summary, name);
+          const alert = !!value && (name === 'needs_you' || name === 'incidents');
+          return (
+            <button
+              key={name}
+              type="button"
+              aria-pressed={ledger === name}
+              aria-label={value ? `${COS_LEDGER_NAMES[name]}, ${value}` : COS_LEDGER_NAMES[name]}
+              onClick={() => onLedger(name)}
+            >
+              {COS_LEDGER_NAMES[name]}
+              {!!value && (
+                <span className="seat-pill-count" data-alert={alert || undefined}>
+                  {value}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div className="seat-pills" role="group" aria-label="View as">
+        {(['you', 'agents'] as const).map((value) => (
+          <button
+            key={value}
+            type="button"
+            aria-pressed={mode === value}
+            onClick={() => onMode(value)}
+          >
+            {value === 'you' ? 'You' : 'Agents'}
+          </button>
+        ))}
+      </div>
+      <div className="seat-ledger-body" aria-live="polite" aria-busy={read.loading || undefined}>
+        {read.error && (
+          <div className="workspace-load-error" role="alert">
+            <span>
+              {view
+                ? `Couldn’t refresh ${COS_LEDGER_NAMES[ledger]}. Showing the last copy.`
+                : `${COS_LEDGER_NAMES[ledger]} couldn’t be read: ${read.error}`}
+            </span>
+            <button type="button" onClick={read.refresh}>
+              Try again
+            </button>
+          </div>
+        )}
+        {!view && !read.error && <p className="workspace-muted">Reading the ledger…</p>}
+        {view &&
+          (mode === 'agents' ? (
+            <>
+              <pre className="seat-agent-record" tabIndex={0} aria-label="Structured ledger record">
+                {JSON.stringify(agentRecord(ledger, view, summary), null, 2)}
+              </pre>
+              <p className="seat-ledger-provenance">
+                Agents read this with the Ledger tool at term start and on wake; workers append
+                their own reports. Every entry carries its author chat, time and source.
+              </p>
+            </>
+          ) : (
+            <>
+              <LedgerRows
+                ledger={ledger}
+                view={view}
+                chatTitles={chatTitles}
+                now={now}
+                watched={ledger === 'merge_queue' ? watched : undefined}
+              />
+              {ledger === 'needs_you' && (
+                <Link className="seat-ledger-inbox" to="/inbox">
+                  Open Inbox <UiIcon name="forward" size={16} />
+                </Link>
+              )}
+              <p className="seat-ledger-provenance">{provenance(ledger, view, chatTitles, now)}</p>
+            </>
+          ))}
+      </div>
+    </div>
+  );
+}
+
+/** Phone: Ledgers as a page over the seat chat. Back (or Escape) returns to the chat. */
+export function SeatLedgersPage({
+  summary,
+  ledger,
+  mode,
+  onLedger,
+  onMode,
+  onClose,
+}: {
+  summary: SeatSummary;
+  ledger: SeatLedgerName;
+  mode: SeatLedgerViewMode;
+  onLedger: (ledger: SeatLedgerName) => void;
+  onMode: (mode: SeatLedgerViewMode) => void;
+  onClose: () => void;
+}) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    heading.current?.focus();
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [onClose]);
+  return (
+    <section className="seat-ledgers-page" aria-labelledby="seat-ledgers-heading">
+      <button type="button" className="seat-ledgers-back" onClick={onClose}>
+        <UiIcon name="back" size={16} /> Back to chat
+      </button>
+      <h1 id="seat-ledgers-heading" tabIndex={-1}>
+        Ledgers
+      </h1>
+      <p className="workspace-muted seat-ledgers-description">
+        {summary.seat.title} seat · the source of truth outside any one chat
+        {summary.seat.currentTerm ? ` · Term ${summary.seat.currentTerm.term}` : ''}
+      </p>
+      <SeatLedgers
+        summary={summary}
+        ledger={ledger}
+        mode={mode}
+        onLedger={onLedger}
+        onMode={onMode}
+      />
+    </section>
+  );
+}
+
+/** Desktop: the right panel while the seat chat is open. */
+export function SeatLedgersPanel(props: {
+  summary: SeatSummary;
+  ledger: SeatLedgerName;
+  mode: SeatLedgerViewMode;
+  onLedger: (ledger: SeatLedgerName) => void;
+  onMode: (mode: SeatLedgerViewMode) => void;
+}) {
+  return (
+    <section className="seat-ledgers-panel" aria-labelledby="seat-ledgers-panel-heading">
+      <h2 id="seat-ledgers-panel-heading">
+        <UiIcon name="layers" size={16} /> {props.summary.seat.title} ledgers
+      </h2>
+      <SeatLedgers {...props} />
+    </section>
+  );
+}

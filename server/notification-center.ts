@@ -241,6 +241,33 @@ export class NotificationCenter {
       expiresAt,
     });
   }
+  /** A chat asks to become a CoS seat's term or worker (Ledger request_binding). */
+  seatBindingRequest(input: {
+    requestId: string;
+    sessionId: string;
+    seatTitle: string;
+    role: 'term' | 'worker';
+  }): void {
+    this.publish({
+      id: `seat-binding:${input.requestId}`,
+      kind: 'approval',
+      title:
+        input.role === 'term'
+          ? `Make this chat the ${input.seatTitle} term?`
+          : `Register this chat as a ${input.seatTitle} worker?`,
+      body: 'Open the chat to approve or decline. Nothing changes until you decide.',
+      sessionId: input.sessionId,
+    });
+  }
+  resolveSeatBindingRequest(
+    sessionId: string,
+    requestId: string,
+    resolution: 'allowed' | 'denied',
+  ): void {
+    this.assertAvailable();
+    if (this.store.resolveSessionNotice(`seat-binding:${requestId}`, sessionId, resolution))
+      this.changed();
+  }
   resolveSeatAccessRequest(
     sessionId: string,
     requestId: string,

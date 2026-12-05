@@ -2,9 +2,11 @@ import { expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
 
-// Chief of Staff seat entry points (mockup v002, location A): the Today card
-// with every pending request across chats, and the seat pinned first in Chats
-// and the desktop session panel. No backend, provider or model is involved.
+// Permanent seats (CoS seat mockup v002, location A; Mitzo, Work CoS, Personal
+// CoS): the Today cards with every pending request across chats, the seats
+// pinned first in Chats and the desktop session panel, and the seat chat's row,
+// Ledgers (page on phone, right panel on desktop), Seat info and the chat ⋯
+// menu binding. No backend, provider or model is involved.
 test.use({ baseURL: 'https://mitzo-ui.test' });
 
 const mime: Record<string, string> = {
@@ -15,11 +17,14 @@ const mime: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.woff2': 'font/woff2',
 };
-// `GET /api/seats` summary (slice 1 contract, docs/features/cos-seat.md).
+// `GET /api/seats` summaries (docs/features/cos-seat.md).
 const seat = {
   seat: {
-    id: 'chief-of-staff',
-    title: 'Chief of Staff',
+    id: 'mitzo',
+    title: 'Mitzo',
+    scope: 'Project owner: all Mitzo work and the merge queue',
+    seatClass: 'work',
+    permanent: true,
     telosItemId: '9023449ff7a06d01',
     createdAt: Date.now() - 3 * 86_400_000,
     currentTerm: {
@@ -33,7 +38,150 @@ const seat = {
     },
   },
   ledgerRevisions: { merge_queue: 41, workers: 7, decisions: 12, incidents: 9 },
-  counts: { needsYou: 3, mergeQueue: 3, openIncidents: 1, workers: 5 },
+  counts: { needsYou: 3, mergeQueue: 3, openIncidents: 1, workers: 2 },
+  bindingRequests: [],
+};
+const vacant = (id: string, title: string, scope: string, seatClass: string, needsYou: number) => ({
+  seat: {
+    id,
+    title,
+    scope,
+    seatClass,
+    permanent: true,
+    telosItemId: null,
+    createdAt: Date.now() - 3 * 86_400_000,
+    currentTerm: null,
+  },
+  ledgerRevisions: { merge_queue: 0, workers: 0, decisions: 0, incidents: 0 },
+  counts: { needsYou, mergeQueue: 0, openIncidents: 0, workers: 0 },
+  bindingRequests: [],
+});
+const allSeats = [
+  seat,
+  vacant(
+    'work-cos',
+    'Work CoS',
+    'Work: Telos, sessions, pull requests and the work calendar',
+    'work',
+    3,
+  ),
+  vacant('personal-cos', 'Personal CoS', 'Personal life. Never reads work data', 'personal', 0),
+];
+const writtenAt = Date.now() - 20 * 60_000;
+const row = (key: string, data: object) => ({
+  key,
+  revision: 41,
+  updatedBy: 'seat-term-3',
+  updatedAt: writtenAt,
+  source: 'PR Watch',
+  label: 'work',
+  data,
+});
+const storedLedgers: Record<string, object> = {
+  merge_queue: {
+    ledger: 'merge_queue',
+    seat: 'mitzo',
+    revision: 41,
+    updatedBy: 'seat-term-3',
+    updatedAt: writtenAt,
+    entries: [
+      row('dimakis/mitzo#1442', {
+        pr: { repo: 'dimakis/mitzo', number: 1442 },
+        title: 'Symposium transcript origin',
+        order: 1,
+        head: '891dcd1f',
+        ci: 'green',
+        centaurOnHead: 'pending',
+        gate: 'waiting',
+      }),
+      row('dimakis/mitzo#1472', {
+        pr: { repo: 'dimakis/mitzo', number: 1472 },
+        title: 'Resize dividers under file viewer',
+        order: 2,
+        head: '5e0b77a2',
+        ci: 'green',
+        centaurOnHead: 'merge',
+        gate: 'blocked',
+        note: 'after #1442 and a rebase',
+      }),
+    ],
+  },
+  workers: {
+    ledger: 'workers',
+    seat: 'mitzo',
+    revision: 7,
+    updatedBy: 'operator',
+    updatedAt: writtenAt,
+    entries: [
+      row('worker-symposium', {
+        chatId: 'worker-symposium',
+        role: 'Worker',
+        owns: ['#1442'],
+        state: 'busy',
+        lastReport: 'CI green, awaiting Centaur',
+      }),
+      row('worker-telos', {
+        chatId: 'worker-telos',
+        role: 'Worker',
+        owns: ['adoption slice'],
+        state: 'idle',
+      }),
+    ],
+  },
+  decisions: {
+    ledger: 'decisions',
+    seat: 'mitzo',
+    revision: 12,
+    updatedBy: 'seat-term-3',
+    updatedAt: writtenAt,
+    entries: [
+      row('d-1442-first', {
+        decision: '#1442 merges before #1472',
+        by: 'Dimitri',
+        at: new Date(writtenAt).toISOString(),
+        source: { chatId: 'seat-term-3' },
+      }),
+    ],
+  },
+  incidents: {
+    ledger: 'incidents',
+    seat: 'mitzo',
+    revision: 9,
+    updatedBy: 'seat-term-3',
+    updatedAt: writtenAt,
+    entries: [
+      row('contexgin-500', {
+        incident: 'ContexGin /compile returns 500',
+        cause: 'unknown',
+        status: 'open',
+      }),
+    ],
+  },
+};
+const seatDetail = {
+  ...seat,
+  terms: [
+    {
+      term: 3,
+      chatId: 'seat-term-3',
+      startedAt: Date.now() - 86_400_000,
+      endedAt: null,
+      reason: 'Bound by the operator in Mitzo',
+      ledgerRevisions: null,
+      snapshot: null,
+    },
+  ],
+  predecessors: [
+    { chatId: '380edb39', name: 'Marge', note: 'Manual pre-seat term · no receipt', recordedAt: 1 },
+    {
+      chatId: '4db5a298',
+      name: 'Ronald',
+      note: 'Lost to a stuck turn · no receipt',
+      recordedAt: 2,
+    },
+    { chatId: '16a7bade', name: 'Frank', note: 'Manual pre-seat term · no receipt', recordedAt: 3 },
+  ],
+  readableLabels: ['work', 'personal'],
 };
 const sessions = [
   ['seat-term-3', 'Frank'],
@@ -130,7 +278,7 @@ function seatView(items: ReturnType<typeof requests>) {
   const now = Date.now();
   return {
     ledger: 'needs_you',
-    seat: 'chief-of-staff',
+    seat: 'mitzo',
     scope: 'all',
     generatedAt: now,
     count: items.length,
@@ -167,8 +315,10 @@ interface Scenario {
   seat: { status: number; body?: unknown };
   needs: 'ok' | 'fail';
 }
+const posts: Array<{ path: string; body: unknown }> = [];
 async function serve(page: Page, scenario: Scenario) {
   const responses: unknown[] = [];
+  posts.length = 0;
   let answered = false;
   await page.routeWebSocket('**/*', (socket) => socket.close());
   await page.route('**/*', async (route) => {
@@ -189,10 +339,39 @@ async function serve(page: Page, scenario: Scenario) {
         return scenario.seat.body === undefined
           ? route.fulfill({ status: scenario.seat.status, body: 'Not found' })
           : route.fulfill({ status: scenario.seat.status, json: scenario.seat.body });
-      if (path === '/api/seats/chief-of-staff/needs-you')
+      if (path === '/api/seats/mitzo/needs-you' || path === '/api/seats/mitzo/ledgers/needs_you')
         return scenario.needs === 'fail'
           ? route.fulfill({ status: 503, json: { code: 'seat_store_unavailable' } })
           : route.fulfill({ json: seatView(pending()) });
+      if (path === '/api/seats/mitzo') return route.fulfill({ json: seatDetail });
+      const ledger = path.match(/^\/api\/seats\/mitzo\/ledgers\/(\w+)$/)?.[1];
+      if (ledger && storedLedgers[ledger]) return route.fulfill({ json: storedLedgers[ledger] });
+      if (route.request().method() === 'POST' && path.startsWith('/api/seats/')) {
+        posts.push({ path, body: route.request().postDataJSON() });
+        return route.fulfill({ status: 201, json: { term: { term: 1 } } });
+      }
+      if (path === '/api/session-timers')
+        return route.fulfill({
+          json: [
+            {
+              id: 't1',
+              sessionId: 'seat-term-3',
+              prompt: 'Check in on the merge queue',
+              intervalMinutes: 30,
+              maxRuns: null,
+              revision: 1,
+              status: 'active',
+              createdBy: 'user',
+              sourceSessionId: null,
+              createdAt: 1,
+              updatedAt: 1,
+              nextRunAt: Date.now() + 25 * 60_000,
+              lastRunAt: null,
+              runCount: 0,
+              lastError: null,
+            },
+          ],
+        });
       if (path.endsWith('/respond')) {
         responses.push(route.request().postDataJSON());
         answered = true;
@@ -253,30 +432,36 @@ async function noHorizontalOverflow(page: Page) {
   );
 }
 
-test('Today seat card gathers every waiting request with age, expiry and a one-tap jump', async ({
+test('Today shows the three seats and gathers every waiting request with a one-tap jump', async ({
   page,
   isMobile,
 }, testInfo) => {
   const responses = await serve(page, {
-    seat: { status: 200, body: { seats: [seat] } },
+    seat: { status: 200, body: { seats: allSeats } },
     needs: 'ok',
   });
   if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
-  const card = page.getByRole('region', { name: 'Chief of Staff' });
+  const card = page.getByRole('region', { name: 'Mitzo', exact: true });
   await expect(card.getByText('Ready', { exact: true })).toBeVisible();
-  await expect(card.getByText('Term 3 · Frank · context 38%', { exact: true })).toBeVisible();
-  // The card sits above Pinned to Today; no new tab or rail item exists.
-  const cardBox = (await card.boundingBox())!;
+  await expect(card.getByText(/^Term 3 · Frank · context 38% · check-in /)).toBeVisible();
+  for (const name of ['Work CoS', 'Personal CoS']) {
+    const other = page.getByRole('region', { name, exact: true });
+    await expect(other.getByText('No term', { exact: true })).toBeVisible();
+    await expect(other.getByRole('button', { name: 'Choose a chat' })).toBeVisible();
+  }
+  // The cards and Needs you sit above Pinned to Today; no new tab or rail item exists.
+  const needs = page.getByRole('region', { name: 'Needs you' });
+  const needsBox = (await needs.boundingBox())!;
   const pinned = (await page.getByRole('heading', { name: 'Pinned to Today' }).boundingBox())!;
-  expect(cardBox.y + cardBox.height).toBeLessThanOrEqual(pinned.y);
-  await expect(page.getByRole('link', { name: 'Chief of Staff', exact: true })).toHaveCount(0);
+  expect(needsBox.y + needsBox.height).toBeLessThanOrEqual(pinned.y);
+  await expect(page.getByRole('link', { name: 'Mitzo', exact: true })).toHaveCount(0);
 
   await expect(card.getByRole('link', { name: 'Open Merge queue: 3' })).toHaveAttribute(
     'href',
     '/chat/seat-term-3?ledgers=merge_queue',
   );
-  const openSeat = card.getByRole('link', { name: 'Open seat', exact: true });
+  const openSeat = card.getByRole('link', { name: 'Open Mitzo', exact: true });
   await expect(openSeat).toHaveAttribute('href', '/chat/seat-term-3');
   // The primary label must be legible: page link color must not match its fill.
   await expect(openSeat).toHaveText('Open seat');
@@ -287,7 +472,7 @@ test('Today seat card gathers every waiting request with age, expiry and a one-t
   expect(color).not.toBe(background);
   await countLabelsFit(page);
   await expect(page.getByText(/Invalid Date/)).toHaveCount(0);
-  const rows = card.getByRole('listitem');
+  const rows = needs.getByRole('listitem');
   await expect(rows).toHaveCount(3);
   // Soonest deadline first, urgent when under two minutes.
   await expect(rows.first()).toHaveAttribute('data-urgent', 'true');
@@ -297,7 +482,14 @@ test('Today seat card gathers every waiting request with age, expiry and a one-t
   await expect(rows.nth(2)).toContainText('Ship Deploy 2 without the adoption slice?');
   const jump = rows.first().getByRole('link', { name: /^Open chat: Deploy 2 worker: Symposium/ });
   await expect(jump).toHaveAttribute('href', '/chat/worker-symposium');
-  for (const target of [jump, card.getByRole('button', { name: 'Show Needs you: 3' })]) {
+  for (const target of [
+    jump,
+    card.getByRole('link', { name: 'Open Needs you: 3' }),
+    page
+      .getByRole('region', { name: 'Work CoS' })
+      .getByRole('button', { name: 'Show Needs you: 3' }),
+    card.getByRole('button', { name: 'Mitzo seat info' }),
+  ]) {
     const box = (await target.boundingBox())!;
     expect(box.height).toBeGreaterThanOrEqual(43.5);
   }
@@ -308,7 +500,7 @@ test('Today seat card gathers every waiting request with age, expiry and a one-t
     .first()
     .getByRole('button', { name: /gh pr checks/ })
     .click();
-  const detail = card.getByRole('region', { name: 'Notification details' });
+  const detail = needs.getByRole('region', { name: 'Notification details' });
   await expect(detail.getByRole('button', { name: 'Allow once' })).toBeVisible();
   await noHorizontalOverflow(page);
   await page.screenshot({
@@ -316,10 +508,10 @@ test('Today seat card gathers every waiting request with age, expiry and a one-t
     fullPage: true,
   });
   await detail.getByRole('button', { name: 'Allow once' }).click();
-  await expect(card.getByRole('status').filter({ hasText: 'Allowed once' })).toBeVisible();
+  await expect(needs.getByRole('status').filter({ hasText: 'Allowed once' })).toBeVisible();
   expect(responses).toEqual([{ sessionId: 'worker-symposium', decision: 'once' }]);
   // Only the seat view's decisions are offered: no session-wide grant from Today.
-  await expect(card.getByRole('button', { name: 'Allow for session' })).toHaveCount(0);
+  await expect(needs.getByRole('button', { name: 'Allow for session' })).toHaveCount(0);
   await expect(rows).toHaveCount(2);
 
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
@@ -333,28 +525,27 @@ test('Today seat card stays honest when the seat store and request feed are unav
   await serve(page, { seat: { status: 404 }, needs: 'fail' });
   if (isMobile) await page.setViewportSize({ width: 320, height: 700 });
   await page.goto('/');
-  const card = page.getByRole('region', { name: 'Chief of Staff' });
+  const card = page.getByRole('region', { name: 'Seats', exact: true });
   await expect(card.getByText('Unavailable', { exact: true })).toBeVisible();
   await expect(card.getByText('Ready', { exact: true })).toHaveCount(0);
-  await expect(card.getByRole('img', { name: 'Merge queue: unavailable' })).toBeVisible();
-  await expect(card.getByRole('img', { name: 'Needs you: unavailable' })).toBeVisible();
-  await expect(card.getByText(/couldn’t load requests from your chats/)).toBeVisible();
-  await expect(card.getByRole('link', { name: 'Open seat' })).toHaveCount(0);
-  // 320px: "Merge queue" wraps inside its tile instead of truncating.
-  await countLabelsFit(page);
+  await expect(card.getByText('This Mitzo doesn’t have the seat store yet.')).toBeVisible();
+  await expect(page.getByText(/couldn’t load requests from your chats/)).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Open Mitzo' })).toHaveCount(0);
   await noHorizontalOverflow(page);
   await page.screenshot({ path: testInfo.outputPath('cos-seat-unavailable.png'), fullPage: true });
 });
 
-test('the seat is pinned as the first Chats row and opens its current term', async ({
+test('the three seats are pinned as the first Chats rows and Mitzo opens its current term', async ({
   page,
   isMobile,
 }, testInfo) => {
-  await serve(page, { seat: { status: 200, body: { seats: [seat] } }, needs: 'ok' });
+  await serve(page, { seat: { status: 200, body: { seats: allSeats } }, needs: 'ok' });
   if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/sessions');
-  const row = page.getByRole('button', { name: /^Chief of Staff, Seat · Term 3, 3 need you$/ });
+  const row = page.getByRole('button', { name: /^Mitzo, Seat · Term 3, 3 need you$/ });
   await expect(row).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Work CoS, Seat · no term/ })).toBeVisible();
+  await expect(page.getByRole('button', { name: /^Personal CoS, Seat · no term/ })).toBeVisible();
   const box = (await row.boundingBox())!;
   expect(box.height).toBeGreaterThanOrEqual(43.5);
   const firstConversation = (await page
@@ -368,8 +559,105 @@ test('the seat is pinned as the first Chats row and opens its current term', asy
   await expect(page).toHaveURL(/\/chat\/seat-term-3$/);
   if (!isMobile) {
     // The desktop chat view's session panel pins the same row, marked current.
-    const panelRow = page.getByRole('button', { name: /^Chief of Staff, Seat · Term 3/ });
+    const panelRow = page.getByRole('button', { name: /^Mitzo, Seat · Term 3/ });
     await expect(panelRow).toHaveAttribute('aria-current', 'true');
     await page.screenshot({ path: testInfo.outputPath('cos-seat-desktop-panel.png') });
   }
+});
+
+test('the seat chat shows its row, Ledgers (page on phone, panel on desktop) and Seat info', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  await serve(page, { seat: { status: 200, body: { seats: allSeats } }, needs: 'ok' });
+  if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/chat/seat-term-3');
+  const seatRow = page.getByRole('group', { name: 'Mitzo seat' });
+  await expect(seatRow.getByRole('button', { name: /Ledgers/ })).toBeVisible();
+  await expect(seatRow.getByText('3 need you')).toBeVisible();
+  const term = seatRow.getByRole('button', {
+    name: 'Mitzo seat info: term 3, 38% context, new term at 75%',
+  });
+  await expect(term).toBeVisible();
+  await expect(seatRow.getByRole('button', { name: /next check-in/ })).toContainText('Check-in');
+  // Every seat-row control keeps a 44px touch target.
+  for (const control of await seatRow.getByRole('button').all())
+    expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  // The composer is unchanged and still present.
+  await expect(page.getByRole('textbox').first()).toBeVisible();
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-chat-row.png') });
+
+  await seatRow.getByRole('button', { name: /Ledgers/ }).click();
+  await expect(page).toHaveURL(/\?ledgers=needs_you$/);
+  const surface = isMobile
+    ? page.getByRole('region', { name: 'Ledgers', exact: true })
+    : page.getByRole('region', { name: 'Mitzo ledgers', exact: true });
+  await expect(surface.getByText('Ship Deploy 2 without the adoption slice?')).toBeVisible();
+  await expect(surface.getByText(/View of Inbox across every chat · live/)).toBeVisible();
+  await surface.getByRole('button', { name: 'Merge queue, 3' }).click();
+  await expect(surface.getByText('1. #1442 Symposium transcript origin')).toBeVisible();
+  await expect(
+    surface.getByText(/Revision 41 · last written by Frank · .* · every write is kept/),
+  ).toBeVisible();
+  await noHorizontalOverflow(page);
+  await page.screenshot({
+    path: testInfo.outputPath(
+      isMobile ? 'cos-seat-ledgers-page.png' : 'cos-seat-ledgers-panel.png',
+    ),
+  });
+  await surface.getByRole('button', { name: 'Agents' }).click();
+  await expect(surface.getByLabel('Structured ledger record')).toContainText('"revision": 41');
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-ledgers-agents.png') });
+  if (isMobile) {
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('region', { name: 'Ledgers', exact: true })).toHaveCount(0);
+    await expect(page).toHaveURL(/\/chat\/seat-term-3$/);
+  }
+
+  // Keyboard open, so focus return is checked the same way in WebKit and Chromium.
+  await term.focus();
+  await page.keyboard.press('Enter');
+  const info = page.getByRole('dialog', { name: 'Mitzo seat' });
+  await expect(info.getByText('Merges only through the exact-head gate')).toBeVisible();
+  const terms = info.getByRole('list', { name: 'Terms' });
+  await expect(terms.getByRole('listitem')).toHaveCount(4);
+  await expect(terms.getByRole('listitem').nth(1)).toContainText('Before the seat · Marge');
+  await expect(info.getByText(/every 30 min \(term chat timer\)/)).toBeVisible();
+  await expect(info.getByRole('button', { name: /Remove worker/ })).toHaveCount(2);
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-info.png'), fullPage: true });
+  await page.keyboard.press('Escape');
+  await expect(info).toHaveCount(0);
+  await expect(term).toBeFocused();
+});
+
+test('a chat ⋯ menu makes the chat a seat term after confirmation', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  test.skip(isMobile, 'The context menu is right-click on desktop; phone uses the same dialog.');
+  await serve(page, { seat: { status: 200, body: { seats: allSeats } }, needs: 'ok' });
+  await page.goto('/sessions');
+  await page.getByText('Investigator: multi-agent sessions', { exact: true }).first().click({
+    button: 'right',
+  });
+  await page
+    .getByRole('button', { name: 'Seat…' })
+    .or(page.getByRole('menuitem', { name: 'Seat…' }))
+    .first()
+    .click();
+  const dialog = page.getByRole('dialog', { name: 'Seat for Investigator: multi-agent sessions' });
+  await dialog.getByRole('button', { name: 'Make this chat the Work CoS term' }).click();
+  await expect(dialog.getByText(/This chat becomes Term 1/)).toBeVisible();
+  expect(posts).toEqual([]);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-bind-confirm.png') });
+  await dialog.getByRole('button', { name: 'Make this chat the Work CoS term' }).click();
+  await expect(dialog.getByRole('status')).toHaveText('This chat is now Work CoS Term 1.');
+  expect(posts).toEqual([
+    {
+      path: '/api/seats/work-cos/terms',
+      body: expect.objectContaining({ chatId: 'investigator', expectedTerm: 0 }),
+    },
+  ]);
 });

@@ -30,6 +30,9 @@ import { readTelosRoleIntent } from '../hooks/useTelosRoleSetup';
 import { AgentLibraryChatLink } from '../components/AgentLibraryChatSource';
 import { markAgentBuilderAssigned } from '../lib/agent-builder-chat';
 import { TelosSourceWorkLink } from '../components/TelosSourceWorkLink';
+import { SeatChatRow } from '../components/SeatChatRow';
+import { useChatSeats, useSeatLedgerParam } from '../hooks/useSeatChat';
+import { SeatLedgersPanelHost } from '../components/SeatChatLedgers';
 import { SharedConversationAgents as ConversationAgents } from '../components/SharedConversation';
 import { conversationRepositoryLabel } from '../lib/conversation-repository-label';
 import { useCompactionHistory } from '../hooks/useCompactionHistory';
@@ -146,6 +149,9 @@ function DesktopChatViewContent() {
   const connection = useConnection();
   const tokens = useTokens();
   const activeSessionId = useMitzoStore((s) => s.sessions.active);
+  // The seat chat shows its ledgers in the right panel (mockup v002).
+  const { summaries: chatSeats, seat: chatSeat } = useChatSeats(activeSessionId);
+  const seatLedgerParam = useSeatLedgerParam();
   const historyPages = useHistoryPages(activeSessionId);
   const sessionMetadataRevision = useMitzoStore((s) => s.sessionMetadataRevision);
   const isSessionMetadataCurrent = useMitzoStore((s) => s.isSessionMetadataCurrent);
@@ -1869,6 +1875,13 @@ function DesktopChatViewContent() {
               conversationId={activeSessionId ?? undefined}
               hideItemLink={!!telosRoute.data}
             />
+            {!isSymposium && (
+              <SeatChatRow
+                chatId={activeSessionId}
+                summaries={chatSeats}
+                onOpenLedgers={() => seatLedgerParam.open(seatLedgerParam.ledger ?? 'needs_you')}
+              />
+            )}
             <AgentLibraryChatLink sources={builderSources} />
             {builderLinkError && <p role="alert">{builderLinkError}</p>}
             {isSymposium && (
@@ -2352,7 +2365,10 @@ function DesktopChatViewContent() {
           </TelosChatRouteLayout>
         </div>
       }
-      right={<CommandCenter />}
+      right={
+        chatSeat && !isSymposium ? <SeatLedgersPanelHost summary={chatSeat} /> : <CommandCenter />
+      }
+      rightOpenRequest={chatSeat ? seatLedgerParam.ledger : null}
       statusBar={
         <StatusBar
           connected={connected}

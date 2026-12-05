@@ -165,7 +165,13 @@ function fixture(runtime: Binding = binding(), pageSize?: number) {
       s.leases.release(claim);
     }
   };
-  const publish = (findings: PrMonitorFinding[], head = HEAD, baseline = false, id_ = id) =>
+  const publish = (
+    findings: PrMonitorFinding[],
+    head = HEAD,
+    baseline = false,
+    id_ = id,
+    state: 'open' | 'merged' | 'closed' = 'open',
+  ) =>
     claimed(id_, (claim, now) => {
       const view = s.read(OP, CHAT, id_);
       return s.publish({
@@ -178,7 +184,7 @@ function fixture(runtime: Binding = binding(), pageSize?: number) {
         expectedSnapshotRevision: view.subscription.snapshotRevision,
         snapshot: {
           title: 'Example',
-          state: 'open',
+          state,
           headSha: head,
           baseSha: 'c'.repeat(40),
           complete: true,
@@ -209,14 +215,14 @@ function fixture(runtime: Binding = binding(), pageSize?: number) {
     execution: vi.fn((_: string) => structuredClone(execution) as typeof execution),
     persistent: vi.fn(() => true),
     loginCurrent: vi.fn((_: { id: string; expiresAt: number }) => true),
-    fence: vi.fn((_c: string, _s: string) => undefined as void),
+    fence: vi.fn((_c: string, _s: string, _terminal?: boolean) => undefined as void),
   };
   const wakes = createPrMonitorDelivery({
     store: s,
     execution: (cid) => ports.execution(cid),
     hasPersistentRevocationAuthority: () => ports.persistent(),
     isLoginCurrent: (auth) => ports.loginCurrent(auth),
-    fence: (cid, sid) => ports.fence(cid, sid),
+    fence: (cid, sid, terminal) => ports.fence(cid, sid, terminal),
     ...(pageSize ? { pageSize } : {}),
   });
   // Native ordinary admission boundary: busy state, admission and its receipt.
@@ -318,6 +324,81 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
       commandId: delivery.commandId,
     });
     expect(wakes).toBe(1);
+  });
+
+  it('wakes once on a merged PR, past the hourly cap, while stale problem wakes are cancelled', async () => {
+    const f = fixture();
+    f.watch(() => ({}));
+    f.publish([], HEAD, true);
+    f.publish([failure()]);
+    // The chat is busy, so the CI failure wake stays queued...
+    f.port.inspect.mockResolvedValue({ busy: true });
+    await f.service.tick();
+    expect(f.prompts.deliveries(['pending'])).toHaveLength(1);
+    // ...then the PR merges: the failure is stale; only the milestone remains.
+    const merged: PrMonitorFinding = {
+      kind: 'pr_merged',
+      sourceIds: [`merged:${HEAD}`],
+      summary: 'The pull request was merged.',
+      references: [],
+      truncated: false,
+    };
+    const view = f.publish([failure(), merged], HEAD, false, f.id, 'merged');
+    expect(view.subscription.lifecycle).toBe('merged');
+    expect(view.outbox?.eventIds).toHaveLength(1);
+    f.port.inspect.mockResolvedValue({ busy: false });
+    await f.service.tick();
+    await f.service.tick();
+    expect(f.port.deliver).toHaveBeenCalledTimes(1);
+    const text = sessionPromptText(f.port.deliver.mock.calls[0]![0]);
+    expect(text).toContain('Merged: "The pull request was merged."');
+    expect(text).not.toContain('CI failed');
+    expect(text).toContain('record completion evidence');
+    // The terminal fence is used: observation would refuse a merged row.
+    expect(f.ports.fence).toHaveBeenCalledWith(CHAT, f.id, true);
+    expect(
+      f.prompts.deliveries().filter((d) => d.state === 'cancelled').length,
+    ).toBeGreaterThanOrEqual(1);
+    // Once its final wake is recorded, the finished PR's outbox is retired so
+    // later wake collections never re-read it.
+    await f.service.tick();
+    expect(f.s.read(OP, CHAT, f.id).outbox).toBeNull();
+    expect(f.s.wakeCandidates(Date.now() + 3_600_000)).toEqual([]);
+    expect(f.port.deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('names milestone wakes (CI green, merge verdict) with their own next step', async () => {
+    const f = fixture();
+    f.watch(() => ({}));
+    f.publish([], HEAD, true);
+    f.publish([
+      {
+        kind: 'ci_passed',
+        sourceIds: ['ci-passed:x'],
+        summary: 'All current-head CI jobs passed.',
+        references: [],
+        truncated: false,
+      },
+      {
+        kind: 'review_approved',
+        sourceIds: ['comment:9:head:rev'],
+        summary: 'Centaur recommends merge for this head.',
+        references: [
+          {
+            kind: 'comment',
+            id: '9',
+            url: 'https://github.com/owner/repo/pull/7#issuecomment-9',
+          },
+        ],
+        truncated: false,
+      },
+    ]);
+    await f.service.tick();
+    const text = sessionPromptText(f.port.deliver.mock.calls[0]![0]);
+    expect(text).toContain('CI passed:');
+    expect(text).toContain('Review recommends merge:');
+    expect(text).toContain('#issuecomment-9');
+    expect(text).toContain('required merge gate');
   });
 
   it('ignores duplicate polls, webhooks and ticks for the same event and head', async () => {
@@ -614,7 +695,7 @@ describe('PR Watch wake delivery through the ordinary prompt queue', () => {
       state: 'cancelled',
       reason: 'connection_unavailable',
     });
-    expect(f.ports.fence).toHaveBeenCalledWith(CHAT, f.id);
+    expect(f.ports.fence).toHaveBeenCalledWith(CHAT, f.id, false);
   });
 
   it('keeps a wake queued when shutdown closes the fence mid-admission, then wakes once after restart', async () => {

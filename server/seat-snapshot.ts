@@ -128,10 +128,17 @@ export function snapshotSeat(input: {
   now?: number;
 }): SeatSnapshotReceipt & { ledgerRevisions: LedgerRevisions } {
   const at = input.now ?? Date.now();
+  const target = input.seats.seat(input.seatId).telosItemId;
+  // Permanent seats start without one; the operator sets it in Seat info.
+  if (!target)
+    throw new SeatError(
+      'seat_snapshot_target_missing',
+      'Set the Telos item for handover snapshots in Seat info first',
+      { seat: input.seatId },
+    );
+  const itemId: string = target;
   let rendered: ReturnType<typeof renderSeatSnapshot>;
-  let itemId: string;
   try {
-    itemId = input.seats.seat(input.seatId).telosItemId;
     rendered = renderSeatSnapshot({ ...input, at });
   } catch (cause) {
     log.error('Seat snapshot render failed', {
@@ -214,6 +221,9 @@ export function handoverSeat(input: {
       seat: seat.id,
       currentTerm: current,
     });
+  // Refuse a chat that can't hold the seat before saving a snapshot for a
+  // rotation that would never happen; startTerm checks again in its transaction.
+  input.seats.assertCanJoin(seat.id, input.newChatId, 'term');
   const start = {
     seatId: input.seatId,
     chatId: input.newChatId,

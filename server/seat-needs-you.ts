@@ -152,8 +152,10 @@ export function needsYouView(input: {
   now?: number;
 }): NeedsYouView {
   const now = input.now ?? Date.now();
-  const scope = input.scope ?? 'all';
-  input.seats.seat(input.seatId);
+  // Inbox spans work chats. A personal seat sees only its own chats' requests,
+  // which the label policy keeps free of work data.
+  const personal = input.seats.seat(input.seatId).seatClass === 'personal';
+  const scope = personal ? 'seat' : (input.scope ?? 'all');
   const termChats = new Set(input.seats.terms(input.seatId).map((term) => term.chatId));
   const workerChats = new Set(
     input.seats.ledger(input.seatId, 'workers').entries.map((entry) => entry.data.chatId),

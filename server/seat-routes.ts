@@ -3,7 +3,11 @@ import { z } from 'zod';
 import {
   NeedsYouScope,
   SeatLedgerName,
+  SeatPredecessorInput,
+  seatReadableLabels,
   type NeedsYouView,
+  type SeatBindingRequest,
+  type SeatDetail,
   type SeatSummary,
 } from '@mitzo/protocol';
 import { SeatError, type SeatStore } from './seat-store.js';
@@ -22,16 +26,29 @@ const createBody = z.strictObject({
   title: z.string().trim().min(1).max(200),
   telosItemId: z.string().regex(/^[a-z0-9]{8,64}$/),
 });
+const chatId = z.string().min(1).max(200);
 const termBody = z.strictObject({
-  chatId: z.string().min(1).max(200),
+  chatId,
   reason: z.string().trim().min(1).max(500),
   expectedTerm: z.number().int().nonnegative(),
   requestId: z.uuid(),
+  predecessors: z.array(SeatPredecessorInput).max(10).optional(),
 });
 const snapshotBody = z.strictObject({
   reason: z.string().trim().min(1).max(500),
   requestId: z.uuid(),
 });
+const patchBody = z.strictObject({ telosItemId: z.string().regex(/^[a-z0-9]{8,64}$/) });
+const workerBody = z.strictObject({
+  chatId,
+  role: z.string().trim().min(1).max(120),
+  requestId: z.uuid(),
+});
+const removeWorkerBody = z.strictObject({ chatId, requestId: z.uuid() });
+const predecessorsBody = z.strictObject({
+  predecessors: z.array(SeatPredecessorInput).min(1).max(10),
+});
+const decisionBody = z.strictObject({ decision: z.enum(['approve', 'decline']) });
 
 export interface SeatRouteDeps {
   seats: SeatStore;
@@ -42,12 +59,20 @@ export interface SeatRouteDeps {
   /** The snapshot destination must exist before a seat can rely on it at handover. */
   telosItemExists(itemId: string): boolean;
   changed?(seatId: string): void;
+  /** A binding request was decided: settle its Inbox approval. */
+  bindingDecided?(request: SeatBindingRequest): void;
 }
 
 function summary(deps: SeatRouteDeps, id: string): SeatSummary {
   const seat = deps.seats.seat(id);
   return {
     seat,
+    bindingRequests: deps.seats.bindingRequests({ seatId: id, pending: true }),
+    workerChatIds: deps.seats.ledger(id, 'workers').entries.map((entry) => entry.key),
+    formerTerms: deps.seats
+      .terms(id)
+      .filter((term) => term.endedAt !== null)
+      .map((term) => ({ chatId: term.chatId, term: term.term })),
     ledgerRevisions: deps.seats.ledgerRevisions(id),
     counts: {
       needsYou: deps.needsYou(id, 'all').count,
@@ -66,9 +91,14 @@ function fail(res: Parameters<RequestHandler>[1], error: unknown, stage: string,
   if (error instanceof SeatError)
     return res
       .status(
-        error.code === 'seat_not_found'
+        error.code === 'seat_not_found' || error.code === 'binding_not_found'
           ? 404
-          : ['seat_invalid', 'ledger_entry_invalid', 'ledger_derived'].includes(error.code)
+          : [
+                'seat_invalid',
+                'ledger_entry_invalid',
+                'ledger_derived',
+                'ledger_label_forbidden',
+              ].includes(error.code)
             ? 400
             : 409,
       )
@@ -85,6 +115,20 @@ function fail(res: Parameters<RequestHandler>[1], error: unknown, stage: string,
  */
 export function seatRouter(deps: SeatRouteDeps) {
   const router = Router();
+  const settled = (request: SeatBindingRequest) => {
+    try {
+      deps.bindingDecided?.(request);
+    } catch (error) {
+      // The decision is stored; only the Inbox card may stay until it is archived.
+      log.warn('Seat binding notice not settled', {
+        err: error,
+        stage: 'seat_binding_notice',
+        code: 'seat_binding_notice_failed',
+        requestId: request.id,
+        seatId: request.seat,
+      });
+    }
+  };
   router.use(deps.operatorAuth, (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     next();
@@ -112,12 +156,148 @@ export function seatRouter(deps: SeatRouteDeps) {
       fail(res, error, 'seat_create', body.data.id);
     }
   });
+  /** A chat's seats and binding requests: the seat row and the ⋯ menu read this. */
+  router.get('/chat/:chatId', (req, res) => {
+    const parsed = chatId.safeParse(req.params.chatId);
+    if (!parsed.success) return res.status(400).json({ status: 'refused', code: 'chat_invalid' });
+    try {
+      res.json(deps.seats.chatMembership(parsed.data));
+    } catch (error) {
+      fail(res, error, 'seat_chat_membership');
+    }
+  });
+  /**
+   * Operator decision on an agent's binding request. Approval applies the same
+   * effect as the operator's own bind (a term handover or a worker
+   * registration) using the request id, so an interrupted approval replays.
+   */
+  router.post('/bindings/:requestId/decision', (req, res) => {
+    const requestId = z.uuid().safeParse(req.params.requestId);
+    const body = decisionBody.safeParse(req.body);
+    if (!requestId.success || !body.success)
+      return res.status(400).json({ status: 'refused', code: 'binding_decision_invalid' });
+    let seatId: string | undefined;
+    try {
+      const request = deps.seats.bindingRequest(requestId.data);
+      seatId = request.seat;
+      if (request.status !== 'pending')
+        return res.status(409).json({
+          status: 'refused',
+          code: 'binding_not_pending',
+          message: 'This request was already decided',
+          request,
+        });
+      let result: SeatBindingRequest['result'] = null;
+      if (body.data.decision === 'approve') {
+        if (request.role === 'term') {
+          const seat = deps.seats.seat(request.seat);
+          const handover = handoverSeat({
+            seats: deps.seats,
+            seatId: request.seat,
+            sink: deps.sink,
+            newChatId: request.chatId,
+            expectedTerm: seat.currentTerm?.term ?? 0,
+            reason: `Approved request: ${request.reason}`,
+            requestId: request.id,
+            ...(seat.currentTerm ? { needsYou: deps.needsYou(request.seat, 'all') } : {}),
+          });
+          if (request.predecessors.length)
+            deps.seats.addPredecessors(request.seat, request.predecessors);
+          result = { term: handover.term.term };
+        } else {
+          const receipt = deps.seats.registerWorker({
+            seatId: request.seat,
+            chatId: request.chatId,
+            role: request.workerRole ?? 'Worker',
+            requestId: request.id,
+            source: `Approved request: ${request.reason}`,
+          });
+          result = { workersRevision: receipt.revision };
+        }
+      }
+      const decided = deps.seats.decideBinding(
+        request.id,
+        body.data.decision === 'approve' ? 'approved' : 'declined',
+        result,
+      );
+      settled(decided);
+      deps.changed?.(decided.seat);
+      res.json(decided);
+    } catch (error) {
+      fail(res, error, 'seat_binding_decision', seatId);
+    }
+  });
   router.get('/:id', (req, res) => {
     const { id } = seatParams.parse(req.params);
     try {
-      res.json({ ...summary(deps, id), terms: deps.seats.terms(id) });
+      const base = summary(deps, id);
+      const detail: SeatDetail = {
+        ...base,
+        terms: deps.seats.terms(id),
+        predecessors: deps.seats.predecessors(id),
+        readableLabels: seatReadableLabels(base.seat.seatClass),
+      };
+      res.json(detail);
     } catch (error) {
       fail(res, error, 'seat_read', id);
+    }
+  });
+  /** Set the Telos item that receives handover snapshots. */
+  router.patch('/:id', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const body = patchBody.safeParse(req.body);
+    if (!body.success) return res.status(400).json({ status: 'refused', code: 'seat_invalid' });
+    try {
+      if (!deps.telosItemExists(body.data.telosItemId))
+        return res.status(400).json({
+          status: 'refused',
+          code: 'telos_item_not_found',
+          message: 'Handover snapshots need an existing Telos item',
+          telosItemId: body.data.telosItemId,
+        });
+      const seat = deps.seats.setSnapshotItem(id, body.data.telosItemId);
+      deps.changed?.(id);
+      res.json(seat);
+    } catch (error) {
+      fail(res, error, 'seat_update', id);
+    }
+  });
+  router.post('/:id/workers', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const body = workerBody.safeParse(req.body);
+    if (!body.success) return res.status(400).json({ status: 'refused', code: 'worker_invalid' });
+    try {
+      const receipt = deps.seats.registerWorker({ seatId: id, ...body.data });
+      if (receipt.status === 'appended') deps.changed?.(id);
+      res.status(receipt.status === 'appended' ? 201 : 200).json(receipt);
+    } catch (error) {
+      fail(res, error, 'seat_worker_register', id);
+    }
+  });
+  router.post('/:id/workers/remove', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const body = removeWorkerBody.safeParse(req.body);
+    if (!body.success) return res.status(400).json({ status: 'refused', code: 'worker_invalid' });
+    try {
+      const receipt = deps.seats.removeWorker({ seatId: id, ...body.data });
+      if (receipt.status === 'appended') deps.changed?.(id);
+      res.json(receipt);
+    } catch (error) {
+      fail(res, error, 'seat_worker_remove', id);
+    }
+  });
+  /** Chats that held the role by hand before the seat existed. */
+  router.post('/:id/predecessors', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const body = predecessorsBody.safeParse(req.body);
+    if (!body.success)
+      return res.status(400).json({ status: 'refused', code: 'predecessors_invalid' });
+    try {
+      const predecessors = deps.seats.addPredecessors(id, body.data.predecessors);
+      deps.changed?.(id);
+      res.json({ predecessors });
+    } catch (error) {
+      fail(res, error, 'seat_predecessors', id);
     }
   });
   router.get('/:id/needs-you', (req, res) => {
@@ -168,6 +348,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         requestId: body.data.requestId,
         ...(seat.currentTerm ? { needsYou: deps.needsYou(id, 'all') } : {}),
       });
+      if (body.data.predecessors?.length) deps.seats.addPredecessors(id, body.data.predecessors);
       if (!result.replayed) deps.changed?.(id);
       res.status(result.replayed ? 200 : 201).json(result);
     } catch (error) {

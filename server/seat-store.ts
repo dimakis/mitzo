@@ -1,8 +1,16 @@
 import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import {
+  PERMANENT_SEATS,
   STORED_SEAT_LEDGERS,
   seatLedgerEntrySchemas,
+  seatReadableLabels,
+  type SeatBindingRequest,
+  type SeatChatMembership,
+  type SeatClass,
+  type SeatLabel,
+  type SeatPredecessor,
+  type SeatPredecessorInput,
   type SeatLedgerEntry,
   type SeatLedgerEntryInput,
   type SeatLedgerView,
@@ -28,6 +36,14 @@ export type SeatErrorCode =
   | 'ledger_revision_conflict'
   | 'ledger_request_conflict'
   | 'ledger_entry_invalid'
+  | 'ledger_label_forbidden'
+  | 'seat_label_conflict'
+  | 'seat_term_held_elsewhere'
+  | 'seat_already_member'
+  | 'seat_snapshot_target_missing'
+  | 'binding_not_found'
+  | 'binding_not_pending'
+  | 'binding_request_conflict'
   | 'handover_ledgers_changed';
 
 export class SeatError extends Error {
@@ -81,6 +97,49 @@ interface WriteRow {
 
 const seatId = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const HISTORY_LIMIT = 50;
+/** Author of a change made by the signed-in operator in the Mitzo UI. */
+export const OPERATOR_AUTHOR = 'operator';
+/** The single pre-permanent seat slice 1 shipped; folded into `mitzo` when empty. */
+const LEGACY_SEAT_ID = 'chief-of-staff';
+
+interface SeatRow {
+  id: string;
+  title: string;
+  telos_item_id: string;
+  created_at: number;
+  scope: string;
+  seat_class: SeatClass;
+  permanent: number;
+  sort: number;
+}
+interface BindingRow {
+  id: string;
+  seat_id: string;
+  chat_id: string;
+  role: 'term' | 'worker';
+  worker_role: string | null;
+  reason: string;
+  predecessors: string;
+  requested_at: number;
+  status: SeatBindingRequest['status'];
+  decided_at: number | null;
+  result: string | null;
+}
+function binding(row: BindingRow): SeatBindingRequest {
+  return {
+    id: row.id,
+    seat: row.seat_id,
+    chatId: row.chat_id,
+    role: row.role,
+    workerRole: row.worker_role,
+    reason: row.reason,
+    predecessors: JSON.parse(row.predecessors),
+    requestedAt: row.requested_at,
+    status: row.status,
+    decidedAt: row.decided_at,
+    result: row.result ? JSON.parse(row.result) : null,
+  };
+}
 
 function term(row: TermRow): SeatTerm {
   return {
@@ -151,34 +210,362 @@ export class SeatStore {
         PRIMARY KEY (seat_id, ledger, key)
       );
       CREATE INDEX IF NOT EXISTS seat_ledger_rows_worker ON seat_ledger_rows(ledger, key);
+      CREATE TABLE IF NOT EXISTS seat_predecessors (
+        seat_id TEXT NOT NULL REFERENCES seats(id), chat_id TEXT NOT NULL, name TEXT NOT NULL,
+        note TEXT NOT NULL, recorded_at INTEGER NOT NULL,
+        PRIMARY KEY (seat_id, chat_id)
+      );
+      CREATE TABLE IF NOT EXISTS seat_binding_requests (
+        id TEXT PRIMARY KEY, seat_id TEXT NOT NULL REFERENCES seats(id), chat_id TEXT NOT NULL,
+        role TEXT NOT NULL, worker_role TEXT, reason TEXT NOT NULL, predecessors TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, requested_at INTEGER NOT NULL, status TEXT NOT NULL,
+        decided_at INTEGER, result TEXT
+      );
+      CREATE INDEX IF NOT EXISTS seat_binding_requests_chat ON seat_binding_requests(chat_id);
+      CREATE TABLE IF NOT EXISTS seat_chat_history (
+        seat_id TEXT NOT NULL REFERENCES seats(id), chat_id TEXT NOT NULL,
+        joined_at INTEGER NOT NULL,
+        PRIMARY KEY (seat_id, chat_id)
+      );
+      CREATE INDEX IF NOT EXISTS seat_chat_history_chat ON seat_chat_history(chat_id);
     `);
+    // Backfill durable join history from terms and every workers write so far.
+    this.db.exec(
+      'INSERT OR IGNORE INTO seat_chat_history (seat_id, chat_id, joined_at) SELECT seat_id, chat_id, started_at FROM seat_terms',
+    );
+    for (const row of this.db
+      .prepare("SELECT seat_id, updated_at, entries FROM seat_ledger_writes WHERE ledger='workers'")
+      .all() as Array<{ seat_id: string; updated_at: number; entries: string }>)
+      for (const entry of JSON.parse(row.entries) as Array<{ key: string; op: string }>)
+        if (entry.op === 'upsert') this.recordJoin(row.seat_id, entry.key, row.updated_at);
+    // Slice 3 columns on databases created by slice 1.
+    const add = (table: string, column: string, definition: string) => {
+      const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+      if (!columns.some((entry) => entry.name === column))
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    };
+    add('seats', 'scope', "TEXT NOT NULL DEFAULT ''");
+    add('seats', 'seat_class', "TEXT NOT NULL DEFAULT 'work'");
+    add('seats', 'permanent', 'INTEGER NOT NULL DEFAULT 0');
+    add('seats', 'sort', 'INTEGER NOT NULL DEFAULT 1000');
+    add('seat_ledger_rows', 'label', "TEXT NOT NULL DEFAULT 'work'");
+  }
+
+  /**
+   * Create the three permanent seats (Mitzo, Work CoS, Personal CoS) and keep
+   * their scope and class current. Idempotent; runs at startup. Slice 1's
+   * single `chief-of-staff` seat is folded into `mitzo` only when it never held
+   * a term, a write or a request, so no history is lost; otherwise it stays listed.
+   */
+  ensurePermanentSeats(): SeatRecord[] {
+    return this.db
+      .transaction(() => {
+        const legacy = this.db.prepare('SELECT * FROM seats WHERE id=?').get(LEGACY_SEAT_ID) as
+          SeatRow | undefined;
+        const used = (table: string) =>
+          !!this.db.prepare(`SELECT 1 FROM ${table} WHERE seat_id=? LIMIT 1`).get(LEGACY_SEAT_ID);
+        const legacyEmpty =
+          !!legacy &&
+          !['seat_terms', 'seat_ledger_writes', 'seat_binding_requests', 'seat_predecessors'].some(
+            used,
+          );
+        const upsert = this.db.prepare(
+          `INSERT INTO seats (id, title, telos_item_id, created_at, scope, seat_class, permanent, sort)
+           VALUES (?,?,?,?,?,?,1,?)
+           ON CONFLICT(id) DO UPDATE SET scope=excluded.scope, seat_class=excluded.seat_class,
+             permanent=1, sort=excluded.sort,
+             telos_item_id=CASE WHEN seats.telos_item_id='' THEN excluded.telos_item_id
+               ELSE seats.telos_item_id END`,
+        );
+        PERMANENT_SEATS.forEach((definition, index) =>
+          upsert.run(
+            definition.id,
+            definition.title,
+            definition.id === 'mitzo' && legacyEmpty ? legacy!.telos_item_id : '',
+            this.now(),
+            definition.scope,
+            definition.seatClass,
+            index,
+          ),
+        );
+        if (legacyEmpty) this.db.prepare('DELETE FROM seats WHERE id=?').run(LEGACY_SEAT_ID);
+        return this.seats();
+      })
+      .immediate();
+  }
+
+  /** Set the Telos item that receives this seat's handover snapshots. */
+  setSnapshotItem(id: string, telosItemId: string): SeatRecord {
+    this.seat(id);
+    this.db.prepare('UPDATE seats SET telos_item_id=? WHERE id=?').run(telosItemId, id);
+    return this.seat(id);
+  }
+
+  predecessors(id: string): SeatPredecessor[] {
+    this.seat(id);
+    return (
+      this.db
+        .prepare('SELECT * FROM seat_predecessors WHERE seat_id=? ORDER BY recorded_at, chat_id')
+        .all(id) as Array<{ chat_id: string; name: string; note: string; recorded_at: number }>
+    ).map((row) => ({
+      chatId: row.chat_id,
+      name: row.name,
+      note: row.note,
+      recordedAt: row.recorded_at,
+    }));
+  }
+
+  /** Record chats that held the role by hand before the seat existed. Idempotent per chat. */
+  addPredecessors(id: string, entries: SeatPredecessorInput[]): SeatPredecessor[] {
+    this.seat(id);
+    const insert = this.db.prepare(
+      'INSERT OR IGNORE INTO seat_predecessors (seat_id, chat_id, name, note, recorded_at) VALUES (?,?,?,?,?)',
+    );
+    const at = this.now();
+    this.db.transaction(() => {
+      entries.forEach((entry, index) =>
+        insert.run(
+          id,
+          entry.chatId,
+          entry.name.trim(),
+          (entry.note ?? 'Manual pre-seat term; state was handed over by hand, no receipt').trim(),
+          at + index,
+        ),
+      );
+    })();
+    return this.predecessors(id);
+  }
+
+  /** Every seat this chat has ever joined as a term or worker (survives removal). */
+  joinedSeats(chatId: string): string[] {
+    return (
+      this.db
+        .prepare('SELECT seat_id FROM seat_chat_history WHERE chat_id=? ORDER BY joined_at')
+        .all(chatId) as { seat_id: string }[]
+    ).map((row) => row.seat_id);
+  }
+
+  private recordJoin(seatId: string, chatId: string, at: number) {
+    this.db
+      .prepare(
+        'INSERT OR IGNORE INTO seat_chat_history (seat_id, chat_id, joined_at) VALUES (?,?,?)',
+      )
+      .run(seatId, chatId, at);
+  }
+
+  /**
+   * Label policy for joining a seat (permanent-seats.md, 28 Nov). A personal
+   * seat must never see work data, and a chat in both classes could carry work
+   * ledgers into personal ones. So a chat stays in one class for life: once it
+   * has joined a work seat it can't join a personal seat, and the reverse.
+   * Work seats may still hold personal-labelled entries. History is durable,
+   * so removing a worker doesn't clear it. One chat holds one current term.
+   */
+  assertCanJoin(id: string, chatId: string, role: 'term' | 'worker'): void {
+    const seat = this.seat(id);
+    const memberships = this.memberships(chatId);
+    const other = this.joinedSeats(chatId).find(
+      (joined) => joined !== seat.id && this.seat(joined).seatClass !== seat.seatClass,
+    );
+    if (other)
+      throw new SeatError(
+        'seat_label_conflict',
+        seat.seatClass === 'personal'
+          ? 'A chat that has seen work data cannot join a personal seat'
+          : 'A chat that has been part of a personal seat cannot join a work seat',
+        { seat: seat.id, chatId, conflictingSeat: other },
+      );
+    if (seat.currentTerm?.chatId === chatId)
+      throw new SeatError('seat_already_member', 'This chat already holds the seat', {
+        seat: seat.id,
+        chatId,
+      });
+    if (role === 'term') {
+      const held = memberships.find((entry) => entry.seat !== seat.id && entry.role === 'term');
+      if (held)
+        throw new SeatError('seat_term_held_elsewhere', 'This chat already holds another seat', {
+          seat: seat.id,
+          chatId,
+          heldSeat: held.seat,
+        });
+    }
+  }
+
+  /**
+   * An agent asks to become a seat's term or worker. Nothing changes until the
+   * operator decides. An exact retry returns the original request with its
+   * current status; the same id for different content is refused.
+   */
+  requestBinding(input: {
+    id: string;
+    seatId: string;
+    chatId: string;
+    role: 'term' | 'worker';
+    workerRole?: string;
+    reason: string;
+    predecessors?: SeatPredecessorInput[];
+  }): { request: SeatBindingRequest; replayed: boolean } {
+    const predecessors = input.predecessors ?? [];
+    const fingerprint = createHash('sha256')
+      .update(
+        JSON.stringify([
+          input.seatId,
+          input.chatId,
+          input.role,
+          input.workerRole?.trim() ?? null,
+          input.reason.trim(),
+          predecessors,
+        ]),
+      )
+      .digest('hex');
+    return this.db
+      .transaction(() => {
+        const prior = this.db
+          .prepare('SELECT * FROM seat_binding_requests WHERE id=?')
+          .get(input.id) as (BindingRow & { fingerprint: string }) | undefined;
+        if (prior) {
+          if (prior.fingerprint !== fingerprint)
+            throw new SeatError(
+              'binding_request_conflict',
+              'requestId was already used for a different binding request',
+              { requestId: input.id },
+            );
+          return { request: binding(prior), replayed: true };
+        }
+        this.assertCanJoin(input.seatId, input.chatId, input.role);
+        if (
+          input.role === 'worker' &&
+          this.memberships(input.chatId).some((entry) => entry.seat === input.seatId)
+        )
+          throw new SeatError('seat_already_member', 'This chat already belongs to the seat', {
+            seat: input.seatId,
+            chatId: input.chatId,
+          });
+        this.db
+          .prepare(
+            `INSERT INTO seat_binding_requests (id, seat_id, chat_id, role, worker_role, reason,
+               predecessors, fingerprint, requested_at, status) VALUES (?,?,?,?,?,?,?,?,?,'pending')`,
+          )
+          .run(
+            input.id,
+            input.seatId,
+            input.chatId,
+            input.role,
+            input.workerRole?.trim() || null,
+            input.reason.trim().slice(0, 500),
+            JSON.stringify(predecessors),
+            fingerprint,
+            this.now(),
+          );
+        return { request: this.bindingRequest(input.id), replayed: false };
+      })
+      .immediate();
+  }
+
+  bindingRequest(id: string): SeatBindingRequest {
+    const row = this.db.prepare('SELECT * FROM seat_binding_requests WHERE id=?').get(id) as
+      BindingRow | undefined;
+    if (!row) throw new SeatError('binding_not_found', 'Binding request not found', { id });
+    return binding(row);
+  }
+
+  /** Newest first, at most 50. */
+  bindingRequests(filter: {
+    seatId?: string;
+    chatId?: string;
+    pending?: boolean;
+  }): SeatBindingRequest[] {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (filter.seatId) {
+      where.push('seat_id=?');
+      args.push(filter.seatId);
+    }
+    if (filter.chatId) {
+      where.push('chat_id=?');
+      args.push(filter.chatId);
+    }
+    if (filter.pending) where.push("status='pending'");
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM seat_binding_requests ${clause} ORDER BY requested_at DESC LIMIT 50`,
+        )
+        .all(...args) as BindingRow[]
+    ).map(binding);
+  }
+
+  /** Record the operator's decision. The caller applies an approval's effect first. */
+  decideBinding(
+    id: string,
+    status: 'approved' | 'declined',
+    result: SeatBindingRequest['result'] = null,
+  ): SeatBindingRequest {
+    const changed = this.db
+      .prepare(
+        "UPDATE seat_binding_requests SET status=?, decided_at=?, result=? WHERE id=? AND status='pending'",
+      )
+      .run(status, this.now(), result ? JSON.stringify(result) : null, id).changes;
+    if (!changed)
+      throw new SeatError('binding_not_pending', 'This request was already decided', {
+        id,
+        status: this.bindingRequest(id).status,
+      });
+    return this.bindingRequest(id);
+  }
+
+  /** The chat's seats and roles plus its binding requests (seat row, ⋯ menu). */
+  chatMembership(chatId: string): SeatChatMembership {
+    const memberships = this.memberships(chatId).map((entry) => {
+      if (entry.role === 'worker') return entry;
+      const row = this.db
+        .prepare('SELECT MAX(term) AS term FROM seat_terms WHERE seat_id=? AND chat_id=?')
+        .get(entry.seat, chatId) as { term: number | null };
+      return row.term ? { ...entry, term: row.term } : entry;
+    });
+    return { chatId, memberships, requests: this.bindingRequests({ chatId }) };
   }
 
   close() {
     this.db.close();
   }
 
-  createSeat(input: { id: string; title: string; telosItemId: string }): SeatRecord {
+  createSeat(input: {
+    id: string;
+    title: string;
+    telosItemId: string | null;
+    scope?: string;
+    seatClass?: SeatClass;
+  }): SeatRecord {
     if (!seatId.test(input.id))
       throw new SeatError('seat_invalid', 'Seat id must be lowercase letters, digits or -');
     const created = this.db
       .prepare(
-        'INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at) VALUES (?,?,?,?)',
+        'INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class) VALUES (?,?,?,?,?,?)',
       )
-      .run(input.id, input.title.trim(), input.telosItemId, this.now()).changes;
+      .run(
+        input.id,
+        input.title.trim(),
+        input.telosItemId ?? '',
+        this.now(),
+        input.scope?.trim() ?? '',
+        input.seatClass ?? 'work',
+      ).changes;
     if (!created) throw new SeatError('seat_exists', 'Seat already exists', { seat: input.id });
     return this.seat(input.id);
   }
 
   seats(): SeatRecord[] {
     return (
-      this.db.prepare('SELECT id FROM seats ORDER BY created_at, id').all() as { id: string }[]
+      this.db.prepare('SELECT id FROM seats ORDER BY sort, created_at, id').all() as {
+        id: string;
+      }[]
     ).map((row) => this.seat(row.id));
   }
 
   seat(id: string): SeatRecord {
-    const row = this.db.prepare('SELECT * FROM seats WHERE id=?').get(id) as
-      { id: string; title: string; telos_item_id: string; created_at: number } | undefined;
+    const row = this.db.prepare('SELECT * FROM seats WHERE id=?').get(id) as SeatRow | undefined;
     if (!row) throw new SeatError('seat_not_found', 'Seat not found', { seat: id });
     const current = this.db
       .prepare(
@@ -188,7 +575,10 @@ export class SeatStore {
     return {
       id: row.id,
       title: row.title,
-      telosItemId: row.telos_item_id,
+      scope: row.scope,
+      seatClass: row.seat_class,
+      permanent: row.permanent === 1,
+      telosItemId: row.telos_item_id || null,
       createdAt: row.created_at,
       currentTerm: current ? term(current) : null,
     };
@@ -261,6 +651,7 @@ export class SeatStore {
         const seat = this.seat(input.seatId);
         const replay = this.termRequest(seat.id, input.requestId, input.chatId);
         if (replay) return replay.term;
+        this.assertCanJoin(seat.id, input.chatId, 'term');
         const current = seat.currentTerm?.term ?? 0;
         if (current !== input.expectedTerm)
           throw new SeatError('seat_term_conflict', 'The seat term changed; reread the seat', {
@@ -302,6 +693,7 @@ export class SeatStore {
             input.reason.trim().slice(0, 500),
             input.requestId,
           );
+        this.recordJoin(seat.id, input.chatId, at);
         return this.seat(seat.id).currentTerm!;
       })
       .immediate();
@@ -354,6 +746,80 @@ export class SeatStore {
     });
   }
 
+  /**
+   * Operator registration of a worker chat (Seat info or the chat's ⋯ menu).
+   * The label policy applies; the write is attributed to `operator`.
+   */
+  registerWorker(input: {
+    seatId: string;
+    chatId: string;
+    role: string;
+    requestId: string;
+    source?: string;
+  }): AppendReceipt {
+    const prior = this.db
+      .prepare('SELECT 1 FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
+      .get(input.seatId, input.requestId);
+    if (!prior) {
+      this.assertCanJoin(input.seatId, input.chatId, 'worker');
+      if (this.ledger(input.seatId, 'workers').entries.some((row) => row.key === input.chatId))
+        throw new SeatError('seat_already_member', 'This chat is already a worker of the seat', {
+          seat: input.seatId,
+          chatId: input.chatId,
+        });
+    }
+    return this.append({
+      seatId: input.seatId,
+      ledger: 'workers',
+      chatId: OPERATOR_AUTHOR,
+      operator: true,
+      expectedRevision: prior
+        ? this.priorExpectedRevision(input.seatId, input.requestId)
+        : this.ledgerRevisions(input.seatId).workers,
+      requestId: input.requestId,
+      source: input.source ?? 'Registered by the operator in Mitzo',
+      entries: [
+        {
+          key: input.chatId,
+          data: {
+            chatId: input.chatId,
+            role: input.role,
+            owns: [],
+            state: 'idle',
+            reportsTo: this.seat(input.seatId).currentTerm?.chatId,
+          },
+        },
+      ],
+    });
+  }
+
+  /** Operator removal of a worker row; history keeps every earlier report. */
+  removeWorker(input: { seatId: string; chatId: string; requestId: string }): AppendReceipt {
+    const prior = this.db
+      .prepare('SELECT 1 FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
+      .get(input.seatId, input.requestId);
+    return this.append({
+      seatId: input.seatId,
+      ledger: 'workers',
+      chatId: OPERATOR_AUTHOR,
+      operator: true,
+      expectedRevision: prior
+        ? this.priorExpectedRevision(input.seatId, input.requestId)
+        : this.ledgerRevisions(input.seatId).workers,
+      requestId: input.requestId,
+      source: 'Removed by the operator in Mitzo',
+      entries: [{ key: input.chatId, op: 'close' }],
+    });
+  }
+
+  /** The expectedRevision an earlier write used, so its exact retry replays. */
+  private priorExpectedRevision(seatId: string, requestId: string): number {
+    const row = this.db
+      .prepare('SELECT revision FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
+      .get(seatId, requestId) as { revision: number };
+    return row.revision - 1;
+  }
+
   ledger<L extends StoredSeatLedgerName>(id: string, ledger: L): SeatLedgerView<L> {
     this.seat(id);
     const head = this.db
@@ -370,6 +836,7 @@ export class SeatStore {
         updated_by: string;
         updated_at: number;
         source: string;
+        label: SeatLabel;
         data: string;
       }>
     ).map((row): SeatLedgerEntry<L> => ({
@@ -378,6 +845,7 @@ export class SeatStore {
       updatedBy: row.updated_by,
       updatedAt: row.updated_at,
       source: row.source,
+      label: row.label,
       data: JSON.parse(row.data),
     }));
     return {
@@ -425,7 +893,9 @@ export class SeatStore {
   /**
    * Append one revision. The current term writes any stored ledger. A worker
    * writes only its own Workers row (key and data.chatId equal its chat id).
-   * Former terms are read-only history. Everyone else is refused.
+   * The operator (Mitzo UI, `chatId` = OPERATOR_AUTHOR with `operator: true`)
+   * registers and removes workers only. Former terms are read-only history.
+   * Everyone else is refused. Each entry's label must be readable by the seat.
    */
   append(input: {
     seatId: string;
@@ -435,6 +905,8 @@ export class SeatStore {
     requestId: string;
     source: string;
     entries: SeatLedgerEntryInput[];
+    /** Set only by operator-authenticated routes, never from tool input. */
+    operator?: boolean;
   }): AppendReceipt {
     if (input.ledger === 'needs_you')
       throw new SeatError(
@@ -445,13 +917,23 @@ export class SeatStore {
         },
       );
     const ledger = input.ledger;
+    const seatClass = this.seat(input.seatId).seatClass;
+    const readable = seatReadableLabels(seatClass);
     const entries = input.entries.map((entry, index) => {
       const op = entry.op ?? 'upsert';
       if (op === 'close') {
-        if (entry.data !== undefined)
+        if (entry.data !== undefined || entry.label !== undefined)
           throw new SeatError('ledger_entry_invalid', 'close entries carry no data', { index });
         return { key: entry.key, op, data: undefined };
       }
+      if (entry.label && !readable.includes(entry.label))
+        throw new SeatError(
+          'ledger_label_forbidden',
+          entry.label === 'confidential'
+            ? 'Confidential data needs a per-grant record, which Mitzo does not have yet'
+            : 'A personal seat never holds work data',
+          { ledger, index, label: entry.label, seatClass },
+        );
       const parsed = seatLedgerEntrySchemas[ledger].safeParse(entry.data ?? {});
       if (!parsed.success)
         throw new SeatError('ledger_entry_invalid', 'Entry does not match the ledger schema', {
@@ -467,8 +949,19 @@ export class SeatStore {
           index,
           path: 'chatId',
         });
-      return { key: entry.key, op, data: parsed.data as unknown };
+      // An explicit label is part of the write record; the seat class is the default.
+      return {
+        key: entry.key,
+        op,
+        data: parsed.data as unknown,
+        ...(entry.label ? { label: entry.label } : {}),
+      };
     });
+    if (input.operator && (input.chatId !== OPERATOR_AUTHOR || ledger !== 'workers'))
+      throw new SeatError('ledger_writer_unauthorized', 'The operator manages workers only', {
+        seat: input.seatId,
+        ledger,
+      });
     if (new Set(entries.map((entry) => entry.key)).size !== entries.length)
       throw new SeatError('ledger_entry_invalid', 'A write may change each key once', { ledger });
     const fingerprint = createHash('sha256')
@@ -520,7 +1013,7 @@ export class SeatStore {
               entry.key === input.chatId &&
               (entry.data as { chatId: string }).chatId === input.chatId,
           );
-        if (role !== 'term' && !ownReport)
+        if (role !== 'term' && !ownReport && !input.operator)
           throw new SeatError(
             'ledger_writer_unauthorized',
             role === 'worker'
@@ -530,6 +1023,20 @@ export class SeatStore {
                 : 'Only the seat term and its workers write ledgers',
             { seat: seat.id, ledger, chatId: input.chatId, role: role ?? null },
           );
+        // A term adding worker rows is held to the same class rule as the operator.
+        if (ledger === 'workers')
+          for (const entry of entries) {
+            if (entry.op !== 'upsert') continue;
+            const other = this.joinedSeats(entry.key).find(
+              (joined) => joined !== seat.id && this.seat(joined).seatClass !== seat.seatClass,
+            );
+            if (other)
+              throw new SeatError(
+                'seat_label_conflict',
+                'This worker chat belongs to a seat of the other class',
+                { seat: seat.id, chatId: entry.key, conflictingSeat: other },
+              );
+          }
         const current = this.ledgerRevisions(seat.id)[ledger];
         if (current !== input.expectedRevision)
           throw new SeatError(
@@ -563,14 +1070,15 @@ export class SeatStore {
             fingerprint,
           );
         const upsert = this.db.prepare(
-          'INSERT INTO seat_ledger_rows (seat_id, ledger, key, revision, updated_by, updated_at, source, data) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(seat_id, ledger, key) DO UPDATE SET revision=excluded.revision, updated_by=excluded.updated_by, updated_at=excluded.updated_at, source=excluded.source, data=excluded.data',
+          'INSERT INTO seat_ledger_rows (seat_id, ledger, key, revision, updated_by, updated_at, source, data, label) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(seat_id, ledger, key) DO UPDATE SET revision=excluded.revision, updated_by=excluded.updated_by, updated_at=excluded.updated_at, source=excluded.source, data=excluded.data, label=excluded.label',
         );
         const remove = this.db.prepare(
           'DELETE FROM seat_ledger_rows WHERE seat_id=? AND ledger=? AND key=?',
         );
         for (const entry of entries)
           if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
-          else
+          else {
+            if (ledger === 'workers') this.recordJoin(seat.id, entry.key, at);
             upsert.run(
               seat.id,
               ledger,
@@ -580,7 +1088,9 @@ export class SeatStore {
               at,
               source,
               JSON.stringify(entry.data),
+              ('label' in entry && entry.label) || seat.seatClass,
             );
+          }
         return {
           status: 'appended',
           seat: seat.id,

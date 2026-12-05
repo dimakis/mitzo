@@ -32,6 +32,7 @@ import {
 } from './route-pages';
 import { NotificationProvider } from './components/NotificationProvider';
 import { DiskFloorProvider } from './components/DiskFloorProvider';
+import { SeatDialogHost } from './components/SeatDialogs';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { AttentionFeed } from './components/AttentionFeed';
@@ -439,6 +440,7 @@ export function App() {
                 </SuspenseRoutes>
               </MobileShell>
             </DiskFloorProvider>
+            <SeatDialogHost />
           </NotificationProvider>
         </BrowserRouter>
       </div>

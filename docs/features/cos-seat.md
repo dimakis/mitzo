@@ -1,14 +1,82 @@
-# Chief of Staff seat: store, Ledger tool and Needs you contract
+# Permanent seats: store, Ledger tool, binding and seat chat UI
 
-Status: slice 1 of Telos feature `9023449ff7a06d01` (slice `dcedb0df25b83de0`).
-The accepted design is Telos artifact `3d12f32b068770e4bd12863d811de502`
-(cos-seat-spec.md, mockup v002). This slice is backend only; the Today card,
-pinned row, seat row and Ledgers page build on this contract.
+Status: Telos feature `9023449ff7a06d01`. Slice 1 (`dcedb0df25b83de0`) built the
+store, Ledger tool and snapshots; slice 2 the Today card and pinned row; slice 3
+(`7473cdd15b2e1fd6`, widened 2 Dec 2026) adds the three permanent seats, labels,
+chat binding and the seat chat UI. The accepted design is Telos artifact
+`3d12f32b068770e4bd12863d811de502` (cos-seat-spec.md, mockup v002); the seat
+model is mgmt `architecture/discussions/mitzo/permanent-seats.md` ("Model: seats").
+
+## Permanent seats
+
+Mitzo creates three seats at startup (`SeatStore.ensurePermanentSeats`,
+`PERMANENT_SEATS` in `@mitzo/protocol`). They never end; their chats rotate.
+
+| Seat         | Id             | Class      | Scope                                             |
+| ------------ | -------------- | ---------- | ------------------------------------------------- |
+| Mitzo        | `mitzo`        | `work`     | Project owner: all Mitzo work and the merge queue |
+| Work CoS     | `work-cos`     | `work`     | Work: Telos, sessions, PRs and the work calendar  |
+| Personal CoS | `personal-cos` | `personal` | Personal life; never reads work data              |
+
+Slice 1's single `chief-of-staff` seat is folded into `mitzo` (keeping its
+snapshot item) only when it never held a term, write, request or predecessor;
+otherwise it stays listed after the three. Permanent seats start without a
+snapshot item. Term 1 needs none; a later handover is refused with
+`seat_snapshot_target_missing` until the operator sets one in Seat info.
+
+### Labels (enforced now, and what is not)
+
+Every ledger entry carries `label: work | personal | confidential`, defaulting
+to the seat's class. Decision (Dimitri, 28 Nov): a personal-account session
+must not see work data; work may read personal; confidential is per grant.
+
+Enforced now:
+
+- A personal seat refuses `work` entries; every seat refuses `confidential`
+  (`ledger_label_forbidden`), because no grant record exists yet.
+- A personal seat's Needs you is always its own chats (scope `seat`), because
+  Inbox spans work chats.
+- A chat stays in one class for life (`seat_label_conflict`): once it has been a
+  term or worker of a work seat it can't join a personal seat, and the reverse.
+  A chat in both classes could read work ledgers and write them into personal
+  ones under a personal label, so "work may read personal" applies to data
+  (work seats accept personal-labelled entries), not to sharing a chat. Join
+  history is durable (`seat_chat_history`, backfilled from terms and workers
+  writes), so removing a worker doesn't clear it. The rule covers operator
+  registration, approved requests, term handovers (checked before any
+  snapshot is saved) and a term adding worker rows through the Ledger tool.
+- One chat holds at most one current term (`seat_term_held_elsewhere`).
+
+Not yet enforced (documented gap): Mitzo has no account class, so it cannot
+tell a personal-account chat from a work-account chat. Personal CoS terms are
+expected to run on personal accounts, but nothing checks that. Confidential
+grants (selected per grant, recorded and revocable) are not built. Both need
+the account-class and grant work in permanent-seats.md before they can be
+enforced.
+
+## Binding chats
+
+- **Operator (UI):** Seat info → "Choose the term chat" / "Start a new term",
+  or a chat's ⋯ menu → **Seat…** → "Make this chat the <seat> term" or
+  "Register as worker". Each shows what changes and needs an explicit confirm.
+  Routes: `POST /:id/terms`, `POST /:id/workers`, `POST /:id/workers/remove`.
+  A retry after an unconfirmed reply reuses the same `requestId`.
+- **Agent:** `Ledger {action: "request_binding", seatId, role: "term" | "worker",
+reason, requestId, workerRole?, predecessors?}`. It records a pending request,
+  raises an Inbox approval (`seat-binding:<id>`) on the requesting chat and
+  changes nothing else. The chat shows a banner with **Make this chat the
+  <seat> term** / **Decline** (`POST /bindings/:requestId/decision`). Approval
+  runs the same handover or worker registration under the request id, records
+  any predecessors and settles the Inbox card. Retrying the exact call returns
+  the current status. Ask mode refuses it like `append`.
+- **Predecessors:** chats that held the role by hand before the seat existed
+  (`POST /:id/predecessors`, or `predecessors` on a term request) are listed in
+  Seat info's term history as "Before the seat", with no receipt.
 
 ## Model
 
-- **Seat**: a durable record (`.mitzo/seats.db`) with an id, a title, the Telos
-  item that receives snapshots, and a term history.
+- **Seat**: a durable record (`.mitzo/seats.db`) with an id, a title, scope,
+  class, the Telos item that receives snapshots, and a term history.
 - **Term**: an ordinary chat bound to the seat. Exactly one term is current.
   Former terms are read-only history and record the ledger revisions and
   snapshot receipt they handed over.
@@ -41,7 +109,8 @@ Every write is one append-only revision of one ledger:
 | Current term chat        | all ledgers, including Needs you | any stored ledger                                                |
 | Former term chat         | stored ledgers                   | refused (read-only history)                                      |
 | Chat listed in `workers` | stored ledgers                   | only its own `workers` row (key and `data.chatId` = its chat id) |
-| Anyone else              | refused                          | refused                                                          |
+| Operator (Mitzo UI)      | all ledgers                      | `workers` only (register/remove), attributed to `operator`       |
+| Anyone else              | refused (may `request_binding`)  | refused                                                          |
 
 Every `workers` row must use the worker's chat id as both `key` and
 `data.chatId`; membership, own-report checks and Needs you all read that one
@@ -92,15 +161,25 @@ and return `Cache-Control: no-store`. A successful agent append broadcasts the
 SSE event `seats_changed`; Inbox changes keep broadcasting
 `notifications_changed`. Refresh Needs you on either.
 
-| Method and path                                                         | Response                                                                                 |
-| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `GET /api/seats`                                                        | `{ seats: SeatSummary[] }`                                                               |
-| `GET /api/seats/:id`                                                    | `SeatSummary & { terms: SeatTerm[] }`                                                    |
-| `GET /api/seats/:id/needs-you?scope=all\|seat`                          | `NeedsYouView`                                                                           |
-| `GET /api/seats/:id/ledgers/:ledger?historyAfterRevision=N`             | `SeatLedgerView` (+ `history`), or `NeedsYouView` for `needs_you`                        |
-| `POST /api/seats` `{id, title, telosItemId}`                            | `SeatRecord` (201); 400 `telos_item_not_found` if the snapshot item does not exist       |
-| `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}` | `{term, snapshot, ledgerRevisions, replayed}` (201; 200 when an exact retry is replayed) |
-| `POST /api/seats/:id/snapshot` `{reason, requestId}`                    | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                          |
+| Method and path                                                              | Response                                                                                 |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `GET /api/seats`                                                             | `{ seats: SeatSummary[] }`                                                               |
+| `GET /api/seats/:id`                                                         | `SeatSummary & { terms: SeatTerm[] }`                                                    |
+| `GET /api/seats/:id/needs-you?scope=all\|seat`                               | `NeedsYouView`                                                                           |
+| `GET /api/seats/:id/ledgers/:ledger?historyAfterRevision=N`                  | `SeatLedgerView` (+ `history`), or `NeedsYouView` for `needs_you`                        |
+| `POST /api/seats` `{id, title, telosItemId}`                                 | `SeatRecord` (201); 400 `telos_item_not_found` if the snapshot item does not exist       |
+| `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}`      | `{term, snapshot, ledgerRevisions, replayed}` (201; 200 when an exact retry is replayed) |
+| `POST /api/seats/:id/snapshot` `{reason, requestId}`                         | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                          |
+| `PATCH /api/seats/:id` `{telosItemId}`                                       | `SeatRecord`; 400 `telos_item_not_found`                                                 |
+| `POST /api/seats/:id/workers` `{chatId, role, requestId}`                    | append receipt (201; 200 on exact replay)                                                |
+| `POST /api/seats/:id/workers/remove` `{chatId, requestId}`                   | append receipt                                                                           |
+| `POST /api/seats/:id/predecessors` `{predecessors: [{chatId, name, note?}]}` | `{predecessors}`                                                                         |
+| `GET /api/seats/chat/:chatId`                                                | `SeatChatMembership` (seats, roles, term numbers, binding requests)                      |
+| `POST /api/seats/bindings/:requestId/decision` `{decision}`                  | the decided `SeatBindingRequest`; 409 `binding_not_pending`                              |
+
+`GET /api/seats` lists seats in permanent order with pending `bindingRequests`;
+`GET /api/seats/:id` is a `SeatDetail` (terms, predecessors, readable labels).
+`POST /:id/terms` also accepts `predecessors`.
 
 `SeatSummary.counts` = `{needsYou, mergeQueue (not merged or dropped), openIncidents (not resolved), workers}`,
 for the Today card and the pinned row.
@@ -166,7 +245,34 @@ into the artifact.
    `requestId`.
 5. The ending term records `ledgerRevisions` and the snapshot receipt.
 
+## Seat chat UI (slice 3)
+
+- **Today:** three compact seat cards (state, term, chat, context, next
+  check-in, Needs you / Merge queue / Incidents counts, Open seat / Ledgers or
+  Choose a chat), then one shared Needs you list across chats.
+- **Chats and the desktop session panel:** the three seats pinned first. A seat
+  without a term opens Seat info.
+- **Seat row** (under the chat header, the term chat only): **Ledgers** with the
+  needs-you count, **Term N** with a context meter and a tick at 75%, and the
+  next check-in (the term chat's soonest active timer; seat-owned check-ins
+  arrive with rotation). Former terms and workers get one chip; a pending
+  binding request shows its approval banner. Roles come from the one
+  `GET /api/seats` read per saved chat (`workerChatIds`, `formerTerms`,
+  `bindingRequests`); a new chat reads nothing. Other chats render nothing.
+  `GET /api/seats/chat/:chatId` returns the same roles for API clients.
+- **Ledgers:** `?ledgers=<name>` opens a page over the chat on phone (Back or
+  Escape returns) and the right panel on desktop. Five ledger buttons with
+  counts, a You / Agents switch (Agents shows the structured record the Ledger
+  tool returns), rows, and provenance (revision, last writer, time; Needs you
+  says it is a live Inbox view and its scope).
+- **Seat info:** scope, labels, current term, context meter, rotation rule,
+  check-ins, snapshot item, binding requests, term chooser with confirmation,
+  workers (register/remove), guardrails, and term history with snapshot
+  receipts and pre-seat predecessors.
+
 ## Not in this slice
 
-Automatic rotation triggers (slice 4), the PR Watch and worker feeds (slice 5),
-and all UI (slices 2 and 3). No migration of existing orchestrator state.
+Automatic rotation triggers and moving check-ins with the seat (slice 4), the
+PR Watch and worker feeds (slice 5), account-class enforcement and confidential
+grants (see Labels). Binding the existing orchestrator is an operator step after
+deploy, not a migration.

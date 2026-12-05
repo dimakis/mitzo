@@ -2,7 +2,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { CosSeatPinnedRow } from '../CosSeatPinnedRow';
-import { seatSummaryFixture } from '../../test-utils/cos-seat-fixtures';
+import {
+  personalSeatFixture,
+  seatSummaryFixture,
+  workSeatFixture,
+} from '../../test-utils/cos-seat-fixtures';
+
+const dialogs = vi.hoisted(() => ({ openSeatInfo: vi.fn() }));
+vi.mock('../../lib/seat-dialogs', () => ({ openSeatInfo: dialogs.openSeatInfo }));
 
 const api = vi.hoisted(() => ({ seats: { status: 200, body: {} as unknown } }));
 vi.mock('../../lib/api-fetch', () => ({
@@ -36,7 +43,7 @@ afterEach(cleanup);
 describe('CosSeatPinnedRow', () => {
   it('opens the current term chat with the seat’s needs-you count', async () => {
     const { onOpen } = await show();
-    const row = screen.getByRole('button', { name: 'Chief of Staff, Seat · Term 3, 1 needs you' });
+    const row = screen.getByRole('button', { name: 'Mitzo, Seat · Term 3, 1 needs you' });
     fireEvent.click(row);
     expect(onOpen).toHaveBeenCalledWith('chat/16a7bade');
     expect(row.getAttribute('aria-current')).toBeNull();
@@ -47,16 +54,23 @@ describe('CosSeatPinnedRow', () => {
     expect(screen.getByRole('button').getAttribute('aria-current')).toBe('true');
   });
 
-  it('flags a seat without a term and does not pretend to open it', async () => {
-    api.seats = seats({
-      ...seatSummaryFixture,
-      seat: { ...seatSummaryFixture.seat, currentTerm: null },
-    });
-    await show();
-    expect(screen.queryByRole('button')).toBeNull();
+  it('pins all three seats in order; a seat without a term opens Seat info, not a chat', async () => {
+    api.seats = {
+      status: 200,
+      body: { seats: [seatSummaryFixture, workSeatFixture, personalSeatFixture] },
+    };
+    const { onOpen } = await show();
+    expect(screen.getAllByRole('button').map((row) => row.getAttribute('aria-label'))).toEqual([
+      'Mitzo, Seat · Term 3, 1 needs you',
+      'Work CoS, Seat · no term, 1 needs you',
+      'Personal CoS, Seat · no term, 0 need you',
+    ]);
     expect(screen.getByText('Seat · no term · 1 needs you').getAttribute('data-alert')).toBe(
       'true',
     );
+    fireEvent.click(screen.getByRole('button', { name: /^Work CoS/ }));
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(dialogs.openSeatInfo).toHaveBeenCalledWith('work-cos');
   });
 
   it('stays visible but not openable when the store is unavailable, using Inbox’s count', async () => {
@@ -64,7 +78,7 @@ describe('CosSeatPinnedRow', () => {
     const { onOpen } = await show();
     expect(screen.queryByRole('button')).toBeNull();
     expect(
-      screen.getByRole('group', { name: 'Chief of Staff, Seat unavailable, 2 need you' }),
+      screen.getByRole('group', { name: 'Seats, Seats unavailable, 2 need you' }),
     ).toBeTruthy();
     expect(onOpen).not.toHaveBeenCalled();
   });

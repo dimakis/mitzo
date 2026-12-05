@@ -2,6 +2,7 @@ import { useId, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
   describePrMonitor,
+  PR_MONITOR_EVENT_LABELS as PR_EVENT_LABELS,
   PR_RETAINED_EVIDENCE_LABEL,
   type PrMonitorProjectionView,
   type PrMonitorStatus,
@@ -358,9 +359,7 @@ export function PrWatchCard({
                   <code>{event.headSha.slice(0, 7)}</code> ·{' '}
                   {event.disposition === 'actionable' ? 'woke chat' : 'no wake'}
                 </span>
-                <span>
-                  {event.summary || (event.kind === 'ci_failure' ? 'CI failure' : 'Review finding')}
-                </span>
+                <span>{event.summary || PR_EVENT_LABELS[event.kind]}</span>
                 {event.references.slice(0, 3).map((ref) => (
                   <a key={ref.id} href={ref.url} target="_blank" rel="noreferrer">
                     {ref.kind} <UiIcon name="arrowUpRight" size={16} />
