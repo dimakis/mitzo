@@ -884,7 +884,8 @@ export class SeatStore {
       seatClass: row.seat_class,
       // A stored policy outside the class ceiling reads as the class alone.
       readableLabels:
-        seatLabelPolicy(row.seat_class, stored) ?? seatLabelPolicy(row.seat_class, [row.seat_class])!,
+        seatLabelPolicy(row.seat_class, stored) ??
+        seatLabelPolicy(row.seat_class, [row.seat_class])!,
       rotation: rotation?.success ? rotation.data : { ...DEFAULT_SEAT_ROTATION_POLICY },
       symposiumProfileId: row.symposium_profile_id || null,
       order: row.sort,

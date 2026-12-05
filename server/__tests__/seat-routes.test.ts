@@ -51,7 +51,12 @@ afterEach(() => {
 it('creates a seat, starts terms with a snapshot at handover, and serves summaries and ledgers', async () => {
   await request(app)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'Chief of Staff', seatClass: 'work', telosItemId: '9023449ff7a06d01' })
+    .send({
+      id: 'cos',
+      title: 'Chief of Staff',
+      seatClass: 'work',
+      telosItemId: '9023449ff7a06d01',
+    })
     .expect(201);
   const first = await request(app)
     .post('/api/seats/cos/terms')
@@ -260,7 +265,12 @@ it('binds terms, workers and predecessors and decides agent binding requests', a
 it('refuses a seat whose Telos snapshot item does not exist', async () => {
   const refused = await request(app)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'Chief of Staff', seatClass: 'work', telosItemId: 'deadbeefdeadbeef' })
+    .send({
+      id: 'cos',
+      title: 'Chief of Staff',
+      seatClass: 'work',
+      telosItemId: 'deadbeefdeadbeef',
+    })
     .expect(400);
   expect(refused.body).toMatchObject({ code: 'telos_item_not_found' });
   expect(seats.seats()).toEqual([]);

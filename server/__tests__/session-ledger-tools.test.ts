@@ -337,7 +337,11 @@ it('works with any number of seats: lists them on an unknown id and follows the 
     ],
   });
   seats.updateSeat('cos', { readableLabels: ['work'] });
-  const read = await ledger('term-1', { action: 'read', ledger: 'incidents', historyAfterRevision: 0 });
+  const read = await ledger('term-1', {
+    action: 'read',
+    ledger: 'incidents',
+    historyAfterRevision: 0,
+  });
   expect(read.body.ledgers.incidents.entries.map((entry: { key: string }) => entry.key)).toEqual([
     'disk',
   ]);

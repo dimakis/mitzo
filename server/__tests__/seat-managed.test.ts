@@ -300,9 +300,11 @@ describe('ordering', () => {
     store.seedDefaultSeats();
     const extra = store.createSeat({ title: 'Extra', seatClass: 'work' });
     store.archiveSeat('work-cos');
-    expect(
-      store.reorderSeats(['personal-cos', extra.id, 'mitzo']).map((seat) => seat.id),
-    ).toEqual(['personal-cos', 'extra', 'mitzo']);
+    expect(store.reorderSeats(['personal-cos', extra.id, 'mitzo']).map((seat) => seat.id)).toEqual([
+      'personal-cos',
+      'extra',
+      'mitzo',
+    ]);
     expect(store.seats({ includeArchived: true }).map((seat) => seat.id)).toEqual([
       'personal-cos',
       'extra',
@@ -514,8 +516,6 @@ describe('seat routes', () => {
       .send({ order: ['mitzo', 'personal-cos', 'work-cos'] })
       .expect(200);
     expect(store.seats().map((seat) => seat.id)).toEqual(['mitzo', 'personal-cos', 'work-cos']);
-    expect(changed).toEqual(
-      expect.arrayContaining(['health-cos', 'mitzo', '*']),
-    );
+    expect(changed).toEqual(expect.arrayContaining(['health-cos', 'mitzo', '*']));
   });
 });
