@@ -67,12 +67,18 @@ jobs:
             // report: GitHub keeps one pending run per concurrency group and a newer
             // one cancels it, so the surviving run must cover any wake it replaced.
             // The targeted PR goes first; unchanged verdicts publish nothing.
-            const candidates = await github.paginate(github.rest.pulls.list,
-              {...repo, state: 'open', per_page: 100});
-            const numbers = [...(target > 0 ? [target] : []), ...candidates.map(pr => pr.number)];
             // One PR's failure (for example a commit at GitHub's 1000-status cap)
             // must not stop every later PR; the run still fails and names it.
             const failures = [];
+            const numbers = target > 0 ? [target] : [];
+            // A failed list must not cost the targeted wake its own status.
+            try {
+              const candidates = await github.paginate(github.rest.pulls.list,
+                {...repo, state: 'open', per_page: 100});
+              numbers.push(...candidates.map(pr => pr.number));
+            } catch (error) {
+              failures.push(`open PR list: ${error?.message ?? error}`);
+            }
             for (const number of new Set(numbers)) {
             try { await (async () => {
             if (!Number.isSafeInteger(number) || number <= 0) throw new Error('Invalid PR');

@@ -425,7 +425,9 @@ export class PrMonitorObserver {
                 summary:
                   review.verdict === 'human_decision'
                     ? 'Centaur asks for a human decision: earlier blocking findings remain.'
-                    : 'Eligible current-head review has an unresolved blocking finding.',
+                    : review.verdict === 'merge'
+                      ? 'Centaur recommends merge but lists follow-up or deferred findings; fix them for a clean LGTM.'
+                      : 'Eligible current-head review has an unresolved blocking finding.',
                 references: [reviewReference(review)],
                 truncated: false,
               });

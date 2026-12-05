@@ -25,9 +25,12 @@ const reconciled: number[] = [];
 let failingWrite = 0;
 // Status writes attempted during the latest execute(), including a failed one.
 let attemptedWrites = 0;
+// When true, listing open PRs fails (transient error or rate limit).
+let failingList = false;
 beforeEach(() => {
   failingWrite = 0;
   attemptedWrites = 0;
+  failingList = false;
 });
 
 async function execute(
@@ -68,14 +71,16 @@ async function execute(
         },
       },
     },
-    paginate: async (endpoint: string) =>
-      endpoint === 'statuses'
+    paginate: async (endpoint: string) => {
+      if (endpoint === 'pulls' && failingList) throw new Error('Server Error');
+      return endpoint === 'statuses'
         ? previous
         : endpoint === 'reviews'
           ? records
           : endpoint === 'pulls'
             ? openPulls
-            : [],
+            : [];
+    },
   };
   await new Script(`(async () => {${script}})()`).runInNewContext({
     github,
@@ -211,6 +216,17 @@ it('keeps reconciling other PRs when one status write fails, then fails visibly'
   ).rejects.toThrow(/#705.*maximum/);
   expect([...new Set(reconciled)].sort()).toEqual([704, 705, 706]);
   expect(attemptedWrites).toBe(3);
+});
+
+it('still reconciles the targeted PR when listing open PRs fails, then fails visibly', async () => {
+  // Before reconcile-all, a targeted run never listed PRs; a transient list
+  // failure must not cost the targeted wake its status.
+  failingList = true;
+  await expect(
+    execute([review], head, head, '', { pull_request: { number: 705 } }),
+  ).rejects.toThrow(/open PR list.*Server Error/);
+  expect([...new Set(reconciled)]).toEqual([705]);
+  expect(attemptedWrites).toBe(1);
 });
 
 it('rejects an invalid targeted PR before any status write', async () => {
