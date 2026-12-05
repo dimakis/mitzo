@@ -539,7 +539,7 @@ const seatCounts: Array<[number, object[]]> = [
   [3, allSeats],
   [8, [...allSeats, ...extraSeats]],
 ];
-const layoutWidths = [390, 768, 1024, 1340, 1920];
+const layoutWidths = [320, 390, 768, 1024, 1340, 1920];
 
 /**
  * Words split across lines (a mid-word break) anywhere in the Today page. A
@@ -575,7 +575,7 @@ for (const [count, seats] of seatCounts) {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');
     // Mobile projects emulate a phone; desktop sweeps every width.
-    for (const width of isMobile ? [390] : layoutWidths) {
+    for (const width of isMobile ? [320, 390] : layoutWidths) {
       await page.setViewportSize({ width, height: width < 768 ? 844 : 900 });
       await expect(page.getByRole('heading', { name: 'Morning briefing' })).toBeVisible();
       const cards = page.locator('.cos-seat-band .cos-seat-card');
@@ -589,7 +589,9 @@ for (const [count, seats] of seatCounts) {
         .locator('.today-page')
         .evaluate((main) => main.scrollWidth - main.clientWidth);
       expect(pageOverflow, at).toBeLessThanOrEqual(0);
-      await countLabelsFit(page);
+      // From 390px labels fit on one line; at 320px a wide font may ellipsize
+      // inside the tile (full name in its accessible name and tooltip).
+      if (width >= 390) await countLabelsFit(page);
 
       const boxes = await cards.evaluateAll((elements) =>
         elements.map((card) => {
@@ -609,6 +611,17 @@ for (const [count, seats] of seatCounts) {
             tiles: [...card.querySelectorAll('.cos-seat-count')].map(
               (tile) => tile.getBoundingClientRect().width,
             ),
+            // Content past the card's content box (inside the swipe row this is not document overflow).
+            spill: Math.max(
+              card.scrollWidth - card.clientWidth,
+              ...[...card.querySelectorAll('.cos-seat-count')].map(
+                (tile) =>
+                  tile.getBoundingClientRect().right -
+                  (box.right -
+                    parseFloat(getComputedStyle(card).paddingRight) -
+                    parseFloat(getComputedStyle(card).borderRightWidth)),
+              ),
+            ),
           };
         }),
       );
@@ -617,6 +630,7 @@ for (const [count, seats] of seatCounts) {
         // A clipped title keeps its full text in the tooltip.
         if (box.titleClipped) expect(box.tooltip, at).toBe(box.text);
         expect(box.width, at).toBeGreaterThanOrEqual(230);
+        expect(box.spill, `${at}: ${box.text}`).toBeLessThanOrEqual(0.5);
         for (const tile of box.tiles) expect(tile, at).toBeGreaterThanOrEqual(64);
       }
       // Cards in one row share a height.

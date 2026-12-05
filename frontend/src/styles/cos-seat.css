@@ -89,13 +89,14 @@
   padding-block: var(--space-2);
 }
 /*
- * Three equal tiles that never clip a label: each track is at least its
- * content's width (fonts vary by platform) and shares the rest equally. The
- * card minimums (17rem grid, 85% phone row) leave room for all three.
+ * Three equal tiles that always stay inside the card. The card minimums (18rem
+ * grid, 17.5rem phone row) fit one-line labels at default text size; larger
+ * text falls back to an ellipsis, with the full ledger name in the tile's
+ * accessible name and tooltip.
  */
 .cos-seat-counts {
   display: grid;
-  grid-template-columns: repeat(3, minmax(max-content, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-2);
   margin-top: var(--space-3);
 }
@@ -106,7 +107,7 @@
   justify-content: center;
   min-width: 0;
   min-height: var(--control-height);
-  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+  padding: var(--space-2);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
   background: var(--color-bg);
@@ -388,8 +389,8 @@
 
 /*
  * Seat cards on Today, for any number of seats. The band answers its own width:
- * a grid of 17rem-or-wider cards (three across a desktop page, two on a
- * tablet), or one swipeable row of equal cards below 36rem (phone). Cards in a
+ * a grid of 18rem-or-wider cards (three across a desktop page, two on a
+ * tablet), or one swipeable row of equal cards below 37rem (phone). Cards in a
  * row share one height; counts and actions sit on a common baseline.
  */
 .cos-seat-band {
@@ -398,14 +399,14 @@
 }
 .cos-seat-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
   gap: var(--space-3);
 }
 /* A single seat does not stretch across a wide page. */
 .cos-seat-grid > .cos-seat-card:only-child {
   max-width: 28rem;
 }
-@container cos-seats (max-width: 35.9375rem) {
+@container cos-seats (max-width: 36.9375rem) {
   .cos-seat-grid {
     display: flex;
     overflow-x: auto;
@@ -415,7 +416,8 @@
     padding-bottom: var(--space-2);
   }
   .cos-seat-grid > .cos-seat-card {
-    flex: 0 0 min(85%, 20rem);
+    /* A peek of the next card, but never narrower than the tiles need (full width at 320px). */
+    flex: 0 0 max(min(85%, 20rem), min(100%, 17.5rem));
     scroll-snap-align: start;
   }
   .cos-seat-grid > .cos-seat-card:only-child {
@@ -429,8 +431,14 @@
   margin: 0;
   padding: var(--space-3);
 }
-.cos-seats .cos-seat-meta {
-  flex-grow: 1;
+/*
+ * Equal-height cards: the clamped term line keeps its intrinsic height (a
+ * stretched -webkit-box can leak lines past the clamp); the counts take the
+ * free space above them so counts and actions share a baseline.
+ */
+.cos-seats .cos-seat-counts {
+  margin-top: auto;
+  padding-top: var(--space-3);
 }
 .cos-seats .cos-seat-head h2 {
   font-size: var(--text-section-title);
