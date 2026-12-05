@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
  *
  *   PARITY_TOOL <ToolName> <json input>   call that tool once, then answer
  *   PARITY_SLOW <ms>                      hold the answer's stream open for ms
+ *   PARITY_REFUSE                         refuse the request (HTTP 400): no output
  *
  * Anything else gets a short text answer naming the prompt's PARITY_ID tag.
  */
@@ -17,7 +18,7 @@ type Block =
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };
 
 export interface StubModelRequest {
-  kind: 'tool_call' | 'answer' | 'auxiliary';
+  kind: 'tool_call' | 'answer' | 'auxiliary' | 'refused';
   /** The turn's PARITY_ID tag, when it has one. */
   tag?: string;
   turnText: string;
@@ -74,6 +75,19 @@ export async function startStubModel() {
       if (!turn || !tag) {
         requests.push({ kind: 'auxiliary', turnText: turn?.text ?? '' });
         return void stream(response, [{ type: 'text', text: 'Parity auxiliary.' }], 'end_turn');
+      }
+      // A non-retryable API refusal: the turn ends in an error result with
+      // no model output at all.
+      if (/PARITY_REFUSE\b/.test(turn.text)) {
+        requests.push({ kind: 'refused', tag, turnText: turn.text });
+        response.writeHead(400, { 'content-type': 'application/json' });
+        response.end(
+          JSON.stringify({
+            type: 'error',
+            error: { type: 'invalid_request_error', message: `Parity refusal ${tag}` },
+          }),
+        );
+        return;
       }
       const slow = Number(/PARITY_SLOW (\d+)/.exec(turn.text)?.[1] ?? 0);
       const tool = /PARITY_TOOL (\S+) (\{.*\})/.exec(turn.text);

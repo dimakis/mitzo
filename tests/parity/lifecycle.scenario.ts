@@ -154,4 +154,31 @@ describe.skipIf(!parityAvailable)('session lifecycle', () => {
       `Parity answer ${second}.`,
     ]);
   });
+
+  // Failures must be visible. Here the model refuses every request, so the
+  // turn ends in an error result with no output; the same wire shape appears
+  // when a resumed turn fails before any model request (seen on Linux CI).
+  // The server marks session_end with terminalReason "failed", but sends no
+  // error and the client shows nothing.
+  knownDivergence(
+    'a turn that ends in an error result shows the user an error',
+    'session_end carries terminalReason "failed", but no error reaches the client and nothing is shown',
+    async () => {
+      const device = await parity.client();
+      const t = tag();
+      const sessionId = await device.open(`Parity refusal. PARITY_ID ${t} PARITY_REFUSE`);
+      const end = await device.wireFrame('session_end', (m) => m.sessionId === sessionId, 45_000);
+      await device.idle();
+      expect(end.terminalReason).toBe('failed');
+      expect(parity.model.requests.some((r) => r.tag === t && r.kind === 'answer')).toBe(false);
+      return () => {
+        const shown =
+          device.frames(sessionId).some((m) => m.type === 'error') ||
+          Boolean(device.state().sendError) ||
+          device.transcript().some((m) => m.role !== 'user');
+        expect(shown).toBe(true);
+      };
+    },
+    90_000,
+  );
 });
