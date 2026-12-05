@@ -155,17 +155,6 @@ export {
   IncomingWsMessageV2,
 } from './ws-schemas-v2.js';
 
-// Wire catalog — every client/server message with its fixture schema
-export { WIRE_CATALOG, WireFixtureSchema, findWireEntry } from './wire-catalog.js';
-export type {
-  WireChannel,
-  WireDirection,
-  WireStatus,
-  WireMessageEntry,
-  WireFixture,
-} from './wire-catalog.js';
-export { findSensitiveValues } from './wire-fixture-scrub.js';
-
 // Event store — the EventStore class requires better-sqlite3 and must be
 // imported via '@mitzo/protocol/event-store' to avoid breaking frontend/browser
 // consumers that don't have the native dependency.

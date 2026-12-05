@@ -15,7 +15,8 @@ const VALUE_RULES: ReadonlyArray<readonly [string, RegExp]> = [
   ['aws-key', /\bAKIA[0-9A-Z]{16}\b/],
   ['private-key', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ['cookie', /(?:^|[\s;])[\w-]+=[^;\s]+;\s*(?:Path|HttpOnly|Secure|SameSite|Expires|Max-Age)/i],
-  ['home-path', /(?:^|[\s"'(=:])(?:\/Users\/|\/home\/|\/root\/|[A-Za-z]:\\Users\\|~\/)/],
+  // A preceding `/` covers file URLs such as file:///Users/...
+  ['home-path', /(?:^|[\s"'(=:/])(?:\/Users\/|\/home\/|\/root\/|[A-Za-z]:\\Users\\|~\/)/],
   ['email', /\b[\w.+-]+@(?!example\.(?:com|org|net|test)\b)[\w-]+(?:\.[\w-]+)+\b/i],
 ];
 
@@ -23,8 +24,13 @@ const VALUE_RULES: ReadonlyArray<readonly [string, RegExp]> = [
 const SECRET_KEYS =
   /^(?:cookie|set-cookie|authorization|password|passphrase|secret|token|apiKey|api_key|accessToken|refreshToken|privateKey)$/i;
 
-/** Digest and identifier keys that legitimately hold long opaque values. */
-const OPAQUE_KEYS = /(?:sha256|digest|hash|revision|Id|Ids|nonce|cursor)$/i;
+/**
+ * Digest and identifier keys that legitimately hold long opaque values. The
+ * camel-case `Id`/`Ids` suffix is case-sensitive so `valid` or `paid` stay checked.
+ */
+function isOpaqueKey(key: string): boolean {
+  return /(?:sha256|digest|hash|revision|nonce|cursor)$/i.test(key) || /(?:^id|Ids?)$/.test(key);
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX = /^[0-9a-f]+$/i;
@@ -42,20 +48,21 @@ function looksLikeSecret(value: string): boolean {
   );
 }
 
-export function findSensitiveValues(value: unknown, at = '$'): string[] {
+/** `key` is the nearest property name; array elements inherit it. */
+export function findSensitiveValues(value: unknown, at = '$', key?: string): string[] {
   if (typeof value === 'string') {
     const found = VALUE_RULES.filter(([, re]) => re.test(value)).map(([rule]) => `${at}: ${rule}`);
+    if (!(key && isOpaqueKey(key)) && looksLikeSecret(value)) found.push(`${at}: secret-like`);
     return found;
   }
-  if (Array.isArray(value)) return value.flatMap((v, i) => findSensitiveValues(v, `${at}[${i}]`));
+  if (Array.isArray(value))
+    return value.flatMap((v, i) => findSensitiveValues(v, `${at}[${i}]`, key));
   if (value && typeof value === 'object') {
-    return Object.entries(value).flatMap(([key, v]) => {
-      const here = `${at}.${key}`;
-      const found = findSensitiveValues(v, here);
-      if (SECRET_KEYS.test(key) && v !== undefined && v !== null && v !== '')
+    return Object.entries(value).flatMap(([name, v]) => {
+      const here = `${at}.${name}`;
+      const found = findSensitiveValues(v, here, name);
+      if (SECRET_KEYS.test(name) && v !== undefined && v !== null && v !== '')
         found.push(`${here}: secret-key`);
-      else if (typeof v === 'string' && !OPAQUE_KEYS.test(key) && looksLikeSecret(v))
-        found.push(`${here}: secret-like`);
       return found;
     });
   }

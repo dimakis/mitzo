@@ -10,8 +10,21 @@
     "sessionId": "00000000-0000-4000-8000-00000000a001",
     "seq": 19,
     "projection": {
-      "messageId": "agent-msg-fixture-1",
-      "text": "Done."
+      "message": {
+        "messageId": "00000000-0000-4000-8000-00000000c001",
+        "commandId": "agent-message:00000000-0000-4000-8000-00000000c001",
+        "senderConversationId": "conversation-fixture-peer",
+        "recipientConversationId": "00000000-0000-4000-8000-00000000a001",
+        "text": "Done.",
+        "replyTo": null,
+        "status": "delivered",
+        "reason": null,
+        "sequence": 1
+      },
+      "direction": "incoming",
+      "senderName": "Peer fixture",
+      "recipientName": "Fixture chat",
+      "timestamp": 1800000000000
     }
   }
 }

@@ -111,6 +111,12 @@ describe('fixture scrub detector', () => {
     ['a Linux home path', { cwd: '/home/someone/app' }],
     ['a personal email', { text: 'mail me at person@company.com' }],
     ['a long secret-like value', { secret: 'Zm9vYmFyYmF6cXV4cXV1eGZvb2JhcmJhenF1eHF1dXg' }],
+    ['a file URL home path', { uri: 'file:///Users/someone/projects/app' }],
+    [
+      'a secret-like value under a key ending in "id"',
+      { paid: 'Zm9vYmFyYmF6cXV4cXV1eGZvb2Jh0123' },
+    ],
+    ['a secret-like array element', { values: ['Zm9vYmFyYmF6cXV4cXV1eGZvb2Jh0123'] }],
   ])('flags %s', (_label, value) => {
     expect(findSensitiveValues(value)).not.toEqual([]);
   });
@@ -120,6 +126,7 @@ describe('fixture scrub detector', () => {
     ['a fixture path', { cwd: '/tmp/mitzo-fixture/workspace/README.md' }],
     ['an example email', { text: 'user@example.com' }],
     ['a sha256 digest field', { sha256: 'a'.repeat(64) }],
+    ['an opaque identifier field', { commandId: 'agent-message:Zm9vYmFyYmF6cXV4cXV1eGZvb2Jh0123' }],
     ['ordinary prose', { text: 'Run the tests and report back.' }],
   ])('allows %s', (_label, value) => {
     expect(findSensitiveValues(value)).toEqual([]);

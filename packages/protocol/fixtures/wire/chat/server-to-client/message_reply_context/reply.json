@@ -12,7 +12,8 @@
     "messageId": "user-msg-fixture-1",
     "context": {
       "messageId": "msg-fixture-1",
-      "excerpt": "Here are the files:"
+      "role": "assistant",
+      "text": "Here are the files:"
     }
   }
 }

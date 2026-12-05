@@ -30,6 +30,9 @@ import {
   V2PermissionResponseMessage,
   V2SetModeMessage,
 } from './ws-schemas-v2.js';
+import { AgentMessageProjectionSchema } from './agent-communication.js';
+import { MessageReplyContextSchema } from './message-reply.js';
+import { MessageRetractionSchema } from './message-retraction.js';
 
 export type WireChannel = 'chat' | 'events';
 export type WireDirection = 'client-to-server' | 'server-to-client';
@@ -73,7 +76,13 @@ const subagent = {
 const serverToClientChat: Record<string, { schema: z.ZodType; status?: WireStatus }> = {
   // Connection and replay
   welcome: { schema: event('welcome', { connectionId: id }) },
-  reconnected: { schema: event('reconnected', {}) },
+  reconnected: {
+    schema: event('reconnected', {
+      sessions: z
+        .array(z.looseObject({ sessionId: id, replayed: z.number().int().nonnegative() }))
+        .optional(),
+    }),
+  },
   session_reconnect_snapshot: {
     schema: event('session_reconnect_snapshot', {
       sessionId: id,
@@ -104,7 +113,8 @@ const serverToClientChat: Record<string, { schema: z.ZodType; status?: WireStatu
   // Session metadata
   session_id: { schema: event('session_id', { sessionId: id, mode: mode.optional() }) },
   session_info: {
-    schema: event('session_info', { branch: z.string(), worktree: z.boolean() }),
+    // The server omits `branch` for a workspace without a feature branch.
+    schema: event('session_info', { branch: z.string().optional(), worktree: z.boolean() }),
   },
   boot_context: {
     schema: event('boot_context', {
@@ -194,15 +204,31 @@ const serverToClientChat: Record<string, { schema: z.ZodType; status?: WireStatu
   },
   session_end: { schema: event('session_end', {}) },
   message_reply_context: {
-    schema: event('message_reply_context', { messageId: id, context: z.unknown() }),
+    schema: event('message_reply_context', { messageId: id, context: MessageReplyContextSchema }),
   },
-  message_retracted: { schema: event('message_retracted', { sessionId: id }) },
-  agent_message: { schema: event('agent_message', { seq, projection: z.unknown() }) },
+  // The client forces a resync for a retraction carrying Symposium attribution.
+  message_retracted: {
+    schema: event('message_retracted', {
+      sessionId: id,
+      ...MessageRetractionSchema.shape,
+      seatId: z.never().optional(),
+      symposiumProvenance: z.never().optional(),
+    }),
+  },
+  agent_message: {
+    schema: event('agent_message', { seq, projection: AgentMessageProjectionSchema }),
+  },
   native_command_result: {
     schema: event('native_command_result', { command: z.string(), content: z.string() }),
   },
   reasoning_event: { schema: event('reasoning_event', {}) },
-  skill_invoked: { schema: event('skill_invoked', {}) },
+  skill_invoked: {
+    schema: event('skill_invoked', {
+      name: id,
+      source: z.string().optional(),
+      arguments: z.string().optional(),
+    }),
+  },
   // Ordinary command lifecycle
   ordinary_reply_source: {
     schema: event('ordinary_reply_source', { messageId: id, replyToMessageId: id }),
@@ -447,3 +473,6 @@ export const WireFixtureSchema = z.strictObject({
   message: z.unknown(),
 });
 export type WireFixture = z.infer<typeof WireFixtureSchema>;
+
+// Test tooling: the scrub detector travels with the catalog subpath.
+export { findSensitiveValues } from './wire-fixture-scrub.js';

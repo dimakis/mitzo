@@ -7,6 +7,11 @@
   "description": "Legacy end of reconnect replay.",
   "message": {
     "type": "reconnected",
-    "sessions": ["00000000-0000-4000-8000-00000000a001"]
+    "sessions": [
+      {
+        "sessionId": "00000000-0000-4000-8000-00000000a001",
+        "replayed": 3
+      }
+    ]
   }
 }

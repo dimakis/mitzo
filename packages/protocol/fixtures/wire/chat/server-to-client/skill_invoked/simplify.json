@@ -8,6 +8,9 @@
   "message": {
     "type": "skill_invoked",
     "sessionId": "00000000-0000-4000-8000-00000000a001",
-    "skill": "simplify"
+    "v": 2,
+    "name": "simplify",
+    "source": "bundled",
+    "arguments": ""
   }
 }
