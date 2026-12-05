@@ -487,18 +487,10 @@ test('Today lays out eight seats; Manage seats reorders, archives and adds one',
 
   const cards = page.locator('.cos-seat-grid > .cos-seat-card');
   await expect(cards).toHaveCount(8);
-  // Every card keeps a readable width: titles wrap by word, never letter by letter.
-  const widths = await cards.evaluateAll((elements) =>
-    elements.map((element) => element.getBoundingClientRect().width),
-  );
-  expect(Math.min(...widths)).toBeGreaterThanOrEqual(isMobile ? 300 : 279);
-  const long = page.getByRole('heading', { name: 'Health and training Chief of Staff' });
-  const lineHeight = await long.evaluate((element) =>
-    parseFloat(getComputedStyle(element).lineHeight),
-  );
-  expect((await long.boundingBox())!.height).toBeLessThanOrEqual(lineHeight * 2 + 1);
-  await countLabelsFit(page);
-  await noHorizontalOverflow(page);
+  // Card geometry for any number of seats is covered by the Today layout tests (PR #1537).
+  await expect(
+    page.getByRole('heading', { name: 'Health and training Chief of Staff' }),
+  ).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('cos-seat-today-eight.png'), fullPage: true });
 
   await page.getByRole('button', { name: 'Manage seats' }).click();

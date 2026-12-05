@@ -3261,11 +3261,9 @@ are not accepted-delivery markers and cannot clear the composer.
 Seats are user-managed: any number, in the operator's order (Mitzo, Work CoS
 and Personal CoS are only the default seeds). Today shows a **Seats** section
 heading with a text **Manage seats** action, then one compact card per active
-seat above Pinned to Today. The grid fills as many columns as fit at a 17.5rem
-minimum (`repeat(auto-fill, minmax(min(100%, 17.5rem), 1fr))`): one column on
-phone, more on wide screens, and a card never narrows below that width, so
-titles wrap by word (`overflow-wrap: break-word`), never letter by letter. No
-seats shows a muted status card with **Add a seat**. Each card is a
+seat above Pinned to Today (card geometry for any number of seats follows the
+Today layout section). No seats shows a muted status card with **Add a seat**.
+Each card is a
 distinct actionable unit approved in mockup v002: state badge, a Seat info
 button, term, the term chat's name, context use (with the shared seat meter)
 and next check-in, then Needs you, Merge queue and Incidents counts and **Open

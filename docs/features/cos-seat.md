@@ -292,7 +292,7 @@ into the artifact.
   per active seat (state, term, chat, context, next check-in, Needs you / Merge
   queue / Incidents counts, Open seat / Ledgers or Choose a chat), then one
   shared Needs you list across chats (from the first work seat; Inbox when there
-  is none). Cards fill as many columns as fit at 17.5rem; no seats shows **Add a
+  is none). No seats shows **Add a
   seat**.
 - **Chats and the desktop session panel:** every active seat pinned first, in
   order. A seat without a term opens Seat info.

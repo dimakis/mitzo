@@ -24,8 +24,7 @@
   min-width: 0;
   margin: 0;
   font-size: var(--text-lg);
-  /* Wrap between words; break a word only when it alone is wider than the card. */
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
 }
 .cos-seat-state {
   flex-shrink: 0;
@@ -361,16 +360,15 @@
 .cos-seats {
   margin: var(--space-4) 0 var(--space-5);
 }
-/*
- * Any number of seats: as many columns as fit at a readable card width, one
- * column on phone. Cards never shrink below that width, so a title wraps by
- * word instead of letter (the old fixed three columns squeezed them).
- */
+/* The card grid for any number of seats is owned by the Today layout (PR #1537). */
 .cos-seat-grid {
-  --cos-seat-card-min: 17.5rem;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--cos-seat-card-min)), 1fr));
   gap: var(--space-3);
+}
+@media (min-width: 900px) {
+  .cos-seat-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 .cos-seats-heading {
   margin-bottom: var(--space-2);
