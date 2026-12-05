@@ -2,6 +2,9 @@ import { configDefaults, defineConfig } from 'vitest/config';
 import { resolve } from 'path';
 import CiUnitSequencer from './scripts/ci-unit-sequencer';
 
+/** RFC 863 discard port on loopback: nothing listens, so a request fails fast. */
+const TEST_DISCARD_URL = 'http://127.0.0.1:9';
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -40,6 +43,8 @@ export default defineConfig({
     // Removes inherited service/credential variables and points REPO_PATH and
     // HOME at per-run temporary directories before any worker starts.
     globalSetup: [resolve(__dirname, 'tests/support/isolated-test-environment.ts')],
+    // Every worker refuses loopback connections to live local service ports.
+    setupFiles: [resolve(__dirname, 'tests/support/live-service-port-guard.ts')],
     sequence: { sequencer: CiUnitSequencer },
     // The native/configuration adapter reads literal values from the shared
     // stylesheet; do not replace its ?raw import with Vitest's empty CSS stub.
@@ -65,6 +70,13 @@ export default defineConfig({
       AUTH_PASSPHRASE: 'test-passphrase-for-vitest',
       AUTH_SECRET: 'test-secret-that-is-definitely-long-enough-for-hs256',
       COOKIE_MAX_AGE_HOURS: '1',
+      // Local host services default to fixed localhost ports, where the
+      // developer's live services listen. Tests point them at the discard
+      // port; suites that exercise a service set their own fake. Guarded by
+      // server/__tests__/test-service-defaults.test.ts.
+      CONTEXGIN_URL: TEST_DISCARD_URL,
+      YAPPER_PROXY_TARGET: TEST_DISCARD_URL,
+      CENTAUR_URL: TEST_DISCARD_URL,
     },
   },
 });
