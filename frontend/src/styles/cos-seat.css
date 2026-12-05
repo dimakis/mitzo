@@ -9,25 +9,43 @@
   color: var(--color-text);
   min-width: 0;
 }
+/*
+ * Icon, title and Seat info on the first line; the state badge under the title.
+ * The title owns the free width and never breaks inside a word: one line with
+ * an ellipsis (the element's tooltip carries the full name).
+ */
 .cos-seat-head {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'icon title info'
+    '. state info';
   align-items: center;
-  gap: var(--space-2);
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
   min-width: 0;
 }
 .cos-seat-icon {
+  grid-area: icon;
   display: inline-flex;
   color: var(--color-accent);
 }
 .cos-seat-head h2 {
-  flex: 1;
+  grid-area: title;
   min-width: 0;
   margin: 0;
+  overflow: hidden;
   font-size: var(--text-lg);
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .cos-seat-state {
-  flex-shrink: 0;
+  grid-area: state;
+  justify-self: start;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-control);
   font-size: var(--text-xs);
@@ -51,11 +69,16 @@
   color: var(--color-danger);
   background: color-mix(in srgb, var(--color-danger) 14%, transparent);
 }
+/* Up to three lines (a long chat title cannot stretch every card); full text in the tooltip. */
 .cos-seat-meta {
-  margin: var(--space-1) 0 0;
+  display: -webkit-box;
+  margin: var(--space-2) 0 0;
+  overflow: hidden;
   color: var(--color-muted);
   font-size: var(--text-sm);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
 }
 .cos-seat-warning {
   margin: var(--space-2) 0 0;
@@ -65,6 +88,7 @@
 .cos-seat-failure {
   padding-block: var(--space-2);
 }
+/* Three equal tiles; the card minimums (17rem grid, 85% phone row) keep labels on one line. */
 .cos-seat-counts {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -78,7 +102,7 @@
   justify-content: center;
   min-width: 0;
   min-height: var(--control-height);
-  padding: var(--space-2);
+  padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
   background: var(--color-bg);
@@ -94,12 +118,14 @@
   font-size: var(--text-lg);
   font-variant-numeric: tabular-nums;
 }
-/* Labels wrap at narrow phone widths rather than truncating ("Merge queue"). */
+/* One-line labels; the full ledger name is the tile's accessible name and tooltip. */
 .cos-seat-count small {
+  overflow: hidden;
   color: var(--color-muted);
   font-size: var(--text-xs);
   line-height: 1.25;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .cos-seat-count:focus-visible,
 .cos-seat-row-select:focus-visible,
@@ -356,22 +382,51 @@
   color: var(--color-muted);
 }
 
-/* Three seat cards on Today: stacked on phone, a row on wide screens. */
-.cos-seats {
-  margin: var(--space-4) 0 var(--space-5);
+/*
+ * Seat cards on Today, for any number of seats. The band answers its own width:
+ * a grid of 17rem-or-wider cards (three across a desktop page, two on a
+ * tablet), or one swipeable row of equal cards below 36rem (phone). Cards in a
+ * row share one height; counts and actions sit on a common baseline.
+ */
+.cos-seat-band {
+  container: cos-seats / inline-size;
+  margin-top: var(--space-4);
 }
 .cos-seat-grid {
   display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
   gap: var(--space-3);
 }
-@media (min-width: 900px) {
+/* A single seat does not stretch across a wide page. */
+.cos-seat-grid > .cos-seat-card:only-child {
+  max-width: 28rem;
+}
+@container cos-seats (max-width: 35.9375rem) {
   .cos-seat-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    display: flex;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: thin;
+    padding-bottom: var(--space-2);
+  }
+  .cos-seat-grid > .cos-seat-card {
+    flex: 0 0 min(85%, 20rem);
+    scroll-snap-align: start;
+  }
+  .cos-seat-grid > .cos-seat-card:only-child {
+    flex-basis: 100%;
+    max-width: none;
   }
 }
 .cos-seats .cos-seat-card {
+  display: flex;
+  flex-direction: column;
   margin: 0;
   padding: var(--space-3);
+}
+.cos-seats .cos-seat-meta {
+  flex-grow: 1;
 }
 .cos-seats .cos-seat-head h2 {
   font-size: var(--text-section-title);
@@ -380,16 +435,17 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  grid-area: info;
   width: var(--control-height);
   height: var(--control-height);
-  margin: calc(-1 * var(--space-2)) calc(-1 * var(--space-2)) calc(-1 * var(--space-2)) 0;
+  margin-right: calc(-1 * var(--space-2));
   border: 0;
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-muted);
 }
 .cos-seat-needs {
-  margin-top: var(--space-3);
+  margin: var(--space-3) 0 var(--space-5);
   padding: 0 var(--space-3) var(--space-2);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-panel);

@@ -25,6 +25,14 @@ export const COS_LEDGER_NAMES: Record<SeatLedgerName, string> = {
   decisions: 'Decisions',
   incidents: 'Incidents',
 };
+/**
+ * One-line labels for the Today count tiles. The full ledger name stays in the
+ * tile's accessible name and tooltip; only "Merge queue" is too wide for a tile.
+ */
+export const COS_LEDGER_TILE_NAMES: Record<SeatLedgerName, string> = {
+  ...COS_LEDGER_NAMES,
+  merge_queue: 'Queue',
+};
 export const COS_LEDGER_ORDER: readonly SeatLedgerName[] = SEAT_LEDGERS;
 
 export function isSeatLedgerName(value: unknown): value is SeatLedgerName {
