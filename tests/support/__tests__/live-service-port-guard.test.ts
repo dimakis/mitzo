@@ -1,4 +1,6 @@
 import net from 'node:net';
+import { spawnSync } from 'node:child_process';
+import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { expect, it } from 'vitest';
@@ -60,6 +62,39 @@ it.each([
   };
   expect(error.cause?.message).toContain('must not connect to live local service port');
 });
+
+// An agent shell can export NODE_ENV=production. Vite then resolves DOM
+// suites' imports for the browser; the guard must still load and refuse.
+it('loads and refuses in a DOM suite when NODE_ENV=production is inherited', () => {
+  const root = resolve(__dirname, '../../..');
+  const run = spawnSync(
+    process.execPath,
+    [
+      join(root, 'node_modules/vitest/vitest.mjs'),
+      'run',
+      '--config',
+      'tests/support/dom-port-guard.vitest.config.ts',
+      '--maxWorkers=1',
+    ],
+    {
+      cwd: root,
+      encoding: 'utf8',
+      // spawnSync blocks this worker, so the test timeout cannot fire: bound
+      // the child itself, and report a hang with whatever it printed.
+      timeout: 50_000,
+      killSignal: 'SIGKILL',
+      env: {
+        PATH: process.env.PATH,
+        ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+        NODE_ENV: 'production',
+      },
+    },
+  );
+  const output = `${run.stdout}\n${run.stderr}`;
+  expect(run.error, `child Vitest did not finish: ${output}`).toBeUndefined();
+  expect(run.status, output).toBe(0);
+  expect(run.stdout).toContain('1 passed');
+}, 60_000);
 
 it('allows a test server on another loopback port', async () => {
   const server = createServer((_request, response) => response.end('ok'));
