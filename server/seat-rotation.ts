@@ -394,6 +394,8 @@ export class SeatRotationService {
 
   /** First time a former term's PR Watch could not move, per old chat. */
   private readonly formerPrPending = new Map<string, { since: number; incident: boolean }>();
+  /** Last reported move failure per old chat (deduplicates the error log). */
+  private readonly formerMoveFailed = new Map<string, string>();
 
   /**
    * Whatever is still addressed to a former term follows the seat's current
@@ -406,20 +408,26 @@ export class SeatRotationService {
    */
   private reconcileFormerTerms(seatId: string, current: SeatTerm) {
     const seats = this.ports.seats;
+    const pendingFrom = new Set(
+      seats
+        .prWatchPendingRotations()
+        .filter((rotation) => rotation.seat === seatId)
+        .map((rotation) => rotation.fromChatId),
+    );
     for (const term of seats.terms(seatId)) {
       if (term.endedAt === null || term.chatId === current.chatId) continue;
-      const roles = seats.memberships(term.chatId);
-      if (roles.some((entry) => entry.role === 'worker' || entry.role === 'term')) continue;
       const from = term.chatId;
+      // The same rule routing uses: only a chat that resolves to a former term
+      // of this seat (not a worker or term anywhere) is forwarded and held, so
+      // only those are moved. A pending rotation from this chat moves its own.
+      const role = seats.chatRole(from);
+      if (role?.role !== 'former_term' || role.seat !== seatId || pendingFrom.has(from)) continue;
       try {
         const pr = this.ports.movePrWatch(from, current.chatId);
         const checkIns = this.ports.moveCheckIns(from, current.chatId);
-        if (
-          checkIns.timers.length ||
-          checkIns.queuedMessages ||
-          pr.moved.length ||
-          pr.skipped.length
-        )
+        this.formerMoveFailed.delete(from);
+        // Only real moves are reported; rows left behind are reported once, by the move.
+        if (checkIns.timers.length || checkIns.queuedMessages || pr.moved.length)
           log.info('Former seat term moved to the current term', {
             stage: 'seat_former_term',
             code: 'seat_former_term_moved',
@@ -463,6 +471,10 @@ export class SeatRotationService {
           this.formerPrPending.set(from, { since, incident: true });
         } else this.formerPrPending.set(from, { since, incident: pending?.incident ?? false });
       } catch (error) {
+        // Logged once per old chat and cause until a move succeeds.
+        const cause = error instanceof Error ? error.message : String(error);
+        if (this.formerMoveFailed.get(from) === cause) continue;
+        this.formerMoveFailed.set(from, cause);
         log.error('Former seat term could not be moved', {
           stage: 'seat_former_term',
           code: 'seat_former_term_move_failed',

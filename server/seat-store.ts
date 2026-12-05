@@ -1138,11 +1138,13 @@ export class SeatStore {
 
   /** This chat's term in a seat (workers excluded), preferring a current term. */
   chatRole(chatId: string): SeatChatRole | null {
-    // Built on the slice 3 membership read (one current term per chat).
+    // Built on the slice 3 membership read (one current term per chat). A chat
+    // that is a term or a worker anywhere is live: never routed, held or made
+    // read-only as a former term of another seat.
     const memberships = this.chatMembership(chatId).memberships;
-    const entry =
-      memberships.find((item) => item.role === 'term') ??
-      memberships.find((item) => item.role === 'former_term');
+    const live = memberships.find((item) => item.role === 'term');
+    if (!live && memberships.some((item) => item.role === 'worker')) return null;
+    const entry = live ?? memberships.find((item) => item.role === 'former_term');
     if (!entry || entry.role === 'worker' || !entry.term) return null;
     const seat = this.seat(entry.seat);
     return {

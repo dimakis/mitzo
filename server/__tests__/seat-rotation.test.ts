@@ -1261,3 +1261,65 @@ describe('a manual term change (operator bind or approved request)', () => {
     expect(f.prompts.get(own.id).sessionId).toBe('chat-a');
   });
 });
+
+describe('former terms: routing and moves agree', () => {
+  it('a former term that is a worker of another seat is live: not routed, not read-only, not moved', async () => {
+    const f = fixture();
+    f.seat();
+    f.seats.createSeat({ id: 'other', title: 'Other', telosItemId: 'item0003' });
+    const own = f.prompts.create(
+      {
+        requestId: randomUUID(),
+        sessionId: 'chat-a',
+        prompt: 'Recheck my PR',
+        intervalMinutes: 20,
+        startImmediately: false,
+        maxRuns: null,
+      },
+      f.auth,
+      'agent',
+      'chat-a',
+    );
+    handoverSeat({
+      seats: f.seats,
+      seatId: 'cos',
+      sink: () => ({ id: 'c'.repeat(32), revision: 1, sha256: 'd'.repeat(64) }),
+      newChatId: 'chat-b',
+      expectedTerm: 1,
+      reason: 'operator bind',
+      requestId: randomUUID(),
+    });
+    f.seats.registerWorker({
+      seatId: 'other',
+      chatId: 'chat-a',
+      role: 'Reviewer',
+      requestId: randomUUID(),
+      source: 'operator',
+    });
+    expect(f.seats.chatRole('chat-a')).toBeNull();
+    expect(f.seats.routeRecipient('chat-a')).toBeNull();
+    installSeatTermGuard(f.seats);
+    expect(() => assertSeatTermWritable('chat-a')).not.toThrow();
+    await f.service.tick();
+    expect(f.prompts.get(own.id).sessionId).toBe('chat-a');
+  });
+
+  it('one stalled PR Watch move after a rotation opens one Incident, not two', async () => {
+    const f = fixture();
+    f.seat();
+    const watched = createSubscription(f.events, 'chat-a', 1530);
+    authority(f.events.prMonitor, 'chat-a', watched, 'pr-watch', f.clock.value);
+    f.prBusy(true);
+    f.clock.value += 3 * HOUR;
+    f.observe({ context: 0.9 });
+    await f.service.tick();
+    f.observe({ context: 0.05 });
+    for (let i = 0; i < 3; i++) {
+      f.clock.value += SEAT_PR_WATCH_MOVE_GRACE_MS;
+      await f.service.tick();
+    }
+    expect(f.seats.ledger('cos', 'incidents').entries.map((entry) => entry.key)).toEqual([
+      `seat-pr-watch-${f.seats.rotationReceipts('cos')[0]!.handoverId}`,
+    ]);
+  });
+});
