@@ -10,6 +10,7 @@ import {
   approvalFixture,
   seatItemFixture,
   seatSummaryFixture,
+  seatSummariesFixture,
   workSeatFixture,
   personalSeatFixture,
 } from '../../test-utils/cos-seat-fixtures';
@@ -43,7 +44,7 @@ vi.mock('../../lib/api-fetch', () => ({
   apiFetch: (url: string, init?: RequestInit) => {
     api.calls.push({ url, init });
     if (url === '/api/seats') return reply(api.seats);
-    if (url === '/api/seats/mitzo/needs-you?scope=all') return reply(api.seatNeeds);
+    if (/^\/api\/seats\/[^/]+\/needs-you\?scope=all$/.test(url)) return reply(api.seatNeeds);
     if (url.startsWith('/api/notifications?filter=needs')) return reply(api.inbox);
     if (url.endsWith('/respond')) return reply(api.respond);
     if (url === '/api/session-timers/resume-blocked') return reply(api.resume);
@@ -144,7 +145,7 @@ describe('CosSeatCard seat state', () => {
     expect(within(card).getByRole('button', { name: 'Mitzo seat info' })).toBeTruthy();
   });
 
-  it('shows all three permanent seats compactly, in the store’s order', async () => {
+  it('shows the default seats compactly, in the store’s order', async () => {
     api.seats = [
       {
         status: 200,
@@ -155,7 +156,7 @@ describe('CosSeatCard seat state', () => {
     const titles = screen
       .getAllByRole('heading', { level: 2 })
       .map((heading) => heading.textContent);
-    expect(titles).toEqual(['Mitzo', 'Work CoS', 'Personal CoS']);
+    expect(titles).toEqual(['Seats', 'Mitzo', 'Work CoS', 'Personal CoS']);
     const work = screen.getByRole('region', { name: 'Work CoS' });
     expect(within(work).getByText('No term')).toBeTruthy();
     expect(within(work).getByText('No chat holds the seat yet.')).toBeTruthy();
@@ -164,6 +165,32 @@ describe('CosSeatCard seat state', () => {
     fireEvent.click(within(work).getByRole('button', { name: 'Show Needs you: 1' }));
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Needs you' }));
   });
+
+  for (const count of [1, 3, 8])
+    it(`lays out ${count} seat${count === 1 ? '' : 's'} as one card each, in order`, async () => {
+      // The first seat is personal here, so Needs you across chats comes from a work seat.
+      const seats = seatSummariesFixture(count + 1).slice(1);
+      api.seats = [{ status: 200, body: { seats } }];
+      await show();
+      const titles = screen
+        .getAllByRole('heading', { level: 2 })
+        .map((heading) => heading.textContent)
+        .slice(1);
+      expect(titles).toEqual(seats.map((summary) => summary.seat.title));
+      expect(document.querySelector('.cos-seat-grid')?.getAttribute('data-count')).toBe(
+        String(count),
+      );
+      for (const summary of seats)
+        expect(
+          screen.getByRole('button', { name: `${summary.seat.title} seat info` }),
+        ).toBeTruthy();
+      const firstWork = seats.find((summary) => summary.seat.seatClass === 'work');
+      const needsCalls = api.calls.filter((call) => call.url.includes('/needs-you'));
+      expect(needsCalls.map((call) => call.url)).toEqual(
+        firstWork ? [`/api/seats/${firstWork.seat.id}/needs-you?scope=all`] : [],
+      );
+      expect(screen.getByRole('button', { name: 'Manage seats' })).toBeTruthy();
+    });
 
   it('marks a seat with a pending chat request', async () => {
     const waiting = {
@@ -209,8 +236,13 @@ describe('CosSeatCard seat state', () => {
   it('reports seats that have not been set up, or have no term, without a green state', async () => {
     api.seats = [{ status: 200, body: { seats: [] } }];
     await show();
-    expect(screen.getByText('Not set up')).toBeTruthy();
-    expect(screen.getByText('No seats have been set up yet.')).toBeTruthy();
+    expect(screen.getByText('No seats')).toBeTruthy();
+    expect(
+      screen.getByText('Add a seat to give a lasting role its own chat, ledgers and terms.'),
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Add a seat' })).toBeTruthy();
+    // Archived seats stay restorable when no active seat is left.
+    expect(screen.getByRole('button', { name: 'Manage seats' })).toBeTruthy();
     cleanup();
     const vacant = {
       ...seatSummaryFixture,

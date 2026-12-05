@@ -2,9 +2,11 @@ import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import {
   NeedsYouScope,
+  SeatCreateInput,
   SeatLedgerName,
+  SeatOrderInput,
   SeatPredecessorInput,
-  seatReadableLabels,
+  SeatUpdateInput,
   type NeedsYouView,
   type SeatBindingRequest,
   type SeatDetail,
@@ -21,11 +23,6 @@ import { createLogger } from './logger.js';
 
 const log = createLogger('seat-routes');
 const seatParams = z.object({ id: z.string().min(1).max(80) });
-const createBody = z.strictObject({
-  id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),
-  title: z.string().trim().min(1).max(200),
-  telosItemId: z.string().regex(/^[a-z0-9]{8,64}$/),
-});
 const chatId = z.string().min(1).max(200);
 const termBody = z.strictObject({
   chatId,
@@ -38,7 +35,6 @@ const snapshotBody = z.strictObject({
   reason: z.string().trim().min(1).max(500),
   requestId: z.uuid(),
 });
-const patchBody = z.strictObject({ telosItemId: z.string().regex(/^[a-z0-9]{8,64}$/) });
 const workerBody = z.strictObject({
   chatId,
   role: z.string().trim().min(1).max(120),
@@ -133,27 +129,57 @@ export function seatRouter(deps: SeatRouteDeps) {
     res.setHeader('Cache-Control', 'no-store');
     next();
   });
-  router.get('/', (_req, res) => {
+  const missingTelosItem = (res: Parameters<RequestHandler>[1], itemId?: string | null) => {
+    if (!itemId || deps.telosItemExists(itemId)) return false;
+    res.status(400).json({
+      status: 'refused',
+      code: 'telos_item_not_found',
+      message: 'Handover snapshots need an existing Telos item',
+      telosItemId: itemId,
+    });
+    return true;
+  };
+  const invalid = (res: Parameters<RequestHandler>[1], error: z.ZodError) =>
+    res.status(400).json({
+      status: 'refused',
+      code: 'seat_invalid',
+      message: error.issues[0]
+        ? `${error.issues[0].path.join('.') || 'body'}: ${error.issues[0].message}`
+        : 'Invalid seat',
+    });
+  /** Active seats in order; `?include=archived` adds archived seats after them. */
+  router.get('/', (req, res) => {
     try {
-      res.json({ seats: deps.seats.seats().map((seat) => summary(deps, seat.id)) });
+      const includeArchived = req.query.include === 'archived';
+      res.json({
+        seats: deps.seats.seats({ includeArchived }).map((seat) => summary(deps, seat.id)),
+      });
     } catch (error) {
       fail(res, error, 'seat_list');
     }
   });
   router.post('/', (req, res) => {
-    const body = createBody.safeParse(req.body);
-    if (!body.success) return res.status(400).json({ status: 'refused', code: 'seat_invalid' });
+    const body = SeatCreateInput.safeParse(req.body);
+    if (!body.success) return invalid(res, body.error);
     try {
-      if (!deps.telosItemExists(body.data.telosItemId))
-        return res.status(400).json({
-          status: 'refused',
-          code: 'telos_item_not_found',
-          message: 'Handover snapshots need an existing Telos item',
-          telosItemId: body.data.telosItemId,
-        });
-      res.status(201).json(deps.seats.createSeat(body.data));
+      if (missingTelosItem(res, body.data.telosItemId)) return;
+      const seat = deps.seats.createSeat(body.data);
+      deps.changed?.(seat.id);
+      res.status(201).json(seat);
     } catch (error) {
       fail(res, error, 'seat_create', body.data.id);
+    }
+  });
+  /** Reorder the active seats: the full list of active seat ids in the new order. */
+  router.post('/order', (req, res) => {
+    const body = SeatOrderInput.safeParse(req.body);
+    if (!body.success) return invalid(res, body.error);
+    try {
+      const seats = deps.seats.reorderSeats(body.data.order);
+      deps.changed?.('*');
+      res.json({ seats });
+    } catch (error) {
+      fail(res, error, 'seat_reorder');
     }
   });
   /** A chat's seats and binding requests: the seat row and the ⋯ menu read this. */
@@ -235,31 +261,59 @@ export function seatRouter(deps: SeatRouteDeps) {
         ...base,
         terms: deps.seats.terms(id),
         predecessors: deps.seats.predecessors(id),
-        readableLabels: seatReadableLabels(base.seat.seatClass),
+        readableLabels: base.seat.readableLabels,
+        history: deps.seats.historyCounts(id),
       };
       res.json(detail);
     } catch (error) {
       fail(res, error, 'seat_read', id);
     }
   });
-  /** Set the Telos item that receives handover snapshots. */
+  /** Rename or edit a seat (title, scope, class, label and rotation policy, profile, Telos item). */
   router.patch('/:id', (req, res) => {
     const { id } = seatParams.parse(req.params);
-    const body = patchBody.safeParse(req.body);
-    if (!body.success) return res.status(400).json({ status: 'refused', code: 'seat_invalid' });
+    const body = SeatUpdateInput.safeParse(req.body);
+    if (!body.success) return invalid(res, body.error);
     try {
-      if (!deps.telosItemExists(body.data.telosItemId))
-        return res.status(400).json({
-          status: 'refused',
-          code: 'telos_item_not_found',
-          message: 'Handover snapshots need an existing Telos item',
-          telosItemId: body.data.telosItemId,
-        });
-      const seat = deps.seats.setSnapshotItem(id, body.data.telosItemId);
+      if (missingTelosItem(res, body.data.telosItemId)) return;
+      const seat = deps.seats.updateSeat(id, body.data);
       deps.changed?.(id);
       res.json(seat);
     } catch (error) {
       fail(res, error, 'seat_update', id);
+    }
+  });
+  /** Delete a seat with no history; otherwise refused with `seat_in_use` (archive instead). */
+  router.delete('/:id', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    try {
+      deps.seats.deleteSeat(id);
+      deps.changed?.(id);
+      res.json({ status: 'deleted', seat: id });
+    } catch (error) {
+      fail(res, error, 'seat_delete', id);
+    }
+  });
+  /** Archive: the term ends, pending requests are declined, history stays read-only. */
+  router.post('/:id/archive', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    try {
+      const { seat, declined } = deps.seats.archiveSeat(id);
+      declined.forEach(settled);
+      deps.changed?.(id);
+      res.json(seat);
+    } catch (error) {
+      fail(res, error, 'seat_archive', id);
+    }
+  });
+  router.post('/:id/unarchive', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    try {
+      const seat = deps.seats.unarchiveSeat(id);
+      deps.changed?.(id);
+      res.json(seat);
+    } catch (error) {
+      fail(res, error, 'seat_unarchive', id);
     }
   });
   router.post('/:id/workers', (req, res) => {

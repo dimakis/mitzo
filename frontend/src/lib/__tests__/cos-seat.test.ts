@@ -3,6 +3,7 @@ import {
   authorLabel,
   cosLedgerPath,
   cosSeatChatPath,
+  nextSeatTerm,
   cosSeatReadFrom,
   isSeatLedgerName,
   seatErrorMessage,
@@ -93,5 +94,21 @@ describe('cosSeatReadFrom', () => {
     const vacant = { ...summary, seat: { ...summary.seat, currentTerm: null } };
     expect(cosSeatChatPath(vacant)).toBeNull();
     expect(cosLedgerPath(vacant, 'merge_queue')).toBeNull();
+  });
+});
+
+describe('nextSeatTerm', () => {
+  it('continues after the last term ever held, including a restored seat with none current', () => {
+    expect(nextSeatTerm(summary)).toBe(4);
+    const restored = {
+      ...summary,
+      seat: { ...summary.seat, currentTerm: null },
+      formerTerms: [
+        { chatId: 'a', term: 1 },
+        { chatId: 'b', term: 2 },
+      ],
+    };
+    expect(nextSeatTerm(restored)).toBe(3);
+    expect(nextSeatTerm({ ...restored, formerTerms: [] })).toBe(1);
   });
 });
