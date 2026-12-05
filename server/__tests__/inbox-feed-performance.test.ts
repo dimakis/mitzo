@@ -83,7 +83,9 @@ describe('Inbox feed at production scale', () => {
       '/api/inbox',
       unifiedInboxRouter(center, () => root),
     );
-    token = await login(process.env.AUTH_PASSPHRASE!);
+    const issued = await login(process.env.AUTH_PASSPHRASE!);
+    if (!issued) throw new Error('Test login was refused');
+    token = issued;
     // Startup builds the projection once (the center prewarms it in production).
     expect((await feed()).status).toBe(200);
   }, 120_000);
