@@ -4366,17 +4366,27 @@ async function openCodexChatBound(
                   events: options.eventStore,
                   isConversationLive: (id) =>
                     !!options.registry.findBySessionId(id)?.session.ordinaryRuntimeOwner,
-                  approve: (toolName, exact, permissionSignal) =>
-                    buildPermissionHandler(owner.clientId, options.registry, {
-                      onDemandCreate: options.onDemandCreate,
-                    })(toolName, exact, {
-                      signal: permissionSignal,
-                      toolUseID: randomUUID(),
-                      forcePrompt: true,
-                      allowSessionGrant: false,
-                      approvalScope: 'request',
-                      title: 'Apply this exact Telos backlog change?',
-                    }),
+                  // Same mode policy as the Claude SDK route; the card stays for
+                  // anything the current mode does not admit.
+                  approve: (toolName, exact, permissionSignal, facts) =>
+                    decideTelosApproval(
+                      owner.session,
+                      toolName,
+                      exact,
+                      (scope) =>
+                        buildPermissionHandler(owner.clientId, options.registry, {
+                          onDemandCreate: options.onDemandCreate,
+                        })(toolName, exact, {
+                          signal: permissionSignal,
+                          toolUseID: randomUUID(),
+                          forcePrompt: true,
+                          allowSessionGrant: false,
+                          approvalScope: 'request',
+                          title: 'Apply this exact Telos backlog change?',
+                          ...scope,
+                        }),
+                      { linkedParent: facts?.linkedParent },
+                    ),
                 },
                 name,
                 input,
@@ -4450,20 +4460,23 @@ async function openCodexChatBound(
           return toolInputError('Telos item input', telosItemSchemas[name], parsed.error);
         const owner = options.registry.findBySessionId(options.conversationId);
         if (!owner) return { content: 'Codex session unavailable', isError: true };
-        const permission = await buildPermissionHandler(owner.clientId, options.registry, {
-          onDemandCreate: options.onDemandCreate,
-        })(name, parsed.data, {
-          signal,
-          toolUseID: randomUUID(),
-          forcePrompt: name === 'TelosUpdateItem',
-          allowSessionGrant: true,
-          title:
-            name === 'TelosUpdateItem'
-              ? 'Update this item in live Telos?'
-              : 'Read Telos item progress',
-          description:
-            'Inspect or update existing Telos work with a session-attributed evidence note.',
-        });
+        const permission = await decideTelosApproval(owner.session, name, parsed.data, (scope) =>
+          buildPermissionHandler(owner.clientId, options.registry, {
+            onDemandCreate: options.onDemandCreate,
+          })(name, parsed.data, {
+            signal,
+            toolUseID: randomUUID(),
+            forcePrompt: name === 'TelosUpdateItem',
+            allowSessionGrant: true,
+            title:
+              name === 'TelosUpdateItem'
+                ? 'Update this item in live Telos?'
+                : 'Read Telos item progress',
+            description:
+              'Inspect or update existing Telos work with a session-attributed evidence note.',
+            ...scope,
+          }),
+        );
         signal.throwIfAborted();
         if (permission.behavior !== 'allow')
           return { content: permissionRefusalContent(permission), isError: true };
@@ -4540,20 +4553,23 @@ async function openCodexChatBound(
           return toolInputError('Telos artifact input', telosArtifactSchemas[name], parsed.error);
         const owner = options.registry.findBySessionId(options.conversationId);
         if (!owner) return { content: 'Codex session unavailable', isError: true };
-        const permission = await buildPermissionHandler(owner.clientId, options.registry, {
-          onDemandCreate: options.onDemandCreate,
-        })(name, parsed.data, {
-          signal,
-          toolUseID: randomUUID(),
-          forcePrompt: name === 'TelosSaveArtifact',
-          allowSessionGrant: true,
-          title:
-            name === 'TelosSaveArtifact'
-              ? 'Save this document in live Telos?'
-              : 'Read Telos documents',
-          description:
-            'Telos stores task documents on the host so future sessions can recover them.',
-        });
+        const permission = await decideTelosApproval(owner.session, name, parsed.data, (scope) =>
+          buildPermissionHandler(owner.clientId, options.registry, {
+            onDemandCreate: options.onDemandCreate,
+          })(name, parsed.data, {
+            signal,
+            toolUseID: randomUUID(),
+            forcePrompt: name === 'TelosSaveArtifact',
+            allowSessionGrant: true,
+            title:
+              name === 'TelosSaveArtifact'
+                ? 'Save this document in live Telos?'
+                : 'Read Telos documents',
+            description:
+              'Telos stores task documents on the host so future sessions can recover them.',
+            ...scope,
+          }),
+        );
         signal.throwIfAborted();
         if (permission.behavior !== 'allow')
           return { content: permissionRefusalContent(permission), isError: true };
