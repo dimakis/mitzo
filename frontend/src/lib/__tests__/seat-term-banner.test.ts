@@ -108,8 +108,9 @@ describe('seatTermBannerModel', () => {
       title: 'New term due',
       action: 'Start Term 5',
     });
+    // Even if a rotation time were reported, a manual seat never shows one.
     const stuck = seatTermBannerModel({
-      rotation: status({ waiting: 'manual', stuckSince: 1, rotatesAt: null }),
+      rotation: status({ waiting: 'manual', stuckSince: 1, rotatesAt: 5 * 60_000 + 1 }),
     });
     expect(stuck).toMatchObject({
       kind: 'due',

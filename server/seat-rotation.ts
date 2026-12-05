@@ -183,8 +183,10 @@ export function rotationDue(input: {
   waiting: 'min_term' | 'busy' | 'manual' | null;
 } {
   const due = automaticRotationDue(input);
-  // Manual seats: the same conditions make the rotation due; the operator starts it.
-  if (input.policy?.mode === 'manual' && due.trigger)
+  // Manual seats: the same conditions make the rotation due; the operator starts
+  // it. A stuck turn is due at once: nothing will start on its own, so there is
+  // no automatic time to show.
+  if (input.policy?.mode === 'manual' && (due.trigger || input.observation.stuckSince !== null))
     return { trigger: null, reason: due.reason, rotatesAt: null, waiting: 'manual' };
   return due;
 }

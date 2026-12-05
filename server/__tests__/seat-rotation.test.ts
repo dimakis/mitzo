@@ -1358,7 +1358,31 @@ describe('the seat rotation policy (slice 6)', () => {
       trigger: null,
       waiting: 'manual',
     });
+    // Inside the first 5 minutes of a stuck turn there is no automatic time either.
+    const stuckSince = start + HOUR;
+    expect(at(HOUR + 60_000, { stuckSince, busy: true }, manual)).toEqual({
+      trigger: null,
+      reason: 'turn stuck',
+      rotatesAt: null,
+      waiting: 'manual',
+    });
     expect(at(3 * HOUR, { context: 0.2 }, manual).waiting).toBeNull();
+  });
+
+  it('a manual seat stuck for one minute shows the rotation as due, with no automatic time', async () => {
+    const f = fixture();
+    f.seat();
+    f.seats.updateSeat('cos', { rotation: { mode: 'manual', contextPercent: 75 } });
+    const stuckSince = f.clock.value;
+    f.clock.value += 60_000;
+    f.observe({ stuckSince, busy: true });
+    await f.service.tick();
+    const status = f.service.status('cos');
+    // No automatic time: the banner shows "new term due", never "starts automatically".
+    expect(status).toMatchObject({ stuckSince, rotatesAt: null, waiting: 'manual' });
+    f.clock.value += 10 * 60_000;
+    await f.service.tick();
+    expect(f.launcher.start).not.toHaveBeenCalled();
   });
 
   it('a manual seat reports the rotation as due and rotates only on Start it now', async () => {
