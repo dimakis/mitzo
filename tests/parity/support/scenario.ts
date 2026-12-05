@@ -18,7 +18,6 @@ export const parityAvailable = claudeExecutableAvailable;
 export function useParityServer() {
   const state = {} as { server: ParityServer; model: StubModel; token?: string };
   const clients: ParityDevice[] = [];
-  let failed = false;
 
   beforeAll(async () => {
     if (!parityAvailable) return;
@@ -26,16 +25,29 @@ export function useParityServer() {
     state.server = await createParityServer({ modelUrl: state.model.url });
     await state.server.start();
   });
-  afterEach((context) => {
-    if (context.task.result?.state === 'fail') failed = true;
+  afterEach(async (context) => {
+    // Evidence from the failing test itself: its server generation's log, the
+    // Claude Code stderr and what the stub model was asked.
+    if (context.task.result?.state === 'fail' && state.server) {
+      const cli = await readFile(`${state.server.root}/cli.log`, 'utf8').catch(() => '');
+      process.stderr.write(
+        [
+          `[parity] failure evidence for "${context.task.name}"`,
+          `[parity] server log (generation ${state.server.generation}) tail:`,
+          (await state.server.log()).slice(-12_000),
+          '[parity] Claude Code stderr tail:',
+          cli.slice(-4_000),
+          `[parity] stub model requests: ${JSON.stringify(
+            state.model.requests.slice(-12).map((r) => ({ kind: r.kind, tag: r.tag })),
+          )}`,
+          '',
+        ].join('\n'),
+      );
+    }
     for (const client of clients.splice(0)) client.close();
   });
   afterAll(async () => {
     if (!state.server) return;
-    if (failed)
-      process.stderr.write(
-        `[parity] server log tail:\n${(await state.server.log()).slice(-8000)}\n`,
-      );
     await state.server.dispose();
     await state.model.close();
   });
