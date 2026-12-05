@@ -1134,3 +1134,130 @@ describe('seat hooks in the prompt queue', () => {
     ).rejects.toThrow('No chat holds this seat yet.');
   });
 });
+
+describe('a manual term change (operator bind or approved request)', () => {
+  function bindManually(f: ReturnType<typeof fixture>, chatId: string) {
+    // What POST /api/seats/:id/terms and an approved binding request do.
+    return handoverSeat({
+      seats: f.seats,
+      seatId: 'cos',
+      sink: (input) => ({
+        id: 'b'.repeat(32),
+        revision: 1,
+        sha256: createHash('sha256').update(input.bytes).digest('hex'),
+      }),
+      newChatId: chatId,
+      expectedTerm: f.seats.seat('cos').currentTerm?.term ?? 0,
+      reason: 'operator bind',
+      requestId: randomUUID(),
+    });
+  }
+
+  it('moves check-ins, queued messages and PR Watch; the next due check-in reaches the new term', async () => {
+    const f = fixture();
+    f.seat();
+    const port = {
+      authorized: vi.fn(() => true),
+      inspect: vi.fn<SessionPromptPort['inspect']>(async () => ({ busy: false })),
+      deliver: vi.fn<SessionPromptPort['deliver']>(async () => undefined),
+      receipt: vi.fn(() => 'absent' as const),
+      close: vi.fn(),
+    };
+    const prompts = new SessionPromptService(f.prompts, port);
+    cleanup.push(() => prompts.close());
+    prompts.setSeatHooks({
+      route: (address) => f.seats.routeRecipient(address),
+      checkIn: () => 'deliver',
+      prFollows: (id, chatId) => !!f.events.prMonitor.find(OP, chatId, id),
+    });
+    const timer = await prompts.create(
+      {
+        requestId: randomUUID(),
+        sessionId: 'chat-a',
+        prompt: 'Seat check-in',
+        intervalMinutes: 30,
+        startImmediately: false,
+        maxRuns: null,
+        seatCheckIn: true,
+      },
+      f.auth,
+      'agent',
+      'chat-a',
+    );
+    const watched = createSubscription(f.events, 'chat-a', 1530);
+    authority(f.events.prMonitor, 'chat-a', watched, 'pr-watch', f.clock.value);
+    // The check-in falls due while the old term still holds the seat.
+    f.prompts.change(
+      timer.id,
+      {
+        requestId: randomUUID(),
+        expectedRevision: f.prompts.get(timer.id).revision,
+        action: 'run',
+      },
+      f.auth,
+    );
+
+    bindManually(f, 'chat-b');
+    // Before reconciliation, the due check-in waits instead of running in the old chat.
+    await prompts.tick();
+    expect(port.deliver).not.toHaveBeenCalled();
+
+    await f.service.tick();
+    expect(f.prompts.get(timer.id).sessionId).toBe('chat-b');
+    expect(f.events.prMonitor.find(OP, 'chat-b', watched)).toBeDefined();
+    expect(f.launcher.start).not.toHaveBeenCalled();
+
+    await prompts.tick();
+    expect(port.deliver).toHaveBeenCalledTimes(1);
+    expect(port.deliver.mock.calls[0]![0].recipientSessionId).toBe('chat-b');
+  });
+
+  it('opens an Incident when PR Watch cannot follow a manual bind, and resolves it later', async () => {
+    const f = fixture();
+    f.seat();
+    const watched = createSubscription(f.events, 'chat-a', 1530);
+    authority(f.events.prMonitor, 'chat-a', watched, 'pr-watch', f.clock.value);
+    f.prBusy(true);
+    bindManually(f, 'chat-b');
+    await f.service.tick();
+    expect(f.seats.ledger('cos', 'incidents').entries).toHaveLength(0);
+    f.clock.value += SEAT_PR_WATCH_MOVE_GRACE_MS;
+    await f.service.tick();
+    expect(f.seats.ledger('cos', 'incidents').entries[0]!.data).toMatchObject({
+      status: 'open',
+      incident: 'PR Watch has not moved from Term 1 to Term 2',
+    });
+    f.prBusy(false);
+    await f.service.tick();
+    expect(f.events.prMonitor.find(OP, 'chat-b', watched)).toBeDefined();
+    expect(f.seats.ledger('cos', 'incidents').entries[0]!.data.status).toBe('resolved');
+  });
+
+  it('leaves a former term that became a worker with its own timers', async () => {
+    const f = fixture();
+    f.seat();
+    const own = f.prompts.create(
+      {
+        requestId: randomUUID(),
+        sessionId: 'chat-a',
+        prompt: 'Recheck my PR',
+        intervalMinutes: 20,
+        startImmediately: false,
+        maxRuns: null,
+      },
+      f.auth,
+      'agent',
+      'chat-a',
+    );
+    bindManually(f, 'chat-b');
+    f.seats.registerWorker({
+      seatId: 'cos',
+      chatId: 'chat-a',
+      role: 'Reviewer',
+      requestId: randomUUID(),
+      source: 'operator',
+    });
+    await f.service.tick();
+    expect(f.prompts.get(own.id).sessionId).toBe('chat-a');
+  });
+});

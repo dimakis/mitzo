@@ -322,6 +322,7 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
   const rotation = {
     status: vi.fn(() => status),
     startNow: vi.fn((seatId: string) => ({ id: 'rotation-1', seat: seatId, state: 'planned' })),
+    tick: vi.fn(async () => undefined),
   };
   const rotating = express();
   rotating.use(express.json());
@@ -361,6 +362,8 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
       requestId: '6a3f1c52-5a0e-4d0e-9e5b-3d7d1d2f4a10',
     })
     .expect(201);
+  // An operator bind makes the former term's check-ins follow right away.
+  expect(rotation.tick).toHaveBeenCalledTimes(1);
 
   // The banner's state rides on the one seat-list read chats already make.
   const list = await request(rotating).get('/api/seats').expect(200);

@@ -367,6 +367,14 @@ rotation `superseded`.
   new chat already watches, a pending revocation or the per-chat cap leaves the
   old row paused and is listed in `moves.prSkipped`.
 - **Worker reporting** follows by routing (below).
+- **Manual term changes too.** An operator bind or an approved binding request
+  (slice 3, `handoverSeat` directly) gets the same moves: each rotation tick
+  reconciles every former term of the seat (also binds made before this
+  version), moving what is still addressed to it to the current term. A former
+  term that is now a worker, or holds another seat's term, keeps its own timers
+  and subscriptions. A PR Watch move pending past 30 min opens an Incident
+  (`seat-pr-watch-<seat>-<chat>`), resolved when it lands. The bind routes start
+  a tick immediately.
 
 ### Routing and the read-only former term
 

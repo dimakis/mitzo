@@ -237,6 +237,7 @@ export function seatRouter(deps: SeatRouteDeps) {
           if (request.predecessors.length)
             deps.seats.addPredecessors(request.seat, request.predecessors);
           result = { term: handover.term.term };
+          void deps.rotation?.()?.tick();
           // Approving a term binding is the operator's consent to its rotation.
           const login = operatorLogin(res);
           if (login) deps.seats.setRotationAuthority(request.seat, login);
@@ -386,6 +387,8 @@ export function seatRouter(deps: SeatRouteDeps) {
       });
       if (body.data.predecessors?.length) deps.seats.addPredecessors(id, body.data.predecessors);
       if (!result.replayed) deps.changed?.(id);
+      // Check-ins, queued messages and PR Watch follow the new term now.
+      void deps.rotation?.()?.tick();
       const login = operatorLogin(res);
       if (login) deps.seats.setRotationAuthority(id, login);
       res.status(result.replayed ? 200 : 201).json(result);

@@ -376,6 +376,7 @@ export class SeatRotationService {
       try {
         const term = seat.currentTerm;
         if (!term || this.ports.seats.openRotation(seat.id)) continue;
+        this.reconcileFormerTerms(seat.id, term);
         const due = this.evaluate(seat.id, term);
         if (!due?.trigger) continue;
         const rotation = this.plan(seat.id, term.term, due.trigger, due.reason);
@@ -385,6 +386,89 @@ export class SeatRotationService {
           stage: 'seat_rotation_trigger',
           code: error instanceof SeatError ? error.code : 'seat_rotation_trigger_failed',
           seatId: seat.id,
+          err: error,
+        });
+      }
+    }
+  }
+
+  /** First time a former term's PR Watch could not move, per old chat. */
+  private readonly formerPrPending = new Map<string, { since: number; incident: boolean }>();
+
+  /**
+   * Whatever is still addressed to a former term follows the seat's current
+   * term, however the term changed: an operator bind or an approved binding
+   * request (which call handoverSeat directly), a bind made before this
+   * version, or a rotation's leftover. Idempotent; runs each tick while no
+   * rotation is open. A former term that is now a worker (or holds another
+   * seat's term) keeps its own timers and subscriptions. A PR Watch move that
+   * stays pending past the grace opens an Incident.
+   */
+  private reconcileFormerTerms(seatId: string, current: SeatTerm) {
+    const seats = this.ports.seats;
+    for (const term of seats.terms(seatId)) {
+      if (term.endedAt === null || term.chatId === current.chatId) continue;
+      const roles = seats.memberships(term.chatId);
+      if (roles.some((entry) => entry.role === 'worker' || entry.role === 'term')) continue;
+      const from = term.chatId;
+      try {
+        const pr = this.ports.movePrWatch(from, current.chatId);
+        const checkIns = this.ports.moveCheckIns(from, current.chatId);
+        if (
+          checkIns.timers.length ||
+          checkIns.queuedMessages ||
+          pr.moved.length ||
+          pr.skipped.length
+        )
+          log.info('Former seat term moved to the current term', {
+            stage: 'seat_former_term',
+            code: 'seat_former_term_moved',
+            seatId,
+            from,
+            to: current.chatId,
+            timers: checkIns.timers.length,
+            queuedMessages: checkIns.queuedMessages,
+            detachedUncertain: checkIns.detached.length,
+            prSubscriptions: pr.moved.length,
+            autoFixRevoked: pr.autoFixRevoked.length,
+            prSkipped: pr.skipped.length,
+          });
+        const key = `seat-pr-watch-${seatId}-${from}`.slice(0, 160);
+        const pending = this.formerPrPending.get(from);
+        if (!pr.pending) {
+          if (pending?.incident)
+            this.writeIncident(
+              seatId,
+              key,
+              `${seatId}:${from}:${current.chatId}:pr-watch:resolved`,
+              {
+                incident: `PR Watch moved from Term ${term.term} to Term ${current.term}`,
+                action: 'Its subscriptions now wake the current term.',
+                status: 'resolved',
+              },
+            );
+          this.formerPrPending.delete(from);
+          continue;
+        }
+        const since = pending?.since ?? this.now();
+        if (!pending?.incident && this.now() - since >= SEAT_PR_WATCH_MOVE_GRACE_MS) {
+          this.writeIncident(seatId, key, `${seatId}:${from}:${current.chatId}:pr-watch:open`, {
+            incident: `PR Watch has not moved from Term ${term.term} to Term ${current.term}`,
+            cause:
+              'The current term chat cannot be bound yet: its latest command is not settled, or the chat is unavailable.',
+            action:
+              'Mitzo keeps retrying. Wakes for these PRs wait until then; open the current term chat to check it.',
+            status: 'open',
+          });
+          this.formerPrPending.set(from, { since, incident: true });
+        } else this.formerPrPending.set(from, { since, incident: pending?.incident ?? false });
+      } catch (error) {
+        log.error('Former seat term could not be moved', {
+          stage: 'seat_former_term',
+          code: 'seat_former_term_move_failed',
+          seatId,
+          from,
+          to: current.chatId,
           err: error,
         });
       }

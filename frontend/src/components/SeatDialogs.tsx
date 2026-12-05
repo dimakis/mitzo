@@ -110,7 +110,7 @@ function useTermBinding(summary: SeatSummary) {
 function termEffect(summary: SeatSummary, chat: string) {
   const current = summary.seat.currentTerm;
   return current
-    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. Check-in timers stay on the old chat; automatic rotation moves them, a manual choice does not.`
+    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. Its check-in timers, queued messages and PR Watch then move to ${chat}.`
     : `${chat} becomes Term 1. It can read and write all five ledgers.`;
 }
 
