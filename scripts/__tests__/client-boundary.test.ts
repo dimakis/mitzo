@@ -4,6 +4,7 @@ import {
   compareWithBaseline,
   normalizeRoute,
   readBaseline,
+  routesIn,
   scanClientBoundary,
 } from '../lib/client-boundary.mjs';
 
@@ -26,6 +27,24 @@ describe('client boundary ratchet', () => {
   it('normalizes template segments and query strings', () => {
     expect(normalizeRoute('/api/sessions/${id}/meta?x=${y}')).toBe('/api/sessions/:p/meta');
     expect(normalizeRoute('/api/a/${b}${c}')).toBe('/api/a/:p');
+    expect(normalizeRoute('/api/files/roots${query}')).toBe('/api/files/roots');
+  });
+
+  it('finds routes built on a base URL, not only bare literals', () => {
+    const source = [
+      "apiFetch('/api/plain');",
+      'fetch(`${getApiBaseUrl()}/api/based/${id}`);',
+      'const src = `${base}/api/preview?x=1`;',
+      "fetch(`${apiBaseUrl}/api/auth/${passphrase ? 'login' : 'check'}`);",
+      '// a comment mentioning /api/commented is not a call',
+      ' * docs: `/api/doc-comment`',
+    ].join('\n');
+    expect(routesIn(source)).toEqual([
+      '/api/plain',
+      '/api/based/:p',
+      '/api/preview',
+      '/api/auth/:p',
+    ]);
   });
 
   it('compares both directions', () => {

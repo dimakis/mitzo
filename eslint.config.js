@@ -114,18 +114,18 @@ export default tseslint.config(
     rules: { 'no-restricted-globals': 'off', 'no-restricted-properties': 'off' },
   },
   {
-    // Ratchet baseline: existing bypasses. Remove entries as they move behind
+    // Ratchet baseline: existing direct transport use. Each file is exempt only
+    // from the rule it breaks today. Remove entries as they move behind
     // packages/client; never add one.
+    files: ['frontend/src/lib/client-diagnostics.ts', 'frontend/src/lib/biometric.ts'],
+    rules: { 'no-restricted-globals': 'off', 'no-restricted-properties': 'off' },
+  },
+  {
+    // Ratchet baseline: existing server imports. Same rules as above.
     files: [
-      'frontend/src/lib/client-diagnostics.ts',
-      'frontend/src/lib/biometric.ts',
       'frontend/src/types/connections-access.ts',
       'frontend/src/components/ReusableAccessGrants.tsx',
     ],
-    rules: {
-      'no-restricted-globals': 'off',
-      'no-restricted-properties': 'off',
-      'no-restricted-imports': 'off',
-    },
+    rules: { 'no-restricted-imports': 'off' },
   },
 );

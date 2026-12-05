@@ -15,7 +15,8 @@ The messages themselves are catalogued with recorded fixtures (`docs/protocol/wi
   `packages/client`, the Yapper voice service) and a ratchet list of existing
   bypasses are named in the config. Do not add to either.
 - **REST ratchet** (`scripts/__tests__/client-boundary.test.ts`): every `/api/...`
-  route literal in `frontend/src` is listed in `frontend/client-boundary-baseline.json`
+  route in `frontend/src` (bare, or built on a base URL such as `${getApiBaseUrl()}`;
+  comment lines are ignored) is listed in `frontend/client-boundary-baseline.json`
   as `file|route`. A new pair fails CI. A listed pair that no longer exists also
   fails, so the baseline only shrinks.
 

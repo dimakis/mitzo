@@ -12,7 +12,13 @@ export const BASELINE_FILE = 'frontend/client-boundary-baseline.json';
 
 /** Not shipped app code: tests, test helpers and the preview's mock network. */
 const SKIPPED_DIRS = new Set(['__tests__', 'test-utils', 'preview', 'node_modules']);
-const ROUTE = /[`'"](\/api\/[^`'"\s]*)[`'"]/g;
+/**
+ * A route starts after a quote, or after `}` closing a base URL such as
+ * `${getApiBaseUrl()}`. Its segments may contain `${...}` expressions.
+ */
+const ROUTE = /(?:[`'"]|\})(\/api\/(?:\$\{[^}]*\}|[^`'"\s$])*)[`'"$]/g;
+/** Comment lines describe routes; they do not call them. */
+const COMMENT_LINE = /^\s*(?:\/\/|\/\*|\*)/;
 
 function sourceFiles(dir) {
   const out = [];
@@ -27,12 +33,24 @@ function sourceFiles(dir) {
   return out;
 }
 
-/** `${...}` segments become `:p`; query strings are dropped. */
+/**
+ * `${...}` segments become `:p`; query strings are dropped, including a
+ * trailing `${query}` appended directly to a path segment.
+ */
 export function normalizeRoute(route) {
   return route
     .replace(/\$\{[^}]*\}/g, ':p')
     .replace(/\?.*$/, '')
-    .replace(/(:p)+/g, ':p');
+    .replace(/(:p)+/g, ':p')
+    .replace(/([^/]):p$/, '$1');
+}
+
+/** Normalized routes referenced by `source`, in order of appearance, skipping comment lines. */
+export function routesIn(source) {
+  return source
+    .split('\n')
+    .filter((line) => !COMMENT_LINE.test(line))
+    .flatMap((line) => [...line.matchAll(ROUTE)].map((match) => normalizeRoute(match[1])));
 }
 
 /** Sorted, unique `frontend-relative-file|route` pairs. */
@@ -40,8 +58,7 @@ export function scanClientBoundary(root) {
   const pairs = new Set();
   for (const file of sourceFiles(path.join(root, 'frontend/src'))) {
     const relative = path.relative(root, file).split(path.sep).join('/');
-    for (const match of fs.readFileSync(file, 'utf8').matchAll(ROUTE))
-      pairs.add(`${relative}|${normalizeRoute(match[1])}`);
+    for (const route of routesIn(fs.readFileSync(file, 'utf8'))) pairs.add(`${relative}|${route}`);
   }
   return [...pairs].sort();
 }
