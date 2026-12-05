@@ -100,7 +100,7 @@ export type { ChatConnection } from './chat-connection.js';
 
 // SSE chat connection (v2 — SSE + HTTP POST transport)
 export { SseConnection } from './sse-connection.js';
-export type { SseConnectionConfig } from './sse-connection.js';
+export type { SseConnectionConfig, TransportResetReason } from './sse-connection.js';
 
 // SSE event bus (broadcast events)
 export { EventBus } from './event-bus.js';
