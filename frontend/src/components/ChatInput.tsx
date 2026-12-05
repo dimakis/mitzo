@@ -11,6 +11,7 @@ import {
   base64DecodedBytes,
 } from '@mitzo/protocol';
 import { ChatStatusMessage, type ChatStatusAction } from './ChatStatusMessage';
+import { DiskFloorNotice } from './DiskFloorNotice';
 import { MotionPresence } from './MotionPresence';
 import { ComposerResponders, type ComposerResponderSelection } from './ComposerResponders';
 import { SharedConversationComposerContext } from '../lib/shared-conversation-composer';
@@ -1584,6 +1585,7 @@ function ChatInputContent({
             : undefined
         }
       />
+      <DiskFloorNotice />
       {currentSave && (currentSave.failed || chatStorage.failed) && (
         <ChatStatusMessage error="Couldn’t save this draft on this device. Keep it open and free some storage before leaving." />
       )}

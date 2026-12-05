@@ -133,7 +133,7 @@ const queue = (seatId: string) => store.ledger(seatId, 'merge_queue');
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'seat-pr-feed-'));
   store = new SeatStore(join(dir, 'seats.db'), () => ++clock);
-  store.ensurePermanentSeats();
+  store.seedDefaultSeats();
 });
 afterEach(() => {
   store.close();

@@ -46,7 +46,7 @@ export function seatSnapshotFilename(seatId: string) {
 }
 
 function needsYouCounts(view: NeedsYouView) {
-  const byKind = { approval: 0, question: 0, inbox: 0, resume: 0, merge_ready: 0 };
+  const byKind = { approval: 0, question: 0, inbox: 0, resume: 0, disk: 0, merge_ready: 0 };
   const byRelation = { seat: 0, worker: 0, unlinked: 0 };
   for (const item of view.items) {
     byKind[item.kind] += 1;
@@ -85,7 +85,7 @@ export function renderSeatSnapshot(input: {
     lines.push(
       `## Needs you (live Inbox view; counts only)`,
       '',
-      `- ${needsYou.count} pending: ${needsYou.byKind.approval} approvals, ${needsYou.byKind.question} questions, ${needsYou.byKind.inbox} Inbox items${needsYou.byKind.resume ? `, ${needsYou.byKind.resume} timer resume` : ''}`,
+      `- ${needsYou.count} pending: ${needsYou.byKind.approval} approvals, ${needsYou.byKind.question} questions, ${needsYou.byKind.inbox} Inbox items${needsYou.byKind.resume ? `, ${needsYou.byKind.resume} timer resume` : ''}${needsYou.byKind.disk ? ', not enough disk' : ''}`,
       '',
     );
   for (const name of STORED_SEAT_LEDGERS) {

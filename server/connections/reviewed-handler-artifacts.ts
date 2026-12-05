@@ -2679,6 +2679,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../telos-mcp-server.ts',
   '../telos-native-store.ts',
   '../telos-operation-failure.ts',
+  '../telos-operation-policy.ts',
   '../telos-ordinary-work-role-setup.ts',
   '../telos-outcome-handler.ts',
   '../telos-outcome-owner.ts',
