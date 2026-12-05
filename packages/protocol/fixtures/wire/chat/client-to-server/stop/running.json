@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "stop",
+  "source": "synthetic",
+  "description": "Stop the running turn.",
+  "message": {
+    "type": "stop",
+    "sessionId": "00000000-0000-4000-8000-00000000a001"
+  }
+}
