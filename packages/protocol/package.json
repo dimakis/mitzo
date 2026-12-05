@@ -25,6 +25,11 @@
       "import": "./dist/collaboration-forward-custody.js",
       "default": "./dist/collaboration-forward-custody.js"
     },
+    "./wire-catalog": {
+      "types": "./dist/wire-catalog.d.ts",
+      "import": "./dist/wire-catalog.js",
+      "default": "./dist/wire-catalog.js"
+    },
     "./telos-sqlite-owners": {
       "types": "./dist/telos-sqlite-owners.d.ts",
       "import": "./dist/telos-sqlite-owners.js",

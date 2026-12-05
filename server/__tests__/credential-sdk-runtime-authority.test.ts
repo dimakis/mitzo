@@ -13,6 +13,7 @@ import {
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
+import { sdkLaunchPayload } from './fixtures/sdk-launch-child.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -34,17 +35,10 @@ vi.mock('@anthropic-ai/sandbox-runtime', () => ({
 }));
 vi.mock('node:child_process', async (original) => {
   const process = await original<typeof import('node:child_process')>();
-  const { EventEmitter } = await import('node:events');
-  const { PassThrough } = await import('node:stream');
+  const { sdkLaunchChild } = await import('./fixtures/sdk-launch-child.js');
   return {
     ...process,
-    spawn: vi.fn(() =>
-      Object.assign(new EventEmitter(), {
-        stdin: new PassThrough(),
-        stdout: new PassThrough(),
-        stderr: new PassThrough(),
-      }),
-    ),
+    spawn: vi.fn(() => sdkLaunchChild()),
   };
 });
 
@@ -107,8 +101,7 @@ function sdkPayload(env: NodeJS.ProcessEnv = {}, cwd = join(root, 'work')) {
     env,
     signal: new AbortController().signal,
   });
-  const argv = vi.mocked(spawn).mock.calls.at(-1)![1] as string[];
-  const payload = JSON.parse(readFileSync(argv.at(-1)!, 'utf8'));
+  const payload = sdkLaunchPayload(vi.mocked(spawn).mock.results.at(-1)!.value);
   const fixtureChild = vi.mocked(spawn).mock.results.at(-1)!
     .value as import('node:events').EventEmitter;
   fixtureChild.emit('close', 0, null);
@@ -551,10 +544,9 @@ it('fences enrolled controller commands independently of Keychain while preservi
     env: { AUTH_SECRET: 'synthetic retained environment' },
     timeout: 1000,
   });
-  const argv = vi.mocked(spawn).mock.calls.at(-1)![1] as string[];
-  const payload = JSON.parse(readFileSync(argv.at(-1)!, 'utf8'));
+  const payload = sdkLaunchPayload(vi.mocked(spawn).mock.results.at(-1)!.value);
   expect(payload.filesystemOnly).toBe(true);
-  expect(payload.env.AUTH_SECRET).toBe('synthetic retained environment');
+  expect(payload.env?.AUTH_SECRET).toBe('synthetic retained environment');
   expect(payload.config.filesystem.denyRead).toContain(config);
   expect(payload.config.filesystem.denyWrite).toContain(join(root, 'release'));
   const child = vi.mocked(spawn).mock.results.at(-1)!.value as import('node:events').EventEmitter;
