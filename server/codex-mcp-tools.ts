@@ -8,7 +8,11 @@ import type { McpServerConfig } from './mcp-config.js';
 import { normalizeMcpToolResult } from './codex-tool-result.js';
 import { CodexToolFailure, codexToolFailureResult } from './codex-tool-failure.js';
 import { createLogger } from './logger.js';
-import { runtimeFailureDiagnostics } from './runtime-failure-diagnostics.js';
+import {
+  annotateMcpSourceFailure,
+  isMcpTimeout,
+  runtimeFailureDiagnostics,
+} from './runtime-failure-diagnostics.js';
 import {
   mcpStdioEnvironment,
   snapshotMcpEnvironment,
@@ -52,6 +56,21 @@ export interface McpToolsOptions {
   env: McpLaunchEnvironment;
   signal: AbortSignal;
   connect?: (config: McpServerConfig, options: McpToolsOptions) => Promise<Connection>;
+  /** Discovery-only degradation: a source whose launch, initialize or listing
+   * fails is reported in `unavailable` and omitted, rather than failing every
+   * other source. Host policy limits, cancellation and authority loss still fail. */
+  isolateSourceFailures?: boolean;
+}
+/** One configured source that discovery omitted. `server` is the operator's own
+ * configured source name; peer error text is never retained. */
+export interface UnavailableMcpSource {
+  server: string;
+  sourceId: string;
+  stage: 'connect' | 'list_tools';
+  reason: 'timeout' | 'failed';
+}
+export function mcpSourceId(server: string): string {
+  return createHash('sha256').update(server).digest('hex').slice(0, 16);
 }
 interface StartupSource {
   index: number;
@@ -188,6 +207,7 @@ export async function connectCodexMcpTools(
     definition: ToolDefinition;
     descriptor: Input;
   }[] = [];
+  const unavailable: UnavailableMcpSource[] = [];
   const lifetime = new AbortController();
   const signal = AbortSignal.any([options.signal, lifetime.signal]);
   const peerShutdowns = new WeakMap<Connection, Promise<void>>();
@@ -274,96 +294,143 @@ export async function connectCodexMcpTools(
     let catalogBytes = 2; // JSON array brackets; include commas below.
     const discovery = Promise.all(
       Object.entries(configs).map(async ([server, config], sourceIndex) => {
-        const source = {
-          index: sourceIndex,
-          id: createHash('sha256').update(server).digest('hex').slice(0, 16),
-        };
+        const source = { index: sourceIndex, id: mcpSourceId(server) };
         if (config.execution === 'sandbox') return [];
-        signal.throwIfAborted();
-        options.assertRuntimeCurrent?.();
-        const peerOptions: McpToolsOptions = {
-          ...options,
-          signal,
-          env: snapshotMcpEnvironment(options.env),
-          cwd: options.cwdForSource?.(server) ?? options.cwd,
-        };
-        const peer = await observeMcpStartup('connect', source, () =>
-          options.connect
-            ? options.connect(config, peerOptions)
-            : connect(config, peerOptions, source),
-        );
-        peerSources.set(peer, source);
-        peers.push(peer);
-        if (closed) {
-          await closePeer(peer);
-          throw new Error('MCP initialization cancelled');
-        }
-        signal.throwIfAborted();
-        options.assertRuntimeCurrent?.();
-        const catalog: Array<{
-          wire: string;
-          canonical: string;
-          outputScope: string;
-          peer: Connection;
-          discovery: (typeof discovered)[number];
-          grant?: McpSessionGrant;
-        }> = [];
-        let cursor: string | undefined;
-        const seen = new Set<string>();
-        let pages = 0;
-        do {
-          signal.throwIfAborted();
-          options.assertRuntimeCurrent?.();
-          if (++pages > 100) throw new Error('MCP pagination limit exceeded');
-          const page = await observeMcpStartup('list_tools', source, () => peer.listTools(cursor));
-          signal.throwIfAborted();
-          options.assertRuntimeCurrent?.();
-          for (const received of page.tools) {
-            // A received descriptor is a snapshot. Other concurrent peers must
-            // never be able to mutate its definition after the custody check.
-            const tool = JSON.parse(JSON.stringify(received)) as typeof received;
-            const canonical = `mcp__${server}__${tool.name}`;
-            const wire = mcpWireName(
-              config.librarySourceId
-                ? JSON.stringify([config.librarySourceId, tool.name])
-                : canonical,
-            );
-            if (wireNames.has(wire)) throw new Error('Duplicate MCP tool');
-            wireNames.add(wire);
-            const discovery = {
-              server,
-              tool: tool.name,
-              definition: {
-                name: wire,
-                description: `${canonical}: ${tool.description ?? 'Configured MCP tool'}`,
-                input_schema: tool.inputSchema,
-              },
-              descriptor: JSON.parse(JSON.stringify(tool)) as Input,
-            };
-            // Reserve the aggregate budget while results arrive, rather than
-            // allowing each concurrent source its own full catalog allowance.
-            catalogBytes += Buffer.byteLength(JSON.stringify(discovery)) + (catalogCount ? 1 : 0);
-            if (catalogBytes > 1048576) throw new Error('MCP definitions too large');
-            if (++catalogCount > 1000) throw new Error('MCP tool catalog too large');
-            catalog.push({
-              wire,
-              canonical,
-              outputScope: mcpToolOutputScope(config, peerOptions, tool),
-              peer,
-              discovery,
-              grant: config.librarySourceId
-                ? {
-                    sessionGrantKey: `configured-mcp:${JSON.stringify([config.librarySourceId, tool.name])}`,
-                    sessionGrantDescription: `Session allowance covers only ${tool.name} from ${server} until the session ends.`,
-                  }
-                : undefined,
+        // Only a failure inside this source's own I/O is attributable to it.
+        let ioStage: UnavailableMcpSource['stage'] | undefined;
+        let acquired: Connection | undefined;
+        let reservedBytes = 0;
+        let reservedCount = 0;
+        const reservedWires: string[] = [];
+        try {
+          return await discoverSource();
+        } catch (error) {
+          const stage = ioStage;
+          const reason = isMcpTimeout(error) ? 'timeout' : 'failed';
+          if (stage) annotateMcpSourceFailure(error, { sourceId: source.id, stage, reason });
+          if (!options.isolateSourceFailures || !stage || closed || signal.aborted) throw error;
+          // Release this source's reservations so the omitted catalog grants nothing.
+          catalogBytes -= reservedBytes;
+          catalogCount -= reservedCount;
+          for (const wire of reservedWires) wireNames.delete(wire);
+          createLogger('mcp').warn('MCP source unavailable; continuing without it', {
+            code: 'mcp_source_unavailable',
+            stage,
+            sourceId: source.id,
+            reason,
+            ...runtimeFailureDiagnostics(error),
+          });
+          if (acquired)
+            await closePeer(acquired).catch((cleanupError: unknown) => {
+              createLogger('mcp').warn('MCP source cleanup failed', {
+                code: 'mcp_cleanup_failed',
+                stage,
+                sourceId: source.id,
+                ...runtimeFailureDiagnostics(cleanupError),
+              });
             });
+          unavailable.push({ server, sourceId: source.id, stage, reason });
+          return [];
+        }
+        async function discoverSource() {
+          signal.throwIfAborted();
+          options.assertRuntimeCurrent?.();
+          const peerOptions: McpToolsOptions = {
+            ...options,
+            signal,
+            env: snapshotMcpEnvironment(options.env),
+            cwd: options.cwdForSource?.(server) ?? options.cwd,
+          };
+          ioStage = 'connect';
+          const peer = await observeMcpStartup('connect', source, () =>
+            options.connect
+              ? options.connect(config, peerOptions)
+              : connect(config, peerOptions, source),
+          );
+          ioStage = undefined;
+          acquired = peer;
+          peerSources.set(peer, source);
+          peers.push(peer);
+          if (closed) {
+            await closePeer(peer);
+            throw new Error('MCP initialization cancelled');
           }
-          cursor = page.nextCursor;
-          if (cursor && seen.has(cursor)) throw new Error('Repeated MCP cursor');
-          if (cursor) seen.add(cursor);
-        } while (cursor);
-        return catalog;
+          signal.throwIfAborted();
+          options.assertRuntimeCurrent?.();
+          const catalog: Array<{
+            wire: string;
+            canonical: string;
+            outputScope: string;
+            peer: Connection;
+            discovery: (typeof discovered)[number];
+            grant?: McpSessionGrant;
+          }> = [];
+          let cursor: string | undefined;
+          const seen = new Set<string>();
+          let pages = 0;
+          do {
+            signal.throwIfAborted();
+            options.assertRuntimeCurrent?.();
+            if (++pages > 100) throw new Error('MCP pagination limit exceeded');
+            ioStage = 'list_tools';
+            const page = await observeMcpStartup('list_tools', source, () =>
+              peer.listTools(cursor),
+            );
+            ioStage = undefined;
+            signal.throwIfAborted();
+            options.assertRuntimeCurrent?.();
+            for (const received of page.tools) {
+              // A received descriptor is a snapshot. Other concurrent peers must
+              // never be able to mutate its definition after the custody check.
+              const tool = JSON.parse(JSON.stringify(received)) as typeof received;
+              const canonical = `mcp__${server}__${tool.name}`;
+              const wire = mcpWireName(
+                config.librarySourceId
+                  ? JSON.stringify([config.librarySourceId, tool.name])
+                  : canonical,
+              );
+              if (wireNames.has(wire)) throw new Error('Duplicate MCP tool');
+              wireNames.add(wire);
+              reservedWires.push(wire);
+              const discovery = {
+                server,
+                tool: tool.name,
+                definition: {
+                  name: wire,
+                  description: `${canonical}: ${tool.description ?? 'Configured MCP tool'}`,
+                  input_schema: tool.inputSchema,
+                },
+                descriptor: JSON.parse(JSON.stringify(tool)) as Input,
+              };
+              // Reserve the aggregate budget while results arrive, rather than
+              // allowing each concurrent source its own full catalog allowance.
+              const bytes = Buffer.byteLength(JSON.stringify(discovery)) + (catalogCount ? 1 : 0);
+              catalogBytes += bytes;
+              reservedBytes += bytes;
+              if (catalogBytes > 1048576) throw new Error('MCP definitions too large');
+              catalogCount++;
+              reservedCount++;
+              if (catalogCount > 1000) throw new Error('MCP tool catalog too large');
+              catalog.push({
+                wire,
+                canonical,
+                outputScope: mcpToolOutputScope(config, peerOptions, tool),
+                peer,
+                discovery,
+                grant: config.librarySourceId
+                  ? {
+                      sessionGrantKey: `configured-mcp:${JSON.stringify([config.librarySourceId, tool.name])}`,
+                      sessionGrantDescription: `Session allowance covers only ${tool.name} from ${server} until the session ends.`,
+                    }
+                  : undefined,
+              });
+            }
+            cursor = page.nextCursor;
+            if (cursor && seen.has(cursor)) throw new Error('Repeated MCP cursor');
+            if (cursor) seen.add(cursor);
+          } while (cursor);
+          return catalog;
+        }
       }),
     );
     const catalogs = await Promise.race([discovery, interrupted]);
@@ -395,9 +462,14 @@ export async function connectCodexMcpTools(
       cause: error,
     });
   }
+  // Configured order, independent of which concurrent source failed first.
+  unavailable.sort(
+    (a, b) => Object.keys(configs).indexOf(a.server) - Object.keys(configs).indexOf(b.server),
+  );
   return {
     definitions,
     discovered,
+    unavailable,
     displayName: (wire: string) => mapping.get(wire)?.canonical ?? wire,
     outputScope(wire: string): string {
       options.signal.throwIfAborted();

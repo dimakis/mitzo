@@ -43,6 +43,33 @@ export function annotateAuthorityFailure(cause: unknown, check: string): Error {
   return error;
 }
 
+/** Host-derived identity of one MCP source failure. `sourceId` is the existing
+ * hashed source identity; names, commands and peer messages are never retained. */
+export interface McpSourceFailure {
+  sourceId: string;
+  stage: 'connect' | 'list_tools';
+  reason: 'timeout' | 'failed';
+}
+const mcpSourceFailures = new WeakMap<Error, McpSourceFailure>();
+/** Attach the failing MCP source and stage to the original exception identity. */
+export function annotateMcpSourceFailure(cause: unknown, failure: McpSourceFailure): Error {
+  const error =
+    cause instanceof Error ? cause : new Error('MCP source discovery failed', { cause });
+  if (!mcpSourceFailures.has(error)) mcpSourceFailures.set(error, { ...failure });
+  return error;
+}
+/** The MCP SDK reports its own request deadline as McpError -32001. */
+export function isMcpTimeout(cause: unknown): boolean {
+  const seen = new Set<Error>();
+  for (let depth = 0; depth < 16 && cause instanceof Error && !seen.has(cause); depth++) {
+    seen.add(cause);
+    const code = Object.getOwnPropertyDescriptor(cause, 'code')?.value;
+    if (code === -32001 || cause.name === 'TimeoutError') return true;
+    cause = cause.cause;
+  }
+  return false;
+}
+
 const systemCodes = new Set(['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR', 'ELOOP', 'EIO', 'ETIMEDOUT']);
 // Standard AbortSignal reasons: name a cancellation or deadline, not an
 // unexplained failure. Other names stay generic because peers can choose them.
@@ -53,8 +80,10 @@ export function runtimeFailureDiagnostics(cause: unknown) {
   const authorityChecks: string[] = [];
   let causeType = 'unknown';
   let causeCode: string | undefined;
+  let mcpSource: McpSourceFailure | undefined;
   for (let depth = 0; depth < 16 && cause instanceof Error && !seen.has(cause); depth++) {
     seen.add(cause);
+    mcpSource ??= mcpSourceFailures.get(cause);
     for (const check of checks.get(cause) ?? []) {
       if (authorityChecks.length < 32 && authorityChecks.at(-1) !== check)
         authorityChecks.push(check);
@@ -75,6 +104,13 @@ export function runtimeFailureDiagnostics(cause: unknown) {
     ...(authorityChecks.length ? { failedCheck: authorityChecks.at(-1)!, authorityChecks } : {}),
     causeType,
     ...(causeCode ? { causeCode } : {}),
+    ...(mcpSource
+      ? {
+          mcpSourceId: mcpSource.sourceId,
+          mcpStage: mcpSource.stage,
+          mcpFailure: mcpSource.reason,
+        }
+      : {}),
   };
 }
 
@@ -99,6 +135,13 @@ export function runtimeFailureAttributes(error: unknown): Record<string, string>
         }
       : {}),
     ...(diagnostic.causeCode ? { 'runtime.cause_code': diagnostic.causeCode } : {}),
+    ...(diagnostic.mcpSourceId
+      ? {
+          'runtime.mcp_source_id': diagnostic.mcpSourceId,
+          'runtime.mcp_stage': diagnostic.mcpStage!,
+          'runtime.mcp_failure': diagnostic.mcpFailure!,
+        }
+      : {}),
   };
 }
 
