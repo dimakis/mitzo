@@ -333,6 +333,47 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').entries).toEqual([]);
   });
 
+  it("ignores another member's stale closed evidence, so a reopened PR keeps its row", () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    // The term's Watch last saw the PR closed, before it was reopened.
+    const staleClosed = observation('t', 1, { state: 'closed' }, 'closed');
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { note: 'keep' });
+    feed.sync([staleClosed]);
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', note: 'keep' });
+    // Fresh closed evidence from any member closes it.
+    clock += 10;
+    feed.observed(observation('t', 1, { state: 'closed' }, 'closed'));
+    expect(queue('mitzo').entries).toEqual([]);
+  });
+
+  it('feeds no archived seat and keeps a worker in one active seat across archive and restore', () => {
+    worker('work-cos', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    const before = queue('work-cos').revision;
+    store.archiveSeat('work-cos');
+    // Archived: read-only history. Nothing is fed and a sync never writes to it.
+    feed.observed(observation('w', 2));
+    feed.sync([observation('w', 1, { ciGate: 'red' })]);
+    expect(queue('work-cos').revision).toBe(before);
+    expect(queue('mitzo').revision).toBe(0);
+    // The worker may join an active seat, which then receives its PRs.
+    worker('mitzo', 'w');
+    feed.observed(observation('w', 2));
+    expect(queue('mitzo').entries.map((row) => row.key)).toEqual(['dimakis/mitzo#2']);
+    // Restoring would put it in two active seats, so it is refused.
+    expect(refusal(() => store.unarchiveSeat('work-cos'))).toMatchObject({
+      code: 'seat_worker_elsewhere',
+      chatId: 'w',
+      workerSeat: 'mitzo',
+    });
+    store.removeWorker({ seatId: 'mitzo', chatId: 'w', requestId: uuid() });
+    expect(store.unarchiveSeat('work-cos').archivedAt).toBeNull();
+  });
+
   it("closes a row when its owner's Watch stops, and a stopped Watch never brings it back", () => {
     worker('mitzo', 'w');
     const feed = createSeatPrFeed({ seats: store });

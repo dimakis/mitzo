@@ -854,6 +854,23 @@ export class SeatStore {
       .transaction(() => {
         const seat = this.seat(id);
         if (seat.archivedAt === null) return seat;
+        // A worker of an archived seat may have joined another seat since.
+        // Restoring would put it in two active seats, so its PRs would feed
+        // neither Merge queue: refuse until it is removed from one of them.
+        for (const row of this.ledger(id, 'workers').entries) {
+          const other = this.memberships(row.key).find(
+            (entry) =>
+              entry.seat !== id &&
+              entry.role === 'worker' &&
+              this.seat(entry.seat).archivedAt === null,
+          );
+          if (other)
+            throw new SeatError(
+              'seat_worker_elsewhere',
+              'A worker of this seat now works for another seat; remove it from one seat first',
+              { seat: id, chatId: row.key, workerSeat: other.seat },
+            );
+        }
         this.db
           .prepare('UPDATE seats SET archived_at=NULL, sort=?, revision=revision+1 WHERE id=?')
           .run(this.nextSort(), id);

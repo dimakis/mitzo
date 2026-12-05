@@ -186,7 +186,15 @@ export function createSeatPrFeed(deps: {
       return;
     }
     const seatId = deps.seats.feedSeat(chatId);
-    if (!seatId && deps.seats.memberships(chatId).some((entry) => entry.role === 'worker'))
+    // Several active worker seats (pre-rule data) is ambiguous; an archived seat is not.
+    if (
+      !seatId &&
+      deps.seats
+        .memberships(chatId)
+        .filter(
+          (entry) => entry.role === 'worker' && deps.seats.seat(entry.seat).archivedAt === null,
+        ).length > 1
+    )
       reportOnce(`ambiguous:${chatId}`, 'PR Watch feed skipped a chat in several seats', {
         stage: 'seat_feed',
         code: 'seat_feed_ambiguous',
@@ -208,8 +216,17 @@ export function createSeatPrFeed(deps: {
       : `PR Watch: ${live.gate} at ${head}`;
     write(seatId, source, (rows) => {
       const existing = rows.get(key);
-      // Merged or closed is final whoever observed it.
-      if (finished) return existing ? [{ key, op: 'close' }] : [];
+      if (finished) {
+        if (!existing) return [];
+        // Merged is final whoever observed it. Closed can be reopened, so
+        // another member's closed evidence counts only if it is no older than
+        // the row: a stale snapshot replayed at sync never closes a live row.
+        const stale =
+          live.gate === 'dropped' &&
+          existing.data.ownerChatId !== chatId &&
+          (view.snapshot?.observedAt ?? 0) < existing.updatedAt;
+        return stale ? [] : [{ key, op: 'close' }];
+      }
       const owner = existing?.data.ownerChatId;
       // One owner per PR. Another chat watching the same open PR (often the
       // seat term) never displaces a member owner; a worker takes it from the term.

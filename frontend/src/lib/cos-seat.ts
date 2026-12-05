@@ -184,6 +184,8 @@ export function seatErrorMessage(body: unknown, status: number): string {
   const known: Record<string, string> = {
     seat_term_held_elsewhere: 'This chat already holds another seat. End that term first.',
     seat_already_member: 'This chat already belongs to the seat.',
+    seat_worker_elsewhere:
+      'A chat works for one seat at a time. Remove it from its other seat first, so its pull requests feed one Merge queue.',
     seat_term_conflict: 'The seat changed while you were deciding. Check it and try again.',
     seat_snapshot_target_missing:
       'Set the Telos item for handover snapshots in Seat info before starting a new term.',

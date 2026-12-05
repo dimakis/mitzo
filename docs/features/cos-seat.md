@@ -341,8 +341,11 @@ seat that owns the PR's chat:
 
 - **Which seat:** the seat whose current term the chat holds, else the one
   seat it is a worker of. A chat in no seat feeds nothing. A worker belongs to
-  one seat (`seat_worker_elsewhere` otherwise), so a PR is never in two queues.
-  A worker that changes seat takes its rows with it.
+  one active seat (`seat_worker_elsewhere` otherwise), so a PR is never in two
+  queues. A worker that changes seat takes its rows with it. An archived seat
+  is fed nothing; its worker may join an active seat, and restoring the archived
+  seat is then refused with `seat_worker_elsewhere` until the chat is removed
+  from one of them.
 - **One owner per PR:** the chat that watches it. Another member watching the
   same PR (often the term) never displaces a worker owner; a worker takes a
   row over from the term.
@@ -370,7 +373,9 @@ seat that owns the PR's chat:
   current values for them, or none on a hand-written row. Only `gateReady`
   earns the "gate ready" badge. A row is the feed's when it carries
   `ownerChatId`, whoever last wrote it.
-- **Rows close** when the PR merges or closes (whichever member observed it),
+- **Rows close** when the PR merges or closes (whichever member observed it;
+  another member's "closed" counts only if it is no older than the row, as a
+  closed PR can be reopened),
   when the owner's Watch stops (paused or unavailable), and when the owner
   chat is deleted (deletion stops Watches without publishing, so the deletion
   path closes the chat's rows directly).
