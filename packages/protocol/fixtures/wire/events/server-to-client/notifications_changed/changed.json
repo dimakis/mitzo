@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "notifications_changed",
+  "source": "synthetic",
+  "description": "Notifications changed.",
+  "message": {
+    "event": "notifications_changed",
+    "data": {}
+  }
+}

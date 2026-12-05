@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "permission_response_rejected",
+  "source": "synthetic",
+  "description": "Approval answer refused.",
+  "message": {
+    "type": "permission_response_rejected",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "permId": "perm-fixture-1",
+    "error": "Permission no longer pending",
+    "pendingPermissions": []
+  }
+}
