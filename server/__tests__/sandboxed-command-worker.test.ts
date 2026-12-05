@@ -19,7 +19,10 @@ import {
   type SandboxWorkerPayload,
 } from '../sandboxed-command-worker.js';
 import { HOST_GITHUB_TOKEN_TRANSFER } from '../host-github-credential.js';
-import { HOST_GITHUB_TOKEN_TRANSFER as WORKER_HOST_GITHUB_TOKEN_TRANSFER } from '../sandboxed-command-worker.js';
+import {
+  HOST_GITHUB_TOKEN_TRANSFER as WORKER_HOST_GITHUB_TOKEN_TRANSFER,
+  SDK_LAUNCH_PAYLOAD_DESCRIPTOR as WORKER_SDK_LAUNCH_PAYLOAD_DESCRIPTOR,
+} from '../sandboxed-command-worker.js';
 
 let root: string;
 beforeEach(async () => {
@@ -722,4 +725,9 @@ it('moves an opted-in host GitHub login from bootstrap into only the target envi
 
 it('keeps the worker and controller names for the host GitHub transfer identical', () => {
   expect(WORKER_HOST_GITHUB_TOKEN_TRANSFER).toBe(HOST_GITHUB_TOKEN_TRANSFER);
+});
+
+it('keeps the worker and controller launch payload descriptors identical', async () => {
+  const { SDK_LAUNCH_PAYLOAD_DESCRIPTOR } = await import('../credential-sdk-boundary.js');
+  expect(WORKER_SDK_LAUNCH_PAYLOAD_DESCRIPTOR).toBe(SDK_LAUNCH_PAYLOAD_DESCRIPTOR);
 });
