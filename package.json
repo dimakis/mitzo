@@ -18,6 +18,7 @@
     "check:reviewed-handler-artifacts": "npm run build:server --silent && node scripts/check-reviewed-handler-artifacts.mjs",
     "check:source-artifacts": "node scripts/check-reviewed-handler-artifacts.mjs --source",
     "fix:reviewed-handler-artifacts": "node scripts/check-reviewed-handler-artifacts.mjs --fix",
+    "fix:client-boundary": "node scripts/fix-client-boundary.mjs",
     "print:reviewed-handler-artifacts": "node scripts/check-reviewed-handler-artifacts.mjs --source --print",
     "generate:iana-address-data": "node scripts/generate-iana-address-data.mjs",
     "print:iana-address-data": "npm run compile:server --silent && node scripts/check-iana-address-data.mjs --print",

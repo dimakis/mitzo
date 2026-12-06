@@ -42,6 +42,7 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   question: 'Question',
   inbox: 'Inbox',
   resume: 'Timers',
+  merge_ready: 'Merge queue',
   disk: 'Disk',
 };
 

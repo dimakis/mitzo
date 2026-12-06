@@ -12,6 +12,9 @@ import {
   type SessionTimer,
 } from '@mitzo/protocol';
 import type { SeatStore } from './seat-store.js';
+import { createLogger } from './logger.js';
+
+const log = createLogger('needs-you');
 
 /** One "Not enough disk" item while free space is below the floor. It is not
  * tied to a chat: every new chat, workspace and sub-agent is refused. */
@@ -146,6 +149,12 @@ export function needsYouView(input: {
   sessionTitle: (sessionId: string) => string | undefined;
   /** Blocked timers the operator may resume (none, or unavailable, is fine). */
   blockedTimers?: () => SessionTimer[];
+  /** Seat-derived items (merge-ready PRs whose owner is idle or offline). */
+  seatItems?: (context: {
+    termChats: ReadonlySet<string>;
+    workerChats: ReadonlySet<string>;
+    now: number;
+  }) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -160,6 +169,21 @@ export function needsYouView(input: {
   const workerChats = new Set(
     input.seats.ledger(input.seatId, 'workers').entries.map((entry) => entry.data.chatId),
   );
+  // A failing seat-derived source never hides Inbox requests: report it and
+  // mark it unavailable in the view instead.
+  const unavailable: NonNullable<NeedsYouView['unavailable']> = [];
+  let seatItems: NeedsYouItem[] = [];
+  try {
+    seatItems = input.seatItems?.({ termChats, workerChats, now }) ?? [];
+  } catch (error) {
+    unavailable.push('merge_ready');
+    log.error('Merge-ready items unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'merge_ready_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
   input.inbox.reconcile();
   const pending: MitzoNotification[] = [];
   for (let offset = 0; offset < MAX_ITEMS; offset += PAGE) {
@@ -228,6 +252,7 @@ export function needsYouView(input: {
         now,
       ),
     )
+    .concat(seatItems)
     .filter((item) => scope === 'all' || item.relation !== 'unlinked')
     .sort(
       (a, b) =>
@@ -244,5 +269,6 @@ export function needsYouView(input: {
     generatedAt: now,
     count: all.length,
     items: all,
+    ...(unavailable.length ? { unavailable } : {}),
   };
 }

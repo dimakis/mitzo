@@ -28,6 +28,14 @@ export const COS_LEDGER_NAMES: Record<SeatLedgerName, string> = {
   decisions: 'Decisions',
   incidents: 'Incidents',
 };
+/**
+ * One-line labels for the Today count tiles. The full ledger name stays in the
+ * tile's accessible name and tooltip; only "Merge queue" is too wide for a tile.
+ */
+export const COS_LEDGER_TILE_NAMES: Record<SeatLedgerName, string> = {
+  ...COS_LEDGER_NAMES,
+  merge_queue: 'Queue',
+};
 export const COS_LEDGER_ORDER: readonly SeatLedgerName[] = SEAT_LEDGERS;
 
 export function isSeatLedgerName(value: unknown): value is SeatLedgerName {
@@ -154,6 +162,7 @@ export function authorLabel(
 ): string {
   if (!updatedBy) return 'nobody yet';
   if (updatedBy === 'operator') return 'you (Mitzo)';
+  if (updatedBy === 'pr-watch') return 'PR Watch';
   return chatTitles.get(updatedBy) || `chat ${shortId(updatedBy)}`;
 }
 
@@ -183,6 +192,8 @@ export function seatErrorMessage(body: unknown, status: number): string {
   const known: Record<string, string> = {
     seat_term_held_elsewhere: 'This chat already holds another seat. End that term first.',
     seat_already_member: 'This chat already belongs to the seat.',
+    seat_worker_elsewhere:
+      'A chat works for one seat at a time. Remove it from its other seat first, so its pull requests feed one Merge queue.',
     seat_term_conflict: 'The seat changed while you were deciding. Check it and try again.',
     seat_snapshot_target_missing:
       'Set the Telos item for handover snapshots in Seat info before starting a new term.',
