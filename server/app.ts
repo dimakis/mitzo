@@ -6041,6 +6041,9 @@ const seatSnapshotSink: SeatSnapshotSink = (input) => {
 };
 installSeatLedgerRuntime({
   seats: seatStore,
+  // Slice 4 ships all three: automatic rotation (per seat policy), seat:<id>
+  // addressing, and check-ins and PR Watch that move with the seat.
+  capabilities: { rotation: true, seatAddress: true, seatCheckIns: true },
   needsYou: seatNeedsYou,
   ledgerView: seatLedgerView,
   changed: (_seatId, ledger) => {

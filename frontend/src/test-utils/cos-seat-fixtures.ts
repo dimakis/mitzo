@@ -14,6 +14,8 @@ export const seatSummaryFixture: SeatSummary = {
     archivedAt: null,
     revision: 0,
     telosItemId: '9023449ff7a06d01',
+    charter: null,
+    workerCharter: null,
     createdAt: 1,
     currentTerm: {
       term: 3,
@@ -44,6 +46,8 @@ export const workSeatFixture: SeatSummary = {
     archivedAt: null,
     revision: 0,
     telosItemId: null,
+    charter: null,
+    workerCharter: null,
     createdAt: 1,
     currentTerm: null,
   },

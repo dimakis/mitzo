@@ -463,3 +463,4 @@ export * from './pr-monitor.js';
 export * from './pr-monitor-view.js';
 export * from './seat.js';
 export * from './context-usage.js';
+export * from './seat-charter.js';
