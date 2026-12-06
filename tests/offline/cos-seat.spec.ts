@@ -706,6 +706,152 @@ test('Today shows the three seats and gathers every waiting request with a one-t
   await page.screenshot({ path: testInfo.outputPath('cos-seat-today-light.png'), fullPage: true });
 });
 
+// Seats become user-managed (CoS slice 6): Today must hold any count, including
+// a long user-chosen title, at phone, tablet and desktop widths.
+const extraSeats = [
+  vacant('household', 'Household', 'Home admin', 'personal', 1),
+  vacant('research', 'Research', 'Reading and papers', 'work', 0),
+  vacant(
+    'long-title',
+    'A deliberately long user-chosen seat title that cannot fit',
+    'Overflow check',
+    'work',
+    12,
+  ),
+  vacant('music', 'Music', 'Sets and gear', 'personal', 0),
+  vacant('health', 'Health', 'Training', 'personal', 2),
+];
+const seatCounts: Array<[number, object[]]> = [
+  [0, []],
+  [1, [seat]],
+  [3, allSeats],
+  [8, [...allSeats, ...extraSeats]],
+];
+const layoutWidths = [320, 390, 768, 1024, 1340, 1920];
+
+/**
+ * Words split across lines (a mid-word break) anywhere in the Today page. A
+ * line break after a hyphen or slash is an ordinary break opportunity (a
+ * command's `--watch` may wrap after its dashes), so those split words here.
+ */
+async function midWordBreaks(page: Page) {
+  return page.locator('.today-page').evaluate((root) => {
+    const broken: string[] = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent ?? '';
+      for (const match of text.matchAll(/[^\s‐-—/-]+/g)) {
+        const range = document.createRange();
+        range.setStart(node, match.index!);
+        range.setEnd(node, match.index! + match[0].length);
+        const tops = new Set(
+          [...range.getClientRects()].filter((r) => r.width > 0).map((r) => Math.round(r.top / 4)),
+        );
+        if (tops.size > 1) broken.push(match[0]);
+      }
+    }
+    return broken;
+  });
+}
+
+for (const [count, seats] of seatCounts) {
+  test(`Today lays out ${count} seat${count === 1 ? '' : 's'} at phone, tablet and desktop widths`, async ({
+    page,
+    isMobile,
+  }, testInfo) => {
+    await serve(page, { seat: { status: 200, body: { seats } }, needs: 'ok' });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    // Mobile projects emulate a phone; desktop sweeps every width.
+    for (const width of isMobile ? [320, 390] : layoutWidths) {
+      await page.setViewportSize({ width, height: width < 768 ? 844 : 900 });
+      await expect(page.getByRole('heading', { name: 'Morning briefing' })).toBeVisible();
+      const cards = page.locator('.cos-seat-band .cos-seat-card');
+      await expect(cards).toHaveCount(Math.max(count, 1));
+      await expect(page.getByRole('region', { name: 'Needs you' })).toBeVisible();
+      const at = `${width}px, ${count} seats`;
+
+      expect(await midWordBreaks(page), at).toEqual([]);
+      await noHorizontalOverflow(page);
+      const pageOverflow = await page
+        .locator('.today-page')
+        .evaluate((main) => main.scrollWidth - main.clientWidth);
+      expect(pageOverflow, at).toBeLessThanOrEqual(0);
+      // From 390px labels fit on one line; at 320px a wide font may ellipsize
+      // inside the tile (full name in its accessible name and tooltip).
+      if (width >= 390) await countLabelsFit(page);
+
+      const boxes = await cards.evaluateAll((elements) =>
+        elements.map((card) => {
+          const box = card.getBoundingClientRect();
+          const title = card.querySelector('h2')!;
+          return {
+            top: Math.round(box.top),
+            width: box.width,
+            height: box.height,
+            // Under two font-sizes tall: one line ("line-height: normal" has no number).
+            oneLine:
+              title.getBoundingClientRect().height <
+              2 * parseFloat(getComputedStyle(title).fontSize),
+            titleClipped: title.scrollWidth > title.clientWidth + 1,
+            tooltip: title.getAttribute('title') ?? title.textContent,
+            text: title.textContent,
+            tiles: [...card.querySelectorAll('.cos-seat-count')].map(
+              (tile) => tile.getBoundingClientRect().width,
+            ),
+            // Content past the card's content box (inside the swipe row this is not document overflow).
+            spill: Math.max(
+              card.scrollWidth - card.clientWidth,
+              ...[...card.querySelectorAll('.cos-seat-count')].map(
+                (tile) =>
+                  tile.getBoundingClientRect().right -
+                  (box.right -
+                    parseFloat(getComputedStyle(card).paddingRight) -
+                    parseFloat(getComputedStyle(card).borderRightWidth)),
+              ),
+            ),
+          };
+        }),
+      );
+      for (const box of boxes) {
+        expect(box.oneLine, `${at}: ${box.text}`).toBe(true);
+        // A clipped title keeps its full text in the tooltip.
+        if (box.titleClipped) expect(box.tooltip, at).toBe(box.text);
+        expect(box.width, at).toBeGreaterThanOrEqual(230);
+        expect(box.spill, `${at}: ${box.text}`).toBeLessThanOrEqual(0.5);
+        for (const tile of box.tiles) expect(tile, at).toBeGreaterThanOrEqual(64);
+      }
+      // Cards in one row share a height.
+      for (const top of new Set(boxes.map((box) => box.top))) {
+        const heights = boxes.filter((box) => box.top === top).map((box) => box.height);
+        expect(Math.max(...heights) - Math.min(...heights), at).toBeLessThanOrEqual(1);
+      }
+
+      // The seat band spans the page; on a wide page Needs you sits beside the briefing.
+      const layout = (await page.locator('.today-home-layout').boundingBox())!;
+      const band = (await page.locator('.cos-seat-band').boundingBox())!;
+      expect(Math.abs(band.width - layout.width), at).toBeLessThanOrEqual(1);
+      const needs = (await page.locator('.cos-seat-needs').boundingBox())!;
+      const brief = (await page.locator('.home-brief').boundingBox())!;
+      expect(needs.y, at).toBeGreaterThanOrEqual(band.y + band.height);
+      if (layout.width >= 896) {
+        expect(brief.x, at).toBeGreaterThanOrEqual(needs.x + needs.width);
+        expect(Math.abs(brief.y - needs.y), at).toBeLessThanOrEqual(1);
+      } else {
+        expect(brief.y, at).toBeGreaterThanOrEqual(needs.y + needs.height);
+      }
+      // CI retains test-results/offline/evidence on every run (browser-partition-* artifact).
+      await page.screenshot({
+        path: resolve(
+          'test-results/offline/evidence/today-layout',
+          testInfo.project.name,
+          `today-${count}-seats-${width}.png`,
+        ),
+      });
+    }
+  });
+}
+
 test('Today seat card stays honest when the seat store and request feed are unavailable', async ({
   page,
   isMobile,

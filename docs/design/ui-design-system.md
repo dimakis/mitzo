@@ -3261,8 +3261,26 @@ are not accepted-delivery markers and cannot clear the composer.
 Seats are user-managed: any number, in the operator's order (Mitzo, Work CoS
 and Personal CoS are only the default seeds). Today shows a **Seats** section
 heading with a text **Manage seats** action, then one compact card per active
-seat above Pinned to Today (card geometry for any number of seats follows the
-Today layout section). No seats shows a muted status card with **Add a seat**.
+seat, as one full-width band above Needs you and Pinned to Today. No seats shows
+a muted status card with **Add a seat**.
+
+Layout answers the Today grid's own width (container queries), never the
+viewport, because side panels can leave a wide window with a narrow page. The
+band is an auto-fit grid of cards at least 18rem wide (three across a desktop
+page, two on a tablet; a lone card stops at 28rem) and, below 37rem, one
+swipeable scroll-snap row of 85% cards (at least 17.5rem, so full width at
+320px). Cards in a row share a height, with counts and actions on a common
+baseline. A seat title is one line with an ellipsis and its full name as the
+tooltip; the state badge sits under it. Count tiles have one-line labels
+(**Queue** for Merge queue; the full ledger name is the tile's accessible name
+and tooltip; larger text falls back to an ellipsis inside the tile). The
+term/context line clamps to three lines at its intrinsic height; the counts
+absorb the free space. From 56rem of Today width, Needs you sits beside the
+Morning briefing, with Pinned and Recent below Needs you. The offline layout
+sweep checks 0, 1, 3 and 8 seats at 320, 390, 768, 1024, 1340 and 1920px for
+mid-word breaks, horizontal overflow, tiles inside their card, title lines,
+tile widths, equal row heights and placement.
+
 Each card is a
 distinct actionable unit approved in mockup v002: state badge, a Seat info
 button, term, the term chat's name, context use (with the shared seat meter)
