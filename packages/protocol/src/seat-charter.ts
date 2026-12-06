@@ -115,18 +115,37 @@ export function resolveWorkerCharter(seat: { workerCharter?: string | null }): {
     : { text: DEFAULT_WORKER_CHARTER, source: 'default' };
 }
 
+/**
+ * Merge queue fields PR Watch fills from observed GitHub, CI and Centaur state
+ * (server/seat-pr-feed.ts). Agents add order, deploy and notes; a hand-written
+ * value is replaced or dropped, so the guide marks these and examples omit them.
+ */
+export const MERGE_QUEUE_PR_WATCH_FIELDS = [
+  'title',
+  'head',
+  'ci',
+  'centaurOnHead',
+  'gate',
+  'threads',
+  'mergeable',
+  'gateReady',
+  'readySince',
+  'ownerChatId',
+  'openedAt',
+] as const;
+
 /** One valid `data` example per stored ledger (a test parses each against its schema). */
 export const SEAT_LEDGER_ENTRY_EXAMPLES: {
   [L in StoredSeatLedgerName]: { key: string; data: Record<string, unknown> };
 } = {
+  // A term annotation: PR Watch fills the observed fields (head, CI, verdict, gate).
   merge_queue: {
     key: 'dimakis/mitzo#1496',
     data: {
       pr: { repo: 'dimakis/mitzo', number: 1496 },
-      head: '1a2b3c4',
-      ci: 'green',
-      centaurOnHead: 'merge',
-      gate: 'ready',
+      order: 1,
+      deploy: 'Deploy 6',
+      note: 'Land after #1540',
     },
   },
   workers: {
@@ -136,6 +155,7 @@ export const SEAT_LEDGER_ENTRY_EXAMPLES: {
       role: 'Seat charter PR',
       owns: ['dimakis/mitzo#1540'],
       state: 'busy',
+      prs: ['dimakis/mitzo#1540'],
       reportsTo: '<term chat id>',
     },
   },
@@ -187,11 +207,12 @@ function describeType(schema: JsonSchema): string {
     if (schema.format === 'date-time') return 'ISO datetime with offset, e.g. 2026-12-05T14:00:00Z';
     if (schema.pattern === '^[\\w.-]+\\/[\\w.-]+$') return '"owner/repo"';
     if (schema.pattern === '^[a-f0-9]{7,64}$') return 'commit sha (7-64 hex)';
+    if (schema.pattern === '^[\\w.-]+\\/[\\w.-]+#[1-9][0-9]*$') return '"owner/repo#number"';
     return schema.maxLength ? `text (max ${schema.maxLength})` : 'text';
   }
   return Array.isArray(schema.type) ? schema.type.join('|') : (schema.type ?? 'any');
 }
-function describeObject(schema: JsonSchema): string {
+function describeObject(schema: JsonSchema, owned: ReadonlySet<string> = new Set()): string {
   const required = new Set(schema.required ?? []);
   const fields = Object.entries(schema.properties ?? {}).map(([name, field]) => {
     const optional = !required.has(name);
@@ -201,7 +222,7 @@ function describeObject(schema: JsonSchema): string {
       typeof field.default !== 'object'
         ? ` (default ${String(field.default)})`
         : '';
-    return `${name}${optional ? '?' : ''}: ${describeType(field)}${fallback}`;
+    return `${name}${optional ? '?' : ''}: ${describeType(field)}${fallback}${owned.has(name) ? ' [PR Watch]' : ''}`;
   });
   return `{${fields.join(', ')}}`;
 }
@@ -209,7 +230,10 @@ function describeObject(schema: JsonSchema): string {
 /** Field-level shape of one ledger's entry `data`, generated from its zod schema. */
 export function describeSeatLedgerEntry(ledger: StoredSeatLedgerName): string {
   const schema = z.toJSONSchema(seatLedgerEntrySchemas[ledger], { io: 'input' }) as JsonSchema;
-  return describeObject(schema);
+  return describeObject(
+    schema,
+    new Set<string>(ledger === 'merge_queue' ? MERGE_QUEUE_PR_WATCH_FIELDS : []),
+  );
 }
 
 /**
@@ -219,6 +243,10 @@ export function describeSeatLedgerEntry(ledger: StoredSeatLedgerName): string {
 export function seatLedgerSchemaGuide(): string {
   return STORED_SEAT_LEDGERS.map((ledger) => {
     const example = SEAT_LEDGER_ENTRY_EXAMPLES[ledger];
-    return `${ledger} data ${describeSeatLedgerEntry(ledger)}. Example entry: ${JSON.stringify({ key: example.key, data: example.data })}`;
+    const owned =
+      ledger === 'merge_queue'
+        ? ' Fields marked [PR Watch] are filled from observed GitHub, CI and Centaur state; never write them.'
+        : '';
+    return `${ledger} data ${describeSeatLedgerEntry(ledger)}.${owned} Example entry: ${JSON.stringify({ key: example.key, data: example.data })}`;
   }).join('\n');
 }

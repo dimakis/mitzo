@@ -273,6 +273,27 @@ describe('SeatContextDelivery', () => {
     expect(delivery.prepare('turn').text).toContain('Seat data unchanged');
   });
 
+  it('marks an incomplete Needs you count instead of showing it as confident', () => {
+    bind('term-1', 0);
+    const runtime = {
+      seats,
+      needsYou: () => ({
+        ledger: 'needs_you' as const,
+        seat: 'mitzo',
+        scope: 'seat' as const,
+        generatedAt: 1,
+        count: 2,
+        items: [],
+        unavailable: ['merge_ready' as const],
+      }),
+    };
+    const incomplete = observeSeatContext('term-1', runtime)!;
+    expect(incomplete.snapshot).toContain(
+      'Needs you (seat scope): 2 (incomplete: merge_ready unavailable)',
+    );
+    expect(incomplete.dataKey).not.toBe(observeSeatContext('term-1')!.dataKey);
+  });
+
   it('reports a store failure instead of silently dropping earlier context', () => {
     bind('term-1', 0);
     let fail = false;

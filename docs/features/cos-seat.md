@@ -243,8 +243,14 @@ chat is told it may be stale.
 The tool description lists every ledger's entry fields (`?` optional, enums,
 defaults) and one valid example, generated from the zod schemas in `seat.ts`
 by `seatLedgerSchemaGuide()`; a drift test checks every field and enum value.
-A `ledger_entry_invalid` refusal returns `path`, `issue`, every failing field
-(`issues`), the `expected` shape and a valid `example`.
+Merge queue fields that PR Watch fills (`MERGE_QUEUE_PR_WATCH_FIELDS`: title,
+head, CI, verdict, gate and the ready-signal fields) are marked `[PR Watch]`, and
+the merge queue example is a term annotation (`pr`, `order`, `deploy`, `note`).
+On a row PR Watch has observed, another writer's upsert keeps those observed
+values, so an annotation never resets them. A `ledger_entry_invalid` refusal
+returns `path`, `issue`, every failing field (`issues`), the `expected` shape and
+a valid `example`. An incomplete Needs you source (`unavailable`) is shown in the
+term's snapshot as an incomplete count, never as a confident one.
 
 `mcp__mitzo-connections__Ledger` (Claude SDK) / `Ledger` (Codex, local API).
 Catalog source "Chief of Staff seat"; behaviour `mixed` (`read` is a read).

@@ -86,7 +86,11 @@ function termSnapshot(runtime: SeatLedgerRuntime, seat: SeatRecord, now: number)
   const revisions = runtime.seats.ledgerRevisions(seat.id);
   let needsYou: number | string;
   try {
-    needsYou = runtime.needsYou(seat.id, 'seat').count;
+    const view = runtime.needsYou(seat.id, 'seat');
+    // An incomplete source is reported, never shown as a confident count.
+    needsYou = view.unavailable?.length
+      ? `${view.count} (incomplete: ${view.unavailable.join(', ')} unavailable)`
+      : view.count;
   } catch (cause) {
     log.warn('Seat context Needs you count unavailable', {
       stage: 'seat_context_needs_you',

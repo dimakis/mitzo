@@ -4,6 +4,7 @@ import {
   DEFAULT_SEAT_CHARTERS,
   DEFAULT_WORKER_CHARTER,
   DEFAULT_SEAT_SEEDS,
+  MERGE_QUEUE_PR_WATCH_FIELDS,
   SEAT_LEDGER_ENTRY_EXAMPLES,
   STORED_SEAT_LEDGERS,
   SeatUpdateInput,
@@ -37,6 +38,17 @@ describe('Ledger entry schema guide (drift)', () => {
         for (const value of field.enum ?? []) expect(described).toContain(value);
       }
     }
+  });
+
+  it('marks PR Watch-owned merge queue fields and keeps them out of the example', () => {
+    const merge = describeSeatLedgerEntry('merge_queue');
+    for (const field of MERGE_QUEUE_PR_WATCH_FIELDS) {
+      expect(merge).toMatch(new RegExp(`${field}\\?: [^,]* \\[PR Watch\\]`));
+      expect(SEAT_LEDGER_ENTRY_EXAMPLES.merge_queue.data).not.toHaveProperty(field);
+    }
+    expect(merge).not.toMatch(/(order|deploy|note)\?: [^,]*\[PR Watch\]/);
+    expect(seatLedgerSchemaGuide()).toContain('never write them');
+    expect(describeSeatLedgerEntry('workers')).toContain('prs?: ["owner/repo#number"]');
   });
 
   it('spells out the shapes the first live term had to learn from source', () => {

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import Database from 'better-sqlite3';
 import {
+  MERGE_QUEUE_PR_WATCH_FIELDS,
   SEAT_LEDGER_ENTRY_EXAMPLES,
   describeSeatLedgerEntry,
   DEFAULT_SEAT_ROTATION_POLICY,
@@ -1522,6 +1523,12 @@ export class SeatStore {
             for (const field of PR_WATCH_FIELDS)
               if (kept[field] === undefined) delete data[field];
               else data[field] = kept[field];
+            // A row PR Watch has observed (it always sets gateReady) also keeps
+            // its observed head, CI, verdict, gate and title, so a term's order
+            // or note annotation never resets them to defaults or hand values.
+            if (kept.gateReady !== undefined)
+              for (const field of MERGE_QUEUE_PR_WATCH_FIELDS)
+                if (kept[field] !== undefined) data[field] = kept[field];
           }
         const revision = current + 1;
         const at = this.now();
