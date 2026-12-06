@@ -2621,6 +2621,8 @@ describe('runQueryLoop', () => {
         error: expect.stringMatching(/Send it again to continue in a fresh Claude conversation/),
       });
       expect(notice!.seq).toBeLessThan(terminal!.seq);
+      // The named notice is the turn's only error, not followed by a generic one.
+      expect(stored.filter((event) => event.type === 'error')).toHaveLength(1);
       expect(transport.sent).toContainEqual(
         expect.objectContaining({ type: 'error', code: 'agent_conversation_missing' }),
       );
@@ -2654,6 +2656,13 @@ describe('runQueryLoop', () => {
           .some((event) => event.payload.code === 'agent_conversation_missing'),
       ).toBe(false);
       expect(store.hasPendingAgentConversationReset('sess-other-error')).toBe(false);
+      // It still ends with a named, user-visible error.
+      expect(
+        store
+          .getSessionEvents('sess-other-error')
+          .filter((event) => event.type === 'error')
+          .map((event) => event.payload.code),
+      ).toEqual(['provider_turn_failed']);
     });
 
     it('injects seq into sent transport messages when store is provided', async () => {

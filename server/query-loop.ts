@@ -1208,12 +1208,12 @@ async function _runQueryLoopInner(
           // ended silently, and every later resume failed the same way.
           const missingSessionId =
             (typeof msg.session_id === 'string' && msg.session_id) || resolvedSessionId;
-          if (
+          const missingConversation =
             isError &&
             !providerFailure &&
-            missingSessionId &&
-            isMissingAgentConversation(result.errors)
-          ) {
+            Boolean(missingSessionId) &&
+            isMissingAgentConversation(result.errors);
+          if (missingConversation && missingSessionId) {
             const noticeSeq = emit(
               missingAgentConversationNotice(missingSessionId),
               missingSessionId,
@@ -1258,7 +1258,12 @@ async function _runQueryLoopInner(
                 providerFailure,
               }),
             );
-          } else if (isError && !toolFailureNotice && !abortController.signal.aborted) {
+          } else if (
+            isError &&
+            !toolFailureNotice &&
+            !missingConversation &&
+            !abortController.signal.aborted
+          ) {
             // An error result the provider did not classify still ends the
             // turn. Without this typed, durable error the session_end's
             // terminalReason "failed" is the only trace and every client
