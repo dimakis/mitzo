@@ -16,6 +16,7 @@ import {
   runSandboxedWorker,
   takeHostGithubTransfer,
   wrapSdkGitMetadata,
+  SDK_PROCESS_INFORMATION_DENY,
   type SandboxWorkerPayload,
 } from '../sandboxed-command-worker.js';
 import { HOST_GITHUB_TOKEN_TRANSFER } from '../host-github-credential.js';
@@ -149,6 +150,13 @@ it('retains every SRT argument and original policy using one sandbox application
   expect(after.slice(2)).toEqual(before.slice(2));
   expect(after[1]!.startsWith(before[1]! + '\n')).toBe(true);
   expect(after[1]).not.toContain('(allow default)');
+  // Seatbelt's last matching rule wins: the process-information deny is appended
+  // after SRT's same-sandbox allow and has no target filter.
+  expect(after[1]!.trimEnd().endsWith(SDK_PROCESS_INFORMATION_DENY)).toBe(true);
+  expect(after[1]!.indexOf('(allow process-info')).toBeLessThan(
+    after[1]!.lastIndexOf(SDK_PROCESS_INFORMATION_DENY),
+  );
+  expect(SDK_PROCESS_INFORMATION_DENY).not.toMatch(/target/);
   expect(after.at(-1)).toBe(target);
   expect(restricted.match(/\/usr\/bin\/sandbox-exec/g)).toHaveLength(1);
 });

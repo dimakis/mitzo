@@ -940,7 +940,7 @@ it.each([
     const child = sdkFixtureBoundary().spawnClaudeCodeProcess();
     const outerSpawn = vi.fn(() => child);
     if ('runtimeOnly' in boundary) {
-      vi.stubEnv('WORKSPACE_RUNTIME_FIXTURE_ENV', 'preserved');
+      vi.stubEnv('CLAUDE_CODE_WORKSPACE_RUNTIME_FIXTURE', 'preserved');
       vi.spyOn(sdkBoundary, 'credentialSdkBoundary').mockReturnValue({
         captureRepositoryReadProjection: () => {
           throw Error('Offline fixture has no repository read projection');
@@ -981,7 +981,7 @@ it.each([
                 expect(args.options?.strictMcpConfig).toBeUndefined();
                 expect(args.options?.mcpServers).toHaveProperty('fixture');
                 expect(args.options?.allowedTools).toContain('mcp__fixture__*');
-                expect(args.options?.env?.WORKSPACE_RUNTIME_FIXTURE_ENV).toBe('preserved');
+                expect(args.options?.env?.CLAUDE_CODE_WORKSPACE_RUNTIME_FIXTURE).toBe('preserved');
               }
               expect(args.options?.env?.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS).toBe('1');
               const prompt = args.prompt as AsyncIterable<unknown>;

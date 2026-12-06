@@ -29,6 +29,7 @@ import {
 } from './task-worker-authority.js';
 import { assertTurnCallbackEffects, type TurnCallbackRunner } from './turn-callbacks.js';
 import { createSdkTurnQuery } from './sdk-turn-query.js';
+import { selectSdkChildEnvironment } from './sdk-child-environment.js';
 import { reportClaudeChildDiagnostic } from './claude-child-diagnostics.js';
 import { claudePersonalToolPermission } from './claude-personal-policy.js';
 import { createClaudeStartupContext } from './claude-startup-context.js';
@@ -898,7 +899,9 @@ const IPV4_PRELOAD = join(dirname(fileURLToPath(import.meta.url)), 'ipv4-preload
 export { readSshAuthSock as resolveSshAuthSock } from './chat-metadata.js';
 
 function sdkChildEnvironmentBase(): Record<string, string> {
-  const env = { ...process.env } as Record<string, string>;
+  // Only what Claude Code needs crosses into the session; the controller's own
+  // configuration and secrets, including publisher tokens, are not allowlisted.
+  const env = selectSdkChildEnvironment(process.env);
   env.CLAUDE_CODE_USE_VERTEX = process.env.CLAUDE_CODE_USE_VERTEX || '1';
   env.ANTHROPIC_VERTEX_PROJECT_ID = process.env.ANTHROPIC_VERTEX_PROJECT_ID || '';
   env.CLOUD_ML_REGION = process.env.CLOUD_ML_REGION || 'us-east5';
@@ -914,14 +917,6 @@ function sdkChildEnvironmentBase(): Record<string, string> {
   }
 
   prependConfiguredVenvPaths(env);
-
-  delete env.AUTH_PASSPHRASE;
-  delete env.AUTH_SECRET;
-  delete env.NTFY_AUTH_TOKEN;
-  // The approved publisher uses these on the controller; models must not inherit them.
-  delete env.GH_TOKEN;
-  delete env.GITHUB_TOKEN;
-  delete env.MITZO_TELOS_IMPORT_TOKEN;
   return env;
 }
 
