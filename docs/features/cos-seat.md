@@ -345,10 +345,13 @@ seat that owns the PR's chat:
   queues. A worker that changes seat takes its rows with it. An archived seat
   is fed nothing; its worker may join an active seat, and restoring the archived
   seat is then refused with `seat_worker_elsewhere` until the chat is removed
-  from one of them.
+  from one of them. A former term of an active seat with a current term still
+  feeds that seat (routing's rule), so its rows survive a rotation until PR
+  Watch moves to the new term.
 - **One owner per PR:** the chat that watches it. Another member watching the
   same PR (often the term) never displaces a worker owner; a worker takes a
-  row over from the term.
+  row over from the term, and any member takes a row over from a former term
+  (after a rotation the new term inherits it, hand-set fields kept).
 - **Fields** (`MergeQueueEntryData`): `head`, `ci` (as the gate reads it: every
   current job passed, skipped or neutral is green; failed or cancelled is red),
   `centaurOnHead` (the Centaur report on this head: `merge`, `fix`,

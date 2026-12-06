@@ -543,7 +543,16 @@ export class SeatStore {
     const term = memberships.find((entry) => entry.role === 'term');
     if (term) return term.seat;
     const workers = memberships.filter((entry) => entry.role === 'worker');
-    return workers.length === 1 ? workers[0]!.seat : null;
+    if (workers.length) return workers.length === 1 ? workers[0]!.seat : null;
+    // A former term still feeds its seat (routing's rule: it resolves to the
+    // seat's current term) until its PR Watch moves with the rotation, so its
+    // Merge queue rows and their hand-set fields are kept, not closed.
+    const former = this.chatRole(chatId);
+    return former?.role === 'former_term' &&
+      former.currentChatId &&
+      this.seat(former.seat).archivedAt === null
+      ? former.seat
+      : null;
   }
 
   /**

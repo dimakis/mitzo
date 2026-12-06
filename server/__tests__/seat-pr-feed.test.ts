@@ -230,6 +230,42 @@ describe('PR Watch feed', () => {
     expect(store.ledger('work-cos', 'merge_queue').revision).toBe(0);
   });
 
+  it('keeps a rotated term’s rows until PR Watch moves, then the new term takes them over with hand-set fields', () => {
+    term('mitzo', 'term-1');
+    const feed = createSeatPrFeed({ seats: store, changed: () => {}, now: () => 5 });
+    feed.observed(observation('term-1', 1528));
+    annotate('mitzo', 'term-1', 'dimakis/mitzo#1528', {
+      order: 1,
+      deploy: 'Deploy 6',
+      note: 'rotation',
+    });
+    // Rotation commits the new term; PR Watch has not moved yet.
+    term('mitzo', 'term-2', 1);
+    expect(store.feedSeat('term-1')).toBe('mitzo');
+    feed.observed(observation('term-1', 1528, { ciGate: 'pending', ci: 'pending' }));
+    feed.sync([]);
+    expect(queue('mitzo').entries).toHaveLength(1);
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 'term-1',
+      order: 1,
+      deploy: 'Deploy 6',
+      ci: 'pending',
+    });
+    // PR Watch moved: the new term's observation takes the row over, fields kept.
+    feed.observed(observation('term-2', 1528));
+    expect(queue('mitzo').entries).toHaveLength(1);
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 'term-2',
+      order: 1,
+      deploy: 'Deploy 6',
+      note: 'rotation',
+      gate: 'ready',
+    });
+    // A former term of an archived seat (or one nobody holds) feeds nothing.
+    store.archiveSeat('mitzo');
+    expect(store.feedSeat('term-1')).toBeNull();
+  });
+
   it('keeps readySince while the PR stays ready and clears it when it is not', () => {
     worker('mitzo', 'w');
     let now = 10;
