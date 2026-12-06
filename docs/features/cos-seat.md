@@ -536,8 +536,10 @@ the banner's Start it now) for the same conditions, including a stuck turn.
 2. **Freeze.** The new chat reuses the current term's Local Mac account, model,
    thinking, agent profile, host and permission mode. The handover is built from
    the ledgers (revisions, open merge queue, workers, open incidents, recent
-   decisions, Needs you count, next actions, what moves, the rules), never the
-   transcript. Ledger text is quoted as data.
+   decisions, Needs you count, next actions and what moves), never the
+   transcript. Ledger text is quoted as data. It restates no rules: the seat's
+   charter (#1545), delivered with every turn, holds them, so an operator edit
+   is never contradicted.
 3. **Launch** through the reviewed StartSession owner
    (`createSessionLaunchPort`) under the seat's operator login. Allocation and
    first-command ids derive from the rotation id, so a retry or restart resumes

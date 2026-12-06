@@ -337,7 +337,9 @@ describe('automatic term rotation', () => {
     );
     expect(launch.prompt).toContain('`dimakis/mitzo#1530` gate waiting · CI green');
     expect(launch.prompt).toContain('Needs you: 2 waiting');
-    expect(launch.prompt).toContain('Merges only through the exact-head merge gate');
+    // Rules come from the seat charter (delivered each turn), never restated here.
+    expect(launch.prompt).toContain('this seat’s charter');
+    expect(launch.prompt).not.toMatch(/## Rules|merge gate|Dimitri/);
 
     const [receipt] = f.seats.rotationReceipts('cos');
     expect(receipt).toMatchObject({
@@ -1416,5 +1418,52 @@ describe('managed seats (slice 6)', () => {
     f.seats.archiveSeat('cos');
     expect(f.seats.routeRecipient('chat-a')).toBeNull();
     expect(() => f.seats.routeRecipient('seat:cos')).toThrow(/No chat holds this seat yet/);
+  });
+});
+
+describe('an existing check-in timer opts in', () => {
+  it('SessionTimers update marks or unmarks a timer as the seat check-in', () => {
+    const f = fixture();
+    f.seat();
+    const timer = f.prompts.create(
+      {
+        requestId: randomUUID(),
+        sessionId: 'chat-a',
+        prompt: 'Hand-made check-in',
+        intervalMinutes: 30,
+        startImmediately: false,
+        maxRuns: null,
+      },
+      f.auth,
+      'agent',
+      'chat-a',
+    );
+    expect(timer.seatCheckIn).toBeUndefined();
+    const marked = f.prompts.change(
+      timer.id,
+      {
+        requestId: randomUUID(),
+        expectedRevision: timer.revision,
+        action: 'update',
+        seatCheckIn: true,
+      },
+      f.auth,
+    );
+    expect(marked).toMatchObject({
+      seatCheckIn: true,
+      prompt: 'Hand-made check-in',
+      intervalMinutes: 30,
+    });
+    const unmarked = f.prompts.change(
+      timer.id,
+      {
+        requestId: randomUUID(),
+        expectedRevision: marked.revision,
+        action: 'update',
+        seatCheckIn: false,
+      },
+      f.auth,
+    );
+    expect(unmarked.seatCheckIn).toBeUndefined();
   });
 });

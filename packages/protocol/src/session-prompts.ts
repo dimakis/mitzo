@@ -25,6 +25,8 @@ export const SessionTimerChangeSchema = z.strictObject({
   prompt: prompt.optional(),
   intervalMinutes: interval.optional(),
   maxRuns: maxRuns.optional(),
+  /** update: mark (or unmark) an existing timer as the seat's check-in. */
+  seatCheckIn: z.boolean().optional(),
 });
 export const SessionTimerSchema = z.strictObject({
   id,

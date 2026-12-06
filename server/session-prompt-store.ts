@@ -323,6 +323,8 @@ export class SessionPromptStore {
         timer.prompt = input.prompt ?? timer.prompt;
         timer.intervalMinutes = input.intervalMinutes ?? timer.intervalMinutes;
         if (input.maxRuns !== undefined) timer.maxRuns = input.maxRuns;
+        if (input.seatCheckIn === true) timer.seatCheckIn = true;
+        else if (input.seatCheckIn === false) delete timer.seatCheckIn;
         if (timer.maxRuns !== null && timer.maxRuns <= timer.runCount)
           throw new SessionPromptError('Run limit must exceed the checks already sent.');
         if (timer.status === 'active') timer.nextRunAt = now + timer.intervalMinutes * 60_000;
