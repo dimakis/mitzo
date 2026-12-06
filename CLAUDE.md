@@ -355,14 +355,22 @@ applies to every coding agent, delegated subagent, automated fixer and reviewer.
 
 ### Unit test duration budget
 
-Every passed test in the Linux unit shards may use at most **40% of its own
+A passed test in the Linux unit shards may use at most **40% of its own
 timeout**: 2000 ms at Vitest’s 5 s default, 12 s for a test that declares 30 s.
 `unit-validation` enforces this from the shard JSON reports
 (`scripts/ci-unit-duration-budget.mjs`). `tests/support/test-timeout-meta.ts`
-records each test’s resolved timeout. A test over budget fails unless
-`scripts/ci-unit-duration-exemptions.json` names that exact test with a written
-reason. The gate also fails exemptions that no longer match a test. The job summary
-lists the slowest 30 tests and a watch list of tests above 20% of their timeout.
+records each test’s resolved timeout.
+
+- **Scope:** a pull request is held to the budget for every test in the test
+  files it adds or modifies (the diff of its merge commit against the base). Touch
+  a file and you own its budget: fix or exempt its over-budget tests. Over-budget
+  tests in untouched files are existing debt. They are listed in the job summary
+  but do not fail unrelated PRs, so runner load on heavy journeys cannot block
+  other work. Main pushes report only; each change was gated as its PR.
+- A test over budget fails unless `scripts/ci-unit-duration-exemptions.json`
+  names that exact test with a written reason. The gate also fails exemptions
+  that no longer match a test. The job summary lists the slowest 30 tests, the
+  existing debt and a watch list of tests above 20% of their timeout.
 
 - **Never simulate elapsed time with real work.** Loops of reconciles, polls or
   retries standing in for minutes of wall-clock time belong in a fake clock
@@ -380,9 +388,9 @@ lists the slowest 30 tests and a watch list of tests above 20% of their timeout.
   just to pass the gate; diagnose the cost.
 - **Stale exemptions** (renamed, moved or deleted tests) also fail the gate:
   update or remove the entry in the same PR that changes the test.
-- **Recovery from a load-only overrun:** the failing check annotation and job
-  summary name each test, its duration and its share of the timeout. If a test is
-  normally far below its budget, re-run the whole workflow ("Re-run all jobs").
+- **Recovery from a load-only overrun** (a test in your change that is normally
+  far below its budget): the failing check annotation and job summary name each
+  test, its duration and its share of the timeout. Re-run the whole workflow ("Re-run all jobs").
   Re-running only `unit-validation` re-reads the same shard reports and fails
   again. A test that overruns twice is a cost regression: fix it or exempt it.
 - **Why 40% of the timeout, wall-clock:** a test can only trip it when it is

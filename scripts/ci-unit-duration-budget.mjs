@@ -61,11 +61,32 @@ function commonRoot(files) {
 }
 
 /**
- * Evaluate every passed test in Vitest JSON shard reports against its budget.
- * Violations (over budget without exemption) and stale exemptions fail the gate;
- * the slowest tests and the watch list are reported for visibility.
+ * The repository-relative files a pull request changes, or null outside a pull
+ * request. CI checks out the PR merge commit, whose first parent is the base tip,
+ * so the diff between them is exactly what this candidate changes.
  */
-export function evaluateDurationBudget(reports, exemptions, { root } = {}) {
+export function resolveChangedFiles(env, git) {
+  if (env.GITHUB_EVENT_NAME !== 'pull_request') return null;
+  const head = git(['rev-parse', 'HEAD']);
+  const parents = () => git(['rev-list', '--parents', '-n', '1', head]).split(' ').slice(1);
+  // The default checkout is shallow; fetch the merge commit's parents if absent.
+  if (parents().length === 0) git(['fetch', '--no-tags', '--depth=2', 'origin', head]);
+  const [base, ...rest] = parents();
+  if (!base || rest.length !== 1)
+    throw Error(`Cannot scope the duration budget: ${head} is not a pull request merge commit`);
+  return new Set(
+    git(['diff', '--name-only', '--no-renames', base, head]).split('\n').filter(Boolean),
+  );
+}
+
+/**
+ * Evaluate every passed test in Vitest JSON shard reports against its budget.
+ * A pull request is held to the budget for tests in the files it changes
+ * (`enforced`); over-budget tests elsewhere are existing debt, reported but not
+ * failed, so runner load on untouched heavy tests cannot fail unrelated work.
+ * `enforced: null` (main pushes) reports only. Stale exemptions always fail.
+ */
+export function evaluateDurationBudget(reports, exemptions, { root, enforced = null } = {}) {
   const files = reports.flatMap((report) => report.testResults.map((result) => result.name));
   const base = root ?? commonRoot(files);
   const tests = new Map();
@@ -102,8 +123,11 @@ export function evaluateDurationBudget(reports, exemptions, { root } = {}) {
     .filter((test) => test.status === 'passed')
     .map((test) => ({ ...test, exemption: exempt.get(identity(test.file, test.test)) }));
   const byShare = [...passed].sort((a, b) => b.share - a.share);
+  const over = byShare.filter((test) => test.share > BUDGET_SHARE && !test.exemption);
   return {
-    violations: byShare.filter((test) => test.share > BUDGET_SHARE && !test.exemption),
+    enforced,
+    violations: over.filter((test) => enforced?.has(test.file)),
+    debt: over.filter((test) => !enforced?.has(test.file)),
     stale,
     watch: byShare.filter(
       (test) => test.share > WATCH_SHARE && test.share <= BUDGET_SHARE && !test.exemption,
@@ -138,16 +162,22 @@ export function formatDurationAnnotation(result) {
   return `::error title=Unit test duration budget::${text.replaceAll('\n', '%0A')}`;
 }
 
+const scopeLine = (result) =>
+  result.enforced === null
+    ? 'Report only: outside a pull request nothing is enforced (each change was gated as its PR).'
+    : `Enforced on the ${result.enforced.size} files this pull request changes; over-budget tests elsewhere are existing debt and do not fail it.`;
+
 export function formatDurationSummary(result) {
   const lines = [
     `### Unit test duration budget`,
     '',
     `${result.measured} passed tests measured. Each may use at most ${pct(BUDGET_SHARE)} of its own timeout (${ms(BUDGET_SHARE * DEFAULT_TIMEOUT_MS)} at the ${ms(DEFAULT_TIMEOUT_MS)} default) unless exempted in \`scripts/ci-unit-duration-exemptions.json\`.`,
-    `${result.violations.length} over budget, ${result.stale.length} stale exemptions, ${result.watch.length} unexempted tests above ${pct(WATCH_SHARE)} of their timeout, ${result.exempted.length} exempted tests ran.`,
+    scopeLine(result),
+    `${result.violations.length} over budget in this change, ${result.stale.length} stale exemptions, ${result.debt.length} existing over-budget tests elsewhere, ${result.watch.length} unexempted tests above ${pct(WATCH_SHARE)} of their timeout, ${result.exempted.length} exempted tests ran.`,
     '',
   ];
   if (result.violations.length) {
-    lines.push('**Over budget (fix the test, or add a reviewed exemption):**', '');
+    lines.push('**Over budget in this change (fix the test, or add a reviewed exemption):**', '');
     for (const test of result.violations)
       lines.push(`- ${describe(test)} \`${test.file}\` › ${cell(test.test)}`);
     lines.push('');
@@ -168,15 +198,20 @@ export function formatDurationSummary(result) {
       `| ${index + 1} | ${ms(test.duration)} | ${ms(test.timeoutMs)} | ${pct(test.share)} | \`${test.file}\` › ${cell(test.test)} | ${test.exemption?.reason ?? (test.share > BUDGET_SHARE ? '**over budget**' : '')} |`,
     ),
   );
-  if (result.watch.length) {
-    lines.push(
-      '',
-      `<details><summary>${result.watch.length} unexempted tests between ${pct(WATCH_SHARE)} and ${pct(BUDGET_SHARE)} of their timeout</summary>`,
-      '',
-    );
-    for (const test of result.watch)
+  const details = (title, tests) => {
+    if (!tests.length) return;
+    lines.push('', `<details><summary>${title}</summary>`, '');
+    for (const test of tests)
       lines.push(`- ${describe(test)} \`${test.file}\` › ${cell(test.test)}`);
     lines.push('', '</details>');
-  }
+  };
+  details(
+    `${result.debt.length} existing over-budget tests outside this change (debt)`,
+    result.debt,
+  );
+  details(
+    `${result.watch.length} unexempted tests between ${pct(WATCH_SHARE)} and ${pct(BUDGET_SHARE)} of their timeout`,
+    result.watch,
+  );
   return lines.join('\n') + '\n';
 }

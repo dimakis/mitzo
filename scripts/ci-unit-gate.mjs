@@ -1,5 +1,6 @@
 import process from 'node:process';
 import console from 'node:console';
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { preparedConsumerCases } from './ci-prepared-consumers.mjs';
@@ -9,6 +10,7 @@ import {
   formatDurationAnnotation,
   formatDurationSummary,
   loadExemptions,
+  resolveChangedFiles,
 } from './ci-unit-duration-budget.mjs';
 
 // Final `ci` requires this validation: matrix success alone cannot prove every shard ran.
@@ -71,8 +73,11 @@ try {
   console.log(summary);
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Unit tests\n\n${summary}\n`);
-  // Coverage is complete; now hold every passed test to the per-test budget.
-  const budget = evaluateDurationBudget(reports, exemptions);
+  // Coverage is complete; now hold the tests this change touches to their budget.
+  const git = (args) =>
+    execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const enforced = resolveChangedFiles(process.env, git);
+  const budget = evaluateDurationBudget(reports, exemptions, { enforced });
   const budgetSummary = formatDurationSummary(budget);
   console.log(budgetSummary);
   if (process.env.GITHUB_STEP_SUMMARY)
@@ -81,7 +86,7 @@ try {
   if (annotation) console.log(annotation);
   if (budget.violations.length || budget.stale.length)
     throw Error(
-      `${budget.violations.length} unit tests exceeded their duration budget and ${budget.stale.length} exemptions are stale; see "Unit test duration budget" in CLAUDE.md`,
+      `${budget.violations.length} unit tests in this change exceeded their duration budget and ${budget.stale.length} exemptions are stale; see "Unit test duration budget" in CLAUDE.md`,
     );
 } catch (error) {
   console.error(`Core CI incomplete: ${error.message}`);

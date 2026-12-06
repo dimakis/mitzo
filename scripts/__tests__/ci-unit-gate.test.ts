@@ -57,14 +57,48 @@ function fixture() {
       );
     });
   }
+  // Outside a pull request the budget only reports. pullRequest() makes the
+  // fixture a real PR merge commit whose second parent changes `changed`.
+  let event = 'push';
+  function pullRequest(changed: string) {
+    const git = (...args: string[]) => {
+      const result = spawnSync(
+        'git',
+        ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args],
+        { cwd: root, encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+    };
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'base.txt'), 'base');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    git('checkout', '-q', '-b', 'pr');
+    writeFileSync(join(root, changed), 'changed');
+    git('add', changed);
+    git('commit', '-q', '-m', 'change');
+    git('checkout', '-q', 'main');
+    writeFileSync(join(root, 'other.txt'), 'later base work');
+    git('add', 'other.txt');
+    git('commit', '-q', '-m', 'later base');
+    git('merge', '-q', '--no-ff', '-m', 'merge', 'pr');
+    event = 'pull_request';
+  }
   function run() {
     return spawnSync(process.execPath, [script, root, join(root, 'exemptions.json')], {
+      cwd: root,
       encoding: 'utf8',
-      env: { ...process.env, CI_CORE_NEEDS: JSON.stringify(needs) },
+      env: {
+        ...process.env,
+        CI_CORE_NEEDS: JSON.stringify(needs),
+        GITHUB_EVENT_NAME: event,
+        // Fixture runs must not write into the enclosing CI job's summary.
+        GITHUB_STEP_SUMMARY: '',
+      },
     });
   }
   write();
-  return { root, files, reports, needs, exemptions, write, run, transferred };
+  return { root, files, reports, needs, exemptions, write, run, pullRequest, transferred };
 }
 
 describe('required core CI gate', () => {
@@ -75,39 +109,83 @@ describe('required core CI gate', () => {
     expect(result.stdout).toContain('### Unit test duration budget');
   });
 
-  it('fails an over-budget test until a reviewed exemption names it, and fails stale exemptions', () => {
-    const f = fixture();
-    f.reports[2].testResults[0].assertionResults[0].duration = 2500;
-    f.write();
-    const over = f.run();
-    expect(over.status).toBe(1);
-    expect(over.stderr).toContain('1 unit tests exceeded their duration budget');
-    expect(over.stdout).toContain('2500 ms (50% of 5000 ms) `test-3.test.ts` › case');
-    expect(over.stdout).toContain(
-      '::error title=Unit test duration budget::2500 ms (50%25 of 5000 ms): test-3.test.ts › case',
-    );
+  // The next three build a real PR merge commit (about ten git processes) and spawn
+  // the gate; their cost is that real subprocess work, so they declare 15 s.
+  const GIT_FIXTURE_TIMEOUT = 15_000;
 
-    f.exemptions.reasons['real-subprocess'] = 'Spawns a real child process to prove its exit path.';
-    f.exemptions.exemptions.push({
-      file: 'test-3.test.ts',
-      test: 'case',
-      reason: 'real-subprocess',
-    });
-    f.write();
-    const exempted = f.run();
-    expect(exempted.status, exempted.stderr).toBe(0);
-    expect(exempted.stdout).toContain('| real-subprocess |');
+  it(
+    'reports over-budget tests outside a changed file as debt without failing',
+    () => {
+      const f = fixture();
+      f.reports[2].testResults[0].assertionResults[0].duration = 2500;
+      f.write();
+      const onMain = f.run();
+      expect(onMain.status, onMain.stderr).toBe(0);
+      expect(onMain.stdout).toContain('Report only');
+      expect(onMain.stdout).toContain('1 existing over-budget tests outside this change (debt)');
+      f.pullRequest('test-1.test.ts');
+      const unrelated = f.run();
+      expect(unrelated.status, unrelated.stderr).toBe(0);
+      expect(unrelated.stdout).toContain('Enforced on the 1 files this pull request changes');
+      expect(unrelated.stdout).not.toContain('::error');
+    },
+    GIT_FIXTURE_TIMEOUT,
+  );
 
-    f.exemptions.exemptions.push({
-      file: 'test-3.test.ts',
-      test: 'renamed',
-      reason: 'real-subprocess',
-    });
-    f.write();
-    const stale = f.run();
-    expect(stale.status).toBe(1);
-    expect(stale.stderr).toContain('1 exemptions are stale');
-  });
+  it(
+    'refuses to guess the scope of a pull request that is not a merge commit',
+    () => {
+      const f = fixture();
+      f.pullRequest('test-1.test.ts');
+      spawnSync('git', ['-c', 'commit.gpgsign=false', 'reset', '-q', '--hard', 'HEAD^1'], {
+        cwd: f.root,
+      });
+      const result = f.run();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('is not a pull request merge commit');
+    },
+    GIT_FIXTURE_TIMEOUT,
+  );
+
+  it(
+    'fails an over-budget test in a changed file until a reviewed exemption names it, and fails stale exemptions',
+    () => {
+      const f = fixture();
+      f.reports[2].testResults[0].assertionResults[0].duration = 2500;
+      f.write();
+      f.pullRequest('test-3.test.ts');
+      const over = f.run();
+      expect(over.status).toBe(1);
+      expect(over.stderr).toContain('1 unit tests in this change exceeded their duration budget');
+      expect(over.stdout).toContain('2500 ms (50% of 5000 ms) `test-3.test.ts` › case');
+      expect(over.stdout).toContain(
+        '::error title=Unit test duration budget::2500 ms (50%25 of 5000 ms): test-3.test.ts › case',
+      );
+
+      f.exemptions.reasons['real-subprocess'] =
+        'Spawns a real child process to prove its exit path.';
+      f.exemptions.exemptions.push({
+        file: 'test-3.test.ts',
+        test: 'case',
+        reason: 'real-subprocess',
+      });
+      f.write();
+      const exempted = f.run();
+      expect(exempted.status, exempted.stderr).toBe(0);
+      expect(exempted.stdout).toContain('| real-subprocess |');
+
+      f.exemptions.exemptions.push({
+        file: 'test-3.test.ts',
+        test: 'renamed',
+        reason: 'real-subprocess',
+      });
+      f.write();
+      const stale = f.run();
+      expect(stale.status).toBe(1);
+      expect(stale.stderr).toContain('1 exemptions are stale');
+    },
+    GIT_FIXTURE_TIMEOUT,
+  );
 
   it('rejects shard evidence without per-test results', () => {
     const f = fixture();

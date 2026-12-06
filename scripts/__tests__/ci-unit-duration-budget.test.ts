@@ -7,6 +7,7 @@ import {
   formatDurationAnnotation,
   formatDurationSummary,
   loadExemptions,
+  resolveChangedFiles,
 } from '../ci-unit-duration-budget.mjs';
 
 type Assertion = {
@@ -28,8 +29,80 @@ const passed = (fullName: string, duration: number, timeoutMs = 5000): Assertion
   meta: { timeoutMs },
 });
 const none = { reasons: {}, entries: [] };
-const evaluate = (reports: unknown[], exemptions: unknown) =>
-  evaluateDurationBudget(reports, exemptions, { root: '/runner/work/mitzo/' });
+const ROOT = '/runner/work/mitzo/';
+/** By default every reported file is part of the change, so the budget applies to all. */
+const evaluate = (
+  reports: { testResults: { name: string }[] }[],
+  exemptions: unknown,
+  enforced: Set<string> | null = new Set(
+    reports.flatMap((r) => r.testResults.map((t) => t.name.slice(ROOT.length))),
+  ),
+) => evaluateDurationBudget(reports, exemptions, { root: ROOT, enforced });
+
+describe('pull request scope', () => {
+  const fakeGit = (responses: Record<string, string>, calls: string[][] = []) => {
+    return (args: string[]) => {
+      calls.push(args);
+      const key = args.join(' ');
+      const match = Object.keys(responses).find((prefix) => key.startsWith(prefix));
+      if (match === undefined) throw Error(`unexpected git ${key}`);
+      return responses[match];
+    };
+  };
+
+  it('is null outside a pull request', () => {
+    expect(resolveChangedFiles({ GITHUB_EVENT_NAME: 'push' }, fakeGit({}))).toBeNull();
+  });
+
+  it('diffs the merge commit against its first parent, fetching parents of a shallow checkout', () => {
+    let fetched = false;
+    const calls: string[][] = [];
+    const responses = fakeGit(
+      {
+        'rev-parse HEAD': 'm',
+        'diff --name-only --no-renames base m': 'server/__tests__/a.test.ts\nREADME.md\n',
+        fetch: '',
+      },
+      calls,
+    );
+    const git = (args: string[]) => {
+      if (args[0] === 'rev-list') return fetched ? 'm base pr' : 'm';
+      if (args[0] === 'fetch') fetched = true;
+      return responses(args);
+    };
+    expect(resolveChangedFiles({ GITHUB_EVENT_NAME: 'pull_request' }, git)).toEqual(
+      new Set(['server/__tests__/a.test.ts', 'README.md']),
+    );
+    expect(calls.some((args) => args.join(' ') === 'fetch --no-tags --depth=2 origin m')).toBe(
+      true,
+    );
+  });
+
+  it('refuses a pull request head that is not a two-parent merge commit', () => {
+    const git = fakeGit({ 'rev-parse HEAD': 'm', 'rev-list': 'm base' });
+    expect(() => resolveChangedFiles({ GITHUB_EVENT_NAME: 'pull_request' }, git)).toThrow(
+      'm is not a pull request merge commit',
+    );
+  });
+
+  it('fails only tests in changed files; others are reported as debt', () => {
+    const reports = [
+      report({ 'a/changed.test.ts': [passed('new slow', 2500)] }),
+      report({ 'b/untouched.test.ts': [passed('old slow', 3000)] }),
+    ];
+    const pr = evaluate(reports, none, new Set(['a/changed.test.ts']));
+    expect(pr.violations.map((test) => test.test)).toEqual(['new slow']);
+    expect(pr.debt.map((test) => test.test)).toEqual(['old slow']);
+    expect(formatDurationSummary(pr)).toContain(
+      'Enforced on the 1 files this pull request changes',
+    );
+    const main = evaluate(reports, none, null);
+    expect(main.violations).toEqual([]);
+    expect(main.debt).toHaveLength(2);
+    expect(formatDurationSummary(main)).toContain('Report only');
+    expect(formatDurationAnnotation(main)).toBeNull();
+  });
+});
 
 describe('unit test duration budget', () => {
   it('holds each passed test to 40% of its own timeout and watches tests above 20%', () => {
