@@ -1,5 +1,5 @@
 import { expectPersistedChatDraft } from '../../../support/persisted-chat-storage';
-import { beforeAll, expect, it, vi } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { expect as browserExpect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -16,11 +16,41 @@ import { navigateToChatMetadata, observeTaskChatReads } from './task-chat-read-o
 // deadline. On hosted macOS CI it took 29-35 s, consuming a third of the 90 s
 // journey budget and leaving the journey itself (44-75 s there) to time out
 // while still progressing. Every journey operation keeps its own bound.
-let h: Awaited<ReturnType<typeof createJoinedOrdinaryApplication>>;
-beforeAll(async () => {
-  h = await createJoinedOrdinaryApplication({ viewport: { width: 1280, height: 900 } });
-}, 60_000);
-it('Actual App Stop cancels only the selected unrelated outcome while retaining drafts, queues and the other native turn', async () => {
+// Both stages stay inside the test, so the shared afterEach still captures
+// failure evidence and retires the application when either stage fails.
+type JoinedApplication = Awaited<ReturnType<typeof createJoinedOrdinaryApplication>>;
+const provisioningMs = 60_000;
+const journeyMs = 90_000;
+/** Reject naming the stage when it has not settled in time. As with a Vitest
+ * timeout, the abandoned work is retired by the shared afterEach teardown. */
+async function within<T>(stage: string, ms: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error(`${stage} did not finish within ${ms} ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+it(
+  'Actual App Stop cancels only the selected unrelated outcome while retaining drafts, queues and the other native turn',
+  async () => {
+    const h = await within(
+      'Joined application provisioning',
+      provisioningMs,
+      createJoinedOrdinaryApplication({ viewport: { width: 1280, height: 900 } }),
+    );
+    await within('Stop isolation journey', journeyMs, stopIsolationJourney(h));
+    // Each stage rejects at its own deadline before the outer test timeout.
+  },
+  provisioningMs + journeyMs + 5_000,
+);
+
+async function stopIsolationJourney(h: JoinedApplication) {
   const { canonical, f, api, ordinary, chat, page, front, nativeSessions } = h;
   canonical.db
     .prepare(
@@ -269,4 +299,4 @@ it('Actual App Stop cancels only the selected unrelated outcome while retaining 
         2,
       ),
     );
-}, 90_000);
+}
