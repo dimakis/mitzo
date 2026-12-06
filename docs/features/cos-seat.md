@@ -3,14 +3,32 @@
 Status: Telos feature `9023449ff7a06d01`. Slice 1 (`dcedb0df25b83de0`) built the
 store, Ledger tool and snapshots; slice 2 the Today card and pinned row; slice 3
 (`7473cdd15b2e1fd6`, widened 2 Dec 2026) adds the three permanent seats, labels,
-chat binding and the seat chat UI. The accepted design is Telos artifact
+chat binding and the seat chat UI; slice 6 (`0e1e6e5891bcbd7d`) makes seats
+user-managed. The accepted design is Telos artifact
 `3d12f32b068770e4bd12863d811de502` (cos-seat-spec.md, mockup v002); the seat
-model is mgmt `architecture/discussions/mitzo/permanent-seats.md` ("Model: seats").
+model is mgmt `architecture/discussions/mitzo/permanent-seats.md` ("Model: seats":
+a seat is configuration of one primitive).
 
-## Permanent seats
+## Seats
 
-Mitzo creates three seats at startup (`SeatStore.ensurePermanentSeats`,
-`PERMANENT_SEATS` in `@mitzo/protocol`). They never end; their chats rotate.
+Seats are user-managed (Dimitri, 5 Dec 2026: "we should be able to add or remove
+as many CoS seats as we want"). There may be any number, including none. Every
+surface (Today cards, pinned rows, Ledgers, Seat info, Needs you, the Ledger
+tool, binding) reads the seat list; nothing assumes a fixed set.
+
+A seat is: a title, a scope description, a class (`work` or `personal`), a label
+policy, a rotation policy (`auto` or `manual`, at 50–90% context, default
+`auto` at 75%), an optional Symposium profile, an optional Telos item for
+handover snapshots, and its order. Ids are immutable: derived from the title
+when created (`Health CoS` → `health-cos`, then `health-cos-2`). Route words
+(`chat`, `order`, `bindings`) become `chat-seat` etc. and are refused as explicit
+ids. An edit can clear the snapshot item (`telosItemId: null`). Term numbers
+continue across archive and restore (the next term is the last one plus one).
+
+Default seeds. On an empty store Mitzo seeds three seats once
+(`SeatStore.seedDefaultSeats`, `DEFAULT_SEAT_SEEDS` in `@mitzo/protocol`, marked
+by `seat_meta.defaults_seeded`). After that they are ordinary seats: an edit is
+kept and a deleted default is never recreated.
 
 | Seat         | Id             | Class      | Scope                                             |
 | ------------ | -------------- | ---------- | ------------------------------------------------- |
@@ -18,11 +36,29 @@ Mitzo creates three seats at startup (`SeatStore.ensurePermanentSeats`,
 | Work CoS     | `work-cos`     | `work`     | Work: Telos, sessions, PRs and the work calendar  |
 | Personal CoS | `personal-cos` | `personal` | Personal life; never reads work data              |
 
-Slice 1's single `chief-of-staff` seat is folded into `mitzo` (keeping its
-snapshot item) only when it never held a term, write, request or predecessor;
-otherwise it stays listed after the three. Permanent seats start without a
-snapshot item. Term 1 needs none; a later handover is refused with
-`seat_snapshot_target_missing` until the operator sets one in Seat info.
+Migration: a slice 3 store already holds the defaults with their terms and
+ledgers. Seeding only marks it seeded (`INSERT OR IGNORE`), keeps every row, and
+moves other seats after the defaults. Slice 1's single `chief-of-staff` seat is
+folded into `mitzo` (keeping its snapshot item) only when it never held a term,
+write, request or predecessor; otherwise it stays listed. A new seat starts
+without a snapshot item. Term 1 needs none; a later handover is refused with
+`seat_snapshot_target_missing` until the operator sets one.
+
+Lifecycle:
+
+- **Edit/rename** (`PATCH`): `expectedRevision` refuses a stale edit
+  (`seat_revision_conflict`). The class changes only while the seat has no
+  history (`seat_class_locked`), so data never crosses the work/personal line.
+- **Archive**: the current term ends (its ledger revisions recorded), pending
+  binding requests are declined, and the seat leaves Today and Chats. Terms and
+  ledgers stay readable to former terms and workers; every write, term, worker
+  or request is refused (`seat_archived`). Rotation iterates active seats only.
+  **Restore** puts it last, without a term.
+- **Delete**: only a seat with no history. Any term, ledger write, joined chat,
+  predecessor or binding request refuses it with `seat_in_use` (details carry the
+  counts) and the UI offers Archive instead.
+- **Reorder** (`POST /order`): the full list of active ids; a stale or partial
+  list is refused (`seat_order_conflict`). Archived seats follow in their order.
 
 ### Labels (enforced now, and what is not)
 
@@ -30,10 +66,14 @@ Every ledger entry carries `label: work | personal | confidential`, defaulting
 to the seat's class. Decision (Dimitri, 28 Nov): a personal-account session
 must not see work data; work may read personal; confidential is per grant.
 
-Enforced now:
+Enforced now, for every seat a user creates exactly as for the defaults:
 
 - A personal seat refuses `work` entries; every seat refuses `confidential`
   (`ledger_label_forbidden`), because no grant record exists yet.
+- Label policy (`readableLabels`): a seat may narrow its class ceiling (a work
+  seat that reads work data only) but never widen it, and it always includes its
+  own class. Writes outside the policy are refused; Ledger tool reads (current
+  rows and history) leave out rows written before a narrowing.
 - A personal seat's Needs you is always its own chats (scope `seat`), because
   Inbox spans work chats.
 - A chat stays in one class for life (`seat_label_conflict`): once it has been a
@@ -130,6 +170,12 @@ or `ledger_read_only` in Ask mode.
 `mcp__mitzo-connections__Ledger` (Claude SDK) / `Ledger` (Codex, local API).
 Catalog source "Chief of Staff seat"; behaviour `mixed` (`read` is a read).
 
+Seat ids are not listed in the tool description (seats are user-managed). An
+unknown `seatId` is refused with `seat_not_found` plus the active seats of the
+caller's own class (`id`, `title`, `seatClass`); a chat that has joined no seat
+gets only a `hint`, because titles are operator-written and may carry work
+detail. The operator gives a new chat the id shown in Seat info.
+
 ```jsonc
 // read: current rows and revisions of every ledger, plus Needs you
 { "action": "read" }
@@ -163,22 +209,26 @@ SSE event `seats_changed`; Inbox changes keep broadcasting
 
 | Method and path                                                              | Response                                                                                 |
 | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `GET /api/seats`                                                             | `{ seats: SeatSummary[] }`                                                               |
+| `GET /api/seats?include=archived`                                            | `{ seats: SeatSummary[] }` (active in order; archived after them when included)          |
+| `POST /api/seats/order` `{order}`                                            | `{seats}`; 409 `seat_order_conflict`                                                     |
+| `POST /api/seats/:id/archive`, `/unarchive`                                  | `SeatRecord`                                                                             |
+| `DELETE /api/seats/:id`                                                      | `{status: 'deleted'}`; 409 `seat_in_use` with `history` counts                           |
 | `GET /api/seats/:id`                                                         | `SeatSummary & { terms: SeatTerm[] }`                                                    |
 | `GET /api/seats/:id/needs-you?scope=all\|seat`                               | `NeedsYouView`                                                                           |
 | `GET /api/seats/:id/ledgers/:ledger?historyAfterRevision=N`                  | `SeatLedgerView` (+ `history`), or `NeedsYouView` for `needs_you`                        |
-| `POST /api/seats` `{id, title, telosItemId}`                                 | `SeatRecord` (201); 400 `telos_item_not_found` if the snapshot item does not exist       |
+| `POST /api/seats` `SeatCreateInput`                                          | `SeatRecord` (201); 400 `seat_invalid`, or `telos_item_not_found` for a missing item     |
 | `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}`      | `{term, snapshot, ledgerRevisions, replayed}` (201; 200 when an exact retry is replayed) |
 | `POST /api/seats/:id/snapshot` `{reason, requestId}`                         | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                          |
-| `PATCH /api/seats/:id` `{telosItemId}`                                       | `SeatRecord`; 400 `telos_item_not_found`                                                 |
+| `PATCH /api/seats/:id` `SeatUpdateInput`                                     | `SeatRecord`; 409 `seat_revision_conflict`/`seat_class_locked`; 400 as for create        |
 | `POST /api/seats/:id/workers` `{chatId, role, requestId}`                    | append receipt (201; 200 on exact replay)                                                |
 | `POST /api/seats/:id/workers/remove` `{chatId, requestId}`                   | append receipt                                                                           |
 | `POST /api/seats/:id/predecessors` `{predecessors: [{chatId, name, note?}]}` | `{predecessors}`                                                                         |
 | `GET /api/seats/chat/:chatId`                                                | `SeatChatMembership` (seats, roles, term numbers, binding requests)                      |
 | `POST /api/seats/bindings/:requestId/decision` `{decision}`                  | the decided `SeatBindingRequest`; 409 `binding_not_pending`                              |
 
-`GET /api/seats` lists seats in permanent order with pending `bindingRequests`;
-`GET /api/seats/:id` is a `SeatDetail` (terms, predecessors, readable labels).
+`GET /api/seats` lists active seats in the operator's order with pending
+`bindingRequests`; `GET /api/seats/:id` is a `SeatDetail` (terms, predecessors,
+readable labels and `history` counts, which decide delete and the class lock).
 `POST /:id/terms` also accepts `predecessors`.
 
 `SeatSummary.counts` = `{needsYou, mergeQueue (not merged or dropped), openIncidents (not resolved), workers}`,
@@ -247,11 +297,19 @@ into the artifact.
 
 ## Seat chat UI (slice 3)
 
-- **Today:** three compact seat cards (state, term, chat, context, next
-  check-in, Needs you / Merge queue / Incidents counts, Open seat / Ledgers or
-  Choose a chat), then one shared Needs you list across chats.
-- **Chats and the desktop session panel:** the three seats pinned first. A seat
-  without a term opens Seat info.
+- **Today:** a **Seats** heading with **Manage seats**, then one compact card
+  per active seat (state, term, chat, context, next check-in, Needs you / Merge
+  queue / Incidents counts, Open seat / Ledgers or Choose a chat), then one
+  shared Needs you list across chats (from the first work seat; Inbox when there
+  is none). No seats shows **Add a
+  seat**.
+- **Chats and the desktop session panel:** every active seat pinned first, in
+  order. A seat without a term opens Seat info.
+- **Manage seats** (`HomeDialog`): rows in order with 44px move up/down, Edit,
+  Archive and Delete (confirmed; a refusal offers Archive instead), then
+  archived seats with Restore. **Add a seat** / **Edit seat** opens the seat
+  editor: title, scope, class (locked once the seat has history), labels it
+  reads, rotation, Symposium profile and snapshot item.
 - **Seat row** (under the chat header, the term chat only): **Ledgers** with the
   needs-you count, **Term N** with a context meter and a tick at 75%, and the
   next check-in (the term chat's soonest active timer; seat-owned check-ins
@@ -270,9 +328,96 @@ into the artifact.
   workers (register/remove), guardrails, and term history with snapshot
   receipts and pre-seat predecessors.
 
+## PR Watch and worker feeds (slice 5)
+
+Telos slice `5d4d4bbe2be9e585`. The Merge queue and Workers ledgers fill
+themselves; no agent polls GitHub for them.
+
+### Merge queue from PR Watch
+
+Every published PR Watch observation (`PrMonitorObserver` `published` hook,
+`server/seat-pr-feed.ts`) updates one row, keyed `owner/name#number`, in the
+seat that owns the PR's chat:
+
+- **Which seat:** the seat whose current term the chat holds, else the one
+  seat it is a worker of. A chat in no seat feeds nothing. A worker belongs to
+  one active seat (`seat_worker_elsewhere` otherwise), so a PR is never in two
+  queues. A worker that changes seat takes its rows with it. An archived seat
+  is fed nothing; its worker may join an active seat, and restoring the archived
+  seat is then refused with `seat_worker_elsewhere` until the chat is removed
+  from one of them.
+- **One owner per PR:** the chat that watches it. Another member watching the
+  same PR (often the term) never displaces a worker owner; a worker takes a
+  row over from the term.
+- **Fields** (`MergeQueueEntryData`): `head`, `ci` (as the gate reads it: every
+  current job passed, skipped or neutral is green; failed or cancelled is red),
+  `centaurOnHead` (the Centaur report on this head: `merge`, `fix`,
+  `human_decision` or `none`), `threads`, `mergeable` (`yes`/`no`/`unknown`),
+  `gateReady`, `readySince`, `ownerChatId`, `openedAt`, `title`, and `gate`
+  (`ready`, `blocked`, `waiting`). Fields a term set by hand (`order`,
+  `deploy`, `note`, `postDeployChecks`, `deployReadySha`) are kept.
+- **gateReady** is true only when the PR is open, CI is green, Centaur says
+  `merge` on this head, no blocking review is open, GitHub reports it
+  mergeable, and no review thread was opened on this head. Merges still go only
+  through the exact-head gate (`python3 -m mgmt_lib.pr_merge_gate`), which
+  re-reads everything.
+- **Threads, honestly:** GitHub's REST API has no thread resolution, and the
+  shared quota owner does not admit GraphQL. `threads` counts top-level review
+  threads opened on the current head by anyone (inline comments of a Centaur
+  review excluded, as they repeat its report). A thread resolved without a new
+  push still counts, so the row errs towards "not ready"; threads left on an
+  older head are not counted, and the gate catches them.
+- **Only PR Watch sets the ready signal:** `threads`, `mergeable`, `gateReady`,
+  `readySince`, `ownerChatId` and `openedAt` are PR Watch's. Any other writer
+  (a term annotating order or a note on a copy of the row) keeps the row's
+  current values for them, or none on a hand-written row. Only `gateReady`
+  earns the "gate ready" badge. A row is the feed's when it carries
+  `ownerChatId`, whoever last wrote it.
+- **Rows close** when the PR merges or closes (whichever member observed it;
+  another member's "closed" counts only if it is no older than the row, as a
+  closed PR can be reopened),
+  when the owner's Watch stops (paused or unavailable), and when the owner
+  chat is deleted (deletion stops Watches without publishing, so the deletion
+  path closes the chat's rows directly).
+- **Cost:** no new GitHub requests. `created_at` and the thread count come from
+  responses PR Watch already reads. An observation that changes nothing writes
+  nothing (no revision, no SSE). Writes are attributed to `pr-watch`, a host-only
+  author that may write only Merge queue rows keyed by their own PR; tool input
+  cannot claim it.
+- **Reconciliation:** at start and after seat membership changes (operator
+  routes, or a term writing Workers rows), the feed replays stored observations
+  (local reads only, first 200 subscriptions, truncation logged) by lifecycle
+  and closes rows whose owner left the seat. Other ledger writes do not sync.
+- **Failure isolation:** a failing merge-ready source never hides Inbox
+  requests in Needs you; the view lists it in `unavailable` and logs
+  `merge_ready_unavailable`.
+- **Wakes:** the feed never wakes a chat. PR Watch already wakes the owner on
+  real events; a seat term reads the ledger at check-in.
+
+### Workers from reports and the runtime
+
+Workers still append their own row with the Ledger tool, now with optional
+`task`, `telosItemId` and `prs`. Reads of the Workers ledger (HTTP and Ledger
+tool) add `runtime[chatId]`, derived at read time and never stored: `state`
+(`busy` while a turn runs or waits on you, `idle` with a live session and no
+turn, `offline` with no live session), `lastActivityAt`, `title`, the chat's
+Telos item and the PRs it owns in the Merge queue.
+
+### Needs you: owners away from ready PRs
+
+When gate-ready PRs wait on an owner chat that is idle or offline, Needs you
+shows one `merge_ready` item per owner: "Owner offline: N PRs ready to merge"
+(or "Owner idle: …") with a one-tap jump to that chat. A PR counts after it has
+been ready for 5 minutes (so an in-flight PR Watch wake can land first) and only
+while its Watch is running with evidence under 30 minutes old. The item belongs
+to the seat, so a personal seat only sees its own chats.
+
 ## Not in this slice
 
-Automatic rotation triggers and moving check-ins with the seat (slice 4), the
-PR Watch and worker feeds (slice 5), account-class enforcement and confidential
-grants (see Labels). Binding the existing orchestrator is an operator step after
+Slice 6 stores each seat's rotation policy; automatic rotation (slice 4) must
+read `seat.rotation` (skip `manual`, use `contextPercent` as its threshold) when
+both land. Automatic rotation triggers and moving check-ins with the seat (slice 4),
+account-class enforcement and confidential grants (see Labels). Slice 5 does not
+open Incidents or propose replacements for stuck workers, and does not compute a
+"Deploy N ready" SHA. Binding the existing orchestrator is an operator step after
 deploy, not a migration.

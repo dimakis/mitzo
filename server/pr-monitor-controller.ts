@@ -54,6 +54,8 @@ type Options = {
   eligibleAuthors: PrMonitorAuthorPolicy;
   /** Login of the App that publishes the Centaur gate status; unset = unverified. */
   centaurStatusLogin?: (subscription: PrMonitorSubscription) => string | undefined;
+  /** Each published observation (seat merge-queue feed). */
+  published?: Parameters<typeof createPrMonitorObservationRuntime>[0]['published'];
   /** Latest wake receipt owned by the ordinary prompt queue; undefined when
    * that owner is unavailable, so clients report wake status as unavailable. */
   deliveryReceipt?(
@@ -185,6 +187,7 @@ export function createPrMonitorController(options: Options) {
     eventStore: options.eventStore,
     eligibleAuthors: options.eligibleAuthors,
     centaurStatusLogin: options.centaurStatusLogin,
+    published: options.published,
     consent: { ...options.auth, assertConversation, connection: scope },
     transport: (endpoint, signal, current, request) =>
       read(endpoint, signal, current, connectionFor(request.subscription).identity!),

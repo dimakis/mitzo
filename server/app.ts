@@ -143,7 +143,7 @@ import {
   retryCapacityAfterReattachment,
   waitForReattachedCodexRuntime,
 } from './codex-capacity-reattachment.js';
-import type { AccountBinding } from '@mitzo/protocol';
+import type { AccountBinding, StoredSeatLedgerName } from '@mitzo/protocol';
 import { SymposiumReviewActionAuthority } from './symposium-review-action-authority.js';
 import { createSymposiumSuccessorFixAuthority } from './symposium-artifact-successor-authority.js';
 import { createSymposiumReaderAuthorityBridge } from './symposium-reader-authority-bridge.js';
@@ -187,6 +187,14 @@ import { NotificationCenter, setNotificationCenter } from './notification-center
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
 import { needsYouView } from './seat-needs-you.js';
+import {
+  createSeatPrFeed,
+  mergeReadyItems,
+  withWorkerRuntime,
+  MERGE_READY_EVIDENCE_MS,
+  type SeatChatRuntimeSource,
+  type SeatPrFeed,
+} from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { installSeatLedgerRuntime } from './session-ledger-tools.js';
@@ -338,7 +346,7 @@ import { createCodexSubagentRouter } from './codex-subagent-routes.js';
 import { subagentScope, subagentSnapshot } from './codex-subagent-store.js';
 import { createCallbackIncidentRepairRouter } from './callback-incident-repair.js';
 import { assertRepositoryTaskRetirement } from './repository-task-retirement.js';
-import { diskStatus } from './disk-guard.js';
+import { currentDiskFloor, diskStatus } from './disk-guard.js';
 import {
   createCodexPathProtection,
   codexPrivateDirectory,
@@ -3541,6 +3549,11 @@ mountObservedRouter(
 app.get('/api/disk', async (_req, res) => {
   res.json(await diskStatus());
 });
+/** Free space against the floor now: the cheap read chats poll for the
+ * "Not enough disk" state. `floor` is null when the volume cannot be read. */
+app.get('/api/disk/floor', (_req, res) => {
+  res.json({ floor: currentDiskFloor() ?? null });
+});
 
 app.get('/api/config', (_req, res) => {
   const config = getRepoConfig();
@@ -3941,7 +3954,12 @@ const resourceRemovals = new SessionResourceRemovalService({
   cancelPrompts: (id) => getSessionPrompts().cancelSession(id),
   restorePrompts: (id) => getSessionPrompts().store.keepSession(id),
   // Called only once release is underway; preparation merely paused them.
-  releasePassive: (id) => prMonitorController.stopConversation(id, 'deleted'),
+  releasePassive: (id) => {
+    prMonitorController.stopConversation(id, 'deleted');
+    // Deletion stops Watches without publishing, so close the chat's Merge
+    // queue rows here (logged, never thrown, inside the feed).
+    seatPrFeedRef.current?.chatDeleted(id);
+  },
 });
 const localRemoval = createLocalSessionRemoval({
   events: eventStore,
@@ -4009,6 +4027,9 @@ mountObservedRouter(
   }),
 );
 
+// Assigned once the seat store exists (below); observations published before
+// then are covered by the startup sync from stored PR Watch state.
+const seatPrFeedRef: { current?: SeatPrFeed } = {};
 const prMonitorReviewer = process.env.CENTAUR_REVIEWER_LOGIN?.trim();
 export const prMonitorController = createApplicationPrMonitor({
   eventStore,
@@ -4030,6 +4051,8 @@ export const prMonitorController = createApplicationPrMonitor({
   // Absent before the prompt queue starts: clients show wake status unavailable.
   deliveryReceipt: (id) => peekSessionPrompts()?.store.prReceipt(id),
   operatorSession: (id) => authenticatedOperatorSession(id),
+  // Each published observation fills the owning seat's Merge queue (slice 5).
+  published: (view) => seatPrFeedRef.current?.observed(view),
 });
 // v008: a PR the chat's agent publishes or pushes through the managed GitHub
 // publisher is watched automatically. Best effort: failures are logged with a
@@ -5902,23 +5925,102 @@ mountObservedRouter(app, '/api/notifications', notificationRouter(notificationCe
 
 // --- Chief of Staff seat: ledgers outside any transcript; Needs you derives from Inbox ---
 export const seatStore = new SeatStore(join(mitzoDir, 'seats.db'));
-// Mitzo, Work CoS and Personal CoS always exist (permanent-seats.md, 28 Nov).
+// Mitzo, Work CoS and Personal CoS are seeded once (permanent-seats.md, 28 Nov);
+// after that every seat is the operator's to add, edit, archive or delete.
 try {
-  seatStore.ensurePermanentSeats();
+  seatStore.seedDefaultSeats();
 } catch (error) {
-  // Routes stay mounted and report the store state; the seats are retried at next start.
-  log.error('Permanent seats could not be created', {
+  // Routes stay mounted and report the store state; seeding is retried at next start.
+  log.error('Default seats could not be seeded', {
     err: error,
-    stage: 'seat_permanent_setup',
+    stage: 'seat_default_seed',
     code: 'seat_store_unavailable',
   });
 }
+// Live chat state for the Workers ledger and merge-ready flags (read, never stored).
+const seatChatRuntime: SeatChatRuntimeSource = {
+  activity: (chatId) =>
+    overviewEmitter?.getSnapshot().find((activity) => activity.sessionId === chatId),
+  session: (chatId) => {
+    const meta = eventStore.getSession(chatId);
+    return meta
+      ? {
+          title: meta.summary,
+          telosItemId: meta.telosTaskId,
+          lastActivityAt: meta.lastSpeakerAt ?? meta.lastStateChange,
+        }
+      : undefined;
+  },
+};
+// The owner's Watch for this PR is running and its evidence is recent.
+const seatWatchCurrent = (ownerChatId: string, repo: string, pr: number) => {
+  const view = eventStore.prMonitor
+    .list('ordinary:user', ownerChatId)
+    .find(
+      (candidate) =>
+        `${candidate.subscription.github.owner}/${candidate.subscription.github.name}`.toLowerCase() ===
+          repo.toLowerCase() && candidate.subscription.github.pr === pr,
+    );
+  const refreshed = view?.subscription.lastSuccessfulRefreshAt;
+  return (
+    view?.subscription.lifecycle === 'watching' &&
+    refreshed != null &&
+    Date.now() - refreshed < MERGE_READY_EVIDENCE_MS
+  );
+};
+seatPrFeedRef.current = createSeatPrFeed({
+  seats: seatStore,
+  changed: () => sseRegistry.broadcast('seats_changed', {}),
+});
+// Reconcile the Merge queues from stored PR Watch state (no GitHub read): at
+// start and after seat membership changes, coalesced.
+let seatFeedSyncTimer: ReturnType<typeof setTimeout> | undefined;
+const scheduleSeatFeedSync = (delayMs = 1000) => {
+  if (seatFeedSyncTimer) return;
+  seatFeedSyncTimer = setTimeout(() => {
+    seatFeedSyncTimer = undefined;
+    try {
+      const store = eventStore.prMonitor;
+      const rows = store.listOperator('ordinary:user', 200);
+      // Renewable Watches are listed first, so truncation only drops old
+      // finished rows; still say so rather than reconcile silently in part.
+      if (rows[0]?.truncated)
+        log.warn('Merge queue sync read only the first 200 PR Watch subscriptions', {
+          stage: 'seat_feed_sync',
+          code: 'seat_feed_sync_truncated',
+        });
+      seatPrFeedRef.current?.sync(
+        rows.map((row) => store.read('ordinary:user', row.conversationId, row.id)),
+      );
+    } catch (error) {
+      log.error('Merge queue sync from PR Watch failed', {
+        stage: 'seat_feed_sync',
+        code: 'seat_feed_sync_failed',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }, delayMs);
+  seatFeedSyncTimer.unref?.();
+};
+scheduleSeatFeedSync(5000);
+const seatLedgerView = (seatId: string, ledger: StoredSeatLedgerName) =>
+  withWorkerRuntime(seatStore, seatChatRuntime, seatId, seatStore.ledger(seatId, ledger));
 const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
   needsYouView({
     seatId,
     seats: seatStore,
     inbox: notificationCenter,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+    seatItems: ({ termChats, workerChats, now }) =>
+      mergeReadyItems({
+        seatId,
+        seats: seatStore,
+        runtime: seatChatRuntime,
+        watchCurrent: seatWatchCurrent,
+        termChats,
+        workerChats,
+        now,
+      }),
     blockedTimers: () => {
       try {
         return peekSessionPrompts()?.resumableTimers() ?? [];
@@ -5933,6 +6035,7 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
         return [];
       }
     },
+    diskFloor: () => currentDiskFloor(),
     scope,
   });
 const seatSnapshotSink: SeatSnapshotSink = (input) => {
@@ -5946,7 +6049,12 @@ const seatSnapshotSink: SeatSnapshotSink = (input) => {
 installSeatLedgerRuntime({
   seats: seatStore,
   needsYou: seatNeedsYou,
-  changed: () => sseRegistry.broadcast('seats_changed', {}),
+  ledgerView: seatLedgerView,
+  changed: (_seatId, ledger) => {
+    sseRegistry.broadcast('seats_changed', {});
+    // Only membership (a term adding or removing worker rows) moves PRs between seats.
+    if (ledger === 'workers') scheduleSeatFeedSync();
+  },
   bindingRequested: (request) => {
     notificationCenter.seatBindingRequest({
       requestId: request.id,
@@ -5977,7 +6085,11 @@ mountObservedRouter(
         items.close();
       }
     },
-    changed: () => sseRegistry.broadcast('seats_changed', {}),
+    ledgerView: seatLedgerView,
+    changed: () => {
+      sseRegistry.broadcast('seats_changed', {});
+      scheduleSeatFeedSync();
+    },
     bindingDecided: (request) =>
       notificationCenter.resolveSeatBindingRequest(
         request.chatId,

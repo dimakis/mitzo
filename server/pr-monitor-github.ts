@@ -19,6 +19,7 @@ export const githubMonitorPullSchema = z.object({
   // Computed lazily by GitHub: null until known. Absent in older fixtures.
   mergeable: z.boolean().nullable().optional(),
   mergeable_state: z.string().max(40).optional(),
+  created_at: z.iso.datetime().optional(),
   head: z.object({ sha }),
   base: z.object({
     sha,
@@ -179,6 +180,7 @@ export function createPrMonitorGitHubReader(options: {
           state: p.merged ? 'merged' : p.state,
           mergeable: p.mergeable ?? null,
           conflict: p.state === 'open' && p.mergeable === false && p.mergeable_state === 'dirty',
+          ...(p.created_at ? { createdAt: Date.parse(p.created_at) } : {}),
         },
       };
     }
@@ -383,6 +385,9 @@ export function createPrMonitorGitHubReader(options: {
     );
     if (threadsResponse.status !== 200) return threadsResponse;
     const threads = z.array(reviewComment).max(100).parse(threadsResponse.data);
+    // Count (never wake on) every top-level thread on this head, whoever opened
+    // it and including a Centaur review's inline threads: the merge gate blocks
+    // on any unresolved thread. Only eligible reviewers' threads wake the chat.
     let headThreads = 0;
     for (const t of threads) {
       if (t.in_reply_to_id !== undefined || t.original_commit_id !== request.headSha) continue;

@@ -195,6 +195,12 @@ export const PrMonitorSnapshotSchema = z.strictObject({
    * included. 0 means "LGTM — no issues found"; null when the report states no
    * count. The merge rule requires 0, so a merge verdict with follow-ups is not clean. */
   centaurIssues: z.number().int().nonnegative().nullable().optional(),
+  /** CI as the merge gate reads it: every current job passed, skipped or
+   * neutral (green); any failed or cancelled (red); running (pending); none.
+   * Read by the seat merge-queue feed; `ci` and `checks` carry the detail. */
+  ciGate: z.enum(['none', 'pending', 'green', 'red']).optional(),
+  /** When the pull request was opened. */
+  openedAt: timestamp.optional(),
 });
 export type PrMonitorSnapshot = z.infer<typeof PrMonitorSnapshotSchema>;
 export type PrMonitorEvent = PrMonitorFinding & {

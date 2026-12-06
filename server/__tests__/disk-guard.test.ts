@@ -6,6 +6,7 @@ import {
   DiskSpaceFloorError,
   readRetentionJournal,
   assertDiskSpaceForAllocation,
+  currentDiskFloor,
   diskFloorBytes,
   measureBucket,
   subagentDiskAdmission,
@@ -20,6 +21,25 @@ afterEach(async () => {
 });
 
 describe('free-space floor', () => {
+  it('reads free space against the floor now, as allocation does, for the named state', () => {
+    const space = (freeBytes: number) => () => ({ freeBytes, totalBytes: 926 * GiB });
+    expect(currentDiskFloor({ path: '/volume', space: space(19 * GiB), env: {} })).toMatchObject({
+      freeBytes: 19 * GiB,
+      totalBytes: 926 * GiB,
+      floorBytes: 20 * GiB,
+      belowFloor: true,
+    });
+    expect(currentDiskFloor({ path: '/volume', space: space(40 * GiB), env: {} })?.belowFloor).toBe(
+      false,
+    );
+    // An unreadable volume or no registered volume is not a reading (never "enough space").
+    const unreadable = () => {
+      throw Object.assign(Error('denied'), { code: 'EACCES' });
+    };
+    expect(currentDiskFloor({ path: '/volume', space: unreadable })).toBeUndefined();
+    expect(currentDiskFloor({ space: space(1) })).toBeUndefined();
+  });
+
   it('defaults to the smaller of 20 GiB and 5% of the volume and honours overrides', () => {
     expect(diskFloorBytes(926 * GiB, {})).toBe(20 * GiB);
     expect(diskFloorBytes(100 * GiB, {})).toBe(5 * GiB);

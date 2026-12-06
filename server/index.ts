@@ -1739,10 +1739,11 @@ checkPort(PORT).then(async (inUse) => {
       return suffix === '' || (!suffix.startsWith('..') && !isAbsolute(suffix));
     };
     const retentionSnapshots = join(repositoryState, 'retention-snapshots');
+    const retentionPolicy = repositoryMaintenance
+      ? resolveRetentionPolicy()
+      : { ...resolveRetentionPolicy(), mode: 'off' as const };
     const retention = startDiskRetention({
-      policy: repositoryMaintenance
-        ? resolveRetentionPolicy()
-        : { ...resolveRetentionPolicy(), mode: 'off' },
+      policy: retentionPolicy,
       snapshotRoot: retentionSnapshots,
       collectTargets: async () => {
         mkdirSync(retentionSnapshots, { recursive: true, mode: 0o700 });
@@ -1782,6 +1783,8 @@ checkPort(PORT).then(async (inUse) => {
       retention: retention.report,
       retentionPreview: retention.preview,
       releaseJournal: join(releaseRoot, '.release-retention.jsonl'),
+      spacePath: BASE_REPO || process.cwd(),
+      retentionMode: retentionPolicy.mode,
     });
 
     const UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 1000;

@@ -7,12 +7,26 @@ import type {
   NotificationResolution,
   InboxQuery,
 } from '@mitzo/protocol';
-const needs =
-  "resolved_at IS NULL AND (kind IN ('approval','question') OR COALESCE(json_extract(data, '$.inbox.needsAttention'),0)=1)";
+// Feed predicates read columns derived from `data` by SQLite triggers, so list,
+// count and source queries never parse every record's JSON (inbox Markdown
+// included). The triggers own consistency: every write of `data` re-derives them.
+const needs = "resolved_at IS NULL AND (kind IN ('approval','question') OR needs_attention=1)";
 
-const visible = `(CASE WHEN json_valid(data) THEN inbox_visible(
-  json_type(data,'$.inboxFilename'), json_extract(data,'$.inboxFilename'), inbox_source_path
-) ELSE 0 END)=1`;
+/** inbox_ref: 0 = no inbox source (visible), 1 = named source (current policy
+ * decides), anything else (malformed record or filename, NULL) = never visible.
+ * Keep this last in WHERE clauses so the policy runs only on candidate rows. */
+const visible =
+  '(inbox_ref=0 OR (inbox_ref=1 AND inbox_source_visible(inbox_filename, inbox_source_path)=1))';
+
+const derivedColumns = `inbox_ref=CASE WHEN NOT json_valid(data) THEN 2
+    WHEN json_type(data,'$.inboxFilename') IS NULL THEN 0
+    WHEN json_type(data,'$.inboxFilename')='text' THEN 1 ELSE 2 END,
+  inbox_filename=CASE WHEN json_valid(data) AND json_type(data,'$.inboxFilename')='text'
+    THEN json_extract(data,'$.inboxFilename') END,
+  inbox_agent=CASE WHEN json_valid(data) THEN json_extract(data,'$.inbox.agent') END,
+  inbox_category=CASE WHEN json_valid(data) THEN json_extract(data,'$.inbox.category') END,
+  needs_attention=CASE WHEN json_valid(data)
+    THEN COALESCE(json_extract(data,'$.inbox.needsAttention'),0)=1 ELSE 0 END`;
 type InboxReadPolicy = (filename: string, sourcePath?: string) => boolean;
 
 type Input = Omit<
@@ -91,6 +105,28 @@ export class NotificationStore {
       this.db.exec('ALTER TABLE notifications ADD COLUMN inbox_source_path TEXT');
     if (!columns.some((column) => column.name === 'alerted_at'))
       this.db.exec('ALTER TABLE notifications ADD COLUMN alerted_at INTEGER');
+    this.db.transaction(() => {
+      const missing = (
+        [
+          ['inbox_ref', 'INTEGER'],
+          ['inbox_filename', 'TEXT'],
+          ['inbox_agent', 'TEXT'],
+          ['inbox_category', 'TEXT'],
+          ['needs_attention', 'INTEGER'],
+        ] as const
+      ).filter(([name]) => !columns.some((column) => column.name === name));
+      for (const [name, type] of missing)
+        this.db.exec(`ALTER TABLE notifications ADD COLUMN ${name} ${type}`);
+      this.db.exec(`
+        CREATE TRIGGER IF NOT EXISTS notifications_derive_insert AFTER INSERT ON notifications
+        BEGIN UPDATE notifications SET ${derivedColumns} WHERE rowid=NEW.rowid; END;
+        CREATE TRIGGER IF NOT EXISTS notifications_derive_update AFTER UPDATE OF data ON notifications
+        BEGIN UPDATE notifications SET ${derivedColumns} WHERE rowid=NEW.rowid; END;
+        DROP INDEX IF EXISTS notifications_needs_attention;
+      `);
+      // Backfill existing records once; triggers maintain every later write.
+      if (missing.length) this.db.exec(`UPDATE notifications SET ${derivedColumns}`);
+    })();
     // The one-second delivery sweep should visit only live candidates. Keep the
     // privacy callback out of indexes: every candidate must use current policy.
     this.db.exec(`
@@ -100,23 +136,21 @@ export class NotificationStore {
         WHERE resolved_at IS NULL AND expires_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS notifications_live_permissions ON notifications(perm_id)
         WHERE perm_id IS NOT NULL AND resolved_at IS NULL;
-      CREATE INDEX IF NOT EXISTS notifications_needs_attention ON notifications(created_at DESC, id)
+      CREATE INDEX IF NOT EXISTS notifications_needs_attention_v2 ON notifications(created_at DESC, id)
         WHERE archived_at IS NULL AND (${needs});
+      CREATE INDEX IF NOT EXISTS notifications_inbox_agent ON notifications(inbox_agent)
+        WHERE inbox_agent IS NOT NULL;
     `);
-    // SQLite extracts only the filename: record bodies (inbox Markdown) never
-    // cross into JavaScript merely to decide visibility.
-    this.db.function(
-      'inbox_visible',
-      (type: string | null, filename: unknown, source: string | null) => {
-        if (type === null) return 1;
-        if (type !== 'text' || typeof filename !== 'string') return 0;
-        try {
-          return this.inboxPolicy?.(filename, source ?? undefined) === false ? 0 : 1;
-        } catch {
-          return 0;
-        }
-      },
-    );
+    // Only the derived filename and provenance cross into JavaScript: record
+    // bodies (inbox Markdown) are never parsed merely to decide visibility.
+    this.db.function('inbox_source_visible', (filename: unknown, source: string | null) => {
+      if (typeof filename !== 'string') return 0;
+      try {
+        return this.inboxPolicy?.(filename, source ?? undefined) === false ? 0 : 1;
+      } catch {
+        return 0;
+      }
+    });
   }
   record(input: Input, now = Date.now()): boolean {
     const data = { ...input, createdAt: now };
@@ -248,16 +282,13 @@ export class NotificationStore {
     this.expire(now);
     const clauses: string[] = [
       query.view === 'archive' ? 'archived_at IS NOT NULL' : 'archived_at IS NULL',
-      visible,
     ];
     const values: (string | number)[] = [];
     // Search intentionally crosses the named views while respecting refinements.
     if (!query.query.trim()) {
       if (query.view === 'needs') clauses.push(needs);
-      if (query.view === 'briefings')
-        clauses.push("json_extract(data, '$.inbox.category')='briefing'");
-      if (query.view === 'proposals')
-        clauses.push("json_extract(data, '$.inbox.category')='proposal'");
+      if (query.view === 'briefings') clauses.push("inbox_category='briefing'");
+      if (query.view === 'proposals') clauses.push("inbox_category='proposal'");
     } else {
       clauses.push('instr(lower(data), lower(?)) > 0');
       values.push(query.query.trim());
@@ -265,7 +296,7 @@ export class NotificationStore {
       if (query.view !== 'archive') clauses[0] = '1=1';
     }
     if (query.source) {
-      clauses.push("json_extract(data, '$.inbox.agent')=?");
+      clauses.push('inbox_agent=?');
       values.push(query.source);
     }
     if (query.type === 'sessions') clauses.push("kind IN ('session','approval','question')");
@@ -274,7 +305,7 @@ export class NotificationStore {
       clauses.push('kind=?');
       values.push(query.type);
     } else if (query.type) {
-      clauses.push("json_extract(data, '$.inbox.category')=?");
+      clauses.push('inbox_category=?');
       values.push(query.type);
     }
     if (query.status === 'unread') clauses.push('read_at IS NULL');
@@ -287,7 +318,8 @@ export class NotificationStore {
       clauses.push('created_at>=?');
       values.push(since);
     }
-    const where = clauses.join(' AND ');
+    // Visibility last: current policy runs only for rows the cheap filters keep.
+    const where = [...clauses, visible].join(' AND ');
     const rows = this.db
       .prepare(
         `SELECT * FROM notifications WHERE ${where} ORDER BY created_at DESC, id LIMIT ? OFFSET ?`,
@@ -310,7 +342,11 @@ export class NotificationStore {
     const sources = (
       this.db
         .prepare(
-          `SELECT DISTINCT json_extract(data, '$.inbox.agent') AS agent FROM notifications WHERE ${visible} AND json_extract(data, '$.inbox.agent') IS NOT NULL ORDER BY agent`,
+          // A source is listed when one of its records is visible. The policy
+          // stops at the first visible record per source instead of every row.
+          `SELECT agent FROM (SELECT DISTINCT inbox_agent AS agent FROM notifications
+            WHERE inbox_agent IS NOT NULL) WHERE EXISTS (SELECT 1 FROM notifications
+            WHERE inbox_agent=agent AND ${visible}) ORDER BY agent`,
         )
         .all() as { agent: string }[]
     ).map((r) => r.agent);
@@ -409,7 +445,7 @@ export class NotificationStore {
             : filter === 'history'
               ? 'resolved_at IS NOT NULL'
               : '1=1';
-    const where = `${visible} AND (${filter === 'archived' ? 'archived_at IS NOT NULL' : `archived_at IS NULL AND (${category})`})`;
+    const where = `(${filter === 'archived' ? 'archived_at IS NOT NULL' : `archived_at IS NULL AND (${category})`}) AND ${visible}`;
     const items = (
       this.db
         .prepare(
@@ -435,7 +471,7 @@ export class NotificationStore {
     return (
       this.db
         .prepare(
-          `SELECT COUNT(*) AS n FROM notifications WHERE ${visible} AND (${needs}) AND archived_at IS NULL`,
+          `SELECT COUNT(*) AS n FROM notifications WHERE archived_at IS NULL AND (${needs}) AND ${visible}`,
         )
         .get() as { n: number }
     ).n;
@@ -465,8 +501,8 @@ export class NotificationStore {
     return (
       this.db
         .prepare(
-          `SELECT * FROM notifications WHERE ${visible}
-            AND delivery_status='queued' AND archived_at IS NULL AND delivery_at<=? AND resolved_at IS NULL
+          `SELECT * FROM notifications WHERE delivery_status='queued' AND archived_at IS NULL
+            AND delivery_at<=? AND resolved_at IS NULL AND ${visible}
             ORDER BY delivery_at LIMIT 25`,
         )
         .all(now) as Row[]

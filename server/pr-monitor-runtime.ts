@@ -15,6 +15,7 @@ export function createPrMonitorObservationRuntime(options: {
   eligibleAuthors: PrMonitorAuthorPolicy;
   /** Dedicated Centaur status App login (see createPrMonitorGitHubReader). */
   centaurStatusLogin?: Parameters<typeof createPrMonitorGitHubReader>[0]['centaurStatusLogin'];
+  published?: ConstructorParameters<typeof PrMonitorObserver>[0]['published'];
 }) {
   const consent = new PrMonitorConsent({ ...options.consent, store: options.eventStore.prMonitor });
   const admission = new GitHubReadAdmission(options.eventStore.githubReadQuota);
@@ -52,6 +53,7 @@ export function createPrMonitorObservationRuntime(options: {
     // Each read is charged by the shared quota owner; the observer still caps a
     // refresh at PR_MONITOR_MAX_REQUESTS calls within its 20-second deadline.
     reserve: () => undefined,
+    published: options.published,
   });
   return {
     consent,
