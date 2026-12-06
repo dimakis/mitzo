@@ -28,13 +28,27 @@ function fixture() {
     numPassedTests: 100,
     numFailedTests: 0,
     numFailedTestSuites: 0,
-    testResults: [{ name: file, status: 'passed' }],
+    testResults: [
+      {
+        name: file,
+        status: 'passed',
+        assertionResults: [
+          { fullName: 'case', status: 'passed', duration: 5, meta: { timeoutMs: 5000 } },
+        ],
+      },
+    ],
   }));
   const needs: Record<string, { result: string }> = {
     core: { result: 'success' },
     unit: { result: 'success' },
   };
+  // The repository's exemptions name real tests; fixtures supply their own.
+  const exemptions = {
+    reasons: {} as Record<string, string>,
+    exemptions: [] as { file: string; test: string; reason: string }[],
+  };
   function write() {
+    writeFileSync(join(root, 'exemptions.json'), JSON.stringify(exemptions));
     reports.forEach((report, index) => {
       writeFileSync(join(root, `report-${index + 1}.json`), JSON.stringify(report));
       writeFileSync(
@@ -43,14 +57,48 @@ function fixture() {
       );
     });
   }
+  // Outside a pull request the budget only reports. pullRequest() makes the
+  // fixture a real PR merge commit whose second parent changes `changed`.
+  let event = 'push';
+  function pullRequest(changed: string) {
+    const git = (...args: string[]) => {
+      const result = spawnSync(
+        'git',
+        ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args],
+        { cwd: root, encoding: 'utf8' },
+      );
+      expect(result.status, result.stderr).toBe(0);
+    };
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'base.txt'), 'base');
+    git('add', 'base.txt');
+    git('commit', '-q', '-m', 'base');
+    git('checkout', '-q', '-b', 'pr');
+    writeFileSync(join(root, changed), 'changed');
+    git('add', changed);
+    git('commit', '-q', '-m', 'change');
+    git('checkout', '-q', 'main');
+    writeFileSync(join(root, 'other.txt'), 'later base work');
+    git('add', 'other.txt');
+    git('commit', '-q', '-m', 'later base');
+    git('merge', '-q', '--no-ff', '-m', 'merge', 'pr');
+    event = 'pull_request';
+  }
   function run() {
-    return spawnSync(process.execPath, [script, root], {
+    return spawnSync(process.execPath, [script, root, join(root, 'exemptions.json')], {
+      cwd: root,
       encoding: 'utf8',
-      env: { ...process.env, CI_CORE_NEEDS: JSON.stringify(needs) },
+      env: {
+        ...process.env,
+        CI_CORE_NEEDS: JSON.stringify(needs),
+        GITHUB_EVENT_NAME: event,
+        // Fixture runs must not write into the enclosing CI job's summary.
+        GITHUB_STEP_SUMMARY: '',
+      },
     });
   }
   write();
-  return { root, files, reports, needs, write, run, transferred };
+  return { root, files, reports, needs, exemptions, write, run, pullRequest, transferred };
 }
 
 describe('required core CI gate', () => {
@@ -58,6 +106,94 @@ describe('required core CI gate', () => {
     const result = fixture().run();
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('400 passed tests across 4 files');
+    expect(result.stdout).toContain('### Unit test duration budget');
+  });
+
+  // The next three build a real PR merge commit (about ten git processes) and spawn
+  // the gate; their cost is that real subprocess work, so they declare 15 s.
+  const GIT_FIXTURE_TIMEOUT = 15_000;
+
+  it(
+    'reports over-budget tests outside a changed file as debt without failing',
+    () => {
+      const f = fixture();
+      f.reports[2].testResults[0].assertionResults[0].duration = 2500;
+      f.write();
+      const onMain = f.run();
+      expect(onMain.status, onMain.stderr).toBe(0);
+      expect(onMain.stdout).toContain('Report only');
+      expect(onMain.stdout).toContain('1 existing over-budget tests outside this change (debt)');
+      f.pullRequest('test-1.test.ts');
+      const unrelated = f.run();
+      expect(unrelated.status, unrelated.stderr).toBe(0);
+      expect(unrelated.stdout).toContain('Enforced on the 1 files this pull request changes');
+      expect(unrelated.stdout).not.toContain('::error');
+    },
+    GIT_FIXTURE_TIMEOUT,
+  );
+
+  it(
+    'refuses to guess the scope of a pull request that is not a merge commit',
+    () => {
+      const f = fixture();
+      f.pullRequest('test-1.test.ts');
+      spawnSync('git', ['-c', 'commit.gpgsign=false', 'reset', '-q', '--hard', 'HEAD^1'], {
+        cwd: f.root,
+      });
+      const result = f.run();
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('is not a pull request merge commit');
+    },
+    GIT_FIXTURE_TIMEOUT,
+  );
+
+  it(
+    'fails an over-budget test in a changed file until a reviewed exemption names it, and fails stale exemptions',
+    () => {
+      const f = fixture();
+      f.reports[2].testResults[0].assertionResults[0].duration = 2500;
+      f.write();
+      f.pullRequest('test-3.test.ts');
+      const over = f.run();
+      expect(over.status).toBe(1);
+      expect(over.stderr).toContain('1 unit tests in this change exceeded their duration budget');
+      expect(over.stdout).toContain('2500 ms (50% of 5000 ms) `test-3.test.ts` › case');
+      expect(over.stdout).toContain(
+        '::error title=Unit test duration budget::2500 ms (50%25 of 5000 ms): test-3.test.ts › case',
+      );
+
+      f.exemptions.reasons['real-subprocess'] =
+        'Spawns a real child process to prove its exit path.';
+      f.exemptions.exemptions.push({
+        file: 'test-3.test.ts',
+        test: 'case',
+        reason: 'real-subprocess',
+      });
+      f.write();
+      const exempted = f.run();
+      expect(exempted.status, exempted.stderr).toBe(0);
+      expect(exempted.stdout).toContain('| real-subprocess |');
+
+      f.exemptions.exemptions.push({
+        file: 'test-3.test.ts',
+        test: 'renamed',
+        reason: 'real-subprocess',
+      });
+      f.write();
+      const stale = f.run();
+      expect(stale.status).toBe(1);
+      expect(stale.stderr).toContain('1 exemptions are stale');
+    },
+    GIT_FIXTURE_TIMEOUT,
+  );
+
+  it('rejects shard evidence without per-test results', () => {
+    const f = fixture();
+    delete (f.reports[1].testResults[0] as { assertionResults?: unknown }).assertionResults;
+    f.write();
+    const result = f.run();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Missing per-test results');
   });
 
   it.each(['failure', 'cancelled', 'skipped', ''])('rejects job result %j', (result) => {
@@ -117,7 +253,7 @@ describe('required core CI gate', () => {
     writeFileSync(
       join(f.root, 'vitest.config.mjs'),
       `import Sequencer from ${JSON.stringify(new URL('../ci-unit-sequencer.ts', import.meta.url).href)};
-export default {test:{include:['**/*.test.js','**/*.test.ts'],sequence:{sequencer:Sequencer}}};`,
+export default {test:{include:['**/*.test.js','**/*.test.ts'],sequence:{sequencer:Sequencer},setupFiles:[${JSON.stringify(fileURLToPath(new URL('../../tests/support/test-timeout-meta.ts', import.meta.url)))}]}};`,
     );
     for (let file = 1; file <= 4; file++)
       writeFileSync(

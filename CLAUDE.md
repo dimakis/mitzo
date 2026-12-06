@@ -350,6 +350,61 @@ applies to every coding agent, delegated subagent, automated fixer and reviewer.
   increasing timeouts; never hide regressions by weakening assertions, required
   coverage or operation deadlines. Pure prose/reversible low-impact changes need
   no new tests unless they change a behavioral contract requiring verification.
+- Every unit test is held to the **Unit test duration budget** below; CI
+  enforces it.
+
+### Unit test duration budget
+
+A passed test in the Linux unit shards may use at most **40% of its own
+timeout**: 2000 ms at Vitest’s 5 s default, 12 s for a test that declares 30 s.
+`unit-validation` enforces this from the shard JSON reports
+(`scripts/ci-unit-duration-budget.mjs`). `tests/support/test-timeout-meta.ts`
+records each test’s resolved timeout.
+
+- **Scope:** a pull request is held to the budget for every test in the test
+  files it adds or modifies (the diff of its merge commit against the base). Touch
+  a file and you own its budget: fix or exempt its over-budget tests. Over-budget
+  tests in untouched files are existing debt. They are listed in the job summary
+  but do not fail unrelated PRs, so runner load on heavy journeys cannot block
+  other work. Main pushes report only; each change was gated as its PR.
+- A test over budget fails unless `scripts/ci-unit-duration-exemptions.json`
+  names that exact test with a written reason. The gate also fails exemptions
+  that no longer match a test. The job summary lists the slowest 30 tests, the
+  existing debt and a watch list of tests above 20% of their timeout.
+
+- **Never simulate elapsed time with real work.** Loops of reconciles, polls or
+  retries standing in for minutes of wall-clock time belong in a fake clock
+  (`vi.useFakeTimers()` / injected `now()`) or in direct assertions on each state
+  step. Prove a bound per step; do not replay N iterations to watch it hold.
+  Real `setTimeout` waits are the same defect.
+- **Fix before exempting.** Shrink N, reuse fixtures, or move the variant to a
+  cheaper layer. Exemptions are for tests whose cost is the behavior: real
+  subprocesses, real Vitest/Playwright/git runs, durable restart or real
+  deadline proofs. Each entry needs a reason key from the file’s `reasons` map.
+  Reviewers treat a new exemption as a cost-growth claim requiring evidence.
+- **A declared timeout is a cost claim.** Raising a timeout raises that test’s
+  budget, so it needs the same justification as an exemption: the distinct
+  coverage, and the observed CI duration. Never raise a timeout, or the budget,
+  just to pass the gate; diagnose the cost.
+- **Stale exemptions** (renamed, moved or deleted tests) also fail the gate:
+  update or remove the entry in the same PR that changes the test.
+- **Recovery from a load-only overrun** (a test in your change that is normally
+  far below its budget): the failing check annotation and job summary name each
+  test, its duration and its share of the timeout. Re-run the whole workflow ("Re-run all jobs").
+  Re-running only `unit-validation` re-reads the same shard reports and fails
+  again. A test that overruns twice is a cost regression: fix it or exempt it.
+- **Why 40% of the timeout, wall-clock:** a test can only trip it when it is
+  already within 2.5x of timing out, which loaded runners routinely reach. That
+  is the latent flake the budget exists to catch: #1531 (~1.9 s locally, default
+  timeout) timed out on loaded runners. Scaling by each test’s own timeout keeps
+  declared integration journeys out of the way. CPU-normalised timing was
+  rejected because it adds its own noise. A test at the 20% watch line has 2x
+  headroom before the budget and 5x before its timeout; watch-list growth is the
+  early signal to fix it.
+- Check locally:
+  `npx vitest run <files> --reporter=json --outputFile=r.json` and compare each
+  `assertionResults[].duration` with `meta.timeoutMs`. Linux CI is typically
+  slower than a laptop.
 
 ### Running Tests
 
