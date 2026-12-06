@@ -226,10 +226,18 @@ export async function createParityServer(options: { modelUrl: string }) {
      * Where Claude Code saved this session's conversation, under the server's
      * own temporary home (`.claude/projects/<cwd>/<session id>.jsonl`), or
      * null while it has not written it yet. Claude Code resumes a session from
-     * this file after a restart.
+     * this file after a restart. A file vanishing mid-walk (Claude Code creates
+     * and removes files under .claude) only means "not yet"; any other error
+     * is thrown so it is reported as itself, not as a save timeout.
      */
     async agentHistoryPath(sessionId: string): Promise<string | null> {
-      const entries = await readdir(dirs.home, { recursive: true }).catch(() => [] as string[]);
+      let entries: string[];
+      try {
+        entries = await readdir(dirs.home, { recursive: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+      }
       const found = entries.find((entry) => basename(entry) === `${sessionId}.jsonl`);
       return found ? join(dirs.home, found) : null;
     },

@@ -178,19 +178,37 @@ describe.skipIf(!parityAvailable)('server restart', () => {
       await device.idle();
       const saved = await untilAgentSaved(sessionId, t);
       await rm(saved);
-      const mark = await crashAndRecover(device, sessionId, 'missing conversation');
+      await crashAndRecover(device, sessionId, 'missing conversation');
+      // Wait for the end of the follow-up turn itself: a session_end after the
+      // follow-up's own user_message, so a session_end replayed during
+      // recovery cannot end the wait early.
+      const sent = device.wire.length;
       const next = tag();
       device.send(textTurn(next));
-      await device.wireFrame(
-        'session_end',
-        (m) => m.sessionId === sessionId && device.wire.indexOf(m) >= mark,
+      await device.until(
+        () => {
+          const after = device.wire.slice(sent);
+          const prompt = after.findIndex(
+            (m) =>
+              m.type === 'user_message' &&
+              m.sessionId === sessionId &&
+              String(m.text).includes(`PARITY_ID ${next}`),
+          );
+          return (
+            prompt >= 0 &&
+            after
+              .slice(prompt + 1)
+              .find((m) => m.type === 'session_end' && m.sessionId === sessionId)
+          );
+        },
+        'end of the follow-up turn',
         45_000,
       );
       await device.idle();
       return () => {
         const answered = device.transcript().some((m) => m.text.includes(`Parity answer ${next}.`));
         const errorShown =
-          device.wire.slice(mark).some((m) => m.type === 'error' && m.sessionId === sessionId) ||
+          device.wire.slice(sent).some((m) => m.type === 'error' && m.sessionId === sessionId) ||
           Boolean(device.state().sendError);
         expect(answered || errorShown).toBe(true);
       };
