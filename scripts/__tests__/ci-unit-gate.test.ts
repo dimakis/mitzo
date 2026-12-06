@@ -207,7 +207,7 @@ it('runs four complete unit shards after compile preflight and alongside remaini
   expect(report.run).not.toContain('--no-annotations');
   expect(steps[test + 2].uses).toMatch(/^actions\/upload-artifact@/);
   expect(steps[test + 2].with?.name).toBe(
-    'ci-failure-report-unit-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}',
+    'ci-failure-report-linux-unit-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}',
   );
   expect(jobs['unit-validation'].needs).toEqual(['core', 'unit']);
   expect(jobs['unit-validation'].if).toBe('always()');

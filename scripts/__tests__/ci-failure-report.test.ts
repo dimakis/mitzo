@@ -434,31 +434,57 @@ it('publishes every failure report: each uploading job is a need of the isolated
   const { jobs } = load(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
     jobs: Record<string, Job>;
   };
-  const uploaders = Object.entries(jobs)
-    .filter(([, job]) =>
-      job.steps.some(
+  const uploads = Object.entries(jobs).flatMap(([job, definition]) =>
+    definition.steps
+      .filter(
         (step) =>
           step.uses?.startsWith('actions/upload-artifact@') &&
           String(step.with?.name).startsWith('ci-failure-report-'),
-      ),
-    )
-    .map(([name]) => name)
-    .sort();
-  expect(uploaders).toEqual(['browser', 'offline', 'ordinary-journey', 'parity', 'unit']);
-  const publisher = jobs['failure-reports'];
-  expect([...publisher.needs!].sort()).toEqual(uploaders);
-  // Superseded runs are released like every other non-required job.
-  expect(publisher.if).toBe("${{ !cancelled() && contains(needs.*.result, 'failure') }}");
-  expect(publisher.permissions).toEqual({ contents: 'read', actions: 'read', checks: 'write' });
-  expect(publisher.steps.every((step) => step['continue-on-error'] === true)).toBe(true);
-  expect(publisher.steps.map((step) => step.run).filter(Boolean)).toEqual([
-    'node scripts/ci-failure-report.mjs publish failure-reports',
+      )
+      .map((step) => ({ job, name: String(step.with!.name) })),
+  );
+  expect(uploads.map((upload) => upload.job).sort()).toEqual([
+    'browser',
+    'offline',
+    'ordinary-journey',
+    'parity',
+    'unit',
   ]);
-  // Only the publisher holds checks: write.
+  // Linux reports must not wait for the macOS queue; each publisher downloads
+  // exactly the reports of the jobs it waits for.
+  const publishers = { 'failure-reports': 'linux', 'failure-reports-macos': 'macos' };
+  for (const [name, platform] of Object.entries(publishers)) {
+    const publisher = jobs[name];
+    const prefix = `ci-failure-report-${platform}-`;
+    const covered = uploads.filter((upload) => upload.name.startsWith(prefix));
+    expect(covered.length).toBeGreaterThan(0);
+    expect([...publisher.needs!].sort()).toEqual(covered.map((upload) => upload.job).sort());
+    const download = publisher.steps.find((step) =>
+      step.uses?.startsWith('actions/download-artifact@'),
+    );
+    expect(download?.with?.pattern).toBe(
+      `${prefix}*-\${{ github.run_id }}-\${{ github.run_attempt }}`,
+    );
+    // Superseded runs are released like every other non-required job.
+    expect(publisher.if).toBe("${{ !cancelled() && contains(needs.*.result, 'failure') }}");
+    expect(publisher.permissions).toEqual({ contents: 'read', actions: 'read', checks: 'write' });
+    expect(publisher.steps.every((step) => step['continue-on-error'] === true)).toBe(true);
+    expect(publisher.steps.map((step) => step.run).filter(Boolean)).toEqual([
+      'node scripts/ci-failure-report.mjs publish failure-reports',
+    ]);
+    expect(jobs.ci.needs).not.toContain(name);
+  }
+  // Every report belongs to exactly one publisher.
+  for (const upload of uploads)
+    expect(
+      Object.values(publishers).filter((platform) =>
+        upload.name.startsWith(`ci-failure-report-${platform}-`),
+      ),
+    ).toHaveLength(1);
+  // Only the publishers hold checks: write.
   for (const [name, job] of Object.entries(jobs))
-    if (name !== 'failure-reports')
+    if (!(name in publishers))
       expect(JSON.stringify(job.permissions ?? {})).not.toContain('checks');
-  expect(jobs.ci.needs).not.toContain('failure-reports');
 });
 
 it('never fails the job: a broken invocation becomes one warning with exit 0', () => {

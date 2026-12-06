@@ -253,7 +253,7 @@ jobs:
         if: ${{ failure() && steps.browser-tests.outcome == 'failure' }}
         uses: actions/upload-artifact@v7
         with:
-          name: ci-failure-report-browser-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ci-failure-report-linux-browser-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-failure-records/report/
           if-no-files-found: ignore
           retention-days: 7
@@ -371,7 +371,7 @@ jobs:
         if: ${{ failure() && steps.offline-tests.outcome == 'failure' }}
         uses: actions/upload-artifact@v7
         with:
-          name: ci-failure-report-offline-${{ matrix.project }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ci-failure-report-linux-offline-${{ matrix.project }}-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-failure-records/report/
           if-no-files-found: ignore
           retention-days: 7
@@ -851,7 +851,7 @@ jobs:
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7
         with:
-          name: ci-failure-report-native-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ci-failure-report-macos-native-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-failure-records/report/
           if-no-files-found: ignore
           retention-days: 7
@@ -1220,7 +1220,7 @@ jobs:
         if: ${{ failure() && steps.test.outcome == 'failure' }}
         uses: actions/upload-artifact@v7
         with:
-          name: ci-failure-report-unit-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ci-failure-report-linux-unit-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-failure-records/report/
           if-no-files-found: ignore
           retention-days: 7
@@ -1308,7 +1308,7 @@ jobs:
         if: ${{ failure() && steps.parity-tests.outcome == 'failure' }}
         uses: actions/upload-artifact@v7
         with:
-          name: ci-failure-report-parity-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ci-failure-report-linux-parity-${{ github.run_id }}-${{ github.run_attempt }}
           path: ci-failure-records/report/
           if-no-files-found: ignore
           retention-days: 7
@@ -1322,12 +1322,13 @@ jobs:
           retention-days: 7
 
   # Copies each failed test job's report into that job's own check-run output, so
-  # `gh api repos/OWNER/REPO/check-runs/ID` returns it without log access. Only this
-  # job holds `checks: write`, and it runs no test code or dependencies. It reports
-  # only: every step continues on error and it is not a required owner.
+  # `gh api repos/OWNER/REPO/check-runs/ID` returns it without log access. Only the
+  # two publishers hold `checks: write`; they run no test code or dependencies. They
+  # report only: every step continues on error and neither is a required owner.
+  # Linux reports do not wait for the macOS queue, which can take hours.
   failure-reports:
     name: Publish failing tests to check runs
-    needs: [unit, parity, browser, offline, ordinary-journey]
+    needs: [unit, parity, browser, offline]
     if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1346,7 +1347,36 @@ jobs:
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
-          pattern: ci-failure-report-*-${{ github.run_id }}-${{ github.run_attempt }}
+          pattern: ci-failure-report-linux-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: failure-reports
+      - name: Copy each report into its job's check-run output
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-failure-report.mjs publish failure-reports
+
+  failure-reports-macos:
+    name: Publish failing macOS tests to check runs
+    needs: [ordinary-journey]
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7
+        continue-on-error: true
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci-failure-report.mjs
+          sparse-checkout-cone-mode: false
+      - name: Collect failure reports from this run attempt
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ci-failure-report-macos-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: failure-reports
       - name: Copy each report into its job's check-run output
         continue-on-error: true
