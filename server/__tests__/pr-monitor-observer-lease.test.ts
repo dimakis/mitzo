@@ -285,20 +285,22 @@ it('fences late authenticated HTTP through the runtime and retains every charged
           ? { id: 123 }
           : endpoint.includes('/reviews') || endpoint.includes('/comments')
             ? []
-            : endpoint.includes('/actions')
-              ? { total_count: 0, workflow_runs: [] }
-              : {
-                  node_id: f.s.github.prNodeId,
-                  number: 1,
-                  title: 'PR',
-                  state: 'open',
-                  merged: false,
-                  head: { sha: headSha },
-                  base: {
-                    sha: 'b'.repeat(40),
-                    repo: { node_id: 'repo', name: 'repo', owner: { login: 'owner' } },
+            : endpoint.includes('/check-runs')
+              ? { total_count: 0, check_runs: [] }
+              : endpoint.includes('/statuses?')
+                ? []
+                : {
+                    node_id: f.s.github.prNodeId,
+                    number: 1,
+                    title: 'PR',
+                    state: 'open',
+                    merged: false,
+                    head: { sha: headSha },
+                    base: {
+                      sha: 'b'.repeat(40),
+                      repo: { node_id: 'repo', name: 'repo', owner: { login: 'owner' } },
+                    },
                   },
-                },
     }),
   );
   const make = (store: EventStore) => {
@@ -340,9 +342,9 @@ it('fences late authenticated HTTP through the runtime and retains every charged
   const successor = f.view();
   expect(successor.snapshot?.headSha).toBe(headSha);
   const calls = transport.mock.calls.length;
-  // Two complete collections (8 requests each: principal attestation only on the
-  // opening and closing PR reads) plus the one held late request.
-  expect(calls).toBe(17);
+  // Two complete collections (9 requests each: principal attestation only on the
+  // opening and closing PR reads, plus the commit status) and the one held late request.
+  expect(calls).toBe(19);
   finish({ status: 500, headers: {}, data: {} });
   await old;
   expect(transport).toHaveBeenCalledTimes(calls);

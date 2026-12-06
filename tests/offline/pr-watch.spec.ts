@@ -36,6 +36,16 @@ async function serve(page: Page, theme: string) {
   const files = (await bundle).outputFiles!;
   const now = Date.now();
   const ready = prProjectionFixture({ now, pr: 1432 });
+  // The evidence a real gate-ready dimakis/mitzo head publishes (recorded #1529:
+  // 34 check runs, Centaur merge verdict and final LGTM, no threads).
+  Object.assign(ready.snapshot!, {
+    verdict: 'merge',
+    centaurIssues: 0,
+    mergeable: true,
+    checks: { total: 34, passed: 34, failed: 0, pending: 0 },
+    gate: 'success',
+    threads: 0,
+  });
   const failing = prProjectionFixture({
     now,
     pr: 1447,
@@ -221,8 +231,11 @@ for (const theme of ['dark', 'light'])
     const card = page.getByRole('region', { name: /dimakis\/mitzo#1432/ });
     await expect(card.locator('code')).toHaveText(PR_FIXTURE_HEAD.slice(0, 7));
     await expect(card).toContainText('Current · last successful refresh 1 min ago');
-    await expect(card).toContainText('All checks passed');
-    await expect(card).toContainText('No open review findings');
+    await expect(card).toContainText('All 34 checks passed');
+    await expect(card).toContainText('Centaur: LGTM, no issues found');
+    await expect(card).toContainText('Centaur final LGTM: success');
+    await expect(card).toContainText('No review threads opened on this head (resolution not read)');
+    await expect(card).toContainText('Gate-ready for this head');
     const watch = card.getByRole('switch', { name: 'Watch' });
     const autoFix = card.getByRole('switch', { name: 'Auto-fix flakes' });
     const merge = card.getByRole('switch', { name: 'Merge when ready' });

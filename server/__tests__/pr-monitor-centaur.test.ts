@@ -44,6 +44,7 @@ it('accepts merge with non-blocking follow-ups and human_decision as current rep
     verdict: 'merge',
     state: 'changes_requested',
     findings: [{ id: 'centaur-follow-ups', blocking: true, resolved: false }],
+    issues: 4,
   });
   expect(result?.findings[0].revision).toMatch(/^[a-f0-9]{64}$/);
   expect(parsePrMonitorCentaur(humanDecision)).toMatchObject({
@@ -53,6 +54,11 @@ it('accepts merge with non-blocking follow-ups and human_decision as current rep
     findings: [{ id: 'centaur-human-decision', blocking: true, resolved: false }],
   });
   expect(parsePrMonitorCentaur(clean)?.verdict).toBe('merge');
+  expect(parsePrMonitorCentaur(humanDecision)?.issues).toBe(5);
+  expect(
+    parsePrMonitorCentaur(followUps.replace('Found **4** issue(s).', 'LGTM — no issues found.'))
+      ?.issues,
+  ).toBe(0);
   expect(parsePrMonitorCentaur(blocked)?.verdict).toBe('fix');
 });
 it.each([

@@ -177,12 +177,28 @@ export const PrMonitorSnapshotSchema = z.strictObject({
   verdict: z.enum(['merge', 'fix', 'human_decision']).nullable().optional(),
   /** False when GitHub reports a merge conflict with the base; null while unknown. */
   mergeable: z.boolean().nullable().optional(),
-  /** CI as the merge gate reads it: every current job passed, skipped or
-   * neutral (green); any failed or cancelled (red); running (pending); none. */
-  ciGate: z.enum(['none', 'pending', 'green', 'red']).optional(),
-  /** Top-level review threads opened on this head by anyone, excluding the
-   * inline comments of a Centaur review. REST exposes no thread resolution. */
+  /** Latest check run per name plus commit statuses (gate excluded). */
+  checks: z
+    .strictObject({
+      total: z.number().int().nonnegative(),
+      passed: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      pending: z.number().int().nonnegative(),
+    })
+    .optional(),
+  /** The commit-specific "Centaur final LGTM" status; null when not reported. Only the
+   * dedicated status App counts; "unverified" when that App login is not configured. */
+  gate: z.enum(['success', 'pending', 'failure', 'error', 'unverified']).nullable().optional(),
+  /** Top-level review threads opened on this head. REST exposes no resolution. */
   threads: z.number().int().nonnegative().optional(),
+  /** Issues listed by the current Centaur report, non-blocking follow-ups
+   * included. 0 means "LGTM — no issues found"; null when the report states no
+   * count. The merge rule requires 0, so a merge verdict with follow-ups is not clean. */
+  centaurIssues: z.number().int().nonnegative().nullable().optional(),
+  /** CI as the merge gate reads it: every current job passed, skipped or
+   * neutral (green); any failed or cancelled (red); running (pending); none.
+   * Read by the seat merge-queue feed; `ci` and `checks` carry the detail. */
+  ciGate: z.enum(['none', 'pending', 'green', 'red']).optional(),
   /** When the pull request was opened. */
   openedAt: timestamp.optional(),
 });
@@ -213,7 +229,13 @@ export type PrMonitorDiagnostic = {
     | 'quota_delayed';
   stage: 'read' | 'publish' | 'reconcile';
   nextRefreshAt: number | null;
+  /** Stable machine cause for incomplete/read failures, e.g. "ci_check_head_mismatch". */
+  cause?: string;
+  /** The response field the cause refers to, e.g. "check_runs[3].head_sha". */
+  field?: string;
 };
+export const PR_MONITOR_CAUSE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+export const PR_MONITOR_FIELD_PATTERN = /^[A-Za-z0-9_.[\]]{1,120}$/;
 /** Observation outbox only. Delivery owns command allocation and native receipts. */
 export type PrMonitorObservation = {
   compactedEvents: number;

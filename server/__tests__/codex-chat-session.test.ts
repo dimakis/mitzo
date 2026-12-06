@@ -4230,6 +4230,7 @@ it('qualifies owned native, MCP, profile and publishing tools and rejects other 
         'SchedulePrompt',
         'SessionTimers',
         'SendSessionMessage',
+        'PrStatus',
         'StartSession',
         'TelosCreateSession',
         'ReadToolOutput',

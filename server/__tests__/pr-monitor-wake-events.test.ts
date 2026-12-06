@@ -120,7 +120,7 @@ function fixture(options: { published?: (view: PrMonitorObservation) => void } =
             items: r.resource === 'ci' ? github.ci : github.reviews,
             hasNext: false,
             ...(r.resource === 'reviews' && github.headThreads !== undefined
-              ? { headThreads: github.headThreads }
+              ? { threads: github.headThreads }
               : {}),
           },
   }));
@@ -299,56 +299,64 @@ it('chooses the refresh interval from CI, verdict and mergeability', () => {
   );
 });
 
-it('reads no job page for runs that completed without failure', async () => {
+it('reads CI as one check-runs page plus commit statuses, with the Centaur gate kept apart', async () => {
   const endpoints: string[] = [];
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
     observeQuota: () => undefined,
+    centaurStatusLogin: () => 'Centaur-Status[bot]',
     transport: async (endpoint) => {
       endpoints.push(endpoint);
       return {
         status: 200,
         headers: {},
-        data: endpoint.includes('/jobs')
-          ? {
-              total_count: 1,
-              jobs: [
-                {
-                  id: 90,
-                  name: 'test',
-                  status: 'completed',
-                  conclusion: 'failure',
-                  head_sha: head,
-                  run_id: 3,
-                  run_attempt: 1,
-                  completed_at: '2026-12-03T10:00:00Z',
-                },
-              ],
-            }
+        data: endpoint.includes('/statuses?')
+          ? [
+              {
+                id: 5,
+                context: 'Centaur final LGTM',
+                state: 'pending',
+                updated_at: '2026-12-03T10:00:00Z',
+                creator: { login: 'centaur-status[bot]' },
+              },
+              {
+                id: 6,
+                context: 'deploy/preview',
+                state: 'error',
+                updated_at: '2026-12-03T10:01:00Z',
+              },
+            ]
           : {
               total_count: 3,
-              workflow_runs: [1, 2, 3].map((n) => ({
-                id: n,
-                workflow_id: n,
-                run_number: 1,
-                run_attempt: 1,
+              check_runs: [1, 2, 3].map((n) => ({
+                id: 90 + n,
+                name: `job ${n}`,
                 head_sha: head,
                 status: 'completed',
                 conclusion: ['success', 'skipped', 'failure'][n - 1],
+                started_at: '2026-12-03T09:00:00Z',
+                completed_at: '2026-12-03T10:00:00Z',
+                html_url: `https://github.com/owner/repo/actions/runs/3/job/${90 + n}`,
+                app: { id: 15368 },
+                check_suite: { id: 3 },
               })),
             },
       };
     },
   });
   const result = await reader(repoRequest('ci'));
-  // One runs page plus a job page for the failed run only.
-  expect(endpoints).toHaveLength(2);
-  expect(endpoints[1]).toContain('runs/3/attempts/1/jobs');
+  expect(endpoints).toEqual([
+    `/repos/owner/repo/commits/${head}/check-runs?filter=latest&per_page=100&page=1`,
+    `/repos/owner/repo/commits/${head}/statuses?per_page=100&page=1`,
+  ]);
   expect(result.data).toMatchObject({
+    gate: 'pending',
+    hasNext: false,
     items: [
-      { id: 'run:1', slot: 'workflow:1', status: 'passed' },
-      { id: 'run:2', status: 'skipped' },
-      { id: '90', status: 'failed', completedAt: '2026-12-03T10:00:00Z' },
+      { id: '91', slot: 'check:15368:3:job 1', status: 'passed' },
+      { id: '92', status: 'skipped' },
+      { id: '93', status: 'failed', completedAt: '2026-12-03T10:00:00Z' },
+      { id: 'status:6', slot: 'status:deploy/preview', status: 'failed' },
     ],
   });
 });
@@ -424,6 +432,7 @@ it('reports merge conflicts and only new top-level review threads on the current
         revision: '2026-12-03T09:00:00Z',
         state: 'approved',
         verdict: 'merge',
+        issues: 0,
         findings: [],
       },
       {
@@ -436,10 +445,10 @@ it('reports merge conflicts and only new top-level review threads on the current
         findings: [],
       },
     ],
-    // The Merge queue counts every reviewer's top-level thread on this head
-    // (501 and the drive-by 504), but only eligible reviewers wake the chat.
-    headThreads: 2,
     hasNext: false,
+    // Every top-level thread on this head counts, whoever opened it,
+    // including the Centaur review's inline thread 505; only eligible reviewers wake the chat.
+    threads: 3,
   });
 });
 
@@ -476,12 +485,12 @@ it('publishes gate-style CI, head threads and the PR open time, and forwards eac
   const f = fixture({ published: (view) => published.push(view) });
   f.github.createdAt = 500;
   f.github.headThreads = 1;
-  // A skipped job passes the merge gate but not PR Watch's all-passed CI.
+  // A skipped job passes both the merge gate and PR Watch's CI, as on GitHub.
   f.github.ci = [job('passed'), job('skipped', { id: 'job-2', slot: 'workflow:1/job:lint' })];
   f.github.reviews = [centaur('merge')];
   await f.observe();
   expect(f.view().snapshot).toMatchObject({
-    ci: 'partial',
+    ci: 'passed',
     ciGate: 'green',
     threads: 1,
     openedAt: 500,

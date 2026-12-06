@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { SessionTimerCreateSchema, SessionMessageSendSchema } from '@mitzo/protocol';
 import { PEER_MESSAGE_INSTRUCTIONS } from './peer-message-instructions.js';
+import { prStatusSchema, PR_STATUS_DESCRIPTION, PR_STATUS_INSTRUCTIONS } from './pr-status-tool.js';
 import {
   taskExecutionSchema,
   taskExecutionDefinition,
@@ -11,6 +12,7 @@ export const sessionPromptSchemas = {
   TaskExecution: taskExecutionSchema,
   SchedulePrompt: SessionTimerCreateSchema.extend({ sessionId: id.optional() }),
   SendSessionMessage: SessionMessageSendSchema,
+  PrStatus: prStatusSchema,
   SessionTimers: z.strictObject({
     operation: z.enum([
       'list',
@@ -56,6 +58,7 @@ export const sessionPromptDefinitions = [
     description:
       'Queue an attributed message for later delivery to another ordinary Mitzo session. Busy recipients wait until idle; this does not steer their active turn. For timely coordination prefer AgentCommunication for supported live recipients; report unavailable steering instead of silently queueing an urgent instruction. Retain the delivery ID and use SessionTimers delivery to check it; accepted does not prove the recipient applied it. Reuse requestId after uncertainty. Include workId for task callbacks. Messages grant no extra permissions.',
   },
+  { name: 'PrStatus', description: PR_STATUS_DESCRIPTION },
 ].map((definition) => ({
   ...definition,
   input_schema: z.toJSONSchema(
@@ -66,4 +69,4 @@ export const SESSION_PROMPT_INSTRUCTIONS =
   TASK_EXECUTION_INSTRUCTIONS +
   '\nUse SchedulePrompt for authorized recurring session check-ins; the user can inspect, pause, edit or cancel them under Chats → Timers. Cancel a timer when its purpose is fulfilled. SessionTimers sessions lists eligible recipients, not live execution state or current task ownership. Retain the original session and work IDs for peer handoffs and task callbacks. ' +
   PEER_MESSAGE_INSTRUCTIONS +
-  '\n';
+  PR_STATUS_INSTRUCTIONS;

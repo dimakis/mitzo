@@ -294,8 +294,22 @@ export function PrWatchCard({
           <dd data-state={status.review.state}>{status.review.label}</dd>
         </div>
         <div>
+          <dt>Gate</dt>
+          <dd data-state={status.gate.state}>{status.gate.label}</dd>
+        </div>
+        <div>
+          <dt>Threads</dt>
+          <dd data-state={status.threads.count ? 'open' : 'none'}>{status.threads.label}</dd>
+        </div>
+        <div>
           <dt>Merge</dt>
           <dd data-state={status.merge.state}>{status.merge.label}</dd>
+        </div>
+        <div>
+          <dt>Gate-ready</dt>
+          <dd data-state={status.gateReady.ready ? 'ready' : 'waiting'}>
+            {status.gateReady.label}
+          </dd>
         </div>
         <div>
           <dt>Chat wakes</dt>

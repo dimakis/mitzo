@@ -85,20 +85,22 @@ async function fixture(
           ? { id: 42, login: 'owner' }
           : endpoint.includes('/reviews') || endpoint.includes('/comments')
             ? []
-            : endpoint.includes('/actions')
-              ? { total_count: 0, workflow_runs: [] }
-              : {
-                  node_id: 'pr-node',
-                  number: 7,
-                  title: 'PR',
-                  state: 'open',
-                  merged: false,
-                  head: { sha: currentHead },
-                  base: {
-                    sha: base,
-                    repo: { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } },
+            : endpoint.includes('/check-runs')
+              ? { total_count: 0, check_runs: [] }
+              : endpoint.includes('/statuses?')
+                ? []
+                : {
+                    node_id: 'pr-node',
+                    number: 7,
+                    title: 'PR',
+                    state: 'open',
+                    merged: false,
+                    head: { sha: currentHead },
+                    base: {
+                      sha: base,
+                      repo: { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } },
+                    },
                   },
-                },
     };
   });
   let executionAvailable = true;
@@ -198,8 +200,9 @@ it('reconciles a missed push after a cold SQLite/auth restart and keeps standing
   expect(recovered.refreshState).toBe('current');
   expect(recovered.subscription.head).toMatchObject({ sha: 'c'.repeat(40), generation: 2 });
   expect(recovered.counters).toMatchObject({ observations: 2, modelTurns: 0 });
-  // Principal attestation only on the opening and closing PR reads.
-  expect(f.read).toHaveBeenCalledTimes(8);
+  // Principal attestation only on the opening and closing PR reads; one commit
+  // status read carries the Centaur gate.
+  expect(f.read).toHaveBeenCalledTimes(9);
   // Reading PR status needs no approval (v008): a standing Watch keeps
   // observing after its owner logs out. Wakes are the delivery owner's concern.
   f.store.revokeAuthSession(f.login);
