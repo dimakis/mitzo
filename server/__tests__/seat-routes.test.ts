@@ -487,3 +487,60 @@ it('reports rotation unavailable until the prompt queue starts', async () => {
   const list = await request(app).get('/api/seats').expect(200);
   for (const summary of list.body.seats) expect(summary.rotation).toBeNull();
 });
+
+it('serves ledger storage in Seat info and promotes a decision to the charter for the operator', async () => {
+  seats.createSeat({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' });
+  seats.startTerm({
+    seatId: 'cos',
+    chatId: 'term-1',
+    reason: 'first',
+    expectedTerm: 0,
+    requestId: crypto.randomUUID(),
+  });
+  seats.append({
+    seatId: 'cos',
+    ledger: 'decisions',
+    chatId: 'term-1',
+    expectedRevision: 0,
+    requestId: crypto.randomUUID(),
+    source: 's',
+    entries: [
+      {
+        key: 'd-rule',
+        data: {
+          decision: 'Deploys are run by Dimitri',
+          by: 'Dimitri',
+          at: '2026-12-01T10:00:00Z',
+          source: { chatId: 'c' },
+        },
+      },
+    ],
+  });
+  const detail = await request(app).get('/api/seats/cos').expect(200);
+  expect(detail.body.storage).toMatchObject({
+    seat: 'cos',
+    ledgers: expect.arrayContaining([
+      expect.objectContaining({ ledger: 'decisions', openRows: 1, cap: 25, retainedWrites: 1 }),
+    ]),
+    lastCompaction: null,
+  });
+  const requestId = crypto.randomUUID();
+  const promoted = await request(app)
+    .post('/api/seats/cos/decisions/promote')
+    .send({ key: 'd-rule', requestId })
+    .expect(200);
+  expect(promoted.body.receipt).toMatchObject({ status: 'appended', updatedBy: 'operator' });
+  expect(promoted.body.seat.charter).toContain('- Deploys are run by Dimitri');
+  expect(seats.ledger('cos', 'decisions').entries).toEqual([]);
+  const missing = await request(app)
+    .post('/api/seats/cos/decisions/promote')
+    .send({ key: 'd-none', requestId: crypto.randomUUID() })
+    .expect(404);
+  expect(missing.body).toMatchObject({ code: 'decision_not_found' });
+  await request(app).post('/api/seats/cos/decisions/promote').send({ key: 'x' }).expect(400);
+  authorized = false;
+  await request(app)
+    .post('/api/seats/cos/decisions/promote')
+    .send({ key: 'd-rule', requestId })
+    .expect(403);
+});

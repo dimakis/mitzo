@@ -482,6 +482,8 @@ export interface ServiceHealthStatus {
 export interface ServiceHealthPayload {
   services: ServiceHealthStatus[];
   checkedAt: number;
+  /** Seat ledger storage per seat (REST only): open rows, retained writes, compaction. */
+  seatLedgers?: Array<import('./seat.js').SeatLedgerStorage>;
 }
 
 // --- Event store types ---

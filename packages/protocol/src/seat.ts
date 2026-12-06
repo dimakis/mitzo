@@ -194,6 +194,10 @@ export const MergeQueueEntryData = z.strictObject({
   ownerChatId: text(200).optional(),
   /** When the PR was opened on GitHub (epoch ms). */
   openedAt: z.number().int().nonnegative().optional(),
+  /** The merge commit GitHub reported; the row closes at the deploy that contains it. */
+  mergedSha: sha.optional(),
+  /** When PR Watch first saw the PR merged (epoch ms). */
+  mergedAt: z.number().int().nonnegative().optional(),
 });
 /** Workers roster. A worker's own report must use its own chat id. */
 export const WorkerEntryData = z.strictObject({
@@ -476,6 +480,8 @@ export interface SeatDetail extends SeatSummary {
   readableLabels: SeatLabel[];
   /** Rows that make the seat's history. Any history: delete is refused and the class is fixed. */
   history?: SeatHistoryCounts;
+  /** Ledger storage: open rows against caps, retained writes, last compaction. */
+  storage?: SeatLedgerStorage;
 }
 export interface SeatHistoryCounts {
   terms: number;
@@ -483,6 +489,73 @@ export interface SeatHistoryCounts {
   chats: number;
   predecessors: number;
   bindingRequests: number;
+}
+
+/**
+ * Ledger retention (Dimitri, 6 Dec 2026: "We don't want the ledger to grow
+ * indefinitely"). Rows close by lifecycle rule, open rows are capped, and the
+ * append-only write log is compacted into checkpoints once a Telos archive of
+ * the compacted writes is confirmed.
+ */
+export const SEAT_LEDGER_ROW_CAPS: Readonly<Record<StoredSeatLedgerName, number>> = {
+  merge_queue: 40,
+  workers: 30,
+  decisions: 25,
+  incidents: 20,
+};
+const DAY_MS = 24 * 60 * 60_000;
+export const SEAT_RETENTION = {
+  /** Full writes are kept for the current and previous term, and at least this long. */
+  writeRetentionMs: 14 * DAY_MS,
+  /** Resolved incidents close this long after they were last written. */
+  resolvedIncidentMs: 7 * DAY_MS,
+  /** Merged rows close at the deploy that ships them; without a deploy signal, after this. */
+  mergedWithoutDeployMs: DAY_MS,
+  /** Merged rows of the deployed repo whose deploy is never confirmed close after this. */
+  mergedUnconfirmedMs: 14 * DAY_MS,
+  /** Hand-written dropped rows close after this (PR Watch closes its own at once). */
+  droppedMs: DAY_MS,
+  /** Decisions older than this are flagged: promote to the charter, or close. */
+  decisionReviewMs: 7 * DAY_MS,
+} as const;
+
+/** The checkpoint that replaced a ledger's compacted writes. */
+export interface SeatLedgerCheckpoint {
+  ledger: StoredSeatLedgerName;
+  /** Writes up to and including this revision were compacted. */
+  throughRevision: number;
+  /** The last term whose writes were compacted (its handover snapshot is in Telos). */
+  throughTerm: number;
+  compactedAt: number;
+  /** Cumulative counts compacted for this ledger. */
+  writes: number;
+  bytes: number;
+  /** The Telos artifact revision holding the compacted writes (JSONL). */
+  archive: { itemId: string; artifactId: string; revision: number; sha256: string };
+}
+export interface SeatLedgerStorageLedger {
+  ledger: StoredSeatLedgerName;
+  revision: number;
+  openRows: number;
+  cap: number;
+  /** Writes still held in full, and their entry bytes. */
+  retainedWrites: number;
+  retainedBytes: number;
+  checkpoint: SeatLedgerCheckpoint | null;
+}
+/** Ledger storage for Seat info and health: rows, retained writes, compaction. */
+export interface SeatLedgerStorage {
+  seat: string;
+  ledgers: SeatLedgerStorageLedger[];
+  /** Decisions older than SEAT_RETENTION.decisionReviewMs: promote or close. */
+  decisionsToReview: string[];
+  lastCompaction: {
+    at: number;
+    status: 'compacted' | 'nothing_due' | 'blocked' | 'failed';
+    /** blocked/failed: a stable code, e.g. no_telos_item, no_snapshot, archive_unconfirmed. */
+    code?: string;
+    writes?: number;
+  } | null;
 }
 
 /**
