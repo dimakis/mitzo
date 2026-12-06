@@ -142,6 +142,7 @@ export function sessionPromptTools(
                   prompt: operation.prompt,
                   intervalMinutes: operation.intervalMinutes,
                   maxRuns: operation.maxRuns,
+                  seatCheckIn: operation.seatCheckIn,
                 }),
                 captured.auth,
               );

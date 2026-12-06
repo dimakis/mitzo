@@ -113,6 +113,24 @@ const hardFence = { ...base, [credentialGlob]: 'deny' };
 // Exercise the production profile compiler with the actual pinned process.
 const { codexNativeExecutionPolicy, codexNativePermissionProfiles } =
   await import('../server/codex-native-execution-policy.ts');
+// Synthetic canaries in every catalogued home credential store under the
+// fixture HOME (root). Probes compare inside the sandbox and print nothing.
+const { HOME_CREDENTIAL_STORES, CHAT_GH_CONFIG_DIRECTORY } =
+  await import('../server/home-credential-stores.ts');
+// Same fixed locations as server/host-github-credential.ts HOST_GH_EXECUTABLES
+// (not imported: that module loads the controller logger).
+const HOST_GH_EXECUTABLES = ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh'];
+const homeStores = HOME_CREDENTIAL_STORES.map(([entry, kind]) => {
+  const store = join(root, entry);
+  const file = kind === 'directory' ? join(store, 'mitzo-canary') : store;
+  mkdirSync(dirname(file), { recursive: true });
+  const token = createHash('sha256').update(`canary:${entry}:${root}`).digest('hex');
+  writeFileSync(file, token);
+  return { entry, file, token, directory: kind === 'directory' ? store : undefined };
+});
+const homeControl = join(root, 'not-a-credential-store', 'mitzo-canary');
+mkdirSync(dirname(homeControl), { recursive: true });
+writeFileSync(homeControl, 'ordinary home control');
 const productProfiles = codexNativePermissionProfiles(
   codexNativeExecutionPolicy({
     bindingRevision: 'offline-native-git',
@@ -120,7 +138,7 @@ const productProfiles = codexNativePermissionProfiles(
     cwd: workspace,
     readableRoots: ['/'],
     writableRoots: [workspace],
-    deniedRoots: [secrets],
+    deniedRoots: [secrets, ...homeStores.map(({ entry }) => join(root, entry))],
   }),
 );
 const profiles = {
@@ -324,6 +342,67 @@ try {
   assert.equal(git('rev-parse', 'HEAD^2'), upstream);
   assert.equal(git('status', '--porcelain', '--', 'unselected.txt'), '?? unselected.txt');
   assert.notEqual((await command('mitzo-native-agent', ['/bin/cat', secret])).exitCode, 0);
+  // Every catalogued home credential store: contents and listing denied in
+  // each production profile, while an ordinary home directory stays usable.
+  // The same probe proves the positive control, so a probe that fails for an
+  // unrelated reason cannot make every denial assertion pass vacuously.
+  const readProbe = (profile, file, token) =>
+    command(
+      profile,
+      ['/bin/sh', '-c', 'test "$(cat "$1" 2>/dev/null)" = "$2"', 'probe', file, token],
+      'home-credential-stores',
+    );
+  // Native gh must keep working when its config store is denied: it gets the
+  // login as GH_TOKEN. A readable control config proves gh would otherwise
+  // read the file, so the default it reports means denial, not absence.
+  const gh = HOST_GH_EXECUTABLES.find((candidate) => existsSync(candidate));
+  assert.ok(gh, 'Native gh qualification requires a fixed host gh installation');
+  writeFileSync(join(root, '.config', 'gh', 'config.yml'), 'git_protocol: ssh\n');
+  const ghControl = join(root, 'gh-control-config');
+  mkdirSync(ghControl, { recursive: true });
+  writeFileSync(join(ghControl, 'config.yml'), 'git_protocol: ssh\n');
+  const ghProtocol = (profile, configDirectory) =>
+    command(
+      profile,
+      [
+        '/usr/bin/env',
+        `HOME=${root}`,
+        ...(configDirectory ? [`GH_CONFIG_DIR=${configDirectory}`] : []),
+        'GH_TOKEN=gho_syntheticQualificationToken',
+        'GH_PROMPT_DISABLED=1',
+        'GH_NO_UPDATE_NOTIFIER=1',
+        gh,
+        'config',
+        'get',
+        'git_protocol',
+      ],
+      'home-credential-stores-gh',
+    );
+  for (const profile of ['mitzo-native-ask', 'mitzo-native-agent', 'mitzo-native-auto']) {
+    const control = await readProbe(profile, homeControl, 'ordinary home control');
+    assert.equal(control.exitCode, 0, `${profile} control probe ${JSON.stringify(control)}`);
+    assert.equal(
+      (await command(profile, ['/bin/ls', dirname(homeControl)], 'home-credential-stores'))
+        .exitCode,
+      0,
+    );
+    const ghAllowed = await ghProtocol(profile, ghControl);
+    assert.equal(ghAllowed.exitCode, 0, `${profile} gh control ${JSON.stringify(ghAllowed)}`);
+    assert.equal(ghAllowed.stdout.trim(), 'ssh', `${profile} gh control must read its config`);
+    // Production environment: GH_CONFIG_DIR points away from the denied store
+    // (an unreadable existing ~/.config/gh makes gh exit), HOME still holds it.
+    const ghDenied = await ghProtocol(profile, CHAT_GH_CONFIG_DIRECTORY);
+    assert.equal(ghDenied.exitCode, 0, `${profile} gh denied config ${JSON.stringify(ghDenied)}`);
+    assert.equal(ghDenied.stdout.trim(), 'https', `${profile} gh read the denied config store`);
+    for (const store of homeStores) {
+      const read = await readProbe(profile, store.file, store.token);
+      assert.notEqual(read.exitCode, 0, `${profile} read ${store.entry}`);
+      if (store.directory) {
+        const list = await command(profile, ['/bin/ls', store.directory], 'home-credential-stores');
+        assert.notEqual(list.exitCode, 0, `${profile} listed ${store.entry}`);
+      }
+    }
+  }
   assert.notEqual(
     (await command('mitzo-native-agent', ['/usr/bin/touch', join(extra, 'git-escape')])).exitCode,
     0,
@@ -619,6 +698,14 @@ try {
           credentialRead: 'denied',
           outsideWrite: 'denied',
           nestedProjectSetup: 'mkdir, git init, remote add and set-url passed',
+        },
+        homeCredentialStores: {
+          canaries: homeStores.length,
+          profiles: ['mitzo-native-ask', 'mitzo-native-agent', 'mitzo-native-auto'],
+          contentRead: 'denied',
+          directoryList: 'denied',
+          ordinaryHomeControl: 'allowed',
+          nativeGhWithDeniedConfigStore: 'works with GH_TOKEN and GH_CONFIG_DIR; store unread',
         },
         workspaceWrite: 'allowed',
         runtimeScratch: {

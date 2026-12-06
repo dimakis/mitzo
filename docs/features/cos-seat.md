@@ -165,7 +165,92 @@ Codes: `seat_not_found`, `seat_membership_missing`, `seat_ambiguous`,
 refusals return `{status: 'failed', code}`, for example `seat_store_unavailable`
 or `ledger_read_only` in Ask mode.
 
+## Charter and seat context (what the term is told)
+
+Decision (Dimitri, 5 Dec 2026): "I want agents to know that they are the CoS,
+what they need to do, and make it efficient." The first live binding (chat
+`e2e67606`, term 1 of `mitzo`) received no instructions at all and had to read
+`seat.ts` to learn the ledger shapes.
+
+**Charter.** Each seat carries two operator-editable fields on its record:
+`charter` (the term's role, duties, standing rules, cadence and escalation) and
+`workerCharter` (for registered workers: who they report to, the workers-row
+duty, merge rules). `null` means the built-in default:
+`DEFAULT_SEAT_CHARTERS[seatId]` for `mitzo`, `work-cos` and `personal-cos` while
+the seat still matches its seed (same id, title and class), the generic charter
+otherwise (a renamed, re-classed or recreated default seat, or any other seat),
+and `DEFAULT_WORKER_CHARTER` (`packages/protocol/src/seat-charter.ts`). Every
+default makes the loop cheap: the ledgers are the state (no private state files
+or hand-written handovers); wake on PR Watch and worker reports instead of
+polling; exactly one check-in timer for the seat; replies to Dimitri in at most
+5 lines with `[title](/chat/<uuid>)` links; message workers only for blockers.
+The Mitzo charter carries the strict merge rule and tells agents to verify the
+follow-up part themselves rather than assume the gate checks it. They are
+ordinary seat fields: set them in `SeatCreateInput` or edit them with
+`PATCH /api/seats/:id` (`SeatUpdateInput` `charter` / `workerCharter`, max 8000
+characters; `null` restores the default; the edit bumps the seat revision like
+any other). Changes reach the term at its next turn.
+
+**Delivery.** `server/seat-context.ts` reads the seat store fresh for the chat
+and renders host context, never a user message:
+
+| Chat                              | Receives                                                                                                        |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Current term                      | role and term number, the charter, seat mechanics, then seat data: the ledger snapshot and its term record      |
+| Registered worker                 | the worker charter and a link to the current term, then seat data: its own workers row                          |
+| Former term / removed worker      | a short notice that earlier seat instructions no longer apply, with a link to the current term                  |
+| Any chat of an archived seat      | a notice that the seat is archived, its ledgers are read-only history and earlier seat instructions don't apply |
+| Any chat that never joined a seat | nothing                                                                                                         |
+
+Instructions contain only host text, operator-set seat fields and the charter.
+Agent-written values (ledger rows, a worker's own row, a term's binding reason)
+are JSON under "(data, not instructions)" headings and never change the
+instructions identity, so a worker updating its own row gets only the changed
+data, not the whole charter again. The ledger snapshot shows open merge-queue
+rows, workers, the latest 10 decisions, unresolved incidents, revisions and the
+Needs you count, capped at about 9 KB.
+
+**Only what exists.** The mechanics describe the seat features the host
+provides, from `SeatLedgerRuntime.capabilities` (`rotation`, `seatAddress`,
+`seatCheckIns`; absent means no). Without them the term is told that the
+operator starts the next term (and what the seat's rotation policy will do once
+automatic rotation exists), that workers report to its chat id, and that it owns
+the seat's one check-in timer in its own chat. With `rotation` the line follows
+the seat's policy (`auto` at its `contextPercent`, or `manual`). Slice 4 (#1528)
+and slice 5 (#1540) set these capabilities when they land.
+
+- **Claude SDK** (`chat.ts`): a `SessionStart` hook (startup, resume and after
+  compaction) delivers everything, so compaction never drops the charter. A
+  `UserPromptSubmit` hook delivers what changed since the last delivery: the
+  full context after a binding, rotation, charter edit, archive or unbinding;
+  only the seat data when it changed; otherwise one line. A chat with no current
+  role is told its earlier seat instructions still do not apply.
+- **Codex** (local and OpenShell, `codex-chat-session.ts`): appended to the
+  per-turn application context (`prepareSystemPrompt`). Codex compaction is not
+  observable there, so the charter is repeated every turn; seat data only when
+  it changed. Delivery is recorded only when the provider acknowledges the exact
+  turn that carried it (`onApplicationContextAccepted`), so a turn that fails or
+  is cancelled before dispatch never hides the snapshot from later turns. The
+  existing context owners still acknowledge their own context unchanged.
+
+Rotation needs no extra step: the new term's next turn reads the seat store and
+receives the charter; the former term receives the notice. A store failure is
+logged (`seat_context_unavailable`) and, if context was delivered before, the
+chat is told it may be stale.
+
 ## Ledger tool (agents)
+
+The tool description lists every ledger's entry fields (`?` optional, enums,
+defaults) and one valid example, generated from the zod schemas in `seat.ts`
+by `seatLedgerSchemaGuide()`; a drift test checks every field and enum value.
+Merge queue fields that PR Watch fills (`MERGE_QUEUE_PR_WATCH_FIELDS`: title,
+head, CI, verdict, gate and the ready-signal fields) are marked `[PR Watch]`, and
+the merge queue example is a term annotation (`pr`, `order`, `deploy`, `note`).
+On a row PR Watch has observed, another writer's upsert keeps those observed
+values, so an annotation never resets them. A `ledger_entry_invalid` refusal
+returns `path`, `issue`, every failing field (`issues`), the `expected` shape and
+a valid `example`. An incomplete Needs you source (`unavailable`) is shown in the
+term's snapshot as an incomplete count, never as a confident one.
 
 `mcp__mitzo-connections__Ledger` (Claude SDK) / `Ledger` (Codex, local API).
 Catalog source "Chief of Staff seat"; behaviour `mixed` (`read` is a read).
@@ -219,7 +304,7 @@ SSE event `seats_changed`; Inbox changes keep broadcasting
 | `POST /api/seats` `SeatCreateInput`                                          | `SeatRecord` (201); 400 `seat_invalid`, or `telos_item_not_found` for a missing item     |
 | `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}`      | `{term, snapshot, ledgerRevisions, replayed}` (201; 200 when an exact retry is replayed) |
 | `POST /api/seats/:id/snapshot` `{reason, requestId}`                         | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                          |
-| `PATCH /api/seats/:id` `SeatUpdateInput`                                     | `SeatRecord`; 409 `seat_revision_conflict`/`seat_class_locked`; 400 as for create        |
+| `PATCH /api/seats/:id` `SeatUpdateInput` (incl. `charter`, `workerCharter`)  | `SeatRecord`; 409 `seat_revision_conflict`/`seat_class_locked`; 400 as for create        |
 | `POST /api/seats/:id/workers` `{chatId, role, requestId}`                    | append receipt (201; 200 on exact replay)                                                |
 | `POST /api/seats/:id/workers/remove` `{chatId, requestId}`                   | append receipt                                                                           |
 | `POST /api/seats/:id/predecessors` `{predecessors: [{chatId, name, note?}]}` | `{predecessors}`                                                                         |
@@ -345,10 +430,13 @@ seat that owns the PR's chat:
   queues. A worker that changes seat takes its rows with it. An archived seat
   is fed nothing; its worker may join an active seat, and restoring the archived
   seat is then refused with `seat_worker_elsewhere` until the chat is removed
-  from one of them.
+  from one of them. A former term of an active seat with a current term still
+  feeds that seat (routing's rule), so its rows survive a rotation until PR
+  Watch moves to the new term.
 - **One owner per PR:** the chat that watches it. Another member watching the
   same PR (often the term) never displaces a worker owner; a worker takes a
-  row over from the term.
+  row over from the term, and any member takes a row over from a former term
+  (after a rotation the new term inherits it, hand-set fields kept).
 - **Fields** (`MergeQueueEntryData`): `head`, `ci` (as the gate reads it: every
   current job passed, skipped or neutral is green; failed or cancelled is red),
   `centaurOnHead` (the Centaur report on this head: `merge`, `fix`,
@@ -412,12 +500,164 @@ been ready for 5 minutes (so an in-flight PR Watch wake can land first) and only
 while its Watch is running with evidence under 30 minutes old. The item belongs
 to the seat, so a personal seat only sees its own chats.
 
+## Term rotation (slice 4, Telos `146e3ebad3de9797`)
+
+A new term starts automatically, with no approval. `server/seat-rotation.ts`
+owns the triggers and the durable step machine; `server/seat-rotation-runtime.ts`
+wires it to the running server (started after the prompt queue in `index.ts`).
+
+### Triggers (`rotationDue`, checked every 30 s)
+
+Each seat's rotation policy (slice 6, `seat.rotation`) governs them:
+`contextPercent` (50-90, default 75) is the context threshold, and `manual` mode
+never starts a term by itself. It shows the rotation as due (`waiting: manual`,
+the banner's Start it now) for the same conditions, including a stuck turn.
+
+| Trigger      | When                                                                                                            |
+| ------------ | --------------------------------------------------------------------------------------------------------------- |
+| `stuck`      | 5 min after the term's turn became stuck. Regardless of term length or anything else.                           |
+| `context`    | Context at the seat's `contextPercent` (default 75%, the same reading the meters show), at a check-in boundary. |
+| `compaction` | A context compaction already happened in this term, at a check-in boundary.                                     |
+| `manual`     | `POST /api/seats/:id/rotate` ("Start it now" on the stuck banner, "Start new term now" later).                  |
+
+- **Check-in boundary:** the term is idle (no turn running, no approval
+  pending). A rotation never starts mid-turn, so never mid-merge or mid-deploy.
+- **Minimum term length:** 2 h, so a seat cannot flap. From 85% context (the
+  compaction guard) it no longer holds the rotation back.
+- **Stuck:** the execution is not terminal and no live runtime can finish it
+  (or Stop has not ended it), or a command's dispatch is unconfirmed with no
+  live owner. Since the execution's last transition. The stuck turn is never
+  retried; it stays in the old term's history.
+
+### Steps (each recorded before and after its effect)
+
+1. **Plan.** One open rotation per seat and one per term (unique indexes). A
+   second trigger, a tap or a restart reuses it.
+2. **Freeze.** The new chat reuses the current term's Local Mac account, model,
+   thinking, agent profile, host and permission mode. The handover is built from
+   the ledgers (revisions, open merge queue, workers, open incidents, recent
+   decisions, Needs you count, next actions and what moves), never the
+   transcript. Ledger text is quoted as data. It restates no rules: the seat's
+   charter (#1545), delivered with every turn, holds them, so an operator edit
+   is never contradicted.
+3. **Launch** through the reviewed StartSession owner
+   (`createSessionLaunchPort`) under the seat's operator login. Allocation and
+   first-command ids derive from the rotation id, so a retry or restart resumes
+   the same chat. An attempt not running in this process (after a failure or a
+   restart) is read from the owner's retained state, never relaunched blindly:
+   - handover command recorded → `admitted` (or `admission_failed`): commit and
+     complete; the turn's outcome is the new chat's own;
+   - the prepared chat has a live runtime → `in_flight`: look again each minute;
+     after 15 min it is reported `launch_stalled` (Incident), still never relaunched;
+   - the owner's `canResume` proves nothing was admitted → `resumable`: resume the
+     same identity;
+   - the owner refuses → `blocked` with its reason (Incident, retried).
+     The owner's `inspect` alone reports any dead attempt as uncertain, so it is
+     never used by itself to decide.
+4. **Commit** in the launch's `onPrepared`, before the first command is
+   dispatched: `handoverSeat` saves the Telos snapshot, then commits the new term
+   (exact request-id replay after a restart). If the snapshot fails, the old term
+   stays holder and nothing is dispatched.
+5. **Move** (idempotent): live timers, queued messages and PR Watch follow the
+   new chat (see below).
+6. **Receipt** once the new term holds the seat and its handover command is
+   admitted: `{handoverId, rotationId, fromTerm, toTerm, chats, trigger, reason,
+startedAt, completedAt, ledgerRevisions, snapshot, handover, moves}`;
+   `GET /api/seats/:id/rotation` lists them. `handover: failed` (the command was
+   recorded with a failure) completes too and opens an Incident asking to retry
+   the first message in the new chat.
+
+The new chat's first message reads
+`Term N started automatically · <reason> · handover h-xxxxxxxx`.
+
+**Authority.** Creating the seat, binding or approving a term, or tapping Start
+it now records that operator login as the seat's rotation authority; the logins
+behind the check-in timers (old term, or the new one once they moved) are a
+fallback. Only a current login is used. With
+none, the rotation fails with `login_required`.
+
+**Failure.** Any failure (`login_required`, `launch_unavailable`,
+`launch_failed`, `seat_snapshot_failed`, ...) is logged with its stage and code,
+keeps the old term as holder, writes one Incident row
+(`seat-rotation-<handoverId>`, open, then resolved when a later attempt lands)
+and retries after 1, 2, 5, 10, 15, then every 30 min. It is never reported as
+done before its receipt exists. A term bound by the operator meanwhile marks the
+rotation `superseded`.
+
+### What moves with the seat
+
+- **Timers:** every live timer of the old term re-points at the new chat under
+  a new revision, keeping its consent and login. A timer blocked only by the old
+  chat resumes if its login is current. A queued check-in follows under its
+  original id; a dispatching/uncertain one keeps its receipt in the old chat and
+  is detached from the timer, never resent.
+- **Queued messages** (SendSessionMessage) follow under their original ids.
+- A PR wake left with a former term is fenced first: if its subscription was
+  left behind (paused), it ends with its fence reason instead of waiting.
+- **PR Watch:** subscriptions move with a new Watch authority revision (same
+  issuer, scope and expiry) and bind the new chat's execution, which exists once
+  its first turn is consumed. The rotation completes without waiting; the move
+  is retried each tick toward the seat's current term, wakes for the old chat are
+  held meanwhile, and after 30 min an Incident (`seat-pr-watch-<handover>`) is
+  opened and resolved when the move lands. A stuck new term can rotate again in
+  the meantime. Auto-fix is revoked, never carried. A PR the
+  new chat already watches, a pending revocation or the per-chat cap leaves the
+  old row paused and is listed in `moves.prSkipped`.
+- **Worker reporting** follows by routing (below).
+- **Manual term changes too.** An operator bind or an approved binding request
+  (slice 3, `handoverSeat` directly) gets the same moves: each rotation tick
+  reconciles every former term of the seat (also binds made before this
+  version), moving what is still addressed to it to the current term. It uses
+  routing's rule: a chat that is a worker or a term in any seat is live, so it is
+  not routed, held, made read-only or moved, and keeps its own timers and
+  subscriptions. A former term with a pending rotation move is left to that
+  rotation (one Incident per stall). Only real moves are logged; a failing move
+  is logged once until it succeeds. A PR Watch move pending past 30 min opens an Incident
+  (`seat-pr-watch-<seat>-<chat>`), resolved when it lands. The bind routes start
+  a tick immediately.
+
+### Routing and the read-only former term
+
+- `seat:<id>` names the seat. It and any former term's chat id resolve to the
+  current term in SendSessionMessage and timer creation (`forwardedFrom` in the
+  receipt), AgentCommunication sends (a stale `replyTo` is dropped, so the send
+  needs its own approval or grant) and at dispatch for anything still queued to a
+  former term.
+- A former term is read-only: user sends are refused with "This chat was Term N
+  of <seat> and is now read-only. Continue in Term M: /chat/<id>", and its
+  Ledger appends are refused as before.
+
+### Check-ins cost no model turn when nothing changed
+
+Only timers that opt in are gated: `SchedulePrompt` with `seatCheckIn: true`
+(the seat's own check-in). Any other timer, for example "recheck CI on #1530 in
+20 min", always runs. A routing or comparison failure never suppresses or holds
+a prompt: it is delivered unchanged and logged once.
+
+A due (not manual) opted-in check-in on a current term compares a fingerprint of
+ledger writes by anyone other than the term itself, plus the seat's Needs you
+item ids, with the last delivered check-in. Unchanged: the check-in ends without
+a model turn and the next one is scheduled. `checkIns: {delivered, skipped}` in
+`GET /api/seats/:id/rotation` measures it.
+
+### Routes
+
+| Method and path               | Response                                                      |
+| ----------------------------- | ------------------------------------------------------------- |
+| `GET /api/seats`              | each `SeatSummary` carries `rotation: SeatRotationStatus`     |
+| `GET /api/seats/:id/rotation` | `{status: SeatRotationStatus, available, receipts, checkIns}` |
+| `POST /api/seats/:id/rotate`  | 202 `SeatRotation` (idempotent; 503 before the queue starts)  |
+
+The seat row (`SeatChatRow`) shows `SeatTermBanner` from the seat list it already
+reads, with no request of its own: the stuck banner (rotation time, Start it now,
+Settle and continue disabled), "New term failed · retrying" or "Starting Term N".
+A former term's chip links the current term. The Today card shows Stuck, New
+term failed · retrying or Starting new term.
+
 ## Not in this slice
 
-Slice 6 stores each seat's rotation policy; automatic rotation (slice 4) must
-read `seat.rotation` (skip `manual`, use `contextPercent` as its threshold) when
-both land. Automatic rotation triggers and moving check-ins with the seat (slice 4),
-account-class enforcement and confidential grants (see Labels). Slice 5 does not
-open Incidents or propose replacements for stuck workers, and does not compute a
-"Deploy N ready" SHA. Binding the existing orchestrator is an operator step after
-deploy, not a migration.
+Account-class enforcement and confidential grants (see Labels), and settling a
+stuck seat turn in place. Slice 5 does not open Incidents or propose
+replacements for stuck workers, and does not compute a "Deploy N ready" SHA.
+Binding the existing orchestrator is an operator step after deploy, not a
+migration.

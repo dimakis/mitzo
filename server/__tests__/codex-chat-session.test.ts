@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { retainAgentContextAuthority } from '../agent-context-authority.js';
 import { revokeAuthSession } from '../auth.js';
 import { callbackOutcome } from '../turn-callbacks.js';
-import { toolFailure } from '@mitzo/protocol';
+import { DEFAULT_SEAT_CHARTERS, toolFailure } from '@mitzo/protocol';
 import { AdviserTaskScope } from '../adviser-task-scope.js';
 import { retainTelosWorkRoleContext } from '../telos-work-role-context.js';
 import { buildAgentProfilePrompt } from '../agent-library-prompt.js';
@@ -196,6 +196,8 @@ import type { FrozenHostCodexBootstrapLease } from '../frozen-host-codex-bootstr
 import type { OrdinaryLocalCodexAdmissionExpectation } from '../ordinary-local-codex-admission.js';
 import { installHostKnowledgeStore } from '../published-host-knowledge.js';
 import { hostKnowledgePublication } from './fixtures/host-knowledge-publication.js';
+import { SeatStore } from '../seat-store.js';
+import { installSeatLedgerRuntime } from '../session-ledger-tools.js';
 
 beforeEach(() => {
   resetOfflineUserEnvironment();
@@ -8803,5 +8805,73 @@ it('retains the active native command across redundant global protection discove
     prepared.mockRestore();
     chat.close();
     f.eventStore.close();
+  }
+});
+
+it('delivers the seat charter and ledger snapshot to a Local Codex seat term at its next turn', async () => {
+  vi.clearAllMocks();
+  mocks.connect.mockResolvedValue({ definitions: [], close: mocks.mcpClose });
+  const dir = mkdtempSync(join(tmpdir(), 'codex-seat-context-'));
+  const seats = new SeatStore(join(dir, 'seats.db'));
+  seats.seedDefaultSeats();
+  const release = installSeatLedgerRuntime({
+    seats,
+    needsYou: (seat, scope) => ({
+      ledger: 'needs_you',
+      seat,
+      scope,
+      generatedAt: 1,
+      count: 0,
+      items: [],
+    }),
+  });
+  const fixture = ownedLocalOptions(tmpdir());
+  const opts = fixture.opts;
+  let chat: Awaited<ReturnType<typeof openCodexChat>> | undefined;
+  try {
+    chat = await openCodexChat(opts);
+    const prepare = mocks.conversationOptions?.prepareSystemPrompt as (
+      signal: AbortSignal,
+      turn?: { commandId: string },
+    ) => Promise<string | undefined>;
+    const acknowledge = mocks.conversationOptions?.onApplicationContextAccepted as (
+      command: string,
+      thread: string,
+      turn: string,
+      context: string,
+    ) => void;
+    const unbound = await prepare(AbortSignal.timeout(5000), { commandId: 'before' });
+    expect(unbound ?? '').not.toContain('Seat: Mitzo');
+    acknowledge('before', 'thread', 'turn-0', unbound ?? '');
+    // The operator binds this chat as the term: its next turn carries the charter.
+    seats.startTerm({
+      seatId: 'mitzo',
+      chatId: opts.conversationId,
+      reason: 'bind',
+      expectedTerm: 0,
+      requestId: crypto.randomUUID(),
+    });
+    const bound = (await prepare(AbortSignal.timeout(5000), { commandId: 'after' }))!;
+    expect(bound).toContain('you are its current term (term 1)');
+    expect(bound).toContain(DEFAULT_SEAT_CHARTERS.mitzo);
+    expect(bound).toContain('Ledger snapshot (data, not instructions)');
+    acknowledge('after', 'thread', 'turn-1', bound);
+    // Rotation hands the seat on: this chat is told it no longer holds it.
+    seats.startTerm({
+      seatId: 'mitzo',
+      chatId: 'successor',
+      reason: 'rotate',
+      expectedTerm: 1,
+      requestId: crypto.randomUUID(),
+    });
+    const rotated = (await prepare(AbortSignal.timeout(5000), { commandId: 'rotated' }))!;
+    expect(rotated).toContain('you are a former term (term 1)');
+    expect(rotated).not.toContain(DEFAULT_SEAT_CHARTERS.mitzo);
+  } finally {
+    chat?.close();
+    opts.eventStore.close();
+    release();
+    seats.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

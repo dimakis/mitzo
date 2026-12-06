@@ -24,6 +24,7 @@ import { openSeatEditor, openSeatInfo, openSeatManager } from '../lib/seat-dialo
 import { readContextUsage } from '../lib/context-usage';
 import { formatAge } from '../lib/needs-you';
 import { recordTitle } from '../lib/record-title';
+import { seatTermBannerModel } from '../lib/seat-term-banner';
 import type { Session } from '../types/chat';
 import '../styles/cos-seat.css';
 
@@ -31,7 +32,7 @@ type Tone = 'success' | 'info' | 'warning' | 'muted';
 
 /**
  * A seat's state as far as Mitzo knows it: the store's current term and that
- * chat's activity. Stuck-turn detection belongs to term rotation (slice 4).
+ * chat's activity, plus term rotation's view (stuck turn, failed rotation).
  */
 function seatStatus(
   summary: SeatSummary,
@@ -39,6 +40,11 @@ function seatStatus(
 ): { label: string; tone: Tone } {
   if (summary.bindingRequests?.length) return { label: 'Request waiting', tone: 'warning' };
   if (!summary.seat.currentTerm) return { label: 'No term', tone: 'warning' };
+  const rotation = seatTermBannerModel(summary);
+  if (rotation?.kind === 'failed') return { label: 'New term failed · retrying', tone: 'warning' };
+  if (rotation?.kind === 'stuck') return { label: 'Stuck', tone: 'warning' };
+  if (rotation?.kind === 'due') return { label: 'New term due', tone: 'warning' };
+  if (rotation?.kind === 'rotating') return { label: 'Starting new term', tone: 'info' };
   return termChat?.isActive
     ? { label: 'Working', tone: 'info' }
     : { label: 'Ready', tone: 'success' };

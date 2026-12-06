@@ -426,10 +426,18 @@ describe('SeatChatRow', () => {
       workerChatIds: ['w1'],
       formerTerms: [{ chatId: 'old-term', term: 2 }],
     };
-    render(<SeatChatRow chatId="old-term" summaries={[withMembers]} onOpenLedgers={() => {}} />);
+    render(
+      <MemoryRouter>
+        <SeatChatRow chatId="old-term" summaries={[withMembers]} onOpenLedgers={() => {}} />
+      </MemoryRouter>,
+    );
     expect(
       screen.getByRole('button', { name: /Mitzo · Term 2 ended · read-only history/ }),
     ).toBeTruthy();
+    // A former term links the chat that holds the seat now.
+    expect(screen.getByRole('link', { name: 'Open Term 3' }).getAttribute('href')).toBe(
+      '/chat/chat%2F16a7bade',
+    );
     cleanup();
     render(<SeatChatRow chatId="w1" summaries={[withMembers]} onOpenLedgers={() => {}} />);
     expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
@@ -439,6 +447,36 @@ describe('SeatChatRow', () => {
     render(<SeatChatRow chatId="old-term" summaries={[both]} onOpenLedgers={() => {}} />);
     expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
     expect(screen.queryByText(/read-only history/)).toBeNull();
+  });
+
+  it('shows a stuck seat turn with its rotation time, Start it now and a disabled Settle', async () => {
+    const stuckSince = Date.now() - 2 * 60_000;
+    const stuck = {
+      ...seatSummaryFixture,
+      rotation: {
+        seat: 'mitzo',
+        term: 3,
+        termChatId: 'chat/16a7bade',
+        context: 0.7,
+        stuckSince,
+        rotatesAt: stuckSince + 5 * 60_000,
+        waiting: null,
+        rotation: null,
+        settleAvailable: false as const,
+      },
+    };
+    route('POST', '/api/seats/mitzo/rotate', { id: 'r1' }, 202);
+    render(<SeatChatRow chatId="chat/16a7bade" summaries={[stuck]} onOpenLedgers={() => {}} />);
+    await settle();
+    const banner = screen.getByRole('alert', { name: 'Mitzo term rotation' });
+    expect(banner.textContent).toMatch(/This seat turn is stuck/);
+    expect(banner.textContent).toMatch(/Term 4 starts automatically at .* \(in 3 min\)/);
+    const settleButton = within(banner).getByRole('button', { name: 'Settle and continue' });
+    expect((settleButton as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(within(banner).getByRole('button', { name: 'Start it now' }));
+    });
+    expect(api.calls.at(-1)).toMatchObject({ method: 'POST', url: '/api/seats/mitzo/rotate' });
   });
 
   it('asks the operator about a pending binding request', async () => {

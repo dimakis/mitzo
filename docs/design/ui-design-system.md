@@ -3340,3 +3340,28 @@ warning. While the seat store is unavailable, Needs you reads Inbox directly
 with the same conservative answer rule, so approvals stay reachable. Offline
 captures cover phone and desktop, dark and light, ready, review and unavailable
 states (`tests/offline/cos-seat.spec.ts`).
+
+### Seat term banner (term rotation)
+
+The seat row shows `SeatTermBanner` above the term chat's chips, on phone and
+desktop, reusing the seat row's `.seat-banner` with a `data-tone`. It reads the
+rotation state carried by the seat list the row already loads; it makes no
+request, so ordinary chats and screens make no extra calls. Copy comes only from
+`lib/seat-term-banner.ts`:
+
+- **Stuck turn:** danger tone, `role="alert"`, the time the outcome became
+  unconfirmed and when the automatic new term starts ("in N min"). **Start it
+  now** is enabled; **Settle and continue** stays visibly disabled with its
+  reason until settling a stuck seat turn is supported. The stuck turn is never
+  retried.
+- **Rotation failed:** warning tone, "New term failed · retrying" with the
+  reason, next attempt time and who holds the seat; **Retry now** starts the
+  same rotation.
+- **Rotation in progress** (including a new chat still starting): info tone
+  with the handover id.
+
+A former term keeps slice 3's read-only chip and adds an **Open Term N** link to
+the current term; sending there is refused with the same link. The Today card's
+state badge shows Stuck, New term failed · retrying or Starting new term from
+the same model. Buttons reuse `.seat-primary` / `.home-secondary`; a failed
+Start it now shows its reason inline.

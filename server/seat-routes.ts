@@ -11,6 +11,7 @@ import {
   type SeatBindingRequest,
   type SeatDetail,
   type SeatLedgerView,
+  type SeatRotationStatus,
   type SeatSummary,
   type StoredSeatLedgerName,
 } from '@mitzo/protocol';
@@ -21,6 +22,8 @@ import {
   SeatSnapshotError,
   type SeatSnapshotSink,
 } from './seat-snapshot.js';
+import type { SeatRotationService } from './seat-rotation.js';
+import type { AuthSession } from './interactive-auth-core.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('seat-routes');
@@ -61,6 +64,14 @@ export interface SeatRouteDeps {
   ledgerView?(seatId: string, ledger: StoredSeatLedgerName): SeatLedgerView;
   /** A binding request was decided: settle its Inbox approval. */
   bindingDecided?(request: SeatBindingRequest): void;
+  /** Automatic term rotation, once the prompt queue it moves check-ins in runs. */
+  rotation?(): SeatRotationService | undefined;
+}
+
+/** The interactive operator login of this request (set by operatorAuth). */
+function operatorLogin(res: Parameters<RequestHandler>[1]): AuthSession | null {
+  const auth = res.locals.authSession as AuthSession | undefined;
+  return auth && typeof auth.id === 'string' && typeof auth.expiresAt === 'number' ? auth : null;
 }
 
 function summary(deps: SeatRouteDeps, id: string): SeatSummary {
@@ -84,7 +95,25 @@ function summary(deps: SeatRouteDeps, id: string): SeatSummary {
         .entries.filter((entry) => entry.data.status !== 'resolved').length,
       workers: deps.seats.ledger(id, 'workers').entries.length,
     },
+    // Rotation state rides on the one seat-list read chats already make.
+    rotation: rotationStatus(deps, id),
   };
+}
+
+function rotationStatus(deps: SeatRouteDeps, id: string): SeatRotationStatus | null {
+  const rotation = deps.rotation?.();
+  if (!rotation) return null;
+  try {
+    return rotation.status(id);
+  } catch (error) {
+    log.warn('Seat rotation status unavailable', {
+      stage: 'seat_rotation_status',
+      code: 'seat_rotation_status_unavailable',
+      seatId: id,
+      err: error,
+    });
+    return null;
+  }
 }
 
 function fail(res: Parameters<RequestHandler>[1], error: unknown, stage: string, seatId?: string) {
@@ -168,6 +197,9 @@ export function seatRouter(deps: SeatRouteDeps) {
     try {
       if (missingTelosItem(res, body.data.telosItemId)) return;
       const seat = deps.seats.createSeat(body.data);
+      // Creating the seat is the operator's consent to its automatic rotation.
+      const login = operatorLogin(res);
+      if (login) deps.seats.setRotationAuthority(seat.id, login);
       deps.changed?.(seat.id);
       res.status(201).json(seat);
     } catch (error) {
@@ -234,6 +266,10 @@ export function seatRouter(deps: SeatRouteDeps) {
           if (request.predecessors.length)
             deps.seats.addPredecessors(request.seat, request.predecessors);
           result = { term: handover.term.term };
+          void deps.rotation?.()?.tick();
+          // Approving a term binding is the operator's consent to its rotation.
+          const login = operatorLogin(res);
+          if (login) deps.seats.setRotationAuthority(request.seat, login);
         } else {
           const receipt = deps.seats.registerWorker({
             seatId: request.seat,
@@ -408,9 +444,45 @@ export function seatRouter(deps: SeatRouteDeps) {
       });
       if (body.data.predecessors?.length) deps.seats.addPredecessors(id, body.data.predecessors);
       if (!result.replayed) deps.changed?.(id);
+      // Check-ins, queued messages and PR Watch follow the new term now.
+      void deps.rotation?.()?.tick();
+      const login = operatorLogin(res);
+      if (login) deps.seats.setRotationAuthority(id, login);
       res.status(result.replayed ? 200 : 201).json(result);
     } catch (error) {
       fail(res, error, 'seat_term_start', id);
+    }
+  });
+  /** Rotation state for the seat row, Today card, stuck banner and Seat info. */
+  router.get('/:id/rotation', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    try {
+      deps.seats.seat(id);
+      const rotation = deps.rotation?.();
+      res.json({
+        status: rotation?.status(id) ?? null,
+        available: !!rotation,
+        receipts: deps.seats.rotationReceipts(id),
+        checkIns: deps.seats.checkInCounts(id),
+      });
+    } catch (error) {
+      fail(res, error, 'seat_rotation_read', id);
+    }
+  });
+  /** "Start it now" (stuck banner) / "Start new term now" (Seat info). No
+   * approval: the operator is present, and their login becomes the seat's
+   * rotation authority. Idempotent: an open rotation is returned, not doubled. */
+  router.post('/:id/rotate', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const rotation = deps.rotation?.();
+    if (!rotation)
+      return res.status(503).json({ status: 'failed', code: 'seat_rotation_unavailable' });
+    const login = operatorLogin(res);
+    if (!login) return res.status(403).json({ status: 'refused', code: 'operator_login_required' });
+    try {
+      res.status(202).json(rotation.startNow(id, login));
+    } catch (error) {
+      fail(res, error, 'seat_rotation_start', id);
     }
   });
   router.post('/:id/snapshot', (req, res) => {

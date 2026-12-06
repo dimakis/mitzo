@@ -56,6 +56,8 @@ import {
   recoverableLocalCodexCommand,
 } from './retained-local-codex-recovery.js';
 import { resolveTelosWorkRoleContext } from './telos-work-role-context.js';
+import { SeatContextDelivery, addSeatContextHooks } from './seat-context.js';
+import { currentSeatLedgerRuntime } from './session-ledger-tools.js';
 import {
   resolveTelosWorkCommandScope,
   assertTelosWorkCommandAdmission,
@@ -3294,6 +3296,15 @@ async function _startChatInner(
         }
       };
       const sdkHooks = buildSessionPermissionHooks(decide, hooks);
+      // Seat terms and workers receive their charter and ledger snapshot as host
+      // context (docs/features/cos-seat.md); hosts without seats add no hooks.
+      if (!options.adviserScope && currentSeatLedgerRuntime())
+        addSeatContextHooks(
+          sdkHooks,
+          new SeatContextDelivery(() => session.sessionId ?? stateSessionId ?? newSdkSessionId, {
+            instructionsEveryTurn: false,
+          }),
+        );
       if (packBoundSdk) {
         const fence: (hook: HookCallback) => HookCallback = (hook) => async (input, id, opts) => {
           const signal = AbortSignal.any([abortController.signal, opts.signal]);

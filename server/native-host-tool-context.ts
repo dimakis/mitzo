@@ -22,6 +22,7 @@ import { resolveTelosWorkRoleContext } from './telos-work-role-context.js';
 import type { NativeMainPublicationCall } from './telos-main-publication-host.js';
 import { MainPublicationAccountSchema } from './telos-main-publication-contract.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 type NativeCall = Parameters<CodexConversationOptions['executeTool']>[3];
 export { retainNativeHostToolOperator } from './native-host-tool-operator.js';
@@ -202,7 +203,12 @@ function boundedString(source: object, key: string): string {
 }
 function frozenRoots(source: object, key: string): readonly string[] {
   const value = frozenProperty(source, key);
-  if (!Array.isArray(value) || !Object.isFrozen(value) || value.length === 0 || value.length > 256)
+  if (
+    !Array.isArray(value) ||
+    !Object.isFrozen(value) ||
+    value.length === 0 ||
+    value.length > MAX_NATIVE_POLICY_ROOTS
+  )
     unavailable();
   const result: string[] = [];
   let bytes = 0;
