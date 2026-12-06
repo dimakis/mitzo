@@ -10,6 +10,7 @@ import {
   type PrMonitorReadRequest,
 } from '../pr-monitor-observer.js';
 import { createPrMonitorGitHubReader } from '../pr-monitor-github.js';
+import type { PrMonitorObservation } from '@mitzo/protocol';
 
 const id = '9c6bb0d4-081f-4f55-86f8-60c703452053',
   head = 'a'.repeat(40),
@@ -50,8 +51,10 @@ type State = {
   conflict?: boolean;
   ci: unknown[];
   reviews: unknown[];
+  headThreads?: number;
+  createdAt?: number;
 };
-function fixture() {
+function fixture(options: { published?: (view: PrMonitorObservation) => void } = {}) {
   const store = new EventStore(':memory:');
   stores.push(store);
   store.upsertSession({ sessionId: 'chat' });
@@ -111,8 +114,15 @@ function fixture() {
             state: github.state,
             mergeable: github.mergeable,
             conflict: github.conflict ?? false,
+            ...(github.createdAt !== undefined ? { createdAt: github.createdAt } : {}),
           }
-        : { items: r.resource === 'ci' ? github.ci : github.reviews, hasNext: false },
+        : {
+            items: r.resource === 'ci' ? github.ci : github.reviews,
+            hasNext: false,
+            ...(r.resource === 'reviews' && github.headThreads !== undefined
+              ? { headThreads: github.headThreads }
+              : {}),
+          },
   }));
   const observer = new PrMonitorObserver({
     store: store.prMonitor,
@@ -122,6 +132,7 @@ function fixture() {
     reserve: () => undefined,
     now: () => now,
     eligibleAuthors: ['trusted'],
+    published: options.published,
   });
   const view = () => store.prMonitor.read('ordinary:user', 'chat', id);
   const outbox = () => {
@@ -425,6 +436,9 @@ it('reports merge conflicts and only new top-level review threads on the current
         findings: [],
       },
     ],
+    // The Merge queue counts every reviewer's top-level thread on this head
+    // (501 and the drive-by 504), but only eligible reviewers wake the chat.
+    headThreads: 2,
     hasNext: false,
   });
 });
@@ -455,4 +469,38 @@ it('skips a malformed Centaur comment instead of blinding the whole Watch', asyn
   expect((await reader(repoRequest('reviews'))).data).toMatchObject({
     items: [{ id: '2', source: 'comment', state: 'approved', verdict: 'merge', findings: [] }],
   });
+});
+
+it('publishes gate-style CI, head threads and the PR open time, and forwards each published view', async () => {
+  const published: PrMonitorObservation[] = [];
+  const f = fixture({ published: (view) => published.push(view) });
+  f.github.createdAt = 500;
+  f.github.headThreads = 1;
+  // A skipped job passes the merge gate but not PR Watch's all-passed CI.
+  f.github.ci = [job('passed'), job('skipped', { id: 'job-2', slot: 'workflow:1/job:lint' })];
+  f.github.reviews = [centaur('merge')];
+  await f.observe();
+  expect(f.view().snapshot).toMatchObject({
+    ci: 'partial',
+    ciGate: 'green',
+    threads: 1,
+    openedAt: 500,
+    verdict: 'merge',
+  });
+  expect(published.map((view) => view.snapshot?.threads)).toEqual([1]);
+  f.github.ci = [job('cancelled')];
+  await f.observe();
+  expect(f.view().snapshot?.ciGate).toBe('red');
+});
+
+it('keeps the Watch running when the published-view consumer throws', async () => {
+  const f = fixture({
+    published: () => {
+      throw new Error('feed down');
+    },
+  });
+  f.github.ci = [job('passed')];
+  await f.observe();
+  expect(f.view().refreshState).toBe('current');
+  expect(f.view().failureCount).toBe(0);
 });

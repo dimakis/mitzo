@@ -1,0 +1,131 @@
+import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import {
+  DEFAULT_SEAT_CHARTERS,
+  DEFAULT_WORKER_CHARTER,
+  DEFAULT_SEAT_SEEDS,
+  MERGE_QUEUE_PR_WATCH_FIELDS,
+  SEAT_LEDGER_ENTRY_EXAMPLES,
+  STORED_SEAT_LEDGERS,
+  SeatUpdateInput,
+  describeSeatLedgerEntry,
+  resolveSeatCharter,
+  resolveWorkerCharter,
+  seatLedgerEntrySchemas,
+  seatLedgerSchemaGuide,
+} from '../index.js';
+
+describe('Ledger entry schema guide (drift)', () => {
+  it('every example is a valid entry of its ledger', () => {
+    for (const ledger of STORED_SEAT_LEDGERS)
+      expect(
+        seatLedgerEntrySchemas[ledger].safeParse(SEAT_LEDGER_ENTRY_EXAMPLES[ledger].data).success,
+      ).toBe(true);
+  });
+
+  it('names every field, its optionality and every enum value of every schema', () => {
+    const guide = seatLedgerSchemaGuide();
+    for (const ledger of STORED_SEAT_LEDGERS) {
+      const described = describeSeatLedgerEntry(ledger);
+      expect(guide).toContain(`${ledger} data ${described}`);
+      const schema = z.toJSONSchema(seatLedgerEntrySchemas[ledger], { io: 'input' }) as {
+        properties: Record<string, { enum?: string[] }>;
+        required?: string[];
+      };
+      for (const [name, field] of Object.entries(schema.properties)) {
+        const optional = !(schema.required ?? []).includes(name);
+        expect(described).toContain(`${name}${optional ? '?' : ''}: `);
+        for (const value of field.enum ?? []) expect(described).toContain(value);
+      }
+    }
+  });
+
+  it('marks PR Watch-owned merge queue fields and keeps them out of the example', () => {
+    const merge = describeSeatLedgerEntry('merge_queue');
+    for (const field of MERGE_QUEUE_PR_WATCH_FIELDS) {
+      expect(merge).toMatch(new RegExp(`${field}\\?: [^,]* \\[PR Watch\\]`));
+      expect(SEAT_LEDGER_ENTRY_EXAMPLES.merge_queue.data).not.toHaveProperty(field);
+    }
+    expect(merge).not.toMatch(/(order|deploy|note)\?: [^,]*\[PR Watch\]/);
+    expect(seatLedgerSchemaGuide()).toContain('never write them');
+    expect(describeSeatLedgerEntry('workers')).toContain('prs?: ["owner/repo#number"]');
+  });
+
+  it('spells out the shapes the first live term had to learn from source', () => {
+    expect(describeSeatLedgerEntry('merge_queue')).toContain(
+      'pr: {repo: "owner/repo", number: positive int}',
+    );
+    expect(describeSeatLedgerEntry('decisions')).toContain('at: ISO datetime with offset');
+    expect(describeSeatLedgerEntry('decisions')).toContain('source: {chatId: ');
+  });
+});
+
+describe('seat charters', () => {
+  it('has a built-in charter for every default seat and falls back to a generic one', () => {
+    for (const seat of DEFAULT_SEAT_SEEDS) {
+      const resolved = resolveSeatCharter({ ...seat, charter: null });
+      expect(resolved).toEqual({ text: DEFAULT_SEAT_CHARTERS[seat.id], source: 'default' });
+      expect(resolved.text).toContain('The ledgers ARE the seat');
+      expect(resolved.text).toContain('at most 5 lines');
+    }
+    const generic = resolveSeatCharter({ id: 'health-cos', title: 'Health CoS', scope: 'health' });
+    expect(generic.source).toBe('default');
+    expect(generic.text).toContain('Health CoS');
+    expect(resolveSeatCharter({ id: 'mitzo', title: 'Mitzo', scope: '', charter: 'Mine' })).toEqual(
+      {
+        text: 'Mine',
+        source: 'seat',
+      },
+    );
+    expect(resolveWorkerCharter({ workerCharter: null }).text).toBe(DEFAULT_WORKER_CHARTER);
+  });
+
+  it('falls back to the generic charter when a default seat no longer matches its seed', () => {
+    const generic = (seat: {
+      id: string;
+      title: string;
+      scope: string;
+      seatClass: 'work' | 'personal';
+    }) => resolveSeatCharter(seat).text;
+    expect(
+      generic({ id: 'personal-cos', title: 'Personal CoS', scope: 'x', seatClass: 'work' }),
+    ).not.toBe(DEFAULT_SEAT_CHARTERS['personal-cos']);
+    const renamed = generic({ id: 'work-cos', title: 'Ops CoS', scope: 'ops', seatClass: 'work' });
+    expect(renamed).not.toContain('You are the Work Chief of Staff');
+    expect(renamed).toContain('Ops CoS');
+  });
+
+  it('never promises features this base lacks and tells agents to verify follow-ups themselves', () => {
+    for (const text of [...Object.values(DEFAULT_SEAT_CHARTERS), DEFAULT_WORKER_CHARTER]) {
+      expect(text).not.toContain('seat:<');
+      expect(text).not.toContain('moves with rotation');
+    }
+    expect(DEFAULT_SEAT_CHARTERS.mitzo).toContain('Do not assume the gate checks every part');
+    expect(DEFAULT_WORKER_CHARTER).toContain('do not assume the gate checks it');
+  });
+
+  it('carries the Mitzo seat merge rules', () => {
+    const mitzo = DEFAULT_SEAT_CHARTERS.mitzo;
+    for (const rule of [
+      'ALL CI checks pass AND Centaur says "LGTM — no issues found" on the exact head',
+      'non-blocking follow-ups included',
+      '0 unresolved review threads',
+      'Never admin-merge, force-push or deploy',
+      'centaur:rereview',
+      'StartSession proposals',
+      '25 GB',
+      '[title](/chat/<uuid>)',
+    ])
+      expect(mitzo).toContain(rule);
+  });
+
+  it('accepts a replacement or null and refuses empty or oversized text', () => {
+    expect(SeatUpdateInput.parse({ charter: ' x ', workerCharter: null })).toEqual({
+      charter: 'x',
+      workerCharter: null,
+    });
+    expect(SeatUpdateInput.safeParse({ charter: '   ' }).success).toBe(false);
+    expect(SeatUpdateInput.safeParse({ charter: 'x'.repeat(8001) }).success).toBe(false);
+    expect(SeatUpdateInput.safeParse({ other: 1 }).success).toBe(false);
+  });
+});

@@ -27,6 +27,7 @@ function fixture(events: StoredEvent[] = []) {
       events.filter((event) => event.seq > after && event.seq <= through).slice(0, limit),
     ),
     getOrdinaryLocalVertexCustody: vi.fn(() => null),
+    getOrdinaryInitialCommandId: vi.fn((): string | undefined => undefined),
     getSendCommand: vi.fn(() => null),
     getInitialCommand: vi.fn(() => null),
     upsertSession: vi.fn(),
@@ -107,6 +108,34 @@ it.each(['getMessages', 'getSessionTranscript'] as const)(
       'Claude account history unavailable',
     );
     expect(f.getSessionDirs).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['getMessages', 'getSessionTranscript'] as const)(
+  '%s reads a Mitzo Claude chat whose first command never started as empty, not unreadable',
+  async (method) => {
+    // Production: the workspace was refused below the free-space floor before
+    // Claude started, so there is no custody and no account history yet.
+    const f = fixture();
+    f.store.getSession.mockReturnValue({
+      sessionId: 'private-session',
+      createdAt: 1,
+      cwd: '/personal/workspace',
+      accountBinding: { provider: 'anthropic-claude' },
+    });
+    f.store.getOrdinaryInitialCommandId.mockReturnValue('first-command');
+    const result = await f.reader[method]('private-session');
+    expect(Array.isArray(result) ? result : result.messages).toEqual([]);
+    expect(f.getAccountMessages).not.toHaveBeenCalled();
+    expect(f.getLegacyMessages).not.toHaveBeenCalled();
+    // Once custody exists, a broken retained account still fails visibly.
+    f.store.getOrdinaryLocalVertexCustody.mockReturnValue({
+      sdkSessionId: 'personal-sdk',
+      credentialAuthority: { kind: 'other' },
+    } as never);
+    await expect(f.reader[method]('private-session')).rejects.toThrow(
+      'Claude account history unavailable',
+    );
   },
 );
 

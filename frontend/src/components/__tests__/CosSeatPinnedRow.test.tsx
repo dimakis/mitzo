@@ -5,6 +5,7 @@ import { CosSeatPinnedRow } from '../CosSeatPinnedRow';
 import {
   personalSeatFixture,
   seatSummaryFixture,
+  seatSummariesFixture,
   workSeatFixture,
 } from '../../test-utils/cos-seat-fixtures';
 
@@ -72,6 +73,19 @@ describe('CosSeatPinnedRow', () => {
     expect(onOpen).not.toHaveBeenCalled();
     expect(dialogs.openSeatInfo).toHaveBeenCalledWith('work-cos');
   });
+
+  for (const count of [0, 1, 3, 8])
+    it(`pins ${count} seat${count === 1 ? '' : 's'}, one row each in the store’s order`, async () => {
+      const summaries = seatSummariesFixture(count);
+      api.seats = { status: 200, body: { seats: summaries } };
+      const { view } = await show();
+      const rows = screen.queryAllByRole('button');
+      expect(rows.map((row) => row.getAttribute('aria-label')?.split(',')[0])).toEqual(
+        summaries.map((summary) => summary.seat.title),
+      );
+      // No seats: no pinned row at all (Today offers Add a seat).
+      if (!count) expect(view.container.textContent).toBe('');
+    });
 
   it('stays visible but not openable when the store is unavailable, using Inbox’s count', async () => {
     api.seats = { status: 404, body: undefined };

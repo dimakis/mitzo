@@ -4,11 +4,13 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { MemoryRouter } from 'react-router-dom';
 import type { MitzoNotification, NeedsYouItem } from '@mitzo/protocol';
 import { CosSeatsSection } from '../CosSeatCard';
+import { DiskFloorProvider } from '../DiskFloorProvider';
 import { interactiveRespondRequest } from '@mitzo/protocol';
 import {
   approvalFixture,
   seatItemFixture,
   seatSummaryFixture,
+  seatSummariesFixture,
   workSeatFixture,
   personalSeatFixture,
 } from '../../test-utils/cos-seat-fixtures';
@@ -21,6 +23,7 @@ const api = vi.hoisted(() => ({
   inbox: [] as Reply[],
   respond: [] as Reply[],
   resume: [] as Reply[],
+  disk: [] as Reply[],
   calls: [] as { url: string; init?: RequestInit }[],
 }));
 function reply(queue: Reply[]) {
@@ -41,11 +44,12 @@ vi.mock('../../lib/api-fetch', () => ({
   apiFetch: (url: string, init?: RequestInit) => {
     api.calls.push({ url, init });
     if (url === '/api/seats') return reply(api.seats);
-    if (url === '/api/seats/mitzo/needs-you?scope=all') return reply(api.seatNeeds);
+    if (/^\/api\/seats\/[^/]+\/needs-you\?scope=all$/.test(url)) return reply(api.seatNeeds);
     if (url.startsWith('/api/notifications?filter=needs')) return reply(api.inbox);
     if (url.endsWith('/respond')) return reply(api.respond);
     if (url === '/api/session-timers/resume-blocked') return reply(api.resume);
     if (url === '/api/session-timers') return reply([{ status: 200, body: [] }]);
+    if (url === '/api/disk/floor') return reply(api.disk);
     return Promise.reject(new Error(`unexpected ${url}`));
   },
 }));
@@ -82,10 +86,20 @@ const seatView = (items: NeedsYouItem[], count = items.length) => ({
   },
 });
 
+const GiB = 1024 ** 3;
+const diskBelow = {
+  freeBytes: 19.1 * GiB,
+  totalBytes: 926 * GiB,
+  floorBytes: 20 * GiB,
+  belowFloor: true,
+};
+
 async function show() {
   render(
     <MemoryRouter>
-      <CosSeatsSection sessions={sessions} />
+      <DiskFloorProvider>
+        <CosSeatsSection sessions={sessions} />
+      </DiskFloorProvider>
     </MemoryRouter>,
   );
   await act(async () => {});
@@ -97,6 +111,7 @@ beforeEach(() => {
   api.seatNeeds = [seatView([seatItemFixture(Date.now())])];
   api.inbox = [inboxFeed([approvalFixture(Date.now())])];
   api.respond = [{ status: 200, body: { ok: true } }];
+  api.disk = [{ status: 200, body: { floor: { ...diskBelow, belowFloor: false } } }];
   api.calls = [];
 });
 afterEach(() => {
@@ -130,7 +145,7 @@ describe('CosSeatCard seat state', () => {
     expect(within(card).getByRole('button', { name: 'Mitzo seat info' })).toBeTruthy();
   });
 
-  it('shows all three permanent seats compactly, in the store’s order', async () => {
+  it('shows the default seats compactly, in the store’s order', async () => {
     api.seats = [
       {
         status: 200,
@@ -141,7 +156,7 @@ describe('CosSeatCard seat state', () => {
     const titles = screen
       .getAllByRole('heading', { level: 2 })
       .map((heading) => heading.textContent);
-    expect(titles).toEqual(['Mitzo', 'Work CoS', 'Personal CoS']);
+    expect(titles).toEqual(['Seats', 'Mitzo', 'Work CoS', 'Personal CoS']);
     const work = screen.getByRole('region', { name: 'Work CoS' });
     expect(within(work).getByText('No term')).toBeTruthy();
     expect(within(work).getByText('No chat holds the seat yet.')).toBeTruthy();
@@ -150,6 +165,32 @@ describe('CosSeatCard seat state', () => {
     fireEvent.click(within(work).getByRole('button', { name: 'Show Needs you: 1' }));
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Needs you' }));
   });
+
+  for (const count of [1, 3, 8])
+    it(`lays out ${count} seat${count === 1 ? '' : 's'} as one card each, in order`, async () => {
+      // The first seat is personal here, so Needs you across chats comes from a work seat.
+      const seats = seatSummariesFixture(count + 1).slice(1);
+      api.seats = [{ status: 200, body: { seats } }];
+      await show();
+      const titles = screen
+        .getAllByRole('heading', { level: 2 })
+        .map((heading) => heading.textContent)
+        .slice(1);
+      expect(titles).toEqual(seats.map((summary) => summary.seat.title));
+      expect(document.querySelector('.cos-seat-grid')?.getAttribute('data-count')).toBe(
+        String(count),
+      );
+      for (const summary of seats)
+        expect(
+          screen.getByRole('button', { name: `${summary.seat.title} seat info` }),
+        ).toBeTruthy();
+      const firstWork = seats.find((summary) => summary.seat.seatClass === 'work');
+      const needsCalls = api.calls.filter((call) => call.url.includes('/needs-you'));
+      expect(needsCalls.map((call) => call.url)).toEqual(
+        firstWork ? [`/api/seats/${firstWork.seat.id}/needs-you?scope=all`] : [],
+      );
+      expect(screen.getByRole('button', { name: 'Manage seats' })).toBeTruthy();
+    });
 
   it('marks a seat with a pending chat request', async () => {
     const waiting = {
@@ -195,8 +236,13 @@ describe('CosSeatCard seat state', () => {
   it('reports seats that have not been set up, or have no term, without a green state', async () => {
     api.seats = [{ status: 200, body: { seats: [] } }];
     await show();
-    expect(screen.getByText('Not set up')).toBeTruthy();
-    expect(screen.getByText('No seats have been set up yet.')).toBeTruthy();
+    expect(screen.getByText('No seats')).toBeTruthy();
+    expect(
+      screen.getByText('Add a seat to give a lasting role its own chat, ledgers and terms.'),
+    ).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Add a seat' })).toBeTruthy();
+    // Archived seats stay restorable when no active seat is left.
+    expect(screen.getByRole('button', { name: 'Manage seats' })).toBeTruthy();
     cleanup();
     const vacant = {
       ...seatSummaryFixture,
@@ -424,5 +470,64 @@ describe('CosSeatCard Needs you', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show 2 more' }));
     expect(screen.getAllByRole('listitem')).toHaveLength(7);
     expect(screen.getByText(/Showing 7 of 130/)).toBeTruthy();
+  });
+});
+
+describe('CosSeatCard Needs you: not enough disk', () => {
+  const diskTitle = 'Not enough disk: 19.1 GB free, need 20 GB';
+
+  it('leads with the seat view’s disk item and links to what can be reclaimed', async () => {
+    const disk: NeedsYouItem = {
+      id: 'disk:below-floor',
+      kind: 'disk',
+      title: diskTitle,
+      detail: 'Mitzo refuses new chats, workspaces and sub-agents until free space is back.',
+      relation: 'unlinked',
+      chat: null,
+      createdAt: Date.now(),
+      ageMs: 0,
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      inboxHref: null,
+      disk: { freeBytes: diskBelow.freeBytes, floorBytes: diskBelow.floorBytes, href: '/disk' },
+    };
+    api.seatNeeds = [seatView([seatItemFixture(Date.now()), disk])];
+    // The live reading also says below: still one row, from the seat view.
+    api.disk = [{ status: 200, body: { floor: diskBelow } }];
+    await show();
+    const rows = screen.getAllByRole('listitem');
+    expect(rows[0]!.textContent).toContain(diskTitle);
+    expect(screen.getAllByText(diskTitle)).toHaveLength(1);
+    expect(
+      within(rows[0]!).getByRole('link', { name: 'See what can be reclaimed: Mitzo' }),
+    ).toHaveProperty('pathname', '/disk');
+  });
+
+  it('adds the disk row from the live reading when Needs you falls back to Inbox', async () => {
+    api.seats = [{ status: 404 }];
+    api.disk = [{ status: 200, body: { floor: diskBelow } }];
+    await show();
+    const rows = screen.getAllByRole('listitem');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain(diskTitle);
+    expect(rows[1]!.textContent).toContain('Allow Bash?');
+    expect(api.calls.some((call) => call.url === '/api/disk/floor')).toBe(true);
+  });
+
+  it('shows no disk row above the floor or when the reading fails', async () => {
+    api.seats = [{ status: 404 }];
+    for (const reply of [
+      { status: 200, body: { floor: { ...diskBelow, belowFloor: false } } },
+      { status: 503, body: { error: 'unavailable' } },
+    ] as Reply[]) {
+      api.disk = [reply];
+      await show();
+      expect(screen.queryByText(diskTitle)).toBeNull();
+      const rows = screen.getAllByRole('listitem');
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.textContent).toContain('Allow Bash?');
+      cleanup();
+    }
   });
 });

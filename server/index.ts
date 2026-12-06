@@ -6,7 +6,12 @@ import { knowledgePrewarmDiagnostic, localKnowledgeStore } from './knowledge-sto
 import { createDeploymentRuntime } from './deployment-runtime.js';
 import { createDeploymentRouter } from './deployment-routes.js';
 import { getLocalCommit } from './git-version.js';
-import { assertQueueOperator, prMonitorController } from './app.js';
+import {
+  assertQueueOperator,
+  prMonitorController,
+  startSeatRotation,
+  stopSeatRotation,
+} from './app.js';
 import { setSessionActivityObserver } from './session-activity-events.js';
 import { closeTelosMainPublicationRuntime } from './telos-main-publication-runtime.js';
 import { startKnowledgePrewarming } from './knowledge-prewarming.js';
@@ -738,6 +743,8 @@ const sessionPrompts = initializeSessionPrompts(
   v2Ctx,
   prMonitorController,
 );
+// After the prompt queue: rotation moves check-ins and routes seat messages in it.
+startSeatRotation(sessionPrompts);
 const deploymentCommit = getLocalCommit();
 const deploymentRuntime = createDeploymentRuntime(v2Ctx, {
   commit: () => {
@@ -1438,6 +1445,7 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   closeTelosMainPublicationRuntime();
+  stopSeatRotation();
   await closeSessionPrompts();
   deploymentRuntime.close();
   closeTaskExecution();
@@ -1739,10 +1747,11 @@ checkPort(PORT).then(async (inUse) => {
       return suffix === '' || (!suffix.startsWith('..') && !isAbsolute(suffix));
     };
     const retentionSnapshots = join(repositoryState, 'retention-snapshots');
+    const retentionPolicy = repositoryMaintenance
+      ? resolveRetentionPolicy()
+      : { ...resolveRetentionPolicy(), mode: 'off' as const };
     const retention = startDiskRetention({
-      policy: repositoryMaintenance
-        ? resolveRetentionPolicy()
-        : { ...resolveRetentionPolicy(), mode: 'off' },
+      policy: retentionPolicy,
       snapshotRoot: retentionSnapshots,
       collectTargets: async () => {
         mkdirSync(retentionSnapshots, { recursive: true, mode: 0o700 });
@@ -1782,6 +1791,8 @@ checkPort(PORT).then(async (inUse) => {
       retention: retention.report,
       retentionPreview: retention.preview,
       releaseJournal: join(releaseRoot, '.release-retention.jsonl'),
+      spacePath: BASE_REPO || process.cwd(),
+      retentionMode: retentionPolicy.mode,
     });
 
     const UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 1000;

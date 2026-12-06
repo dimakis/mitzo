@@ -1,9 +1,12 @@
 import {
+  DEFAULT_SEAT_ROTATION_POLICY,
   SEAT_LEDGERS,
   SEAT_ROTATION_CONTEXT_PERCENT,
+  seatReadableLabels,
   type SeatBindingRequest,
   type SeatChatMembership,
   type SeatLedgerName,
+  type SeatRecord,
   type SeatSummary,
 } from '@mitzo/protocol';
 
@@ -24,6 +27,14 @@ export const COS_LEDGER_NAMES: Record<SeatLedgerName, string> = {
   workers: 'Workers',
   decisions: 'Decisions',
   incidents: 'Incidents',
+};
+/**
+ * One-line labels for the Today count tiles. The full ledger name stays in the
+ * tile's accessible name and tooltip; only "Merge queue" is too wide for a tile.
+ */
+export const COS_LEDGER_TILE_NAMES: Record<SeatLedgerName, string> = {
+  ...COS_LEDGER_NAMES,
+  merge_queue: 'Queue',
 };
 export const COS_LEDGER_ORDER: readonly SeatLedgerName[] = SEAT_LEDGERS;
 
@@ -55,7 +66,27 @@ export function isSeatSummary(value: unknown): value is SeatSummary {
   );
 }
 
-/** Classify one `GET /api/seats` reply. The server orders seats (Mitzo first). */
+/**
+ * Fill the slice 6 policy fields a server from before user-managed seats
+ * doesn't send, so a newer app never reads them as undefined.
+ */
+export function withSeatDefaults<T extends SeatSummary>(summary: T): T {
+  const seat = summary.seat as Partial<SeatRecord> & SeatSummary['seat'];
+  return {
+    ...summary,
+    seat: {
+      ...seat,
+      readableLabels: seat.readableLabels ?? seatReadableLabels(seat.seatClass),
+      rotation: seat.rotation ?? { ...DEFAULT_SEAT_ROTATION_POLICY },
+      symposiumProfileId: seat.symposiumProfileId ?? null,
+      order: seat.order ?? 0,
+      archivedAt: seat.archivedAt ?? null,
+      revision: seat.revision ?? 0,
+    },
+  };
+}
+
+/** Classify one `GET /api/seats` reply. The server orders seats as the operator set them. */
 export function cosSeatReadFrom(status: number, body: unknown): CosSeatRead {
   // A server without the seat store has no route: unavailable, not "no seat".
   if (status === 404) return { status: 'unavailable', reason: 'store_missing' };
@@ -65,7 +96,7 @@ export function cosSeatReadFrom(status: number, body: unknown): CosSeatRead {
   if (!body.seats.every(isSeatSummary))
     return { status: 'unavailable', reason: 'invalid_response' };
   return body.seats.length
-    ? { status: 'ready', summaries: body.seats as SeatSummary[] }
+    ? { status: 'ready', summaries: (body.seats as SeatSummary[]).map(withSeatDefaults) }
     : { status: 'not_set_up' };
 }
 
@@ -98,6 +129,12 @@ export function chatSeatMembership(
   return { chatId, memberships, requests };
 }
 
+/** The next term number: one after the last term ever held (a restored seat continues). */
+export function nextSeatTerm(summary: SeatSummary): number {
+  const ended = (summary.formerTerms ?? []).map((entry) => entry.term);
+  return Math.max(0, summary.seat.currentTerm?.term ?? 0, ...ended) + 1;
+}
+
 export function cosSeatChatPath(summary: SeatSummary): string | null {
   const term = summary.seat.currentTerm;
   return term ? `/chat/${encodeURIComponent(term.chatId)}` : null;
@@ -125,6 +162,7 @@ export function authorLabel(
 ): string {
   if (!updatedBy) return 'nobody yet';
   if (updatedBy === 'operator') return 'you (Mitzo)';
+  if (updatedBy === 'pr-watch') return 'PR Watch';
   return chatTitles.get(updatedBy) || `chat ${shortId(updatedBy)}`;
 }
 
@@ -154,6 +192,8 @@ export function seatErrorMessage(body: unknown, status: number): string {
   const known: Record<string, string> = {
     seat_term_held_elsewhere: 'This chat already holds another seat. End that term first.',
     seat_already_member: 'This chat already belongs to the seat.',
+    seat_worker_elsewhere:
+      'A chat works for one seat at a time. Remove it from its other seat first, so its pull requests feed one Merge queue.',
     seat_term_conflict: 'The seat changed while you were deciding. Check it and try again.',
     seat_snapshot_target_missing:
       'Set the Telos item for handover snapshots in Seat info before starting a new term.',
@@ -162,8 +202,12 @@ export function seatErrorMessage(body: unknown, status: number): string {
     binding_not_pending: 'This request was already decided.',
     telos_item_not_found: 'That Telos item doesn’t exist.',
     seat_store_unavailable: 'The seat store is unavailable. Nothing was changed.',
+    seat_archived: 'This seat is archived, so its history is read-only. Restore it first.',
+    seat_revision_conflict: 'The seat changed while you were editing. Reopen it and try again.',
+    seat_order_conflict: 'The seat list changed. Nothing was moved; try again.',
   };
   if (code && known[code]) return known[code];
+  // seat_in_use, seat_class_locked and seat_invalid carry readable server copy.
   const message = record(body) && typeof body.message === 'string' ? body.message : null;
   return message ?? `The seat request failed (${status}). Nothing was confirmed.`;
 }

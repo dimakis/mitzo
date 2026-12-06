@@ -14,7 +14,12 @@ import { createRequire } from 'node:module';
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { AuthoritySnapshot, identity, validatePath } from './sandbox-authority.js';
+import {
+  AuthoritySnapshot,
+  identity,
+  MAX_NATIVE_POLICY_ROOTS,
+  validatePath,
+} from './sandbox-authority.js';
 import type { SandboxWorkerPayload } from './sandboxed-command-worker.js';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -213,7 +218,7 @@ export async function executePrivateNativeFileHelper(options: PrivateNativeFileH
   );
   const maxOutputBytes = privateData(options, 'maxOutputBytes');
   const deniedRoots = freezeNativeReadExclusions(
-    privateArray(privateData(options, 'deniedRoots'), 256) as string[],
+    privateArray(privateData(options, 'deniedRoots'), MAX_NATIVE_POLICY_ROOTS) as string[],
   );
   if (
     !privateLiteral(cwd) ||
@@ -405,7 +410,7 @@ export async function executePrivateRepositoryStagingCheckout(
   const baseOid = privateData(options, 'baseOid'),
     objectFormat = privateData(options, 'objectFormat');
   const deniedRoots = freezeNativeReadExclusions(
-    privateArray(privateData(options, 'deniedRoots'), 256) as string[],
+    privateArray(privateData(options, 'deniedRoots'), MAX_NATIVE_POLICY_ROOTS) as string[],
   );
   if (
     typeof sync !== 'function' ||

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NotificationStore } from '../notification-store.js';
+import { InboxQuery } from '@mitzo/protocol';
 
 const approval = {
   id: 'permission:p1',
@@ -183,6 +184,82 @@ describe('notification archive', () => {
     } finally {
       store.close();
       rmSync(dir, { recursive: true });
+    }
+  });
+});
+
+describe('derived feed columns', () => {
+  const query = (patch: Partial<InboxQuery>) =>
+    InboxQuery.parse({ view: 'all', limit: 50, ...patch });
+  const inbox = (agent: string, needsAttention: boolean) => ({
+    agent,
+    tags: [],
+    category: 'alert' as const,
+    severity: 'warning' as const,
+    needsAttention,
+    status: 'pending',
+  });
+  it('backfills existing records once and keeps every later write consistent', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'notification-derived-'));
+    const path = join(dir, 'state.db');
+    try {
+      const old = new Database(path);
+      old.exec(`CREATE TABLE notifications (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, perm_id TEXT, created_at INTEGER NOT NULL,
+        expires_at INTEGER, data TEXT NOT NULL, read_at INTEGER, resolved_at INTEGER, resolution TEXT,
+        delivery_at INTEGER, delivery_status TEXT, delivery_attempts INTEGER NOT NULL DEFAULT 0
+      )`);
+      const insert = old.prepare(
+        'INSERT INTO notifications(id,kind,created_at,data) VALUES(?,?,?,?)',
+      );
+      const record = (id: string, inboxFilename: unknown, agent: string) =>
+        JSON.stringify({
+          id,
+          kind: 'update',
+          title: id,
+          body: '',
+          inboxFilename,
+          inbox: inbox(agent, true),
+          createdAt: 1,
+        });
+      insert.run('inbox:legacy.md', 'update', 1, record('inbox:legacy.md', 'legacy.md', 'legacy'));
+      insert.run('malformed', 'update', 2, '{not json');
+      insert.run('inbox:bad-name', 'update', 3, record('inbox:bad-name', 7, 'bad_name'));
+      insert.run(
+        'session:s1',
+        'question',
+        4,
+        JSON.stringify({ id: 'session:s1', kind: 'question', title: 'Q', body: '', createdAt: 4 }),
+      );
+      old.close();
+      const store = new NotificationStore(path);
+      try {
+        const needs = store.inboxFeed(query({ view: 'needs' }));
+        // Malformed records and non-text source names stay hidden, as before.
+        expect(needs.items.map((item) => item.id)).toEqual(['session:s1', 'inbox:legacy.md']);
+        expect(needs.sources).toEqual(['legacy']);
+        expect(needs.needsYou).toBe(2);
+        // A later content update re-derives the columns through the trigger.
+        store.syncInbox(
+          {
+            id: 'inbox:legacy.md',
+            kind: 'update',
+            title: 'Legacy',
+            body: '',
+            inboxFilename: 'legacy.md',
+            inbox: inbox('renamed', false),
+          },
+          1,
+        );
+        const renamed = store.inboxFeed(query({ source: 'renamed' }));
+        expect(renamed.items.map((item) => item.id)).toEqual(['inbox:legacy.md']);
+        expect(renamed.needsYou).toBe(1);
+        expect(renamed.sources).toEqual(['renamed']);
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
