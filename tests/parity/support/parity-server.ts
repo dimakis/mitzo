@@ -1,6 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -213,6 +222,25 @@ export async function createParityServer(options: { modelUrl: string }) {
       clearTimeout(timer);
     },
     log: () => readFile(logPath(generation), 'utf8').catch(() => ''),
+    /**
+     * Where Claude Code saved this session's conversation, under the server's
+     * own temporary home (`.claude/projects/<cwd>/<session id>.jsonl`), or
+     * null while it has not written it yet. Claude Code resumes a session from
+     * this file after a restart. A file vanishing mid-walk (Claude Code creates
+     * and removes files under .claude) only means "not yet"; any other error
+     * is thrown so it is reported as itself, not as a save timeout.
+     */
+    async agentHistoryPath(sessionId: string): Promise<string | null> {
+      let entries: string[];
+      try {
+        entries = await readdir(dirs.home, { recursive: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+      }
+      const found = entries.find((entry) => basename(entry) === `${sessionId}.jsonl`);
+      return found ? join(dirs.home, found) : null;
+    },
     async dispose() {
       await this.kill();
       // Opt-in evidence for debugging and CI artifacts: the server's own logs.

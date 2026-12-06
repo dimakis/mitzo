@@ -1,3 +1,4 @@
+import { rm } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import {
   bashTurn,
@@ -43,6 +44,24 @@ describe.skipIf(!parityAvailable)('server restart', () => {
     return mark;
   }
 
+  /**
+   * Claude Code resumes a session from the conversation it saved to disk.
+   * Crashing before it has saved this turn races its first write; the
+   * resumed turn then fails with "No conversation found". Scenarios that
+   * assert the chat continues crash only after the save, and the missing
+   * conversation case is its own scenario below.
+   */
+  async function untilAgentSaved(sessionId: string, t: string) {
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const path = await parity.server.agentHistoryPath(sessionId);
+      if (path && readWitness(path)?.includes(`PARITY_ID ${t}`)) return path;
+      if (Date.now() > deadline)
+        throw new Error(`Claude Code did not save session ${sessionId} within 20 s`);
+      await pause(100);
+    }
+  }
+
   /** The chat works after the restart: a new message gets its answer. */
   async function expectChatContinues(device: ParityDevice) {
     const next = tag();
@@ -63,6 +82,7 @@ describe.skipIf(!parityAvailable)('server restart', () => {
     const t = tag();
     const sessionId = await device.open(textTurn(t, 30_000));
     await device.wireFrame('block_delta', (m) => m.sessionId === sessionId);
+    await untilAgentSaved(sessionId, t);
     await crashAndRecover(device, sessionId, 'mid-answer');
     expect(device.state().messages.running).toBe(false);
     const texts = device.state().messages.messages.flatMap((m) => m.blocks.map((b) => b.content));
@@ -77,6 +97,7 @@ describe.skipIf(!parityAvailable)('server restart', () => {
     const sessionId = await device.open(slowBashTurn(t, witness, 15), 'auto');
     const toolUseId = await toolUseIdFor(parity.model, t);
     await toolAllowed(device, toolUseId);
+    await untilAgentSaved(sessionId, t);
     await crashAndRecover(device, sessionId, 'mid-tool');
     // Long enough for the command to have finished had it kept running or re-run.
     await pause(16_000);
@@ -132,21 +153,65 @@ describe.skipIf(!parityAvailable)('server restart', () => {
     expect(readWitness(witness)).toBeNull();
   }, 90_000);
 
-  // Mitzo's Claude runtime supports macOS only (its process boundary refuses
-  // other platforms). On Linux CI the resumed Claude Code turn after this
-  // crash ends with an error result before any model request, and the client
-  // gets no answer and no error. That is a property of running a macOS-only
-  // runtime elsewhere, so it is asserted only where Mitzo runs.
-  it.runIf(process.platform === 'darwin')(
-    'mid-approval: the chat continues after the restart',
+  it('mid-approval: the chat continues after the restart', async () => {
+    const device = await parity.client();
+    const t = tag();
+    const witness = `${parity.server.dirs.workspace}/crash-approval-next-${t}`;
+    const sessionId = await device.open(bashTurn(t, witness), 'agent');
+    await device.pendingPermission();
+    await untilAgentSaved(sessionId, t);
+    await crashAndRecover(device, sessionId, 'mid-approval (continue)');
+    await expectChatContinues(device);
+  }, 90_000);
+
+  // A crash can land before Claude Code has saved the conversation (as on a
+  // fast first turn), or its saved file can be lost. Removing the saved file
+  // makes that case deterministic. Today the resumed turn fails with "No
+  // conversation found" and ends silently: no answer and no error.
+  knownDivergence(
+    'a chat whose saved agent conversation is missing still answers or shows an error',
+    'the resume fails ("No conversation found") and the next message gets neither an answer nor an error',
     async () => {
       const device = await parity.client();
       const t = tag();
-      const witness = `${parity.server.dirs.workspace}/crash-approval-next-${t}`;
-      const sessionId = await device.open(bashTurn(t, witness), 'agent');
-      await device.pendingPermission();
-      await crashAndRecover(device, sessionId, 'mid-approval (continue)');
-      await expectChatContinues(device);
+      const sessionId = await device.open(textTurn(t));
+      await device.idle();
+      const saved = await untilAgentSaved(sessionId, t);
+      await rm(saved);
+      await crashAndRecover(device, sessionId, 'missing conversation');
+      // Wait for the end of the follow-up turn itself: a session_end after the
+      // follow-up's own user_message, so a session_end replayed during
+      // recovery cannot end the wait early.
+      const sent = device.wire.length;
+      const next = tag();
+      device.send(textTurn(next));
+      await device.until(
+        () => {
+          const after = device.wire.slice(sent);
+          const prompt = after.findIndex(
+            (m) =>
+              m.type === 'user_message' &&
+              m.sessionId === sessionId &&
+              String(m.text).includes(`PARITY_ID ${next}`),
+          );
+          return (
+            prompt >= 0 &&
+            after
+              .slice(prompt + 1)
+              .find((m) => m.type === 'session_end' && m.sessionId === sessionId)
+          );
+        },
+        'end of the follow-up turn',
+        45_000,
+      );
+      await device.idle();
+      return () => {
+        const answered = device.transcript().some((m) => m.text.includes(`Parity answer ${next}.`));
+        const errorShown =
+          device.wire.slice(sent).some((m) => m.type === 'error' && m.sessionId === sessionId) ||
+          Boolean(device.state().sendError);
+        expect(answered || errorShown).toBe(true);
+      };
     },
     90_000,
   );
