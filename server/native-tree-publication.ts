@@ -1,7 +1,7 @@
 import { repositoryGitEntrySizeLimit } from './repository-git-container-policy.js';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import type { NativeReadAnchor, NativeReadIdentity } from './native-file-operation.js';
-import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 export interface NativeExclusiveTreeEntry {
   readonly path: string;

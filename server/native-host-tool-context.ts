@@ -22,7 +22,7 @@ import { resolveTelosWorkRoleContext } from './telos-work-role-context.js';
 import type { NativeMainPublicationCall } from './telos-main-publication-host.js';
 import { MainPublicationAccountSchema } from './telos-main-publication-contract.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
-import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 type NativeCall = Parameters<CodexConversationOptions['executeTool']>[3];
 export { retainNativeHostToolOperator } from './native-host-tool-operator.js';

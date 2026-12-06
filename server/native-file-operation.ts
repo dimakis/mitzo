@@ -22,7 +22,7 @@ import {
   type NativePreparationObservationScratch,
   type NativePreparationObservationWitness,
 } from './native-preparation-observation.js';
-import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 // Python exposes openat via dir_fd on macOS/Linux. Node has no equivalent API.
 // Keep the helper embedded so tsc/deploy cannot omit a required runtime asset.

@@ -20,7 +20,7 @@ import {
   type NativeExclusiveTreeRequest,
 } from './native-tree-publication.js';
 import type { QualifiedLocalRepositoryPublication } from './qualified-local-repository-task.js';
-import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 export interface NativePreparationPublicationPlan {
   readonly version: 'prepared-repository-publication-v1';

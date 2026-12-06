@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { isAbsolute, resolve } from 'node:path';
 import type { NativeReadAnchor } from './native-file-operation.js';
-import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 const path = z
   .string()
   .min(1)

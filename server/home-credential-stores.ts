@@ -83,17 +83,9 @@ export const HOME_CREDENTIAL_STORES: ReadonlyArray<
   ['.viminfo', 'file'],
 ]);
 
-/**
- * Upper bound on any native policy root list (denied, readable, writable,
- * workspace, write-protected) in persisted snapshots, native helper plans and
- * composition. Denied roots are this fixed catalog (always present, so the
- * profile is stable within a turn), configured relocations and the
- * process-lifetime registry of retained private roots, which only grows until
- * restart. Production policies hold under 100 roots; 512 leaves headroom while
- * each consumer's existing byte budget (64 KiB) still bounds the payload.
- * Composition refuses an oversized policy explicitly; nothing is trimmed.
- */
-export const MAX_NATIVE_POLICY_ROOTS = 512;
+// The native root-list bound lives in sandbox-authority.ts, which is part of
+// the exact compiled native worker closure; re-exported here for callers.
+export { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 /**
  * `GH_CONFIG_DIR` for chat commands that receive the host login as GH_TOKEN.

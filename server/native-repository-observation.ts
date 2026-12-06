@@ -3,7 +3,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NativeFileHelperTransport } from './native-file-operation.js';
 import { PreparedTopologySchema, preparedTopologyPython } from './native-repository-topology.js';
-import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 const path = z
   .string()
   .min(1)

@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { MitzoMode } from '@mitzo/protocol';
 import { isDeepStrictEqual } from 'node:util';
 import { SessionRuntimeError } from './session-runtime-error.js';
-import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 /** Trusted selected execution policy, never a repository name, prompt or client
  * request. Configured scope is distinct from observed kernel enforcement. */

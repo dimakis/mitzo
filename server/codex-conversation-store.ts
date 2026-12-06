@@ -52,7 +52,7 @@ import {
   settledNativeEffectCalls,
   type SettledNativeEffects,
 } from './codex-interrupted-effects.js';
-import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 const HostBundleUpgrade = z.strictObject({
   version: z.literal(1),
   custody: HostCodexCustodySchema,
