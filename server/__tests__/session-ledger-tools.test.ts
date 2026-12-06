@@ -5,7 +5,12 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { SessionRegistry, type ManagedSession } from '@mitzo/harness';
 import { bindAgentLibraryTransport } from '../agent-library-transport.js';
 import { sessionCredentialTools } from '../session-credential-tools.js';
-import { installSeatLedgerRuntime } from '../session-ledger-tools.js';
+import { installSeatLedgerRuntime, ledgerToolDefinitions } from '../session-ledger-tools.js';
+import {
+  SEAT_LEDGER_ENTRY_EXAMPLES,
+  STORED_SEAT_LEDGERS,
+  describeSeatLedgerEntry,
+} from '@mitzo/protocol';
 import { credentialSdkPermission } from '../credential-sdk-tools.js';
 import { ordinarySdkConnectionHelperTools } from '../ordinary-sdk-helper-registration.js';
 import { agentToolCatalog } from '../agent-tool-catalog.js';
@@ -138,6 +143,45 @@ it('lets the seat term append with attribution and read every ledger plus Needs 
     historyAfterRevision: 0,
   });
   expect(history.body.history.writes).toHaveLength(1);
+});
+
+it('describes every ledger entry schema and refuses an invalid entry with its fields and an example', async () => {
+  const description = ledgerToolDefinitions[0].description;
+  for (const ledgerName of STORED_SEAT_LEDGERS) {
+    expect(description).toContain(`${ledgerName} data ${describeSeatLedgerEntry(ledgerName)}`);
+    expect(description).toContain(JSON.stringify(SEAT_LEDGER_ENTRY_EXAMPLES[ledgerName].data));
+  }
+  // The first live term's three refusals: pr shape, decision time and source.
+  const mergeQueue = await ledger('term-1', {
+    action: 'append',
+    ledger: 'merge_queue',
+    expectedRevision: 0,
+    requestId: '44444444-4444-4444-8444-444444444441',
+    source: 'PR Watch',
+    entries: [{ key: 'dimakis/mitzo#1', data: { pr: 'dimakis/mitzo#1' } }],
+  });
+  expect(mergeQueue).toEqual({
+    isError: true,
+    body: expect.objectContaining({
+      code: 'ledger_entry_invalid',
+      path: 'pr',
+      expected: describeSeatLedgerEntry('merge_queue'),
+      example: SEAT_LEDGER_ENTRY_EXAMPLES.merge_queue,
+    }),
+  });
+  const decision = await ledger('term-1', {
+    action: 'append',
+    ledger: 'decisions',
+    expectedRevision: 0,
+    requestId: '44444444-4444-4444-8444-444444444442',
+    source: 'chat',
+    entries: [{ key: 'd1', data: { decision: 'Ship it', by: 'Dimitri', at: 'today' } }],
+  });
+  expect(decision.body.issues.map((issue: { path: string }) => issue.path)).toEqual([
+    'at',
+    'source',
+  ]);
+  expect(decision.body.example).toEqual(SEAT_LEDGER_ENTRY_EXAMPLES.decisions);
 });
 
 it('returns the structured conflict and authorization diagnostics', async () => {

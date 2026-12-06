@@ -546,6 +546,18 @@ jobs:
           python3 scripts/ci-build-output.py restore ios-web "$RUNNER_TEMP/ci-ios-web/ci-ios-web.zip"
           cd frontend && CAPACITOR_WEB_DIR=dist-ios npx cap sync ios
 
+      # fastlane lists schemes before archiving; a fresh clone once had none
+      # ("No Schemes found", 2 Dec 2026, through the embedded workspace). One
+      # listing through that workspace proves the committed shared scheme.
+      # Packages resolve into the next step's DerivedData, so the build reuses
+      # them and nothing is left under ~/Library on the self-hosted runner.
+      - name: Require the shared App scheme for TestFlight
+        run: |
+          xcodebuild -list -json \
+            -workspace frontend/ios/App/App.xcodeproj/project.xcworkspace \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/mitzo-ios-build/SourcePackages" \
+            | python3 -c 'import json, sys; schemes = json.load(sys.stdin)["workspace"]["schemes"]; print("workspace schemes", schemes); sys.exit(0 if "App" in schemes else 1)'
+
       - name: Build iPhone app with Watch companion
         id: native-notification
         if: ${{ !cancelled() }}
@@ -658,6 +670,19 @@ jobs:
             throw new Error('Both SDK modes and the task runner must develop a repository through the real OS sandbox; skips are not qualification');
           }
           NODE
+      - name: Verify home credential store canaries stay unreadable through the real SDK sandbox
+        if: ${{ !cancelled() }}
+        env:
+          MITZO_TEST_OS_SANDBOX: '1'
+        run: |
+          npx vitest run server/__tests__/home-credential-canary.native.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=test-results/home-credential-canary.json
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const result = JSON.parse(readFileSync('test-results/home-credential-canary.json', 'utf8'));
+          if (!result.success || result.numPassedTests !== 3 || result.numPendingTests !== 0) {
+            throw new Error('All three home credential canary checks must execute through the real OS sandbox; skips are not qualification');
+          }
+          NODE
       - name: Verify Claude repository allocation under ancestor swaps
         if: ${{ !cancelled() }}
         env:
@@ -712,6 +737,7 @@ jobs:
           path: |
             test-results/claude-repository-setup.json
             test-results/claude-repository-allocation.json
+            test-results/home-credential-canary.json
             test-results/standalone-task-proofs.json
             test-results/native-repository-workflows-processes/
             test-results/native-repository-workflows/

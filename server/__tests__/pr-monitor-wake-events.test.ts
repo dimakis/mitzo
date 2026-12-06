@@ -10,6 +10,7 @@ import {
   type PrMonitorReadRequest,
 } from '../pr-monitor-observer.js';
 import { createPrMonitorGitHubReader } from '../pr-monitor-github.js';
+import type { PrMonitorObservation } from '@mitzo/protocol';
 
 const id = '9c6bb0d4-081f-4f55-86f8-60c703452053',
   head = 'a'.repeat(40),
@@ -50,8 +51,10 @@ type State = {
   conflict?: boolean;
   ci: unknown[];
   reviews: unknown[];
+  headThreads?: number;
+  createdAt?: number;
 };
-function fixture() {
+function fixture(options: { published?: (view: PrMonitorObservation) => void } = {}) {
   const store = new EventStore(':memory:');
   stores.push(store);
   store.upsertSession({ sessionId: 'chat' });
@@ -111,8 +114,15 @@ function fixture() {
             state: github.state,
             mergeable: github.mergeable,
             conflict: github.conflict ?? false,
+            ...(github.createdAt !== undefined ? { createdAt: github.createdAt } : {}),
           }
-        : { items: r.resource === 'ci' ? github.ci : github.reviews, hasNext: false },
+        : {
+            items: r.resource === 'ci' ? github.ci : github.reviews,
+            hasNext: false,
+            ...(r.resource === 'reviews' && github.headThreads !== undefined
+              ? { threads: github.headThreads }
+              : {}),
+          },
   }));
   const observer = new PrMonitorObserver({
     store: store.prMonitor,
@@ -122,6 +132,7 @@ function fixture() {
     reserve: () => undefined,
     now: () => now,
     eligibleAuthors: ['trusted'],
+    published: options.published,
   });
   const view = () => store.prMonitor.read('ordinary:user', 'chat', id);
   const outbox = () => {
@@ -207,6 +218,27 @@ it('wakes on CI green and on a Centaur merge verdict, once each, and backs off a
   expect(f.view().events).toHaveLength(events);
 });
 
+it('wakes a merge verdict with open follow-ups as actionable, not approved', async () => {
+  // Every in-repo gate needs a clean LGTM (Dimitri, 5 Dec 2026), so a chat
+  // must be told to fix the follow-ups rather than that the PR is ready.
+  const f = fixture();
+  await f.observe(); // baseline
+  f.github.reviews = [
+    {
+      ...centaur('merge'),
+      state: 'changes_requested',
+      findings: [{ id: 'centaur-follow-ups', revision: 'r1', blocking: true, resolved: false }],
+    },
+  ];
+  await f.observe();
+  const kinds = f.outbox().map((e) => e.kind);
+  expect(kinds).toContain('review_actionable');
+  expect(kinds).not.toContain('review_approved');
+  expect(f.outbox().find((e) => e.kind === 'review_actionable')!.summary).toBe(
+    'Centaur recommends merge but lists follow-up or deferred findings; fix them for a clean LGTM.',
+  );
+});
+
 it('wakes for human_decision, merge conflicts and new review threads', async () => {
   const f = fixture();
   await f.observe(); // baseline
@@ -267,56 +299,64 @@ it('chooses the refresh interval from CI, verdict and mergeability', () => {
   );
 });
 
-it('reads no job page for runs that completed without failure', async () => {
+it('reads CI as one check-runs page plus commit statuses, with the Centaur gate kept apart', async () => {
   const endpoints: string[] = [];
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
     observeQuota: () => undefined,
+    centaurStatusLogin: () => 'Centaur-Status[bot]',
     transport: async (endpoint) => {
       endpoints.push(endpoint);
       return {
         status: 200,
         headers: {},
-        data: endpoint.includes('/jobs')
-          ? {
-              total_count: 1,
-              jobs: [
-                {
-                  id: 90,
-                  name: 'test',
-                  status: 'completed',
-                  conclusion: 'failure',
-                  head_sha: head,
-                  run_id: 3,
-                  run_attempt: 1,
-                  completed_at: '2026-12-03T10:00:00Z',
-                },
-              ],
-            }
+        data: endpoint.includes('/statuses?')
+          ? [
+              {
+                id: 5,
+                context: 'Centaur final LGTM',
+                state: 'pending',
+                updated_at: '2026-12-03T10:00:00Z',
+                creator: { login: 'centaur-status[bot]' },
+              },
+              {
+                id: 6,
+                context: 'deploy/preview',
+                state: 'error',
+                updated_at: '2026-12-03T10:01:00Z',
+              },
+            ]
           : {
               total_count: 3,
-              workflow_runs: [1, 2, 3].map((n) => ({
-                id: n,
-                workflow_id: n,
-                run_number: 1,
-                run_attempt: 1,
+              check_runs: [1, 2, 3].map((n) => ({
+                id: 90 + n,
+                name: `job ${n}`,
                 head_sha: head,
                 status: 'completed',
                 conclusion: ['success', 'skipped', 'failure'][n - 1],
+                started_at: '2026-12-03T09:00:00Z',
+                completed_at: '2026-12-03T10:00:00Z',
+                html_url: `https://github.com/owner/repo/actions/runs/3/job/${90 + n}`,
+                app: { id: 15368 },
+                check_suite: { id: 3 },
               })),
             },
       };
     },
   });
   const result = await reader(repoRequest('ci'));
-  // One runs page plus a job page for the failed run only.
-  expect(endpoints).toHaveLength(2);
-  expect(endpoints[1]).toContain('runs/3/attempts/1/jobs');
+  expect(endpoints).toEqual([
+    `/repos/owner/repo/commits/${head}/check-runs?filter=latest&per_page=100&page=1`,
+    `/repos/owner/repo/commits/${head}/statuses?per_page=100&page=1`,
+  ]);
   expect(result.data).toMatchObject({
+    gate: 'pending',
+    hasNext: false,
     items: [
-      { id: 'run:1', slot: 'workflow:1', status: 'passed' },
-      { id: 'run:2', status: 'skipped' },
-      { id: '90', status: 'failed', completedAt: '2026-12-03T10:00:00Z' },
+      { id: '91', slot: 'check:15368:3:job 1', status: 'passed' },
+      { id: '92', status: 'skipped' },
+      { id: '93', status: 'failed', completedAt: '2026-12-03T10:00:00Z' },
+      { id: 'status:6', slot: 'status:deploy/preview', status: 'failed' },
     ],
   });
 });
@@ -347,7 +387,7 @@ it('reports merge conflicts and only new top-level review threads on the current
     state: 'COMMENTED',
     submitted_at: '2026-12-03T09:00:00Z',
     user: { login: 'trusted' },
-    body: `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **1** issue(s).\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`,
+    body: `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`,
   };
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
@@ -392,6 +432,7 @@ it('reports merge conflicts and only new top-level review threads on the current
         revision: '2026-12-03T09:00:00Z',
         state: 'approved',
         verdict: 'merge',
+        issues: 0,
         findings: [],
       },
       {
@@ -405,12 +446,15 @@ it('reports merge conflicts and only new top-level review threads on the current
       },
     ],
     hasNext: false,
+    // Every top-level thread on this head counts, whoever opened it,
+    // including the Centaur review's inline thread 505; only eligible reviewers wake the chat.
+    threads: 3,
   });
 });
 
 it('skips a malformed Centaur comment instead of blinding the whole Watch', async () => {
   const malformed = `<!-- centaur:sha:${head} -->\n## Centaur Review\nno convergence section`;
-  const valid = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **1** issue(s).\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`;
+  const valid = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`;
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
     observeQuota: () => undefined,
@@ -434,4 +478,39 @@ it('skips a malformed Centaur comment instead of blinding the whole Watch', asyn
   expect((await reader(repoRequest('reviews'))).data).toMatchObject({
     items: [{ id: '2', source: 'comment', state: 'approved', verdict: 'merge', findings: [] }],
   });
+});
+
+it('publishes CI, head threads and the PR open time, and forwards each published view', async () => {
+  const published: PrMonitorObservation[] = [];
+  const f = fixture({ published: (view) => published.push(view) });
+  f.github.createdAt = 500;
+  f.github.headThreads = 1;
+  // A skipped job passes both the merge gate and PR Watch's CI, as on GitHub.
+  f.github.ci = [job('passed'), job('skipped', { id: 'job-2', slot: 'workflow:1/job:lint' })];
+  f.github.reviews = [centaur('merge')];
+  await f.observe();
+  expect(f.view().snapshot).toMatchObject({
+    ci: 'passed',
+    threads: 1,
+    openedAt: 500,
+    verdict: 'merge',
+  });
+  // The retired ciGate is no longer written.
+  expect(f.view().snapshot).not.toHaveProperty('ciGate');
+  expect(published.map((view) => view.snapshot?.threads)).toEqual([1]);
+  f.github.ci = [job('cancelled')];
+  await f.observe();
+  expect(f.view().snapshot?.ci).toBe('partial');
+});
+
+it('keeps the Watch running when the published-view consumer throws', async () => {
+  const f = fixture({
+    published: () => {
+      throw new Error('feed down');
+    },
+  });
+  f.github.ci = [job('passed')];
+  await f.observe();
+  expect(f.view().refreshState).toBe('current');
+  expect(f.view().failureCount).toBe(0);
 });

@@ -570,6 +570,7 @@
 .seat-pills button:focus-visible,
 .seat-ledgers-back:focus-visible,
 .seat-ledger-row-main:focus-visible,
+.seat-merge-owner:focus-visible,
 .seat-agent-record:focus-visible,
 .seat-primary:focus-visible {
   outline: 2px solid var(--color-accent);
@@ -581,6 +582,15 @@
   border-radius: var(--radius-panel);
   background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface));
   font-size: var(--text-sm);
+}
+/* Term rotation: a stuck turn is danger, a rotation in progress is info. */
+.seat-banner[data-tone='danger'] {
+  border-color: color-mix(in srgb, var(--color-danger) 45%, var(--color-border));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--color-surface));
+}
+.seat-banner[data-tone='info'] {
+  border-color: color-mix(in srgb, var(--color-info) 45%, var(--color-border));
+  background: color-mix(in srgb, var(--color-info) 8%, var(--color-surface));
 }
 .seat-banner p {
   margin: 0 0 var(--space-2);
@@ -749,6 +759,20 @@
 .seat-ledger-row-go {
   display: inline-flex;
   color: var(--color-muted);
+}
+/* Merge queue: the owner chat link sits under the PR row (never nested in it). */
+.seat-merge-owner {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height);
+  margin-top: calc(-1 * var(--space-2));
+  color: var(--color-accent);
+  font-size: var(--text-xs);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.seat-merge-owner:hover {
+  text-decoration: underline;
 }
 .seat-ledger-empty {
   font-size: var(--text-sm);

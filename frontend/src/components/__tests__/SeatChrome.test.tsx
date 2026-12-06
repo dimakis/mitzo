@@ -281,6 +281,101 @@ describe('SeatLedgers', () => {
     );
   });
 
+  it('shows PR Watch-fed rows with gate facts, gate-ready, owner chat and age, and live worker state', async () => {
+    const fedRow = (number: number, data: Record<string, unknown>) => ({
+      key: `dimakis/mitzo#${number}`,
+      revision: 3,
+      updatedBy: 'pr-watch',
+      updatedAt: at,
+      source: 'PR Watch: ready',
+      label: 'work',
+      data: {
+        pr: { repo: 'dimakis/mitzo', number },
+        head: 'f2f694241e27d6fff3b0a5540efcbefc6a431ca7',
+        ownerChatId: 'w1',
+        openedAt: at - 2 * 3_600_000,
+        ...data,
+      },
+    });
+    route('GET', '/api/seats/mitzo/ledgers/merge_queue', {
+      ...mergeQueue,
+      revision: 3,
+      updatedBy: 'pr-watch',
+      entries: [
+        fedRow(1531, {
+          title: 'Seat feeds',
+          ci: 'pending',
+          centaurOnHead: 'none',
+          gate: 'waiting',
+          threads: 0,
+          mergeable: 'unknown',
+          gateReady: false,
+        }),
+        fedRow(1528, {
+          title: 'Rotation',
+          ci: 'green',
+          centaurOnHead: 'merge',
+          gate: 'ready',
+          threads: 0,
+          mergeable: 'yes',
+          gateReady: true,
+        }),
+      ],
+    });
+    route('GET', '/api/seats/mitzo/ledgers/workers', {
+      ...workers,
+      entries: [
+        {
+          ...workers.entries[0],
+          data: { ...workers.entries[0].data, task: 'Seat feeds', telosItemId: '5d4d4bbe2be9e585' },
+        },
+      ],
+      runtime: {
+        w1: {
+          chatId: 'w1',
+          title: 'Symposium PRs',
+          state: 'idle',
+          lastActivityAt: at,
+          telosItemId: '5d4d4bbe2be9e585',
+          prs: ['dimakis/mitzo#1528', 'dimakis/mitzo#1531'],
+        },
+      },
+    });
+    render(
+      <MemoryRouter>
+        <Harness />
+      </MemoryRouter>,
+    );
+    await settle();
+    const rows = screen.getAllByRole('listitem');
+    // Gate-ready first, then the rest.
+    expect(
+      rows.map((row) => row.querySelector('.seat-ledger-row-text > span')?.textContent),
+    ).toEqual(['#1528 Rotation', '#1531 Seat feeds']);
+    expect(rows[0]!.textContent).toContain(
+      'f2f69424 CI green · Centaur merge · 0 threads on head · mergeable · opened',
+    );
+    expect(within(rows[0]!).getByText('gate ready')).toBeTruthy();
+    expect(within(rows[1]!).getByText('waiting')).toBeTruthy();
+    expect(rows[1]!.textContent).toContain('CI running · no Centaur verdict');
+    const owner = within(rows[0]!).getByRole('link', { name: 'Open owner chat: Symposium PRs' });
+    expect(owner.getAttribute('href')).toBe('/chat/w1');
+    expect(
+      within(rows[0]!)
+        .getByRole('link', { name: /#1528 Rotation/ })
+        .getAttribute('href'),
+    ).toBe('https://github.com/dimakis/mitzo/pull/1528');
+    expect(screen.getByText(/last written by PR Watch/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Workers, 5' }));
+    await settle();
+    const worker = screen.getByRole('link', { name: /Symposium PRs/ });
+    expect(worker.textContent).toContain(
+      'Seat feeds · Telos 5d4d4bbe2be9e585 · #1528, #1531 · active',
+    );
+    expect(within(worker).getByText('idle')).toBeTruthy();
+  });
+
   it('reports an unreadable ledger instead of an empty one', async () => {
     route('GET', '/api/seats/mitzo/ledgers/merge_queue', { error: 'boom' }, 503);
     render(
@@ -331,10 +426,18 @@ describe('SeatChatRow', () => {
       workerChatIds: ['w1'],
       formerTerms: [{ chatId: 'old-term', term: 2 }],
     };
-    render(<SeatChatRow chatId="old-term" summaries={[withMembers]} onOpenLedgers={() => {}} />);
+    render(
+      <MemoryRouter>
+        <SeatChatRow chatId="old-term" summaries={[withMembers]} onOpenLedgers={() => {}} />
+      </MemoryRouter>,
+    );
     expect(
       screen.getByRole('button', { name: /Mitzo · Term 2 ended · read-only history/ }),
     ).toBeTruthy();
+    // A former term links the chat that holds the seat now.
+    expect(screen.getByRole('link', { name: 'Open Term 3' }).getAttribute('href')).toBe(
+      '/chat/chat%2F16a7bade',
+    );
     cleanup();
     render(<SeatChatRow chatId="w1" summaries={[withMembers]} onOpenLedgers={() => {}} />);
     expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
@@ -344,6 +447,36 @@ describe('SeatChatRow', () => {
     render(<SeatChatRow chatId="old-term" summaries={[both]} onOpenLedgers={() => {}} />);
     expect(screen.getByRole('button', { name: /Mitzo worker/ })).toBeTruthy();
     expect(screen.queryByText(/read-only history/)).toBeNull();
+  });
+
+  it('shows a stuck seat turn with its rotation time, Start it now and a disabled Settle', async () => {
+    const stuckSince = Date.now() - 2 * 60_000;
+    const stuck = {
+      ...seatSummaryFixture,
+      rotation: {
+        seat: 'mitzo',
+        term: 3,
+        termChatId: 'chat/16a7bade',
+        context: 0.7,
+        stuckSince,
+        rotatesAt: stuckSince + 5 * 60_000,
+        waiting: null,
+        rotation: null,
+        settleAvailable: false as const,
+      },
+    };
+    route('POST', '/api/seats/mitzo/rotate', { id: 'r1' }, 202);
+    render(<SeatChatRow chatId="chat/16a7bade" summaries={[stuck]} onOpenLedgers={() => {}} />);
+    await settle();
+    const banner = screen.getByRole('alert', { name: 'Mitzo term rotation' });
+    expect(banner.textContent).toMatch(/This seat turn is stuck/);
+    expect(banner.textContent).toMatch(/Term 4 starts automatically at .* \(in 3 min\)/);
+    const settleButton = within(banner).getByRole('button', { name: 'Settle and continue' });
+    expect((settleButton as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(within(banner).getByRole('button', { name: 'Start it now' }));
+    });
+    expect(api.calls.at(-1)).toMatchObject({ method: 'POST', url: '/api/seats/mitzo/rotate' });
   });
 
   it('asks the operator about a pending binding request', async () => {

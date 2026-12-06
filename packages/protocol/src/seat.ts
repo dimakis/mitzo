@@ -116,6 +116,9 @@ export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
 const telosItemIdInput = z.string().regex(/^[a-z0-9]{8,64}$/);
 const profileIdInput = z.string().regex(/^[A-Za-z0-9][\w.:-]{0,127}$/);
+/** Seat charters (seat-charter.ts): operator instructions; null restores the default. */
+export const SEAT_CHARTER_MAX_CHARS = 8000;
+export const SeatCharterText = z.string().trim().min(1).max(SEAT_CHARTER_MAX_CHARS);
 export const SEAT_TITLE_MAX = 80;
 export const SEAT_SCOPE_MAX = 500;
 
@@ -129,6 +132,8 @@ export const SeatCreateInput = z.strictObject({
   rotation: SeatRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
+  charter: SeatCharterText.nullable().optional(),
+  workerCharter: SeatCharterText.nullable().optional(),
 });
 export type SeatCreateInput = z.infer<typeof SeatCreateInput>;
 /**
@@ -145,6 +150,10 @@ export const SeatUpdateInput = z.strictObject({
   rotation: SeatRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
+  /** Term charter; null restores the built-in default. */
+  charter: SeatCharterText.nullable().optional(),
+  /** Worker charter; null restores the built-in default. */
+  workerCharter: SeatCharterText.nullable().optional(),
 });
 export type SeatUpdateInput = z.infer<typeof SeatUpdateInput>;
 /** `POST /api/seats/order`: every active seat id, in the new order. */
@@ -170,6 +179,21 @@ export const MergeQueueEntryData = z.strictObject({
   deployReadySha: sha.optional(),
   postDeployChecks: z.array(text(240)).max(20).optional(),
   note: text(1000).optional(),
+  // Filled by the PR Watch feed (slice 5). Only PR Watch sets these; any
+  // other writer's values are replaced by the row's current ones.
+  /** Open review threads on the head (see docs: GitHub REST shows no resolution). */
+  threads: z.number().int().nonnegative().optional(),
+  mergeable: z.enum(['yes', 'no', 'unknown']).optional(),
+  /** PR Watch's gate readiness for this head (describePrMonitor gateReady). */
+  gateReady: z.boolean().optional(),
+  /** PR Watch's readiness label: what is still missing, or the ready caveat. */
+  gateLabel: text(240).optional(),
+  /** When gateReady last became true (epoch ms); kept while it stays true. */
+  readySince: z.number().int().nonnegative().optional(),
+  /** The chat that pushed and watches this PR. */
+  ownerChatId: text(200).optional(),
+  /** When the PR was opened on GitHub (epoch ms). */
+  openedAt: z.number().int().nonnegative().optional(),
 });
 /** Workers roster. A worker's own report must use its own chat id. */
 export const WorkerEntryData = z.strictObject({
@@ -179,7 +203,31 @@ export const WorkerEntryData = z.strictObject({
   state: z.enum(['live', 'busy', 'idle', 'stuck', 'offline']),
   lastReport: text(2000).optional(),
   reportsTo: text(200).optional(),
+  /** What the worker is doing now, in its own words. */
+  task: text(240).optional(),
+  /** The Telos slice or item the worker owns. */
+  telosItemId: text(200).optional(),
+  /** Pull requests the worker reports, as `owner/name#number`. */
+  prs: z
+    .array(z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/))
+    .max(20)
+    .optional(),
 });
+/** Merge queue row key for a pull request: `owner/name#number` (GitHub casing). */
+export const mergeQueueKey = (repo: string, number: number) => `${repo}#${number}`;
+/**
+ * Live state of a worker chat, derived from the Mitzo runtime at read time and
+ * never stored: busy (a turn is running or waiting on you), idle (open, no
+ * turn), offline (no live session). PRs are the open merge-queue rows the chat owns.
+ */
+export interface SeatWorkerRuntime {
+  chatId: string;
+  title: string | null;
+  state: 'busy' | 'idle' | 'offline';
+  lastActivityAt: number | null;
+  telosItemId: string | null;
+  prs: string[];
+}
 /** Decisions always link to the user's source message. */
 export const DecisionEntryData = z.strictObject({
   decision: text(2000),
@@ -256,6 +304,8 @@ export interface SeatLedgerView<L extends StoredSeatLedgerName = StoredSeatLedge
   updatedAt: number | null;
   /** Current rows (latest upsert per key, closed rows removed), ordered by key. */
   entries: SeatLedgerEntry<L>[];
+  /** Workers only: live runtime state per worker chat id (derived, never stored). */
+  runtime?: Record<string, SeatWorkerRuntime>;
 }
 
 export interface SeatTerm {
@@ -300,6 +350,13 @@ export interface SeatRecord {
    * it; a first term needs none, a later handover is refused without it.
    */
   telosItemId: string | null;
+  /**
+   * Operator-edited term charter (seat-charter.ts); null uses the built-in
+   * default for this seat id, or the generic charter.
+   */
+  charter: string | null;
+  /** Operator-edited charter for registered workers; null uses the default. */
+  workerCharter: string | null;
   createdAt: number;
   currentTerm: SeatTerm | null;
 }
@@ -347,9 +404,12 @@ export type NeedsYouScope = z.infer<typeof NeedsYouScope>;
 export interface NeedsYouItem {
   /** Notification id (the Inbox row this view is derived from). */
   id: string;
-  /** resume: timers Mitzo stopped retrying, offered as one operator resume.
-   * disk: free space is below the floor, so new chats, workspaces and sub-agents are refused. */
-  kind: 'approval' | 'question' | 'inbox' | 'resume' | 'disk';
+  /**
+   * resume: timers Mitzo stopped retrying, offered as one operator resume.
+   * disk: free space is below the floor, so new chats, workspaces and sub-agents are refused.
+   * merge_ready: gate-ready merge-queue PRs whose owner chat is offline or idle.
+   */
+  kind: 'approval' | 'question' | 'inbox' | 'resume' | 'disk' | 'merge_ready';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -394,6 +454,8 @@ export interface NeedsYouView {
   count: number;
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
+  /** Seat-derived sources that failed for this read; their items are missing. */
+  unavailable?: Array<'merge_ready'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;
@@ -404,6 +466,8 @@ export interface SeatSummary {
   /** Registered worker chats and ended terms, so a chat finds its seat role from this list. */
   workerChatIds?: string[];
   formerTerms?: Array<{ chatId: string; term: number }>;
+  /** Term rotation state (stuck turn, rotation in progress or retrying). */
+  rotation?: SeatRotationStatus | null;
 }
 /** `GET /api/seats/:id`: the summary plus term history, predecessors and readable labels. */
 export interface SeatDetail extends SeatSummary {
@@ -561,4 +625,125 @@ export function parseLedgerToolInput(
       entries: value.entries,
     },
   };
+}
+
+/**
+ * Term rotation contract (slice 4).
+ *
+ * A new term starts automatically, with no approval, when the current term
+ * reaches SEAT_ROTATION_CONTEXT_THRESHOLD of its context window (before any
+ * compaction), or SEAT_STUCK_ROTATION_MS after its turn became stuck. The
+ * threshold trigger waits for a check-in boundary (the term idle, no approval
+ * pending) and a minimum term length, unless the context is already at the
+ * compaction guard or a compaction has happened. Stuck turns rotate regardless.
+ */
+export const SEAT_ROTATION_CONTEXT_THRESHOLD = 0.75;
+/** Rotate even inside the minimum term length from here: compaction is near. */
+export const SEAT_ROTATION_COMPACTION_GUARD = 0.85;
+export const SEAT_STUCK_ROTATION_MS = 5 * 60_000;
+export const SEAT_MIN_TERM_MS = 2 * 60 * 60_000;
+/** Waits between rotation attempts after a failure (the last one repeats). */
+export const SEAT_ROTATION_RETRY_DELAYS_MS = [1, 2, 5, 10, 15, 30].map((m) => m * 60_000);
+
+export const SeatRotationTrigger = z.enum(['context', 'compaction', 'stuck', 'manual']);
+export type SeatRotationTrigger = z.infer<typeof SeatRotationTrigger>;
+/**
+ * planned: handover built, nothing created yet.
+ * launching: the new chat is being prepared (its launch identity is retained).
+ * term_committed: the new chat holds the seat; check-ins may not have moved yet.
+ * completed: check-ins, PR Watch and routing follow the new term.
+ * superseded: another term took the seat first; this rotation holds nothing.
+ */
+export const SeatRotationState = z.enum([
+  'planned',
+  'launching',
+  'term_committed',
+  'completed',
+  'superseded',
+]);
+export type SeatRotationState = z.infer<typeof SeatRotationState>;
+
+/** What moved with the seat. */
+export interface SeatRotationMoves {
+  timers: string[];
+  queuedMessages: number;
+  prSubscriptions: string[];
+  /** Auto-fix runs commands in its chat; it is revoked, never carried silently. */
+  autoFixRevoked: string[];
+  /** Subscriptions left behind (for example the new chat already watches that PR). */
+  prSkipped: Array<{ id: string; reason: string }>;
+  /** PR Watch is waiting to bind the new chat since this time (retried). */
+  prPendingSince?: number | null;
+  /** An Incident is open for a PR Watch move that stayed pending. */
+  prIncident?: boolean;
+}
+export interface SeatRotationReceipt {
+  /** Handover id shown in the new chat: h-<first 8 hex of the rotation id>. */
+  handoverId: string;
+  rotationId: string;
+  seat: string;
+  fromTerm: number;
+  toTerm: number;
+  fromChatId: string;
+  toChatId: string;
+  trigger: SeatRotationTrigger;
+  reason: string;
+  startedAt: number;
+  completedAt: number;
+  ledgerRevisions: Record<StoredSeatLedgerName, number> | null;
+  snapshot: SeatSnapshotReceipt | null;
+  /** The handover command in the new chat: acknowledged by the provider,
+   * admitted (its turn is the chat's own), or recorded with a failure. */
+  handover: 'accepted' | 'admitted' | 'failed';
+  moves: SeatRotationMoves;
+}
+export interface SeatRotation {
+  id: string;
+  handoverId: string;
+  seat: string;
+  fromTerm: number;
+  fromChatId: string;
+  trigger: SeatRotationTrigger;
+  reason: string;
+  state: SeatRotationState;
+  newChatId: string | null;
+  attempts: number;
+  lastError: { code: string; message: string; at: number } | null;
+  nextAttemptAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  receipt: SeatRotationReceipt | null;
+}
+/** The seat's rotation state for the seat row, Today card and stuck banner. */
+export interface SeatRotationStatus {
+  seat: string;
+  term: number | null;
+  termChatId: string | null;
+  /** Context use of the current term (0..1), null when not reported. */
+  context: number | null;
+  /** The current term's turn has had an unconfirmed outcome since this time. */
+  stuckSince: number | null;
+  /** When the automatic rotation will start (stuck: stuckSince + 5 min). */
+  rotatesAt: number | null;
+  /** Why a due rotation waits: min_term, busy, or manual (the seat's policy:
+   * the operator starts it). */
+  waiting: 'min_term' | 'busy' | 'manual' | null;
+  /** The open rotation, or the latest one when none is open. */
+  rotation: SeatRotation | null;
+  /** "Settle and continue" stays disabled until settling a stuck seat turn is supported. */
+  settleAvailable: false;
+}
+/** A chat's place in a seat: the current term or a former (read-only) term. */
+export interface SeatChatRole {
+  seat: string;
+  title: string;
+  role: 'term' | 'former_term';
+  term: number;
+  currentTerm: number | null;
+  currentChatId: string | null;
+}
+/** Peer address that names a seat rather than one chat: `seat:<id>`. */
+export const SEAT_ADDRESS_PREFIX = 'seat:';
+export function seatHandoverId(rotationId: string) {
+  return `h-${rotationId.replace(/-/g, '').slice(0, 8)}`;
 }

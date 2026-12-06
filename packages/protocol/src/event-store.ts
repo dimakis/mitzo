@@ -3146,6 +3146,37 @@ export class EventStore {
     );
   }
 
+  /** The durable terminal outcome of a Claude SDK command that settlement
+   * failed (restart, ended runtime or failed startup): its claim is consumed,
+   * its send failed, and its sanctioned notice names the outcome. Such a command
+   * can never run, so a device may retire its retained copy. Undefined for any
+   * other state, including accepted, pending and still-uncertain commands. */
+  getSettledOrdinarySdkCommand(
+    sessionId: string,
+    commandId: string,
+  ): { outcome: 'not_delivered' | 'unknown'; notice: string } | undefined {
+    const send = this.getSendCommand(commandId);
+    if (
+      send?.sessionId !== sessionId ||
+      !send.error ||
+      this.getOrdinaryLocalVertexCommandAdmission(commandId)?.state !== 'consumed'
+    )
+      return;
+    const row = this.db!.prepare(
+      `SELECT json_extract(payload,'$.restartSettlement') AS outcome,
+              json_extract(payload,'$.error') AS error
+       FROM events WHERE session_id=? AND type='error'
+       AND json_extract(payload,'$.restartCommandId')=?
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(sessionId, commandId) as { outcome: unknown; error: unknown } | undefined;
+    if (row?.outcome !== 'not_delivered' && row?.outcome !== 'unknown') return;
+    const notice =
+      typeof row.error === 'string' ? row.error.replace(/^Message saved\. /, '') : undefined;
+    // Only the exact sanctioned text is ever projected back to a device.
+    if (!notice || !sdkInterruptionCauseForNotice(row.outcome, notice)) return;
+    return { outcome: row.outcome, notice };
+  }
+
   private hasRestartSettlementNotice(
     sessionId: string,
     commandId: string,

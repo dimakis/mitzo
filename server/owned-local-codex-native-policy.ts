@@ -66,9 +66,7 @@ export function composeOwnedLocalNativeExecutionPolicyForWorkspace(
     throw Error('Native workspace unavailable');
   // One fresh complete snapshot for this composition only. Every invocation
   // reloads the actual profile roots and retained/configured private roots.
-  const privatePaths = privateCodexPathSnapshot(loadAccountProfiles().privateCodexRoots(), {
-    allowHostGithubCredentials: true,
-  });
+  const privatePaths = privateCodexPathSnapshot(loadAccountProfiles().privateCodexRoots());
   const deniedRoots = privatePaths.roots;
   const workspaces = [...selection.workspaceRoots];
   const selectors = workspaceRuntimeSelectorEntries();

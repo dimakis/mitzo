@@ -18,6 +18,7 @@ const connectionHelpers: readonly string[] = Object.freeze([
   'SchedulePrompt',
   'SessionTimers',
   'SendSessionMessage',
+  'PrStatus',
   'SearchPastSessions',
   'ReadPastSession',
   'ReadKnowledge',

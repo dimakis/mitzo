@@ -52,6 +52,10 @@ type Options = {
     assertCurrent: () => void,
   ): Promise<GitHubReadResponse>;
   eligibleAuthors: PrMonitorAuthorPolicy;
+  /** Login of the App that publishes the Centaur gate status; unset = unverified. */
+  centaurStatusLogin?: (subscription: PrMonitorSubscription) => string | undefined;
+  /** Each published observation (seat merge-queue feed). */
+  published?: Parameters<typeof createPrMonitorObservationRuntime>[0]['published'];
   /** Latest wake receipt owned by the ordinary prompt queue; undefined when
    * that owner is unavailable, so clients report wake status as unavailable. */
   deliveryReceipt?(
@@ -182,6 +186,8 @@ export function createPrMonitorController(options: Options) {
   const runtime = createPrMonitorObservationRuntime({
     eventStore: options.eventStore,
     eligibleAuthors: options.eligibleAuthors,
+    centaurStatusLogin: options.centaurStatusLogin,
+    published: options.published,
     consent: { ...options.auth, assertConversation, connection: scope },
     transport: (endpoint, signal, current, request) =>
       read(endpoint, signal, current, connectionFor(request.subscription).identity!),
@@ -584,6 +590,19 @@ export function createPrMonitorController(options: Options) {
           })),
       };
     },
+    /** The same cross-chat view for the agent PrStatus tool: retained evidence
+     * only, no GitHub read and no control. The calling chat's runtime and tool
+     * policy are checked by the tool owner. */
+    cachedOverview: (visible: (conversationId: string) => boolean, limit = 200) =>
+      options.eventStore.prMonitor
+        .listOperator('ordinary:user', limit)
+        .filter((r) => visible(r.conversationId))
+        .map((r) => ({
+          conversationId: r.conversationId,
+          projection: withDelivery(
+            options.eventStore.prMonitor.projection('ordinary:user', r.conversationId, r.id),
+          ),
+        })),
     reconcileDue: runtime.reconcileDue,
     stopConversation: runtime.stopConversation,
     close: async () => {

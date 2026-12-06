@@ -8,6 +8,7 @@ import { ClaudeTurnAttribution } from './claude-turn-attribution.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { telosBacklogInstructions } from './telos-backlog-tools.js';
 import { createSdkToolLibrary } from './tool-library-sdk.js';
+import { bindToolLibraryStatus } from './tool-library-status.js';
 import { CONNECTION_ACCESS_INSTRUCTIONS } from './session-connection-tools.js';
 import {
   reconcilableLocalCodexCommand,
@@ -39,7 +40,11 @@ import {
   retainSdkSecondaryRepositoryTask,
 } from './sdk-secondary-repository.js';
 import { readClaudeAccountHistory } from './claude-account-history.js';
-import { findSessionRuntimeError, SessionRuntimeError } from './session-runtime-error.js';
+import {
+  findSessionRuntimeError,
+  sanitizedSessionRuntimeError,
+  SessionRuntimeError,
+} from './session-runtime-error.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
 import { AdviserTaskScope } from './adviser-task-scope.js';
 import { createSessionTranscriptReader } from './session-transcript-reader.js';
@@ -56,6 +61,8 @@ import {
   recoverableLocalCodexCommand,
 } from './retained-local-codex-recovery.js';
 import { resolveTelosWorkRoleContext } from './telos-work-role-context.js';
+import { SeatContextDelivery, addSeatContextHooks } from './seat-context.js';
+import { currentSeatLedgerRuntime } from './session-ledger-tools.js';
 import {
   resolveTelosWorkCommandScope,
   assertTelosWorkCommandAdmission,
@@ -475,6 +482,7 @@ import { createLogger } from './logger.js';
 import { withSpan, withSpanAsync } from './tracing.js';
 import {
   annotateAuthorityFailure,
+  isToolDiscoveryFailure,
   recordRuntimeFailure,
   runtimeFailureDiagnostics,
 } from './runtime-failure-diagnostics.js';
@@ -2443,6 +2451,7 @@ async function _startChatInner(
   let newSdkSessionId: string | undefined;
   let unwatchSdkAgentMessages: (() => void) | undefined;
   let liveOrdinarySdkOwner: OrdinaryLocalVertexCommandOwner | undefined;
+  let ordinarySdkQueryCreated = false;
   const stopSdkAgentMessageWatch = () => {
     unwatchSdkAgentMessages?.();
     unwatchSdkAgentMessages = undefined;
@@ -3294,6 +3303,15 @@ async function _startChatInner(
         }
       };
       const sdkHooks = buildSessionPermissionHooks(decide, hooks);
+      // Seat terms and workers receive their charter and ledger snapshot as host
+      // context (docs/features/cos-seat.md); hosts without seats add no hooks.
+      if (!options.adviserScope && currentSeatLedgerRuntime())
+        addSeatContextHooks(
+          sdkHooks,
+          new SeatContextDelivery(() => session.sessionId ?? stateSessionId ?? newSdkSessionId, {
+            instructionsEveryTurn: false,
+          }),
+        );
       if (packBoundSdk) {
         const fence: (hook: HookCallback) => HookCallback = (hook) => async (input, id, opts) => {
           const signal = AbortSignal.any([abortController.signal, opts.signal]);
@@ -3470,7 +3488,15 @@ async function _startChatInner(
       // check below covers both it and Tool Library discovery before use.
       if (!sdkStartupContext) await authorizeSdkContext(abortController.signal);
       await prepareSdkStartupContext(abortController.signal);
-      const sdkToolLibrary = await sdkToolLibraryPending;
+      // Per-source discovery failures degrade inside the library. Only a failure
+      // of discovery itself (an attributed source or a host catalog limit) is
+      // named tool_discovery_failed; cancellation and authority loss keep theirs.
+      const sdkToolLibrary = await sdkToolLibraryPending?.catch((cause: unknown) => {
+        throw !findSessionRuntimeError(cause) && isToolDiscoveryFailure(cause)
+          ? new SessionRuntimeError('tool_discovery_failed', { cause })
+          : cause;
+      });
+      if (sdkToolLibrary) bindToolLibraryStatus(session, sdkToolLibrary);
       await authorizeSdkContext(abortController.signal);
       const sdkOptions: NonNullable<Parameters<typeof query>[0]['options']> = {
         cwd,
@@ -3593,6 +3619,9 @@ async function _startChatInner(
         // the ledger row, so settle it before the first input's ownership read.
         await releaseRepositorySource();
         await authorizeSdkContext(abortController.signal);
+        // From here the CLI may exist and consume input; startup cleanup can no
+        // longer prove that this command was never delivered.
+        ordinarySdkQueryCreated = true;
         const ownedQuery = createOrdinaryLocalVertexSdkQuery({
           options: sdkOptions,
           input: inputQueue,
@@ -4055,10 +4084,51 @@ async function _startChatInner(
     const ownedTurnFailed =
       options.ordinarySdkAuthority instanceof OrdinaryLocalVertexSdkAuthority &&
       !!liveOrdinarySdkOwner?.turnRunning();
+    // Owned Claude startup failed before any SDK query existed, so the CLI never
+    // received this command. Settle its dispatch claim now from durable evidence
+    // instead of leaving the chat refusing every message until a restart. Runs
+    // before admission rejection so the HTTP response reports the settlement.
+    if (
+      options.ordinarySdkAuthority instanceof OrdinaryLocalVertexSdkAuthority &&
+      !ordinarySdkQueryCreated &&
+      !ownedTurnFailed &&
+      session.sessionId
+    ) {
+      try {
+        const outcome = eventStore.settleUncertainOrdinarySdkCommand(
+          session.sessionId,
+          initialMessageId,
+          'startup_failed',
+        );
+        if (outcome)
+          log.info('Failed SDK startup command settled', {
+            code: 'ordinary_sdk_startup_command_settled',
+            stage: 'startup_failure_settlement',
+            sessionId: session.sessionId,
+            commandId: initialMessageId,
+            commandOutcome: outcome,
+          });
+      } catch (settlementError) {
+        // The claim stays uncertain and visibly blocked; restart settlement
+        // retries it. The original startup failure is still reported below.
+        log.warn('Failed SDK startup command settlement unavailable', {
+          code: 'ordinary_sdk_startup_settlement_failed',
+          stage: 'startup_failure_settlement',
+          sessionId: session.sessionId,
+          commandId: initialMessageId,
+          ...runtimeFailureDiagnostics(settlementError),
+        });
+      }
+    }
     try {
       // Admission rejection is also a client/span boundary. Never forward the
       // internal exception or its cause to a second, unsanitized error path.
-      options.onStartupAdmission?.(native ? new Error(publicMessage) : err);
+      // A reviewed failure crosses as its code and reference only, so the
+      // command response names it (for example tool_discovery_failed).
+      const reviewed = native ? sanitizedSessionRuntimeError(err) : undefined;
+      options.onStartupAdmission?.(
+        native ? new Error(publicMessage, reviewed ? { cause: reviewed } : undefined) : err,
+      );
       terminalizeUndispatchedStartup(initialProviderAdmission);
       if (ownedTurnFailed) {
         log.error('Owned SDK runtime failed during a turn', {

@@ -83,6 +83,9 @@ export function createApplicationPrMonitor(options: {
   auth: ControllerOptions['auth'];
   read: ControllerOptions['read'];
   eligibleAuthors: ControllerOptions['eligibleAuthors'];
+  centaurStatusLogin?: ControllerOptions['centaurStatusLogin'];
+  /** Each published observation (seat merge-queue feed). */
+  published?: ControllerOptions['published'];
   /** Delivery receipts from the ordinary prompt queue, when it is running. */
   deliveryReceipt?: ControllerOptions['deliveryReceipt'];
   /** Current authenticated operator login by ID (agent-publish auto-start). */

@@ -150,12 +150,16 @@
 .pr-watch-facts dd[data-state='failed'],
 .pr-watch-facts dd[data-state='conflict'],
 .pr-watch-facts dd[data-state='centaur_fix'],
-.pr-watch-facts dd[data-state='centaur_human_decision'] {
+.pr-watch-facts dd[data-state='centaur_human_decision'],
+.pr-watch-facts dd[data-state='failure'],
+.pr-watch-facts dd[data-state='error'] {
   color: var(--color-danger);
 }
 .pr-watch-facts dd[data-state='passed'],
 .pr-watch-facts dd[data-state='centaur_merge'],
-.pr-watch-facts dd[data-state='merged'] {
+.pr-watch-facts dd[data-state='merged'],
+.pr-watch-facts dd[data-state='success'],
+.pr-watch-facts dd[data-state='ready'] {
   color: var(--color-success);
 }
 .pr-watch-card code,

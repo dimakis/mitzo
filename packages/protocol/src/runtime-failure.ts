@@ -25,6 +25,8 @@ export const SESSION_RUNTIME_MESSAGES = {
     'This message was not sent to the provider because its original runtime could not be prepared. Completed work will not be rerun.',
   repair_refused:
     'This historical repair could not be qualified safely. Original work and queued messages are retained; nothing was dispatched.',
+  tool_discovery_failed:
+    'Claude could not load its Tool Library, so this message was not sent. Send it again to retry; tool servers that respond will be available.',
   runtime_unavailable:
     'The execution runtime could not continue. The conversation, workspace and saved messages are retained.',
   disk_space_below_floor:

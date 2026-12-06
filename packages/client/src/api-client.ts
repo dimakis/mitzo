@@ -109,6 +109,38 @@ export interface CalendarData {
 
 // ─── Client ──────────────────────────────────────────────────────────────────
 
+/** A configured tool server a running chat started without. `server` is the
+ * operator's own configured source name; no peer error text is carried. */
+export interface ToolLibraryMissingSource {
+  server: string;
+  stage: 'connect' | 'list_tools';
+  reason: 'timeout' | 'failed';
+}
+export interface ToolLibraryStatus {
+  live: boolean;
+  retrying: boolean;
+  unavailable: ToolLibraryMissingSource[];
+}
+/** Lenient projection of the server's status (also carried by session metadata). */
+export function parseToolLibraryStatus(body: unknown): ToolLibraryStatus | null {
+  if (!body || typeof body !== 'object') return null;
+  const value = body as Partial<ToolLibraryStatus>;
+  if (typeof value.live !== 'boolean' || !Array.isArray(value.unavailable)) return null;
+  return {
+    live: value.live,
+    retrying: value.retrying === true,
+    unavailable: value.unavailable.filter(
+      (source): source is ToolLibraryMissingSource =>
+        !!source &&
+        typeof source.server === 'string' &&
+        source.server.length > 0 &&
+        source.server.length <= 200 &&
+        (source.stage === 'connect' || source.stage === 'list_tools') &&
+        (source.reason === 'timeout' || source.reason === 'failed'),
+    ),
+  };
+}
+
 export class MitzoApiClient {
   readonly collaborations: CollaborationApiClient;
   constructor(private fetch: ApiFetch) {
@@ -368,6 +400,46 @@ export class MitzoApiClient {
     const res = await this.fetch(`/api/sessions/${sessionId}/meta`, { credentials: 'include' });
     if (!res.ok) return null;
     return res.json();
+  }
+
+  /** The running chat's Tool Library sources that discovery omitted. */
+  async getToolLibraryStatus(sessionId: string, signal?: AbortSignal): Promise<ToolLibraryStatus> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tool-library`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const status = parseToolLibraryStatus(await res.json());
+    if (!status) throw Error('Invalid Tool Library status');
+    return status;
+  }
+
+  /** Rediscover only the omitted sources. A refusal keeps its explanation and
+   * the server's current status, so the missing tools stay visible. */
+  async retryToolLibrary(
+    sessionId: string,
+  ): Promise<{ ok: boolean; status: ToolLibraryStatus | null; error?: string }> {
+    const res = await this.fetch(
+      `/api/sessions/${encodeURIComponent(sessionId)}/tool-library/retry`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: '{}',
+      },
+    );
+    const body = (await res.json().catch(() => null)) as {
+      error?: unknown;
+      status?: unknown;
+    } | null;
+    return res.ok
+      ? { ok: true, status: parseToolLibraryStatus(body) }
+      : {
+          ok: false,
+          status: parseToolLibraryStatus(body?.status),
+          ...(typeof body?.error === 'string' ? { error: body.error } : {}),
+        };
   }
 
   async deleteSession(sessionId: string): Promise<void> {

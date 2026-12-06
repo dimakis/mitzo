@@ -23,6 +23,7 @@ const reads = new Set([
   'ReadKnowledge',
   'SearchPastSessions',
   'ReadPastSession',
+  'PrStatus',
 ]);
 const mixed = new Set([
   'SymposiumConsult',

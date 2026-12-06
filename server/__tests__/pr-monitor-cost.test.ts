@@ -6,7 +6,11 @@ import { createPrMonitorGitHubReader } from '../pr-monitor-github.js';
 /** Reproducible GitHub REST cost of one watched PR over one hour, through the
  * actual observer, GitHub reader and store scheduling (nextRefreshAt). The
  * previous design observed every 60 s and read every run's jobs: one
- * collection cost 7 + N requests (N workflow runs), whatever the PR's state. */
+
+ * collection cost 7 + N requests (N workflow runs), whatever the PR's state.
+ * Check runs replaced the runs+jobs walk: a collection now costs 9 requests
+ * whatever the number of busy workflows (one check-runs page per 100 checks,
+ * plus the commit status read that carries the Centaur final LGTM gate). */
 const id = '9c6bb0d4-081f-4f55-86f8-60c703452053',
   head = 'a'.repeat(40),
   base = 'b'.repeat(40);
@@ -61,7 +65,7 @@ function simulate(timeline: { ciDoneAt: number; verdictAt: number }) {
   const start = 1_800_000_000_000;
   let now = start;
   let requests = 0;
-  const verdict = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **2** issue(s).\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`;
+  const verdict = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`;
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
     observeQuota: () => undefined,
@@ -87,33 +91,21 @@ function simulate(timeline: { ciDoneAt: number; verdictAt: number }) {
                   repo: { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } },
                 },
               }
-            : endpoint.includes('/jobs')
-              ? {
-                  total_count: 1,
-                  jobs: [
-                    {
-                      id: Number(/runs\/(\d+)/.exec(endpoint)![1]) * 10,
-                      name: 'test',
-                      status: 'in_progress',
-                      conclusion: null,
-                      head_sha: head,
-                      run_id: Number(/runs\/(\d+)/.exec(endpoint)![1]),
-                      run_attempt: 1,
-                      completed_at: null,
-                    },
-                  ],
-                }
-              : endpoint.includes('/actions/runs')
+            : endpoint.includes('/statuses?')
+              ? []
+              : endpoint.includes('/check-runs')
                 ? {
                     total_count: WORKFLOWS,
-                    workflow_runs: Array.from({ length: WORKFLOWS }, (_, i) => ({
+                    check_runs: Array.from({ length: WORKFLOWS }, (_, i) => ({
                       id: i + 1,
-                      workflow_id: i + 1,
-                      run_number: 1,
-                      run_attempt: 1,
+                      name: `test ${i}`,
                       head_sha: head,
                       status: done ? 'completed' : 'in_progress',
                       conclusion: done ? 'success' : null,
+                      started_at: '2026-12-03T09:00:00Z',
+                      completed_at: done ? '2026-12-03T09:15:00Z' : null,
+                      app: { id: 15368 },
+                      check_suite: { id: 100 + i },
                     })),
                   }
                 : endpoint.includes('/issues/') && now - start >= timeline.verdictAt
@@ -162,8 +154,8 @@ it('costs a fraction of the fixed-cadence design per PR-hour and still sees each
   // Recorded for the PR description; asserted so a regression is visible.
   expect({ before: BEFORE_PER_HOUR, busy: busy.requests, quiet: quiet.requests }).toEqual({
     before: 600,
-    busy: 221,
-    quiet: 48,
+    busy: 198,
+    quiet: 54,
   });
   // CI green is observed within one active interval of finishing; the
   // verdict within one review interval of being posted.

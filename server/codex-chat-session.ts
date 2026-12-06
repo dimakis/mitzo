@@ -268,6 +268,7 @@ import {
   ordinaryCollaborationContextHooks,
   type OrdinaryCollaborationDelivery,
 } from './collaboration-ordinary-delivery.js';
+import { seatContextCodexHooks } from './seat-context.js';
 import { taskRuntimeGuidance, meetingPrepGuidance } from './task-runtime-guidance.js';
 import {
   CodexConversationStore,
@@ -557,14 +558,16 @@ export function publicCodexRuntimeError(error: Error): string {
   return 'Codex turn failed. Inspect queued work before retrying.';
 }
 /** Ordinary Claude SDK startup shares this sanitizer; `engine` names the runtime
- * that failed so a Claude chat is never reported as a Codex failure. */
+ * that failed so a Claude chat is never reported as a Codex failure. Classified
+ * failures (for example tool_discovery_failed) carry their own reviewed message;
+ * the fallback must not guess at a cause such as account configuration. */
 export function publicCodexStartupError(
   error: Error,
   engine: 'Codex' | 'Claude' = 'Codex',
 ): string {
   const diagnostic = publicCodexRuntimeError(error);
   return diagnostic === 'Codex turn failed. Inspect queued work before retrying.'
-    ? `${engine} could not start this chat. Check runtime and account configuration before continuing.`
+    ? `${engine} could not start this chat. The conversation and saved messages are retained; retry to start it again.`
     : diagnostic;
 }
 let privateStore: CodexConversationStore | undefined;
@@ -4844,6 +4847,10 @@ async function openCodexChatBound(
       runtimeOptions,
     ),
   );
+  // Seat terms and workers receive their charter and ledger snapshot as host
+  // application context on every turn (docs/features/cos-seat.md).
+  if (!options.adviserScope)
+    Object.assign(runtimeOptions, seatContextCodexHooks(options.conversationId, runtimeOptions));
   // Install the adapter before construction: context-bearing (Telos role) owners
   // copy their options in the constructor, so a later assignment would be lost.
   // The adapter reads the runtime lazily once it exists.

@@ -6,6 +6,8 @@ import {
   PrMonitorFindingSchema,
   PrMonitorSnapshotSchema,
   PrMonitorSubscriptionSchema,
+  PR_MONITOR_CAUSE_PATTERN,
+  PR_MONITOR_FIELD_PATTERN,
   type PrMonitorProjection,
 } from './pr-monitor.js';
 
@@ -88,6 +90,8 @@ export const PrMonitorProjectionWireSchema = z
         code: z.enum(PR_MONITOR_DIAGNOSTIC_CODES),
         stage: z.enum(['read', 'publish', 'reconcile']),
         nextRefreshAt: timestamp.nullable(),
+        cause: z.string().regex(PR_MONITOR_CAUSE_PATTERN).optional(),
+        field: z.string().regex(PR_MONITOR_FIELD_PATTERN).optional(),
       })
       .nullable(),
     counters: z.object({
@@ -183,6 +187,12 @@ export type PrMonitorStatus = {
   ci: { state: string; label: string };
   review: { state: string; label: string };
   merge: { state: string; label: string };
+  /** The commit-specific "Centaur final LGTM" status for the observed head. */
+  gate: { state: string; label: string };
+  /** Review threads opened on the observed head (resolution is not read). */
+  threads: { count: number | null; label: string };
+  /** CI passed, Centaur merge verdict and final LGTM, mergeable, current evidence. */
+  gateReady: { ready: boolean; label: string };
   freshness: PrFreshness;
   watch: PrAuthorityControl;
   autoFix: PrAuthorityControl;
@@ -213,6 +223,7 @@ const verdictLabels: Record<'merge' | 'fix' | 'human_decision', string> = {
 /** #1439's honest wording, adopted everywhere by the accepted v008 design. */
 export const PR_RETAINED_EVIDENCE_LABEL = 'Retained evidence · may be stale';
 export const PR_FIRST_OBSERVATION_LABEL = 'Waiting for first observation';
+export const PR_FIRST_OBSERVATION_FAILED_LABEL = 'First observation failed · retrying';
 const diagnosticText: Record<(typeof PR_MONITOR_DIAGNOSTIC_CODES)[number], string> = {
   rate_limited: 'GitHub rate limit reached.',
   read_failed: 'The last GitHub read failed.',
@@ -225,6 +236,19 @@ const diagnosticText: Record<(typeof PR_MONITOR_DIAGNOSTIC_CODES)[number], strin
   incomplete: 'Evidence is incomplete.',
   retention_limit: 'Older evidence was compacted. Recent evidence is shown.',
   quota_delayed: 'Refresh is waiting for its GitHub quota.',
+};
+/** Base text plus the stable cause/field, so "incomplete" is never unexplained. */
+function diagnosticDetail(d: NonNullable<PrMonitorProjectionView['diagnostic']>) {
+  const base = diagnosticText[d.code];
+  if (!d.cause) return base;
+  return `${base.replace(/\.$/, '')} (${d.cause}${d.field ? ` at ${d.field}` : ''}).`;
+}
+const gateLabels: Record<string, string> = {
+  success: 'Centaur final LGTM: success',
+  pending: 'Centaur final LGTM: pending',
+  failure: 'Centaur final LGTM: failed',
+  error: 'Centaur final LGTM: error',
+  unverified: 'Centaur final LGTM: unverified (status App identity not configured)',
 };
 const dependencyCodes = new Set([
   'authority_unavailable',
@@ -363,15 +387,27 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
         ? { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: watch.detail }
         : { state: 'stale', label: PR_RETAINED_EVIDENCE_LABEL, detail: watch.detail };
   else if (diagnostic && (dependencyCodes.has(diagnostic.code) || view.refreshState === 'blocked'))
-    freshness = { state: 'dependency', label: 'Blocked', detail: diagnosticText[diagnostic.code] };
+    freshness = { state: 'dependency', label: 'Blocked', detail: diagnosticDetail(diagnostic) };
   else if (diagnostic && (diagnostic.code === 'read_failed' || view.refreshState === 'backoff'))
     freshness = {
       state: 'error',
       label: PR_RETAINED_EVIDENCE_LABEL,
-      detail: diagnosticText[diagnostic.code],
+      detail: diagnosticDetail(diagnostic),
     };
   else if (s.lastSuccessfulRefreshAt === null)
-    freshness = { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: null };
+    // A failing first observation is an error, never an indefinite "waiting".
+    freshness =
+      diagnostic && ['incomplete', 'head_changed'].includes(diagnostic.code)
+        ? {
+            state: 'error',
+            label: PR_FIRST_OBSERVATION_FAILED_LABEL,
+            detail: diagnosticDetail(diagnostic),
+          }
+        : {
+            state: 'pending',
+            label: PR_FIRST_OBSERVATION_LABEL,
+            detail: diagnostic ? diagnosticDetail(diagnostic) : null,
+          };
   else if (
     view.refreshState !== 'current' ||
     (!closed && now - s.lastSuccessfulRefreshAt > PR_MONITOR_STALE_AFTER_MS)
@@ -380,7 +416,7 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
       state: 'stale',
       label: PR_RETAINED_EVIDENCE_LABEL,
       detail: diagnostic
-        ? diagnosticText[diagnostic.code]
+        ? diagnosticDetail(diagnostic)
         : view.refreshState === 'partial'
           ? diagnosticText.incomplete
           : null,
@@ -471,14 +507,24 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     attention,
     needsYou: needsYouReason !== null,
     needsYouReason,
-    ci: { state: ci, label: snap ? ciLabels[ci] : 'Unknown' },
+    ci: { state: ci, label: snap ? ciLabel(ci, snap.checks) : 'Unknown' },
     review: {
-      state: verdict ? `centaur_${verdict}` : review,
+      // A merge verdict that still lists follow-ups is not a clean LGTM.
+      state:
+        verdict === 'merge' && snap?.centaurIssues
+          ? 'centaur_merge_followups'
+          : verdict
+            ? `centaur_${verdict}`
+            : review,
       label: !snap
         ? 'Unknown'
-        : verdict
-          ? verdictLabels[verdict]
-          : (reviewLabels[review] ?? review),
+        : verdict === 'merge' && snap.centaurIssues === 0
+          ? 'Centaur: LGTM, no issues found'
+          : verdict === 'merge' && snap.centaurIssues
+            ? `Centaur: merge, ${snap.centaurIssues} follow-up${snap.centaurIssues === 1 ? '' : 's'} open`
+            : verdict
+              ? verdictLabels[verdict]
+              : (reviewLabels[review] ?? review),
     },
     merge: {
       state: merged ? 'merged' : conflict ? 'conflict' : (snap?.state ?? 'unknown'),
@@ -494,11 +540,94 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
                 ? 'Open, not merged'
                 : 'Unknown',
     },
+    gate: {
+      state: snap?.gate ?? 'none',
+      label: !snap
+        ? 'Unknown'
+        : snap.gate
+          ? gateLabels[snap.gate]
+          : snap.gate === null
+            ? 'Centaur final LGTM: not reported'
+            : 'Not read yet',
+    },
+    threads: {
+      count: snap?.threads ?? null,
+      label:
+        snap?.threads === undefined
+          ? 'Unknown'
+          : snap.threads === 0
+            ? 'No review threads opened on this head (resolution not read)'
+            : `${snap.threads} review ${snap.threads === 1 ? 'thread' : 'threads'} opened on this head (resolution not read)`,
+    },
+    gateReady: gateReadiness({
+      closed,
+      open: snap?.state === 'open',
+      ci,
+      verdict,
+      gate: snap?.gate ?? null,
+      centaurIssues: snap?.centaurIssues,
+      threads: snap?.threads,
+      mergeable: snap?.mergeable ?? null,
+      current: freshness.state === 'current',
+    }),
     freshness,
     watch,
     autoFix,
     mergeWhenReady,
     delivery,
+  };
+}
+
+function ciLabel(
+  ci: string,
+  checks: { total: number; passed: number; failed: number; pending: number } | undefined,
+) {
+  if (!checks?.total) return ciLabels[ci];
+  if (ci === 'failed') return `${checks.failed} of ${checks.total} checks failing`;
+  if (ci === 'pending') return `${checks.pending} of ${checks.total} checks running`;
+  if (ci === 'passed') return `All ${checks.total} checks passed`;
+  return `${checks.passed} of ${checks.total} checks passed`;
+}
+
+/** Merge-gate readiness as PR Watch last observed it. Display evidence only:
+ * merging still goes through the exact-head merge gate, which re-reads GitHub. */
+function gateReadiness(input: {
+  closed: boolean;
+  open: boolean;
+  ci: string;
+  verdict: string | null;
+  gate: string | null;
+  centaurIssues: number | null | undefined;
+  threads: number | undefined;
+  mergeable: boolean | null;
+  current: boolean;
+}): { ready: boolean; label: string } {
+  if (input.closed || !input.open) return { ready: false, label: 'Not open' };
+  const missing: string[] = [];
+  if (input.ci !== 'passed') missing.push('green CI');
+  if (input.verdict !== 'merge') missing.push('Centaur merge verdict');
+  // Landing rule (operator direction 2026-12-05): Centaur must report "LGTM —
+  // no issues found". Enforced by MGMT's `pr_merge_gate` (dimakis/mgmt#383) and
+  // by this repository's centaur-gate.yml status, scripts/pr-landing.mjs and
+  // skills/land-pr (#1549); a merge verdict with follow-ups is not ready.
+  else if (input.centaurIssues !== 0)
+    missing.push(
+      input.centaurIssues
+        ? `${input.centaurIssues} Centaur follow-ups fixed`
+        : 'a clean Centaur LGTM',
+    );
+  if (input.gate === 'unverified') missing.push('a verified Centaur final LGTM');
+  else if (input.gate !== 'success') missing.push('Centaur final LGTM');
+  if (input.mergeable !== true) missing.push('mergeable');
+  if (!input.current) missing.push('current evidence');
+  if (missing.length) return { ready: false, label: `Waiting for ${missing.join(', ')}` };
+  // REST exposes no review-thread resolution: thread evidence is shown but
+  // cannot decide readiness either way. The merge gate checks resolution.
+  return {
+    ready: true,
+    label: `Gate-ready for this head · review-thread resolution not verified${
+      input.threads ? ` (${input.threads} opened on this head)` : ''
+    }`,
   };
 }
 

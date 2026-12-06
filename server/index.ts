@@ -1,12 +1,18 @@
 // Fail before application imports can create stores, routes or recovery owners.
 import './deployment-maintenance-entry.js';
 import { bindTelosWorkUpdateBroadcast } from './telos-work-updates.js';
+import { bindToolLibraryStatusBroadcast } from './tool-library-status.js';
 import { installHostKnowledgeStore } from './published-host-knowledge.js';
 import { knowledgePrewarmDiagnostic, localKnowledgeStore } from './knowledge-store-config.js';
 import { createDeploymentRuntime } from './deployment-runtime.js';
 import { createDeploymentRouter } from './deployment-routes.js';
 import { getLocalCommit } from './git-version.js';
-import { assertQueueOperator, prMonitorController } from './app.js';
+import {
+  assertQueueOperator,
+  prMonitorController,
+  startSeatRotation,
+  stopSeatRotation,
+} from './app.js';
 import { setSessionActivityObserver } from './session-activity-events.js';
 import { closeTelosMainPublicationRuntime } from './telos-main-publication-runtime.js';
 import { startKnowledgePrewarming } from './knowledge-prewarming.js';
@@ -491,6 +497,7 @@ setWorkloadBroadcast((event) => {
   sseRegistry.broadcast('todo_update', { action: 'refresh' });
 });
 const releaseTelosWorkUpdates = bindTelosWorkUpdateBroadcast(sseRegistry);
+const releaseToolLibraryStatus = bindToolLibraryStatusBroadcast(sseRegistry);
 
 // --- Workflow layer ---
 const wfTemplateStore = new WorkflowTemplateStore(taskStore.getDatabase());
@@ -738,6 +745,8 @@ const sessionPrompts = initializeSessionPrompts(
   v2Ctx,
   prMonitorController,
 );
+// After the prompt queue: rotation moves check-ins and routes seat messages in it.
+startSeatRotation(sessionPrompts);
 const deploymentCommit = getLocalCommit();
 const deploymentRuntime = createDeploymentRuntime(v2Ctx, {
   commit: () => {
@@ -1438,6 +1447,7 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   closeTelosMainPublicationRuntime();
+  stopSeatRotation();
   await closeSessionPrompts();
   deploymentRuntime.close();
   closeTaskExecution();
@@ -1478,6 +1488,7 @@ async function shutdown(signal: string) {
         healthMonitor.destroy();
         overviewEmitter.destroy();
         releaseTelosWorkUpdates();
+        releaseToolLibraryStatus();
         sseRegistry.destroy();
         chatSseRegistry.destroy();
         connRegistry.dispose(); // Stop periodic sync + clear state
