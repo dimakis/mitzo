@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { WorkspacePageHeading } from '../components/WorkspacePageHeading';
@@ -17,10 +18,7 @@ function SavedChatMockups({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     const controller = new AbortController();
     setError(false);
-    void readApiJson<unknown>(
-      `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
-      controller.signal,
-    )
+    void readApiJson<unknown>(sessionRoutes.messages(sessionId), controller.signal)
       .then((value) => {
         if (
           !Array.isArray(value) ||
