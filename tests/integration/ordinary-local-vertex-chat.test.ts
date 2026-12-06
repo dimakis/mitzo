@@ -806,14 +806,11 @@ it.each(
           requestId: toolUseID,
         });
         let settled = false;
-        void result.then(
-          () => {
-            settled = true;
-          },
-          () => {
-            settled = true;
-          },
-        );
+        const settle = () => {
+          settled = true;
+          noteFixtureProgress(commandId, toolUseID);
+        };
+        void result.then(settle, settle);
         await vi.waitFor(
           () => {
             const pending = getPendingRequestsBySession(f.reservation.conversationId);
@@ -1111,6 +1108,7 @@ it.each(
               }),
             ).toMatchObject({ behavior: 'allow' });
             const result = await client.callTool({ name, arguments: input });
+            noteFixtureProgress(commandId, name);
             expect(result.isError, JSON.stringify(result)).not.toBe(true);
             if (name === 'ReadPastSession')
               expect(JSON.stringify(result.content)).toContain('Public information fixture');
@@ -1166,11 +1164,19 @@ it.each(
     type FixturePhase = 'information' | 'repository';
     type FixtureOutcome = { ok: true } | { ok: false; cause: unknown };
     const fixtureOutcomes = new Map<string, FixtureOutcome>();
+    // Last fixture step started or settled per command. A phase runs many
+    // serial tool and Git operations (the queued repository phase is ten),
+    // so its bound is a stall bound per step, not one budget for all of them.
+    const fixtureProgress = new Map<string, { step: string; at: number }>();
+    function noteFixtureProgress(commandId: string, step: string) {
+      fixtureProgress.set(commandId, { step, at: Date.now() });
+    }
     const runFixturePhase = async (
       commandId: string,
       phase: FixturePhase,
       work: () => Promise<void>,
     ) => {
+      noteFixtureProgress(commandId, `${phase} started`);
       try {
         await work();
         fixtureOutcomes.set(`${commandId}:${phase}`, { ok: true });
@@ -1181,9 +1187,18 @@ it.each(
     };
     const waitForFixturePhase = async (commandId: string, phase: FixturePhase) => {
       const key = `${commandId}:${phase}`;
-      await vi.waitFor(() => expect(fixtureOutcomes.has(key), key).toBe(true), {
-        timeout: 10_000,
-      });
+      const waiting = Date.now();
+      // Fail when the phase has not started, or no step in it has settled,
+      // within 10 seconds. performance.now is frozen by this scenario.
+      while (!fixtureOutcomes.has(key)) {
+        const progress = fixtureProgress.get(commandId);
+        const since = Math.max(waiting, progress?.at ?? 0);
+        if (Date.now() - since > 10_000)
+          throw new Error(
+            `${key}: no fixture progress for 10 s; last step ${progress?.step ?? 'none'}`,
+          );
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
       const outcome = fixtureOutcomes.get(key)!;
       if (!outcome.ok) throw outcome.cause;
     };

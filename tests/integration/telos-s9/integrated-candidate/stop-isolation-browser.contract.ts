@@ -1,5 +1,5 @@
 import { expectPersistedChatDraft } from '../../../support/persisted-chat-storage';
-import { expect, it, vi } from 'vitest';
+import { beforeAll, expect, it, vi } from 'vitest';
 import { expect as browserExpect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -10,8 +10,17 @@ import { navigateToChatMetadata, observeTaskChatReads } from './task-chat-read-o
 // UX18/21/22 bounded current-contract journey. Explicitly paused local queues
 // remain retained while cancellation and the unrelated response are exercised.
 // This does not assert full ordinary-control parity or Symposium qualification.
+//
+// Provisioning (cold Vite transforms, the private canonical CLI, Chromium and the
+// first workspace preparation) is bounded on its own, outside the journey's
+// deadline. On hosted macOS CI it took 29-35 s, consuming a third of the 90 s
+// journey budget and leaving the journey itself (44-75 s there) to time out
+// while still progressing. Every journey operation keeps its own bound.
+let h: Awaited<ReturnType<typeof createJoinedOrdinaryApplication>>;
+beforeAll(async () => {
+  h = await createJoinedOrdinaryApplication({ viewport: { width: 1280, height: 900 } });
+}, 60_000);
 it('Actual App Stop cancels only the selected unrelated outcome while retaining drafts, queues and the other native turn', async () => {
-  const h = await createJoinedOrdinaryApplication({ viewport: { width: 1280, height: 900 } });
   const { canonical, f, api, ordinary, chat, page, front, nativeSessions } = h;
   canonical.db
     .prepare(
