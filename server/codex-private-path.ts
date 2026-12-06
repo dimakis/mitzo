@@ -52,9 +52,10 @@ export function privateCodexRoots(extraRoots: string[] = []): string[] {
     codexHomeDirectory(),
     ...observedProfileRoots,
     ...extraRoots,
-    // Shared with the Claude SDK outer sandbox. Native gh receives the host
-    // login as GH_TOKEN and tolerates an unreadable config directory, so
-    // ~/.config/gh stays denied on every route.
+    // Shared with the Claude SDK outer sandbox. ~/.config/gh stays denied on
+    // every route. gh exits when its existing config is unreadable, so native
+    // gh gets the host login as GH_TOKEN with GH_CONFIG_DIR redirected to
+    // CHAT_GH_CONFIG_DIRECTORY (hostGithubEnvironment). Keep that redirect.
     ...operatorCredentialStoreRoots(homedir()),
     join(process.cwd(), '.env'),
     ...(process.env.MITZO_KEYCHAIN_HELPER ? [process.env.MITZO_KEYCHAIN_HELPER] : []),
