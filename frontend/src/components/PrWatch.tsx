@@ -2,6 +2,7 @@ import { useId, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import {
   describePrMonitor,
+  PR_MONITOR_EVENT_LABELS as PR_EVENT_LABELS,
   PR_RETAINED_EVIDENCE_LABEL,
   type PrMonitorProjectionView,
   type PrMonitorStatus,
@@ -293,8 +294,22 @@ export function PrWatchCard({
           <dd data-state={status.review.state}>{status.review.label}</dd>
         </div>
         <div>
+          <dt>Gate</dt>
+          <dd data-state={status.gate.state}>{status.gate.label}</dd>
+        </div>
+        <div>
+          <dt>Threads</dt>
+          <dd data-state={status.threads.count ? 'open' : 'none'}>{status.threads.label}</dd>
+        </div>
+        <div>
           <dt>Merge</dt>
           <dd data-state={status.merge.state}>{status.merge.label}</dd>
+        </div>
+        <div>
+          <dt>Gate-ready</dt>
+          <dd data-state={status.gateReady.ready ? 'ready' : 'waiting'}>
+            {status.gateReady.label}
+          </dd>
         </div>
         <div>
           <dt>Chat wakes</dt>
@@ -358,9 +373,7 @@ export function PrWatchCard({
                   <code>{event.headSha.slice(0, 7)}</code> ·{' '}
                   {event.disposition === 'actionable' ? 'woke chat' : 'no wake'}
                 </span>
-                <span>
-                  {event.summary || (event.kind === 'ci_failure' ? 'CI failure' : 'Review finding')}
-                </span>
+                <span>{event.summary || PR_EVENT_LABELS[event.kind]}</span>
                 {event.references.slice(0, 3).map((ref) => (
                   <a key={ref.id} href={ref.url} target="_blank" rel="noreferrer">
                     {ref.kind} <UiIcon name="arrowUpRight" size={16} />

@@ -1,12 +1,18 @@
 // Fail before application imports can create stores, routes or recovery owners.
 import './deployment-maintenance-entry.js';
 import { bindTelosWorkUpdateBroadcast } from './telos-work-updates.js';
+import { bindToolLibraryStatusBroadcast } from './tool-library-status.js';
 import { installHostKnowledgeStore } from './published-host-knowledge.js';
 import { knowledgePrewarmDiagnostic, localKnowledgeStore } from './knowledge-store-config.js';
 import { createDeploymentRuntime } from './deployment-runtime.js';
 import { createDeploymentRouter } from './deployment-routes.js';
 import { getLocalCommit } from './git-version.js';
-import { assertQueueOperator, prMonitorController } from './app.js';
+import {
+  assertQueueOperator,
+  prMonitorController,
+  startSeatRotation,
+  stopSeatRotation,
+} from './app.js';
 import { setSessionActivityObserver } from './session-activity-events.js';
 import { closeTelosMainPublicationRuntime } from './telos-main-publication-runtime.js';
 import { startKnowledgePrewarming } from './knowledge-prewarming.js';
@@ -17,7 +23,11 @@ import {
   legacyChatOwnsAttachment,
 } from './owned-local-codex-control.js';
 import { SessionControlRejected } from './ordinary-contributor-execution.js';
-import { deliverLegacyChatMessage, routeLegacyChatSend } from './legacy-chat-delivery.js';
+import {
+  deliverLegacyChatMessage,
+  routeLegacyChatSend,
+  startLegacyChat,
+} from './legacy-chat-delivery.js';
 import {
   createTerminalPlanAdviserHost,
   setTerminalPlanAdviserHost,
@@ -86,6 +96,7 @@ import {
 } from './repository-workspace-runtime.js';
 import {
   inventoryWorkspaceLifecycle,
+  summarizeWorkspaceLifecycleInventory,
   type WorkspaceLifecycleClaim,
 } from './workspace-lifecycle.js';
 import { setDiskStatusProviders, startDiskUsageMonitor } from './disk-guard.js';
@@ -193,8 +204,10 @@ import { persistPermissionAudit } from './permission-audit.js';
 import { createSessionPromptRouter } from './session-prompt-router.js';
 import { initializeSymposiumNativeHost } from './symposium-native-host.js';
 import { singleFlightReconciliation } from './single-flight-reconciliation.js';
+import { installFatalErrorDiagnostics } from './process-failure-diagnostics.js';
 
 const log = createLogger('server');
+installFatalErrorDiagnostics(process, log);
 ensureTelosRuntimeStorage(BASE_REPO);
 
 // Host-only state. No remote recovery runs at boot: unsettled claims remain
@@ -484,6 +497,7 @@ setWorkloadBroadcast((event) => {
   sseRegistry.broadcast('todo_update', { action: 'refresh' });
 });
 const releaseTelosWorkUpdates = bindTelosWorkUpdateBroadcast(sseRegistry);
+const releaseToolLibraryStatus = bindToolLibraryStatusBroadcast(sseRegistry);
 
 // --- Workflow layer ---
 const wfTemplateStore = new WorkflowTemplateStore(taskStore.getDatabase());
@@ -731,6 +745,8 @@ const sessionPrompts = initializeSessionPrompts(
   v2Ctx,
   prMonitorController,
 );
+// After the prompt queue: rotation moves check-ins and routes seat messages in it.
+startSeatRotation(sessionPrompts);
 const deploymentCommit = getLocalCommit();
 const deploymentRuntime = createDeploymentRuntime(v2Ctx, {
   commit: () => {
@@ -938,6 +954,21 @@ function sendToActiveChat(
   ).then((accepted) => {
     if (accepted === false) log.warn('active legacy send was not accepted', { clientId });
   });
+}
+
+/** v1 startup: a rejected startChat is logged and reported to the client, never left unhandled. */
+function startLegacyChatReported(
+  transport: WsTransport,
+  clientId: string,
+  prompt: string,
+  options: Parameters<typeof startChat>[3],
+): void {
+  void startLegacyChat(
+    transport,
+    () => startChat(transport, clientId, prompt, options),
+    { clientId, clientMsgId: options.clientMsgId },
+    log,
+  );
 }
 
 /**
@@ -1225,7 +1256,12 @@ function handleChatWs(
                       clientMsgId: msg.clientMsgId,
                     },
                   },
-                  { isActive, sendToActiveChat, tryRouteToActiveSession, startChat },
+                  {
+                    isActive,
+                    sendToActiveChat,
+                    tryRouteToActiveSession,
+                    startChat: startLegacyChatReported,
+                  },
                 );
               } else {
                 clearSkillPolicy(registry, clientId);
@@ -1250,7 +1286,7 @@ function handleChatWs(
                     msg.prompt,
                   )
                 ) {
-                  startChat(transport, clientId, msg.prompt, {
+                  startLegacyChatReported(transport, clientId, msg.prompt, {
                     resume: msg.resume,
                     cwd: validatedCwd,
                     model: msg.model,
@@ -1411,6 +1447,7 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   closeTelosMainPublicationRuntime();
+  stopSeatRotation();
   await closeSessionPrompts();
   deploymentRuntime.close();
   closeTaskExecution();
@@ -1451,6 +1488,7 @@ async function shutdown(signal: string) {
         healthMonitor.destroy();
         overviewEmitter.destroy();
         releaseTelosWorkUpdates();
+        releaseToolLibraryStatus();
         sseRegistry.destroy();
         chatSseRegistry.destroy();
         connRegistry.dispose(); // Stop periodic sync + clear state
@@ -1620,7 +1658,7 @@ checkPort(PORT).then(async (inUse) => {
           claims,
         });
         if (truncated) result.truncated = true;
-        log.info('workspace lifecycle inventory', { ...result });
+        log.info('workspace lifecycle inventory', summarizeWorkspaceLifecycleInventory(result));
       },
       onError: (label, phase, err) => {
         log.warn(`${phase} worktree cleanup failed for ${label}`, {
@@ -1712,10 +1750,11 @@ checkPort(PORT).then(async (inUse) => {
       return suffix === '' || (!suffix.startsWith('..') && !isAbsolute(suffix));
     };
     const retentionSnapshots = join(repositoryState, 'retention-snapshots');
+    const retentionPolicy = repositoryMaintenance
+      ? resolveRetentionPolicy()
+      : { ...resolveRetentionPolicy(), mode: 'off' as const };
     const retention = startDiskRetention({
-      policy: repositoryMaintenance
-        ? resolveRetentionPolicy()
-        : { ...resolveRetentionPolicy(), mode: 'off' },
+      policy: retentionPolicy,
       snapshotRoot: retentionSnapshots,
       collectTargets: async () => {
         mkdirSync(retentionSnapshots, { recursive: true, mode: 0o700 });
@@ -1755,6 +1794,8 @@ checkPort(PORT).then(async (inUse) => {
       retention: retention.report,
       retentionPreview: retention.preview,
       releaseJournal: join(releaseRoot, '.release-retention.jsonl'),
+      spacePath: BASE_REPO || process.cwd(),
+      retentionMode: retentionPolicy.mode,
     });
 
     const UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 1000;

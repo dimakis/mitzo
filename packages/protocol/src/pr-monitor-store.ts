@@ -6,6 +6,7 @@ import {
   PrMonitorSnapshotSchema,
   PrMonitorFindingSchema,
   PrMonitorAuthoritySchema,
+  PR_MONITOR_TERMINAL_KINDS,
   type PrMonitorAuthority,
   type PrMonitorSubscription,
   type PrMonitorObservation,
@@ -25,6 +26,13 @@ export const PR_MONITOR_OPERATOR_CAP = 100;
 /** Terminal rows listed after every renewable subscription. */
 export const PR_MONITOR_LIST_HISTORY = 20;
 const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
+/** Bounds on the observer-chosen interval between observations of an open PR. */
+export const PR_MONITOR_MIN_REFRESH_MS = 30_000;
+export const PR_MONITOR_MAX_REFRESH_MS = 900_000;
+/** A merged/closed PR's final wake is normally decided within minutes, which
+ * retires its outbox. Older finished outboxes are never offered for delivery,
+ * so a wake that could not be decided cannot slow collection indefinitely. */
+export const PR_MONITOR_FINISHED_OUTBOX_MS = 86_400_000;
 function boundedEvents(events: PrMonitorEvent[]): PrMonitorEvent[] {
   const selected: PrMonitorEvent[] = [];
   let references = 0;
@@ -306,9 +314,11 @@ export class PrMonitorStore {
           `SELECT operator_id,conversation_id,id FROM pr_monitor_subscriptions
            WHERE json_extract(data,'$.outbox') IS NOT NULL AND json_extract(data,'$.outbox.availableAt')<=?
              AND (json_extract(data,'$.outbox.availableAt')>? OR (json_extract(data,'$.outbox.availableAt')=? AND id>?))
+             AND NOT (json_extract(data,'$.subscription.lifecycle') IN ('merged','closed')
+               AND json_extract(data,'$.outbox.availableAt')<?)
            ORDER BY json_extract(data,'$.outbox.availableAt'),id LIMIT ?`,
         )
-        .all(now, at, at, id, limit) as {
+        .all(now, at, at, id, now - PR_MONITOR_FINISHED_OUTBOX_MS, limit) as {
         operator_id: string;
         conversation_id: string;
         id: string;
@@ -343,6 +353,47 @@ export class PrMonitorStore {
         this.save(view);
         this.leases.invalidate(r.id);
       }
+    })();
+  }
+  /** Bring a watching subscription's next observation forward to `now` (for
+   * example after a push to its head branch). Grants nothing, changes no
+   * revision and never revives a paused, stopped or finished Watch. Returns
+   * whether the refresh was brought forward. */
+  refreshSoon(operatorId: string, conversationId: string, id: string, now: number): boolean {
+    return this.db.transaction(() => {
+      const view = this.find(operatorId, conversationId, id);
+      const s = view?.subscription;
+      if (!view || !s || s.lifecycle !== 'watching') return false;
+      if (s.nextRefreshAt !== null && s.nextRefreshAt <= now) return false;
+      // A backoff (rate limit, quota, busy chat) keeps its own schedule.
+      if (view.refreshState !== 'current' && view.refreshState !== 'stale') return false;
+      s.nextRefreshAt = now;
+      this.save(view);
+      return true;
+    })();
+  }
+  /** Retire a merged/closed subscription's outbox once its final wake has been
+   * recorded (or nothing in it can wake). Nothing observes a finished PR again,
+   * so a retained outbox would be re-read by every wake collection forever.
+   * Only the exact outbox the caller saw is cleared. */
+  clearFinishedOutbox(
+    operatorId: string,
+    conversationId: string,
+    id: string,
+    eventIds: readonly string[],
+  ): boolean {
+    return this.db.transaction(() => {
+      const view = this.find(operatorId, conversationId, id);
+      const lifecycle = view?.subscription.lifecycle;
+      if (!view?.outbox || (lifecycle !== 'merged' && lifecycle !== 'closed')) return false;
+      if (
+        view.outbox.eventIds.length !== eventIds.length ||
+        view.outbox.eventIds.some((eventId, i) => eventId !== eventIds[i])
+      )
+        return false;
+      view.outbox = null;
+      this.save(view);
+      return true;
     })();
   }
   private save(view: PrMonitorObservation) {
@@ -457,6 +508,9 @@ export class PrMonitorStore {
     snapshot: PrMonitorSnapshot;
     findings: PrMonitorFinding[];
     baseline: boolean;
+    /** Delay until the next observation of an open PR (default one minute). The
+     * observer shortens it while CI runs and lengthens it once the head settles. */
+    refreshAfterMs?: number;
     assertCurrent(): void;
   }): PrMonitorObservation {
     const snapshot = PrMonitorSnapshotSchema.parse(input.snapshot);
@@ -476,7 +530,10 @@ export class PrMonitorStore {
       const generation = (s.head?.generation ?? 0) + (changed ? 1 : 0);
       s.head = { sha: snapshot.headSha, baseSha: snapshot.baseSha, generation };
       const selected = new Set<string>();
-      for (const finding of snapshot.state === 'open' ? findings : []) {
+      // A finished PR keeps only its own terminal milestone (merged/closed).
+      for (const finding of snapshot.state === 'open'
+        ? findings
+        : findings.filter((f) => PR_MONITOR_TERMINAL_KINDS.includes(f.kind))) {
         const sourceIds = [...new Set(finding.sourceIds)].sort();
         const eventId = prMonitorDigest([
           1,
@@ -564,7 +621,11 @@ export class PrMonitorStore {
       s.snapshotRevision++;
       s.lastAttemptAt = now;
       s.lastSuccessfulRefreshAt = now;
-      s.nextRefreshAt = snapshot.state === 'open' ? now + 60000 : null;
+      const refreshAfterMs = Math.min(
+        PR_MONITOR_MAX_REFRESH_MS,
+        Math.max(PR_MONITOR_MIN_REFRESH_MS, input.refreshAfterMs ?? 60000),
+      );
+      s.nextRefreshAt = snapshot.state === 'open' ? now + refreshAfterMs : null;
       if (snapshot.state !== 'open') s.lifecycle = snapshot.state;
       view.snapshot = snapshot;
       view.refreshState = 'current';
@@ -635,5 +696,122 @@ export class PrMonitorStore {
       this.save(view);
       return view;
     });
+  }
+  /**
+   * Chief of Staff seat rotation: the seat's PR subscriptions follow it from
+   * the old term chat to the new one, in one transaction.
+   *
+   * - Watch is read-only wake consent from the same operator login. It moves
+   *   with the subscription (new authority revision, same issuer, scope and
+   *   expiry) and the subscription binds the new chat's execution.
+   * - Auto-fix runs commands in its chat. It is revoked, never carried: the new
+   *   term re-enables it through its ordinary consent if it wants it.
+   * - Terminal (removed, merged) rows stay as the old term's history. A PR the
+   *   new chat already watches, a pending Watch revocation or the per-chat cap
+   *   leaves the old row paused and reports why.
+   *
+   * Idempotent: a repeat finds nothing left to move.
+   */
+  moveConversation(input: {
+    from: string;
+    to: string;
+    /** Read lazily, only when something moves; a throw rolls everything back. */
+    execution: () => PrMonitorSubscription['execution'];
+    now: number;
+  }): {
+    moved: string[];
+    autoFixRevoked: string[];
+    skipped: Array<{ id: string; reason: string }>;
+  } {
+    const result = {
+      moved: [] as string[],
+      autoFixRevoked: [] as string[],
+      skipped: [] as Array<{ id: string; reason: string }>,
+    };
+    if (input.from === input.to) return result;
+    return this.db.transaction(() => {
+      const rows = this.db
+        .prepare('SELECT operator_id,id FROM pr_monitor_subscriptions WHERE conversation_id=?')
+        .all(input.from) as { operator_id: string; id: string }[];
+      const writeAuthority = (authority: PrMonitorAuthority) => {
+        const parsed = PrMonitorAuthoritySchema.parse(authority);
+        this.db
+          .prepare(
+            'INSERT INTO pr_monitor_authorities VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
+          )
+          .run(parsed.id, parsed.subscriptionId, parsed.kind, JSON.stringify(parsed));
+        return { id: parsed.id, revision: parsed.revision, expiresAt: parsed.expiresAt };
+      };
+      let execution: PrMonitorSubscription['execution'] | undefined;
+      for (const r of rows) {
+        const view = this.read(r.operator_id, input.from, r.id);
+        const s = view.subscription;
+        if (s.lifecycle === 'removed' || s.lifecycle === 'merged') continue;
+        const duplicate = this.db
+          .prepare(
+            'SELECT 1 FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=? AND repository_id=? AND pr_node_id=?',
+          )
+          .get(r.operator_id, input.to, s.github.repositoryId, s.github.prNodeId);
+        const renewable = (
+          this.db
+            .prepare(
+              `SELECT count(*) n FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=?
+               AND json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})`,
+            )
+            .get(r.operator_id, input.to) as { n: number }
+        ).n;
+        const reason = duplicate
+          ? 'already_watched_in_new_term'
+          : this.pendingWatchRevocation(s.id)
+            ? 'revocation_pending'
+            : renewable >= PR_MONITOR_CONVERSATION_CAP
+              ? 'subscription_limit'
+              : null;
+        if (reason) {
+          result.skipped.push({ id: s.id, reason });
+          // A read-only former term must not keep receiving wakes.
+          if (s.lifecycle !== 'paused' || view.outbox || s.nextRefreshAt !== null) {
+            s.revision++;
+            if (s.lifecycle !== 'closed') s.lifecycle = 'paused';
+            s.nextRefreshAt = null;
+            s.eligibilityRevision++;
+            s.eligibilityDigest = prMonitorDigest([]);
+            view.outbox = null;
+            view.refreshState = 'blocked';
+            this.save(view);
+            this.leases.invalidate(s.id);
+          }
+          continue;
+        }
+        execution ??= input.execution();
+        const watch = this.authority(s.id, 'pr-watch');
+        if (watch && s.watch?.id === watch.id)
+          s.watch = writeAuthority({
+            ...watch,
+            conversationId: input.to,
+            revision: watch.revision + 1,
+          });
+        const autoFix = this.authority(s.id, 'pr-auto-fix');
+        if (autoFix && s.autoFix?.id === autoFix.id) {
+          s.autoFix = writeAuthority({
+            ...autoFix,
+            conversationId: input.to,
+            revision: autoFix.revision + 1,
+            revokedAt: autoFix.revokedAt ?? input.now,
+          });
+          if (autoFix.revokedAt === null) result.autoFixRevoked.push(s.id);
+        }
+        s.conversationId = input.to;
+        s.execution = structuredClone(execution);
+        s.revision++;
+        PrMonitorSubscriptionSchema.parse(s);
+        this.db
+          .prepare('UPDATE pr_monitor_subscriptions SET conversation_id=?, data=? WHERE id=?')
+          .run(input.to, JSON.stringify(view), s.id);
+        this.leases.invalidate(s.id);
+        result.moved.push(s.id);
+      }
+      return result;
+    })();
   }
 }

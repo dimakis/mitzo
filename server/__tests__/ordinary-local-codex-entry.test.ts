@@ -1,6 +1,7 @@
 import { resetOfflineUserEnvironment } from './fixtures/offline-user-home.js';
 import { ordinaryWireFingerprint } from '../post-adoption-wire-admission.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
+import { DiskSpaceFloorError } from '../disk-guard.js';
 import { CodexStartupError } from '../codex-startup-error.js';
 import { OrdinaryRepositoryPreparationSchema } from '../ordinary-repository-preparation.js';
 import { buildAgentProfilePrompt } from '../agent-library-prompt.js';
@@ -917,6 +918,49 @@ it('refuses stale capabilities and unsupported published context before reservat
   fixtures.library.mockReturnValue({ version: () => ({ definition: { contextRecipe: {} } }) });
   expect((await send()).status).toBe(409);
   expect(fixtures.reserve).not.toHaveBeenCalled();
+});
+it('names a free-space floor refusal during owned Claude startup in progress, receipt and trace', async () => {
+  // Production (Deploy 4): the host task claim hit the floor inside owned startup.
+  const span = { setAttributes: vi.fn(), addEvent: vi.fn(), setStatus: vi.fn() };
+  const active = vi.spyOn(trace, 'getActiveSpan').mockReturnValue(span as unknown as Span);
+  try {
+    const x = await earlyClaudeStart();
+    fixtures.startVertex.mockRejectedValueOnce(
+      Error('Owned Claude startup unavailable', {
+        cause: new DiskSpaceFloorError('workspace', 19 * 1024 ** 3, 20 * 1024 ** 3),
+      }),
+    );
+    expect(await send(x.automatic)).toEqual(x.preparing);
+    await vi.waitFor(() => expect(x.progress().at(-1)).toMatchObject({ phase: 'failed' }));
+    const failed = x.progress().at(-1) as unknown as {
+      error: string;
+      runtimeFailure: { diagnosticId: string };
+    };
+    expect(failed).toMatchObject({
+      runtimeFailure: { runtimeFailureCode: 'disk_space_below_floor' },
+    });
+    expect(failed.error).toContain('Not enough disk space');
+    expect(store.ordinaryEarlyStarts.get(x.automatic.clientMsgId)).toMatchObject({
+      state: 'failed',
+    });
+    const receipt = await invoke('POST', '/send/receipt', x.automatic);
+    expect(receipt.status).toBe(409);
+    expect(OrdinaryRuntimeEntryFailureSchema.parse(receipt.body).runtimeFailure).toMatchObject({
+      runtimeFailureCode: 'disk_space_below_floor',
+      diagnosticId: failed.runtimeFailure.diagnosticId,
+    });
+    // The trace names the refusal and keeps the failing stage of the original chain.
+    expect(span.setAttributes).toHaveBeenCalledWith(
+      expect.objectContaining({
+        'runtime.failure_code': 'disk_space_below_floor',
+        'runtime.diagnostic_id': failed.runtimeFailure.diagnosticId,
+        'runtime.failed_check': expect.stringMatching(/\S/),
+      }),
+    );
+    expect(span.setStatus).toHaveBeenCalledWith({ code: 2, message: 'disk_space_below_floor' });
+  } finally {
+    active.mockRestore();
+  }
 });
 it('correlates a rejected model selection with a sanitized log and failed HTTP span', async () => {
   const span = { setAttributes: vi.fn(), addEvent: vi.fn(), setStatus: vi.fn() };

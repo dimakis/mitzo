@@ -102,6 +102,8 @@ export interface ConnectionsCatalog {
   googleWorkspaceManaged?: boolean;
   connections: ManagedConnection[];
   legacy: Array<{ id: string; label: string; management: string }>;
+  /** Set when the operator-managed provider read failed; `legacy` is then not authoritative. */
+  legacyUnavailable?: boolean;
   eligibleAccounts: string[];
   eligibleAccountsByTemplate?: Record<string, string[]>;
   appliesTo: string;

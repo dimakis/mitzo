@@ -1109,6 +1109,40 @@ export class TelosWorkStore {
         'Operator authority required; conversation is not authorized',
       );
   }
+  /**
+   * Approval-policy fact, not read or write authority: whether an ordinary
+   * conversation is linked to this item or one of its ancestors through a
+   * session link (origin, lead, advisor, worker, reviewer) or created it.
+   * Missing items and cycles report false.
+   */
+  conversationLinkedToItem(itemId: string, conversationId: string): boolean {
+    if (!conversationId.trim()) return false;
+    return this.db.transaction(() => {
+      const link = this.db.prepare(
+        "SELECT 1 FROM telos_work_links WHERE item_id=? AND namespace='mitzo' AND conversation_id=? LIMIT 1",
+      );
+      const row = this.db.prepare('SELECT parent_id,context_hints FROM items WHERE id=?');
+      const seen = new Set<string>();
+      for (let id: string | null = itemId; id && !seen.has(id) && seen.size < 64;) {
+        seen.add(id);
+        const item = row.get(id) as
+          { parent_id: string | null; context_hints: unknown } | undefined;
+        if (!item) return false;
+        if (link.get(id, conversationId)) return true;
+        try {
+          const hints = JSON.parse(String(item.context_hints ?? '{}')) as {
+            session_ids?: unknown;
+          };
+          if (Array.isArray(hints.session_ids) && hints.session_ids.includes(conversationId))
+            return true;
+        } catch {
+          // Legacy malformed hints carry no creator fact; links above still apply.
+        }
+        id = item.parent_id;
+      }
+      return false;
+    })();
+  }
   private authorizeRead(itemId: string, actor: TelosWorkActor) {
     if (actor.kind === 'operator' && actor.id.trim()) return;
     if (

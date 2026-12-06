@@ -122,12 +122,42 @@ export const PrMonitorReferenceSchema = z.strictObject({
         !u.username &&
         !u.password &&
         !u.search &&
-        (!u.hash || /^#issuecomment-[1-9][0-9]*$/.test(u.hash))
+        (!u.hash || /^#(?:issuecomment-|discussion_r)[1-9][0-9]*$/.test(u.hash))
       );
     }),
 });
+/** Wake-worthy PR evidence on the current head. Problems (CI failure, review
+ * findings, conflict, new thread) and milestones (CI green, merge verdict, PR
+ * merged/closed) both wake the owning chat; each identity wakes once. */
+export const PrMonitorFindingKindSchema = z.enum([
+  'ci_failure',
+  'review_actionable',
+  'ci_passed',
+  'review_approved',
+  'merge_conflict',
+  'review_thread',
+  'pr_merged',
+  'pr_closed',
+]);
+export type PrMonitorFindingKind = z.infer<typeof PrMonitorFindingKindSchema>;
+/** Short human labels shared by wake text and the PR Watch UI. */
+export const PR_MONITOR_EVENT_LABELS: Record<PrMonitorFindingKind, string> = {
+  ci_failure: 'CI failed',
+  review_actionable: 'Review needs changes',
+  ci_passed: 'CI passed',
+  review_approved: 'Review recommends merge',
+  merge_conflict: 'Merge conflict',
+  review_thread: 'New review thread',
+  pr_merged: 'Merged',
+  pr_closed: 'Closed',
+};
+/** Findings that remain deliverable after the PR leaves the open state. */
+export const PR_MONITOR_TERMINAL_KINDS: readonly PrMonitorFindingKind[] = [
+  'pr_merged',
+  'pr_closed',
+];
 export const PrMonitorFindingSchema = z.strictObject({
-  kind: z.enum(['ci_failure', 'review_actionable']),
+  kind: PrMonitorFindingKindSchema,
   sourceIds: z.array(reference).min(1).max(20),
   summary: z.string().max(4096),
   references: z.array(PrMonitorReferenceSchema).max(20),
@@ -143,6 +173,33 @@ export const PrMonitorSnapshotSchema = z.strictObject({
   observedAt: timestamp,
   ci: z.enum(['none', 'pending', 'passed', 'failed', 'partial']),
   review: z.enum(['none', 'pending', 'actionable', 'partial']),
+  /** Latest eligible Centaur recommendation on this head, when one exists. */
+  verdict: z.enum(['merge', 'fix', 'human_decision']).nullable().optional(),
+  /** False when GitHub reports a merge conflict with the base; null while unknown. */
+  mergeable: z.boolean().nullable().optional(),
+  /** Latest check run per name plus commit statuses (gate excluded). */
+  checks: z
+    .strictObject({
+      total: z.number().int().nonnegative(),
+      passed: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      pending: z.number().int().nonnegative(),
+    })
+    .optional(),
+  /** The commit-specific "Centaur final LGTM" status; null when not reported. Only the
+   * dedicated status App counts; "unverified" when that App login is not configured. */
+  gate: z.enum(['success', 'pending', 'failure', 'error', 'unverified']).nullable().optional(),
+  /** Top-level review threads opened on this head. REST exposes no resolution. */
+  threads: z.number().int().nonnegative().optional(),
+  /** Issues listed by the current Centaur report, non-blocking follow-ups
+   * included. 0 means "LGTM — no issues found"; null when the report states no
+   * count. The merge rule requires 0, so a merge verdict with follow-ups is not clean. */
+  centaurIssues: z.number().int().nonnegative().nullable().optional(),
+  /** Retired: no longer written or read (`ci` now counts skipped and neutral
+   * as passed). Accepted so snapshots stored before the change still parse. */
+  ciGate: z.enum(['none', 'pending', 'green', 'red']).optional(),
+  /** When the pull request was opened. */
+  openedAt: timestamp.optional(),
 });
 export type PrMonitorSnapshot = z.infer<typeof PrMonitorSnapshotSchema>;
 export type PrMonitorEvent = PrMonitorFinding & {
@@ -171,7 +228,13 @@ export type PrMonitorDiagnostic = {
     | 'quota_delayed';
   stage: 'read' | 'publish' | 'reconcile';
   nextRefreshAt: number | null;
+  /** Stable machine cause for incomplete/read failures, e.g. "ci_check_head_mismatch". */
+  cause?: string;
+  /** The response field the cause refers to, e.g. "check_runs[3].head_sha". */
+  field?: string;
 };
+export const PR_MONITOR_CAUSE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+export const PR_MONITOR_FIELD_PATTERN = /^[A-Za-z0-9_.[\]]{1,120}$/;
 /** Observation outbox only. Delivery owns command allocation and native receipts. */
 export type PrMonitorObservation = {
   compactedEvents: number;

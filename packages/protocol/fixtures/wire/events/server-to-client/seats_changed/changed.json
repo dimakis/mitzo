@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "seats_changed",
+  "source": "synthetic",
+  "description": "Seats changed.",
+  "message": {
+    "event": "seats_changed",
+    "data": {}
+  }
+}

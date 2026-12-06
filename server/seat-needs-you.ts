@@ -1,11 +1,43 @@
-import type {
-  InboxQuery,
-  MitzoNotification,
-  NeedsYouItem,
-  NeedsYouScope,
-  NeedsYouView,
+import {
+  DISK_FLOOR_DETAIL,
+  DISK_FLOOR_ITEM_ID,
+  DISK_PAGE_PATH,
+  diskFloorTitle,
+  type DiskFloorReading,
+  type InboxQuery,
+  type MitzoNotification,
+  type NeedsYouItem,
+  type NeedsYouScope,
+  type NeedsYouView,
+  type SessionTimer,
 } from '@mitzo/protocol';
 import type { SeatStore } from './seat-store.js';
+import { createLogger } from './logger.js';
+
+const log = createLogger('needs-you');
+
+/** One "Not enough disk" item while free space is below the floor. It is not
+ * tied to a chat: every new chat, workspace and sub-agent is refused. */
+function diskItem(reading: DiskFloorReading | undefined, now: number): NeedsYouItem[] {
+  if (!reading?.belowFloor) return [];
+  return [
+    {
+      id: DISK_FLOOR_ITEM_ID,
+      kind: 'disk',
+      title: diskFloorTitle(reading),
+      detail: DISK_FLOOR_DETAIL,
+      relation: 'unlinked',
+      chat: null,
+      createdAt: now,
+      ageMs: 0,
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      inboxHref: null,
+      disk: { freeBytes: reading.freeBytes, floorBytes: reading.floorBytes, href: DISK_PAGE_PATH },
+    },
+  ];
+}
 
 /** The Inbox surface this view reads. It never writes or copies Inbox rows. */
 export interface NeedsYouInboxSource {
@@ -46,6 +78,61 @@ function detail(item: MitzoNotification): string {
   return item.body;
 }
 
+export const RESUME_TIMERS_ITEM_ID = 'session-timers:resume-blocked';
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** One "Resume N timers" item for every timer Mitzo stopped retrying. */
+function resumeItem(
+  timers: SessionTimer[],
+  termChats: ReadonlySet<string>,
+  workerChats: ReadonlySet<string>,
+  input: { sessionTitle: (sessionId: string) => string | undefined },
+  now: number,
+): NeedsYouItem[] {
+  if (!timers.length) return [];
+  const chats = [...new Set(timers.map((timer) => timer.sessionId))];
+  const relation = chats.some((id) => termChats.has(id))
+    ? 'seat'
+    : chats.some((id) => workerChats.has(id))
+      ? 'worker'
+      : 'unlinked';
+  const since = Math.min(...timers.map((timer) => timer.updatedAt));
+  const names = chats.map((id) => input.sessionTitle(id) || 'Untitled chat');
+  const reason = timers.find((timer) => timer.lastError)?.lastError;
+  return [
+    {
+      id: RESUME_TIMERS_ITEM_ID,
+      kind: 'resume',
+      title: `Resume ${plural(timers.length, 'timer')} in ${plural(chats.length, 'chat')}`,
+      detail: `${names.slice(0, 5).join(', ')}${names.length > 5 ? ` and ${names.length - 5} more` : ''}.${reason ? ` Last error: ${reason}` : ''}`,
+      relation,
+      chat:
+        chats.length === 1
+          ? {
+              id: chats[0]!,
+              title: input.sessionTitle(chats[0]!) ?? null,
+              href: `/chat/${encodeURIComponent(chats[0]!)}`,
+            }
+          : null,
+      createdAt: since,
+      ageMs: Math.max(0, now - since),
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      inboxHref: null,
+      resume: {
+        method: 'POST',
+        path: '/api/session-timers/resume-blocked',
+        timers: timers.map((timer) => ({
+          id: timer.id,
+          expectedRevision: timer.revision,
+          sessionId: timer.sessionId,
+        })),
+      },
+    },
+  ];
+}
+
 /**
  * Needs you: every pending decision, question or actionable Inbox item, read
  * from the notification Inbox at call time. Resolving or expiring the Inbox row
@@ -60,16 +147,43 @@ export function needsYouView(input: {
   seats: SeatStore;
   inbox: NeedsYouInboxSource;
   sessionTitle: (sessionId: string) => string | undefined;
+  /** Blocked timers the operator may resume (none, or unavailable, is fine). */
+  blockedTimers?: () => SessionTimer[];
+  /** Seat-derived items (merge-ready PRs whose owner is idle or offline). */
+  seatItems?: (context: {
+    termChats: ReadonlySet<string>;
+    workerChats: ReadonlySet<string>;
+    now: number;
+  }) => NeedsYouItem[];
+  /** Free space against the floor now; an unreadable volume adds no item. */
+  diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
   now?: number;
 }): NeedsYouView {
   const now = input.now ?? Date.now();
-  const scope = input.scope ?? 'all';
-  input.seats.seat(input.seatId);
+  // Inbox spans work chats. A personal seat sees only its own chats' requests,
+  // which the label policy keeps free of work data.
+  const personal = input.seats.seat(input.seatId).seatClass === 'personal';
+  const scope = personal ? 'seat' : (input.scope ?? 'all');
   const termChats = new Set(input.seats.terms(input.seatId).map((term) => term.chatId));
   const workerChats = new Set(
     input.seats.ledger(input.seatId, 'workers').entries.map((entry) => entry.data.chatId),
   );
+  // A failing seat-derived source never hides Inbox requests: report it and
+  // mark it unavailable in the view instead.
+  const unavailable: NonNullable<NeedsYouView['unavailable']> = [];
+  let seatItems: NeedsYouItem[] = [];
+  try {
+    seatItems = input.seatItems?.({ termChats, workerChats, now }) ?? [];
+  } catch (error) {
+    unavailable.push('merge_ready');
+    log.error('Merge-ready items unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'merge_ready_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
   input.inbox.reconcile();
   const pending: MitzoNotification[] = [];
   for (let offset = 0; offset < MAX_ITEMS; offset += PAGE) {
@@ -125,6 +239,20 @@ export function needsYouView(input: {
           : null,
       };
     })
+    .concat(
+      resumeItem(
+        // Seat scope: one tap must never resume a timer outside the seat's chats.
+        (input.blockedTimers?.() ?? []).filter(
+          (timer) =>
+            scope === 'all' || termChats.has(timer.sessionId) || workerChats.has(timer.sessionId),
+        ),
+        termChats,
+        workerChats,
+        input,
+        now,
+      ),
+    )
+    .concat(seatItems)
     .filter((item) => scope === 'all' || item.relation !== 'unlinked')
     .sort(
       (a, b) =>
@@ -132,12 +260,15 @@ export function needsYouView(input: {
         a.createdAt - b.createdAt ||
         a.id.localeCompare(b.id),
     );
+  // A blocker for every new chat (the seat's own included), so it leads in both scopes.
+  const all = [...diskItem(input.diskFloor?.(), now), ...items];
   return {
     ledger: 'needs_you',
     seat: input.seatId,
     scope,
     generatedAt: now,
-    count: items.length,
-    items,
+    count: all.length,
+    items: all,
+    ...(unavailable.length ? { unavailable } : {}),
   };
 }

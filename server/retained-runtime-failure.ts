@@ -1,6 +1,6 @@
 import type { ManagedSession, SessionTransport } from '@mitzo/harness';
 import type { EventStore } from './event-store.js';
-import { SessionRuntimeError, findSessionRuntimeError } from './session-runtime-error.js';
+import { SessionRuntimeError, findReportableRuntimeFailure } from './session-runtime-error.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('retained-runtime-failure');
@@ -20,7 +20,8 @@ export function reportRetainedRuntimeFailure(input: {
   /** Owning session delivery preserves watcher fan-out and suspended-driver buffering. */
   deliver?: (event: Record<string, unknown>) => void;
 }): void {
-  const retained = findSessionRuntimeError(input.error);
+  // A free-space floor refusal is reported by name rather than as runtime_unavailable.
+  const retained = findReportableRuntimeFailure(input.error);
   let failure =
     retained ?? (input.error instanceof Error ? unclassified.get(input.error) : undefined);
   if (!failure) {

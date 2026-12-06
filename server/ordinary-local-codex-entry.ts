@@ -1,4 +1,4 @@
-import { findSessionRuntimeError, SessionRuntimeError } from './session-runtime-error.js';
+import { findReportableRuntimeFailure, SessionRuntimeError } from './session-runtime-error.js';
 import { codexRuntimeErrorTelemetry } from './codex-runtime-diagnostics.js';
 import {
   annotateAuthorityFailure,
@@ -58,6 +58,7 @@ import {
   OrdinaryRuntimeContinuationCommandSchema,
   type AccountBinding,
   type SessionRuntimeBindingV2,
+  type OrdinarySdkSettledCommand,
   runtimeFailureMessage,
 } from '@mitzo/protocol';
 export { LocalCodexFirstCommandSchema, type LocalCodexFirstCommand } from '@mitzo/protocol';
@@ -866,6 +867,37 @@ function createOwnedCodexEntryRouter(
         const captured = captureAgentLibraryAuthorization(connectionId);
         captured.assertCurrent();
         if (captured.auth.id !== auth.id) throw Error(unavailable);
+        // A settled Claude command can never run. Report its terminal outcome to
+        // its own operator so the device retires its retained copy; refusing it as
+        // an unconfirmed receipt would block every later message indefinitely.
+        const settled =
+          input.runOn === 'local' && input.runtime.harness === 'claude-sdk'
+            ? ctx.eventStore.getSettledOrdinarySdkCommand(sessionId, input.clientMsgId)
+            : undefined;
+        if (
+          settled &&
+          ordinaryOperatorOwnsConversation(
+            ctx.eventStore.getOrdinaryLocalVertexCustody(sessionId)?.authSessionId,
+            auth.id,
+          )
+        ) {
+          captured.assertCurrent();
+          log.info('Retained Claude command already settled', {
+            code: 'ordinary_sdk_command_settled',
+            stage: observeOnly ? 'receipt' : withdrawOnly ? 'withdrawal' : 'dispatch',
+            sessionId,
+            clientMsgId: input.clientMsgId,
+            settlement: settled.outcome,
+          });
+          return res.status(409).json({
+            ok: false,
+            code: 'command_settled',
+            settlement: settled.outcome,
+            error: settled.notice,
+            clientMsgId: input.clientMsgId,
+            sessionId,
+          } satisfies OrdinarySdkSettledCommand);
+        }
         if (input.runOn === 'local' && input.runtime.harness === 'codex') {
           retainedRouting = ctx.eventStore.observePreparedRepositoryCommandRouting(
             input.clientMsgId,
@@ -1108,15 +1140,14 @@ function createOwnedCodexEntryRouter(
       let detached = false;
       const describeFailure = (error: unknown) => {
         const preparationFailure = annotateAuthorityFailure(error, preparationCheck);
+        // A free-space floor refusal is reported by name: it is the actionable cause.
         const retainedFailure =
-          findSessionRuntimeError(preparationFailure) ??
+          findReportableRuntimeFailure(preparationFailure) ??
           new SessionRuntimeError('runtime_unavailable', { cause: preparationFailure });
         const span = trace.getActiveSpan();
-        if (span)
-          recordRuntimeFailure(
-            span,
-            findSessionRuntimeError(preparationFailure) ? preparationFailure : retainedFailure,
-          );
+        // The span names the reported failure and keeps the failing stage from the
+        // original chain (for example claude.owned_startup), as the log line does.
+        if (span) recordRuntimeFailure(span, preparationFailure, retainedFailure);
         let state: string | undefined;
         let receiptObservationUnavailable = false;
         try {
@@ -1533,7 +1564,41 @@ function createOwnedCodexEntryRouter(
           state: receipt.state,
         });
       } catch (error) {
-        return res.status(409).json(describeFailure(error).body);
+        const failure = describeFailure(error).body;
+        // A Claude startup that failed before any SDK query settles its own
+        // claim; report that terminal outcome rather than an unconfirmed receipt.
+        let settled: ReturnType<typeof ctx.eventStore.getSettledOrdinarySdkCommand>;
+        try {
+          settled =
+            input.runOn === 'local' && input.runtime.harness === 'claude-sdk'
+              ? ctx.eventStore.getSettledOrdinarySdkCommand(sessionId, input.clientMsgId)
+              : undefined;
+        } catch (cause) {
+          log.warn('Settled command observation unavailable', {
+            code: 'ordinary_sdk_settlement_unobserved',
+            stage: 'dispatch_failure',
+            sessionId,
+            clientMsgId: input.clientMsgId,
+            ...runtimeFailureDiagnostics(cause),
+          });
+        }
+        return res.status(409).json(
+          settled
+            ? ({
+                ok: false,
+                code: 'command_settled',
+                settlement: settled.outcome,
+                // A classified cause names what failed; otherwise the sanctioned outcome.
+                error:
+                  failure.runtimeFailure.runtimeFailureCode === 'runtime_unavailable'
+                    ? settled.notice
+                    : failure.error,
+                clientMsgId: input.clientMsgId,
+                sessionId,
+                runtimeFailure: failure.runtimeFailure,
+              } satisfies OrdinarySdkSettledCommand)
+            : failure,
+        );
       } finally {
         if (!detached) cleanup();
       }

@@ -85,20 +85,22 @@ async function fixture(
           ? { id: 42, login: 'owner' }
           : endpoint.includes('/reviews') || endpoint.includes('/comments')
             ? []
-            : endpoint.includes('/actions')
-              ? { total_count: 0, workflow_runs: [] }
-              : {
-                  node_id: 'pr-node',
-                  number: 7,
-                  title: 'PR',
-                  state: 'open',
-                  merged: false,
-                  head: { sha: currentHead },
-                  base: {
-                    sha: base,
-                    repo: { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } },
+            : endpoint.includes('/check-runs')
+              ? { total_count: 0, check_runs: [] }
+              : endpoint.includes('/statuses?')
+                ? []
+                : {
+                    node_id: 'pr-node',
+                    number: 7,
+                    title: 'PR',
+                    state: 'open',
+                    merged: false,
+                    head: { sha: currentHead },
+                    base: {
+                      sha: base,
+                      repo: { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } },
+                    },
                   },
-                },
     };
   });
   let executionAvailable = true;
@@ -198,8 +200,9 @@ it('reconciles a missed push after a cold SQLite/auth restart and keeps standing
   expect(recovered.refreshState).toBe('current');
   expect(recovered.subscription.head).toMatchObject({ sha: 'c'.repeat(40), generation: 2 });
   expect(recovered.counters).toMatchObject({ observations: 2, modelTurns: 0 });
-  // Principal attestation only on the opening and closing PR reads.
-  expect(f.read).toHaveBeenCalledTimes(7);
+  // Principal attestation only on the opening and closing PR reads; one commit
+  // status read carries the Centaur gate.
+  expect(f.read).toHaveBeenCalledTimes(9);
   // Reading PR status needs no approval (v008): a standing Watch keeps
   // observing after its owner logs out. Wakes are the delivery owner's concern.
   f.store.revokeAuthSession(f.login);
@@ -297,6 +300,66 @@ it('auto-watches a PR the chat agent published under its owner login, once acros
   expect(f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription.lifecycle).toBe(
     'paused',
   );
+  await f.controller.close();
+});
+it('auto-watches the open PR of a natively pushed branch through one shared-quota lookup', async () => {
+  const f = await fixture();
+  const original = f.read.getMockImplementation()!;
+  const pull = (number: number, state: 'open' | 'closed', ref: string) => ({
+    number,
+    state,
+    head: { ref, sha: head },
+    base: { repo: { name: 'repo', owner: { login: 'owner' } } },
+  });
+  let listed = [pull(7, 'open', 'feat/x'), pull(6, 'closed', 'feat/x'), pull(9, 'open', 'other')];
+  const lookup =
+    '/repos/owner/repo/pulls?state=all&head=owner%3Afeat%2Fx&sort=created&direction=desc&per_page=5';
+  f.read.mockImplementation(async (endpoint, signal, current) => {
+    const response = await original(endpoint, signal, current);
+    return endpoint === lookup ? { ...response, data: listed as never } : response;
+  });
+  const discover = () =>
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/repo',
+      branch: 'feat/x',
+    });
+  const first = await discover();
+  expect(first).toMatchObject({ found: true, registered: [{ pr: 7, started: true }] });
+  expect(f.read.mock.calls.filter(([e]) => e === lookup)).toHaveLength(1);
+  // Every call, including the background lookup, is charged to the shared quota owner.
+  expect(f.store.githubReadQuota.inspect('github:42').charged).toBe(f.read.mock.calls.length);
+  const [watched] = f.controller.watchedRepository('chat', 'Owner/Repo');
+  expect(watched).toMatchObject({ lifecycle: 'watching' });
+  expect(f.store.prMonitor.authority(watched!.subscriptionId, 'pr-watch')).toMatchObject({
+    expiresAt: null,
+    issuer: { realm: 'standing', grantedBy: 'agent-publish' },
+  });
+  // A later push: one lookup (principal attestation is cached), no re-registration.
+  f.read.mockClear();
+  expect((await discover()).registered).toEqual([
+    { pr: 7, subscriptionId: watched!.subscriptionId, started: false },
+  ]);
+  expect(f.read.mock.calls.map(([e]) => e)).toEqual([lookup]);
+  // A branch whose PR does not exist yet: nothing registered, retried later.
+  listed = [];
+  expect(await discover()).toEqual({ found: false, registered: [] });
+  // Observed: the next refresh is in the future; a push brings it forward once.
+  await f.controller.reconcileDue();
+  const next = () =>
+    f.store.prMonitor.read('ordinary:user', 'chat', watched!.subscriptionId).subscription
+      .nextRefreshAt!;
+  expect(next()).toBeGreaterThan(Date.now());
+  expect(f.controller.refreshSoon('chat', watched!.subscriptionId)).toBe(true);
+  expect(next()).toBeLessThanOrEqual(Date.now());
+  expect(f.controller.refreshSoon('chat', watched!.subscriptionId)).toBe(false);
+  await expect(
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/repo',
+      branch: '../x',
+    }),
+  ).rejects.toThrow('invalid_pull_request');
   await f.controller.close();
 });
 it('finishes an auto-Watch start that failed after the PR was registered', async () => {

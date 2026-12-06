@@ -3256,19 +3256,69 @@ Async results belong to their original chat/review scope. Withdrawn envelopes
 remain in a separate per-command archive, outside active outbox capacity; they
 are not accepted-delivery markers and cannot clear the composer.
 
-## Chief of Staff seat entry points (CoS seat mockup v002, location A)
+## Permanent seat entry points (CoS seat mockup v002, location A)
 
-Today shows one Chief of Staff seat card above Pinned to Today. The card is a
-distinct actionable unit approved in mockup v002: state badge, term, the term
-chat's name and context use, then Needs you, Merge queue and Incidents counts
-and **Open seat** / **Ledgers**. Counts link to the term chat with a `ledgers`
-parameter that the seat chat's Ledgers page/panel owns. Check-ins and stuck-turn
-state appear once term rotation reports them; the card never invents them.
-Chats and the desktop session panel pin the seat as their first row, reusing
-the pinned-row geometry with the outline `seat` (briefcase) icon. No tab or rail
+Seats are user-managed: any number, in the operator's order (Mitzo, Work CoS
+and Personal CoS are only the default seeds). Today shows a **Seats** section
+heading with a text **Manage seats** action, then one compact card per active
+seat, as one full-width band above Needs you and Pinned to Today. No seats shows
+a muted status card with **Add a seat**.
+
+Layout answers the Today grid's own width (container queries), never the
+viewport, because side panels can leave a wide window with a narrow page. The
+band is an auto-fit grid of cards at least 18rem wide (three across a desktop
+page, two on a tablet; a lone card stops at 28rem) and, below 37rem, one
+swipeable scroll-snap row of 85% cards (at least 17.5rem, so full width at
+320px). Cards in a row share a height, with counts and actions on a common
+baseline. A seat title is one line with an ellipsis and its full name as the
+tooltip; the state badge sits under it. Count tiles have one-line labels
+(**Queue** for Merge queue; the full ledger name is the tile's accessible name
+and tooltip; larger text falls back to an ellipsis inside the tile). The
+term/context line clamps to three lines at its intrinsic height; the counts
+absorb the free space. From 56rem of Today width, Needs you sits beside the
+Morning briefing, with Pinned and Recent below Needs you. The offline layout
+sweep checks 0, 1, 3 and 8 seats at 320, 390, 768, 1024, 1340 and 1920px for
+mid-word breaks, horizontal overflow, tiles inside their card, title lines,
+tile widths, equal row heights and placement.
+
+Each card is a
+distinct actionable unit approved in mockup v002: state badge, a Seat info
+button, term, the term chat's name, context use (with the shared seat meter)
+and next check-in, then Needs you, Merge queue and Incidents counts and **Open
+seat** / **Ledgers**, or **Choose a chat** when no term exists. Counts link to
+the term chat with a `ledgers` parameter that the seat chat's Ledgers
+page/panel owns. Stuck-turn state appears once term rotation reports it; the
+card never invents it. One Needs you list follows the cards. Chats and the
+desktop session panel pin every active seat as their first rows, reusing the
+pinned-row geometry with the outline `seat` (briefcase) icon. No tab or rail
 item is added.
 
-Needs you inside the card is the one place for every pending approval, question
+Inside the term chat a seat row sits under the header like the Telos context
+row: 44px chips for **Ledgers** (needs-you count), **Term N** with the seat
+meter (a 2px tick at 75%, warning colour from 65%) and the next check-in. The
+header, Conversation status rail and composer are unchanged. Ledgers is a
+fixed page over the chat on phone (Back or Escape, focus starts on its
+heading) and the desktop right panel while the term chat is open; ledger and
+You/Agents switches are `aria-pressed` buttons, rows follow the Inbox row
+pattern and a muted provenance line names revision, last writer and time.
+Seat info and the chat ⋯ menu's **Seat…** reuse `HomeDialog`; every term or
+worker change shows its effect and needs an explicit confirm, and refusals
+stay visible as alerts. A chat's pending binding request is a warning banner
+under the header with the same confirm.
+
+**Manage seats** and the seat editor reuse `HomeDialog` (page on phone, modal on
+desktop) and the `.seat-list` row pattern, not cards. Active rows carry 44px
+icon buttons to move up or down (labelled with the seat name), Edit, Archive
+and Delete; archived rows follow under their own heading with Restore. Delete
+is a two-step confirm with destructive styling; a `seat_in_use` refusal stays
+in place as an alert and offers **Archive … instead**. The editor groups class,
+labels and rotation in fieldsets with native radios, a checkbox and selects.
+The class fieldset is disabled with an explanation once the seat has history.
+A stale edit is refused, never overwritten. Seat info offers **Edit seat** and
+**Manage seats**, and an archived seat shows a muted read-only notice instead
+of the term chooser and worker form.
+
+Needs you below the cards is the one place for every pending approval, question
 and Inbox request across chats. It uses rows, not nested cards: what is asked,
 a one-line excerpt, the chat name, type, age and expiry, soonest deadline first,
 with expiry under two minutes marked urgent. Each row has a 44px jump to its
@@ -3284,9 +3334,34 @@ decision stays visible with its reason and never claims an outcome.
 
 Seat data comes only through `lib/cos-seat.ts`. A missing route, store error or
 malformed reply shows **Unavailable** with unavailable counts and Try again,
-never an empty or green card; no seat shows **Not set up** and a seat without a
+never an empty or green card; no seat shows **No seats** with **Add a seat** and a seat without a
 term shows **No term**. A failed refresh keeps the last values with a stale
 warning. While the seat store is unavailable, Needs you reads Inbox directly
 with the same conservative answer rule, so approvals stay reachable. Offline
 captures cover phone and desktop, dark and light, ready, review and unavailable
 states (`tests/offline/cos-seat.spec.ts`).
+
+### Seat term banner (term rotation)
+
+The seat row shows `SeatTermBanner` above the term chat's chips, on phone and
+desktop, reusing the seat row's `.seat-banner` with a `data-tone`. It reads the
+rotation state carried by the seat list the row already loads; it makes no
+request, so ordinary chats and screens make no extra calls. Copy comes only from
+`lib/seat-term-banner.ts`:
+
+- **Stuck turn:** danger tone, `role="alert"`, the time the outcome became
+  unconfirmed and when the automatic new term starts ("in N min"). **Start it
+  now** is enabled; **Settle and continue** stays visibly disabled with its
+  reason until settling a stuck seat turn is supported. The stuck turn is never
+  retried.
+- **Rotation failed:** warning tone, "New term failed · retrying" with the
+  reason, next attempt time and who holds the seat; **Retry now** starts the
+  same rotation.
+- **Rotation in progress** (including a new chat still starting): info tone
+  with the handover id.
+
+A former term keeps slice 3's read-only chip and adds an **Open Term N** link to
+the current term; sending there is refused with the same link. The Today card's
+state badge shows Stuck, New term failed · retrying or Starting new term from
+the same model. Buttons reuse `.seat-primary` / `.home-secondary`; a failed
+Start it now shows its reason inline.

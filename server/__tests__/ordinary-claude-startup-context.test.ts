@@ -17,6 +17,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 vi.mock('../auth.js', async (original) => ({
   ...(await original<object>()),
   hasPersistentRevocationAuthority: () => true,
+  // HTTP entry cases supply the operator login in res.locals, as the cookie
+  // middleware does in production.
+  operatorAuthMiddleware: (_req: unknown, _res: unknown, next: () => void) => next(),
 }));
 vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
   ...(await original<object>()),
@@ -819,3 +822,267 @@ it('reports a logout between worktree creation and registration as auth_revoked'
   expect(x.chat.registry.findBySessionId(x.f.reservation.conversationId)).toBeFalsy();
   expect(x.calls).toEqual([]);
 }, 20_000);
+
+/** Discovery of the whole Tool Library rejects, as one timed-out source did in
+ * production before per-source isolation (chat 14c1d9f9, command 87f5bd8f). */
+async function failToolDiscovery() {
+  const library = await import('../tool-library-sdk.js');
+  const { annotateMcpSourceFailure } = await import('../runtime-failure-diagnostics.js');
+  const timeout = Object.assign(Error('Request timed out'), { code: -32001 });
+  const failed = annotateMcpSourceFailure(Error('MCP connection failed', { cause: timeout }), {
+    sourceId: '0472116c93c00c7c',
+    stage: 'connect',
+    reason: 'timeout',
+  });
+  vi.spyOn(library, 'createSdkToolLibrary').mockRejectedValue(
+    Error('MCP initialization failed. Check configured servers and retry.', { cause: failed }),
+  );
+}
+
+it('settles a Claude startup that failed before any SDK query, leaving the chat sendable', async () => {
+  // Record structured diagnostics from the modules this startup loads fresh.
+  const logs: Array<Record<string, unknown>> = [];
+  vi.doMock('../logger.js', async (original) => {
+    const actual = await original<typeof import('../logger.js')>();
+    return {
+      ...actual,
+      createLogger: (module: string) => {
+        const child = actual.createLogger(module);
+        const record =
+          (level: 'debug' | 'info' | 'warn' | 'error') =>
+          (message: string, attributes?: Record<string, unknown>) => {
+            logs.push({ module, message, ...(attributes ?? {}) });
+            child[level](message, attributes);
+          };
+        return {
+          debug: record('debug'),
+          info: record('info'),
+          warn: record('warn'),
+          error: record('error'),
+        };
+      },
+    };
+  });
+  cleanups.push(() => void vi.doUnmock('../logger.js'));
+  const x = await fixture(false, true);
+  await failToolDiscovery();
+  const start = await ownedEntry(x, 'conn-startup-tool-discovery');
+  const failure: unknown = await start().catch((error: unknown) => error);
+  const sessionId = x.f.reservation.conversationId;
+  const commandId = x.f.request.clientMsgId;
+  const events = x.chat.eventStore;
+  // No SDK query existed, so nothing could have received the input.
+  expect(x.calls).toEqual([]);
+  const { findSessionRuntimeError } = await import('../session-runtime-error.js');
+  expect(findSessionRuntimeError(failure)?.code).toBe('tool_discovery_failed');
+  // Settled now, not at the next restart: the claim no longer blocks the chat.
+  expect(events.hasUncertainOrdinaryCommand(sessionId)).toBe(false);
+  expect(events.getSettledOrdinarySdkCommand(sessionId, commandId)).toEqual({
+    outcome: 'not_delivered',
+    notice: expect.stringMatching(/Claude could not start, so this message never reached/),
+  });
+  const { ordinaryCodexContinuationStatus } =
+    await import('../ordinary-codex-continuation-status.js');
+  expect(ordinaryCodexContinuationStatus(sessionId, x.f.auth.id)).toEqual({ available: true });
+  // The inner cause is preserved as stable, sanitized fields instead of "Error".
+  expect(logs).toContainEqual(
+    expect.objectContaining({
+      code: 'ordinary_sdk_startup_failed',
+      stage: 'sdk_startup',
+      runtimeFailureCode: 'tool_discovery_failed',
+      mcpSourceId: '0472116c93c00c7c',
+      mcpStage: 'connect',
+      mcpFailure: 'timeout',
+    }),
+  );
+  expect(JSON.stringify(logs)).not.toContain('Check runtime and account configuration');
+  // Restart settlement finds nothing left to settle and replays nothing.
+  const { recoverAfterRestart } = await import('../restart-interruption.js');
+  recoverAfterRestart(events);
+  expect(events.getSettledOrdinarySdkCommand(sessionId, commandId)?.outcome).toBe('not_delivered');
+}, 30_000);
+
+/** The real ordinary HTTP entry for this fixture's operator stream, as the phone uses it. */
+async function entryRouter(x: Awaited<ReturnType<typeof fixture>>) {
+  // The entry constructs its own owner for the same command.
+  x.owner.close();
+  const { SessionSseRegistry } = await import('../session-sse-registry.js');
+  const { ConnectionRegistry } = await import('@mitzo/harness');
+  const { claimTransportConnection, releaseTransportConnection } =
+    await import('../transport-auth-ownership.js');
+  const entry = await import('../ordinary-local-codex-entry.js');
+  const streams = new SessionSseRegistry();
+  const conns = new ConnectionRegistry();
+  const stream = x.f.dependencies.operatorConnectionId;
+  streams.add(
+    stream,
+    { write: vi.fn(() => true), end: vi.fn(), writableEnded: false } as never,
+    x.f.auth.id,
+  );
+  conns.register(stream, { send: vi.fn(), isOpen: () => true });
+  claimTransportConnection(stream, x.f.auth.id);
+  cleanups.push(() => {
+    x.chat.registry
+      .findBySessionId(x.f.reservation.conversationId)
+      ?.session.ordinaryRuntimeOwner?.close();
+    streams.remove(stream);
+    releaseTransportConnection(stream, x.f.auth.id);
+  });
+  const router = entry.createOwnedLocalCodexEntryRouter(
+    streams,
+    { connRegistry: conns, sessionRegistry: x.chat.registry, eventStore: x.chat.eventStore },
+    true,
+  );
+  const invoke = (url: string, body: unknown) =>
+    new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+      let status = 200;
+      const res = {
+        locals: { authSession: x.f.auth },
+        status(code: number) {
+          status = code;
+          return this;
+        },
+        set() {
+          return this;
+        },
+        json(value: Record<string, unknown>) {
+          resolve({ status, body: value });
+          return this;
+        },
+      };
+      (router as unknown as { handle: (...args: unknown[]) => void }).handle(
+        {
+          method: 'POST',
+          url,
+          query: {},
+          headers: { 'x-connection-id': stream, 'content-type': 'application/json' },
+          is: () => true,
+          get: () => undefined,
+          header: () => undefined,
+          body,
+        },
+        res,
+        (error?: unknown) => reject(error ?? Error('Route did not handle request')),
+      );
+    });
+  const original = {
+    ...x.f.request,
+    runOn: 'local',
+    repositoryWorkspaceId: x.f.reservation.id,
+  };
+  return { invoke, original };
+}
+
+it('answers a failed Claude startup over HTTP with its settlement and classified cause', async () => {
+  const x = await fixture(false, true);
+  await failToolDiscovery();
+  const { invoke, original } = await entryRouter(x);
+  // The real dispatch: startup fails before any SDK query exists.
+  const response = await invoke('/send', original);
+  const { OrdinarySdkSettledCommandSchema } = await import('@mitzo/protocol');
+  expect(response.status).toBe(409);
+  const settled = OrdinarySdkSettledCommandSchema.parse(response.body);
+  expect(settled).toMatchObject({
+    code: 'command_settled',
+    settlement: 'not_delivered',
+    clientMsgId: x.f.request.clientMsgId,
+    sessionId: x.f.reservation.conversationId,
+    runtimeFailure: { runtimeFailureCode: 'tool_discovery_failed' },
+  });
+  // The classified cause is what the user reads, never the old catch-all.
+  expect(settled.error).toMatch(/^Claude could not load its Tool Library/);
+  expect(settled.error).toContain(settled.runtimeFailure!.diagnosticId);
+  expect(settled.error).not.toContain('account configuration');
+  expect(x.calls).toEqual([]);
+}, 30_000);
+
+/** The production state: startup failed, the claim stayed uncertain (before this
+ * fix) and the restart then settled it not_delivered. The phone still retains
+ * the original command and reads its receipt through the real HTTP entry. */
+it('lets a device retire a restart-settled failed startup through the HTTP receipt', async () => {
+  const x = await fixture(false, true);
+  await failToolDiscovery();
+  const events = x.chat.eventStore;
+  // Reproduce the pre-fix outcome exactly: no immediate settlement.
+  vi.spyOn(events, 'settleUncertainOrdinarySdkCommand').mockReturnValueOnce(undefined);
+  const start = await ownedEntry(x, 'conn-restart-settled');
+  await start().catch(() => undefined);
+  const sessionId = x.f.reservation.conversationId;
+  const commandId = x.f.request.clientMsgId;
+  expect(events.hasUncertainOrdinaryCommand(sessionId)).toBe(true);
+  const { recoverAfterRestart } = await import('../restart-interruption.js');
+  recoverAfterRestart(events);
+  expect(events.getSettledOrdinarySdkCommand(sessionId, commandId)?.outcome).toBe('not_delivered');
+
+  const { invoke, original } = await entryRouter(x);
+  const receipt = await invoke('/send/receipt', original);
+  const { OrdinarySdkSettledCommandSchema } = await import('@mitzo/protocol');
+  expect(receipt).toMatchObject({ status: 409, body: { code: 'command_settled' } });
+  expect(OrdinarySdkSettledCommandSchema.parse(receipt.body)).toEqual({
+    ok: false,
+    code: 'command_settled',
+    settlement: 'not_delivered',
+    error: expect.stringMatching(/Mitzo restarted before this message reached the agent/),
+    clientMsgId: commandId,
+    sessionId,
+  });
+  // An explicit retry of the same ID is answered the same way; nothing replays.
+  const retry = await invoke('/send', original);
+  expect(retry.body.code).toBe('command_settled');
+  expect(x.calls).toEqual([]);
+}, 30_000);
+
+it('starts Claude without a failed Tool Library source and reports which one is missing', async () => {
+  const x = await fixture(false, true);
+  const library = await import('../tool-library-sdk.js');
+  const recovered = 'mcp__mitzo-tool-library__mitzo_mcp_recovered';
+  let recoveredPublished = false;
+  const retryUnavailable = vi.fn(async () => {
+    recoveredPublished = true;
+    return [];
+  });
+  vi.spyOn(library, 'createSdkToolLibrary').mockResolvedValue({
+    allowedTools: [],
+    handles: (wire: string) => recoveredPublished && wire === recovered,
+    unavailable: () => [
+      { server: 'jira', sourceId: '0472116c93c00c7c', stage: 'connect', reason: 'timeout' },
+    ],
+    retryUnavailable,
+    createServer: () => ({ type: 'sdk', name: 'mitzo-tool-library', instance: {} as never }),
+  } as never);
+  const start = await ownedEntry(x, 'conn-degraded-tools');
+  await start();
+  await vi.waitFor(() => expect(x.inputs).toHaveLength(1), { timeout: 10_000 });
+  const session = x.chat.registry.findBySessionId(x.f.reservation.conversationId)!.session;
+  const status = await import('../tool-library-status.js');
+  expect(status.hasToolLibraryStatus(session)).toBe(true);
+  expect(status.readToolLibraryStatus(session)).toEqual({
+    live: true,
+    retrying: false,
+    unavailable: [{ server: 'jira', stage: 'connect', reason: 'timeout' }],
+  });
+  await status.retryToolLibrary(session);
+  expect(retryUnavailable).toHaveBeenCalledTimes(1);
+  // A recovered tool is not in the query's pre-approved allowedTools, so the
+  // SDK asks the real ordinary permission path: the frozen ceiling, then the
+  // published Tool Library owner, which admits it like a startup-discovered tool.
+  expect(x.calls[0]!.allowedTools).not.toContain(recovered);
+  const decision = await x.calls[0]!.canUseTool!(recovered, {}, {
+    signal: new AbortController().signal,
+    toolUseID: 'recovered-tool-call',
+  } as never);
+  expect(decision).toMatchObject({ behavior: 'allow' });
+}, 30_000);
+
+it('keeps cancellation and authority failures out of tool_discovery_failed', async () => {
+  const x = await fixture(false, true);
+  const library = await import('../tool-library-sdk.js');
+  vi.spyOn(library, 'createSdkToolLibrary').mockRejectedValue(
+    Error('Original Tool Library owner unavailable'),
+  );
+  const start = await ownedEntry(x, 'conn-tool-authority');
+  const failure: unknown = await start().catch((error: unknown) => error);
+  const { findSessionRuntimeError } = await import('../session-runtime-error.js');
+  expect(findSessionRuntimeError(failure)?.code).not.toBe('tool_discovery_failed');
+  expect(x.calls).toEqual([]);
+}, 30_000);

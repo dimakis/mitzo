@@ -627,6 +627,35 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           },
           headers: () => ({ 'X-Connection-ID': connection.getConnectionId() ?? '' }),
           notify(event) {
+            if (event.type === '_local_command_settled' && typeof event.clientMsgId === 'string') {
+              // The server settled this command terminally; it can never run.
+              // Release the composer and say what happened. Nothing is resent.
+              // Only not_delivered proves the agent never received it; an unknown
+              // outcome stays uncertain so the user checks the reply first.
+              const id = event.clientMsgId;
+              const delivered = event.settlement === 'not_delivered' ? 'failed' : 'uncertain';
+              pendingOptimisticMessageIds.delete(id);
+              settleDelivery(id, delivered, 'local', true);
+              if (store.getState().localCommand?.request?.clientMsgId === id) {
+                store.setState((s) => ({
+                  messages: messagesReducer(s.messages, {
+                    type: 'COMMAND_STATE',
+                    messageId: id,
+                    commandState: delivered,
+                  }),
+                  localCommand: null,
+                  sendError: null,
+                  sendStatus:
+                    typeof event.error === 'string'
+                      ? event.error
+                      : delivered === 'failed'
+                        ? 'This message was not delivered. Send it again when you are ready.'
+                        : 'The agent may have received this message. Check its reply before sending again.',
+                }));
+                visibleLocalCommandId = undefined;
+              }
+              return;
+            }
             if (
               event.type === '_local_command_withdrawn' &&
               typeof event.clientMsgId === 'string'

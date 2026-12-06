@@ -9,14 +9,28 @@ const input = {
   repository: 'owner/knowledge',
   baseBranch: 'main',
 };
-const approved = `<!-- centaur:sha:${head} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`;
+const approved = `<!-- centaur:sha:${head} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`;
 const withFindings = (summary: string, recommendation = 'merge', newBlocking = 0) =>
   approved
     .replace('LGTM — no issues found.', summary)
     .replace('`merge`', `\`${recommendation}\``)
-    .replace('- New blocking findings: 0', `- New blocking findings: ${newBlocking}`) +
-  '- Non-blocking follow-ups: 1\n\n### `server/x.ts`\n- **missing_tests** `[follow-up]`\n';
+    .replace('- New blocking findings: 0', `- New blocking findings: ${newBlocking}`)
+    .replace('- Non-blocking follow-ups: 0', '- Non-blocking follow-ups: 1') +
+  '\n### `server/x.ts`\n- **missing_tests** `[follow-up]`\n';
 const followUpOnly = ['Found **1** issue(s).', 'Found **2** issue(s) (1 warning).'];
+const followUps = '- Non-blocking follow-ups: 0\n';
+const deferred = '- Repeated/deferred findings: 0\n';
+// Clean LGTM header, but an open, missing, reformatted or duplicated count.
+const openOrMalformedCounts = [
+  approved.replace(followUps, '- Non-blocking follow-ups: 2\n'),
+  approved.replace(deferred, '- Repeated/deferred findings: 1\n'),
+  approved.replace(followUps, '- Non-blocking follow-ups: 2 (style)\n'),
+  approved.replace(followUps, '**Non-blocking follow-ups:** 2\n'),
+  approved.replace(followUps, ''),
+  approved.replace(deferred, ''),
+  approved + followUps,
+  approved + '\n> **Non-blocking follow-ups:** 3\n',
+];
 const stillBlocked = [
   withFindings('Found **1** issue(s).', 'merge', 1),
   withFindings('Found **1** issue(s) (1 critical).'),
@@ -343,12 +357,12 @@ describe('final trusted review chronology', () => {
     await expect(publisher.accept(input)).rejects.toThrow('Centaur');
     expect(run.mock.calls.some((call) => call[1][1] === 'merge')).toBe(false);
   });
-  it.each(followUpOnly)(
-    'accepts a merge verdict whose only findings are follow-ups: %s',
-    (summary) => {
-      expect(
-        finalKnowledgeApproval([{ ...review, body: withFindings(summary) }], head, 'owner'),
-      ).toBe(true);
+  // Every finding, including non-blocking follow-ups, must be fixed before
+  // merge (Dimitri, 5 Dec 2026; mirrors dimakis/mgmt#383).
+  it.each([...followUpOnly.map((summary) => withFindings(summary)), ...openOrMalformedCounts])(
+    'rejects open follow-ups and missing or malformed counts %#',
+    (body) => {
+      expect(finalKnowledgeApproval([{ ...review, body }], head, 'owner')).toBe(false);
     },
   );
   it.each(stillBlocked)(

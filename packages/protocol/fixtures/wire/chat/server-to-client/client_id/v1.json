@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "client_id",
+  "source": "synthetic",
+  "description": "v1 handler: connection client id.",
+  "message": {
+    "type": "client_id",
+    "clientId": "client-fixture-1"
+  }
+}

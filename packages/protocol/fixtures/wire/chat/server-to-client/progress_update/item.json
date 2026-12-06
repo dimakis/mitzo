@@ -1,0 +1,16 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "progress_update",
+  "source": "synthetic",
+  "description": "Progress item status changed.",
+  "message": {
+    "type": "progress_update",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 27,
+    "progressId": "progress-fixture-1",
+    "itemId": "item-1",
+    "status": "done"
+  }
+}

@@ -21,6 +21,31 @@ of the volume. `MITZO_DISK_FLOOR_GB=0` disables it. If free space cannot be read
 the allocation proceeds and a warning is logged; the floor must not become an
 outage itself.
 
+### How the floor shows
+
+Below the floor the state is named everywhere it can be hit, so a refusal never
+looks like a broken chat:
+
+- **Chats:** the composer shows `Not enough disk: N GB free, need 20 GB`, with
+  a link to the Disk page, for as long as free space is below the floor. One
+  app-level reading of `GET /api/disk/floor` (live free space, floor,
+  `belowFloor`) serves every composer.
+- **A refused first message:** the failure is reported as the reviewed runtime
+  failure `disk_space_below_floor` instead of `runtime_unavailable`, so the
+  retained send shows "Not enough disk space" with its reference. A Claude chat
+  whose first command never started reads as an empty chat with that failure,
+  not "Could not load this conversation".
+- **Needs you:** one `disk` item (`disk:below-floor`) leads the list in both
+  seat scopes while below the floor. Without a seat, the Inbox fallback adds the
+  same row from the live reading.
+- **Disk page (`/disk`, also under Settings):** free space against the floor,
+  what the latest retention sweep (or its dry run) would drop, retire or prune,
+  keep counts, bucket sizes, and the manual `scripts/reclaim-nested-clones.mjs`
+  step.
+
+Tools that allocate a workspace still return the floor refusal to the model as a
+tool error; they do not end the turn.
+
 ## Retention policy
 
 `server/disk-retention.ts` sweeps 10 minutes after startup and then every 6
@@ -39,6 +64,11 @@ ordinary task root.
 | idle less than 3 days                                                                        | keep (`recently-active`) |
 | idle 3 days or more                                                                          | drop regenerable caches  |
 | idle 14 days or more and merged or closed                                                    | retire                   |
+
+A running session counts as the owner of a workspace when its cwd or worktree
+is that workspace or inside it. A session whose cwd only contains the workspace,
+such as one running at the repository root, does not make every workspace below
+it live. Each workspace's own chats are still checked through its claims.
 
 "Idle" is the newest modification outside caches and `.git`. "Merged" means
 `HEAD` is contained in a published remote's default branch. "Closed" means every
@@ -149,7 +179,10 @@ ruled in or out.
 If a directory is gone and none of these records names it, Mitzo did not delete it.
 
 - `GET /api/disk`: free space, floor, per-bucket sizes, the latest retention
-  report (every decision with its reason and outcome), the dry run recorded
+  report (every decision with its reason and outcome, and `kept`: kept
+  workspaces per reason, with owner keeps naming the owner reason such as
+  `owner-live:session-running`; if that count covers every workspace, retention
+  is reclaiming nothing), the dry run recorded
   before the first apply sweep (`retentionPreview`) and the release journal.
 - Logs (Loki `{app="mitzo"}`): module `disk-guard` (`disk usage sample` every 5
   minutes, `disk bucket usage` every 6 hours, floor crossings, refusals), module

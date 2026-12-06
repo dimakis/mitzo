@@ -6,11 +6,53 @@ import {
   formatAge,
   formatExpiry,
   respondFailureCopy,
+  resumeOutcomeCopy,
   sortNeedsYou,
+  withDiskEntry,
 } from '../needs-you';
 import { approvalFixture as fixture, seatItemFixture } from '../../test-utils/cos-seat-fixtures';
 
 const now = 1_000_000_000;
+
+describe('not enough disk', () => {
+  const GiB = 1024 ** 3;
+  const below = { freeBytes: 19.1 * GiB, floorBytes: 20 * GiB, belowFloor: true };
+  const approval = () => entryFromSeatItem(seatItemFixture(now), new Map());
+
+  it('leads with one disk row from the live reading, linking to the Disk page', () => {
+    const entries = withDiskEntry([approval()], below, now);
+    expect(entries[0]).toMatchObject({
+      id: 'disk:below-floor',
+      kind: 'disk',
+      asked: 'Not enough disk: 19.1 GB free, need 20 GB',
+      where: 'Mitzo',
+      target: '/disk',
+      targetLabel: 'See what can be reclaimed',
+      respond: null,
+    });
+    expect(entries).toHaveLength(2);
+    expect(withDiskEntry([approval()], { ...below, belowFloor: false }, now)).toHaveLength(1);
+    expect(withDiskEntry([approval()], null, now)).toHaveLength(1);
+  });
+
+  it('keeps the seat view’s own disk row first and never adds a second', () => {
+    const seatDisk = entryFromSeatItem(
+      seatItemFixture(now, {
+        id: 'disk:below-floor',
+        kind: 'disk',
+        title: 'Not enough disk: 19.1 GB free, need 20 GB',
+        chat: null,
+        respond: null,
+        // Only the same-origin Disk page is followed, whatever the item carries.
+        disk: { freeBytes: below.freeBytes, floorBytes: below.floorBytes, href: 'https://x' },
+      }),
+      new Map(),
+    );
+    expect(seatDisk).toMatchObject({ kind: 'disk', target: '/disk', where: 'Mitzo' });
+    const entries = withDiskEntry([approval(), seatDisk], below, now);
+    expect(entries.map((entry) => entry.kind)).toEqual(['disk', 'approval']);
+  });
+});
 const approvalFixture = (overrides: Partial<MitzoNotification> = {}) => fixture(now, overrides);
 
 describe('entryFromSeatItem', () => {
@@ -159,5 +201,68 @@ describe('ordering and time copy', () => {
     expect(respondFailureCopy('approval_not_pending', 409)).toMatch(/no longer waiting/);
     expect(respondFailureCopy(undefined, 0)).toMatch(/couldn’t confirm/);
     expect(respondFailureCopy(undefined, 500)).toMatch(/couldn’t save/);
+  });
+});
+
+describe('resume timers item', () => {
+  const resumeItem = (path = '/api/session-timers/resume-blocked') =>
+    seatItemFixture(now, {
+      id: 'session-timers:resume-blocked',
+      kind: 'resume',
+      title: 'Resume 2 timers in 2 chats',
+      detail: 'Merge train, Slice 2 worker.',
+      chat: null,
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      resume: {
+        method: 'POST',
+        path,
+        timers: [
+          { id: 't1', expectedRevision: 4, sessionId: 'chat-a' },
+          { id: 't2', expectedRevision: 7, sessionId: 'chat-b' },
+        ],
+      },
+    });
+
+  it('carries exactly the reviewed timers and links the first chat', () => {
+    expect(entryFromSeatItem(resumeItem(), new Map())).toMatchObject({
+      kind: 'resume',
+      asked: 'Resume 2 timers in 2 chats',
+      target: '/chat/chat-a',
+      respond: null,
+      resume: {
+        path: '/api/session-timers/resume-blocked',
+        timers: [
+          { id: 't1', expectedRevision: 4 },
+          { id: 't2', expectedRevision: 7 },
+        ],
+      },
+    });
+  });
+
+  it('never follows another resume route', () => {
+    expect(entryFromSeatItem(resumeItem('https://evil.example/x'), new Map()).resume).toBe(
+      undefined,
+    );
+  });
+
+  it('reports partial refusals without claiming success', () => {
+    expect(
+      resumeOutcomeCopy(
+        {
+          results: [
+            { id: 't1', outcome: 'resumed' },
+            { id: 't2', outcome: 'refused', error: 'Timer changed. Refresh before trying again.' },
+          ],
+        },
+        2,
+      ),
+    ).toBe(
+      'Resumed 1 of 2 timers. 1 could not resume: Timer changed. Refresh before trying again.',
+    );
+    expect(resumeOutcomeCopy({ results: [{ id: 't1', outcome: 'resumed' }] }, 1)).toBe(
+      'Resumed 1 of 1 timers.',
+    );
   });
 });

@@ -6,6 +6,11 @@ import type { EventStore } from './event-store.js';
 import type { ConnectionStore } from './connections-store.js';
 import { createPrMonitorController } from './pr-monitor-controller.js';
 import { createPrMonitorDelivery } from './pr-monitor-delivery.js';
+import {
+  createPrBranchDiscovery,
+  readPushedBranches,
+  type PrBranchDiscoveryPorts,
+} from './pr-monitor-branch-discovery.js';
 
 class PrMonitorTransient extends Error {}
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -78,10 +83,15 @@ export function createApplicationPrMonitor(options: {
   auth: ControllerOptions['auth'];
   read: ControllerOptions['read'];
   eligibleAuthors: ControllerOptions['eligibleAuthors'];
+  centaurStatusLogin?: ControllerOptions['centaurStatusLogin'];
+  /** Each published observation (seat merge-queue feed). */
+  published?: ControllerOptions['published'];
   /** Delivery receipts from the ordinary prompt queue, when it is running. */
   deliveryReceipt?: ControllerOptions['deliveryReceipt'];
   /** Current authenticated operator login by ID (agent-publish auto-start). */
   operatorSession?(id: string): ReturnType<NonNullable<ControllerOptions['ownerLogin']>>;
+  /** Pushed-branch reader for a chat directory (tests substitute git). */
+  pushedBranches?: PrBranchDiscoveryPorts['pushedBranches'];
 }) {
   const execution = (id: string) =>
     readPrMonitorExecution(options.eventStore, options.registry, options.accounts(), id);
@@ -114,15 +124,48 @@ export function createApplicationPrMonitor(options: {
       return runtime.store.get(id) ?? undefined;
     },
   });
+  // Route-agnostic auto-Watch for branches the chat pushed natively (git/gh,
+  // TaskExecution) as well as through the managed publisher.
+  const discovery = createPrBranchDiscovery({
+    liveChats: () =>
+      typeof options.registry.getActiveSessions === 'function'
+        ? options.registry
+            .getActiveSessions()
+            .flatMap((s) => (s.sessionId ? [{ conversationId: s.sessionId, cwd: s.cwd }] : []))
+        : [],
+    eligible: (id) => {
+      const meta = options.eventStore.getSession(id);
+      return Boolean(
+        meta && !meta.isHidden && meta.sessionType !== 'symposium' && !meta.symposiumConfig,
+      );
+    },
+    pushedBranches: options.pushedBranches ?? readPushedBranches,
+    watched: (id, repository) => controller.watchedRepository(id, repository),
+    refreshSoon: (id, subscriptionId) => controller.refreshSoon(id, subscriptionId),
+    discover: (input) => controller.discoverBranch(input),
+  });
+  const observe = controller.reconcileDue;
+  const closeController = controller.close;
   return Object.assign(controller, {
+    discovery,
+    /** One passive tick: start a (coalesced, self-throttled) branch scan without
+     * letting it delay due observations, then observe what is due. */
+    reconcileDue: async () => {
+      void discovery.tick();
+      await observe();
+    },
+    close: async () => {
+      await discovery.close();
+      await closeController();
+    },
     wakes: createPrMonitorDelivery({
       store: options.eventStore.prMonitor,
       execution,
       hasPersistentRevocationAuthority: () => options.auth.hasPersistentRevocationAuthority(),
       isLoginCurrent: (auth) => options.auth.isLoginCurrent(auth),
       // Reuse the consent owner's fence; never a second scope implementation.
-      fence: (conversationId, subscriptionId) =>
-        controller.consent.capture(conversationId, subscriptionId)(),
+      fence: (conversationId, subscriptionId, terminal) =>
+        controller.consent.capture(conversationId, subscriptionId, terminal)(),
     }),
   });
 }

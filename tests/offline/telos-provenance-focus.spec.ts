@@ -11,6 +11,7 @@ const routePages = [
   'DraftsView',
   'UpdatesView',
   'BackupsView',
+  'DiskView',
   'NotificationsView',
   'SymposiumSavedReviewRecordPage',
   'Login',

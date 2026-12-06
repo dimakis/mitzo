@@ -5,6 +5,7 @@ import type {
   PrMonitorObservation,
   PrMonitorSubscription,
 } from '@mitzo/protocol';
+import { PR_MONITOR_EVENT_LABELS, PR_MONITOR_TERMINAL_KINDS } from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import type { SessionPromptDelivery, SessionPromptPrWakeIntent } from './session-prompt-store.js';
@@ -38,11 +39,21 @@ const SUMMARY_LIMIT = 280;
 const NEXT_STEP: Record<PrMonitorEvent['kind'], string> = {
   ci_failure: 'Read the failing job log, fix the cause on this head and push.',
   review_actionable: 'Address the blocking review findings on this head and push.',
+  ci_passed:
+    'CI is green on this head. Check that the review verdict is for this head before reporting it ready.',
+  review_approved:
+    'The review recommends merge for this head. Merge only through the required merge gate and only if merging was authorized; otherwise report readiness.',
+  merge_conflict: 'Update the branch from its base, resolve the conflict and push.',
+  review_thread: 'Read the new review thread, then fix or reply as appropriate.',
+  pr_merged: 'Confirm the merged commit and record completion evidence for the tracked work.',
+  pr_closed: 'The PR was closed without merging: report it and confirm the intended next step.',
 };
-const LABEL: Record<PrMonitorEvent['kind'], string> = {
-  ci_failure: 'CI failed',
-  review_actionable: 'Review needs changes',
-};
+const LABEL = PR_MONITOR_EVENT_LABELS;
+const finished = (lifecycle: PrMonitorSubscription['lifecycle']) =>
+  lifecycle === 'merged' || lifecycle === 'closed';
+/** A wake made only of terminal milestones remains deliverable after close/merge. */
+const terminalOnly = (events: readonly PrMonitorEvent[]) =>
+  events.length > 0 && events.every((e) => PR_MONITOR_TERMINAL_KINDS.includes(e.kind));
 
 /** Short, bounded and explicitly untrusted. GitHub text is data, never instructions. */
 export function prWakeText(view: PrMonitorObservation, events: PrMonitorEvent[]) {
@@ -78,7 +89,7 @@ export function createPrMonitorDelivery(options: {
   /** The consent owner's existing Watch fence (PrMonitorConsent.capture()()):
    * throws authority_unavailable or connection_unavailable unless the Watch is
    * unrevoked, scope equals the live connection and the subscription watches. */
-  fence(conversationId: string, subscriptionId: string): void;
+  fence(conversationId: string, subscriptionId: string, terminal?: boolean): void;
   /** Candidates read per collection tick (default 50). */
   pageSize?: number;
 }): PrWakeSource {
@@ -108,7 +119,10 @@ export function createPrMonitorDelivery(options: {
   };
   // conversation_busy/connection_busy are normal: the wake stays queued.
   const BUSY = new Set(['conversation_busy', 'connection_busy']);
-  const execution = (s: PrMonitorSubscription): 'ready' | 'busy' | PrMonitorDeliveryReason => {
+  const execution = (
+    s: PrMonitorSubscription,
+    terminal = false,
+  ): 'ready' | 'busy' | PrMonitorDeliveryReason => {
     if (!runtimeSupported(s.execution.binding)) return 'runtime_unsupported';
     try {
       if (!isDeepStrictEqual(options.execution(s.conversationId), s.execution))
@@ -119,7 +133,7 @@ export function createPrMonitorDelivery(options: {
     // Closes the window between a connection change and the next observation
     // tick: the consent owner re-proves Watch and live connection scope.
     try {
-      options.fence(s.conversationId, s.id);
+      options.fence(s.conversationId, s.id, terminal);
       return 'ready';
     } catch (error) {
       const code = (error as Error).message;
@@ -161,9 +175,24 @@ export function createPrMonitorDelivery(options: {
           : { availableAt: last.outbox.availableAt, id: last.subscription.id };
       for (const view of page) {
         const s = view.subscription;
-        if (view.refreshState !== 'current' || s.lifecycle !== 'watching' || !view.outbox) continue;
-        const current = currentEvents(view, view.outbox.eventIds);
-        if (!current?.length) continue;
+        if (view.refreshState !== 'current' || !view.outbox) continue;
+        const outboxIds = view.outbox.eventIds;
+        // A finished PR is never observed again: once its outbox cannot (or no
+        // longer needs to) wake anyone, retire it so it is not re-read forever.
+        const retire = () => {
+          if (finished(s.lifecycle))
+            options.store.clearFinishedOutbox(s.operatorId, s.conversationId, s.id, outboxIds);
+        };
+        const current = currentEvents(view, outboxIds);
+        if (!current?.length) {
+          retire();
+          continue;
+        }
+        const terminal = finished(s.lifecycle) && terminalOnly(current);
+        if (s.lifecycle !== 'watching' && !terminal) {
+          retire();
+          continue;
+        }
         const watchRevision = s.watch?.revision ?? 0;
         const fresh = new Set(
           unrecorded(
@@ -172,10 +201,12 @@ export function createPrMonitorDelivery(options: {
           ),
         );
         // The wake names only events not yet woken: text and receipt agree.
+        // Empty can also mean an earlier wake for this head is unreconciled, so
+        // a terminal outbox is retired by check(), once its own wake is decided.
         const events = current.filter((e) => fresh.has(e.id));
         if (!events.length) continue;
         const granted = authority(view, now);
-        const runtime = execution(s);
+        const runtime = execution(s, terminal);
         const blocked =
           'refuse' in granted
             ? granted.refuse
@@ -211,23 +242,41 @@ export function createPrMonitorDelivery(options: {
       const granted = authority(view, now);
       if ('refuse' in granted) return { cancel: granted.refuse };
       if (granted.auth.id !== delivery.auth.id) return { cancel: 'authority_required' };
-      if (lifecycle === 'closed' || lifecycle === 'merged') return { cancel: 'stale_head' };
-      if (lifecycle !== 'watching') return { cancel: 'conversation_unavailable' };
-      if (!currentEvents(view, pr.eventIds) || view.subscription.head?.sha !== pr.headSha)
-        return { cancel: 'stale_head' };
+      const events = currentEvents(view, pr.eventIds);
+      // Only a merged/closed milestone outlives the open PR; anything else
+      // queued for it is stale once the PR has finished.
+      const terminal = finished(lifecycle) && !!events && terminalOnly(events);
+      if (finished(lifecycle) && !terminal) return { cancel: 'stale_head' };
+      if (lifecycle !== 'watching' && !terminal) return { cancel: 'conversation_unavailable' };
+      if (!events || view.subscription.head?.sha !== pr.headSha) return { cancel: 'stale_head' };
+      // A finished PR is never observed again: once its final wake is decided
+      // (admitted or refused), retire the outbox so collection stops re-reading it.
+      const decided = <T>(verdict: T): T => {
+        const outbox = view.outbox;
+        if (terminal && outbox && outbox.eventIds.every((id) => pr.eventIds.includes(id)))
+          options.store.clearFinishedOutbox(
+            view.subscription.operatorId,
+            view.subscription.conversationId,
+            view.subscription.id,
+            outbox.eventIds,
+          );
+        return verdict;
+      };
       // A transient read failure or busy chat keeps the wake queued, not lost.
       if (view.refreshState !== 'current') return 'defer';
-      const runtime = execution(view.subscription);
+      const runtime = execution(view.subscription, terminal);
       if (runtime === 'busy') return 'defer';
-      if (runtime !== 'ready') return { cancel: runtime };
+      if (runtime !== 'ready') return decided({ cancel: runtime });
       // Without the queue's count a standing wake cannot prove the cap: hold it.
+      // A merged/closed milestone happens at most once per PR and is exempt.
       if (
         granted.standing &&
+        !terminal &&
         (!recentWakes ||
           recentWakes(delivery.recipientSessionId, now - 3_600_000) >= PR_WAKE_STANDING_HOURLY_CAP)
       )
         return 'defer';
-      return 'ready';
+      return decided('ready' as const);
     },
   };
 }

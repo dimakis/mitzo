@@ -68,6 +68,8 @@ export interface RetentionDecision {
   bucket: string;
   action: RetentionAction;
   reason: string;
+  /** Why the owner counts as live or uncertain, on keeps decided by the owner. */
+  ownerReason?: string;
   outcome?: 'applied' | 'reported' | 'failed';
   /** Which policy and mode acted, for example `disk-retention:apply`. */
   policy?: string;
@@ -87,6 +89,9 @@ export interface RetentionReport {
   startedAt: string;
   finishedAt: string;
   decisions: RetentionDecision[];
+  /** Kept workspaces per reason; owner keeps add the owner reason, for example
+   * `owner-live:session-running`, so a sweep that keeps everything is visible. */
+  kept: Record<string, number>;
   freedBytes: number;
   failed: number;
 }
@@ -248,6 +253,9 @@ export async function runRetentionSweep(input: {
       record({
         ...base,
         ...plan,
+        ...(plan.reason === 'owner-live' || plan.reason === 'owner-uncertain'
+          ? { ownerReason: target.ownerReason }
+          : {}),
         ...(plan.action === 'keep' ? {} : { outcome: 'reported' as const }),
       });
       continue;
@@ -346,18 +354,24 @@ export async function runRetentionSweep(input: {
   for (const leftover of leftovers)
     await prune(leftover.directory, 'archives', leftover.reason, input.policy.archivePruneDays);
 
+  const kept: Record<string, number> = {};
+  for (const decision of decisions)
+    if (decision.action === 'keep') {
+      const key = decision.ownerReason
+        ? `${decision.reason}:${decision.ownerReason}`
+        : decision.reason;
+      kept[key] = (kept[key] ?? 0) + 1;
+    }
   const report: RetentionReport = {
     mode: input.policy.mode,
     policy: input.policy,
     startedAt,
     finishedAt: new Date(now()).toISOString(),
     decisions,
+    kept,
     freedBytes: decisions.reduce((total, decision) => total + (decision.freedBytes ?? 0), 0),
     failed: decisions.filter((decision) => decision.outcome === 'failed').length,
   };
-  const kept: Record<string, number> = {};
-  for (const decision of decisions)
-    if (decision.action === 'keep') kept[decision.reason] = (kept[decision.reason] ?? 0) + 1;
   logger.info('disk retention sweep', {
     mode: report.mode,
     decisions: decisions.length,

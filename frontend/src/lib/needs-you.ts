@@ -1,4 +1,12 @@
-import type { MitzoNotification, NeedsYouItem } from '@mitzo/protocol';
+import {
+  DISK_FLOOR_DETAIL,
+  DISK_FLOOR_ITEM_ID,
+  DISK_PAGE_PATH,
+  diskFloorTitle,
+  type DiskFloorReading,
+  type MitzoNotification,
+  type NeedsYouItem,
+} from '@mitzo/protocol';
 import { approvalPresentation } from './approval-presentation';
 import { inboxSource, inboxTitle } from './unified-inbox';
 
@@ -25,13 +33,52 @@ export interface NeedsYouEntry {
   targetLabel: string;
   /** Present only where the existing authority model allows answering outside the chat. */
   respond: { sessionId: string; decisions: NeedsYouDecision[] } | null;
+  /** kind `resume`: the exact blocked timers one tap resumes. */
+  resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
 }
 
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   approval: 'Approval',
   question: 'Question',
   inbox: 'Inbox',
+  resume: 'Timers',
+  merge_ready: 'Merge queue',
+  disk: 'Disk',
 };
+
+const DISK_TARGET_LABEL = 'See what can be reclaimed';
+
+/** The "Not enough disk" row: from the seat view, or from the live reading when
+ * Needs you falls back to Inbox (no seat). One row either way. */
+export function diskEntry(reading: DiskFloorReading, now: number): NeedsYouEntry | null {
+  if (!reading.belowFloor) return null;
+  return {
+    id: DISK_FLOOR_ITEM_ID,
+    kind: 'disk',
+    asked: diskFloorTitle(reading),
+    excerpt: DISK_FLOOR_DETAIL,
+    where: 'Mitzo',
+    relation: 'unlinked',
+    createdAt: now,
+    target: DISK_PAGE_PATH,
+    targetLabel: DISK_TARGET_LABEL,
+    respond: null,
+  };
+}
+
+/** Adds the live disk row unless the seat view already carries it; it always leads. */
+export function withDiskEntry(
+  entries: NeedsYouEntry[],
+  reading: DiskFloorReading | null | undefined,
+  now: number,
+): NeedsYouEntry[] {
+  if (entries.some((entry) => entry.kind === 'disk')) {
+    const disk = entries.filter((entry) => entry.kind === 'disk');
+    return [...disk, ...entries.filter((entry) => entry.kind !== 'disk')];
+  }
+  const entry = reading ? diskEntry(reading, now) : null;
+  return entry ? [entry, ...entries] : entries;
+}
 export const needsYouType = (entry: NeedsYouEntry) => TYPE_LABELS[entry.kind];
 
 const DECISIONS: readonly NeedsYouDecision[] = ['once', 'deny'];
@@ -41,13 +88,32 @@ export function entryFromSeatItem(
   item: NeedsYouItem,
   chatTitles: ReadonlyMap<string, string>,
 ): NeedsYouEntry {
+  // Only the same-origin Disk page is followed.
+  if (item.kind === 'disk')
+    return {
+      id: item.id,
+      kind: 'disk',
+      asked: item.title,
+      ...(item.detail.trim() ? { excerpt: item.detail } : {}),
+      where: 'Mitzo',
+      relation: item.relation,
+      createdAt: item.createdAt,
+      target: DISK_PAGE_PATH,
+      targetLabel: DISK_TARGET_LABEL,
+      respond: null,
+    };
   const where =
     item.chat?.title ||
     (item.chat && chatTitles.get(item.chat.id)) ||
     (item.kind === 'inbox' ? 'Inbox' : 'Untitled chat');
   const decisions = (item.respond?.decisions ?? []).filter((d) => DECISIONS.includes(d));
   // Only same-origin chat links are followed; anything else falls back to Inbox.
-  const chatHref = item.chat?.href.startsWith('/chat/') ? item.chat.href : null;
+  const firstTimerChat = item.kind === 'resume' ? item.resume?.timers[0]?.sessionId : undefined;
+  const chatHref = item.chat?.href.startsWith('/chat/')
+    ? item.chat.href
+    : firstTimerChat
+      ? `/chat/${encodeURIComponent(firstTimerChat)}`
+      : null;
   const inboxHref = item.inboxHref?.startsWith('/inbox') ? item.inboxHref : null;
   return {
     id: item.id,
@@ -62,7 +128,34 @@ export function entryFromSeatItem(
     targetLabel: chatHref ? 'Open chat' : 'Open in Inbox',
     respond:
       item.respond && decisions.length ? { sessionId: item.respond.sessionId, decisions } : null,
+    // Only the same-origin timer route is followed.
+    ...(item.kind === 'resume' &&
+    item.resume?.path === '/api/session-timers/resume-blocked' &&
+    item.resume.timers.length
+      ? {
+          resume: {
+            path: item.resume.path,
+            timers: item.resume.timers.map(({ id, expectedRevision }) => ({
+              id,
+              expectedRevision,
+            })),
+          },
+        }
+      : {}),
   };
+}
+
+export interface ResumeTimersResult {
+  results?: Array<{ id: string; outcome: 'resumed' | 'refused'; error?: string }>;
+}
+
+/** Stable copy after a one-tap resume; partial refusals name how many remain. */
+export function resumeOutcomeCopy(result: ResumeTimersResult, requested: number): string {
+  const results = result.results ?? [];
+  const resumed = results.filter((r) => r.outcome === 'resumed').length;
+  const refused = results.filter((r) => r.outcome === 'refused');
+  if (!refused.length) return `Resumed ${resumed} of ${requested} timers.`;
+  return `Resumed ${resumed} of ${requested} timers. ${refused.length} could not resume: ${refused[0]!.error ?? 'refused'}`;
 }
 
 const EXCERPT_FIELDS = ['command', 'url', 'file_path', 'path', 'query', 'description'] as const;

@@ -1,6 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { cosLedgerPath, cosSeatChatPath, cosSeatReadFrom } from '../cos-seat';
-import { seatSummaryFixture as summary } from '../../test-utils/cos-seat-fixtures';
+import {
+  authorLabel,
+  cosLedgerPath,
+  cosSeatChatPath,
+  nextSeatTerm,
+  cosSeatReadFrom,
+  isSeatLedgerName,
+  seatErrorMessage,
+} from '../cos-seat';
+import {
+  personalSeatFixture,
+  seatSummaryFixture as summary,
+  workSeatFixture,
+} from '../../test-utils/cos-seat-fixtures';
 
 describe('cosSeatReadFrom', () => {
   it('reports a missing or failing seat store as unavailable, never as no seat', () => {
@@ -28,10 +40,51 @@ describe('cosSeatReadFrom', () => {
       });
   });
 
-  it('selects the oldest seat as the Chief of Staff seat', () => {
-    const later = { ...summary, seat: { ...summary.seat, id: 'later', createdAt: 9 } };
-    const read = cosSeatReadFrom(200, { seats: [later, summary] });
-    expect(read.status === 'ready' && read.summary.seat.id).toBe('chief-of-staff');
+  it('keeps every seat in the store’s order (Mitzo, Work CoS, Personal CoS)', () => {
+    const read = cosSeatReadFrom(200, {
+      seats: [summary, workSeatFixture, personalSeatFixture],
+    });
+    expect(read.status === 'ready' && read.summaries.map((entry) => entry.seat.id)).toEqual([
+      'mitzo',
+      'work-cos',
+      'personal-cos',
+    ]);
+  });
+
+  it('accepts a seat without a snapshot item and names ledger params strictly', () => {
+    expect(cosSeatReadFrom(200, { seats: [workSeatFixture] }).status).toBe('ready');
+    expect(isSeatLedgerName('merge_queue')).toBe(true);
+    expect(isSeatLedgerName('health')).toBe(false);
+  });
+
+  it('explains seat refusals and labels authors', () => {
+    // The class rule runs both ways: the server's message names the direction.
+    expect(
+      seatErrorMessage(
+        {
+          code: 'seat_label_conflict',
+          message: 'A chat that has been part of a personal seat cannot join a work seat',
+        },
+        409,
+      ),
+    ).toBe('A chat that has been part of a personal seat cannot join a work seat.');
+    expect(
+      seatErrorMessage(
+        {
+          code: 'seat_label_conflict',
+          message: 'A chat that has seen work data cannot join a personal seat',
+        },
+        409,
+      ),
+    ).toBe('A chat that has seen work data cannot join a personal seat.');
+    expect(seatErrorMessage({ code: 'seat_label_conflict' }, 409)).toMatch(/other class/);
+    expect(seatErrorMessage({ code: 'other', message: 'Specific' }, 409)).toBe('Specific');
+    expect(seatErrorMessage(undefined, 502)).toMatch(/Nothing was confirmed/);
+    const titles = new Map([['abc', 'Frank']]);
+    expect(authorLabel('abc', titles)).toBe('Frank');
+    expect(authorLabel('operator', titles)).toBe('you (Mitzo)');
+    expect(authorLabel('0123456789abcdef', titles)).toBe('chat 01234567');
+    expect(authorLabel(null, titles)).toBe('nobody yet');
   });
 
   it('opens the term chat and a named ledger with an encoded chat id', () => {
@@ -41,5 +94,21 @@ describe('cosSeatReadFrom', () => {
     const vacant = { ...summary, seat: { ...summary.seat, currentTerm: null } };
     expect(cosSeatChatPath(vacant)).toBeNull();
     expect(cosLedgerPath(vacant, 'merge_queue')).toBeNull();
+  });
+});
+
+describe('nextSeatTerm', () => {
+  it('continues after the last term ever held, including a restored seat with none current', () => {
+    expect(nextSeatTerm(summary)).toBe(4);
+    const restored = {
+      ...summary,
+      seat: { ...summary.seat, currentTerm: null },
+      formerTerms: [
+        { chatId: 'a', term: 1 },
+        { chatId: 'b', term: 2 },
+      ],
+    };
+    expect(nextSeatTerm(restored)).toBe(3);
+    expect(nextSeatTerm({ ...restored, formerTerms: [] })).toBe(1);
   });
 });
