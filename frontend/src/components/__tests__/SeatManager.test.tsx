@@ -1,0 +1,272 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import type { SeatDetail, SeatSummary } from '@mitzo/protocol';
+import { SeatEditorDialog, SeatManagerDialog } from '../SeatManager';
+import { SeatMeter } from '../SeatMeter';
+import {
+  personalSeatFixture,
+  seatSummaryFixture,
+  workSeatFixture,
+} from '../../test-utils/cos-seat-fixtures';
+
+const api = vi.hoisted(() => ({
+  routes: {} as Record<string, { status: number; body: unknown }>,
+  calls: [] as { url: string; method: string; body: unknown }[],
+}));
+vi.mock('../../lib/api-fetch', () => ({
+  AUTH_LOST_EVENT: 'mitzo:auth-lost',
+  AUTH_RESTORED_EVENT: 'mitzo:auth-restored',
+  apiFetch: async (url: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
+    api.calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    const route = api.routes[`${method} ${url}`];
+    if (!route) throw new Error(`unexpected ${method} ${url}`);
+    return { ok: route.status < 300, status: route.status, json: async () => route.body };
+  },
+}));
+vi.mock('../../lib/event-bus-singleton', () => ({
+  eventBus: { on: () => () => {}, onConnectionChange: () => () => {} },
+}));
+const dialogs = vi.hoisted(() => ({
+  openSeatEditor: vi.fn(),
+  openSeatInfo: vi.fn(),
+  openSeatManager: vi.fn(),
+  closeSeatDialog: vi.fn(),
+}));
+vi.mock('../../lib/seat-dialogs', () => dialogs);
+
+const archivedSeat: SeatSummary = {
+  ...workSeatFixture,
+  seat: { ...workSeatFixture.seat, id: 'old-cos', title: 'Old CoS', archivedAt: 5, order: 3 },
+};
+const list = { seats: [seatSummaryFixture, workSeatFixture, personalSeatFixture, archivedSeat] };
+const posted = (method: string, url: string) =>
+  api.calls.filter((call) => call.method === method && call.url === url).map((call) => call.body);
+
+function route(method: string, url: string, body: unknown, status = 200) {
+  api.routes[`${method} ${url}`] = { status, body };
+}
+async function settle() {
+  await act(async () => {});
+  await act(async () => {});
+}
+
+beforeEach(() => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.setAttribute('open', '');
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.removeAttribute('open');
+  };
+  api.routes = {};
+  api.calls = [];
+  route('GET', '/api/seats?include=archived', list);
+  route('GET', '/api/symposium/profiles', [
+    { profileId: 'coach', revision: 1, definition: { name: 'Old coach' } },
+    { profileId: 'coach', revision: 2, definition: { name: 'Health coach' } },
+  ]);
+  for (const fn of Object.values(dialogs)) fn.mockReset();
+});
+afterEach(cleanup);
+
+describe('Manage seats', () => {
+  it('lists seats in order, then archived seats, and reorders the full active list', async () => {
+    route('POST', '/api/seats/order', { seats: [] });
+    render(<SeatManagerDialog onClose={() => {}} />);
+    await settle();
+    const ordered = screen.getByRole('list', { name: 'Seats in order' });
+    expect(
+      within(ordered)
+        .getAllByRole('listitem')
+        .map((row) => row.querySelector('b')?.textContent),
+    ).toEqual(['Mitzo', 'Work CoS', 'Personal CoS']);
+    expect(screen.getByRole('heading', { name: 'Archived' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Restore Old CoS' })).toBeTruthy();
+    expect(
+      (screen.getByRole('button', { name: 'Move Mitzo up' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: 'Move Personal CoS down' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Move Personal CoS up' }));
+    await settle();
+    expect(posted('POST', '/api/seats/order')).toEqual([
+      { order: ['mitzo', 'personal-cos', 'work-cos'] },
+    ]);
+    expect(screen.getByRole('status').textContent).toBe('Personal CoS moved.');
+    fireEvent.click(screen.getByRole('button', { name: 'Add a seat' }));
+    expect(dialogs.openSeatEditor).toHaveBeenCalledWith(null, 'manage');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Work CoS' }));
+    expect(dialogs.openSeatEditor).toHaveBeenCalledWith('work-cos', 'manage');
+  });
+
+  it('refuses to delete a seat with terms and offers archive instead', async () => {
+    route(
+      'DELETE',
+      '/api/seats/mitzo',
+      {
+        status: 'refused',
+        code: 'seat_in_use',
+        message: 'This seat has 3 terms. Archive it instead to keep its history',
+      },
+      409,
+    );
+    route('POST', '/api/seats/mitzo/archive', { ...seatSummaryFixture.seat, archivedAt: 9 });
+    render(<SeatManagerDialog onClose={() => {}} />);
+    await settle();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Mitzo' }));
+    const confirm = screen.getByRole('group', { name: 'Delete Mitzo' });
+    expect(within(confirm).getByText(/This can’t be undone/)).toBeTruthy();
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Delete Mitzo' }));
+    await settle();
+    expect(within(confirm).getByRole('alert').textContent).toBe(
+      'This seat has 3 terms. Archive it instead to keep its history',
+    );
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Archive Mitzo instead' }));
+    await settle();
+    expect(posted('POST', '/api/seats/mitzo/archive')).toEqual([{}]);
+    expect(screen.getByRole('status').textContent).toMatch(/Mitzo is archived/);
+    expect(screen.queryByRole('group', { name: 'Delete Mitzo' })).toBeNull();
+  });
+
+  it('deletes an unused seat and restores an archived one', async () => {
+    route('DELETE', '/api/seats/personal-cos', { status: 'deleted', seat: 'personal-cos' });
+    route('POST', '/api/seats/old-cos/unarchive', { ...archivedSeat.seat, archivedAt: null });
+    render(<SeatManagerDialog onClose={() => {}} />);
+    await settle();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Personal CoS' }));
+    fireEvent.click(
+      within(screen.getByRole('group', { name: 'Delete Personal CoS' })).getByRole('button', {
+        name: 'Delete Personal CoS',
+      }),
+    );
+    await settle();
+    expect(api.calls.some((call) => call.method === 'DELETE')).toBe(true);
+    expect(screen.getByRole('status').textContent).toBe('Personal CoS was deleted.');
+    fireEvent.click(screen.getByRole('button', { name: 'Restore Old CoS' }));
+    await settle();
+    expect(posted('POST', '/api/seats/old-cos/unarchive')).toEqual([{}]);
+  });
+
+  it('offers to add the first seat when there are none, and reports an unavailable store', async () => {
+    route('GET', '/api/seats?include=archived', { seats: [] });
+    render(<SeatManagerDialog onClose={() => {}} />);
+    await settle();
+    expect(screen.getByText(/No seats\. Today and Chats show none/)).toBeTruthy();
+    cleanup();
+    route('GET', '/api/seats?include=archived', { status: 'failed' }, 503);
+    render(<SeatManagerDialog onClose={() => {}} />);
+    await settle();
+    expect(screen.getByRole('alert').textContent).toMatch(/couldn’t read the seat store/);
+  });
+});
+
+describe('Seat editor', () => {
+  it('creates a personal seat with its policies; personal reads personal data only', async () => {
+    route('POST', '/api/seats', { ...personalSeatFixture.seat, id: 'health-cos' }, 201);
+    render(<SeatEditorDialog seatId={null} back="manage" onClose={() => {}} />);
+    await settle();
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Health CoS' } });
+    fireEvent.change(screen.getByLabelText('Scope: what this seat owns'), {
+      target: { value: 'Training and diet' },
+    });
+    fireEvent.click(screen.getByRole('radio', { name: /Personal/ }));
+    expect(screen.getByText('Personal only. A personal seat can’t read work data.')).toBeTruthy();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    fireEvent.change(screen.getByLabelText('New term'), { target: { value: 'manual' } });
+    fireEvent.change(screen.getByLabelText('At context use'), { target: { value: '60' } });
+    // Latest revision of each saved profile, by name.
+    const profile = screen.getByLabelText('Symposium profile (optional)');
+    expect([...(profile as HTMLSelectElement).options].map((option) => option.text)).toEqual([
+      'None',
+      'Health coach',
+    ]);
+    fireEvent.change(profile, { target: { value: 'coach' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add seat' }));
+    await settle();
+    expect(posted('POST', '/api/seats')).toEqual([
+      {
+        title: 'Health CoS',
+        scope: 'Training and diet',
+        seatClass: 'personal',
+        readableLabels: ['personal'],
+        rotation: { mode: 'manual', contextPercent: 60 },
+        symposiumProfileId: 'coach',
+      },
+    ]);
+    expect(dialogs.openSeatManager).toHaveBeenCalled();
+  });
+
+  it('edits with the starting revision, fixes the class once there is history, and keeps refusals visible', async () => {
+    const detail: SeatDetail = {
+      ...seatSummaryFixture,
+      seat: { ...seatSummaryFixture.seat, revision: 4 },
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+      history: { terms: 3, ledgerWrites: 10, chats: 4, predecessors: 0, bindingRequests: 0 },
+    };
+    route('GET', '/api/seats/mitzo', detail);
+    route('PATCH', '/api/seats/mitzo', { status: 'refused', code: 'seat_revision_conflict' }, 409);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    expect(screen.getByRole('heading', { name: 'Edit Mitzo' })).toBeTruthy();
+    // Disabled through its fieldset, so the class can't change.
+    expect(screen.getByRole('radio', { name: /Personal/ }).matches(':disabled')).toBe(true);
+    expect(screen.getByText(/already has history, so its class is fixed/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Mitzo PO' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /Also read personal data/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')).toEqual([
+      {
+        title: 'Mitzo PO',
+        scope: seatSummaryFixture.seat.scope,
+        readableLabels: ['work'],
+        rotation: { mode: 'auto', contextPercent: 75 },
+        symposiumProfileId: null,
+        telosItemId: '9023449ff7a06d01',
+        expectedRevision: 4,
+      },
+    ]);
+    expect(screen.getByRole('alert').textContent).toBe(
+      'The seat changed while you were editing. Reopen it and try again.',
+    );
+    expect(dialogs.openSeatInfo).not.toHaveBeenCalled();
+  });
+
+  it('clears the snapshot item when its field is emptied', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', { ...seatSummaryFixture.seat, telosItemId: null });
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    fireEvent.change(screen.getByLabelText(/Telos item for handover snapshots/), {
+      target: { value: '' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({ telosItemId: null });
+    expect(dialogs.openSeatInfo).toHaveBeenCalledWith('mitzo');
+  });
+});
+
+describe('Seat meter', () => {
+  it('ticks and warns at the seat’s own rotation threshold', () => {
+    const { container } = render(<SeatMeter percentage={52} threshold={60} />);
+    const meter = container.querySelector('.seat-meter') as HTMLElement;
+    expect(meter.hasAttribute('data-warn')).toBe(true);
+    expect(
+      (meter.querySelector('b') as HTMLElement).style.getPropertyValue('--seat-meter-tick'),
+    ).toBe('60%');
+    cleanup();
+    const standard = render(<SeatMeter percentage={52} />).container.querySelector('.seat-meter');
+    expect(standard?.hasAttribute('data-warn')).toBe(false);
+  });
+});

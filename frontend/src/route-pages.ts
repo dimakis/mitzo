@@ -21,6 +21,9 @@ export const UpdatesView = lazy(loadUpdatesView);
 const loadBackupsView = () =>
   import('./pages/BackupsView').then((module) => ({ default: module.BackupsView }));
 export const BackupsView = lazy(loadBackupsView);
+const loadDiskView = () =>
+  import('./pages/DiskView').then((module) => ({ default: module.DiskView }));
+export const DiskView = lazy(loadDiskView);
 const loadNotificationsView = () =>
   import('./pages/NotificationsView').then((module) => ({ default: module.NotificationsView }));
 export const NotificationsView = lazy(loadNotificationsView);

@@ -177,7 +177,10 @@ export function createTelosSdkServer(owners: {
             // Same retained progress consent as the Codex route; never general edits.
             const progress = captureTelosProgressConsent(session, name, input);
             const toolUseID = `${runtimeId}:${extra.requestId ?? randomUUID()}`;
-            const approve = (exact: Record<string, unknown>, save?: TelosSaveConsent) =>
+            const approve = (
+              exact: Record<string, unknown>,
+              observed: { save?: TelosSaveConsent; linkedParent?: boolean } = {},
+            ) =>
               decideTelosApproval(
                 session,
                 wireName,
@@ -191,7 +194,7 @@ export function createTelosSdkServer(owners: {
                     approvalScope: 'request',
                     ...scope,
                   }),
-                { progress, save },
+                { progress, ...observed },
               );
             try {
               current();
@@ -219,7 +222,8 @@ export function createTelosSdkServer(owners: {
                     executeNativeTelosArtifactOperation(
                       {
                         ...data,
-                        approve: (_name, exact, _signal, consent) => approve(exact, consent?.save),
+                        approve: (_name, exact, _signal, consent) =>
+                          approve(exact, { save: consent?.save }),
                       },
                       name,
                       input,
@@ -284,7 +288,8 @@ export function createTelosSdkServer(owners: {
                             events,
                             isConversationLive: (id) =>
                               !!registry.findBySessionId(id)?.session.ordinaryRuntimeOwner,
-                            approve: (_name, exact) => approve(exact),
+                            approve: (_name, exact, _signal, facts) =>
+                              approve(exact, { linkedParent: facts?.linkedParent }),
                           },
                           name,
                           input,

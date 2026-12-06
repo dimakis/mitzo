@@ -13,6 +13,7 @@ vi.mock('../route-pages', () => {
     'DraftsView',
     'UpdatesView',
     'BackupsView',
+    'DiskView',
     'NotificationsView',
     'SymposiumSavedReviewRecordPage',
     'Login',

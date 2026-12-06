@@ -32,14 +32,19 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe('permanent seats', () => {
-  it('creates Mitzo, Work CoS and Personal CoS once, in order, with scope and class', () => {
-    store.ensurePermanentSeats();
-    const seats = store.ensurePermanentSeats();
-    expect(seats.map((seat) => [seat.id, seat.title, seat.seatClass, seat.permanent])).toEqual([
-      ['mitzo', 'Mitzo', 'work', true],
-      ['work-cos', 'Work CoS', 'work', true],
-      ['personal-cos', 'Personal CoS', 'personal', true],
+describe('default seats', () => {
+  it('seeds Mitzo, Work CoS and Personal CoS once, in order, with scope and class', () => {
+    store.seedDefaultSeats();
+    const seats = store.seedDefaultSeats();
+    expect(seats.map((seat) => [seat.id, seat.title, seat.seatClass, seat.order])).toEqual([
+      ['mitzo', 'Mitzo', 'work', 0],
+      ['work-cos', 'Work CoS', 'work', 1],
+      ['personal-cos', 'Personal CoS', 'personal', 2],
+    ]);
+    expect(seats.map((seat) => seat.readableLabels)).toEqual([
+      ['work', 'personal'],
+      ['work', 'personal'],
+      ['personal'],
     ]);
     expect(seats[0].scope).toMatch(/merge queue/);
     expect(seats.every((seat) => seat.telosItemId === null && seat.currentTerm === null)).toBe(
@@ -49,7 +54,7 @@ describe('permanent seats', () => {
 
   it("folds slice 1's empty chief-of-staff seat into Mitzo with its snapshot item", () => {
     store.createSeat({ id: 'chief-of-staff', title: 'Chief of Staff', telosItemId: 'abc12345' });
-    const seats = store.ensurePermanentSeats();
+    const seats = store.seedDefaultSeats();
     expect(seats.map((seat) => seat.id)).toEqual(['mitzo', 'work-cos', 'personal-cos']);
     expect(store.seat('mitzo').telosItemId).toBe('abc12345');
   });
@@ -57,7 +62,7 @@ describe('permanent seats', () => {
   it('keeps a chief-of-staff seat that already has history', () => {
     store.createSeat({ id: 'chief-of-staff', title: 'Chief of Staff', telosItemId: 'abc12345' });
     term('chief-of-staff', 'old-term');
-    const seats = store.ensurePermanentSeats();
+    const seats = store.seedDefaultSeats();
     expect(seats.map((seat) => seat.id)).toEqual([
       'mitzo',
       'work-cos',
@@ -82,7 +87,7 @@ describe('permanent seats', () => {
     store = new SeatStore(path, () => ++clock);
     expect(store.seat('custom')).toMatchObject({
       seatClass: 'work',
-      permanent: false,
+      archivedAt: null,
       telosItemId: 'abc12345',
     });
   });
@@ -90,7 +95,7 @@ describe('permanent seats', () => {
 
 describe('label policy', () => {
   beforeEach(() => {
-    store.ensurePermanentSeats();
+    store.seedDefaultSeats();
     term('mitzo', 'mitzo-term');
     term('personal-cos', 'personal-term');
   });
@@ -271,7 +276,7 @@ describe('label policy', () => {
 
 describe('binding and workers', () => {
   beforeEach(() => {
-    store.ensurePermanentSeats();
+    store.seedDefaultSeats();
   });
 
   it('records an agent request without changing membership, replays it and refuses reuse', () => {
