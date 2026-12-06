@@ -1,6 +1,7 @@
 // Fail before application imports can create stores, routes or recovery owners.
 import './deployment-maintenance-entry.js';
 import { bindTelosWorkUpdateBroadcast } from './telos-work-updates.js';
+import { bindToolLibraryStatusBroadcast } from './tool-library-status.js';
 import { installHostKnowledgeStore } from './published-host-knowledge.js';
 import { knowledgePrewarmDiagnostic, localKnowledgeStore } from './knowledge-store-config.js';
 import { createDeploymentRuntime } from './deployment-runtime.js';
@@ -496,6 +497,7 @@ setWorkloadBroadcast((event) => {
   sseRegistry.broadcast('todo_update', { action: 'refresh' });
 });
 const releaseTelosWorkUpdates = bindTelosWorkUpdateBroadcast(sseRegistry);
+const releaseToolLibraryStatus = bindToolLibraryStatusBroadcast(sseRegistry);
 
 // --- Workflow layer ---
 const wfTemplateStore = new WorkflowTemplateStore(taskStore.getDatabase());
@@ -1486,6 +1488,7 @@ async function shutdown(signal: string) {
         healthMonitor.destroy();
         overviewEmitter.destroy();
         releaseTelosWorkUpdates();
+        releaseToolLibraryStatus();
         sseRegistry.destroy();
         chatSseRegistry.destroy();
         connRegistry.dispose(); // Stop periodic sync + clear state

@@ -218,6 +218,27 @@ it('wakes on CI green and on a Centaur merge verdict, once each, and backs off a
   expect(f.view().events).toHaveLength(events);
 });
 
+it('wakes a merge verdict with open follow-ups as actionable, not approved', async () => {
+  // Every in-repo gate needs a clean LGTM (Dimitri, 5 Dec 2026), so a chat
+  // must be told to fix the follow-ups rather than that the PR is ready.
+  const f = fixture();
+  await f.observe(); // baseline
+  f.github.reviews = [
+    {
+      ...centaur('merge'),
+      state: 'changes_requested',
+      findings: [{ id: 'centaur-follow-ups', revision: 'r1', blocking: true, resolved: false }],
+    },
+  ];
+  await f.observe();
+  const kinds = f.outbox().map((e) => e.kind);
+  expect(kinds).toContain('review_actionable');
+  expect(kinds).not.toContain('review_approved');
+  expect(f.outbox().find((e) => e.kind === 'review_actionable')!.summary).toBe(
+    'Centaur recommends merge but lists follow-up or deferred findings; fix them for a clean LGTM.',
+  );
+});
+
 it('wakes for human_decision, merge conflicts and new review threads', async () => {
   const f = fixture();
   await f.observe(); // baseline
@@ -366,7 +387,7 @@ it('reports merge conflicts and only new top-level review threads on the current
     state: 'COMMENTED',
     submitted_at: '2026-12-03T09:00:00Z',
     user: { login: 'trusted' },
-    body: `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **1** issue(s).\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`,
+    body: `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`,
   };
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
@@ -411,7 +432,7 @@ it('reports merge conflicts and only new top-level review threads on the current
         revision: '2026-12-03T09:00:00Z',
         state: 'approved',
         verdict: 'merge',
-        issues: 1,
+        issues: 0,
         findings: [],
       },
       {
@@ -433,7 +454,7 @@ it('reports merge conflicts and only new top-level review threads on the current
 
 it('skips a malformed Centaur comment instead of blinding the whole Watch', async () => {
   const malformed = `<!-- centaur:sha:${head} -->\n## Centaur Review\nno convergence section`;
-  const valid = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **1** issue(s).\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`;
+  const valid = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`;
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
     observeQuota: () => undefined,

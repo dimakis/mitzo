@@ -40,6 +40,7 @@ const INTERRUPTION_HEADS: Record<OrdinarySdkInterruptionCause, string> = {
   server_restart:
     'Mitzo restarted while this turn was running, so the turn stopped. Nothing was re-run.',
   runtime_ended: 'The agent stopped unexpectedly before finishing this turn. Nothing was re-run.',
+  startup_failed: 'Claude stopped while starting this turn. Nothing was re-run.',
 };
 
 /** User-facing notice for an interrupted turn. It names what may have run

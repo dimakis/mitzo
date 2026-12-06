@@ -558,14 +558,16 @@ export function publicCodexRuntimeError(error: Error): string {
   return 'Codex turn failed. Inspect queued work before retrying.';
 }
 /** Ordinary Claude SDK startup shares this sanitizer; `engine` names the runtime
- * that failed so a Claude chat is never reported as a Codex failure. */
+ * that failed so a Claude chat is never reported as a Codex failure. Classified
+ * failures (for example tool_discovery_failed) carry their own reviewed message;
+ * the fallback must not guess at a cause such as account configuration. */
 export function publicCodexStartupError(
   error: Error,
   engine: 'Codex' | 'Claude' = 'Codex',
 ): string {
   const diagnostic = publicCodexRuntimeError(error);
   return diagnostic === 'Codex turn failed. Inspect queued work before retrying.'
-    ? `${engine} could not start this chat. Check runtime and account configuration before continuing.`
+    ? `${engine} could not start this chat. The conversation and saved messages are retained; retry to start it again.`
     : diagnostic;
 }
 let privateStore: CodexConversationStore | undefined;

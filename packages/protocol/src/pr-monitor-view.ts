@@ -606,11 +606,10 @@ function gateReadiness(input: {
   const missing: string[] = [];
   if (input.ci !== 'passed') missing.push('green CI');
   if (input.verdict !== 'merge') missing.push('Centaur merge verdict');
-  // Landing rule (operator direction 2026-12-05; enforced by MGMT's required
-  // `pr_merge_gate` since dimakis/mgmt#383): Centaur must report "LGTM — no
-  // issues found". This repository's own centaur-gate.yml status and
-  // scripts/pr-landing.mjs still accept a merge verdict with non-blocking
-  // follow-ups, so readiness here follows the stricter landing gate.
+  // Landing rule (operator direction 2026-12-05): Centaur must report "LGTM —
+  // no issues found". Enforced by MGMT's `pr_merge_gate` (dimakis/mgmt#383) and
+  // by this repository's centaur-gate.yml status, scripts/pr-landing.mjs and
+  // skills/land-pr (#1549); a merge verdict with follow-ups is not ready.
   else if (input.centaurIssues !== 0)
     missing.push(
       input.centaurIssues
