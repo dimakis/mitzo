@@ -4,6 +4,7 @@ import { operatorAuthMiddleware } from './auth.js';
 import type { NotificationCenter } from './notification-center.js';
 import { UnifiedInbox } from './unified-inbox.js';
 import { reconcileInbox } from './inbox-reconciliation.js';
+import { withSpan } from './tracing.js';
 
 export function unifiedInboxRouter(
   center: NotificationCenter,
@@ -11,7 +12,10 @@ export function unifiedInboxRouter(
 ) {
   const router = Router();
   const inbox = new UnifiedInbox(center.store, directory);
-  center.setAsyncInboxReconciler(() => inbox.reconcileAsync());
+  center.setAsyncInboxReconciler(
+    () => inbox.reconcileAsync(),
+    () => inbox.refresh(),
+  );
   router.use(['/feed', '/records'], operatorAuthMiddleware, reconcileInbox(center));
   router.use((_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -20,8 +24,13 @@ export function unifiedInboxRouter(
   router.get('/feed', (req, res) => {
     const parsed = InboxQuery.safeParse(req.query);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid Inbox filters' });
-    center.reconcile();
-    const feed = center.store.inboxFeed(parsed.data);
+    const feed = withSpan('inbox.feed.query', { 'inbox.view': parsed.data.view }, (span) => {
+      center.reconcile();
+      const result = center.store.inboxFeed(parsed.data);
+      span.setAttribute('inbox.feed.items', result.items.length);
+      span.setAttribute('inbox.feed.total', result.total);
+      return result;
+    });
     res.json(feed);
   });
   router.get('/records/:id', (req, res) => {
