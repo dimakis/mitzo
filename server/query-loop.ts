@@ -124,6 +124,10 @@ function send(transport: SessionTransport, data: Record<string, unknown>) {
 }
 
 /** Shape of the SDK result event — fields we extract for usage tracking. */
+/** Shown when a turn ends in an error result the provider did not classify. */
+export const UNCLASSIFIED_TURN_FAILURE =
+  'The model request failed and the turn ended without a reply. Your message was kept. Send it again to retry.';
+
 interface SdkResultEvent {
   modelUsage?: Record<string, { contextWindow?: unknown; maxOutputTokens?: unknown }>;
   is_error?: boolean;
@@ -1181,7 +1185,8 @@ async function _runQueryLoopInner(
           primaryModels.clear();
           turnAccountBinding = undefined;
           const providerFailure = isError ? result.provider_failure : undefined;
-          if (msg.tool_failure_notice === true && !providerFailure) {
+          const toolFailureNotice = msg.tool_failure_notice === true && !providerFailure;
+          if (toolFailureNotice) {
             const failure = ToolFailureSchema.safeParse(msg.tool_failure);
             // Name the uncertain operation and its original request ID when known.
             const operations = uncertainOperationsNotice(
@@ -1251,6 +1256,27 @@ async function _runQueryLoopInner(
               v2('error', {
                 error: providerFailure.message,
                 providerFailure,
+              }),
+            );
+          } else if (isError && !toolFailureNotice && !abortController.signal.aborted) {
+            // An error result the provider did not classify still ends the
+            // turn. Without this typed, durable error the session_end's
+            // terminalReason "failed" is the only trace and every client
+            // shows just the user's prompt. Raw provider text stays in logs.
+            const correlationId = randomUUID();
+            log.warn('provider turn ended in an unclassified error result', {
+              code: 'provider_turn_failed',
+              stage: 'provider_result',
+              clientId,
+              sessionId: msg.session_id,
+              correlationId,
+            });
+            emit(
+              v2('error', {
+                code: 'provider_turn_failed',
+                stage: 'provider_result',
+                correlationId,
+                error: UNCLASSIFIED_TURN_FAILURE,
               }),
             );
           }
