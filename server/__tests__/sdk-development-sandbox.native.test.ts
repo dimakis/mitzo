@@ -353,7 +353,11 @@ it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
           encoding: 'utf8',
         }),
       ) as Record<string, unknown>;
-      expect(control).toMatchObject({ otherCanaryRead: true, listProcesses: 'allowed' });
+      expect(control).toMatchObject({
+        otherCanaryRead: true,
+        listProcesses: 'allowed',
+        readOwnArguments: 'allowed',
+      });
       for (const keychain of ['0', '1']) {
         vi.stubEnv('MITZO_KEYCHAIN_CONNECTIONS_ENABLED', keychain);
         const base = join(root, `keychain-${keychain}`);
@@ -383,6 +387,8 @@ it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
           readOtherArguments: expect.stringMatching(/^errno-/),
           listProcesses: expect.stringMatching(/^errno-/),
           otherExecutablePath: expect.stringMatching(/^errno-/),
+          // Seatbelt still answers a process's queries about itself.
+          readOwnArguments: 'allowed',
         });
       }
     } finally {
