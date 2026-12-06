@@ -61,7 +61,7 @@ function simulate(timeline: { ciDoneAt: number; verdictAt: number }) {
   const start = 1_800_000_000_000;
   let now = start;
   let requests = 0;
-  const verdict = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nFound **2** issue(s).\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`;
+  const verdict = `<!-- centaur:sha:${head} -->\n## Centaur Review\n\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\` — ok\n\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`;
   const reader = createPrMonitorGitHubReader({
     assertConnection: () => undefined,
     observeQuota: () => undefined,
