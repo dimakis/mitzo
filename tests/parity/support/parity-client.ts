@@ -157,11 +157,18 @@ export async function connectDevice(baseUrl: string, token?: string) {
       for (const wake of waiters) wake();
     },
   };
-  const authorizedFetch = (url: string, init?: RequestInit) =>
-    fetch(url.startsWith('/') ? `${baseUrl}${url}` : url, {
+  // A slow phone: applied-event acknowledgements can be held back, so the
+  // server's periodic delivery retry re-sends events the client already has.
+  let ackHeldUntil = 0;
+  const authorizedFetch = async (url: string, init?: RequestInit) => {
+    const wait = ackHeldUntil - Date.now();
+    if (wait > 0 && url.includes('/api/chat/session-event-applied'))
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    return fetch(url.startsWith('/') ? `${baseUrl}${url}` : url, {
       ...init,
       headers: { ...(init?.headers as Record<string, string>), ...wire.headers() },
     });
+  };
   const store: StoreApi<MitzoStoreState> = createMitzoStore({
     transport: { fetch: authorizedFetch },
     wsConfig: {
@@ -263,6 +270,10 @@ export async function connectDevice(baseUrl: string, token?: string) {
      * Cut the event stream as a lost network would, for `outageMs`; the client
      * notices and reconnects by itself, as a phone's EventSource does.
      */
+    /** Delay this device's applied-event acknowledgements for `ms`. */
+    holdAcks: (ms: number) => {
+      ackHeldUntil = Date.now() + ms;
+    },
     dropStream: (outageMs = 0) => {
       for (const source of wire.sources) source.drop(outageMs);
     },

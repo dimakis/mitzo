@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   bashTurn,
+  deliveries,
+  eventIdentity,
   parityAvailable,
   pause,
   sequenced,
@@ -104,6 +106,37 @@ describe.skipIf(!parityAvailable)('connection drop and reconnect', () => {
     await pause(1_000);
     expect(device.transcript()).toEqual(watcher.transcript());
     expect(answered(device, t)).toHaveLength(1);
+    expect(gaps(device, sessionId)).toEqual([]);
+  });
+
+  // The server delivers at least once: every 5 s it re-sends events after the
+  // client's last acknowledged one. A phone that acknowledges slowly therefore
+  // receives events again, possibly after later ones. Seen intermittently in
+  // CI (seq 51 again after 52). Holding the acknowledgements makes it certain.
+  it('re-delivered events before a slow acknowledgement are applied once', async () => {
+    const { sessionId, device, watcher } = await sharedChat();
+    const t = tag();
+    const witness = `${parity.server.dirs.workspace}/redelivery-${t}`;
+    device.holdAcks(12_000);
+    device.send(bashTurn(t, witness));
+    await device.until(() => answered(device, t).length > 0, 'answer', 30_000);
+    await device.until(
+      () => deliveries(device, sessionId).repeats.length > 0,
+      'a delivery retry while acknowledgements are held',
+      15_000,
+    );
+    await device.idle();
+    await watcher.until(() => answered(watcher, t).length > 0, 'watcher answer');
+    await watcher.idle();
+    await pause(1_000);
+
+    const { first, repeats, firstOf } = deliveries(device, sessionId);
+    const seqs = first.map((m) => m.seq as number);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+    for (const repeat of repeats)
+      expect(eventIdentity(repeat)).toEqual(eventIdentity(firstOf(repeat.seq as number)!));
+    expect(answered(device, t)).toHaveLength(1);
+    expect(device.transcript()).toEqual(watcher.transcript());
     expect(gaps(device, sessionId)).toEqual([]);
   });
 });
