@@ -547,14 +547,16 @@ jobs:
           cd frontend && CAPACITOR_WEB_DIR=dist-ios npx cap sync ios
 
       # fastlane lists schemes before archiving; a fresh clone once had none
-      # ("No Schemes found", 2 Dec 2026). Check the committed shared scheme
-      # through both the project and its embedded workspace.
+      # ("No Schemes found", 2 Dec 2026, through the embedded workspace). One
+      # listing through that workspace proves the committed shared scheme.
+      # Packages resolve into the next step's DerivedData, so the build reuses
+      # them and nothing is left under ~/Library on the self-hosted runner.
       - name: Require the shared App scheme for TestFlight
         run: |
-          for container in -project=frontend/ios/App/App.xcodeproj -workspace=frontend/ios/App/App.xcodeproj/project.xcworkspace; do
-            xcodebuild -list -json "${container%%=*}" "${container#*=}" \
-              | python3 -c 'import json, sys; listing = json.load(sys.stdin); schemes = (listing.get("project") or listing.get("workspace"))["schemes"]; print(sys.argv[1], schemes); sys.exit(0 if "App" in schemes else 1)' "$container"
-          done
+          xcodebuild -list -json \
+            -workspace frontend/ios/App/App.xcodeproj/project.xcworkspace \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/mitzo-ios-build/SourcePackages" \
+            | python3 -c 'import json, sys; schemes = json.load(sys.stdin)["workspace"]["schemes"]; print("workspace schemes", schemes); sys.exit(0 if "App" in schemes else 1)'
 
       - name: Build iPhone app with Watch companion
         id: native-notification
