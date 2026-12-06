@@ -39,6 +39,9 @@ type Phase =
   | 'model_qualification'
   | 'sdk_tool_discovery'
   | 'sdk_startup_context'
+  | 'sdk_startup_knowledge'
+  | 'sdk_startup_project'
+  | 'sdk_startup_authority'
   | 'workspace_revalidation';
 const log = createLogger('local-codex-dispatch');
 // This module lives at <root>/server/*.ts in source runs and <root>/dist/*.js

@@ -1,15 +1,14 @@
 /** Availability policy for published knowledge (option C, approved 28 Nov 2026):
  * serve the newest verified bundle; when fresh publication fails, keep serving the
  * last verified bundle with a visible staleness notice; refuse only when no bundle
- * was ever verified. A retained bundle is completely re-verified before each use. */
-import {
-  chmodSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  writeFileSync,
-} from 'node:fs';
+ * was ever verified. A retained bundle is completely re-verified before each use.
+ *
+ * Bounded freshness (6 Dec 2026): one shared fresh refresh runs detached from the
+ * commands waiting for it. A command with a budget waits at most that long, then
+ * keeps the last verified bundle (stale, `refresh_in_progress`) for its whole turn
+ * while the refresh completes for later commands. */
+import { chmodSync, mkdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -61,12 +60,38 @@ export function knowledgeFreshnessNotice(
   now = Date.now(),
 ): string {
   if (freshness?.status !== 'stale') return '';
-  return (
+  const served =
     `Knowledge freshness: STALE. This is the last verified publication ` +
-    `(${freshness.sourceCommit}, verified ${age(now - freshness.verifiedAt)} ago). ` +
+    `(${freshness.sourceCommit}, verified ${age(now - freshness.verifiedAt)} ago). `;
+  if (freshness.reason === REFRESH_IN_PROGRESS)
+    return (
+      served +
+      `A fresh publication has been in preparation for ${age(now - freshness.failingSince)} ` +
+      `(reason: ${REFRESH_IN_PROGRESS}); this turn keeps this revision and a later turn ` +
+      `selects the newer one once it is verified.\n`
+    );
+  return (
+    served +
     `Fresh publication has failed for ${age(now - freshness.failingSince)} ` +
     `(reason: ${freshness.reason}); newer accepted knowledge may exist.\n`
   );
+}
+
+/** Stale reason when the bounded wait elapsed while the shared refresh continues. */
+export const REFRESH_IN_PROGRESS = 'refresh_in_progress';
+
+/** The caller's freshness budget elapsed, the refresh is still running and no
+ * verified bundle can be served meanwhile. Callers that must not fail a user's
+ * message start without published knowledge and say so. */
+export class KnowledgeRefreshPendingError extends Error {
+  readonly reason = REFRESH_IN_PROGRESS;
+  constructor(
+    readonly budgetMs: number,
+    options?: { cause?: unknown },
+  ) {
+    super('Fresh knowledge publication is still being prepared', options);
+    this.name = 'KnowledgeRefreshPendingError';
+  }
 }
 
 /** Freshness belongs to this turn's publication, never to a cached view: a
@@ -94,9 +119,50 @@ export interface LastKnownGoodOptions {
   /** Bounded failure category; never messages, paths or credentials. */
   classify(error: unknown): string;
   now?: () => number;
+  /** Upper bound for one shared fresh refresh, independent of any caller. */
+  refreshTimeoutMs?: number;
   log?: {
     warn(message: string, fields: Record<string, unknown>): void;
+    info?(message: string, fields: Record<string, unknown>): void;
   };
+}
+
+type FlightOutcome =
+  | { ok: true; selection: KnowledgeBundleSelection }
+  | { ok: false; error: unknown; failure: { since: number; reason: string; applied: boolean } };
+type Flight = { startedAt: number; outcome: Promise<FlightOutcome> };
+
+/** The flight's outcome, or `undefined` once `budgetMs` elapses. Rejects with the
+ * caller's abort reason; the shared flight itself is never cancelled by a caller. */
+function within(
+  flight: Flight,
+  signal: AbortSignal,
+  budgetMs: number | undefined,
+): Promise<FlightOutcome | undefined> {
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const aborted = () => {
+      settle();
+      reject(signal.reason);
+    };
+    const settle = () => {
+      if (timer) clearTimeout(timer);
+      signal.removeEventListener('abort', aborted);
+    };
+    signal.addEventListener('abort', aborted, { once: true });
+    if (budgetMs !== undefined)
+      timer = setTimeout(
+        () => {
+          settle();
+          resolve(undefined);
+        },
+        Math.max(0, budgetMs),
+      );
+    void flight.outcome.then((outcome) => {
+      settle();
+      resolve(outcome);
+    });
+  });
 }
 
 export type FreshKnowledgeStore = KnowledgeStore & { freshness(): KnowledgeFreshness | undefined };
@@ -186,10 +252,10 @@ export function lastKnownGoodKnowledgeStore(
       };
     return { ...failure, applied: true };
   };
-  const retained = (signal: AbortSignal): VerifiedRecord | undefined => {
+  const retained = async (signal: AbortSignal): Promise<VerifiedRecord | undefined> => {
     let raw: string;
     try {
-      raw = readFileSync(options.recordPath, 'utf8');
+      raw = await readFile(options.recordPath, 'utf8');
     } catch (error) {
       if ((error as { code?: unknown }).code === 'ENOENT') return undefined;
       throw error;
@@ -201,52 +267,110 @@ export function lastKnownGoodKnowledgeStore(
       !contained(record.seed)
     )
       return undefined;
-    reverifiedKnowledgeBundle(record, options.enrollment, signal);
+    await reverifiedKnowledgeBundle(record, options.enrollment, signal);
     return record;
+  };
+  /** The retained bundle re-verified for this caller; undefined when absent or rejected. */
+  const fallback = async (signal: AbortSignal, reason: string) => {
+    try {
+      return await retained(signal);
+    } catch (retainedError) {
+      signal.throwIfAborted();
+      // A damaged or tampered bundle is never served.
+      options.log?.warn('Retained knowledge bundle failed re-verification', {
+        stage: 'knowledge_last_known_good',
+        code: 'knowledge_retained_bundle_rejected',
+        reason,
+        errorName: retainedError instanceof Error ? retainedError.name : 'unknown',
+      });
+      return undefined;
+    }
+  };
+  const served = (record: VerifiedRecord, freshness: KnowledgeFreshness) => ({
+    seed: record.seed,
+    sourceCommit: record.sourceCommit,
+    baselineSha256: record.baselineSha256,
+    freshness,
+  });
+
+  // One fresh refresh at a time. Concurrent command starts share it instead of
+  // each queueing a publisher pass and a conversion behind the previous one. It
+  // is detached from every caller: a command that stops waiting (budget or
+  // cancellation) leaves the refresh running, so a later command finds it ready.
+  let flight: Flight | undefined;
+  const refreshTimeoutMs = options.refreshTimeoutMs ?? 20 * 60_000;
+  const fresh = (): Flight => {
+    if (flight) return flight;
+    const attempt = ++started;
+    const entry = { startedAt: now() } as Flight;
+    entry.outcome = (async (): Promise<FlightOutcome> => {
+      try {
+        const selection = await store.reconcile(AbortSignal.timeout(refreshTimeoutMs));
+        return { ok: true, selection: remember(selection, attempt) };
+      } catch (error) {
+        return { ok: false, error, failure: failed(error, attempt) };
+      } finally {
+        if (flight === entry) flight = undefined;
+      }
+    })();
+    flight = entry;
+    return entry;
   };
 
   return {
     id: store.id,
     freshness: () => latest,
-    async reconcile(signal) {
-      const attempt = ++started;
-      let fresh: KnowledgeBundleSelection;
-      try {
-        fresh = await store.reconcile(signal);
-      } catch (error) {
+    async reconcile(signal, request) {
+      signal.throwIfAborted();
+      const entry = fresh();
+      // A refresh already running longer than the budget is known to be slow
+      // (typically converting a new revision): serve the retained bundle now
+      // instead of making every command during the conversion wait again.
+      const budgetMs =
+        request?.budgetMs === undefined
+          ? undefined
+          : now() - entry.startedAt >= request.budgetMs
+            ? 0
+            : request.budgetMs;
+      const outcome = await within(entry, signal, budgetMs);
+      signal.throwIfAborted();
+      if (!outcome) {
+        // The budget elapsed and the refresh continues for later commands. This
+        // command keeps the last verified revision for its whole turn.
+        const record = await fallback(signal, REFRESH_IN_PROGRESS);
         signal.throwIfAborted();
-        const current = failed(error, attempt);
-        let record: VerifiedRecord | undefined;
-        try {
-          record = retained(signal);
-        } catch (retainedError) {
-          signal.throwIfAborted();
-          // A damaged or tampered bundle is never served; refuse with the original cause.
-          options.log?.warn('Retained knowledge bundle failed re-verification', {
-            stage: 'knowledge_last_known_good',
-            code: 'knowledge_retained_bundle_rejected',
-            reason: current.reason,
-            errorName: retainedError instanceof Error ? retainedError.name : 'unknown',
-          });
-          throw error;
-        }
-        if (!record) throw error;
-        const stale: KnowledgeFreshness = {
+        if (!record) throw new KnowledgeRefreshPendingError(request?.budgetMs ?? 0);
+        options.log?.info?.('Knowledge refresh still running; serving last verified bundle', {
+          stage: 'knowledge_last_known_good',
+          code: 'knowledge_refresh_pending',
+          sourceCommit: record.sourceCommit.slice(0, 12),
+          verifiedAgeMs: Math.max(0, now() - record.verifiedAt),
+          refreshElapsedMs: Math.max(0, now() - entry.startedAt),
+          budgetMs: request?.budgetMs,
+        });
+        return served(record, {
           status: 'stale',
           sourceCommit: record.sourceCommit,
           verifiedAt: record.verifiedAt,
-          failingSince: current.since,
-          reason: current.reason,
-        };
-        if (current.applied) latest = stale;
-        return {
-          seed: record.seed,
-          sourceCommit: record.sourceCommit,
-          baselineSha256: record.baselineSha256,
-          freshness: stale,
-        };
+          failingSince: entry.startedAt,
+          reason: REFRESH_IN_PROGRESS,
+        });
       }
-      return remember(fresh, attempt);
+      if (outcome.ok) return outcome.selection;
+      const current = outcome.failure;
+      const record = await fallback(signal, current.reason);
+      signal.throwIfAborted();
+      // Without a verified bundle, refuse with the original cause.
+      if (!record) throw outcome.error;
+      const stale: KnowledgeFreshness = {
+        status: 'stale',
+        sourceCommit: record.sourceCommit,
+        verifiedAt: record.verifiedAt,
+        failingSince: current.since,
+        reason: current.reason,
+      };
+      if (current.applied) latest = stale;
+      return served(record, stale);
     },
     ...(store.prewarm
       ? {

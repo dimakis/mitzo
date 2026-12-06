@@ -121,6 +121,46 @@ export interface ToolLibraryStatus {
   retrying: boolean;
   unavailable: ToolLibraryMissingSource[];
 }
+/** What the running chat's latest command started without, or with only an
+ * older verified knowledge revision. Healthy chats carry no degradation. */
+export interface StartupContextStatus {
+  live: boolean;
+  knowledge?:
+    | { state: 'stale'; reason: string; sourceCommit: string; verifiedAt: number }
+    | { state: 'omitted'; reason: string };
+  project?: { state: 'omitted'; reason: string };
+}
+const startupReason = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-z][a-z_]{0,47}$/.test(value);
+/** Lenient projection of the server's status (also carried by session metadata). */
+export function parseStartupContextStatus(body: unknown): StartupContextStatus | null {
+  if (!body || typeof body !== 'object') return null;
+  const value = body as Record<string, unknown>;
+  if (typeof value.live !== 'boolean') return null;
+  const status: StartupContextStatus = { live: value.live };
+  const knowledge = value.knowledge as Record<string, unknown> | undefined;
+  if (knowledge && startupReason(knowledge.reason)) {
+    if (
+      knowledge.state === 'stale' &&
+      typeof knowledge.sourceCommit === 'string' &&
+      /^[a-f0-9]{7,40}$/.test(knowledge.sourceCommit) &&
+      typeof knowledge.verifiedAt === 'number' &&
+      Number.isFinite(knowledge.verifiedAt)
+    )
+      status.knowledge = {
+        state: 'stale',
+        reason: knowledge.reason,
+        sourceCommit: knowledge.sourceCommit,
+        verifiedAt: knowledge.verifiedAt,
+      };
+    else if (knowledge.state === 'omitted')
+      status.knowledge = { state: 'omitted', reason: knowledge.reason };
+  }
+  const project = value.project as Record<string, unknown> | undefined;
+  if (project?.state === 'omitted' && startupReason(project.reason))
+    status.project = { state: 'omitted', reason: project.reason };
+  return status;
+}
 /** Lenient projection of the server's status (also carried by session metadata). */
 export function parseToolLibraryStatus(body: unknown): ToolLibraryStatus | null {
   if (!body || typeof body !== 'object') return null;
@@ -412,6 +452,22 @@ export class MitzoApiClient {
     );
     const status = parseToolLibraryStatus(await res.json());
     if (!status) throw Error('Invalid Tool Library status');
+    return status;
+  }
+
+  /** What the running chat's latest command started without, if anything. */
+  async getStartupContextStatus(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<StartupContextStatus> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/sessions/${encodeURIComponent(sessionId)}/startup-context`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const status = parseStartupContextStatus(await res.json());
+    if (!status) throw Error('Invalid startup context status');
     return status;
   }
 

@@ -59,10 +59,36 @@ observation before it counts as proven.
 
 - **Restart:** a new store instance re-verifies and serves the recorded bundle
   (`knowledge-last-known-good.test.ts`, "survives a restart").
-- **Missed event:** every turn runs a fresh publisher reconciliation
+- **Missed event:** every turn joins a fresh publisher reconciliation
   (`POST …/reconcile`) instead of waiting for a notification. Prewarm polls every
   30 s.
-- **Rapid change:** concurrent turns and prewarm can complete out of order. The
-  attempt that started last decides freshness and the retained record, so a slow,
-  superseded selection never regresses the host to an older bundle, clears a newer
-  failure, or marks a newer success stale. Three tests failed before this fix.
+- **Rapid change:** concurrent turns share one fresh refresh (single flight), so
+  a burst of starts no longer queues one publisher pass per turn. Prewarm and a
+  fresh refresh can still complete out of order; the attempt that started last
+  decides freshness and the retained record, so a superseded selection never
+  regresses the host to an older bundle or hides a newer failure.
+
+## Bounded start-up (6 Dec 2026)
+
+Before this change, a new accepted MGMT revision was converted inside the user's
+turn. `sdk_startup_context` measured p50 1.8 s, p95 25.5 s and max 143 s on
+5–6 Dec. Past the 120 s start-up deadline the message failed.
+
+- The shared refresh is detached from callers. A Claude command waits at most
+  3 s for it (`STARTUP_CONTEXT_BUDGETS`), or not at all once the refresh has
+  already run longer than that. It then keeps the last verified bundle for its
+  whole turn, marked `STALE (refresh_in_progress)`, and a later turn selects the
+  new revision. With no verified bundle yet, the command starts without published
+  knowledge. Integrity, provenance, authority and cancellation failures still
+  refuse.
+- Project instructions compile in parallel with their own 2 s budget. The
+  authority recheck runs after both and is not bounded.
+- A reduced start shows a notice beside the composer (`startup_context_status`)
+  and logs `startup_context_degraded` with the served revision and staleness age.
+  Per-stage `sdk_startup_knowledge`, `sdk_startup_project`, `sdk_startup_authority`
+  and `knowledge.*` spans name the slow stage.
+- Benchmark: `server/__tests__/startup-context-latency.test.ts` (set
+  `MITZO_STARTUP_CONTEXT_BENCHMARK=1` for real time). It covers 36 starts in
+  concurrent bursts through a 20–30 s conversion, with production-sampled
+  publisher and authority latency. Bounded: p50 1.5 s, p95 3.8 s, max 4.5 s.
+  Unbounded comparison: p95 23.5 s. Agreed bound: p95 ≤ 5 s.

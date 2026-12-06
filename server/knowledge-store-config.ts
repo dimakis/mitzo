@@ -14,7 +14,10 @@ import {
   type KnowledgeBundleSelection,
   type PublishedKnowledgeSource,
 } from './knowledge-publication-bridge.js';
-import { lastKnownGoodKnowledgeStore } from './knowledge-last-known-good.js';
+import {
+  KnowledgeRefreshPendingError,
+  lastKnownGoodKnowledgeStore,
+} from './knowledge-last-known-good.js';
 import { codexPrivateDirectory } from './codex-private-path.js';
 import { createLogger } from './logger.js';
 const execute = promisify(execFile);
@@ -127,9 +130,18 @@ export function knowledgePrewarmDiagnostic(
   return { ...knowledgePublicationFailure(error), ...knowledgeAdapterDiagnostic(error) };
 }
 
+export interface KnowledgeReconcileRequest {
+  /** Longest this caller waits for the fresh publication. Past it a last-known-good
+   * store serves its retained bundle as stale (`refresh_in_progress`) while the
+   * shared refresh continues; a plain store ignores the budget. */
+  budgetMs?: number;
+}
 export interface KnowledgeStore {
   id: string;
-  reconcile(signal: AbortSignal): Promise<KnowledgeBundleSelection>;
+  reconcile(
+    signal: AbortSignal,
+    request?: KnowledgeReconcileRequest,
+  ): Promise<KnowledgeBundleSelection>;
   prewarm?(signal: AbortSignal): Promise<unknown>;
   /** Latest host observation for operators and agents (last-known-good policy). */
   freshness?(): import('./knowledge-last-known-good.js').KnowledgeFreshness | undefined;
@@ -223,7 +235,7 @@ export function mgmtKnowledgeAdapter(
       (await git('branch', '--show-current'))
     )
       throw new Error('Knowledge adapter requires its clean pinned detached release');
-    const cached = cachedKnowledgeConversion(
+    const cached = await cachedKnowledgeConversion(
       adapter.root,
       {
         revision: selection.revision,
@@ -398,6 +410,7 @@ export function knowledgeFailureReason(error: unknown): string {
   const adapter = knowledgeAdapterDiagnostic(error).adapterReason;
   if (adapter) return adapter;
   for (let depth = 0; depth < 16 && error instanceof Error; depth++) {
+    if (error instanceof KnowledgeRefreshPendingError) return 'refresh_in_progress';
     if (error instanceof KnowledgePublicationUnavailableError) return 'publisher_unavailable';
     error = error.cause;
   }
