@@ -97,6 +97,7 @@ import { WorkspaceControls } from '../components/WorkspaceControls';
 import type { WorkspaceSummary } from '../types/workspace';
 import { AccountModelPicker, type AccountSelection } from '../components/AccountModelPicker';
 import { CodexQueueStatus } from '../components/CodexQueueStatus';
+import { ToolLibraryStatus } from '../components/ToolLibraryStatus';
 import { WebSearchConsent } from '../components/WebSearchConsent';
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
@@ -2067,6 +2068,10 @@ function DesktopChatViewContent() {
                           }
                         : undefined
                     }
+                  />
+                  <ToolLibraryStatus
+                    sessionId={conversationScopeBlocked ? null : activeSessionId}
+                    initial={localRuntime.toolLibrary}
                   />
                   <CodexQueueStatus
                     sessionId={conversationScopeBlocked ? null : activeSessionId}

@@ -237,3 +237,19 @@ export const OrdinaryCommandWithdrawalReceiptSchema = z.strictObject({
   sessionId: reference,
   wireFingerprint: z.string().regex(/^[a-f0-9]{64}$/),
 });
+
+/** Terminal settlement of a retained Claude command (failed startup, ended
+ * runtime or restart). Its ID can never execute, so the device retires its copy
+ * and keeps the composer draft. `notice` is the host's sanctioned outcome text.
+ * not_delivered proves the agent never received it; unknown means it may have. */
+export const OrdinarySdkSettledCommandSchema = z.strictObject({
+  ok: z.literal(false),
+  code: z.literal('command_settled'),
+  settlement: z.enum(['not_delivered', 'unknown']),
+  error: z.string().min(1).max(2048),
+  clientMsgId: reference,
+  sessionId: reference,
+  /** The classified startup failure, when this request observed it directly. */
+  runtimeFailure: RuntimeFailureSchema.optional(),
+});
+export type OrdinarySdkSettledCommand = z.infer<typeof OrdinarySdkSettledCommandSchema>;

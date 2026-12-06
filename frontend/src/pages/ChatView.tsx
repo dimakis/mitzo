@@ -95,6 +95,7 @@ import { SessionAccess } from '../components/SessionAccess';
 import { WorkspaceControls } from '../components/WorkspaceControls';
 import type { WorkspaceSummary } from '../types/workspace';
 import { CodexQueueStatus } from '../components/CodexQueueStatus';
+import { ToolLibraryStatus } from '../components/ToolLibraryStatus';
 import { WebSearchConsent } from '../components/WebSearchConsent';
 import { AccountModelPicker, type AccountSelection } from '../components/AccountModelPicker';
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
@@ -2085,6 +2086,10 @@ function ChatViewContent() {
                       }
                     : undefined
                 }
+              />
+              <ToolLibraryStatus
+                sessionId={conversationScopeBlocked ? null : activeSessionId}
+                initial={localRuntime.toolLibrary}
               />
               <CodexQueueStatus
                 sessionId={conversationScopeBlocked ? null : activeSessionId}

@@ -34,6 +34,17 @@ function floorRefusal(error: DiskSpaceFloorError): SessionRuntimeError {
   return failure;
 }
 
+/** The same reportable code and reference without its raw cause, for crossing a
+ * boundary (for example startup admission) that must not carry the internal
+ * exception. Undefined when no reportable failure exists in the chain. */
+export function sanitizedSessionRuntimeError(error: unknown): SessionRuntimeError | undefined {
+  const found = findReportableRuntimeFailure(error);
+  if (!found) return;
+  const copy = new SessionRuntimeError(found.code);
+  Object.defineProperty(copy, 'diagnosticId', { value: found.diagnosticId });
+  return copy;
+}
+
 /** Generic wrappers retain an actionable reviewed cause; upstream lookalikes grant nothing. */
 export function findSessionRuntimeError(error: unknown): SessionRuntimeError | undefined {
   const seen = new Set<Error>();

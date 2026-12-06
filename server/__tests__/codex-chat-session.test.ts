@@ -299,13 +299,25 @@ it('reports startup request failures without discarding their safe category', ()
   const error = new CodexRequestError('thread/start', 'authentication', 401);
   expect(publicCodexRuntimeError(error)).toMatch(/credentials or permissions/);
   expect(publicCodexStartupError(error)).toMatch(/credentials or permissions/);
+  // An unclassified failure must not guess at a cause such as the account.
   expect(publicCodexStartupError(new Error('Bearer sk-secret'))).toBe(
-    'Codex could not start this chat. Check runtime and account configuration before continuing.',
+    'Codex could not start this chat. The conversation and saved messages are retained; retry to start it again.',
   );
   // Ordinary Claude SDK startup shares this sanitizer; name the engine that failed.
   expect(publicCodexStartupError(new Error('Bearer sk-secret'), 'Claude')).toBe(
-    'Claude could not start this chat. Check runtime and account configuration before continuing.',
+    'Claude could not start this chat. The conversation and saved messages are retained; retry to start it again.',
   );
+});
+it('names a Tool Library discovery failure instead of the generic startup message', async () => {
+  const { SessionRuntimeError } = await import('../session-runtime-error.js');
+  const failure = new SessionRuntimeError('tool_discovery_failed', {
+    cause: Error('PRIVATE MCP peer output'),
+  });
+  const message = publicCodexStartupError(Error('wrapper', { cause: failure }), 'Claude');
+  expect(message).toBe(
+    `Claude could not load its Tool Library, so this message was not sent. Send it again to retry; tool servers that respond will be available. Reference: ${failure.diagnosticId}`,
+  );
+  expect(message).not.toContain('PRIVATE');
 });
 it('keeps fresh-sign-in advice when sandbox preparation rejects a subscription grant', () => {
   const error = new CodexStartupError(
