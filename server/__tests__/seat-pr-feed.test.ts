@@ -9,7 +9,8 @@ import type {
   SessionActivity,
 } from '@mitzo/protocol';
 import { EventStore } from '../../packages/protocol/src/event-store.js';
-import { PR_WATCH_AUTHOR, SeatError, SeatStore } from '../seat-store.js';
+import { PR_WATCH_AUTHOR, PR_WATCH_FIELDS, SeatError, SeatStore } from '../seat-store.js';
+import { MERGE_QUEUE_PR_WATCH_FIELDS } from '@mitzo/protocol';
 import {
   MERGE_READY_GRACE_MS,
   createSeatPrFeed,
@@ -433,6 +434,41 @@ describe('PR Watch feed', () => {
       ownerChatId: 'w',
       note: 'ship it',
     });
+  });
+
+  it('keeps observed head, CI, verdict and gate when a term annotates without copying the row', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store, now: () => 42 });
+    feed.observed(observation('w', 1));
+    const observed = queue('mitzo').entries[0]!.data;
+    // The Ledger tool's documented example: an annotation with only pr/order/deploy/note.
+    const view = queue('mitzo');
+    store.append({
+      seatId: 'mitzo',
+      ledger: 'merge_queue',
+      chatId: 't',
+      expectedRevision: view.revision,
+      requestId: uuid(),
+      source: 'term annotation',
+      entries: [
+        {
+          key: 'dimakis/mitzo#1',
+          data: {
+            pr: { repo: 'dimakis/mitzo', number: 1 },
+            order: 2,
+            note: 'after #1540',
+            ci: 'red',
+          },
+        },
+      ],
+    });
+    const after = queue('mitzo').entries[0]!.data;
+    for (const field of ['head', 'ci', 'centaurOnHead', 'gate', 'gateReady', 'mergeable'] as const)
+      expect(after[field]).toEqual(observed[field]);
+    expect(after).toMatchObject({ order: 2, note: 'after #1540' });
+    // Every field the store protects is marked [PR Watch] in the Ledger tool guide.
+    for (const field of PR_WATCH_FIELDS) expect(MERGE_QUEUE_PR_WATCH_FIELDS).toContain(field);
   });
 
   it('allows PR Watch to write only Merge queue rows keyed by their own PR', () => {

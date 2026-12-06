@@ -116,6 +116,9 @@ export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
 const telosItemIdInput = z.string().regex(/^[a-z0-9]{8,64}$/);
 const profileIdInput = z.string().regex(/^[A-Za-z0-9][\w.:-]{0,127}$/);
+/** Seat charters (seat-charter.ts): operator instructions; null restores the default. */
+export const SEAT_CHARTER_MAX_CHARS = 8000;
+export const SeatCharterText = z.string().trim().min(1).max(SEAT_CHARTER_MAX_CHARS);
 export const SEAT_TITLE_MAX = 80;
 export const SEAT_SCOPE_MAX = 500;
 
@@ -129,6 +132,8 @@ export const SeatCreateInput = z.strictObject({
   rotation: SeatRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
+  charter: SeatCharterText.nullable().optional(),
+  workerCharter: SeatCharterText.nullable().optional(),
 });
 export type SeatCreateInput = z.infer<typeof SeatCreateInput>;
 /**
@@ -145,6 +150,10 @@ export const SeatUpdateInput = z.strictObject({
   rotation: SeatRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
+  /** Term charter; null restores the built-in default. */
+  charter: SeatCharterText.nullable().optional(),
+  /** Worker charter; null restores the built-in default. */
+  workerCharter: SeatCharterText.nullable().optional(),
 });
 export type SeatUpdateInput = z.infer<typeof SeatUpdateInput>;
 /** `POST /api/seats/order`: every active seat id, in the new order. */
@@ -339,6 +348,13 @@ export interface SeatRecord {
    * it; a first term needs none, a later handover is refused without it.
    */
   telosItemId: string | null;
+  /**
+   * Operator-edited term charter (seat-charter.ts); null uses the built-in
+   * default for this seat id, or the generic charter.
+   */
+  charter: string | null;
+  /** Operator-edited charter for registered workers; null uses the default. */
+  workerCharter: string | null;
   createdAt: number;
   currentTerm: SeatTerm | null;
 }

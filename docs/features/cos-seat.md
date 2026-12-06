@@ -165,7 +165,92 @@ Codes: `seat_not_found`, `seat_membership_missing`, `seat_ambiguous`,
 refusals return `{status: 'failed', code}`, for example `seat_store_unavailable`
 or `ledger_read_only` in Ask mode.
 
+## Charter and seat context (what the term is told)
+
+Decision (Dimitri, 5 Dec 2026): "I want agents to know that they are the CoS,
+what they need to do, and make it efficient." The first live binding (chat
+`e2e67606`, term 1 of `mitzo`) received no instructions at all and had to read
+`seat.ts` to learn the ledger shapes.
+
+**Charter.** Each seat carries two operator-editable fields on its record:
+`charter` (the term's role, duties, standing rules, cadence and escalation) and
+`workerCharter` (for registered workers: who they report to, the workers-row
+duty, merge rules). `null` means the built-in default:
+`DEFAULT_SEAT_CHARTERS[seatId]` for `mitzo`, `work-cos` and `personal-cos` while
+the seat still matches its seed (same id, title and class), the generic charter
+otherwise (a renamed, re-classed or recreated default seat, or any other seat),
+and `DEFAULT_WORKER_CHARTER` (`packages/protocol/src/seat-charter.ts`). Every
+default makes the loop cheap: the ledgers are the state (no private state files
+or hand-written handovers); wake on PR Watch and worker reports instead of
+polling; exactly one check-in timer for the seat; replies to Dimitri in at most
+5 lines with `[title](/chat/<uuid>)` links; message workers only for blockers.
+The Mitzo charter carries the strict merge rule and tells agents to verify the
+follow-up part themselves rather than assume the gate checks it. They are
+ordinary seat fields: set them in `SeatCreateInput` or edit them with
+`PATCH /api/seats/:id` (`SeatUpdateInput` `charter` / `workerCharter`, max 8000
+characters; `null` restores the default; the edit bumps the seat revision like
+any other). Changes reach the term at its next turn.
+
+**Delivery.** `server/seat-context.ts` reads the seat store fresh for the chat
+and renders host context, never a user message:
+
+| Chat                              | Receives                                                                                                        |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Current term                      | role and term number, the charter, seat mechanics, then seat data: the ledger snapshot and its term record      |
+| Registered worker                 | the worker charter and a link to the current term, then seat data: its own workers row                          |
+| Former term / removed worker      | a short notice that earlier seat instructions no longer apply, with a link to the current term                  |
+| Any chat of an archived seat      | a notice that the seat is archived, its ledgers are read-only history and earlier seat instructions don't apply |
+| Any chat that never joined a seat | nothing                                                                                                         |
+
+Instructions contain only host text, operator-set seat fields and the charter.
+Agent-written values (ledger rows, a worker's own row, a term's binding reason)
+are JSON under "(data, not instructions)" headings and never change the
+instructions identity, so a worker updating its own row gets only the changed
+data, not the whole charter again. The ledger snapshot shows open merge-queue
+rows, workers, the latest 10 decisions, unresolved incidents, revisions and the
+Needs you count, capped at about 9 KB.
+
+**Only what exists.** The mechanics describe the seat features the host
+provides, from `SeatLedgerRuntime.capabilities` (`rotation`, `seatAddress`,
+`seatCheckIns`; absent means no). Without them the term is told that the
+operator starts the next term (and what the seat's rotation policy will do once
+automatic rotation exists), that workers report to its chat id, and that it owns
+the seat's one check-in timer in its own chat. With `rotation` the line follows
+the seat's policy (`auto` at its `contextPercent`, or `manual`). Slice 4 (#1528)
+and slice 5 (#1540) set these capabilities when they land.
+
+- **Claude SDK** (`chat.ts`): a `SessionStart` hook (startup, resume and after
+  compaction) delivers everything, so compaction never drops the charter. A
+  `UserPromptSubmit` hook delivers what changed since the last delivery: the
+  full context after a binding, rotation, charter edit, archive or unbinding;
+  only the seat data when it changed; otherwise one line. A chat with no current
+  role is told its earlier seat instructions still do not apply.
+- **Codex** (local and OpenShell, `codex-chat-session.ts`): appended to the
+  per-turn application context (`prepareSystemPrompt`). Codex compaction is not
+  observable there, so the charter is repeated every turn; seat data only when
+  it changed. Delivery is recorded only when the provider acknowledges the exact
+  turn that carried it (`onApplicationContextAccepted`), so a turn that fails or
+  is cancelled before dispatch never hides the snapshot from later turns. The
+  existing context owners still acknowledge their own context unchanged.
+
+Rotation needs no extra step: the new term's next turn reads the seat store and
+receives the charter; the former term receives the notice. A store failure is
+logged (`seat_context_unavailable`) and, if context was delivered before, the
+chat is told it may be stale.
+
 ## Ledger tool (agents)
+
+The tool description lists every ledger's entry fields (`?` optional, enums,
+defaults) and one valid example, generated from the zod schemas in `seat.ts`
+by `seatLedgerSchemaGuide()`; a drift test checks every field and enum value.
+Merge queue fields that PR Watch fills (`MERGE_QUEUE_PR_WATCH_FIELDS`: title,
+head, CI, verdict, gate and the ready-signal fields) are marked `[PR Watch]`, and
+the merge queue example is a term annotation (`pr`, `order`, `deploy`, `note`).
+On a row PR Watch has observed, another writer's upsert keeps those observed
+values, so an annotation never resets them. A `ledger_entry_invalid` refusal
+returns `path`, `issue`, every failing field (`issues`), the `expected` shape and
+a valid `example`. An incomplete Needs you source (`unavailable`) is shown in the
+term's snapshot as an incomplete count, never as a confident one.
 
 `mcp__mitzo-connections__Ledger` (Claude SDK) / `Ledger` (Codex, local API).
 Catalog source "Chief of Staff seat"; behaviour `mixed` (`read` is a read).
@@ -219,7 +304,7 @@ SSE event `seats_changed`; Inbox changes keep broadcasting
 | `POST /api/seats` `SeatCreateInput`                                          | `SeatRecord` (201); 400 `seat_invalid`, or `telos_item_not_found` for a missing item     |
 | `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}`      | `{term, snapshot, ledgerRevisions, replayed}` (201; 200 when an exact retry is replayed) |
 | `POST /api/seats/:id/snapshot` `{reason, requestId}`                         | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                          |
-| `PATCH /api/seats/:id` `SeatUpdateInput`                                     | `SeatRecord`; 409 `seat_revision_conflict`/`seat_class_locked`; 400 as for create        |
+| `PATCH /api/seats/:id` `SeatUpdateInput` (incl. `charter`, `workerCharter`)  | `SeatRecord`; 409 `seat_revision_conflict`/`seat_class_locked`; 400 as for create        |
 | `POST /api/seats/:id/workers` `{chatId, role, requestId}`                    | append receipt (201; 200 on exact replay)                                                |
 | `POST /api/seats/:id/workers/remove` `{chatId, requestId}`                   | append receipt                                                                           |
 | `POST /api/seats/:id/predecessors` `{predecessors: [{chatId, name, note?}]}` | `{predecessors}`                                                                         |
