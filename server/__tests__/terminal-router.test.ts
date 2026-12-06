@@ -15,6 +15,7 @@ function setup(planAdvisers?: Parameters<typeof createTerminalRouter>[0]['planAd
     get: vi.fn(() => ({ id: 'term-owned' })),
     write: vi.fn(async () => {}),
     scroll: vi.fn(async () => {}),
+    capture: vi.fn(async () => ({ text: '❯ ls\nREADME.md', truncated: false })),
     resize: vi.fn(async () => {}),
     end: vi.fn(async () => {}),
   };
@@ -122,6 +123,35 @@ describe('operator terminal API', () => {
       null,
       expect.objectContaining({ signal: expect.any(AbortSignal), expiresAt: expect.any(Number) }),
     );
+    expect(service.write).not.toHaveBeenCalled();
+  });
+  it('returns copyable pane text only to the owning operator, uncached, with a sanitized failure', async () => {
+    const { app, service } = setup();
+    const path = '/api/terminals/term-owned/text';
+    await request(app).get(path).set('x-internal-token', 'agent').expect(403);
+    expect(service.capture).not.toHaveBeenCalled();
+    const response = await request(app)
+      .get(path)
+      .set('authorization', 'Bearer operator')
+      .expect(200);
+    expect(response.body).toEqual({ text: '❯ ls\nREADME.md', truncated: false });
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(service.capture).toHaveBeenLastCalledWith(
+      'login-a',
+      'term-owned',
+      expect.objectContaining({ signal: expect.any(AbortSignal), expiresAt: expect.any(Number) }),
+    );
+    service.capture.mockRejectedValueOnce(Error('ssh -o ProxyCommand=secret-grant-token'));
+    const failure = await request(app)
+      .get(path)
+      .set('authorization', 'Bearer operator')
+      .expect(409);
+    expect(failure.body).toEqual({ error: 'Terminal output unavailable' });
+    expect(diagnostics.warn).toHaveBeenCalledWith(
+      'Terminal output capture failed',
+      expect.objectContaining({ code: 'terminal_capture_failed', terminalId: 'term-owned' }),
+    );
+    expect(JSON.stringify(diagnostics.warn.mock.calls)).not.toContain('secret-grant-token');
     expect(service.write).not.toHaveBeenCalled();
   });
   it('rejects agent/internal credentials and never starts a process', async () => {

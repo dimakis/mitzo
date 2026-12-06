@@ -103,6 +103,14 @@ function readDraft(key: string, initialText?: string, scoped = false): string {
   }
 }
 
+/**
+ * The unsent composer text of an existing conversation. A handoff that opens
+ * the chat with `?prompt=` replaces that text, so callers prepend it first.
+ */
+export function readConversationDraftText(sessionId: string): string {
+  return readDraft(draftKey(sessionId));
+}
+
 function saveDraft(key: string, text: string, preserveEmpty = false): boolean {
   try {
     if (!allowComposerDraftPersistence(key)) return false;

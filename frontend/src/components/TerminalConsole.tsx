@@ -5,36 +5,52 @@ import '@xterm/xterm/css/xterm.css';
 import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
 import { UiIcon } from './UiIcon';
 import { readTerminalStream } from '../lib/terminal-stream';
+import { ctrlSequence } from '@mitzo/protocol';
 export interface TerminalConsoleHandle {
   send(data: string): Promise<void>;
   scroll(lines: number | null): Promise<void>;
   reviewOutput(): string;
   focus(): void;
+  /** Whether the program requested application cursor keys (DECCKM). */
+  applicationCursor(): boolean;
 }
 export type TerminalStatus = 'connecting' | 'connected' | 'reconnecting' | 'ended' | 'unavailable';
+/** Rejected before dispatch: the bytes never reached the server. */
+export const TERMINAL_INPUT_NOT_SENT = 'Terminal input not sent';
+/** A press held this long without moving opens the selectable output view. */
+const LONG_PRESS_MS = 550;
+const LONG_PRESS_SLOP_PX = 10;
 export const TerminalConsole = forwardRef<
   TerminalConsoleHandle,
   {
     terminalId: string;
     onStatus: (status: TerminalStatus) => void;
     onError: (error: string) => void;
+    /** A one-shot Ctrl from the key bar applies to the next typed character. */
+    ctrlLatched?: boolean;
+    onCtrlConsumed?: () => void;
+    onLongPress?: () => void;
   }
->(function TerminalConsole({ terminalId, onStatus, onError }, ref) {
+>(function TerminalConsole(
+  { terminalId, onStatus, onError, ctrlLatched = false, onCtrlConsumed, onLongPress },
+  ref,
+) {
   const [browsing, setBrowsing] = useState(false);
   const scroll = useRef<(lines: number | null) => Promise<void>>(async () => {});
   const element = useRef<HTMLDivElement>(null),
     terminal = useRef<Terminal | null>(null),
     send = useRef<(data: string) => Promise<void>>(async () => {
-      throw Error('Terminal unavailable');
+      throw Error(TERMINAL_INPUT_NOT_SENT);
     });
-  const callbacks = useRef({ onStatus, onError });
-  callbacks.current = { onStatus, onError };
+  const callbacks = useRef({ onStatus, onError, ctrlLatched, onCtrlConsumed, onLongPress });
+  callbacks.current = { onStatus, onError, ctrlLatched, onCtrlConsumed, onLongPress };
   useImperativeHandle(
     ref,
     () => ({
       send: (data) => send.current(data),
       scroll: (lines) => scroll.current(lines),
       focus: () => terminal.current?.focus(),
+      applicationCursor: () => !!terminal.current?.modes?.applicationCursorKeysMode,
       reviewOutput: () => {
         const term = terminal.current;
         if (!term) return '';
@@ -80,7 +96,7 @@ export const TerminalConsole = forwardRef<
     send.current = (data: string) => {
       pendingScroll = 0;
       if (!connected || disposed || queued + data.length > 65536)
-        return Promise.reject(Error('Terminal unavailable'));
+        return Promise.reject(Error(TERMINAL_INPUT_NOT_SENT));
       queued += data.length;
       const operation = queue
         .then(async () => {
@@ -149,26 +165,41 @@ export const TerminalConsole = forwardRef<
         void flushScroll();
       }
     };
-    let touch: { id: number; y: number } | undefined;
+    let touch: { id: number; y: number; startX: number; startY: number } | undefined;
+    let pressTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelPress = () => {
+      clearTimeout(pressTimer);
+      pressTimer = undefined;
+    };
     const startTouch = (event: TouchEvent) => {
-      touch =
-        event.touches.length === 1
-          ? { id: event.touches[0].identifier, y: event.touches[0].clientY }
-          : undefined;
+      cancelPress();
+      const point = event.touches.length === 1 ? event.touches[0] : undefined;
+      touch = point
+        ? { id: point.identifier, y: point.clientY, startX: point.clientX, startY: point.clientY }
+        : undefined;
       remainder = 0;
+      if (touch && callbacks.current.onLongPress)
+        pressTimer = setTimeout(() => {
+          pressTimer = undefined;
+          touch = undefined;
+          if (!disposed) callbacks.current.onLongPress?.();
+        }, LONG_PRESS_MS);
     };
     const moveTouch = (event: TouchEvent) => {
       if (!touch || event.touches.length !== 1 || event.touches[0].identifier !== touch.id) {
+        cancelPress();
         touch = undefined;
         return;
       }
       event.preventDefault();
       event.stopImmediatePropagation();
-      const y = event.touches[0].clientY;
+      const { clientX: x, clientY: y } = event.touches[0];
+      if (Math.hypot(x - touch.startX, y - touch.startY) > LONG_PRESS_SLOP_PX) cancelPress();
       move(touch.y - y);
       touch.y = y;
     };
     const endTouch = () => {
+      cancelPress();
       touch = undefined;
     };
     const wheel = (event: WheelEvent) => {
@@ -191,8 +222,18 @@ export const TerminalConsole = forwardRef<
     surface.addEventListener('touchend', endTouch, true);
     surface.addEventListener('touchcancel', endTouch, true);
     surface.addEventListener('wheel', wheel, { capture: true, passive: false });
-    const input = term.onData((data) => {
-      void send.current(data).catch(() => {});
+    const input = term.onData((typed) => {
+      let data = typed;
+      if (callbacks.current.ctrlLatched) {
+        const control = ctrlSequence(typed);
+        if (control !== null) data = control;
+        callbacks.current.onCtrlConsumed?.();
+      }
+      void send.current(data).catch((cause) => {
+        // Dispatch failures already report through error(); a rejected send never left the page.
+        if (!disposed && cause instanceof Error && cause.message === TERMINAL_INPUT_NOT_SENT)
+          callbacks.current.onError('Terminal is not connected. That input was not sent.');
+      });
     });
     let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     const resize = () => {
@@ -289,6 +330,7 @@ export const TerminalConsole = forwardRef<
     return () => {
       disposed = true;
       connected = false;
+      cancelPress();
       controller.abort();
       input.dispose();
       surface.removeEventListener('touchstart', startTouch, true);

@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
-import { isReviewableTerminalCommand, type TerminalInfo } from '@mitzo/protocol';
+import {
+  ctrlSequence,
+  isReviewableTerminalCommand,
+  terminalKeySequence,
+  type TerminalInfo,
+  type TerminalKey,
+} from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
 import { CommandHistory } from '../lib/terminal-history';
 import { useHomePreferences } from '../hooks/useHomePreferences';
@@ -13,9 +19,30 @@ import {
 } from '../components/TerminalConsole';
 import { useMotionPresence } from '../hooks/useMotionPresence';
 import { MotionPresence } from '../components/MotionPresence';
-import { UiIcon } from '../components/UiIcon';
+import { UiIcon, type UiIconName } from '../components/UiIcon';
+import { TerminalOutputSheet } from '../components/TerminalOutputSheet';
 import type { WorkspaceSummary } from '../types/workspace';
 type Message = { role: 'user' | 'assistant'; content: string };
+type KeyBarEntry = { name: string; label?: string; icon?: UiIconName } & (
+  { key: TerminalKey } | { data: string }
+);
+/** Order matters on a narrow phone: the first keys stay visible without scrolling the bar. */
+const KEY_BAR: KeyBarEntry[] = [
+  { name: 'Escape', label: 'Esc', key: 'escape' },
+  { name: 'Tab', label: 'Tab', key: 'tab' },
+  { name: 'Up arrow', icon: 'up', key: 'up' },
+  { name: 'Down arrow', icon: 'down', key: 'down' },
+  { name: 'Left arrow', icon: 'left', key: 'left' },
+  { name: 'Right arrow', icon: 'right', key: 'right' },
+  { name: 'Enter', label: 'Enter', key: 'enter' },
+  { name: 'Control C', label: '^C', data: '\u0003' },
+  { name: 'Control D', label: '^D', data: '\u0004' },
+  { name: 'Control R', label: '^R', data: '\u0012' },
+  { name: 'Home', label: 'Home', key: 'home' },
+  { name: 'End', label: 'End', key: 'end' },
+  { name: 'Page up', label: 'PgUp', key: 'pageUp' },
+  { name: 'Page down', label: 'PgDn', key: 'pageDown' },
+];
 const histories = new Map<string, CommandHistory>();
 export function TerminalView() {
   const [params, setParams] = useSearchParams();
@@ -51,7 +78,11 @@ export function TerminalView() {
     [search, setSearch] = useState('');
   const [command, setCommand] = useState(''),
     [writing, setWriting] = useState(false),
-    [historyOpen, setHistoryOpen] = useState(false);
+    [historyOpen, setHistoryOpen] = useState(false),
+    [outputOpen, setOutputOpen] = useState(false),
+    [ctrl, setCtrl] = useState(false);
+  const ctrlRef = useRef(ctrl);
+  ctrlRef.current = ctrl;
   const [seed, setSeed] = useState<AccountSelection>(),
     [contextReady, setContextReady] = useState(false),
     [selection, setSelection] = useState<AccountSelection | null>(null),
@@ -234,6 +265,50 @@ export function TerminalView() {
       setWriting(false);
     }
   }
+  /** Raw key-bar bytes go straight to the PTY; they are never added to command history. */
+  function sendRaw(data: string) {
+    if (status !== 'connected' || !console.current) return;
+    setError('');
+    void console.current
+      .send(data)
+      .catch(() => setError('Input was not acknowledged. Check the terminal before retrying.'));
+  }
+  function pressKey(entry: KeyBarEntry) {
+    const withCtrl = ctrlRef.current;
+    setCtrl(false);
+    if ('data' in entry) return sendRaw(entry.data);
+    // A drafted command goes to the shell's line editor first, so Tab completes it
+    // and Enter runs it exactly as typed.
+    if (!withCtrl && command && (entry.key === 'tab' || entry.key === 'enter')) {
+      if (entry.key === 'enter') return void run();
+      if (!isReviewableTerminalCommand(command)) {
+        setError('Remove invisible control characters before running this command.');
+        return;
+      }
+      setDraft('');
+      return sendRaw(`${command}\t`);
+    }
+    sendRaw(
+      terminalKeySequence(entry.key, {
+        applicationCursor: console.current?.applicationCursor() ?? false,
+        ctrl: withCtrl,
+      }),
+    );
+  }
+  useEffect(() => {
+    const input = commandInput.current;
+    if (!input) return;
+    // With Ctrl armed, the next typed character becomes its control byte instead of draft text.
+    const intercept = (event: InputEvent) => {
+      if (!ctrlRef.current || event.inputType !== 'insertText' || !event.data) return;
+      const control = ctrlSequence(event.data);
+      event.preventDefault();
+      setCtrl(false);
+      if (control !== null) sendRaw(control);
+    };
+    input.addEventListener('beforeinput', intercept);
+    return () => input.removeEventListener('beforeinput', intercept);
+  });
   function recall(direction: 'previous' | 'next') {
     setDraft(direction === 'previous' ? history.previous(command) : history.next());
     commandInput.current?.focus();
@@ -335,6 +410,15 @@ export function TerminalView() {
           <h1>Terminal</h1>
           <small>{terminal?.label ?? (sessionId ? 'Chat environment' : 'Your Mac')}</small>
         </div>
+        <button
+          type="button"
+          aria-label="Copy or send output"
+          aria-haspopup="dialog"
+          disabled={!terminal || terminal.state !== 'running'}
+          onClick={() => setOutputOpen(true)}
+        >
+          <UiIcon name="copy" />
+        </button>
         <button
           type="button"
           className="terminal-adviser-toggle"
@@ -578,6 +662,9 @@ export function TerminalView() {
             terminalId={terminal.id}
             onStatus={setStatus}
             onError={setError}
+            ctrlLatched={ctrl}
+            onCtrlConsumed={() => setCtrl(false)}
+            onLongPress={() => setOutputOpen(true)}
           />
         ) : (
           <p className="workspace-muted">
@@ -648,40 +735,44 @@ export function TerminalView() {
             aria-label="Run command"
             disabled={!isReviewableTerminalCommand(command) || writing || status !== 'connected'}
           >
-            Run ↵
+            Run
           </button>
         </form>
-        <div className="terminal-keybar">
-          {[
-            ['Ctrl C', '\u0003'],
-            ['Esc', '\u001b'],
-            ['Tab', '\t'],
-          ].map(([label, data]) => (
+        <div
+          className="terminal-keybar"
+          role="toolbar"
+          aria-label="Terminal keys"
+          // Keep focus (and the phone keyboard) on the field being typed into.
+          onPointerDown={(event) => event.preventDefault()}
+          onMouseDown={(event) => event.preventDefault()}
+        >
+          <button
+            type="button"
+            aria-label="Control"
+            aria-pressed={ctrl}
+            disabled={status !== 'connected'}
+            onClick={() => setCtrl((value) => !value)}
+          >
+            Ctrl
+          </button>
+          {KEY_BAR.map((entry) => (
             <button
-              key={label}
+              key={entry.name}
               type="button"
+              aria-label={entry.name}
               disabled={status !== 'connected'}
-              onClick={() => {
-                void console.current?.send(data).catch(() => {});
-                console.current?.focus();
-              }}
+              onClick={() => pressKey(entry)}
             >
-              {label}
+              {entry.icon ? <UiIcon name={entry.icon} size={16} /> : entry.label}
             </button>
           ))}
-          <button type="button" aria-label="Previous command" onClick={() => recall('previous')}>
-            ↑
-          </button>
-          <button type="button" aria-label="Next command" onClick={() => recall('next')}>
-            ↓
-          </button>
           <button
             type="button"
             aria-label="Command history"
             aria-expanded={historyOpen}
             onClick={() => setHistoryOpen((value) => !value)}
           >
-            ↶
+            <UiIcon name="clock" size={16} />
           </button>
         </div>
         <div
@@ -710,6 +801,23 @@ export function TerminalView() {
           </p>
         )}
       </div>
+      {terminal && (
+        <TerminalOutputSheet
+          open={outputOpen}
+          terminalId={terminal.id}
+          source={terminal.label}
+          submittedCommands={history.entries}
+          visibleScreen={() => console.current?.reviewOutput() ?? ''}
+          adviserName={assistant.name}
+          onClose={() => setOutputOpen(false)}
+          onAskAdviser={(text) => {
+            setReview(text);
+            setControls(true);
+            setAdviserVisited(true);
+            setAdviserOpen(true);
+          }}
+        />
+      )}
     </main>
   );
 }

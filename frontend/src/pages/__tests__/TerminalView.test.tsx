@@ -1,25 +1,36 @@
 // @vitest-environment jsdom
 import { it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { render, screen, fireEvent, cleanup, waitFor, act, within } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { forwardRef, useImperativeHandle, useEffect } from 'react';
 const mocks = vi.hoisted(() => ({
   send: vi.fn(async () => {}),
   focus: vi.fn(),
   scroll: vi.fn(async () => {}),
   review: vi.fn(() => 'private terminal output'),
+  applicationCursor: vi.fn(() => true),
   names: { briefing: 'Minion', terminal: 'Minion' },
+  consoleProps: {} as { ctrlLatched?: boolean; onCtrlConsumed?: () => void },
 }));
 vi.mock('../../components/TerminalConsole', () => ({
   TerminalConsole: forwardRef(function Mock(
-    { onStatus }: { onStatus: (state: string) => void },
+    {
+      onStatus,
+      ...props
+    }: {
+      onStatus: (state: string) => void;
+      ctrlLatched?: boolean;
+      onCtrlConsumed?: () => void;
+    },
     ref,
   ) {
+    mocks.consoleProps = props;
     useImperativeHandle(ref, () => ({
       send: mocks.send,
       scroll: mocks.scroll,
       reviewOutput: mocks.review,
       focus: mocks.focus,
+      applicationCursor: mocks.applicationCursor,
     }));
     useEffect(() => onStatus('connected'), [onStatus]);
     return <div>Shell output</div>;
@@ -340,6 +351,168 @@ it('starts with compact controls while keeping adviser and destination reachable
   expect(
     screen.getByRole('button', { name: 'Choose terminal destination' }).closest('[hidden]'),
   ).toBeNull();
+});
+
+/** Keys enable once the console reports a connection. */
+async function connectedKeys() {
+  setup('/terminal');
+  await screen.findByText('Shell output');
+  const keys = screen.getByRole('toolbar', { name: 'Terminal keys' });
+  await waitFor(() =>
+    expect(within(keys).getByRole('button', { name: 'Control' })).toHaveProperty('disabled', false),
+  );
+  return keys;
+}
+
+it('sends key bar keys as raw terminal bytes in the program’s cursor mode, never as history', async () => {
+  const keys = await connectedKeys();
+  for (const name of ['Up arrow', 'Down arrow', 'Left arrow', 'Right arrow'])
+    fireEvent.click(within(keys).getByRole('button', { name }));
+  mocks.applicationCursor.mockReturnValueOnce(false);
+  fireEvent.click(within(keys).getByRole('button', { name: 'Up arrow' }));
+  for (const name of ['Escape', 'Control C', 'Control D', 'Control R', 'Page up', 'Home'])
+    fireEvent.click(within(keys).getByRole('button', { name }));
+  await waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(11));
+  expect((mocks.send.mock.calls as unknown as [string][]).map(([data]) => data)).toEqual([
+    '\x1bOA',
+    '\x1bOB',
+    '\x1bOD',
+    '\x1bOC',
+    '\x1b[A',
+    '\x1b',
+    '\x03',
+    '\x04',
+    '\x12',
+    '\x1b[5~',
+    '\x1bOH',
+  ]);
+  expect(screen.getByLabelText('Command')).toHaveProperty('value', '');
+  // Pressing a key keeps focus (and the phone keyboard) on the command field.
+  const pointer = new Event('pointerdown', { bubbles: true, cancelable: true });
+  within(keys).getByRole('button', { name: 'Tab' }).dispatchEvent(pointer);
+  expect(pointer.defaultPrevented).toBe(true);
+});
+
+it('hands a drafted command to the shell for Tab completion and runs it with Enter', async () => {
+  const keys = await connectedKeys();
+  fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'git sta' } });
+  fireEvent.click(within(keys).getByRole('button', { name: 'Tab' }));
+  await waitFor(() => expect(mocks.send).toHaveBeenLastCalledWith('git sta\t'));
+  expect(screen.getByLabelText('Command')).toHaveProperty('value', '');
+  fireEvent.click(within(keys).getByRole('button', { name: 'Enter' }));
+  await waitFor(() => expect(mocks.send).toHaveBeenLastCalledWith('\r'));
+  fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'ls' } });
+  fireEvent.click(within(keys).getByRole('button', { name: 'Enter' }));
+  await waitFor(() => expect(mocks.send).toHaveBeenLastCalledWith('ls\r'));
+});
+
+it('latches Ctrl for exactly one key, typed character or terminal input', async () => {
+  const keys = await connectedKeys();
+  const ctrl = within(keys).getByRole('button', { name: 'Control' });
+  fireEvent.click(ctrl);
+  expect(ctrl.getAttribute('aria-pressed')).toBe('true');
+  expect(mocks.consoleProps.ctrlLatched).toBe(true);
+  fireEvent.click(within(keys).getByRole('button', { name: 'Left arrow' }));
+  await waitFor(() => expect(mocks.send).toHaveBeenLastCalledWith('\x1b[1;5D'));
+  expect(ctrl.getAttribute('aria-pressed')).toBe('false');
+  fireEvent.click(ctrl);
+  const typed = new InputEvent('beforeinput', {
+    data: 'l',
+    inputType: 'insertText',
+    cancelable: true,
+  });
+  screen.getByLabelText('Command').dispatchEvent(typed);
+  expect(typed.defaultPrevented).toBe(true);
+  await waitFor(() => expect(mocks.send).toHaveBeenLastCalledWith('\x0c'));
+  expect(ctrl.getAttribute('aria-pressed')).toBe('false');
+  fireEvent.click(ctrl);
+  act(() => mocks.consoleProps.onCtrlConsumed?.());
+  expect(ctrl.getAttribute('aria-pressed')).toBe('false');
+});
+
+it('copies captured output, falls back to the visible screen and hands output to a chat draft', async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.setAttribute('open', '');
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.removeAttribute('open');
+  };
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+  let captureFails = false;
+  vi.mocked(apiFetch).mockImplementation(async (url) => {
+    const path = String(url);
+    if (path.endsWith('/text'))
+      return captureFails
+        ? new Response('{}', { status: 409 })
+        : new Response(
+            JSON.stringify({
+              text: '❯ ls\nold\n❯ npm test\nok 4 tests\n❯',
+              truncated: false,
+            }),
+          );
+    if (path.startsWith('/api/sessions'))
+      return new Response(
+        JSON.stringify({ sessions: [{ id: 'chat-b', summary: 'Deploy follow-up' }] }),
+      );
+    return new Response(
+      JSON.stringify(
+        path.includes('/context')
+          ? {}
+          : { id: 'owned', label: 'Your Mac', kind: 'host', cwd: '/home', state: 'running' },
+      ),
+    );
+  });
+  localStorage.setItem('mitzo-draft-chat-b', 'Earlier note');
+  let location = '';
+  function Location() {
+    const value = useLocation();
+    location = `${value.pathname}${value.search}`;
+    return null;
+  }
+  render(
+    <MemoryRouter initialEntries={['/terminal']}>
+      <TerminalView />
+      <Location />
+    </MemoryRouter>,
+  );
+  await screen.findByText('Shell output');
+  fireEvent.click(screen.getByRole('button', { name: 'Copy or send output' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Terminal output' });
+  await within(dialog).findByText('ok 4 tests');
+  expect(
+    within(dialog).getByRole('button', { name: 'Last output' }).getAttribute('aria-pressed'),
+  ).toBe('true');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Copy' }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith('ok 4 tests'));
+  expect(within(dialog).getByRole('status').textContent).toBe('Copied 1 line.');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Since last command' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Copy' }));
+  await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('❯ npm test\nok 4 tests'));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Send to chat' }));
+  fireEvent.click(await within(dialog).findByRole('button', { name: 'Deploy follow-up' }));
+  await waitFor(() => expect(location.startsWith('/chat/chat-b?prompt=')).toBe(true));
+  const prompt = new URLSearchParams(location.split('?')[1]).get('prompt');
+  expect(prompt).toBe(
+    'Earlier note\n\nTerminal output (since last command) from Your Mac:\n\n```text\n❯ npm test\nok 4 tests\n```',
+  );
+  expect(mocks.send).not.toHaveBeenCalled();
+  cleanup();
+  captureFails = true;
+  render(
+    <MemoryRouter initialEntries={['/terminal']}>
+      <TerminalView />
+    </MemoryRouter>,
+  );
+  await screen.findByText('Shell output');
+  fireEvent.click(screen.getByRole('button', { name: 'Copy or send output' }));
+  const fallback = await screen.findByRole('dialog', { name: 'Terminal output' });
+  expect((await within(fallback).findByRole('alert')).textContent).toContain(
+    'only the visible screen',
+  );
+  expect(within(fallback).getByLabelText('Terminal output text').textContent).toBe(
+    'private terminal output',
+  );
 });
 
 it('always offers return to live output after a terminal attachment without writing input', async () => {
