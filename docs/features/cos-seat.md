@@ -437,26 +437,31 @@ seat that owns the PR's chat:
   same PR (often the term) never displaces a worker owner; a worker takes a
   row over from the term, and any member takes a row over from a former term
   (after a rotation the new term inherits it, hand-set fields kept).
-- **Fields** (`MergeQueueEntryData`): `head`, `ci` (as the gate reads it: every
-  current job passed, skipped or neutral is green; failed or cancelled is red),
-  `centaurOnHead` (the Centaur report on this head: `merge`, `fix`,
+- **Fields** (`MergeQueueEntryData`): `head`, `ci` (PR Watch's CI: passed,
+  with skipped and neutral counted as passing, is green; failed or a cancelled
+  job is red), `centaurOnHead` (the Centaur report on this head: `merge`, `fix`,
   `human_decision` or `none`), `threads`, `mergeable` (`yes`/`no`/`unknown`),
-  `gateReady`, `readySince`, `ownerChatId`, `openedAt`, `title`, and `gate`
-  (`ready`, `blocked`, `waiting`). Fields a term set by hand (`order`,
-  `deploy`, `note`, `postDeployChecks`, `deployReadySha`) are kept.
-- **gateReady** is true only when the PR is open, CI is green, Centaur says
-  `merge` on this head, no blocking review is open, GitHub reports it
-  mergeable, and no review thread was opened on this head. Merges still go only
+  `gateReady`, `gateLabel`, `readySince`, `ownerChatId`, `openedAt`, `title`,
+  and `gate` (`ready`, `blocked`, `waiting`). Fields a term set by hand
+  (`order`, `deploy`, `note`, `postDeployChecks`, `deployReadySha`) are kept.
+- **gateReady** is PR Watch's single gate definition,
+  `describePrMonitor(...).gateReady`, judged as of the observation: green CI,
+  Centaur `merge` with "LGTM — no issues found" (`centaurIssues === 0`; a merge
+  verdict with follow-ups is not ready), the "Centaur final LGTM" status from
+  the dedicated status App (`unverified` without `CENTAUR_STATUS_APP_LOGIN`,
+  never ready), mergeable, and current evidence. `gateLabel` carries its label:
+  what is still missing, or the ready caveat. `gate` is `blocked` when the head
+  must change (red CI, `fix`/`human_decision`, follow-ups, a blocking review,
+  a failed final LGTM, a conflict), else `waiting`. Merges still go only
   through the exact-head gate (`python3 -m mgmt_lib.pr_merge_gate`), which
   re-reads everything.
 - **Threads, honestly:** GitHub's REST API has no thread resolution, and the
   shared quota owner does not admit GraphQL. `threads` counts top-level review
-  threads opened on the current head by anyone (inline comments of a Centaur
-  review excluded, as they repeat its report). A thread resolved without a new
-  push still counts, so the row errs towards "not ready"; threads left on an
-  older head are not counted, and the gate catches them.
+  threads opened on the current head by anyone, Centaur's included. It is shown
+  but cannot decide readiness either way; a ready label ends "review-thread
+  resolution not verified", and the merge gate checks resolution.
 - **Only PR Watch sets the ready signal:** `threads`, `mergeable`, `gateReady`,
-  `readySince`, `ownerChatId` and `openedAt` are PR Watch's. Any other writer
+  `gateLabel`, `readySince`, `ownerChatId` and `openedAt` are PR Watch's. Any other writer
   (a term annotating order or a note on a copy of the row) keeps the row's
   current values for them, or none on a hand-written row. Only `gateReady`
   earns the "gate ready" badge. A row is the feed's when it carries

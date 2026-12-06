@@ -44,10 +44,23 @@ function observation(
   lifecycle: PrMonitorObservation['subscription']['lifecycle'] = 'watching',
 ): PrMonitorObservation {
   return {
+    compactedEvents: 0,
+    baselinePending: false,
+    failureCount: 0,
+    events: [],
+    outbox: null,
+    refreshState: 'current',
+    diagnostic: null,
+    counters: { observations: 1, distinctEvents: 0, modelTurns: 0 },
     subscription: {
       id: `sub-${chatId}-${pr}`,
       conversationId: chatId,
       github: { owner: 'dimakis', name: 'mitzo', pr },
+      head: { sha: HEAD, baseSha: 'd'.repeat(40), generation: 1 },
+      // A standing (auto) Watch, as every published observation has.
+      watch: { id: '9c6bb0d4-081f-4f55-86f8-60c703452054', revision: 1, expiresAt: null },
+      autoFix: null,
+      merge: null,
       lifecycle,
       lastSuccessfulRefreshAt: clock,
     },
@@ -59,9 +72,10 @@ function observation(
       complete: true,
       observedAt: clock,
       ci: 'passed',
-      ciGate: 'green',
       review: 'none',
       verdict: 'merge',
+      centaurIssues: 0,
+      gate: 'success',
       mergeable: true,
       threads: 0,
       openedAt: 900_000,
@@ -142,7 +156,7 @@ afterEach(() => {
 });
 
 describe('mergeQueueLive', () => {
-  it('is gate-ready only when CI, Centaur, review, mergeability and threads all pass', () => {
+  it("takes readiness from PR Watch's single gate definition", () => {
     expect(mergeQueueLive(observation('w', 1), 'w')).toEqual({
       pr: { repo: 'dimakis/mitzo', number: 1 },
       title: 'PR 1',
@@ -153,24 +167,46 @@ describe('mergeQueueLive', () => {
       threads: 0,
       mergeable: 'yes',
       gateReady: true,
+      gateLabel: 'Gate-ready for this head · review-thread resolution not verified',
       ownerChatId: 'w',
       openedAt: 900_000,
     });
-    const cases: Array<[Partial<PrMonitorSnapshot>, string]> = [
-      [{ threads: 2 }, 'blocked'],
-      [{ verdict: 'fix', review: 'actionable' }, 'blocked'],
-      [{ verdict: 'human_decision' }, 'blocked'],
-      [{ mergeable: false }, 'blocked'],
-      [{ ciGate: 'red', ci: 'failed' }, 'blocked'],
-      [{ ciGate: 'pending', ci: 'pending' }, 'waiting'],
-      [{ verdict: null }, 'waiting'],
-      [{ mergeable: null }, 'waiting'],
-      // Missing thread evidence (older server) is never called ready.
-      [{ threads: undefined }, 'waiting'],
+    // Threads are shown but cannot decide readiness (REST has no resolution).
+    expect(mergeQueueLive(observation('w', 1, { threads: 2 }), 'w')).toMatchObject({
+      gateReady: true,
+      threads: 2,
+      gateLabel: expect.stringContaining('(2 opened on this head)'),
+    });
+    const cases: Array<[Partial<PrMonitorSnapshot>, string, string]> = [
+      // Dimitri's rule: a merge verdict with follow-ups is not ready.
+      [{ centaurIssues: 2 }, 'blocked', '2 Centaur follow-ups fixed'],
+      [{ verdict: 'fix', review: 'actionable' }, 'blocked', 'Centaur merge verdict'],
+      [{ verdict: 'human_decision' }, 'blocked', 'Centaur merge verdict'],
+      [{ mergeable: false }, 'blocked', 'mergeable'],
+      [{ ci: 'failed' }, 'blocked', 'green CI'],
+      // A cancelled job fails the gate; only skipped jobs prove nothing.
+      [
+        { ci: 'partial', checks: { total: 2, passed: 1, failed: 0, pending: 0 } },
+        'blocked',
+        'green CI',
+      ],
+      [
+        { ci: 'partial', checks: { total: 1, passed: 1, failed: 0, pending: 0 } },
+        'waiting',
+        'green CI',
+      ],
+      [{ gate: 'failure' }, 'blocked', 'Centaur final LGTM'],
+      [{ ci: 'pending' }, 'waiting', 'green CI'],
+      [{ verdict: null }, 'waiting', 'Centaur merge verdict'],
+      [{ mergeable: null }, 'waiting', 'mergeable'],
+      [{ gate: 'pending' }, 'waiting', 'Centaur final LGTM'],
+      // No status App login on the server: never ready.
+      [{ gate: 'unverified' }, 'waiting', 'a verified Centaur final LGTM'],
     ];
-    for (const [snapshot, gate] of cases) {
+    for (const [snapshot, gate, missing] of cases) {
       const live = mergeQueueLive(observation('w', 1, snapshot), 'w')!;
       expect([snapshot, live.gate, live.gateReady]).toEqual([snapshot, gate, false]);
+      expect(live.gateLabel).toContain(missing);
     }
     expect(mergeQueueLive(observation('w', 1, { state: 'merged' }), 'w')!.gate).toBe('merged');
   });
@@ -186,7 +222,7 @@ describe('PR Watch feed', () => {
       changed: (id) => changed.push(id),
       now: () => 5,
     });
-    feed.observed(observation('worker-1', 1505, { ciGate: 'pending', ci: 'pending' }));
+    feed.observed(observation('worker-1', 1505, { ci: 'pending' }));
     let view = queue('mitzo');
     expect(view.revision).toBe(1);
     expect(view.entries).toMatchObject([
@@ -243,7 +279,7 @@ describe('PR Watch feed', () => {
     // Rotation commits the new term; PR Watch has not moved yet.
     term('mitzo', 'term-2', 1);
     expect(store.feedSeat('term-1')).toBe('mitzo');
-    feed.observed(observation('term-1', 1528, { ciGate: 'pending', ci: 'pending' }));
+    feed.observed(observation('term-1', 1528, { ci: 'pending' }));
     feed.sync([]);
     expect(queue('mitzo').entries).toHaveLength(1);
     expect(queue('mitzo').entries[0]!.data).toMatchObject({
@@ -275,7 +311,7 @@ describe('PR Watch feed', () => {
     now = 20;
     feed.observed(observation('w', 1, { title: 'PR 1 renamed' }));
     expect(queue('mitzo').entries[0]!.data.readySince).toBe(10);
-    feed.observed(observation('w', 1, { threads: 1 }));
+    feed.observed(observation('w', 1, { centaurIssues: 1 }));
     expect(queue('mitzo').entries[0]!.data.readySince).toBeUndefined();
   });
 
@@ -360,10 +396,10 @@ describe('PR Watch feed', () => {
     const feed = createSeatPrFeed({ seats: store });
     feed.observed(observation('t', 1));
     expect(queue('mitzo').entries[0]!.data.ownerChatId).toBe('t');
-    feed.observed(observation('w', 1, { ciGate: 'pending' }));
+    feed.observed(observation('w', 1, { ci: 'pending' }));
     expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', ci: 'pending' });
     const revision = queue('mitzo').revision;
-    feed.observed(observation('t', 1, { ciGate: 'red' }));
+    feed.observed(observation('t', 1, { ci: 'failed' }));
     expect(queue('mitzo').revision).toBe(revision);
     // Merged is final whoever observed it (the owner's Watch may be stopped).
     feed.observed(observation('t', 1, { state: 'merged' }));
@@ -394,7 +430,7 @@ describe('PR Watch feed', () => {
     store.archiveSeat('work-cos');
     // Archived: read-only history. Nothing is fed and a sync never writes to it.
     feed.observed(observation('w', 2));
-    feed.sync([observation('w', 1, { ciGate: 'red' })]);
+    feed.sync([observation('w', 1, { ci: 'failed' })]);
     expect(queue('work-cos').revision).toBe(before);
     expect(queue('mitzo').revision).toBe(0);
     // The worker may join an active seat, which then receives its PRs.
@@ -462,7 +498,7 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').entries[0]!.data).not.toHaveProperty('gateReady');
     expect(queue('mitzo').entries[0]!.data).not.toHaveProperty('ownerChatId');
     const feed = createSeatPrFeed({ seats: store, now: () => 42 });
-    feed.observed(observation('w', 1, { threads: 1 }));
+    feed.observed(observation('w', 1, { threads: 1, centaurIssues: 1 }));
     annotate('mitzo', 't', 'dimakis/mitzo#1', { gateReady: true, threads: 0, note: 'ship it' });
     expect(queue('mitzo').entries[0]!.data).toMatchObject({
       gateReady: false,
@@ -602,7 +638,7 @@ describe('Workers runtime and Needs you', () => {
     feed.observed(observation('gone', 2));
     feed.observed(observation('busy', 3));
     feed.observed(observation('idle', 4));
-    feed.observed(observation('idle', 5, { threads: 1 }));
+    feed.observed(observation('idle', 5, { centaurIssues: 1 }));
     let watchCurrent = true;
     const items = (now: number) =>
       mergeReadyItems({

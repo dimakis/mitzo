@@ -580,14 +580,6 @@ export class PrMonitorObserver {
           references: [],
           truncated: false,
         });
-      // The merge gate accepts passed, skipped and neutral jobs; a cancelled job fails it.
-      const ciGate: PrMonitorSnapshot['ciGate'] = !jobs.length
-        ? 'none'
-        : jobs.some((j) => j.status === 'failed' || j.status === 'cancelled')
-          ? 'red'
-          : jobs.some((j) => j.status === 'pending')
-            ? 'pending'
-            : 'green';
       const openedAt = closing.createdAt ?? opening.createdAt;
       stage = 'publish';
       const published = this.options.store.publish({
@@ -614,7 +606,6 @@ export class PrMonitorObserver {
           ...(gate !== undefined ? { gate } : {}),
           ...(threads !== undefined ? { threads } : {}),
           ...(centaurIssues !== undefined ? { centaurIssues } : {}),
-          ciGate,
           ...(openedAt !== undefined ? { openedAt } : {}),
         },
         findings,
