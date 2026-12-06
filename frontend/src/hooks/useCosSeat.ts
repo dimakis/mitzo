@@ -16,6 +16,7 @@ import {
   COS_SEATS_PATH,
   COS_UNAVAILABLE_COPY,
   cosSeatReadFrom,
+  formatClock,
   isSeatSummary,
   seatErrorMessage,
   withSeatDefaults,
@@ -177,14 +178,72 @@ export function useSessionTimerList(): LiveRead<SessionTimer[]> {
   return useLiveRead(load, { intervalMs: 60_000 });
 }
 
-/** The soonest active timer for a chat, or null. */
-export function nextCheckIn(timers: readonly SessionTimer[] | null, chatId: string | undefined) {
-  if (!timers || !chatId) return null;
-  return (
-    timers
-      .filter((timer) => timer.sessionId === chatId && timer.status === 'active' && timer.nextRunAt)
-      .sort((a, b) => a.nextRunAt! - b.nextRunAt!)[0] ?? null
-  );
+/**
+ * What a seat chip and Seat info say about a term chat's check-in. Seat
+ * check-ins (`seatCheckIn`, after automatic rotation) and earlier hand-made
+ * timers on the chat both count; a seat check-in wins a tie. A blocked or
+ * paused timer is reported as such, never as "no check-in", so an expired
+ * timer authorization is visible where the operator looks.
+ */
+export type SeatCheckIn =
+  | { state: 'scheduled'; timer: SessionTimer; nextRunAt: number }
+  | { state: 'blocked'; timer: SessionTimer }
+  | { state: 'paused'; timer: SessionTimer }
+  | { state: 'none' }
+  /** The timer list hasn't been read (still loading, or the read failed). */
+  | { state: 'unknown'; failed: boolean };
+
+export function seatCheckIn(
+  read: Pick<LiveRead<SessionTimer[]>, 'value' | 'error'>,
+  chatId: string | undefined,
+): SeatCheckIn {
+  if (!read.value) return { state: 'unknown', failed: !!read.error };
+  if (!chatId) return { state: 'none' };
+  const own = read.value.filter((timer) => timer.sessionId === chatId);
+  const seatFirst = (a: SessionTimer, b: SessionTimer) =>
+    Number(!!b.seatCheckIn) - Number(!!a.seatCheckIn);
+  const scheduled = own
+    .filter((timer) => timer.status === 'active' && timer.nextRunAt !== null)
+    .sort((a, b) => seatFirst(a, b) || a.nextRunAt! - b.nextRunAt!)[0];
+  if (scheduled) return { state: 'scheduled', timer: scheduled, nextRunAt: scheduled.nextRunAt! };
+  const blocked = own.filter((timer) => timer.status === 'blocked').sort(seatFirst)[0];
+  if (blocked) return { state: 'blocked', timer: blocked };
+  const paused = own.filter((timer) => timer.status === 'paused').sort(seatFirst)[0];
+  if (paused) return { state: 'paused', timer: paused };
+  return { state: 'none' };
+}
+
+/** Short chip copy for a check-in state. */
+export function seatCheckInLabel(checkIn: SeatCheckIn, now = Date.now()): string {
+  switch (checkIn.state) {
+    case 'scheduled':
+      return `Check-in ${formatClock(checkIn.nextRunAt, now)}`;
+    case 'blocked':
+      return 'Check-in blocked';
+    case 'paused':
+      return 'Check-in paused';
+    case 'none':
+      return 'No check-in';
+    case 'unknown':
+      return checkIn.failed ? 'Check-in unknown' : 'Check-in…';
+  }
+}
+
+/** Seat info sentence for a check-in state. */
+export function seatCheckInDetail(checkIn: SeatCheckIn, now = Date.now()): string {
+  const kind = (timer: SessionTimer) => (timer.seatCheckIn ? 'seat check-in' : 'term chat timer');
+  switch (checkIn.state) {
+    case 'scheduled':
+      return `Next ${formatClock(checkIn.nextRunAt, now)} · every ${checkIn.timer.intervalMinutes} min (${kind(checkIn.timer)})`;
+    case 'blocked':
+      return `Blocked: the every-${checkIn.timer.intervalMinutes}-min ${kind(checkIn.timer)} isn’t running.${checkIn.timer.lastError ? ` ${checkIn.timer.lastError}` : ''} Resume it from Needs you.`;
+    case 'paused':
+      return `Paused: the every-${checkIn.timer.intervalMinutes}-min ${kind(checkIn.timer)} isn’t running until it’s resumed.`;
+    case 'none':
+      return 'No check-in timer on the term chat.';
+    case 'unknown':
+      return checkIn.failed ? 'Timers couldn’t be read.' : 'Reading timers…';
+  }
 }
 
 /**

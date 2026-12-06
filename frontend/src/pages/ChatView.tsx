@@ -1882,7 +1882,7 @@ function ChatViewContent() {
           conversationId={activeSessionId ?? undefined}
           hideItemLink={!!telosRoute.data}
         />
-        {!isSymposium && <SeatChatChrome chatId={activeSessionId} />}
+        {!isSymposium && <SeatChatChrome chatId={activeSessionId} keyboardOpen={keyboardOpen} />}
         <AgentLibraryChatLink sources={builderSources} />
         {builderLinkError && <p role="alert">{builderLinkError}</p>}
         {isSymposium && (
