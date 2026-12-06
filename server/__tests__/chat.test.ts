@@ -27,6 +27,12 @@ vi.mock('../repo-config.js', async (importOriginal) => {
 });
 
 describe('chat module exports', () => {
+  // The first import transforms the whole chat module graph; keep that one-off
+  // cost out of the first test's duration budget.
+  beforeAll(async () => {
+    await import('../chat.js');
+  }, 30_000);
+
   it('exports expected functions', async () => {
     const chat = await import('../chat.js');
     expect(typeof chat.startChat).toBe('function');
