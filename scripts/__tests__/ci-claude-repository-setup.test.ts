@@ -19,6 +19,8 @@ const names = [
   'allows native development in the owned repository and denies writes in sibling checkouts and authority',
   'allows native development in a linked workspace clone and keeps shared Git storage denied',
   "allows native development in its own scratch and denies other sessions' launch and scratch directories",
+  "allows native development without reading another process's arguments, environment or process list",
+  'allows native development with the real Claude CLI and Bash under process-information isolation',
 ];
 const fixture = () => ({
   success: true,
@@ -40,7 +42,7 @@ function validate(report: ReturnType<typeof fixture>) {
     rmSync(directory, { recursive: true, force: true });
   }
 }
-it('qualifies only all six real Git development and confinement cases', () => {
+it('qualifies only all eight real Git development and confinement cases', () => {
   expect(step.env).toEqual({ MITZO_TEST_OS_SANDBOX: '1', MITZO_SANDBOX_INTEGRATION: '1' });
   expect(validate(fixture())).toBe(0);
 });
