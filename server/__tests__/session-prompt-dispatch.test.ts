@@ -21,6 +21,7 @@ const f = vi.hoisted(() => ({
   sdkOutcome: undefined as 'completed' | 'failed' | 'interrupted' | 'uncertain' | undefined,
   native: { captureInterruptTarget: vi.fn(), interruptIfCurrent: vi.fn() },
   current: vi.fn(),
+  warn: vi.fn(),
   release: vi.fn(),
   live: undefined as unknown,
   workspace: {
@@ -35,6 +36,12 @@ const f = vi.hoisted(() => ({
     hostReservation?: { taskRoot: string };
     sandbox?: boolean;
   },
+}));
+vi.mock('../logger.js', () => ({
+  createLogger: () =>
+    new Proxy({} as Record<string, unknown>, {
+      get: (_target, key) => (key === 'warn' ? f.warn : () => {}),
+    }),
 }));
 vi.mock('../ordinary-sdk-turn-evidence.js', () => ({
   observedOrdinarySdkOutcome: () => f.sdkOutcome,
@@ -775,8 +782,20 @@ it('reconciles accepted delivery from retained evidence after its recipient chan
     store.close();
   }
 });
-it('makes a due timer or peer prompt wait behind the operator prompt queued in a Claude chat', async () => {
+function claudeOwner(draining: boolean | undefined) {
+  f.live = {
+    clientId: 'recipient-driver',
+    session: {
+      ordinaryRuntimeOwner: {
+        authSessionId: 'login',
+        sdkTurns: draining === undefined ? {} : { drainingQueue: () => draining },
+      },
+    },
+  };
+}
+it('makes a due timer or peer prompt wait behind the operator prompt a live Claude owner is draining', async () => {
   const x = fixture('claude-sdk');
+  claudeOwner(true);
   const pending = vi.fn(() => ['operator-browser-id']);
   Object.assign(x.events, { getPendingOrdinaryLocalVertexCommandIds: pending });
   await expect(x.port.inspect('worker', x.delivery.auth)).resolves.toEqual({
@@ -795,8 +814,26 @@ it('makes a due timer or peer prompt wait behind the operator prompt queued in a
   await expect(x.port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
   expect(f.dispatch).not.toHaveBeenCalled();
 });
+it.each([
+  ['paused after Stop or a failed turn', () => claudeOwner(false)],
+  ['without a draining probe', () => claudeOwner(undefined)],
+  ['without a live owner after a restart', () => (f.live = undefined)],
+])(
+  'does not hold a due prompt behind operator commands a Claude owner %s will not run',
+  async (_case, arrange) => {
+    // Admitting the waiting prompt revives that queue in FIFO order instead,
+    // so the operator's commands still run first and nothing waits forever.
+    const x = fixture('claude-sdk');
+    arrange();
+    Object.assign(x.events, {
+      getPendingOrdinaryLocalVertexCommandIds: () => ['operator-browser-id'],
+    });
+    await expect(x.port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+  },
+);
 it('reports a running turn before a queued operator prompt', async () => {
   const x = fixture('claude-sdk');
+  claudeOwner(true);
   const meta = x.events.getSession('worker')!;
   vi.spyOn(x.events, 'getSession').mockReturnValue({ ...meta, executionPhase: 'RUNNING' });
   Object.assign(x.events, { getPendingOrdinaryLocalVertexCommandIds: () => ['operator'] });
@@ -805,32 +842,68 @@ it('reports a running turn before a queued operator prompt', async () => {
     reason: 'recipient_executing',
   });
 });
-it('makes a due timer wait behind an operator prompt queued in a Codex chat', async () => {
+it('makes a due timer wait behind an operator prompt a live Codex runtime will run', async () => {
   const x = fixture('codex');
+  f.live = { clientId: 'recipient-driver', session: {} };
   const queued = [{ id: 'operator-browser-id', preview: 'Orchestrate' }];
+  const summary = { queued: 1, interrupted: 0, failed: 0 };
   const queueOverview = vi.fn(() => ({ queued, cancelledIds: [], hasMore: false }));
+  const queueSummary = vi.fn(() => summary);
   const port = createSessionPromptPort({
     eventStore: x.events,
     sessionRegistry: x.registry,
     connRegistry: x.connections,
-    ordinaryCommands: () => ({
-      settledCommandOutcome: vi.fn(),
-      targetedInterruptReceipt: vi.fn(),
-      queueOverview,
-    }),
+    ordinaryCommands: () =>
+      ({
+        settledCommandOutcome: vi.fn(),
+        targetedInterruptReceipt: vi.fn(),
+        queueOverview,
+        queueSummary,
+      }) as never,
   });
   await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({
     busy: true,
     reason: 'recipient_user_queued',
   });
   expect(queueOverview).toHaveBeenCalledWith('worker', { accountId: 'recipient-account' });
+  // A failed command holds the Codex queue until acknowledged: do not wait on it.
+  summary.failed = 1;
+  await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+  summary.failed = 0;
   queued.splice(0, 1, { id: 'session-prompt:timer', preview: 'Check PR' });
   await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
-  // An unreadable queue is reported and does not fail the waiting prompt.
-  queueOverview.mockImplementation(() => {
+  // No live runtime: the queue does not drain on its own.
+  queued.splice(0, 1, { id: 'operator-browser-id', preview: 'Orchestrate' });
+  f.live = undefined;
+  await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+});
+it('reports an unreadable Codex queue once per cause without failing the waiting prompt', async () => {
+  const x = fixture('codex');
+  f.live = { clientId: 'recipient-driver', session: {} };
+  f.warn.mockClear();
+  const queueSummary = vi.fn(() => {
     throw Error('binding changed');
   });
-  await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+  const port = createSessionPromptPort({
+    eventStore: x.events,
+    sessionRegistry: x.registry,
+    connRegistry: x.connections,
+    ordinaryCommands: () =>
+      ({
+        settledCommandOutcome: vi.fn(),
+        targetedInterruptReceipt: vi.fn(),
+        queueOverview: vi.fn(),
+        queueSummary,
+      }) as never,
+  });
+  for (let tick = 0; tick < 3; tick++)
+    await expect(port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+  expect(queueSummary).toHaveBeenCalledTimes(3);
+  expect(
+    f.warn.mock.calls.filter((args) =>
+      JSON.stringify(args).includes('session_prompt_operator_queue_unreadable'),
+    ),
+  ).toHaveLength(1);
 });
 it('classifies only operator-sent commands as operator prompts', () => {
   expect(isOperatorCommandId('9b2c4f1e-browser-id')).toBe(true);

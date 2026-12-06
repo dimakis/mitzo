@@ -72,6 +72,9 @@ export interface ManagedSession {
       /** Close the native process of a turn still STOPPING and settle it stopped. */
       escalateStop?(): { commandId: string; inputAcknowledged: boolean } | undefined;
       resumeQueue(): Promise<void>;
+      /** True only while this live owner will run its queued commands without
+       * an explicit Continue (not paused after Stop/failure, not retired). */
+      drainingQueue?(): boolean;
       captureInterruptTarget(): OrdinarySdkInterruptTarget | undefined;
       interruptIfCurrent(
         requestId: string,

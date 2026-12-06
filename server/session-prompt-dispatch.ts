@@ -86,7 +86,7 @@ export function createSessionPromptPort(
     connRegistry: Pick<V2HandlerContext['connRegistry'], 'broadcast'>;
     ordinaryCommands?: () => Pick<
       CodexConversationStore,
-      'settledCommandOutcome' | 'targetedInterruptReceipt' | 'queueOverview'
+      'settledCommandOutcome' | 'targetedInterruptReceipt' | 'queueOverview' | 'queueSummary'
     >;
   },
 ): OrdinarySessionPromptPort {
@@ -120,35 +120,59 @@ export function createSessionPromptPort(
   };
   const authorized = (auth: AuthSession) =>
     hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth);
-  /** Durably admitted, not yet started commands the operator sent to this
-   * conversation's own queue (timer, peer and group prompts excluded). */
-  function operatorQueuedCommandIds(
+  /** Last unreadable-queue cause logged per conversation, so a persistent
+   * failure is reported once per change rather than on every scheduler tick. */
+  const unreadableQueues = new Map<string, string>();
+  /** Whether a timer/peer prompt should wait for operator commands already in
+   * this conversation's own queue. Only a live owner that will run them on its
+   * own counts: a paused (after Stop/failure) or absent owner (after restart)
+   * would never drain, and admitting the waiting prompt revives that queue in
+   * FIFO order, operator commands first. */
+  function operatorQueueDraining(
     sessionId: string,
     binding: ReturnType<V2HandlerContext['eventStore']['getSessionRuntimeBinding']>,
-  ): string[] {
-    if (binding?.harness.implementation === 'claude-sdk')
-      return (ctx.eventStore.getPendingOrdinaryLocalVertexCommandIds?.(sessionId) ?? []).filter(
-        isOperatorCommandId,
+  ): boolean {
+    const live = ctx.sessionRegistry.findBySessionId(sessionId)?.session;
+    if (binding?.harness.implementation === 'claude-sdk') {
+      const draining = live?.ordinaryRuntimeOwner?.sdkTurns?.drainingQueue?.();
+      return (
+        !!draining &&
+        (ctx.eventStore.getPendingOrdinaryLocalVertexCommandIds?.(sessionId) ?? []).some(
+          isOperatorCommandId,
+        )
       );
+    }
     const accountBinding = ctx.eventStore.getSession(sessionId)?.accountBinding;
-    if (binding?.harness.implementation !== 'codex' || !accountBinding || !ctx.ordinaryCommands)
-      return [];
+    if (
+      binding?.harness.implementation !== 'codex' ||
+      !live ||
+      !accountBinding ||
+      !ctx.ordinaryCommands
+    )
+      return false;
     try {
-      return ctx
-        .ordinaryCommands()
+      const commands = ctx.ordinaryCommands();
+      const summary = commands.queueSummary(sessionId, accountBinding);
+      unreadableQueues.delete(sessionId);
+      // An unacknowledged failed/interrupted command holds the Codex queue.
+      if (summary.queued === 0 || summary.failed > 0 || summary.interrupted > 0) return false;
+      return commands
         .queueOverview(sessionId, accountBinding)
-        .queued.map(({ id }) => id)
-        .filter(isOperatorCommandId);
+        .queued.some(({ id }) => isOperatorCommandId(id));
     } catch (error) {
       // Ordering is advisory here: admission itself re-checks custody. Report
       // the unreadable queue instead of failing the waiting prompt.
-      log.warn('Operator queue unreadable while ordering a session prompt', {
-        stage: 'eligibility',
-        code: 'session_prompt_operator_queue_unreadable',
-        sessionId,
-        cause: error instanceof Error ? error.name : typeof error,
-      });
-      return [];
+      const cause = error instanceof Error ? error.name : typeof error;
+      if (unreadableQueues.get(sessionId) !== cause) {
+        unreadableQueues.set(sessionId, cause);
+        log.warn('Operator queue unreadable while ordering a session prompt', {
+          stage: 'eligibility',
+          code: 'session_prompt_operator_queue_unreadable',
+          sessionId,
+          cause,
+        });
+      }
+      return false;
     }
   }
   function target(sessionId: string, auth: AuthSession, prompt?: OrdinarySessionPrompt) {
@@ -617,8 +641,7 @@ export function createSessionPromptPort(
       const uncertain = !executing && ctx.eventStore.hasUncertainOrdinaryCommand(sessionId);
       // The operator's own queued prompts run first. Without this a timer or
       // peer prompt admitted between turns could start ahead of them.
-      const userQueued =
-        !executing && !uncertain && operatorQueuedCommandIds(sessionId, binding).length > 0;
+      const userQueued = !executing && !uncertain && operatorQueueDraining(sessionId, binding);
       return {
         busy: executing || uncertain || userQueued,
         ...(executing

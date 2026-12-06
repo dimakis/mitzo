@@ -354,6 +354,7 @@ export async function startOwnedLocalVertexCommand(
                 queue!.stopBeforeInput(commandId, requestId),
               escalateStop: () => queue!.escalateStop(),
               resumeQueue: () => queue!.resumeQueue(),
+              drainingQueue: () => queue!.drainingQueue(),
               captureInterruptTarget: () => queue!.captureInterruptTarget(),
               interruptIfCurrent: (requestId, target) =>
                 queue!.interruptIfCurrent(requestId, target),

@@ -889,17 +889,38 @@ it('shows a prompt sent mid-turn as queued, then running when the turn ends and 
   await f.owner.resultObserved('first-input');
   expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
   expect(commandStates(f.store)).toEqual(['second:queued', 'second:running']);
-  // A reload rebuilds the same state: the started prompt no longer reads "queued".
-  expect(
+  const replayed = () =>
     replayEventsToMessages([
-      ...f.store.getSessionEvents('session'),
       {
         seq: 0,
         type: 'user_message',
         payload: { v: 2, type: 'user_message', messageId: 'second', text: 'second', ts: 0 },
       } as never,
-    ]).find((row) => row.messageId === 'second')?.commandState,
-  ).toBe('running');
+      ...f.store.getSessionEvents('session'),
+    ]).find((row) => row.messageId === 'second')?.commandState;
+  // A reload rebuilds the same state: the started prompt no longer reads "queued".
+  expect(replayed()).toBe('running');
+  // Its turn ends with a durable final state, so no view keeps it "answering".
+  f.owner.inputObserved('second-input');
+  await f.owner.resultObserved('second-input');
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running', 'second:completed']);
+  expect(replayed()).toBe('completed');
+});
+it('shows a waiting command restored by a new owner after a restart as running, then final', async () => {
+  const f = setup();
+  await f.owner.enqueue('first');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  await f.owner.enqueue('second');
+  expect(commandStates(f.store)).toEqual(['second:queued']);
+  // The first turn ends, then the server restarts before the second starts.
+  await f.owner.complete('first', false, undefined, { dispatchSuccessor: false });
+  const recovered = f.restart();
+  await recovered.enqueue('second');
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
+  // The new owner continues the durable "queued" state rather than leaving it.
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running']);
+  await recovered.complete('second', true);
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running', 'second:failed']);
 });
 it('keeps admission and dispatch when the queued display state cannot be saved', async () => {
   const f = setup(undefined, true);
