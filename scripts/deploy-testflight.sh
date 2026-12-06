@@ -23,7 +23,8 @@
 #   ./scripts/deploy-testflight.sh                 # build web assets, archive, upload
 #   ./scripts/deploy-testflight.sh --check         # preflight + API key check; uploads nothing
 #   ./scripts/deploy-testflight.sh --skip-build    # reuse the synced dist-ios assets
-#   ./scripts/deploy-testflight.sh --commit SHA    # refuse unless HEAD is SHA, clean and on main
+#   ./scripts/deploy-testflight.sh --commit SHA    # refuse unless HEAD is SHA, clean and on main;
+#                                                  # always builds (not with --skip-build)
 #
 # Other options: --receipt FILE, --marketing-version X.Y.Z,
 # --allow-non-main (with --commit), --allow-dirty (no --commit).
@@ -55,6 +56,12 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+if [ -n "$commit" ] && [ $skip_build -eq 1 ]; then
+  # Synced dist-ios assets may come from another commit, yet the archive and
+  # receipt would name $commit.
+  echo "deploy-testflight: --skip-build cannot be combined with --commit; the build must come from that commit" >&2
+  exit 2
+fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
@@ -75,9 +82,12 @@ if [ $check_only -eq 0 ]; then
   receipt="$(cd "$(dirname "$receipt")" && pwd)/$(basename "$receipt")"
 fi
 
+archived=0
 cleanup() {
   local status=$?
-  if [ "${MITZO_IOS_KEEP_BUILD:-0}" != 1 ]; then
+  # Remove only the products of an archive this run started; a check or an
+  # early refusal leaves existing DerivedData and archives alone.
+  if [ $archived -eq 1 ] && [ "${MITZO_IOS_KEEP_BUILD:-0}" != 1 ]; then
     rm -rf "$ios_dir/build/DerivedData" "$ios_dir/build/Mitzo.xcarchive"
   fi
   if [ $status -ne 0 ] && [ $check_only -eq 0 ]; then
@@ -203,6 +213,7 @@ fi
 
 stage="archive-upload"
 rm -f "$receipt"
+archived=1
 (
   cd "$ios_dir"
   MITZO_IOS_MARKETING_VERSION="$marketing" \

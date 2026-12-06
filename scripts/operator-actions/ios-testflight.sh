@@ -8,8 +8,9 @@
 #   ios-testflight.sh plan    --commit SHA [--receipt FILE]
 #       Dry run. Fetches origin/main, checks the commit is on main and carries
 #       the shared App scheme and API-key Fastfile, checks the operator's API
-#       key config and free disk, and prints one JSON plan object to stdout.
-#       Builds and uploads nothing. Exit 0 when ready, 1 when not.
+#       key config and free disk, and prints one JSON plan object to stdout,
+#       also when a check fails early (failedChecks names it). Builds and
+#       uploads nothing. Exit 0 when ready, 1 when not.
 #   ios-testflight.sh execute --commit SHA [--receipt FILE]
 #       Repeats the plan checks, moves a dedicated build worktree to the
 #       commit, installs dependencies from the shared store when the lockfile
@@ -19,7 +20,8 @@
 #
 # Environment (all optional):
 #   MITZO_SOURCE_ROOT     git checkout whose objects the build worktree shares (~/tools/mitzo)
-#   MITZO_IOS_BUILD_ROOT  runner-owned build worktree (~/tools/mitzo-ios-build)
+#   MITZO_IOS_BUILD_ROOT  runner-owned build worktree (~/tools/mitzo-ios-build); an
+#                         existing path is reused only if this runner created it
 #   MITZO_IOS_MAIN_REF    accepted ref (origin/main)
 #   MITZO_ASC_CONFIG, MITZO_ASC_KEY_DIR, MITZO_IOS_MIN_FREE_GB: see deploy-testflight.sh
 
@@ -63,6 +65,9 @@ full_sha=""
 handed_off=0
 lock_dir="${TMPDIR:-/tmp}/mitzo-ios-testflight.$(id -u).lock"
 lock_held=0
+# Written into the build worktree's private git dir when this runner creates
+# it; checkout and clean never touch it, and no other checkout carries it.
+owner_marker="mitzo-ios-build-root"
 
 json_string() {
   python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"
@@ -70,7 +75,7 @@ json_string() {
 
 on_exit() {
   local status=$?
-  if [ $lock_held -eq 1 ]; then rmdir "$lock_dir" 2>/dev/null || true; fi
+  if [ $lock_held -eq 1 ]; then rm -rf "$lock_dir" 2>/dev/null || true; fi
   # deploy-testflight.sh owns the receipt once it starts.
   if [ $status -ne 0 ] && [ "$mode" = execute ] && [ $handed_off -eq 0 ] && [ -n "$receipt" ]; then
     printf '{\n  "kind": "ios-testflight",\n  "outcome": "failed",\n  "stage": "%s",\n  "buildSha": "%s",\n  "exitCode": %d\n}\n' \
@@ -81,6 +86,16 @@ trap on_exit EXIT
 
 fail() { echo "ios-testflight[$stage]: $*" >&2; exit 1; }
 
+# A check that stops planning early. `plan` still prints its one JSON object.
+not_ready() { # check, message
+  echo "ios-testflight[$stage]: $2" >&2
+  if [ "$mode" = plan ]; then
+    printf '{"kind":"ios-testflight","ok":false,"commit":%s,"failedChecks":["%s"],"error":%s}\n' \
+      "$(json_string "${full_sha:-$commit}")" "$1" "$(json_string "$2")"
+  fi
+  exit 1
+}
+
 # --- checks shared by plan and execute ---------------------------------------
 failures=()
 check() { # name, command...
@@ -88,11 +103,13 @@ check() { # name, command...
   if ! "$@" >/dev/null 2>&1; then failures+=("$name"); fi
 }
 
-git -C "$source_root" rev-parse --git-dir >/dev/null 2>&1 || fail "$source_root is not a git checkout"
+git -C "$source_root" rev-parse --git-dir >/dev/null 2>&1 \
+  || not_ready source_not_git "$source_root is not a git checkout"
 if git -C "$source_root" remote get-url origin >/dev/null 2>&1; then
-  git -C "$source_root" fetch --quiet origin main || fail "git fetch origin main failed"
+  git -C "$source_root" fetch --quiet origin main || not_ready fetch_failed "git fetch origin main failed"
 fi
-full_sha="$(git -C "$source_root" rev-parse --verify --quiet "$commit^{commit}")" || fail "unknown commit $commit"
+full_sha="$(git -C "$source_root" rev-parse --verify --quiet "$commit^{commit}")" \
+  || not_ready unknown_commit "unknown commit $commit"
 
 check "commit_on_main" git -C "$source_root" merge-base --is-ancestor "$full_sha" "$main_ref"
 check "shared_app_scheme" git -C "$source_root" cat-file -e \
@@ -141,18 +158,54 @@ fi
 # --- execute -------------------------------------------------------------------
 stage="preflight"
 [ "$ok" = true ] || fail "plan checks failed: ${failures[*]}"
-mkdir "$lock_dir" 2>/dev/null || fail "another TestFlight upload holds $lock_dir"
-lock_held=1
+
+# One upload at a time. The lock names its holder so a runner that was killed
+# or a host that rebooted does not block every later upload.
+take_lock() {
+  local holder
+  for _ in 1 2; do
+    if mkdir "$lock_dir" 2>/dev/null; then
+      lock_held=1
+      printf '%s\n' "$$" > "$lock_dir/pid"
+      return 0
+    fi
+    holder="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+    # The lock is per user, so kill -0 can only fail here because the holder exited.
+    if [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; then
+      echo "ios-testflight: reclaiming the lock of dead upload $holder" >&2
+      rm -rf "$lock_dir"
+      continue
+    fi
+    fail "another TestFlight upload (pid ${holder:-starting}) holds $lock_dir"
+  done
+  fail "could not take $lock_dir"
+}
+take_lock
+
+canonical() { (cd "$1" 2>/dev/null && pwd -P); }
+
+# Only the linked worktree this runner created may be force-checked-out and
+# cleaned: never the source checkout, a subdirectory, or another agent's worktree.
+owned_build_root() {
+  local top git_dir common
+  top="$(git -C "$build_root" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  [ "$(canonical "$top")" = "$(canonical "$build_root")" ] || return 1
+  git_dir="$(canonical "$(git -C "$build_root" rev-parse --absolute-git-dir)")" || return 1
+  common="$(canonical "$(git -C "$build_root" rev-parse --path-format=absolute --git-common-dir)")" || return 1
+  [ "$common" = "$(canonical "$(git -C "$source_root" rev-parse --path-format=absolute --git-common-dir)")" ] \
+    || return 1
+  [ "$git_dir" != "$common" ] || return 1
+  [ -f "$git_dir/$owner_marker" ]
+}
 
 stage="prepare-worktree"
 if [ ! -e "$build_root" ]; then
   echo "ios-testflight: creating build worktree $build_root"
   git -C "$source_root" worktree add --detach "$build_root" "$full_sha" || fail "git worktree add failed"
+  printf '%s\n' "$source_root" > "$(git -C "$build_root" rev-parse --absolute-git-dir)/$owner_marker"
 else
-  common_build="$(cd "$build_root" && cd "$(git rev-parse --git-common-dir)" && pwd)" \
-    || fail "$build_root is not a git worktree"
-  common_source="$(cd "$source_root" && cd "$(git rev-parse --git-common-dir)" && pwd)"
-  [ "$common_build" = "$common_source" ] || fail "$build_root is not a worktree of $source_root"
+  owned_build_root \
+    || fail "$build_root is not the runner-owned build worktree; refusing to reset it (remove it to let the runner recreate it)"
   git -C "$build_root" checkout --quiet --force --detach "$full_sha" || fail "checkout $full_sha failed"
   # Remove stray untracked files; ignored dependencies and build caches stay.
   git -C "$build_root" clean -fdq || fail "git clean failed"
