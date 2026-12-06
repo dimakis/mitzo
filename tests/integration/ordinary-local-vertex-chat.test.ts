@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { McpSdkServerConfigWithInstance, Options } from '@anthropic-ai/claude-agent-sdk';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { agentLibrarySource } from '../../server/__tests__/fixtures/agent-library-source.js';
 import { sdkInputReplay } from '../../server/__tests__/fixtures/sdk-query-peer.js';
 import type { Attributes, Span, SpanStatus } from '@opentelemetry/api';
@@ -253,6 +253,18 @@ type GuardedChat = Pick<
 >;
 let guardedCleanupFixture: Awaited<ReturnType<typeof prepareGuardedCleanupFixture>>;
 let delayedCleanupOutcome: Awaited<ReturnType<typeof exerciseDelayedGuardInitialization>>;
+// The first import of the server/chat.js graph pays its one-time cold transform
+// (5.4-8.7 s on CI; the next case re-imports it after resetModules in 0.3 s).
+// Pay it once for the file through the same guarded fixture and its own
+// retirement, so it is not charged to whichever case happens to import first.
+beforeAll(async () => {
+  await resetSdkFixtureEnvironment();
+  try {
+    await prepareGuardedCleanupFixture(new AbortController().signal);
+  } finally {
+    await resetSdkFixture();
+  }
+}, 60_000);
 beforeEach(async ({ task, signal }) => {
   if (task.name === guardedCleanupCase)
     guardedCleanupFixture = await prepareGuardedCleanupFixture(signal);
