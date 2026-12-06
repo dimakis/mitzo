@@ -2500,6 +2500,74 @@ describe('runQueryLoop', () => {
       );
     });
 
+    it('names a missing agent conversation, ends the session first and records its reset', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-missing-conversation';
+      const input = { push: vi.fn(), close: vi.fn() };
+      session.inputQueue = input;
+      store.upsertSession({ sessionId: 'sess-missing-conversation' });
+      store.setSessionState('sess-missing-conversation', 'ACTIVE', { force: true });
+      // Claude Code's own error result when --resume finds no saved conversation.
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            subtype: 'error_during_execution',
+            session_id: 'sess-missing-conversation',
+            is_error: true,
+            errors: ['No conversation found with session ID: sess-missing-conversation'],
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      const stored = store.getSessionEvents('sess-missing-conversation');
+      const notice = stored.find((event) => event.type === 'error');
+      const terminal = stored.find((event) => event.type === 'session_end');
+      expect(notice?.payload).toMatchObject({
+        code: 'agent_conversation_missing',
+        sessionId: 'sess-missing-conversation',
+        error: expect.stringMatching(/Send it again to continue in a fresh Claude conversation/),
+      });
+      expect(notice!.seq).toBeLessThan(terminal!.seq);
+      expect(transport.sent).toContainEqual(
+        expect.objectContaining({ type: 'error', code: 'agent_conversation_missing' }),
+      );
+      // The next message starts fresh; nothing more is pushed into the exited CLI.
+      expect(store.hasPendingAgentConversationReset('sess-missing-conversation')).toBe(true);
+      expect(input.close).toHaveBeenCalled();
+      expect(store.getSession('sess-missing-conversation')?.state).toBe('ENDED');
+    });
+
+    it('does not treat other error results as a missing conversation', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-other-error';
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            subtype: 'error_during_execution',
+            session_id: 'sess-other-error',
+            is_error: true,
+            errors: ['Something else failed'],
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+      expect(
+        store
+          .getSessionEvents('sess-other-error')
+          .some((event) => event.payload.code === 'agent_conversation_missing'),
+      ).toBe(false);
+      expect(store.hasPendingAgentConversationReset('sess-other-error')).toBe(false);
+    });
+
     it('injects seq into sent transport messages when store is provided', async () => {
       const session = registry.get(clientId)!;
       session.sessionId = 'sess-seq';

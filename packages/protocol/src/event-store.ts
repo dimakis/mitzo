@@ -457,6 +457,16 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_provider_attempts_active
     ON provider_attempts (session_id, execution_id, generation, phase);
 
+  -- Claude Code reported that a chat's saved agent conversation is missing
+  -- (for example, the server stopped before the CLI first saved it). Until a
+  -- fresh agent conversation starts, resuming can only fail the same way.
+  CREATE TABLE IF NOT EXISTS agent_conversation_resets (
+    session_id TEXT PRIMARY KEY,
+    detected_at INTEGER NOT NULL,
+    notice_seq INTEGER,
+    restarted_at INTEGER
+  );
+
   CREATE TABLE IF NOT EXISTS events (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id  TEXT NOT NULL,
@@ -3144,6 +3154,32 @@ export class EventStore {
       this.getOrdinarySdkTurnEvents(sessionId, commandId).length === 0 &&
       this.hasRestartSettlementNotice(sessionId, commandId, 'unknown')
     );
+  }
+
+  /** Record that Claude Code could not find this chat's saved agent conversation.
+   * The next start begins a fresh agent conversation instead of resuming. A new
+   * detection after a completed reset opens a new reset. */
+  recordMissingAgentConversation(sessionId: string, noticeSeq?: number): void {
+    this.db!.prepare(
+      `INSERT INTO agent_conversation_resets (session_id, detected_at, notice_seq, restarted_at)
+       VALUES (?, ?, ?, NULL)
+       ON CONFLICT(session_id) DO UPDATE SET
+         detected_at=excluded.detected_at, notice_seq=excluded.notice_seq, restarted_at=NULL`,
+    ).run(sessionId, Date.now(), noticeSeq ?? null);
+  }
+
+  /** True while a missing agent conversation awaits its fresh start. */
+  hasPendingAgentConversationReset(sessionId: string): boolean {
+    return !!this.db!.prepare(
+      'SELECT 1 FROM agent_conversation_resets WHERE session_id=? AND restarted_at IS NULL',
+    ).get(sessionId);
+  }
+
+  /** A fresh agent conversation started; later starts resume it normally. */
+  completeAgentConversationReset(sessionId: string): void {
+    this.db!.prepare(
+      'UPDATE agent_conversation_resets SET restarted_at=? WHERE session_id=? AND restarted_at IS NULL',
+    ).run(Date.now(), sessionId);
   }
 
   /** The durable terminal outcome of a Claude SDK command that settlement

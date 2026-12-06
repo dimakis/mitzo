@@ -135,7 +135,12 @@ export interface ManagedSession {
     close: () => void;
     stopTask: (taskId: string) => Promise<void>;
   };
-  inputQueue?: { push: (msg: unknown) => void; close: () => void };
+  inputQueue?: {
+    push: (msg: unknown) => void;
+    close: () => void;
+    /** True once closed: a later push would be silently dropped. */
+    readonly isClosed?: boolean;
+  };
   currentSnapshot: MessageSnapshot | null;
   /** Provider turn lifetime; message snapshots can be empty while tools run. */
   turnInProgress?: boolean;

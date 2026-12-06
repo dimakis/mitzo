@@ -27,6 +27,8 @@ export const SESSION_RUNTIME_MESSAGES = {
     'This historical repair could not be qualified safely. Original work and queued messages are retained; nothing was dispatched.',
   tool_discovery_failed:
     'Claude could not load its Tool Library, so this message was not sent. Send it again to retry; tool servers that respond will be available.',
+  agent_conversation_missing:
+    'Claude’s saved copy of this conversation is missing (Mitzo likely stopped before Claude saved it), so this message was not answered and nothing ran. Send it again to continue in a fresh Claude conversation. Earlier messages stay visible here, but Claude will not remember them.',
   runtime_unavailable:
     'The execution runtime could not continue. The conversation, workspace and saved messages are retained.',
   disk_space_below_floor:
