@@ -1,9 +1,15 @@
 import console from 'node:console';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import process from 'node:process';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import BrowserFailureReporter from '../ci-browser-failure-reporter.mjs';
 
-beforeEach(() => vi.stubEnv('GITHUB_ACTIONS', ''));
+beforeEach(() => {
+  vi.stubEnv('GITHUB_ACTIONS', '');
+  vi.stubEnv('MITZO_CI_FAILURE_RECORDS', '');
+});
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
@@ -65,4 +71,49 @@ it('does not label successful, intentionally failing, skipped or interrupted cas
     reporter.onTestEnd({ id: 'case', expectedStatus: 'passed' }, { status });
   reporter.onTestEnd({ id: 'expected-failure', expectedStatus: 'failed' }, { status: 'failed' });
   expect(output).not.toHaveBeenCalled();
+});
+it('records each unexpected failure for the CI failure report only when CI opts in', () => {
+  const root = mkdtempSync(join(tmpdir(), 'browser-records-'));
+  try {
+    const records = join(root, 'records', 'playwright.jsonl');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const failing = {
+      id: 'case-id',
+      title: 'keeps the header visible',
+      titlePath: () => ['', 'mobile-webkit', 'layout.spec.ts', 'keeps the header visible'],
+      expectedStatus: 'passed',
+      location: { file: `${process.cwd()}/tests/offline/layout.spec.ts`, line: 12, column: 3 },
+      parent: { project: () => ({ name: 'mobile-webkit' }) },
+    };
+    const result = {
+      status: 'failed',
+      errors: [
+        {
+          message: '\u001b[31mExpected\u001b[39m: visible',
+          stack: 'Error: Expected: visible\n    at tests/offline/layout.spec.ts:20:5',
+          location: { file: `${process.cwd()}/tests/offline/layout.spec.ts`, line: 20, column: 5 },
+        },
+      ],
+    };
+    new BrowserFailureReporter().onTestEnd(failing, result);
+    expect(existsSync(records)).toBe(false);
+    vi.stubEnv('MITZO_CI_FAILURE_RECORDS', records);
+    new BrowserFailureReporter().onTestEnd(failing, result);
+    new BrowserFailureReporter().onError({ message: 'worker crashed' });
+    const lines = readFileSync(records, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatchObject({
+      kind: 'test',
+      project: 'mobile-webkit',
+      line: 12,
+      errorLine: 20,
+      message: 'Expected: visible',
+    });
+    expect(lines[1]).toMatchObject({ kind: 'error', message: 'worker crashed' });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

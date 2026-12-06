@@ -192,8 +192,23 @@ it('runs four complete unit shards after compile preflight and alongside remaini
   expect(commands).toContain('vitest list --filesOnly');
   expect(commands).toContain('--shard=${{ matrix.shard }}/4');
   expect(commands).toContain('--reporter=json');
-  // Failing unit tests must be readable as check annotations without job logs.
-  expect(commands).toContain('--reporter=github-actions');
+  // Failing unit tests must be readable as check annotations without job logs. The
+  // failure report emits them from the JSON report, real failures first; workflow
+  // commands printed by test output are not processed (ci-test-step.sh).
+  expect(commands).toContain('bash scripts/ci-test-step.sh ci-failure-records/unit.log npm test');
+  expect(commands).not.toContain('--reporter=github-actions');
+  const steps = jobs.unit!.steps as (Job['steps'][number] & { id?: string; if?: string })[];
+  const test = steps.findIndex((step) => step.id === 'test');
+  const report = steps[test + 1];
+  expect(report.if).toBe("${{ failure() && steps.test.outcome == 'failure' }}");
+  expect(report.run).toContain('node scripts/ci-failure-report.mjs report');
+  expect(report.run).toContain('--vitest unit-results/report-${{ matrix.shard }}.json');
+  expect(report.run).toContain('--log ci-failure-records/unit.log');
+  expect(report.run).not.toContain('--no-annotations');
+  expect(steps[test + 2].uses).toMatch(/^actions\/upload-artifact@/);
+  expect(steps[test + 2].with?.name).toBe(
+    'ci-failure-report-unit-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}',
+  );
   expect(jobs['unit-validation'].needs).toEqual(['core', 'unit']);
   expect(jobs['unit-validation'].if).toBe('always()');
   expect(

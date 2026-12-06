@@ -40,7 +40,7 @@ if [[ -n ${S9_MGMT_PYTHON:-} ]]; then
   args+=(--volume "$venv:$venv:ro")
 fi
 # Explicitly retain test/run attribution without forwarding tokens or credentials.
-for variable in CI GITHUB_ACTIONS GITHUB_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB GITHUB_WORKSPACE RUNNER_OS NODE_OPTIONS S9_MGMT_PYTHON S9_SUPPLEMENTAL_PORTABLE_CLI; do
+for variable in CI GITHUB_ACTIONS GITHUB_SHA GITHUB_RUN_ID GITHUB_RUN_ATTEMPT GITHUB_JOB GITHUB_WORKSPACE RUNNER_OS NODE_OPTIONS S9_MGMT_PYTHON S9_SUPPLEMENTAL_PORTABLE_CLI MITZO_CI_FAILURE_RECORDS; do
   args+=(--env "$variable")
 done
 cancel() {
