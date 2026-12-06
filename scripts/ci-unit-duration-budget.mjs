@@ -1,18 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, URL } from 'node:url';
 
-// Per-test wall-clock budget for the Linux unit shards. See "Unit test duration
+// Per-test duration budget for the Linux unit shards. See "Unit test duration
 // budget" in CLAUDE.md for the rule, the threshold rationale and how to request
 // a reviewed exemption.
 //
-// A unit test that needs seconds of CPU is a latent timeout flake: the default
-// Vitest timeout is 5 s and saturated runners routinely stretch execution 2-3x.
-// BUDGET_MS is 40% of that timeout, so a test can only trip the budget when it
-// is already within 2.5x of timing out. Exempted tests keep their own timeouts.
-export const BUDGET_MS = 2000;
-// Tests above this are listed for visibility; they never fail the gate.
-export const WATCH_MS = 1000;
+// A test that spends a large share of its own timeout is a latent timeout flake:
+// saturated runners routinely stretch execution 2-3x. A test may use at most
+// BUDGET_SHARE of its resolved timeout (2000 ms at Vitest's 5 s default), so it
+// can only trip the budget when it is already within 2.5x of timing out.
+// tests/support/test-timeout-meta.ts records each test's timeout in the report.
+export const BUDGET_SHARE = 0.4;
+// Tests above this share are listed for visibility; they never fail the gate.
+export const WATCH_SHARE = 0.2;
+export const DEFAULT_TIMEOUT_MS = 5000;
 export const SUMMARY_ROWS = 30;
+const ANNOTATION_ROWS = 10;
+const ANNOTATION_CHARS = 3500;
 export const DEFAULT_EXEMPTIONS = fileURLToPath(
   new URL('./ci-unit-duration-exemptions.json', import.meta.url),
 );
@@ -57,9 +61,9 @@ function commonRoot(files) {
 }
 
 /**
- * Evaluate every per-test duration in Vitest JSON shard reports.
- * Returns violations (over budget without exemption) and stale exemptions,
- * both of which fail the gate, plus the slowest tests for the job summary.
+ * Evaluate every passed test in Vitest JSON shard reports against its budget.
+ * Violations (over budget without exemption) and stale exemptions fail the gate;
+ * the slowest tests and the watch list are reported for visibility.
  */
 export function evaluateDurationBudget(reports, exemptions, { root } = {}) {
   const files = reports.flatMap((report) => report.testResults.map((result) => result.name));
@@ -71,65 +75,81 @@ export function evaluateDurationBudget(reports, exemptions, { root } = {}) {
         throw Error(`Missing per-test results for ${result.name}`);
       const file = result.name.startsWith(base) ? result.name.slice(base.length) : result.name;
       for (const assertion of result.assertionResults) {
-        const key = identity(file, assertion.fullName);
         const duration = Number.isFinite(assertion.duration) ? assertion.duration : 0;
-        const previous = tests.get(key);
-        // Same-named tests in one file share an identity; budget the slowest.
-        if (!previous || duration > previous.duration)
-          tests.set(key, { file, test: assertion.fullName, duration, status: assertion.status });
+        const declared = assertion.meta?.timeoutMs;
+        if (assertion.status === 'passed' && !Number.isFinite(declared))
+          throw Error(`Missing timeout evidence for ${file} › ${assertion.fullName}`);
+        // A disabled timeout (0) is held to the default deadline.
+        const timeoutMs = declared > 0 ? declared : DEFAULT_TIMEOUT_MS;
+        const test = {
+          file,
+          test: assertion.fullName,
+          duration,
+          timeoutMs,
+          share: duration / timeoutMs,
+          status: assertion.status,
+        };
+        const key = identity(file, assertion.fullName);
+        // Same-named tests in one file share an identity; budget the largest share.
+        if (!tests.has(key) || test.share > tests.get(key).share) tests.set(key, test);
       }
     }
   const exempt = new Map(
     exemptions.entries.map((entry) => [identity(entry.file, entry.test), entry]),
   );
   const stale = exemptions.entries.filter((entry) => !tests.has(identity(entry.file, entry.test)));
-  const ranked = [...tests.values()]
+  const passed = [...tests.values()]
     .filter((test) => test.status === 'passed')
-    .map((test) => ({ ...test, exemption: exempt.get(identity(test.file, test.test)) }))
-    .sort((a, b) => b.duration - a.duration);
+    .map((test) => ({ ...test, exemption: exempt.get(identity(test.file, test.test)) }));
+  const byShare = [...passed].sort((a, b) => b.share - a.share);
   return {
-    budgetMs: BUDGET_MS,
-    violations: ranked.filter((test) => test.duration > BUDGET_MS && !test.exemption),
+    violations: byShare.filter((test) => test.share > BUDGET_SHARE && !test.exemption),
     stale,
-    watch: ranked.filter((test) => test.duration > WATCH_MS && !test.exemption),
-    exempted: ranked.filter((test) => test.exemption),
-    slowest: ranked.slice(0, SUMMARY_ROWS),
-    measured: ranked.length,
+    watch: byShare.filter(
+      (test) => test.share > WATCH_SHARE && test.share <= BUDGET_SHARE && !test.exemption,
+    ),
+    exempted: byShare.filter((test) => test.exemption),
+    slowest: [...passed].sort((a, b) => b.duration - a.duration).slice(0, SUMMARY_ROWS),
+    measured: passed.length,
   };
 }
 
 const ms = (value) => `${Math.round(value)} ms`;
-const ANNOTATION_ROWS = 40;
-const command = (text) =>
-  text.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+const pct = (share) => `${Math.round(share * 100)}%`;
+const cell = (text) => text.replaceAll('|', '\\|').replaceAll('\n', ' ');
+const describe = (test) => `${ms(test.duration)} (${pct(test.share)} of ${ms(test.timeoutMs)})`;
 
-/** One check annotation naming every failure, so it is readable without job logs. */
+/** One bounded check annotation naming the failures, readable without job logs. */
 export function formatDurationAnnotation(result) {
   const rows = [
-    ...result.violations.map(
-      (test) => `${ms(test.duration)} over budget: ${test.file} › ${test.test}`,
-    ),
+    ...result.violations.map((test) => `${describe(test)}: ${test.file} › ${test.test}`),
     ...result.stale.map((entry) => `stale exemption: ${entry.file} › ${entry.test}`),
   ];
   if (!rows.length) return null;
-  const shown = rows.slice(0, ANNOTATION_ROWS);
-  if (rows.length > shown.length) shown.push(`… and ${rows.length - shown.length} more`);
-  return `::error title=Unit test duration budget::${command(shown.join('\n'))}`;
+  const shown = [];
+  for (const row of rows.slice(0, ANNOTATION_ROWS)) {
+    const line = row.length > 300 ? row.slice(0, 299) + '…' : row;
+    if (shown.join('\n').length + line.length > ANNOTATION_CHARS) break;
+    shown.push(line);
+  }
+  if (rows.length > shown.length)
+    shown.push(`… and ${rows.length - shown.length} more in the job summary`);
+  const text = shown.join('\n').replaceAll('%', '%25').replaceAll('\r', '%0D');
+  return `::error title=Unit test duration budget::${text.replaceAll('\n', '%0A')}`;
 }
-const cell = (text) => text.replaceAll('|', '\\|').replaceAll('\n', ' ');
 
 export function formatDurationSummary(result) {
   const lines = [
     `### Unit test duration budget`,
     '',
-    `${result.measured} passed tests measured; budget ${ms(result.budgetMs)} per test unless exempted in \`scripts/ci-unit-duration-exemptions.json\`.`,
-    `${result.violations.length} over budget, ${result.stale.length} stale exemptions, ${result.watch.length} unexempted tests over ${ms(WATCH_MS)}, ${result.exempted.length} exempted tests ran.`,
+    `${result.measured} passed tests measured. Each may use at most ${pct(BUDGET_SHARE)} of its own timeout (${ms(BUDGET_SHARE * DEFAULT_TIMEOUT_MS)} at the ${ms(DEFAULT_TIMEOUT_MS)} default) unless exempted in \`scripts/ci-unit-duration-exemptions.json\`.`,
+    `${result.violations.length} over budget, ${result.stale.length} stale exemptions, ${result.watch.length} unexempted tests above ${pct(WATCH_SHARE)} of their timeout, ${result.exempted.length} exempted tests ran.`,
     '',
   ];
   if (result.violations.length) {
     lines.push('**Over budget (fix the test, or add a reviewed exemption):**', '');
     for (const test of result.violations)
-      lines.push(`- ${ms(test.duration)} \`${test.file}\` › ${cell(test.test)}`);
+      lines.push(`- ${describe(test)} \`${test.file}\` › ${cell(test.test)}`);
     lines.push('');
   }
   if (result.stale.length) {
@@ -137,21 +157,25 @@ export function formatDurationSummary(result) {
     for (const entry of result.stale) lines.push(`- \`${entry.file}\` › ${cell(entry.test)}`);
     lines.push('');
   }
-  lines.push(`| # | Duration | Test | Exemption |`, `|---:|---:|---|---|`);
+  lines.push(
+    `**Slowest ${result.slowest.length} tests:**`,
+    '',
+    `| # | Duration | Timeout | Share | Test | Exemption |`,
+    `|---:|---:|---:|---:|---|---|`,
+  );
   result.slowest.forEach((test, index) =>
     lines.push(
-      `| ${index + 1} | ${ms(test.duration)} | \`${test.file}\` › ${cell(test.test)} | ${test.exemption?.reason ?? (test.duration > result.budgetMs ? '**over budget**' : '')} |`,
+      `| ${index + 1} | ${ms(test.duration)} | ${ms(test.timeoutMs)} | ${pct(test.share)} | \`${test.file}\` › ${cell(test.test)} | ${test.exemption?.reason ?? (test.share > BUDGET_SHARE ? '**over budget**' : '')} |`,
     ),
   );
-  const approaching = result.watch.filter((test) => test.duration <= result.budgetMs);
-  if (approaching.length) {
+  if (result.watch.length) {
     lines.push(
       '',
-      `<details><summary>${approaching.length} unexempted tests between ${ms(WATCH_MS)} and the budget</summary>`,
+      `<details><summary>${result.watch.length} unexempted tests between ${pct(WATCH_SHARE)} and ${pct(BUDGET_SHARE)} of their timeout</summary>`,
       '',
     );
-    for (const test of approaching)
-      lines.push(`- ${ms(test.duration)} \`${test.file}\` › ${cell(test.test)}`);
+    for (const test of result.watch)
+      lines.push(`- ${describe(test)} \`${test.file}\` › ${cell(test.test)}`);
     lines.push('', '</details>');
   }
   return lines.join('\n') + '\n';

@@ -355,11 +355,14 @@ applies to every coding agent, delegated subagent, automated fixer and reviewer.
 
 ### Unit test duration budget
 
-Every passed test in the Linux unit shards must finish within **2000 ms**
-unless `scripts/ci-unit-duration-exemptions.json` names that exact test with a
-written reason. `unit-validation` enforces this from the shard JSON reports
-(`scripts/ci-unit-duration-budget.mjs`). It also fails exemptions that no longer
-match a test, and lists the slowest 30 tests in the job summary.
+Every passed test in the Linux unit shards may use at most **40% of its own
+timeout**: 2000 ms at Vitest’s 5 s default, 12 s for a test that declares 30 s.
+`unit-validation` enforces this from the shard JSON reports
+(`scripts/ci-unit-duration-budget.mjs`). `tests/support/test-timeout-meta.ts`
+records each test’s resolved timeout. A test over budget fails unless
+`scripts/ci-unit-duration-exemptions.json` names that exact test with a written
+reason. The gate also fails exemptions that no longer match a test. The job summary
+lists the slowest 30 tests and a watch list of tests above 20% of their timeout.
 
 - **Never simulate elapsed time with real work.** Loops of reconciles, polls or
   retries standing in for minutes of wall-clock time belong in a fake clock
@@ -369,25 +372,31 @@ match a test, and lists the slowest 30 tests in the job summary.
 - **Fix before exempting.** Shrink N, reuse fixtures, or move the variant to a
   cheaper layer. Exemptions are for tests whose cost is the behavior: real
   subprocesses, real Vitest/Playwright/git runs, durable restart or real
-  deadline proofs. Each entry needs a reason key from the file's `reasons` map.
+  deadline proofs. Each entry needs a reason key from the file’s `reasons` map.
   Reviewers treat a new exemption as a cost-growth claim requiring evidence.
-- **Do not raise timeouts or the budget to pass the gate.** Diagnose the cost.
+- **A declared timeout is a cost claim.** Raising a timeout raises that test’s
+  budget, so it needs the same justification as an exemption: the distinct
+  coverage, and the observed CI duration. Never raise a timeout, or the budget,
+  just to pass the gate; diagnose the cost.
 - **Stale exemptions** (renamed, moved or deleted tests) also fail the gate:
   update or remove the entry in the same PR that changes the test.
 - **Recovery from a load-only overrun:** the failing check annotation and job
-  summary name each test and its duration. If a test is normally far below the
-  budget, re-run the whole workflow ("Re-run all jobs"). Re-running only
-  `unit-validation` re-reads the same shard reports and fails again. A test that
-  overruns twice is a cost regression: fix it or exempt it with a reason.
-- **Why 2000 ms, wall-clock:** it is 40% of Vitest's 5 s default timeout. A test
-  can only trip it when it is already within 2.5x of timing out, which loaded
-  runners routinely reach. #1531 (~1.9 s locally) is the incident that set this
-  rule. The threshold is generous rather than CPU-normalised: tests unrelated to
-  the budget sit far below it, so runner load cannot turn them into new failures.
-  Tests between 1000 ms and the budget appear in the summary's watch list.
+  summary name each test, its duration and its share of the timeout. If a test is
+  normally far below its budget, re-run the whole workflow ("Re-run all jobs").
+  Re-running only `unit-validation` re-reads the same shard reports and fails
+  again. A test that overruns twice is a cost regression: fix it or exempt it.
+- **Why 40% of the timeout, wall-clock:** a test can only trip it when it is
+  already within 2.5x of timing out, which loaded runners routinely reach. That
+  is the latent flake the budget exists to catch: #1531 (~1.9 s locally, default
+  timeout) timed out on loaded runners. Scaling by each test’s own timeout keeps
+  declared integration journeys out of the way. CPU-normalised timing was
+  rejected because it adds its own noise. A test at the 20% watch line has 2x
+  headroom before the budget and 5x before its timeout; watch-list growth is the
+  early signal to fix it.
 - Check locally:
-  `npx vitest run <files> --reporter=json --outputFile=r.json` and read each
-  `assertionResults[].duration`. CI on Linux is typically slower than a laptop.
+  `npx vitest run <files> --reporter=json --outputFile=r.json` and compare each
+  `assertionResults[].duration` with `meta.timeoutMs`. Linux CI is typically
+  slower than a laptop.
 
 ### Running Tests
 

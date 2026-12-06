@@ -32,7 +32,9 @@ function fixture() {
       {
         name: file,
         status: 'passed',
-        assertionResults: [{ fullName: 'case', status: 'passed', duration: 5 }],
+        assertionResults: [
+          { fullName: 'case', status: 'passed', duration: 5, meta: { timeoutMs: 5000 } },
+        ],
       },
     ],
   }));
@@ -79,8 +81,11 @@ describe('required core CI gate', () => {
     f.write();
     const over = f.run();
     expect(over.status).toBe(1);
-    expect(over.stderr).toContain('1 unit tests exceeded the 2000 ms duration budget');
-    expect(over.stdout).toContain('2500 ms `test-3.test.ts` › case');
+    expect(over.stderr).toContain('1 unit tests exceeded their duration budget');
+    expect(over.stdout).toContain('2500 ms (50% of 5000 ms) `test-3.test.ts` › case');
+    expect(over.stdout).toContain(
+      '::error title=Unit test duration budget::2500 ms (50%25 of 5000 ms): test-3.test.ts › case',
+    );
 
     f.exemptions.reasons['real-subprocess'] = 'Spawns a real child process to prove its exit path.';
     f.exemptions.exemptions.push({
@@ -170,7 +175,7 @@ describe('required core CI gate', () => {
     writeFileSync(
       join(f.root, 'vitest.config.mjs'),
       `import Sequencer from ${JSON.stringify(new URL('../ci-unit-sequencer.ts', import.meta.url).href)};
-export default {test:{include:['**/*.test.js','**/*.test.ts'],sequence:{sequencer:Sequencer}}};`,
+export default {test:{include:['**/*.test.js','**/*.test.ts'],sequence:{sequencer:Sequencer},setupFiles:[${JSON.stringify(fileURLToPath(new URL('../../tests/support/test-timeout-meta.ts', import.meta.url)))}]}};`,
     );
     for (let file = 1; file <= 4; file++)
       writeFileSync(
