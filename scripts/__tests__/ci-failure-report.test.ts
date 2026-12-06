@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { load } from 'js-yaml';
 import { afterEach, expect, it } from 'vitest';
 import {
   MAX_FAILURE_ANNOTATIONS,
@@ -209,7 +210,7 @@ it('builds Playwright entries from the browser failure records with the failing 
       JSON.stringify({
         kind: 'test',
         project: 'mobile-webkit',
-        titlePath: ['layout.spec.ts', 'keeps the header visible'],
+        titlePath: ['keeps the header visible'],
         file: `${repo}/tests/offline/layout.spec.ts`,
         line: 12,
         errorFile: `${repo}/tests/offline/layout.spec.ts`,
@@ -225,7 +226,7 @@ it('builds Playwright entries from the browser failure records with the failing 
   expect(failures[0]).toMatchObject({
     kind: 'test',
     file: 'tests/offline/layout.spec.ts',
-    name: 'mobile-webkit › layout.spec.ts › keeps the header visible',
+    name: 'mobile-webkit › keeps the header visible',
     location: { file: 'tests/offline/layout.spec.ts', line: 20, column: 5 },
   });
   expect(failures[0].message).not.toContain('    at ');
@@ -290,6 +291,9 @@ it('copies each report into its own check run, falling back to the runner name',
     mkdirSync(join(root, `ci-failure-report-${name}-1-1`));
     writeFileSync(join(root, `ci-failure-report-${name}-1-1/report.json`), JSON.stringify(entry));
   }
+  // Sorted first: a malformed report must not stop the others from publishing.
+  mkdirSync(join(root, 'ci-failure-report-aaa-broken-1-1'));
+  writeFileSync(join(root, 'ci-failure-report-aaa-broken-1-1/report.json'), '{"job": "trunc');
   const calls: { path: string; init?: { method?: string; body?: string } }[] = [];
   const logs: string[] = [];
   const result = await publish(root, {
@@ -307,7 +311,14 @@ it('copies each report into its own check run, falling back to the runner name',
       return null;
     },
   });
-  expect(result).toEqual({ published: 2, failed: 1 });
+  expect(result).toEqual({ published: 2, failed: 2 });
+  expect(
+    logs.some(
+      (line) =>
+        line.startsWith('::warning') &&
+        line.includes('ci-failure-report-aaa-broken-1-1/report.json'),
+    ),
+  ).toBe(true);
   const patches = calls.filter((call) => call.init?.method === 'PATCH');
   expect(patches.map((call) => call.path).sort()).toEqual([
     '/repos/dimakis/mitzo/check-runs/146001286513',
@@ -316,6 +327,44 @@ it('copies each report into its own check run, falling back to the runner name',
   expect(JSON.parse(patches[0].init!.body!)).toEqual({ output: { title: 't', summary: 's' } });
   expect(calls.filter((call) => call.path.includes('/jobs?'))).toHaveLength(1);
   expect(logs.some((line) => line.startsWith('::warning') && line.includes('Native'))).toBe(true);
+});
+
+it('publishes every failure report: each uploading job is a need of the isolated publisher', () => {
+  type Step = {
+    uses?: string;
+    run?: string;
+    with?: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  type Job = { needs?: string[]; if?: string; permissions?: object; steps: Step[] };
+  const { jobs } = load(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
+    jobs: Record<string, Job>;
+  };
+  const uploaders = Object.entries(jobs)
+    .filter(([, job]) =>
+      job.steps.some(
+        (step) =>
+          step.uses?.startsWith('actions/upload-artifact@') &&
+          String(step.with?.name).startsWith('ci-failure-report-'),
+      ),
+    )
+    .map(([name]) => name)
+    .sort();
+  expect(uploaders).toEqual(['browser', 'offline', 'ordinary-journey', 'parity', 'unit']);
+  const publisher = jobs['failure-reports'];
+  expect([...publisher.needs!].sort()).toEqual(uploaders);
+  // Superseded runs are released like every other non-required job.
+  expect(publisher.if).toBe("${{ !cancelled() && contains(needs.*.result, 'failure') }}");
+  expect(publisher.permissions).toEqual({ contents: 'read', actions: 'read', checks: 'write' });
+  expect(publisher.steps.every((step) => step['continue-on-error'] === true)).toBe(true);
+  expect(publisher.steps.map((step) => step.run).filter(Boolean)).toEqual([
+    'node scripts/ci-failure-report.mjs publish failure-reports',
+  ]);
+  // Only the publisher holds checks: write.
+  for (const [name, job] of Object.entries(jobs))
+    if (name !== 'failure-reports')
+      expect(JSON.stringify(job.permissions ?? {})).not.toContain('checks');
+  expect(jobs.ci.needs).not.toContain('failure-reports');
 });
 
 it('never fails the job: a broken invocation becomes one warning with exit 0', () => {

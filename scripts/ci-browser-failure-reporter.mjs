@@ -60,7 +60,7 @@ export default class BrowserFailureReporter {
         kind: 'test',
         status: result.status,
         project: test.parent?.project?.()?.name,
-        titlePath: test.titlePath?.().filter(Boolean).slice(-3) ?? [test.title],
+        titlePath: test.titlePath?.().slice(3) ?? [test.title],
         title: test.title,
         file: test.location?.file,
         line: test.location?.line,

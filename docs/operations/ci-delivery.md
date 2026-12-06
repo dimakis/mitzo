@@ -281,7 +281,7 @@ needs no test code, holds the only `checks: write` token, continues on every
 error and is not a required owner. A failure before the suite (setup,
 compile restore) has no test report: read the failed step name with `gh api
 repos/dimakis/mitzo/actions/jobs/ID --jq '.steps[] | select(.conclusion=="failure") | .name'`.
-Covered jobs: unit shards, parity, browser, offline layouts and native. Telos
+Covered jobs: unit shards, parity, browser, offline layouts and Native repository and authorization workflows (`ordinary-journey`). Telos
 joined, supplemental and prepared-consumer jobs keep their own gate summaries.
 
 ## Diagnose an interrupted browser job

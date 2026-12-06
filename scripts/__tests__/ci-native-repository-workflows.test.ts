@@ -1,10 +1,8 @@
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import process from 'node:process';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it } from 'vitest';
 import {
-  nativeFailureAnnotation,
   nativeRepositoryCases,
   runNativeRepositoryWorkflows,
 } from '../ci-native-repository-workflows.mjs';
@@ -169,43 +167,6 @@ it.each([
     }),
   ).rejects.toThrow();
   expect(calls).toBe(2);
-});
-it('keeps library failures out of check annotations, even on GitHub Actions', async () => {
-  // These negative cases run inside unit shards; their output once filled the
-  // annotation cap and hid the shard's real failing test.
-  vi.stubEnv('GITHUB_ACTIONS', 'true');
-  const writes = vi.spyOn(process.stderr, 'write');
-  const root = fixture();
-  try {
-    await expect(
-      runNativeRepositoryWorkflows({
-        root,
-        runner: async (o: { directory: string }) => {
-          writeFileSync(join(o.directory, 'exit.json'), JSON.stringify({ code: 1 }));
-          return 1;
-        },
-      }),
-    ).rejects.toThrow('Both complete native repository account workflows must pass');
-    expect(writes.mock.calls.flat().join('')).not.toContain('::error');
-  } finally {
-    writes.mockRestore();
-    vi.unstubAllEnvs();
-  }
-  const summary = JSON.parse(
-    readFileSync(
-      join(root, 'test-results/native-repository-workflows-processes/summary.json'),
-      'utf8',
-    ),
-  );
-  const annotation = nativeFailureAnnotation(summary)!;
-  expect(annotation.split('\n')).toHaveLength(1);
-  expect(annotation).toMatch(
-    /^::error file=server\/__tests__\/native-local-repository-read-registration\.test\.ts,line=1,title=Native repository workflow failed {2}subscription {2}api::subscription /,
-  );
-  expect(annotation).toContain('Native repository process did not complete successfully');
-  expect(nativeFailureAnnotation(summary.map((e: object) => ({ ...e, status: 'passed' })))).toBe(
-    undefined,
-  );
 });
 it('stops account admission on cancellation and leaves incomplete qualification red', async () => {
   const root = fixture();

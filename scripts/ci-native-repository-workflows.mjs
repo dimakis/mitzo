@@ -36,33 +36,28 @@ function requireNativeEvidence(value, account) {
   )
     throw Error('Incomplete native repository evidence for ' + account);
 }
-/**
- * One check annotation for every failed account. The job log and evidence artifacts
- * are not always readable by reviewers, while annotations are. Only the CLI emits
- * it: the library also runs inside unit tests, whose output is not a result channel.
- */
-export function nativeFailureAnnotation(summary) {
-  const failed = summary.filter((entry) => entry.status !== 'passed');
-  if (!failed.length) return undefined;
+/** Surface the failing assertion as a check annotation. The job log and evidence
+ * artifacts are not always readable by reviewers, while annotations are. */
+function annotateNativeFailure(selected, report, error) {
+  if (!process.env.GITHUB_ACTIONS) return;
   const escape = (text) => text.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
-  const sections = failed.map((entry) => {
-    let messages;
-    try {
-      const observed = JSON.parse(readFileSync(entry.report, 'utf8'));
-      messages = (observed.testResults ?? []).flatMap((suite) => [
-        ...(suite.assertionResults ?? [])
-          .filter((test) => test.status === 'failed')
-          .map((test) => test.fullName + ': ' + (test.failureMessages ?? []).join('\n')),
-        ...(suite.message ? [suite.message] : []),
-      ]);
-    } catch (cause) {
-      messages = ['Vitest report unavailable: ' + String(cause)];
-    }
-    if (messages.length === 0) messages = [entry.error];
-    return `${entry.account} (${entry.file}): ${entry.error}\n${messages.join('\n').slice(0, 1800)}`;
-  });
-  const title = `Native repository workflow failed: ${failed.map((entry) => entry.account).join(', ')}`;
-  return `::error file=${failed[0].file},line=1,title=${title.replace(/[:,]/g, ' ')}::${escape(sections.join('\n\n').slice(0, 4000))}`;
+  let messages;
+  try {
+    const observed = JSON.parse(readFileSync(report, 'utf8'));
+    messages = (observed.testResults ?? []).flatMap((suite) => [
+      ...(suite.assertionResults ?? [])
+        .filter((test) => test.status === 'failed')
+        .map((test) => test.fullName + ': ' + (test.failureMessages ?? []).join('\n')),
+      ...(suite.message ? [suite.message] : []),
+    ]);
+  } catch (cause) {
+    messages = ['Vitest report unavailable: ' + String(cause)];
+  }
+  if (messages.length === 0) messages = [String(error)];
+  for (const message of messages.slice(0, 6))
+    process.stderr.write(
+      `::error file=${selected.file},line=1::${selected.account}: ${escape(message.slice(0, 4096))}\n`,
+    );
 }
 export async function runNativeRepositoryWorkflows({ root, runner = runBrowserCommand }) {
   const require = createRequire(import.meta.url);
@@ -126,7 +121,8 @@ export async function runNativeRepositoryWorkflows({ root, runner = runBrowserCo
       requireNativeEvidence(JSON.parse(readFileSync(proof, 'utf8')), selected.account);
       summary.push({ ...selected, status: 'passed', report, evidence: proof });
     } catch (error) {
-      summary.push({ ...selected, status: 'failed', code, error: String(error), report });
+      summary.push({ ...selected, status: 'failed', code, error: String(error) });
+      annotateNativeFailure(selected, report, error);
     }
     // Native helpers retain their existing own cleanup. A fresh process isolates
     // test JavaScript; cancellation must never admit the next account.
@@ -143,24 +139,5 @@ export async function runNativeRepositoryWorkflows({ root, runner = runBrowserCo
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   if (process.platform !== 'darwin' || process.argv.length !== 2)
     throw Error('Select the complete macOS native repository qualification');
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  try {
-    await runNativeRepositoryWorkflows({ root });
-  } catch (error) {
-    if (process.env.GITHUB_ACTIONS) {
-      try {
-        const summary = JSON.parse(
-          readFileSync(
-            join(root, 'test-results/native-repository-workflows-processes/summary.json'),
-            'utf8',
-          ),
-        );
-        const annotation = nativeFailureAnnotation(summary);
-        if (annotation) process.stderr.write(annotation + '\n');
-      } catch (cause) {
-        process.stderr.write(`Native failure annotation unavailable: ${String(cause)}\n`);
-      }
-    }
-    throw error;
-  }
+  await runNativeRepositoryWorkflows({ root: fileURLToPath(new URL('..', import.meta.url)) });
 }

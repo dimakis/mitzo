@@ -451,8 +451,10 @@ export async function publish(
   if (existsSync(directory)) walk(directory);
   let failed = 0;
   for (const path of reports.sort()) {
-    const entry = JSON.parse(readFileSync(path, 'utf8'));
+    // Each report fails on its own; one malformed file must not hide the others.
+    let entry = { job: relative(directory, path) };
     try {
+      entry = JSON.parse(readFileSync(path, 'utf8'));
       let id = /^[0-9]+$/.test(String(entry.checkRunId ?? ''))
         ? String(entry.checkRunId)
         : undefined;

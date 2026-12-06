@@ -108,6 +108,9 @@ it('records each unexpected failure for the CI failure report only when CI opts 
     expect(lines[0]).toMatchObject({
       kind: 'test',
       project: 'mobile-webkit',
+      // Without the root, project and file segments: ci-failure-report.test.ts
+      // consumes this exact record shape.
+      titlePath: ['keeps the header visible'],
       line: 12,
       errorLine: 20,
       message: 'Expected: visible',

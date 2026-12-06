@@ -1327,8 +1327,8 @@ jobs:
   # only: every step continues on error and it is not a required owner.
   failure-reports:
     name: Publish failing tests to check runs
-    needs: [unit, parity, browser, offline, native]
-    if: ${{ always() && contains(needs.*.result, 'failure') }}
+    needs: [unit, parity, browser, offline, ordinary-journey]
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
