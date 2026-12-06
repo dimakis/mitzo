@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { SeatBindingRequest, SeatChatMembership, SeatSummary } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
 import { SeatMeter } from './SeatMeter';
+import { SeatTermBanner } from './SeatTermBanner';
 import { nextCheckIn, seatMutation, useSessionTimerList } from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
 import {
@@ -176,44 +177,45 @@ function SeatChatRowBody({
           const needs = summary.counts.needsYou;
           const threshold = summary.seat.rotation?.contextPercent ?? SEAT_ROTATION_PERCENT;
           return (
-            <div
-              key={entry.seat}
-              className="seat-chat-row"
-              role="group"
-              aria-label={`${title} seat`}
-            >
-              <button type="button" className="seat-chip" onClick={onOpenLedgers}>
-                <UiIcon name="layers" size={16} />
-                <b>Ledgers</b>
-                {needs > 0 && (
-                  <span className="cos-seat-state" data-tone="warning">
-                    {needs} need{needs === 1 ? 's' : ''} you
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                className="seat-chip"
-                data-warn={usage !== null && usage >= threshold - 10 ? '' : undefined}
-                aria-label={`${title} seat info: term ${term}, ${usage === null ? 'context not reported' : `${usage}% context`}, new term at ${threshold}%`}
-                onClick={() => openSeatInfo(entry.seat)}
-              >
-                Term {term}
-                <SeatMeter percentage={usage} threshold={threshold} />
-                {usage === null ? '–' : `${usage}%`}
-              </button>
-              <button
-                type="button"
-                className="seat-chip"
-                aria-label={`${title} seat info: ${checkIn?.nextRunAt ? `next check-in ${formatClock(checkIn.nextRunAt)}` : 'no check-in scheduled'}`}
-                onClick={() => openSeatInfo(entry.seat)}
-              >
-                <UiIcon name="clock" size={16} />
-                {checkIn?.nextRunAt ? `Check-in ${formatClock(checkIn.nextRunAt)}` : 'No check-in'}
-              </button>
-            </div>
+            <Fragment key={entry.seat}>
+              <SeatTermBanner summary={summary} />
+              <div className="seat-chat-row" role="group" aria-label={`${title} seat`}>
+                <button type="button" className="seat-chip" onClick={onOpenLedgers}>
+                  <UiIcon name="layers" size={16} />
+                  <b>Ledgers</b>
+                  {needs > 0 && (
+                    <span className="cos-seat-state" data-tone="warning">
+                      {needs} need{needs === 1 ? 's' : ''} you
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="seat-chip"
+                  data-warn={usage !== null && usage >= threshold - 10 ? '' : undefined}
+                  aria-label={`${title} seat info: term ${term}, ${usage === null ? 'context not reported' : `${usage}% context`}, new term at ${threshold}%`}
+                  onClick={() => openSeatInfo(entry.seat)}
+                >
+                  Term {term}
+                  <SeatMeter percentage={usage} threshold={threshold} />
+                  {usage === null ? '–' : `${usage}%`}
+                </button>
+                <button
+                  type="button"
+                  className="seat-chip"
+                  aria-label={`${title} seat info: ${checkIn?.nextRunAt ? `next check-in ${formatClock(checkIn.nextRunAt)}` : 'no check-in scheduled'}`}
+                  onClick={() => openSeatInfo(entry.seat)}
+                >
+                  <UiIcon name="clock" size={16} />
+                  {checkIn?.nextRunAt
+                    ? `Check-in ${formatClock(checkIn.nextRunAt)}`
+                    : 'No check-in'}
+                </button>
+              </div>
+            </Fragment>
           );
         }
+        const successor = entry.role === 'former_term' ? summary?.seat.currentTerm : null;
         return (
           <div key={entry.seat} className="seat-chat-row" role="group" aria-label={`${title} seat`}>
             <button type="button" className="seat-chip" onClick={() => openSeatInfo(entry.seat)}>
@@ -222,6 +224,11 @@ function SeatChatRowBody({
                 ? `${title} worker`
                 : `${title} · Term ${entry.term ?? '?'} ended · read-only history`}
             </button>
+            {successor && successor.chatId !== chatId && (
+              <Link className="seat-chip" to={`/chat/${encodeURIComponent(successor.chatId)}`}>
+                Open Term {successor.term}
+              </Link>
+            )}
           </div>
         );
       })}

@@ -196,6 +196,10 @@ import {
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
+import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import { installSeatTermGuard } from './seat-term-guard.js';
+import type { SeatRotationService } from './seat-rotation.js';
+import type { SessionPromptService } from './session-prompt-service.js';
 import { installSeatLedgerRuntime } from './session-ledger-tools.js';
 import { unifiedInboxRouter } from './unified-inbox-routes.js';
 import { discardInboxSource } from './unified-inbox.js';
@@ -313,7 +317,7 @@ import {
 import { CollaborationApplicationForwarding } from './collaboration-application-forwarding.js';
 import { createCollaborationRetainedArtifactPort } from './collaboration-retained-artifact-port.js';
 import { createApplicationCollaborationJoining } from './collaboration-application-joining.js';
-import { readAgentLibraryProfile } from './agent-library-transport.js';
+import { bindAgentLibraryTransport, readAgentLibraryProfile } from './agent-library-transport.js';
 import { createSymposiumProfileRouter } from './symposium-profile-routes.js';
 import { SymposiumProfileProposalStore } from './symposium-profile-proposals.js';
 import { initializeSessionLaunches, closeSessionLaunches } from './session-launch-controller.js';
@@ -6037,6 +6041,9 @@ const seatSnapshotSink: SeatSnapshotSink = (input) => {
 };
 installSeatLedgerRuntime({
   seats: seatStore,
+  // Slice 4 ships all three: automatic rotation (per seat policy), seat:<id>
+  // addressing, and check-ins and PR Watch that move with the seat.
+  capabilities: { rotation: true, seatAddress: true, seatCheckIns: true },
   needsYou: seatNeedsYou,
   ledgerView: seatLedgerView,
   changed: (_seatId, ledger) => {
@@ -6054,6 +6061,33 @@ installSeatLedgerRuntime({
     sseRegistry.broadcast('seats_changed', {});
   },
 });
+installSeatTermGuard(seatStore);
+// Automatic term rotation starts with the prompt queue it moves check-ins in.
+let seatRotation: SeatRotationService | undefined;
+export function startSeatRotation(prompts: SessionPromptService) {
+  if (seatRotation) return seatRotation;
+  const runtime = createSeatRotationRuntime({
+    seats: seatStore,
+    events: eventStore,
+    registry,
+    prompts,
+    sink: seatSnapshotSink,
+    needsYou: seatNeedsYou,
+    accounts: loadAccountProfiles,
+    launchPort: async () => (await import('./session-launch-runtime.js')).createSessionLaunchPort(),
+    bindOperator: (connectionId, auth) => bindAgentLibraryTransport(connectionId, auth),
+    isLoginCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
+    changed: () => sseRegistry.broadcast('seats_changed', {}),
+  });
+  prompts.setSeatHooks(runtime.hooks);
+  seatRotation = runtime.service;
+  seatRotation.start();
+  return seatRotation;
+}
+export function stopSeatRotation() {
+  seatRotation?.close();
+  seatRotation = undefined;
+}
 mountObservedRouter(
   app,
   '/api/seats',
@@ -6079,6 +6113,7 @@ mountObservedRouter(
       sseRegistry.broadcast('seats_changed', {});
       scheduleSeatFeedSync();
     },
+    rotation: () => seatRotation,
     bindingDecided: (request) =>
       notificationCenter.resolveSeatBindingRequest(
         request.chatId,

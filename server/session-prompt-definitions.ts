@@ -31,6 +31,12 @@ export const sessionPromptSchemas = {
     prompt: z.string().trim().min(1).max(16000).optional(),
     intervalMinutes: z.number().int().min(1).max(10080).optional(),
     maxRuns: z.number().int().min(1).max(1000).nullable().optional(),
+    seatCheckIn: z
+      .boolean()
+      .optional()
+      .describe(
+        'update: mark this timer as the Chief of Staff seat check-in (true) or unmark it; a marked check-in with no seat changes costs no model turn.',
+      ),
   }),
 };
 export const sessionPromptDefinitions = [

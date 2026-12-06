@@ -212,6 +212,9 @@ describe('observeSeatContext', () => {
     const capable = observeSeatContext('term-1', runtime)!.instructions;
     expect(capable).toContain('peers can also address the seat as seat:mitzo');
     expect(capable).toContain('they move to each new term');
+    // The term learns how to make its check-in cheap, including an existing timer.
+    expect(capable).toContain('SchedulePrompt with seatCheckIn: true');
+    expect(capable).toContain('SessionTimers update with seatCheckIn: true');
     expect(capable).toContain('starts automatically at 60% context');
     seats.updateSeat('mitzo', { rotation: { mode: 'manual', contextPercent: 80 } });
     expect(observeSeatContext('term-1', runtime)!.instructions).toContain(

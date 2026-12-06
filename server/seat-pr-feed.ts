@@ -230,7 +230,10 @@ export function createSeatPrFeed(deps: {
       const owner = existing?.data.ownerChatId;
       // One owner per PR. Another chat watching the same open PR (often the
       // seat term) never displaces a member owner; a worker takes it from the term.
-      if (owner && owner !== chatId && deps.seats.feedSeat(owner) === seatId) {
+      // A former term's rows pass to whoever now watches the PR in the seat (the
+      // new term after a rotation), with their hand-set fields.
+      const ownerRetired = !!owner && deps.seats.chatRole(owner)?.role === 'former_term';
+      if (owner && owner !== chatId && !ownerRetired && deps.seats.feedSeat(owner) === seatId) {
         const term = deps.seats.seat(seatId).currentTerm?.chatId;
         if (!(owner === term && deps.seats.memberships(chatId).some((m) => m.role === 'worker')))
           return [];
