@@ -300,6 +300,44 @@ it('edits the seat charters (null restores the default) without touching the sna
   expect(seats.seat('mitzo').charter).toBeNull();
 });
 
+it('serves stored ledgers through the reader view, so Workers carry live runtime state', async () => {
+  const viewed = express();
+  viewed.use(express.json());
+  viewed.use(
+    '/api/seats',
+    seatRouter({
+      seats,
+      sink,
+      needsYou: (seat, scope) => ({
+        ledger: 'needs_you',
+        seat,
+        scope,
+        generatedAt: 1,
+        count: 0,
+        items: [],
+      }),
+      operatorAuth: (_req, _res, next) => next(),
+      telosItemExists: () => true,
+      ledgerView: (seatId, ledger) => ({
+        ...seats.ledger(seatId, ledger),
+        runtime: {
+          w1: {
+            chatId: 'w1',
+            title: 'Worker',
+            state: 'idle',
+            lastActivityAt: 5,
+            telosItemId: null,
+            prs: [],
+          },
+        },
+      }),
+    }),
+  );
+  seats.seedDefaultSeats();
+  const body = (await request(viewed).get('/api/seats/mitzo/ledgers/workers').expect(200)).body;
+  expect(body).toMatchObject({ ledger: 'workers', runtime: { w1: { state: 'idle' } } });
+});
+
 it('refuses a seat whose Telos snapshot item does not exist', async () => {
   const refused = await request(app)
     .post('/api/seats')

@@ -20,7 +20,7 @@ import {
  */
 
 const LOOP = `How to run the loop cheaply:
-- The ledgers ARE the seat's state. Keep merge_queue, workers, decisions and incidents current at every check-in. Never keep private state files or hand-written handover notes; your successor term reads the same ledgers.
+- The ledgers ARE the seat's state. Keep merge_queue, workers, decisions and incidents current at every check-in; PR Watch fills merge_queue CI and review state (you add order, deploy and notes, never hand-copy CI or review state). Never keep private state files or hand-written handover notes; your successor term reads the same ledgers.
 - Wake on events, don't poll: PR Watch wakes you on CI, Centaur verdicts, review threads, conflicts and merges for the PRs it watches; workers report to you. Between events keep exactly one check-in timer for the seat (the seat context says who owns it). Never add sleep loops or extra timers.
 - Message workers only for blockers, decisions or handoffs; no status pings or acknowledgement loops.
 - Reply to Dimitri in at most 5 lines, with chat links written as [title](/chat/<uuid>).

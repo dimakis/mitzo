@@ -8,10 +8,12 @@ import {
   SEAT_ID_PATTERN,
   STORED_SEAT_LEDGERS,
   SeatRotationPolicy,
+  mergeQueueKey,
   seatLabelPolicy,
   seatLedgerEntrySchemas,
   type SeatCreateInput,
   type SeatHistoryCounts,
+  type SeatLedgerEntryData,
   type SeatUpdateInput,
   type SeatBindingRequest,
   type SeatChatMembership,
@@ -57,6 +59,7 @@ export type SeatErrorCode =
   | 'binding_not_found'
   | 'binding_not_pending'
   | 'binding_request_conflict'
+  | 'seat_worker_elsewhere'
   | 'handover_ledgers_changed';
 
 export class SeatError extends Error {
@@ -136,6 +139,21 @@ export function seatIdFromTitle(title: string): string {
 const HISTORY_LIMIT = 50;
 /** Author of a change made by the signed-in operator in the Mitzo UI. */
 export const OPERATOR_AUTHOR = 'operator';
+/**
+ * Author of Merge queue rows filled from PR Watch observations (slice 5). Only
+ * host composition writes as it (`system: 'pr-watch'`), never tool input, and
+ * only Merge queue rows keyed by their own PR.
+ */
+export const PR_WATCH_AUTHOR = 'pr-watch';
+/** Merge queue fields only PR Watch sets; other writers keep the row's values. */
+export const PR_WATCH_FIELDS = [
+  'threads',
+  'mergeable',
+  'gateReady',
+  'readySince',
+  'ownerChatId',
+  'openedAt',
+] as const;
 /** The single pre-permanent seat slice 1 shipped; folded into `mitzo` when empty. */
 const LEGACY_SEAT_ID = 'chief-of-staff';
 
@@ -448,6 +466,7 @@ export class SeatStore {
         seat: seat.id,
         chatId,
       });
+    if (role === 'worker') this.assertSingleWorkerSeat(seat.id, chatId);
     if (role === 'term') {
       const held = memberships.find((entry) => entry.seat !== seat.id && entry.role === 'term');
       if (held)
@@ -465,6 +484,42 @@ export class SeatStore {
       throw new SeatError('seat_archived', 'This seat is archived; its history is read-only', {
         seat: seat.id,
       });
+  }
+
+  /**
+   * A worker registers to one seat: its PRs and reports feed exactly one Merge
+   * queue and Workers ledger. Remove it from the other seat first.
+   */
+  private assertSingleWorkerSeat(seatId: string, chatId: string) {
+    const other = this.memberships(chatId).find(
+      (entry) =>
+        entry.seat !== seatId &&
+        entry.role === 'worker' &&
+        this.seat(entry.seat).archivedAt === null,
+    );
+    if (other)
+      throw new SeatError(
+        'seat_worker_elsewhere',
+        'This chat is already a worker of another seat',
+        {
+          seat: seatId,
+          chatId,
+          workerSeat: other.seat,
+        },
+      );
+  }
+
+  /** The seat whose Merge queue receives this chat's PRs: the seat it holds
+   * the current term of, else the one seat it works for. */
+  feedSeat(chatId: string): string | null {
+    // An archived seat is read-only history: it receives no new PRs.
+    const memberships = this.memberships(chatId).filter(
+      (entry) => this.seat(entry.seat).archivedAt === null,
+    );
+    const term = memberships.find((entry) => entry.role === 'term');
+    if (term) return term.seat;
+    const workers = memberships.filter((entry) => entry.role === 'worker');
+    return workers.length === 1 ? workers[0]!.seat : null;
   }
 
   /**
@@ -605,6 +660,11 @@ export class SeatStore {
 
   close() {
     this.db.close();
+  }
+
+  /** Run a read-then-append as one write transaction (host feeds only). */
+  transact<T>(work: () => T): T {
+    return this.db.transaction(work).immediate();
   }
 
   /**
@@ -812,6 +872,23 @@ export class SeatStore {
       .transaction(() => {
         const seat = this.seat(id);
         if (seat.archivedAt === null) return seat;
+        // A worker of an archived seat may have joined another seat since.
+        // Restoring would put it in two active seats, so its PRs would feed
+        // neither Merge queue: refuse until it is removed from one of them.
+        for (const row of this.ledger(id, 'workers').entries) {
+          const other = this.memberships(row.key).find(
+            (entry) =>
+              entry.seat !== id &&
+              entry.role === 'worker' &&
+              this.seat(entry.seat).archivedAt === null,
+          );
+          if (other)
+            throw new SeatError(
+              'seat_worker_elsewhere',
+              'A worker of this seat now works for another seat; remove it from one seat first',
+              { seat: id, chatId: row.key, workerSeat: other.seat },
+            );
+        }
         this.db
           .prepare('UPDATE seats SET archived_at=NULL, sort=?, revision=revision+1 WHERE id=?')
           .run(this.nextSort(), id);
@@ -1248,6 +1325,8 @@ export class SeatStore {
     entries: SeatLedgerEntryInput[];
     /** Set only by operator-authenticated routes, never from tool input. */
     operator?: boolean;
+    /** Set only by host composition (the PR Watch feed), never from tool input. */
+    system?: typeof PR_WATCH_AUTHOR;
   }): AppendReceipt {
     if (input.ledger === 'needs_you')
       throw new SeatError(
@@ -1316,6 +1395,26 @@ export class SeatStore {
         seat: input.seatId,
         ledger,
       });
+    if (
+      input.system &&
+      (input.operator ||
+        input.chatId !== PR_WATCH_AUTHOR ||
+        ledger !== 'merge_queue' ||
+        entries.some((entry) =>
+          entry.op === 'close'
+            ? !/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/.test(entry.key)
+            : entry.key !==
+              mergeQueueKey(
+                (entry.data as SeatLedgerEntryData['merge_queue']).pr.repo,
+                (entry.data as SeatLedgerEntryData['merge_queue']).pr.number,
+              ),
+        ))
+    )
+      throw new SeatError(
+        'ledger_writer_unauthorized',
+        'PR Watch writes only Merge queue rows keyed by their own pull request',
+        { seat: input.seatId, ledger },
+      );
     if (new Set(entries.map((entry) => entry.key)).size !== entries.length)
       throw new SeatError('ledger_entry_invalid', 'A write may change each key once', { ledger });
     const fingerprint = createHash('sha256')
@@ -1368,7 +1467,7 @@ export class SeatStore {
               entry.key === input.chatId &&
               (entry.data as { chatId: string }).chatId === input.chatId,
           );
-        if (role !== 'term' && !ownReport && !input.operator)
+        if (role !== 'term' && !ownReport && !input.operator && !input.system)
           throw new SeatError(
             'ledger_writer_unauthorized',
             role === 'worker'
@@ -1391,6 +1490,9 @@ export class SeatStore {
                 'This worker chat belongs to a seat of the other class',
                 { seat: seat.id, chatId: entry.key, conflictingSeat: other },
               );
+            // A new worker row: the chat may work for one seat only.
+            if (!this.memberships(entry.key).some((m) => m.seat === seat.id && m.role === 'worker'))
+              this.assertSingleWorkerSeat(seat.id, entry.key);
           }
         const current = this.ledgerRevisions(seat.id)[ledger];
         if (current !== input.expectedRevision)
@@ -1404,6 +1506,23 @@ export class SeatStore {
               currentRevision: current,
             },
           );
+        // The ready signal must reflect observed evidence: only PR Watch sets
+        // its fields. Anyone else's write keeps the row's current values (so a
+        // term can annotate order or a note on a copy of the row) or drops them.
+        if (ledger === 'merge_queue' && !input.system)
+          for (const entry of entries) {
+            if (entry.op !== 'upsert') continue;
+            const data = entry.data as Record<string, unknown>;
+            const prior = this.db
+              .prepare(
+                "SELECT data FROM seat_ledger_rows WHERE seat_id=? AND ledger='merge_queue' AND key=?",
+              )
+              .get(seat.id, entry.key) as { data: string } | undefined;
+            const kept = prior ? (JSON.parse(prior.data) as Record<string, unknown>) : {};
+            for (const field of PR_WATCH_FIELDS)
+              if (kept[field] === undefined) delete data[field];
+              else data[field] = kept[field];
+          }
         const revision = current + 1;
         const at = this.now();
         const termNumber = seat.currentTerm?.term ?? 0;

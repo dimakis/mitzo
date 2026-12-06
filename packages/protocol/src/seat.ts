@@ -179,6 +179,19 @@ export const MergeQueueEntryData = z.strictObject({
   deployReadySha: sha.optional(),
   postDeployChecks: z.array(text(240)).max(20).optional(),
   note: text(1000).optional(),
+  // Filled by the PR Watch feed (slice 5). Only PR Watch sets these; any
+  // other writer's values are replaced by the row's current ones.
+  /** Open review threads on the head (see docs: GitHub REST shows no resolution). */
+  threads: z.number().int().nonnegative().optional(),
+  mergeable: z.enum(['yes', 'no', 'unknown']).optional(),
+  /** Every condition PR Watch observes for the exact-head merge gate holds. */
+  gateReady: z.boolean().optional(),
+  /** When gateReady last became true (epoch ms); kept while it stays true. */
+  readySince: z.number().int().nonnegative().optional(),
+  /** The chat that pushed and watches this PR. */
+  ownerChatId: text(200).optional(),
+  /** When the PR was opened on GitHub (epoch ms). */
+  openedAt: z.number().int().nonnegative().optional(),
 });
 /** Workers roster. A worker's own report must use its own chat id. */
 export const WorkerEntryData = z.strictObject({
@@ -188,7 +201,31 @@ export const WorkerEntryData = z.strictObject({
   state: z.enum(['live', 'busy', 'idle', 'stuck', 'offline']),
   lastReport: text(2000).optional(),
   reportsTo: text(200).optional(),
+  /** What the worker is doing now, in its own words. */
+  task: text(240).optional(),
+  /** The Telos slice or item the worker owns. */
+  telosItemId: text(200).optional(),
+  /** Pull requests the worker reports, as `owner/name#number`. */
+  prs: z
+    .array(z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/))
+    .max(20)
+    .optional(),
 });
+/** Merge queue row key for a pull request: `owner/name#number` (GitHub casing). */
+export const mergeQueueKey = (repo: string, number: number) => `${repo}#${number}`;
+/**
+ * Live state of a worker chat, derived from the Mitzo runtime at read time and
+ * never stored: busy (a turn is running or waiting on you), idle (open, no
+ * turn), offline (no live session). PRs are the open merge-queue rows the chat owns.
+ */
+export interface SeatWorkerRuntime {
+  chatId: string;
+  title: string | null;
+  state: 'busy' | 'idle' | 'offline';
+  lastActivityAt: number | null;
+  telosItemId: string | null;
+  prs: string[];
+}
 /** Decisions always link to the user's source message. */
 export const DecisionEntryData = z.strictObject({
   decision: text(2000),
@@ -265,6 +302,8 @@ export interface SeatLedgerView<L extends StoredSeatLedgerName = StoredSeatLedge
   updatedAt: number | null;
   /** Current rows (latest upsert per key, closed rows removed), ordered by key. */
   entries: SeatLedgerEntry<L>[];
+  /** Workers only: live runtime state per worker chat id (derived, never stored). */
+  runtime?: Record<string, SeatWorkerRuntime>;
 }
 
 export interface SeatTerm {
@@ -363,9 +402,12 @@ export type NeedsYouScope = z.infer<typeof NeedsYouScope>;
 export interface NeedsYouItem {
   /** Notification id (the Inbox row this view is derived from). */
   id: string;
-  /** resume: timers Mitzo stopped retrying, offered as one operator resume.
-   * disk: free space is below the floor, so new chats, workspaces and sub-agents are refused. */
-  kind: 'approval' | 'question' | 'inbox' | 'resume' | 'disk';
+  /**
+   * resume: timers Mitzo stopped retrying, offered as one operator resume.
+   * disk: free space is below the floor, so new chats, workspaces and sub-agents are refused.
+   * merge_ready: gate-ready merge-queue PRs whose owner chat is offline or idle.
+   */
+  kind: 'approval' | 'question' | 'inbox' | 'resume' | 'disk' | 'merge_ready';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -410,6 +452,8 @@ export interface NeedsYouView {
   count: number;
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
+  /** Seat-derived sources that failed for this read; their items are missing. */
+  unavailable?: Array<'merge_ready'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;
