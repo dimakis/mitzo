@@ -59,6 +59,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { OwnedCodexLifecycleBridge } from '../owned-codex-lifecycle-bridge.js';
 import { OwnedLocalCodexChatAdmission } from '../owned-local-codex-chat-admission.js';
 import type { FrozenHostCodexBootstrapLease } from '../frozen-host-codex-bootstrap.js';
+import { CHAT_GH_CONFIG_DIRECTORY } from '../home-credential-stores.js';
 const cleanup: (() => void)[] = [];
 const binding = {
   accountId: 'personal',
@@ -1687,6 +1688,7 @@ describe('host GitHub login for native commands', () => {
     expect(resolve).toHaveBeenCalledOnce();
     expect(config['shell_environment_policy.set']).toEqual({
       GH_TOKEN: 'gho_fixtureLogin',
+      GH_CONFIG_DIR: CHAT_GH_CONFIG_DIRECTORY,
       GH_PROMPT_DISABLED: '1',
       GH_NO_UPDATE_NOTIFIER: '1',
       GIT_TERMINAL_PROMPT: '0',

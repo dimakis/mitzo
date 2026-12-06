@@ -95,6 +95,15 @@ export const HOME_CREDENTIAL_STORES: ReadonlyArray<
  */
 export const MAX_NATIVE_POLICY_ROOTS = 512;
 
+/**
+ * `GH_CONFIG_DIR` for chat commands that receive the host login as GH_TOKEN.
+ * gh refuses to run when its existing config file is unreadable (the sandbox
+ * denies ~/.config/gh), but treats a missing directory as defaults. This path
+ * never exists and cannot be created by the operator account, so gh uses
+ * built-in defaults plus GH_TOKEN and never touches the denied store.
+ */
+export const CHAT_GH_CONFIG_DIRECTORY = '/var/empty/mitzo-chat-gh-config';
+
 /** Absolute (not yet canonicalized) store paths for one home directory. */
 export function homeCredentialStoreRoots(home: string = homedir()): string[] {
   if (!isAbsolute(home)) throw new Error('Home directory must be absolute');

@@ -115,7 +115,8 @@ const { codexNativeExecutionPolicy, codexNativePermissionProfiles } =
   await import('../server/codex-native-execution-policy.ts');
 // Synthetic canaries in every catalogued home credential store under the
 // fixture HOME (root). Probes compare inside the sandbox and print nothing.
-const { HOME_CREDENTIAL_STORES } = await import('../server/home-credential-stores.ts');
+const { HOME_CREDENTIAL_STORES, CHAT_GH_CONFIG_DIRECTORY } =
+  await import('../server/home-credential-stores.ts');
 // Same fixed locations as server/host-github-credential.ts HOST_GH_EXECUTABLES
 // (not imported: that module loads the controller logger).
 const HOST_GH_EXECUTABLES = ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh'];
@@ -388,7 +389,9 @@ try {
     const ghAllowed = await ghProtocol(profile, ghControl);
     assert.equal(ghAllowed.exitCode, 0, `${profile} gh control ${JSON.stringify(ghAllowed)}`);
     assert.equal(ghAllowed.stdout.trim(), 'ssh', `${profile} gh control must read its config`);
-    const ghDenied = await ghProtocol(profile);
+    // Production environment: GH_CONFIG_DIR points away from the denied store
+    // (an unreadable existing ~/.config/gh makes gh exit), HOME still holds it.
+    const ghDenied = await ghProtocol(profile, CHAT_GH_CONFIG_DIRECTORY);
     assert.equal(ghDenied.exitCode, 0, `${profile} gh denied config ${JSON.stringify(ghDenied)}`);
     assert.equal(ghDenied.stdout.trim(), 'https', `${profile} gh read the denied config store`);
     for (const store of homeStores) {
@@ -702,7 +705,7 @@ try {
           contentRead: 'denied',
           directoryList: 'denied',
           ordinaryHomeControl: 'allowed',
-          nativeGhWithDeniedConfigStore: 'works with GH_TOKEN; config unread',
+          nativeGhWithDeniedConfigStore: 'works with GH_TOKEN and GH_CONFIG_DIR; store unread',
         },
         workspaceWrite: 'allowed',
         runtimeScratch: {

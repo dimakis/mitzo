@@ -27,6 +27,7 @@ import {
   projectPrivateNativeFileHelperRequest,
   type NativeReadAnchor,
 } from './native-file-operation.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './home-credential-stores.js';
 const log = createLogger('sandboxed-command');
 
 export interface SandboxedCommandOptions {
@@ -213,7 +214,7 @@ export async function executePrivateNativeFileHelper(options: PrivateNativeFileH
   );
   const maxOutputBytes = privateData(options, 'maxOutputBytes');
   const deniedRoots = freezeNativeReadExclusions(
-    privateArray(privateData(options, 'deniedRoots'), 256) as string[],
+    privateArray(privateData(options, 'deniedRoots'), MAX_NATIVE_POLICY_ROOTS) as string[],
   );
   if (
     !privateLiteral(cwd) ||
@@ -405,7 +406,7 @@ export async function executePrivateRepositoryStagingCheckout(
   const baseOid = privateData(options, 'baseOid'),
     objectFormat = privateData(options, 'objectFormat');
   const deniedRoots = freezeNativeReadExclusions(
-    privateArray(privateData(options, 'deniedRoots'), 256) as string[],
+    privateArray(privateData(options, 'deniedRoots'), MAX_NATIVE_POLICY_ROOTS) as string[],
   );
   if (
     typeof sync !== 'function' ||
