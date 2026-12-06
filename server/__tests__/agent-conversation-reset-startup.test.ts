@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -44,10 +45,30 @@ async function useQuery(events: Array<Record<string, unknown>> | Error) {
   });
 }
 
+// Transform the chat module graph once, outside any test's duration budget;
+// each test still imports a fresh instance after resetModules.
+beforeAll(async () => {
+  const warm = await mkdtemp(join(tmpdir(), 'mitzo-agent-reset-warm-'));
+  vi.stubEnv('REPO_PATH', warm);
+  vi.stubEnv('MITZO_CODEX_PRIVATE_DIR', join(warm, 'private'));
+  vi.stubEnv('WORKTREE_ENABLED', 'false');
+  try {
+    const warmed = await import('../chat.js');
+    warmed.registry.dispose();
+    warmed.eventStore.close();
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(warm, { recursive: true, force: true });
+  }
+}, 30_000);
+
 beforeEach(async () => {
   vi.resetModules();
   calls = [];
   root = await mkdtemp(join(tmpdir(), 'mitzo-agent-reset-'));
+  // A resume is honoured only in a git workspace; otherwise startChat starts
+  // fresh and the test would pass or fail with the host's TMPDIR.
+  execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'pipe' });
   vi.stubEnv('REPO_PATH', root);
   vi.stubEnv('MITZO_CODEX_PRIVATE_DIR', join(root, 'private'));
   vi.stubEnv('WORKTREE_ENABLED', 'false');
