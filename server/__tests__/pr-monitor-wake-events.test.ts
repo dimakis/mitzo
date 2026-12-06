@@ -120,7 +120,7 @@ function fixture(options: { published?: (view: PrMonitorObservation) => void } =
             items: r.resource === 'ci' ? github.ci : github.reviews,
             hasNext: false,
             ...(r.resource === 'reviews' && github.headThreads !== undefined
-              ? { headThreads: github.headThreads }
+              ? { threads: github.headThreads }
               : {}),
           },
   }));
@@ -424,11 +424,9 @@ it('reports merge conflicts and only new top-level review threads on the current
         findings: [],
       },
     ],
-    // The Merge queue counts every reviewer's top-level thread on this head
-    // (501 and the drive-by 504), but only eligible reviewers wake the chat.
-    headThreads: 2,
     hasNext: false,
-    // Every top-level thread on this head counts, whoever opened it.
+    // Every top-level thread on this head counts, whoever opened it,
+    // including the Centaur review's inline thread 505; only eligible reviewers wake the chat.
     threads: 3,
   });
 });
@@ -466,12 +464,12 @@ it('publishes gate-style CI, head threads and the PR open time, and forwards eac
   const f = fixture({ published: (view) => published.push(view) });
   f.github.createdAt = 500;
   f.github.headThreads = 1;
-  // A skipped job passes the merge gate but not PR Watch's all-passed CI.
+  // A skipped job passes both the merge gate and PR Watch's CI, as on GitHub.
   f.github.ci = [job('passed'), job('skipped', { id: 'job-2', slot: 'workflow:1/job:lint' })];
   f.github.reviews = [centaur('merge')];
   await f.observe();
   expect(f.view().snapshot).toMatchObject({
-    ci: 'partial',
+    ci: 'passed',
     ciGate: 'green',
     threads: 1,
     openedAt: 500,
