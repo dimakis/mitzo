@@ -153,6 +153,61 @@ describe('Seat charter editor', () => {
     expect(patches()[1]).toEqual({ charter: 'Mine', expectedRevision: 5 });
   });
 
+  it('adopts the other charter changed elsewhere instead of reverting it', async () => {
+    await open(seat());
+    fireEvent.change(field(), { target: { value: 'Mine' } });
+    route('PATCH', SEAT_URL, { status: 'refused', code: 'seat_revision_conflict' }, 409);
+    // Someone else set the worker charter; this form only changed the term charter.
+    route('GET', SEAT_URL, detail(seat({ revision: 5, workerCharter: 'Theirs' })));
+    fireEvent.click(save());
+    await settle();
+    // No clash: the untouched worker charter takes the latest copy.
+    expect(screen.queryByRole('button', { name: 'Keep my draft' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Worker charter' }));
+    expect(field().value).toBe('Theirs');
+    route('PATCH', SEAT_URL, seat({ revision: 6, charter: 'Mine', workerCharter: 'Theirs' }));
+    fireEvent.click(save());
+    await settle();
+    expect(patches()[1]).toEqual({ charter: 'Mine', expectedRevision: 5 });
+  });
+
+  it('keeps an untouched charter at its latest copy when keeping the draft', async () => {
+    await open(seat());
+    fireEvent.change(field(), { target: { value: 'Mine' } });
+    route('PATCH', SEAT_URL, { status: 'refused', code: 'seat_revision_conflict' }, 409);
+    // Both charters changed elsewhere; only the term charter clashes with this draft.
+    route(
+      'GET',
+      SEAT_URL,
+      detail(seat({ revision: 5, charter: 'Their term', workerCharter: 'Their workers' })),
+    );
+    fireEvent.click(save());
+    await settle();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep my draft' }));
+    route(
+      'PATCH',
+      SEAT_URL,
+      seat({ revision: 6, charter: 'Mine', workerCharter: 'Their workers' }),
+    );
+    fireEvent.click(save());
+    await settle();
+    expect(patches()[1]).toEqual({ charter: 'Mine', expectedRevision: 5 });
+  });
+
+  it('treats its own write arriving by refresh as no conflict', async () => {
+    await open(seat());
+    fireEvent.change(field(), { target: { value: 'Mine' } });
+    // An earlier unconfirmed save was applied: the refreshed copy already holds this draft.
+    route('PATCH', SEAT_URL, { status: 'refused', code: 'seat_revision_conflict' }, 409);
+    route('GET', SEAT_URL, detail(seat({ revision: 5, charter: 'Mine' })));
+    fireEvent.click(save());
+    await settle();
+    expect(screen.queryByText(/charters changed elsewhere/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Keep my draft' })).toBeNull();
+    expect(field().value).toBe('Mine');
+    expect(save().disabled).toBe(true);
+  });
+
   it('discards the draft for the latest copy on request', async () => {
     await open(seat());
     fireEvent.change(field(), { target: { value: 'Mine' } });

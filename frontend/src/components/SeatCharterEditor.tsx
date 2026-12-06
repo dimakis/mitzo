@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import type { SeatDetail, SeatRecord } from '@mitzo/protocol';
 import { SeatRequestError, seatMutation, useSeatDetail } from '../hooks/useCosSeat';
 import {
+  CHARTER_KINDS,
   CHARTER_MAX_CHARS,
   charterChanges,
   charterSource,
@@ -18,7 +19,6 @@ const charters = (seat: SeatRecord): Charters => ({
   term: storedCharter(seat, 'term'),
   worker: storedCharter(seat, 'worker'),
 });
-const sameCharters = (a: Charters, b: Charters) => a.term === b.term && a.worker === b.worker;
 const KIND_LABEL: Record<CharterKind, string> = { term: 'Term charter', worker: 'Worker charter' };
 
 type Message = { error: boolean; text: string } | null;
@@ -37,14 +37,30 @@ function SeatCharterForm({ detail, refresh }: { detail: SeatDetail; refresh: () 
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<Message>(null);
   const archived = live.archivedAt !== null;
+  const latest = charters(live);
+  const saved = (entry: CharterKind) => normalizeCharter(live, entry, draft[entry]);
+  // Charters this form changed from the copy it started from.
+  const edited = (entry: CharterKind) => saved(entry) !== base.charters[entry];
+  // A clash: someone else changed a charter this form also changed, to something else.
+  const clash = (entry: CharterKind) =>
+    latest[entry] !== base.charters[entry] && edited(entry) && latest[entry] !== saved(entry);
   // Only a newer live copy can conflict; an older one is a read that predates our own save.
-  const conflict = live.revision > base.revision && !sameCharters(charters(live), base.charters);
+  const newer = live.revision > base.revision;
+  const conflict = newer && CHARTER_KINDS.some(clash);
 
-  // A newer revision that left the charters alone (title, rotation, a term) is not a conflict.
+  // A newer revision without a clash is absorbed: unrelated seat edits, a charter this
+  // form didn't touch (adopted as it now is), or our own write arriving by refresh.
   useEffect(() => {
-    if (live.revision > base.revision && sameCharters(charters(live), base.charters))
-      setBase((current) => ({ ...current, revision: live.revision }));
-  }, [live, base]);
+    if (!newer || CHARTER_KINDS.some(clash)) return;
+    setDraft((current) => {
+      const next = { ...current };
+      for (const entry of CHARTER_KINDS) if (!edited(entry)) next[entry] = latest[entry];
+      return next;
+    });
+    setBase({ revision: live.revision, charters: latest });
+    // Recomputed from `live`, `base` and `draft` on every render; those are the inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live, base, draft]);
 
   const text = draft[kind] ?? defaultCharter(live, kind);
   const usesDefault = normalizeCharter(live, kind, draft[kind]) === null;
@@ -97,8 +113,15 @@ function SeatCharterForm({ detail, refresh }: { detail: SeatDetail; refresh: () 
     setMessage(null);
   }
   function keepDraft() {
-    // Rebase onto the latest revision; Save then replaces the newer charters.
-    setBase({ revision: live.revision, charters: charters(live) });
+    // Rebase onto the latest revision. Only charters this form changed keep the
+    // draft (Save then replaces those); any other charter takes the latest copy,
+    // so another person's edit to it is never reverted.
+    setDraft((current) => {
+      const next = { ...current };
+      for (const entry of CHARTER_KINDS) if (!edited(entry)) next[entry] = latest[entry];
+      return next;
+    });
+    setBase({ revision: live.revision, charters: latest });
     setMessage(null);
   }
 

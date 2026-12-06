@@ -116,6 +116,7 @@ describe('seat charters', () => {
       'the same job red twice on one head',
       'base is not current main: never merge',
       'Sequence landing turns one PR at a time',
+      "close only rows it doesn't own (a close carries no data)",
       'gh pr update-branch N -R dimakis/mitzo once',
       'When two PRs are ready together, you call the order',
       'Main red: open an incident',
@@ -125,6 +126,8 @@ describe('seat charters', () => {
       'Bad rows: no owner or next action; merged PRs left open; an empty workers ledger',
     ])
       expect(mitzo).toContain(part);
+    // The store refuses a close that carries data; never ask for a note on close.
+    expect(mitzo).not.toMatch(/close[^.]*\bnote\b/i);
     // Every default fits the editor, so an edited copy of it can be saved.
     for (const text of [...Object.values(DEFAULT_SEAT_CHARTERS), DEFAULT_WORKER_CHARTER])
       expect(text.length).toBeLessThanOrEqual(SEAT_CHARTER_MAX_CHARS);

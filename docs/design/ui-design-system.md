@@ -3328,10 +3328,12 @@ and Worker charter (an unsaved charter shows an accent dot with a screen-reader
 at least 18rem tall for long instructions) prefilled with the effective text,
 with a character count against the 8000 limit in the error colour when over it.
 **Save charters** sends only changed charters with the revision the editor
-opened from; emptied or default text saves as the default. A change elsewhere
-that leaves the charters alone is absorbed; a change to them, or a refused stale
-save, keeps the draft and offers **Use the latest** or **Keep my draft** in a
-`.seat-confirm` alert. **Restore the default** and **Done**/**Discard changes**
+opened from; emptied or default text saves as the default. A newer copy is
+absorbed when it doesn't clash: unrelated seat edits, a charter this editor
+didn't change (it takes the latest text) or this editor's own write arriving by
+refresh. Only another change to a charter this editor changed keeps the draft and
+offers **Use the latest** or **Keep my draft** in a `.seat-confirm` alert; Keep
+my draft still takes the latest copy of any charter it didn't change. **Restore the default** and **Done**/**Discard changes**
 follow; an archived seat's field is read-only with a muted notice. The offline
 sweep (`tests/offline/cos-seat.spec.ts`) opens it from Seat info at 320px and
 desktop, checks overflow, the field width and 44px controls, and the saved body.

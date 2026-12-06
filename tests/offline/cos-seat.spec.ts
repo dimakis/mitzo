@@ -984,7 +984,7 @@ test('Seat info opens the charter editor, which fits a phone and saves only the 
   await page.goto('/chat/seat-term-3');
   await page
     .getByRole('group', { name: 'Mitzo seat' })
-    .getByRole('button', { name: /Mitzo seat info/ })
+    .getByRole('button', { name: /^Mitzo seat info: term 3/ })
     .click();
   const info = page.getByRole('dialog', { name: 'Mitzo seat' });
   const charter = info.getByRole('region', { name: 'Charter' });

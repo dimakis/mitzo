@@ -205,8 +205,10 @@ characters; `null` restores the default; the edit bumps the seat revision like
 any other). In the app, Seat info → **Charter** shows where each comes from and
 **Edit charter** opens the editor (see the UI design contract, "Permanent seat
 entry points"): it saves only changed charters from the revision it opened,
-absorbs unrelated seat edits and, when the charters changed elsewhere, keeps the
-draft and offers the latest copy or keeping the draft. Changes reach the term
+absorbs unrelated seat edits and charters it didn't change, and only when a
+charter it changed was also changed elsewhere keeps the draft and offers the
+latest copy or keeping the draft (never reverting the other charter). Changes
+reach the term
 at its next turn.
 
 **Delivery.** `server/seat-context.ts` reads the seat store fresh for the chat
