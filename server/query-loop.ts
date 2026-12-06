@@ -50,6 +50,12 @@ import { uncertainOperationsNotice } from './uncertain-operations-notice.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
 import { ClaudeMessageRetractions } from './claude-message-retractions.js';
 import { retainRuntimeFailure } from './runtime-failure-diagnostics.js';
+import {
+  cleanupMissingAgentConversationRuntime,
+  isMissingAgentConversation,
+  missingAgentConversationNotice,
+  recordMissingAgentConversation,
+} from './agent-conversation-missing.js';
 const log = createLogger('query-loop');
 
 /** Truncate text for trace/log payloads, returning a truncated flag when clipped. */
@@ -122,6 +128,8 @@ interface SdkResultEvent {
   modelUsage?: Record<string, { contextWindow?: unknown; maxOutputTokens?: unknown }>;
   is_error?: boolean;
   provider_failure?: ProviderFailure;
+  /** Error results carry the CLI's own failure messages. */
+  errors?: unknown;
   usage?: {
     input_tokens?: number;
     output_tokens?: number;
@@ -276,6 +284,8 @@ export interface QueryLoopOptions {
   onResultDelivered?: () => Promise<void>;
   /** Historical completed use; a model is included only when observed from the provider. */
   onSuccessfulAccountUse?: (binding: AccountUseBinding) => void;
+  /** The provider's first event arrived; `failed` when it was an error result. */
+  onFirstSdkEvent?: (failed: boolean) => void;
 }
 
 type FinalizationFailure = { cause: unknown };
@@ -917,6 +927,15 @@ async function _runQueryLoopInner(
         if (!firstEventReceived) {
           firstEventReceived = true;
           clearTimeout(firstEventTimer);
+          try {
+            options?.onFirstSdkEvent?.(msg.type === 'result' && msg.is_error === true);
+          } catch (cause) {
+            log.warn('First SDK event observer failed', {
+              code: 'first_sdk_event_observer_failed',
+              clientId,
+              errorName: cause instanceof Error ? cause.name : typeof cause,
+            });
+          }
           reportFirstEventOutcome(
             msg.type === 'result' && msg.is_error === true
               ? new Error('Provider returned an error result as its first event')
@@ -1178,6 +1197,33 @@ async function _runQueryLoopInner(
                     : 'The last tool did not finish successfully and the agent ended the turn without a follow-up. You can send a message to continue. Check the tool result before retrying.'),
               }),
             );
+          }
+          // Claude Code could not resume this chat's saved conversation: the CLI
+          // exited before running anything. Without a named notice the turn
+          // ended silently, and every later resume failed the same way.
+          const missingSessionId =
+            (typeof msg.session_id === 'string' && msg.session_id) || resolvedSessionId;
+          if (
+            isError &&
+            !providerFailure &&
+            missingSessionId &&
+            isMissingAgentConversation(result.errors)
+          ) {
+            const noticeSeq = emit(
+              missingAgentConversationNotice(missingSessionId),
+              missingSessionId,
+            );
+            recordMissingAgentConversation(store, missingSessionId, noticeSeq, 'provider_result');
+            // The CLI has already exited. End the session before announcing the
+            // turn's end, so a message sent at once takes the fresh-start path
+            // instead of joining an input queue that nothing will read again.
+            cleanupMissingAgentConversationRuntime(() => {
+              currentSession.inputQueue?.close();
+              store?.setSessionState(missingSessionId, 'ENDED', {
+                clientId,
+                reason: 'agent_conversation_missing',
+              });
+            }, missingSessionId);
           }
           caughtError ||= isError;
           if (isError) {
