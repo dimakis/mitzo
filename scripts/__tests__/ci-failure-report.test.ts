@@ -11,6 +11,7 @@ import {
   collectStrayCommands,
   collectVitestFailures,
   headline,
+  printedFailure,
   publish,
   renderAnnotations,
 } from '../ci-failure-report.mjs';
@@ -231,6 +232,99 @@ it('builds Playwright entries from the browser failure records with the failing 
   });
   expect(failures[0].message).not.toContain('    at ');
   expect(failures[1]).toMatchObject({ kind: 'run', message: 'worker crashed' });
+});
+
+it('takes the printed message and diff when the JSON report kept only a stack', () => {
+  // Real vitest 4.1 output: the JSON report of a timed-out test holds only vitest's
+  // declaration-site `STACK_TRACE_ERROR` (seen on #1555 run 47662777598), and an
+  // assertion's JSON message drops the diff. The default reporter prints both.
+  const file = 'server/__tests__/delivery.test.ts';
+  const log = [
+    '⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯',
+    '',
+    ` FAIL  ${file} > delivery > times out waiting`,
+    'Error: Test timed out in 50ms.',
+    'If this is a long-running test, pass a timeout value as the last argument or configure it globally with "testTimeout".',
+    ` ❯ ${file}:4:3`,
+    "      4|   it('times out waiting', async () => {",
+    '',
+    '⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯',
+    '',
+    ` FAIL  ${file} > delivery > compares receipts`,
+    "AssertionError: expected { state: 'admitted' } to deeply equal { state: 'completed' }",
+    '',
+    '- Expected',
+    '+ Received',
+    '',
+    '  {',
+    '-   "state": "completed",',
+    '+   "state": "admitted",',
+    '  }',
+    '',
+    ` ❯ ${file}:8:48`,
+    '',
+    '⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯',
+  ].join('\n');
+  const root = temporary();
+  writeFileSync(join(root, 'test.log'), log);
+  writeFileSync(
+    join(root, 'report.json'),
+    JSON.stringify({
+      success: false,
+      numTotalTests: 2,
+      testResults: [
+        {
+          name: `${repo}/${file}`,
+          status: 'failed',
+          assertionResults: [
+            {
+              status: 'failed',
+              ancestorTitles: ['delivery'],
+              title: 'times out waiting',
+              fullName: 'delivery times out waiting',
+              failureMessages: [
+                `Error: STACK_TRACE_ERROR\n    at task (file://${repo}/node_modules/@vitest/runner/dist/chunk-artifact.js:1784:27)\n    at ${repo}/${file}:4:3`,
+              ],
+            },
+            {
+              status: 'failed',
+              ancestorTitles: ['delivery'],
+              title: 'compares receipts',
+              fullName: 'delivery compares receipts',
+              failureMessages: [
+                `AssertionError: expected { state: 'admitted' } to deeply equal { state: 'completed' }\n    at ${repo}/${file}:8:48`,
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const result = buildReport(
+    {
+      job: 'Unit tests (3/4)',
+      vitest: [join(root, 'report.json')],
+      require: [],
+      playwright: [],
+      log: [join(root, 'test.log')],
+    },
+    repo,
+  );
+  expect(result.failures.map((f) => [f.message.split('\n')[0], f.location])).toEqual([
+    ['Error: Test timed out in 50ms.', { file, line: 4, column: 3 }],
+    [
+      "AssertionError: expected { state: 'admitted' } to deeply equal { state: 'completed' }",
+      { file, line: 8, column: 48 },
+    ],
+  ]);
+  expect(result.failures[1].message).toContain(
+    '-   "state": "completed",\n+   "state": "admitted",',
+  );
+  expect(result.summary).not.toContain('STACK_TRACE_ERROR');
+  // The original JSON evidence is retained in the full check-run text.
+  expect(result.text).toContain('STACK_TRACE_ERROR');
+  // Without a captured log the JSON message is still reported, never dropped.
+  expect(printedFailure('', file, ['delivery', 'times out waiting'])).toBeUndefined();
 });
 
 it('trims stacks from the headline and keeps the assertion and diff', () => {

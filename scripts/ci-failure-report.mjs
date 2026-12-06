@@ -99,6 +99,7 @@ export function collectVitestFailures(report, { root = process.cwd(), source = '
       failures.push({
         kind: 'test',
         file,
+        titlePath: [...(test.ancestorTitles ?? []), test.title],
         name: test.fullName || [...(test.ancestorTitles ?? []), test.title].join(' › '),
         location: at ?? (file ? { file, line: 1 } : undefined),
         message: headline(raw),
@@ -211,6 +212,32 @@ export function collectUnhandledErrors(text) {
     sections.push(body.join('\n').trim());
   }
   return sections.filter(Boolean).slice(0, 3);
+}
+
+/**
+ * The error vitest printed for one failed test, from its " FAIL  file > a > b" block.
+ * The JSON report keeps only `error.stack`, which loses the diff and, for a timeout,
+ * the message itself (it shows vitest's declaration-site `STACK_TRACE_ERROR`).
+ */
+export function printedFailure(text, file, titlePath) {
+  if (!text || !file || !titlePath?.length) return undefined;
+  const lines = clean(text).split('\n');
+  const heading = `${file} > ${titlePath.join(' > ')}`;
+  const start = lines.findIndex(
+    (line) => /^\s*FAIL\s/.test(line) && line.trimEnd().endsWith(heading),
+  );
+  if (start < 0) return undefined;
+  let index = start + 1;
+  // Tests sharing one error are listed together before it.
+  while (index < lines.length && /^\s*FAIL\s/.test(lines[index])) index++;
+  const body = [];
+  for (; index < lines.length && body.length < 60; index++) {
+    const line = lines[index];
+    if (/^\s*⎯{3,}/.test(line) || /^\s*FAIL\s/.test(line) || STACK_LINE.test(line)) break;
+    body.push(line);
+  }
+  const message = headline(body.join('\n'));
+  return message.trim() ? message : undefined;
 }
 
 function fence(text) {
@@ -364,6 +391,14 @@ export function buildReport(options, root = process.cwd()) {
   // File-level and test failures first; run-level conclusions only add context.
   const order = { file: 0, test: 0, run: 1 };
   failures.sort((a, b) => order[a.kind] - order[b.kind]);
+  // Prefer what vitest printed (message and diff) over the JSON stack, keeping both.
+  for (const failure of failures) {
+    if (failure.kind !== 'test') continue;
+    const printed = printedFailure(log, failure.file, failure.titlePath);
+    if (!printed || printed === failure.message) continue;
+    failure.detail = `${printed}\n\n${failure.detail}`;
+    failure.message = printed;
+  }
   const stray = collectStrayCommands(log);
   const unhandled = collectUnhandledErrors(log);
   const summary = renderSummary({ job: options.job, failures, stray, unhandled, missing });
