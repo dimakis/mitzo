@@ -21,6 +21,31 @@ of the volume. `MITZO_DISK_FLOOR_GB=0` disables it. If free space cannot be read
 the allocation proceeds and a warning is logged; the floor must not become an
 outage itself.
 
+### How the floor shows
+
+Below the floor the state is named everywhere it can be hit, so a refusal never
+looks like a broken chat:
+
+- **Chats:** the composer shows `Not enough disk: N GB free, need 20 GB`, with
+  a link to the Disk page, for as long as free space is below the floor. One
+  app-level reading of `GET /api/disk/floor` (live free space, floor,
+  `belowFloor`) serves every composer.
+- **A refused first message:** the failure is reported as the reviewed runtime
+  failure `disk_space_below_floor` instead of `runtime_unavailable`, so the
+  retained send shows "Not enough disk space" with its reference. A Claude chat
+  whose first command never started reads as an empty chat with that failure,
+  not "Could not load this conversation".
+- **Needs you:** one `disk` item (`disk:below-floor`) leads the list in both
+  seat scopes while below the floor. Without a seat, the Inbox fallback adds the
+  same row from the live reading.
+- **Disk page (`/disk`, also under Settings):** free space against the floor,
+  what the latest retention sweep (or its dry run) would drop, retire or prune,
+  keep counts, bucket sizes, and the manual `scripts/reclaim-nested-clones.mjs`
+  step.
+
+Tools that allocate a workspace still return the floor refusal to the model as a
+tool error; they do not end the turn.
+
 ## Retention policy
 
 `server/disk-retention.ts` sweeps 10 minutes after startup and then every 6

@@ -24,7 +24,12 @@ const seat = {
     title: 'Mitzo',
     scope: 'Project owner: all Mitzo work and the merge queue',
     seatClass: 'work',
-    permanent: true,
+    readableLabels: ['work', 'personal'],
+    rotation: { mode: 'auto', contextPercent: 75 },
+    symposiumProfileId: null,
+    order: 0,
+    archivedAt: null,
+    revision: 0,
     telosItemId: '9023449ff7a06d01',
     createdAt: Date.now() - 3 * 86_400_000,
     currentTerm: {
@@ -47,7 +52,12 @@ const vacant = (id: string, title: string, scope: string, seatClass: string, nee
     title,
     scope,
     seatClass,
-    permanent: true,
+    readableLabels: seatClass === 'personal' ? ['personal'] : ['work', 'personal'],
+    rotation: { mode: 'auto', contextPercent: 75 },
+    symposiumProfileId: null,
+    order: 0,
+    archivedAt: null,
+    revision: 0,
     telosItemId: null,
     createdAt: Date.now() - 3 * 86_400_000,
     currentTerm: null,
@@ -432,6 +442,103 @@ async function noHorizontalOverflow(page: Page) {
   );
 }
 
+test('Today lays out eight seats; Manage seats reorders, archives and adds one', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  // User-managed seats (slice 6): any number, any titles, in the operator's order.
+  const many = [
+    seat,
+    ...Array.from({ length: 7 }, (_, index) =>
+      vacant(
+        `seat-${index + 2}`,
+        index === 2 ? 'Health and training Chief of Staff' : `Seat ${index + 2}`,
+        'A user-defined seat',
+        index % 2 ? 'personal' : 'work',
+        index % 3,
+      ),
+    ),
+  ];
+  await serve(page, { seat: { status: 200, body: { seats: many } }, needs: 'ok' });
+  const writes: Array<{ method: string; path: string; body: unknown }> = [];
+  await page.route(
+    (url) => url.pathname === '/api/seats' || url.pathname.startsWith('/api/seats/seat-'),
+    async (route) => {
+      const url = new URL(route.request().url());
+      const method = route.request().method();
+      if (method === 'GET' && url.pathname === '/api/seats')
+        return route.fulfill({ json: { seats: many } });
+      writes.push({ method, path: url.pathname, body: route.request().postDataJSON() });
+      if (url.pathname === '/api/seats')
+        return route.fulfill({
+          status: 201,
+          json: { ...vacant('garden', 'Garden', '', 'personal', 0).seat, order: 8 },
+        });
+      return route.fulfill({ json: many[3].seat });
+    },
+  );
+  await page.route('**/api/seats/order', async (route) => {
+    writes.push({ method: 'POST', path: '/api/seats/order', body: route.request().postDataJSON() });
+    return route.fulfill({ json: { seats: many.map((entry) => entry.seat) } });
+  });
+  await page.route('**/api/symposium/profiles', (route) => route.fulfill({ json: [] }));
+  if (isMobile) await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+
+  const cards = page.locator('.cos-seat-grid > .cos-seat-card');
+  await expect(cards).toHaveCount(8);
+  // Card geometry for any number of seats is covered by the Today layout tests (PR #1537).
+  await expect(
+    page.getByRole('heading', { name: 'Health and training Chief of Staff' }),
+  ).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-today-eight.png'), fullPage: true });
+
+  await page.getByRole('button', { name: 'Manage seats' }).click();
+  const manager = page.getByRole('dialog', { name: 'Manage seats' });
+  await expect(
+    manager.getByRole('list', { name: 'Seats in order' }).getByRole('listitem'),
+  ).toHaveCount(8);
+  const moveDown = manager.getByRole('button', { name: 'Move Seat 2 down' });
+  expect((await moveDown.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-manage.png'), fullPage: true });
+  await moveDown.click();
+  await expect(manager.getByRole('status')).toHaveText('Seat 2 moved.');
+  const order = many.map((entry) => entry.seat.id);
+  [order[1], order[2]] = [order[2], order[1]];
+  expect(writes.at(-1)).toEqual({ method: 'POST', path: '/api/seats/order', body: { order } });
+
+  await manager.getByRole('button', { name: 'Archive Seat 5' }).click();
+  await expect(manager.getByRole('status')).toContainText('Seat 5 is archived');
+  expect(writes.at(-1)).toMatchObject({ method: 'POST', path: '/api/seats/seat-5/archive' });
+
+  await manager.getByRole('button', { name: 'Add a seat' }).click();
+  const editor = page.getByRole('dialog', { name: 'Add a seat' });
+  await editor.getByLabel('Title').fill('Garden');
+  await editor.getByRole('radio', { name: /Personal/ }).check();
+  await expect(
+    editor.getByText('Personal only. A personal seat can’t read work data.'),
+  ).toBeVisible();
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-add.png'), fullPage: true });
+  await editor.getByRole('button', { name: 'Add seat' }).click();
+  await expect(page.getByRole('dialog', { name: 'Manage seats' })).toBeVisible();
+  expect(writes.at(-1)).toEqual({
+    method: 'POST',
+    path: '/api/seats',
+    body: {
+      title: 'Garden',
+      scope: '',
+      seatClass: 'personal',
+      readableLabels: ['personal'],
+      rotation: { mode: 'auto', contextPercent: 75 },
+      symposiumProfileId: null,
+    },
+  });
+  await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-manage-light.png'), fullPage: true });
+});
+
 test('Today shows the three seats and gathers every waiting request with a one-tap jump', async ({
   page,
   isMobile,
@@ -517,6 +624,152 @@ test('Today shows the three seats and gathers every waiting request with a one-t
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
   await page.screenshot({ path: testInfo.outputPath('cos-seat-today-light.png'), fullPage: true });
 });
+
+// Seats become user-managed (CoS slice 6): Today must hold any count, including
+// a long user-chosen title, at phone, tablet and desktop widths.
+const extraSeats = [
+  vacant('household', 'Household', 'Home admin', 'personal', 1),
+  vacant('research', 'Research', 'Reading and papers', 'work', 0),
+  vacant(
+    'long-title',
+    'A deliberately long user-chosen seat title that cannot fit',
+    'Overflow check',
+    'work',
+    12,
+  ),
+  vacant('music', 'Music', 'Sets and gear', 'personal', 0),
+  vacant('health', 'Health', 'Training', 'personal', 2),
+];
+const seatCounts: Array<[number, object[]]> = [
+  [0, []],
+  [1, [seat]],
+  [3, allSeats],
+  [8, [...allSeats, ...extraSeats]],
+];
+const layoutWidths = [320, 390, 768, 1024, 1340, 1920];
+
+/**
+ * Words split across lines (a mid-word break) anywhere in the Today page. A
+ * line break after a hyphen or slash is an ordinary break opportunity (a
+ * command's `--watch` may wrap after its dashes), so those split words here.
+ */
+async function midWordBreaks(page: Page) {
+  return page.locator('.today-page').evaluate((root) => {
+    const broken: string[] = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent ?? '';
+      for (const match of text.matchAll(/[^\s‐-—/-]+/g)) {
+        const range = document.createRange();
+        range.setStart(node, match.index!);
+        range.setEnd(node, match.index! + match[0].length);
+        const tops = new Set(
+          [...range.getClientRects()].filter((r) => r.width > 0).map((r) => Math.round(r.top / 4)),
+        );
+        if (tops.size > 1) broken.push(match[0]);
+      }
+    }
+    return broken;
+  });
+}
+
+for (const [count, seats] of seatCounts) {
+  test(`Today lays out ${count} seat${count === 1 ? '' : 's'} at phone, tablet and desktop widths`, async ({
+    page,
+    isMobile,
+  }, testInfo) => {
+    await serve(page, { seat: { status: 200, body: { seats } }, needs: 'ok' });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+    // Mobile projects emulate a phone; desktop sweeps every width.
+    for (const width of isMobile ? [320, 390] : layoutWidths) {
+      await page.setViewportSize({ width, height: width < 768 ? 844 : 900 });
+      await expect(page.getByRole('heading', { name: 'Morning briefing' })).toBeVisible();
+      const cards = page.locator('.cos-seat-band .cos-seat-card');
+      await expect(cards).toHaveCount(Math.max(count, 1));
+      await expect(page.getByRole('region', { name: 'Needs you' })).toBeVisible();
+      const at = `${width}px, ${count} seats`;
+
+      expect(await midWordBreaks(page), at).toEqual([]);
+      await noHorizontalOverflow(page);
+      const pageOverflow = await page
+        .locator('.today-page')
+        .evaluate((main) => main.scrollWidth - main.clientWidth);
+      expect(pageOverflow, at).toBeLessThanOrEqual(0);
+      // From 390px labels fit on one line; at 320px a wide font may ellipsize
+      // inside the tile (full name in its accessible name and tooltip).
+      if (width >= 390) await countLabelsFit(page);
+
+      const boxes = await cards.evaluateAll((elements) =>
+        elements.map((card) => {
+          const box = card.getBoundingClientRect();
+          const title = card.querySelector('h2')!;
+          return {
+            top: Math.round(box.top),
+            width: box.width,
+            height: box.height,
+            // Under two font-sizes tall: one line ("line-height: normal" has no number).
+            oneLine:
+              title.getBoundingClientRect().height <
+              2 * parseFloat(getComputedStyle(title).fontSize),
+            titleClipped: title.scrollWidth > title.clientWidth + 1,
+            tooltip: title.getAttribute('title') ?? title.textContent,
+            text: title.textContent,
+            tiles: [...card.querySelectorAll('.cos-seat-count')].map(
+              (tile) => tile.getBoundingClientRect().width,
+            ),
+            // Content past the card's content box (inside the swipe row this is not document overflow).
+            spill: Math.max(
+              card.scrollWidth - card.clientWidth,
+              ...[...card.querySelectorAll('.cos-seat-count')].map(
+                (tile) =>
+                  tile.getBoundingClientRect().right -
+                  (box.right -
+                    parseFloat(getComputedStyle(card).paddingRight) -
+                    parseFloat(getComputedStyle(card).borderRightWidth)),
+              ),
+            ),
+          };
+        }),
+      );
+      for (const box of boxes) {
+        expect(box.oneLine, `${at}: ${box.text}`).toBe(true);
+        // A clipped title keeps its full text in the tooltip.
+        if (box.titleClipped) expect(box.tooltip, at).toBe(box.text);
+        expect(box.width, at).toBeGreaterThanOrEqual(230);
+        expect(box.spill, `${at}: ${box.text}`).toBeLessThanOrEqual(0.5);
+        for (const tile of box.tiles) expect(tile, at).toBeGreaterThanOrEqual(64);
+      }
+      // Cards in one row share a height.
+      for (const top of new Set(boxes.map((box) => box.top))) {
+        const heights = boxes.filter((box) => box.top === top).map((box) => box.height);
+        expect(Math.max(...heights) - Math.min(...heights), at).toBeLessThanOrEqual(1);
+      }
+
+      // The seat band spans the page; on a wide page Needs you sits beside the briefing.
+      const layout = (await page.locator('.today-home-layout').boundingBox())!;
+      const band = (await page.locator('.cos-seat-band').boundingBox())!;
+      expect(Math.abs(band.width - layout.width), at).toBeLessThanOrEqual(1);
+      const needs = (await page.locator('.cos-seat-needs').boundingBox())!;
+      const brief = (await page.locator('.home-brief').boundingBox())!;
+      expect(needs.y, at).toBeGreaterThanOrEqual(band.y + band.height);
+      if (layout.width >= 896) {
+        expect(brief.x, at).toBeGreaterThanOrEqual(needs.x + needs.width);
+        expect(Math.abs(brief.y - needs.y), at).toBeLessThanOrEqual(1);
+      } else {
+        expect(brief.y, at).toBeGreaterThanOrEqual(needs.y + needs.height);
+      }
+      // CI retains test-results/offline/evidence on every run (browser-partition-* artifact).
+      await page.screenshot({
+        path: resolve(
+          'test-results/offline/evidence/today-layout',
+          testInfo.project.name,
+          `today-${count}-seats-${width}.png`,
+        ),
+      });
+    }
+  });
+}
 
 test('Today seat card stays honest when the seat store and request feed are unavailable', async ({
   page,

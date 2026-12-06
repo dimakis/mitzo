@@ -13,13 +13,14 @@ import {
 } from '../hooks/useCosSeat';
 import {
   COS_LEDGER_NAMES,
+  COS_LEDGER_TILE_NAMES,
   COS_UNAVAILABLE_COPY,
   cosLedgerPath,
   cosSeatChatPath,
   formatClock,
   type CosSeatRead,
 } from '../lib/cos-seat';
-import { openSeatInfo } from '../lib/seat-dialogs';
+import { openSeatEditor, openSeatInfo, openSeatManager } from '../lib/seat-dialogs';
 import { readContextUsage } from '../lib/context-usage';
 import { formatAge } from '../lib/needs-you';
 import { recordTitle } from '../lib/record-title';
@@ -64,19 +65,21 @@ function seatMeta(
 
 function Count({
   value,
-  label,
+  ledger,
   to,
   onSelect,
 }: {
   value: number | null;
-  label: string;
+  ledger: 'needs_you' | 'merge_queue' | 'incidents';
   to?: string | null;
   onSelect?: () => void;
 }) {
+  const label = COS_LEDGER_NAMES[ledger];
+  // One line in a tile: a short label is shown, the full name is the accessible name and tooltip.
   const content = (
     <>
       <b>{value ?? '–'}</b>
-      <small>{label}</small>
+      <small title={label}>{COS_LEDGER_TILE_NAMES[ledger]}</small>
     </>
   );
   if (value === null)
@@ -116,7 +119,7 @@ function Count({
   );
 }
 
-/** One compact seat card on Today (CoS seat mockup v002, location A; three seats). */
+/** One compact seat card on Today (CoS seat mockup v002, location A); one per seat. */
 export function CosSeatCard({
   summary,
   termChat,
@@ -132,13 +135,17 @@ export function CosSeatCard({
   const titleId = `cos-seat-title-${summary.seat.id}`;
   const chat = cosSeatChatPath(summary);
   const usage = readContextUsage(termChat?.contextUsage)?.percentage ?? null;
+  const meta = seatMeta(summary, termChat, checkIn);
   return (
     <section className="cos-seat-card" aria-labelledby={titleId} data-tone={status.tone}>
       <div className="cos-seat-head">
         <span className="cos-seat-icon" aria-hidden="true">
           <UiIcon name="seat" />
         </span>
-        <h2 id={titleId}>{summary.seat.title}</h2>
+        {/* One line with an ellipsis; the tooltip carries a user-chosen long title. */}
+        <h2 id={titleId} title={summary.seat.title}>
+          {summary.seat.title}
+        </h2>
         <span className="cos-seat-state" data-tone={status.tone}>
           {status.label}
         </span>
@@ -151,23 +158,27 @@ export function CosSeatCard({
           <UiIcon name="info" size={20} />
         </button>
       </div>
-      <p className="cos-seat-meta">{seatMeta(summary, termChat, checkIn)}</p>
-      {summary.seat.currentTerm && <SeatMeter percentage={usage} />}
+      <p className="cos-seat-meta" title={meta}>
+        {meta}
+      </p>
+      {summary.seat.currentTerm && (
+        <SeatMeter percentage={usage} threshold={summary.seat.rotation.contextPercent} />
+      )}
       <div className="cos-seat-counts" role="group" aria-label={`${summary.seat.title} ledgers`}>
         <Count
           value={summary.counts.needsYou}
-          label={COS_LEDGER_NAMES.needs_you}
+          ledger="needs_you"
           to={cosLedgerPath(summary, 'needs_you')}
           onSelect={onShowNeeds}
         />
         <Count
           value={summary.counts.mergeQueue}
-          label={COS_LEDGER_NAMES.merge_queue}
+          ledger="merge_queue"
           to={cosLedgerPath(summary, 'merge_queue')}
         />
         <Count
           value={summary.counts.openIncidents}
-          label={COS_LEDGER_NAMES.incidents}
+          ledger="incidents"
           to={cosLedgerPath(summary, 'incidents')}
         />
       </div>
@@ -217,9 +228,9 @@ function SeatsStatus({
   let tone: Tone = 'warning';
   let detail = error || COS_UNAVAILABLE_COPY.store_error;
   if (read?.status === 'not_set_up') {
-    label = 'Not set up';
+    label = 'No seats';
     tone = 'muted';
-    detail = 'No seats have been set up yet.';
+    detail = 'Add a seat to give a lasting role its own chat, ledgers and terms.';
   } else if (read?.status === 'unavailable') detail = COS_UNAVAILABLE_COPY[read.reason];
   else if (!read && loading) {
     label = 'Checking';
@@ -239,6 +250,17 @@ function SeatsStatus({
         </span>
       </div>
       <p className="cos-seat-meta">{detail}</p>
+      {read?.status === 'not_set_up' && (
+        <div className="cos-seat-actions">
+          <button type="button" className="cos-seat-primary" onClick={() => openSeatEditor(null)}>
+            Add a seat
+          </button>
+          {/* Archived seats are restored from here when no active seat is left. */}
+          <button type="button" className="home-secondary" onClick={openSeatManager}>
+            Manage seats
+          </button>
+        </div>
+      )}
       {(failed || stale) && (
         <div className="workspace-load-error cos-seat-failure" role="alert">
           <span>
@@ -253,7 +275,12 @@ function SeatsStatus({
   );
 }
 
-/** Today: the three permanent seats, then every pending request across chats. */
+/**
+ * Today: every active seat in the operator's order as one full-width band (a
+ * responsive grid, a swipeable row on phone), then every pending request across
+ * chats. The band and Needs you are separate layout children so Today can place
+ * Needs you beside the briefing.
+ */
 export function CosSeatsSection({ sessions }: { sessions: readonly Session[] }) {
   const seats = useCosSeats();
   const read = seats.value;
@@ -276,42 +303,52 @@ export function CosSeatsSection({ sessions }: { sessions: readonly Session[] }) 
   );
   return (
     <div className="cos-seats">
-      {summaries ? (
-        <>
-          {seats.error && (
-            <div className="workspace-load-error cos-seat-failure" role="alert">
-              <span>
-                Couldn’t refresh the seats. Last updated {formatAge(seats.fetchedAt ?? now, now)}.
-              </span>
-              <button type="button" onClick={seats.refresh}>
-                Try again
+      <div className="cos-seat-band">
+        {summaries ? (
+          <>
+            {seats.error && (
+              <div className="workspace-load-error cos-seat-failure" role="alert">
+                <span>
+                  Couldn’t refresh the seats. Last updated {formatAge(seats.fetchedAt ?? now, now)}.
+                </span>
+                <button type="button" onClick={seats.refresh}>
+                  Try again
+                </button>
+              </div>
+            )}
+            <div className="workspace-section-heading cos-seats-heading">
+              <h2 id="cos-seats-title">Seats</h2>
+              <button type="button" className="cos-seats-manage" onClick={openSeatManager}>
+                Manage seats
               </button>
             </div>
-          )}
-          <div className="cos-seat-grid">
-            {summaries.map((summary) => {
-              const termId = summary.seat.currentTerm?.chatId;
-              return (
-                <CosSeatCard
-                  key={summary.seat.id}
-                  summary={summary}
-                  termChat={termId ? sessions.find((session) => session.id === termId) : undefined}
-                  checkIn={nextCheckIn(timers.value, termId)}
-                  onShowNeeds={() => needsHeading.current?.focus()}
-                />
-              );
-            })}
-          </div>
-        </>
-      ) : (
-        <SeatsStatus
-          read={read}
-          loading={seats.loading}
-          error={seats.error}
-          stale={!!seats.error && !!read}
-          onRetry={seats.refresh}
-        />
-      )}
+            <div className="cos-seat-grid" data-count={summaries.length}>
+              {summaries.map((summary) => {
+                const termId = summary.seat.currentTerm?.chatId;
+                return (
+                  <CosSeatCard
+                    key={summary.seat.id}
+                    summary={summary}
+                    termChat={
+                      termId ? sessions.find((session) => session.id === termId) : undefined
+                    }
+                    checkIn={nextCheckIn(timers.value, termId)}
+                    onShowNeeds={() => needsHeading.current?.focus()}
+                  />
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <SeatsStatus
+            read={read}
+            loading={seats.loading}
+            error={seats.error}
+            stale={!!seats.error && !!read}
+            onRetry={seats.refresh}
+          />
+        )}
+      </div>
       <div className="cos-seat-needs">
         <NeedsYouList
           ref={needsHeading}
