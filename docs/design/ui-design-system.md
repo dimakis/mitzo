@@ -3318,6 +3318,24 @@ A stale edit is refused, never overwritten. Seat info offers **Edit seat** and
 **Manage seats**, and an archived seat shows a muted read-only notice instead
 of the term chooser and worker form.
 
+Seat info's **Charter** section shows, as `.seat-kv` rows, where the term and
+worker charters come from (Built-in default for this seat, Generic default,
+Default or Edited) with a one-line preview, and **Edit charter** (**Read
+charter** when archived). The charter editor reuses `HomeDialog` with Back to
+Seat info: a `.seat-pills` pair of `aria-pressed` buttons switches between Term
+and Worker charter (an unsaved charter shows an accent dot with a screen-reader
+"(unsaved)"), then one full-width labelled text field (`.seat-charter-field`,
+at least 18rem tall for long instructions) prefilled with the effective text,
+with a character count against the 8000 limit in the error colour when over it.
+**Save charters** sends only changed charters with the revision the editor
+opened from; emptied or default text saves as the default. A change elsewhere
+that leaves the charters alone is absorbed; a change to them, or a refused stale
+save, keeps the draft and offers **Use the latest** or **Keep my draft** in a
+`.seat-confirm` alert. **Restore the default** and **Done**/**Discard changes**
+follow; an archived seat's field is read-only with a muted notice. The offline
+sweep (`tests/offline/cos-seat.spec.ts`) opens it from Seat info at 320px and
+desktop, checks overflow, the field width and 44px controls, and the saved body.
+
 Needs you below the cards is the one place for every pending approval, question
 and Inbox request across chats. It uses rows, not nested cards: what is asked,
 a one-line excerpt, the chat name, type, age and expiry, soonest deadline first,

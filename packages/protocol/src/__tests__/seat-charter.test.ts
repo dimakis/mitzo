@@ -5,6 +5,7 @@ import {
   DEFAULT_WORKER_CHARTER,
   DEFAULT_SEAT_SEEDS,
   MERGE_QUEUE_PR_WATCH_FIELDS,
+  SEAT_CHARTER_MAX_CHARS,
   SEAT_LEDGER_ENTRY_EXAMPLES,
   STORED_SEAT_LEDGERS,
   SeatUpdateInput,
@@ -102,6 +103,28 @@ describe('seat charters', () => {
     }
     expect(DEFAULT_SEAT_CHARTERS.mitzo).toContain('Do not assume the gate checks every part');
     expect(DEFAULT_WORKER_CHARTER).toContain('do not assume the gate checks it');
+  });
+
+  it('tells the Mitzo term its job, loop and what effective ledger rows look like', () => {
+    const mitzo = DEFAULT_SEAT_CHARTERS.mitzo;
+    for (const part of [
+      'Own the current deploy',
+      'never implement code in this chat',
+      'Read the ledgers first',
+      'PR Watch fills head, ci, centaurOnHead and gate',
+      'if the owner is offline, merge it yourself under the merge rule',
+      'the same job red twice on one head',
+      'base is not current main: never merge',
+      'Main red: open an incident',
+      'One append per touched ledger per check-in',
+      "relay Dimitri's authority",
+      'Effective ledger rows name who acts next',
+      'Bad rows: no owner or next action; merged PRs left open; an empty workers ledger',
+    ])
+      expect(mitzo).toContain(part);
+    // Every default fits the editor, so an edited copy of it can be saved.
+    for (const text of [...Object.values(DEFAULT_SEAT_CHARTERS), DEFAULT_WORKER_CHARTER])
+      expect(text.length).toBeLessThanOrEqual(SEAT_CHARTER_MAX_CHARS);
   });
 
   it('carries the Mitzo seat merge rules', () => {
