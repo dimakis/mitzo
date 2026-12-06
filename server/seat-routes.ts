@@ -10,7 +10,9 @@ import {
   type NeedsYouView,
   type SeatBindingRequest,
   type SeatDetail,
+  type SeatLedgerView,
   type SeatSummary,
+  type StoredSeatLedgerName,
 } from '@mitzo/protocol';
 import { SeatError, type SeatStore } from './seat-store.js';
 import {
@@ -55,6 +57,8 @@ export interface SeatRouteDeps {
   /** The snapshot destination must exist before a seat can rely on it at handover. */
   telosItemExists(itemId: string): boolean;
   changed?(seatId: string): void;
+  /** A stored ledger as shown to readers (Workers gain live runtime state). */
+  ledgerView?(seatId: string, ledger: StoredSeatLedgerName): SeatLedgerView;
   /** A binding request was decided: settle its Inbox approval. */
   bindingDecided?(request: SeatBindingRequest): void;
 }
@@ -378,7 +382,7 @@ export function seatRouter(deps: SeatRouteDeps) {
       }
       const after = z.coerce.number().int().nonnegative().safeParse(req.query.historyAfterRevision);
       res.json({
-        ...deps.seats.ledger(id, ledger.data),
+        ...(deps.ledgerView?.(id, ledger.data) ?? deps.seats.ledger(id, ledger.data)),
         ...(after.success ? { history: deps.seats.history(id, ledger.data, after.data) } : {}),
       });
     } catch (error) {

@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   PrMonitorDiagnostic,
   PrMonitorFinding,
+  PrMonitorObservation,
   PrMonitorSnapshot,
   PrMonitorSubscription,
 } from '@mitzo/protocol';
@@ -28,6 +29,8 @@ const pullSchema = z.object({
   // reads without the head or base moving, so it is not part of PR identity.
   mergeable: z.boolean().nullable().optional(),
   conflict: z.boolean().optional(),
+  // When the PR was opened (epoch ms); display only, not identity.
+  createdAt: z.number().int().nonnegative().optional(),
 });
 const ciSchema = z.object({
   id: ref,
@@ -52,7 +55,12 @@ const reviewSchema = z.object({
     .array(z.object({ id: ref, revision: ref, blocking: z.boolean(), resolved: z.boolean() }))
     .max(100),
 });
-const pageSchema = z.object({ items: z.array(z.unknown()).max(100), hasNext: z.boolean() });
+const pageSchema = z.object({
+  items: z.array(z.unknown()).max(100),
+  hasNext: z.boolean(),
+  /** Reviews pages: top-level threads on the head from any reviewer (count only). */
+  headThreads: z.number().int().nonnegative().optional(),
+});
 export type PrMonitorReadRequest = {
   method: 'GET';
   resource: 'pr' | 'ci' | 'reviews';
@@ -106,6 +114,9 @@ type Options = {
   reserve(request: PrMonitorReadRequest): (() => void) | void;
   eligibleAuthors: PrMonitorAuthorPolicy;
   now?: () => number;
+  /** Called after an observation is published (seat merge-queue feed). It
+   * reads the stored view only; a failure is logged and never fails the Watch. */
+  published?(view: PrMonitorObservation): void;
 };
 /** Observation cadence for an open PR. Something is about to change while CI
  * runs or GitHub is still computing mergeability (1 min); a head with settled
@@ -189,6 +200,20 @@ export class PrMonitorObserver {
     this.closed = true;
     for (const entry of this.controllers) entry.controller.abort();
     await Promise.allSettled(this.inFlight.values());
+  }
+  /** The observation is already durable; a consumer failure is reported, never rethrown. */
+  private notifyPublished(view: PrMonitorObservation) {
+    if (!this.options.published) return;
+    try {
+      this.options.published(view);
+    } catch (error) {
+      log.error('Published PR observation could not be forwarded', {
+        stage: 'published',
+        code: error instanceof Error && 'code' in error ? String(error.code) : 'consumer_failed',
+        subscriptionId: view.subscription.id,
+        conversationId: view.subscription.conversationId,
+      });
+    }
   }
   private async collect(s: PrMonitorSubscription) {
     const initial = this.options.store.read(s.operatorId, s.conversationId, s.id);
@@ -280,6 +305,7 @@ export class PrMonitorObserver {
         opening.name.toLowerCase() !== s.github.name.toLowerCase()
       )
         throw new ObservationFailure('connection_unavailable', null);
+      let headThreads = 0;
       const pages = async (resource: 'ci' | 'reviews') => {
         const items: unknown[] = [];
         for (let page = 1; ; page++) {
@@ -287,6 +313,7 @@ export class PrMonitorObserver {
             throw new ObservationFailure('incomplete', 60000);
           const parsed = pageSchema.parse(await read(resource, page, opening.headSha));
           items.push(...parsed.items);
+          headThreads += parsed.headThreads ?? 0;
           if (!parsed.hasNext) return items;
         }
       };
@@ -294,8 +321,13 @@ export class PrMonitorObserver {
       const reviews =
         opening.state === 'open' ? (await pages('reviews')).map((r) => reviewSchema.parse(r)) : [];
       const closing = pullSchema.parse(await read('pr'));
-      const identity = ({ title: _t, mergeable: _m, conflict: _c, ...rest }: typeof opening) =>
-        rest;
+      const identity = ({
+        title: _t,
+        mergeable: _m,
+        conflict: _c,
+        createdAt: _o,
+        ...rest
+      }: typeof opening) => rest;
       const openingIdentity = identity(opening);
       const closingIdentity = identity(closing);
       if (!isDeepStrictEqual(openingIdentity, closingIdentity))
@@ -471,8 +503,17 @@ export class PrMonitorObserver {
           references: [],
           truncated: false,
         });
+      // The merge gate accepts passed, skipped and neutral jobs; a cancelled job fails it.
+      const ciGate: PrMonitorSnapshot['ciGate'] = !jobs.length
+        ? 'none'
+        : jobs.some((j) => j.status === 'failed' || j.status === 'cancelled')
+          ? 'red'
+          : jobs.some((j) => j.status === 'pending')
+            ? 'pending'
+            : 'green';
+      const openedAt = closing.createdAt ?? opening.createdAt;
       stage = 'publish';
-      this.options.store.publish({
+      const published = this.options.store.publish({
         claim,
         now: this.now,
         operatorId: s.operatorId,
@@ -492,6 +533,9 @@ export class PrMonitorObserver {
           review: findings.some((f) => f.kind === 'review_actionable') ? 'actionable' : 'none',
           verdict,
           mergeable: closing.mergeable ?? null,
+          ciGate,
+          threads: headThreads,
+          ...(openedAt !== undefined ? { openedAt } : {}),
         },
         findings,
         refreshAfterMs: prMonitorRefreshAfter({
@@ -501,6 +545,7 @@ export class PrMonitorObserver {
         }),
         assertCurrent,
       });
+      this.notifyPublished(published);
     } catch (error) {
       operationError = error;
       if (lostCustody(error)) return;
