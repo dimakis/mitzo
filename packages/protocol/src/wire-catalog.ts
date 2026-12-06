@@ -415,6 +415,12 @@ const serverToClientEvents: Record<string, z.ZodType> = {
   sessions_changed: broadcast('sessions_changed', empty),
   task_state: broadcast('task_state', z.looseObject({})),
   todo_update: broadcast('todo_update', z.looseObject({ action: z.string() })),
+  // Content-free: a running chat's Tool Library degraded or recovered; clients
+  // reread their own authorized chat's status.
+  tool_library_status: broadcast(
+    'tool_library_status',
+    z.strictObject({ action: z.literal('refresh') }),
+  ),
   update_available: broadcast('update_available', empty),
 };
 

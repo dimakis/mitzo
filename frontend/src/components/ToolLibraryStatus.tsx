@@ -1,35 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  MitzoApiClient,
+  parseToolLibraryStatus,
+  type ToolLibraryMissingSource,
+  type ToolLibraryStatus as Status,
+} from '@mitzo/client';
 import { apiFetch } from '../lib/api-fetch';
 import { eventBus } from '../lib/event-bus-singleton';
 import { ChatStatusMessage } from './ChatStatusMessage';
 
-interface MissingSource {
-  server: string;
-  stage: 'connect' | 'list_tools';
-  reason: 'timeout' | 'failed';
-}
-interface Status {
-  live: boolean;
-  retrying: boolean;
-  unavailable: MissingSource[];
-}
-
-function parseStatus(body: unknown): Status | null {
-  if (!body || typeof body !== 'object') return null;
-  const value = body as Partial<Status>;
-  if (typeof value.live !== 'boolean' || !Array.isArray(value.unavailable)) return null;
-  return {
-    live: value.live,
-    retrying: value.retrying === true,
-    unavailable: value.unavailable.filter(
-      (source): source is MissingSource =>
-        !!source && typeof source.server === 'string' && source.server.length <= 200,
-    ),
-  };
-}
+const api = new MitzoApiClient(apiFetch);
 
 /** Names the configured tool servers this running chat started without. */
-function toolLibraryStatusMessage(missing: readonly MissingSource[]): string {
+function toolLibraryStatusMessage(missing: readonly ToolLibraryMissingSource[]): string {
   const names = missing.map(({ server }) => `“${server}”`).join(', ');
   const timedOut = missing.every(({ reason }) => reason === 'timeout');
   const plural = missing.length > 1;
@@ -56,7 +39,7 @@ export function ToolLibraryStatus({
   scope.current = sessionId;
 
   useEffect(() => {
-    const value = parseStatus(initial);
+    const value = parseToolLibraryStatus(initial);
     if (sessionId && value) setStatus({ sessionId, value });
   }, [sessionId, initial]);
 
@@ -64,13 +47,9 @@ export function ToolLibraryStatus({
     // Metadata seeds the status; only a live change needs its own read.
     if (!sessionId || serial === 0) return;
     const controller = new AbortController();
-    void apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/tool-library`, {
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) throw Error(`Tool Library status unavailable (${response.status})`);
-        const value = parseStatus(await response.json());
-        if (!value) throw Error('Invalid Tool Library status');
+    void api
+      .getToolLibraryStatus(sessionId, controller.signal)
+      .then((value) => {
         if (scope.current === sessionId) setStatus({ sessionId, value });
       })
       .catch((cause: unknown) => {
@@ -96,24 +75,13 @@ export function ToolLibraryStatus({
     setRetrying(sessionId);
     setError(null);
     try {
-      const response = await apiFetch(
-        `/api/sessions/${encodeURIComponent(sessionId)}/tool-library/retry`,
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
-      );
-      const body = (await response.json().catch(() => null)) as {
-        error?: unknown;
-        status?: unknown;
-      } | null;
-      const value = parseStatus(response.ok ? body : body?.status);
+      const result = await api.retryToolLibrary(sessionId);
       if (scope.current !== sessionId) return;
-      if (value) setStatus({ sessionId, value });
-      if (!response.ok)
+      if (result.status) setStatus({ sessionId, value: result.status });
+      if (!result.ok)
         setError({
           sessionId,
-          message:
-            typeof body?.error === 'string'
-              ? body.error
-              : 'The missing tools could not be loaded. Retry later.',
+          message: result.error ?? 'The missing tools could not be loaded. Retry later.',
         });
     } catch {
       if (scope.current === sessionId)

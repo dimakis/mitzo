@@ -395,3 +395,52 @@ describe('transcript read deadlines', () => {
     }
   });
 });
+
+describe('Tool Library status', () => {
+  const missing = {
+    live: true,
+    retrying: false,
+    unavailable: [{ server: 'jira', stage: 'connect', reason: 'timeout' }],
+  };
+
+  it('reads a chat’s status and drops malformed sources', async () => {
+    const fetchFn = mockFetch({
+      ...missing,
+      unavailable: [...missing.unavailable, { server: 'x', stage: 'exec', reason: 'timeout' }],
+    });
+    await expect(new MitzoApiClient(fetchFn).getToolLibraryStatus('chat/one')).resolves.toEqual(
+      missing,
+    );
+    expect(fetchFn).toHaveBeenCalledWith(
+      '/api/sessions/chat%2Fone/tool-library',
+      expect.objectContaining({ credentials: 'include' }),
+    );
+  });
+
+  it('rejects an invalid status instead of reporting a healthy chat', async () => {
+    await expect(
+      new MitzoApiClient(mockFetch({ unavailable: [] })).getToolLibraryStatus('chat'),
+    ).rejects.toThrow('Invalid Tool Library status');
+  });
+
+  it('retries only through POST and keeps a refusal’s status and explanation', async () => {
+    const fetchFn = vi.fn().mockResolvedValue({
+      ok: false,
+      json: () =>
+        Promise.resolve({
+          code: 'tool_library_retry_failed',
+          error: 'The missing tools could not be loaded.',
+          status: missing,
+        }),
+    });
+    await expect(new MitzoApiClient(fetchFn).retryToolLibrary('chat')).resolves.toEqual({
+      ok: false,
+      status: missing,
+      error: 'The missing tools could not be loaded.',
+    });
+    expect(fetchFn).toHaveBeenCalledWith(
+      '/api/sessions/chat/tool-library/retry',
+      expect.objectContaining({ method: 'POST', credentials: 'include' }),
+    );
+  });
+});
