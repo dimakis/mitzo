@@ -99,16 +99,7 @@ export function admitHostGithubToken(
   payload.env = { ...payload.env, GH_TOKEN: token };
 }
 
-/** Every SDK session runs as the same user. SRT allows process information only
- * for its own sandbox, yet one session could still read another process's
- * arguments and starting environment, which can hold a provider key. Only an
- * unconditional deny of these operations refuses that on macOS (a target-others
- * deny does not), so a session also cannot list or inspect its own processes. */
-export const SDK_PROCESS_INFORMATION_DENY =
-  '(deny process-info-pidinfo process-info-listpids process-info-pidfdinfo)';
-
-/** Add deny-only rules to the pinned SRT Seatbelt policy: Git metadata, workspace
- * pinning and process information. Its allowGitConfig is global; the
+/** Add deny-only rules to the pinned SRT Seatbelt policy. Its allowGitConfig is global; the
  * SDK must only gain config writes for repositories created below its workspace.
  * macOS cannot apply a second sandbox_init after entering the first sandbox.
  * Decode only SRT's literal single-quote encoding, never execute a shell parser,
@@ -182,7 +173,6 @@ export function wrapSdkGitMetadata(command: string, root: string): string {
         (path) => `(deny file-write-unlink file-write-create (literal ${string(path)}))`,
       );
     })(),
-    SDK_PROCESS_INFORMATION_DENY,
   ].join('\n');
   argv[sandbox + 2] = argv[sandbox + 2]! + '\n' + restrictions;
   const quote = (part: string) => "'" + part.replaceAll("'", "'\\''") + "'";
