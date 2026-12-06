@@ -184,8 +184,10 @@ export const MergeQueueEntryData = z.strictObject({
   /** Open review threads on the head (see docs: GitHub REST shows no resolution). */
   threads: z.number().int().nonnegative().optional(),
   mergeable: z.enum(['yes', 'no', 'unknown']).optional(),
-  /** Every condition PR Watch observes for the exact-head merge gate holds. */
+  /** PR Watch's gate readiness for this head (describePrMonitor gateReady). */
   gateReady: z.boolean().optional(),
+  /** PR Watch's readiness label: what is still missing, or the ready caveat. */
+  gateLabel: text(240).optional(),
   /** When gateReady last became true (epoch ms); kept while it stays true. */
   readySince: z.number().int().nonnegative().optional(),
   /** The chat that pushed and watches this PR. */

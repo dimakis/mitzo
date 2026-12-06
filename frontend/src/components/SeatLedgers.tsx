@@ -134,6 +134,7 @@ function MergeQueueRow({
     data.openedAt !== undefined ? `opened ${formatAge(data.openedAt, now)}` : null,
     data.deploy ?? null,
     data.deployReadySha ? `ready ${data.deployReadySha.slice(0, 8)}` : null,
+    data.gateLabel ?? null,
   ].filter(Boolean);
   // Only PR Watch evidence earns the 'gate ready' badge; a hand row shows its own gate.
   const ready = data.gateReady === true;

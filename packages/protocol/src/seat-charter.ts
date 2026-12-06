@@ -132,6 +132,7 @@ export const MERGE_QUEUE_PR_WATCH_FIELDS = [
   'readySince',
   'ownerChatId',
   'openedAt',
+  'gateLabel',
 ] as const;
 
 /** One valid `data` example per stored ledger (a test parses each against its schema). */

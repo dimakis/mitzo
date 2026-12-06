@@ -480,7 +480,7 @@ it('skips a malformed Centaur comment instead of blinding the whole Watch', asyn
   });
 });
 
-it('publishes gate-style CI, head threads and the PR open time, and forwards each published view', async () => {
+it('publishes CI, head threads and the PR open time, and forwards each published view', async () => {
   const published: PrMonitorObservation[] = [];
   const f = fixture({ published: (view) => published.push(view) });
   f.github.createdAt = 500;
@@ -491,15 +491,16 @@ it('publishes gate-style CI, head threads and the PR open time, and forwards eac
   await f.observe();
   expect(f.view().snapshot).toMatchObject({
     ci: 'passed',
-    ciGate: 'green',
     threads: 1,
     openedAt: 500,
     verdict: 'merge',
   });
+  // The retired ciGate is no longer written.
+  expect(f.view().snapshot).not.toHaveProperty('ciGate');
   expect(published.map((view) => view.snapshot?.threads)).toEqual([1]);
   f.github.ci = [job('cancelled')];
   await f.observe();
-  expect(f.view().snapshot?.ciGate).toBe('red');
+  expect(f.view().snapshot?.ci).toBe('partial');
 });
 
 it('keeps the Watch running when the published-view consumer throws', async () => {

@@ -164,6 +164,7 @@ export const PR_WATCH_FIELDS = [
   'readySince',
   'ownerChatId',
   'openedAt',
+  'gateLabel',
 ] as const;
 /** The single pre-permanent seat slice 1 shipped; folded into `mitzo` when empty. */
 const LEGACY_SEAT_ID = 'chief-of-staff';

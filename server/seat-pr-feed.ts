@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  describePrMonitor,
   mergeQueueKey,
   type NeedsYouItem,
   type PrMonitorObservation,
@@ -20,7 +21,7 @@ type MergeQueueRow = SeatLedgerEntryData['merge_queue'];
 type MergeQueueEntry = SeatLedgerEntry<'merge_queue'>;
 
 /** Optional Merge queue fields PR Watch owns; absent in an observation means cleared. */
-const FED_OPTIONAL_FIELDS = ['threads', 'openedAt', 'readySince', 'title'] as const;
+const FED_OPTIONAL_FIELDS = ['threads', 'openedAt', 'readySince', 'title', 'gateLabel'] as const;
 /** A gate-ready PR whose owner is idle or offline enters Needs you after this. */
 export const MERGE_READY_GRACE_MS = 5 * 60_000;
 /** Older PR Watch evidence is not trusted to call a PR ready (settled cadence is 10 min). */
@@ -28,11 +29,12 @@ export const MERGE_READY_EVIDENCE_MS = 30 * 60_000;
 
 /**
  * The Merge queue fields PR Watch owns, from one published observation.
- * `gateReady` is true only when every condition PR Watch can observe for the
- * exact-head merge gate holds: open, CI green as the gate reads it, Centaur
- * `merge` on this head, no blocking review, GitHub reports mergeable, and no
- * review thread on this head. The gate itself re-checks everything, including
- * thread resolution, which GitHub's REST API does not expose.
+ * Readiness is PR Watch's single gate definition (`describePrMonitor(...)
+ * .gateReady`), judged as of the observation: green CI, Centaur `merge` with
+ * "LGTM — no issues found" (0 follow-ups), the verified "Centaur final LGTM"
+ * status, mergeable, and current evidence. Review threads are shown but cannot
+ * decide readiness (REST has no resolution); the exact-head merge gate
+ * re-checks everything, including thread resolution.
  */
 export function mergeQueueLive(
   view: PrMonitorObservation,
@@ -41,38 +43,42 @@ export function mergeQueueLive(
   const snapshot = view.snapshot;
   if (!snapshot) return null;
   const { github } = view.subscription;
-  const ci: MergeQueueRow['ci'] = snapshot.ciGate
-    ? ({ none: 'unknown', pending: 'pending', green: 'green', red: 'red' } as const)[
-        snapshot.ciGate
-      ]
-    : (
-        {
-          none: 'unknown',
-          pending: 'pending',
-          passed: 'green',
-          failed: 'red',
-          partial: 'unknown',
-        } as const
-      )[snapshot.ci];
+  const status = describePrMonitor(
+    { ...view, version: 1, hiddenEvents: 0, revocationPending: null },
+    snapshot.observedAt,
+  );
+  // `partial`: a cancelled job (not counted as passed, failed or pending), which
+  // fails the merge gate, or only skipped/neutral jobs, which prove nothing.
+  const checks = snapshot.checks;
+  const cancelled = !!checks && checks.passed + checks.failed + checks.pending < checks.total;
+  const ci: MergeQueueRow['ci'] =
+    snapshot.ci === 'partial'
+      ? cancelled
+        ? 'red'
+        : 'unknown'
+      : (
+          {
+            none: 'unknown',
+            pending: 'pending',
+            passed: 'green',
+            failed: 'red',
+          } as const
+        )[snapshot.ci];
   const centaurOnHead = snapshot.verdict ?? 'none';
   const mergeable: MergeQueueRow['mergeable'] =
     snapshot.mergeable === true ? 'yes' : snapshot.mergeable === false ? 'no' : 'unknown';
   const threads = snapshot.threads;
-  const reviewBlocked = snapshot.review === 'actionable';
-  const gateReady =
-    snapshot.state === 'open' &&
-    ci === 'green' &&
-    centaurOnHead === 'merge' &&
-    !reviewBlocked &&
-    mergeable === 'yes' &&
-    threads === 0;
+  const gateReady = snapshot.state === 'open' && status.gateReady.ready;
+  // Something must change on this head before it can land (not just time).
   const blocked =
     ci === 'red' ||
     centaurOnHead === 'fix' ||
     centaurOnHead === 'human_decision' ||
-    reviewBlocked ||
-    mergeable === 'no' ||
-    (threads ?? 0) > 0;
+    (centaurOnHead === 'merge' && (snapshot.centaurIssues ?? 0) > 0) ||
+    snapshot.review === 'actionable' ||
+    snapshot.gate === 'failure' ||
+    snapshot.gate === 'error' ||
+    mergeable === 'no';
   const title = snapshot.title.trim().slice(0, 240);
   return {
     pr: { repo: `${github.owner}/${github.name}`, number: github.pr },
@@ -93,6 +99,7 @@ export function mergeQueueLive(
     ...(threads !== undefined ? { threads } : {}),
     mergeable,
     gateReady,
+    gateLabel: status.gateReady.label.slice(0, 240),
     ownerChatId,
     ...(snapshot.openedAt !== undefined ? { openedAt: snapshot.openedAt } : {}),
   };
@@ -401,7 +408,7 @@ export function mergeReadyItems(input: {
       id: `merge-ready:${input.seatId}:${chatId}`,
       kind: 'merge_ready',
       title: `Owner ${live.state}: ${plural(rows.length, 'PR')} ready to merge`,
-      detail: `${prs.slice(0, 5).join(', ')}${prs.length > 5 ? ` and ${prs.length - 5} more` : ''}. CI, Centaur and mergeability are green on the head; merge only through the exact-head gate.`,
+      detail: `${prs.slice(0, 5).join(', ')}${prs.length > 5 ? ` and ${prs.length - 5} more` : ''}. PR Watch reports each gate-ready on its head; merge only through the exact-head gate, which also checks review-thread resolution.`,
       relation: input.termChats.has(chatId)
         ? 'seat'
         : input.workerChats.has(chatId)
