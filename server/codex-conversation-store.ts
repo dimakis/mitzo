@@ -52,6 +52,7 @@ import {
   settledNativeEffectCalls,
   type SettledNativeEffects,
 } from './codex-interrupted-effects.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 const HostBundleUpgrade = z.strictObject({
   version: z.literal(1),
   custody: HostCodexCustodySchema,
@@ -341,7 +342,7 @@ const NativeTurnHistorySchema = z
 const NativePolicyPath = RuntimeString.refine((path) => isAbsolute(path) && resolve(path) === path);
 const NativePolicyRoots = z
   .array(NativePolicyPath)
-  .max(256)
+  .max(MAX_NATIVE_POLICY_ROOTS)
   .refine(
     (paths) => isDeepStrictEqual(paths, [...new Set(paths)].sort()),
     'Native policy roots are not canonical',
