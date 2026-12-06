@@ -29,6 +29,8 @@ export const SESSION_RUNTIME_MESSAGES = {
     'Claude could not load its Tool Library, so this message was not sent. Send it again to retry; tool servers that respond will be available.',
   runtime_unavailable:
     'The execution runtime could not continue. The conversation, workspace and saved messages are retained.',
+  disk_space_below_floor:
+    'Not enough disk space: free space is below the floor, so Mitzo refused to start a new workspace. Nothing was started and your message is retained. Free space (the Disk page shows what can be reclaimed), then retry.',
   recovery_unavailable:
     'Recovery could not verify the saved session. Your work and queued messages are preserved. Use this reference to inspect the failed recovery step before retrying.',
   recovery_history_unavailable:

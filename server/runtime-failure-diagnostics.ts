@@ -136,8 +136,12 @@ export function runtimeFailureDiagnostics(cause: unknown) {
 const failedSpans = new WeakSet<Span>();
 export const hasRecordedRuntimeFailure = (span: Span) => failedSpans.has(span);
 
-export function runtimeFailureAttributes(error: unknown): Record<string, string> {
-  const failure = findSessionRuntimeError(error);
+/** `failure` names the reported code and reference when it is not the one in the
+ * chain (for example a named floor refusal); the failing stage still comes from `error`. */
+export function runtimeFailureAttributes(
+  error: unknown,
+  failure = findSessionRuntimeError(error),
+): Record<string, string> {
   const diagnostic = runtimeFailureDiagnostics(error);
   return {
     ...(failure
@@ -165,12 +169,15 @@ export function runtimeFailureAttributes(error: unknown): Record<string, string>
 }
 
 /** A handled failure is still a failed span. Do not serialize the raw cause. */
-export function recordRuntimeFailure(span: Span, error: unknown) {
-  const failure = findSessionRuntimeError(error);
+export function recordRuntimeFailure(
+  span: Span,
+  error: unknown,
+  failure = findSessionRuntimeError(error),
+) {
   if (!failure) return;
   failedSpans.add(span);
   try {
-    const attributes = runtimeFailureAttributes(error);
+    const attributes = runtimeFailureAttributes(error, failure);
     span.setAttributes(attributes);
     span.addEvent('runtime.failure', attributes);
     span.setStatus({ code: SpanStatusCode.ERROR, message: failure.code });

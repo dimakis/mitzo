@@ -74,8 +74,17 @@ it.each(['agent', 'auto'] as const)(
       expect(await pending).toMatchObject({ behavior: 'allow' });
       f.sent.splice(0);
     }
-    // An item-scoped save key is reused only for that exact key.
+    // Auto admits document saves by mode; Agent keeps the item-scoped card below.
     const save = { key: 'telos-save:item-assignment', assertCurrent: () => {} };
+    if (mode === 'auto') {
+      expect(await decide('TelosSaveArtifact', { itemId: 'item' }, { save })).toMatchObject({
+        behavior: 'allow',
+      });
+      expect(cards()).toHaveLength(0);
+      expect(f.session.sessionAllowList.size).toBe(0);
+      return;
+    }
+    // An item-scoped save key is reused only for that exact key.
     const first = decide('TelosSaveArtifact', { itemId: 'item' }, { save });
     await vi.waitFor(() => expect(cards()).toHaveLength(1));
     expect(cards()[0]).toMatchObject({ approvalScope: 'session' });

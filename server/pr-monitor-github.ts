@@ -17,6 +17,7 @@ export const githubMonitorPullSchema = z.object({
   // Computed lazily by GitHub: null until known. Absent in older fixtures.
   mergeable: z.boolean().nullable().optional(),
   mergeable_state: z.string().max(40).optional(),
+  created_at: z.iso.datetime().optional(),
   head: z.object({ sha }),
   base: z.object({
     sha,
@@ -149,6 +150,7 @@ export function createPrMonitorGitHubReader(options: {
           state: p.merged ? 'merged' : p.state,
           mergeable: p.mergeable ?? null,
           conflict: p.state === 'open' && p.mergeable === false && p.mergeable_state === 'dirty',
+          ...(p.created_at ? { createdAt: Date.parse(p.created_at) } : {}),
         },
       };
     }
@@ -345,10 +347,14 @@ export function createPrMonitorGitHubReader(options: {
     );
     if (threadsResponse.status !== 200) return threadsResponse;
     const threads = z.array(reviewComment).max(100).parse(threadsResponse.data);
+    // Count (never wake on) every reviewer's thread on this head for the merge
+    // queue: the merge gate blocks on any unresolved thread, whoever opened it.
+    let headThreads = 0;
     for (const t of threads) {
       if (t.in_reply_to_id !== undefined || t.original_commit_id !== request.headSha) continue;
-      if (!authors.has(t.user.login.toLowerCase())) continue;
       if (t.pull_request_review_id && centaurReviews.has(t.pull_request_review_id)) continue;
+      headThreads++;
+      if (!authors.has(t.user.login.toLowerCase())) continue;
       items.push({
         id: String(t.id),
         source: 'thread',
@@ -364,6 +370,7 @@ export function createPrMonitorGitHubReader(options: {
       ...response,
       data: {
         items,
+        headThreads,
         hasNext: reviews.length === 100 || comments.length === 100 || threads.length === 100,
       },
     };

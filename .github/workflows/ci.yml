@@ -649,12 +649,26 @@ jobs:
             'OS sandbox creates and develops a nested repository without granting its parent Git metadata',
             'allows native development in the owned repository and denies writes in sibling checkouts and authority',
             'allows native development in a linked workspace clone and keeps shared Git storage denied',
+            "allows native development in its own scratch and denies other sessions' launch and scratch directories",
           ];
           const checks = result.testResults.flatMap(suite => suite.assertionResults)
             .filter(test => /clones and develops|creates and develops|allows native development/.test(test.fullName));
-          if (!result.success || checks.length !== 5 ||
+          if (!result.success || checks.length !== 6 ||
               required.some(name => !checks.some(test => test.fullName === name && test.status === 'passed'))) {
             throw new Error('Both SDK modes and the task runner must develop a repository through the real OS sandbox; skips are not qualification');
+          }
+          NODE
+      - name: Verify home credential store canaries stay unreadable through the real SDK sandbox
+        if: ${{ !cancelled() }}
+        env:
+          MITZO_TEST_OS_SANDBOX: '1'
+        run: |
+          npx vitest run server/__tests__/home-credential-canary.native.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=test-results/home-credential-canary.json
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const result = JSON.parse(readFileSync('test-results/home-credential-canary.json', 'utf8'));
+          if (!result.success || result.numPassedTests !== 3 || result.numPendingTests !== 0) {
+            throw new Error('All three home credential canary checks must execute through the real OS sandbox; skips are not qualification');
           }
           NODE
       - name: Verify Claude repository allocation under ancestor swaps
@@ -711,6 +725,7 @@ jobs:
           path: |
             test-results/claude-repository-setup.json
             test-results/claude-repository-allocation.json
+            test-results/home-credential-canary.json
             test-results/standalone-task-proofs.json
             test-results/native-repository-workflows-processes/
             test-results/native-repository-workflows/
@@ -1166,6 +1181,47 @@ jobs:
         env:
           CI_CORE_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/ci-unit-gate.mjs unit-results
+
+  # Black-box client-protocol scenarios against a real server process with a
+  # stub model (tests/parity/README.md). Not yet a required check.
+  parity:
+    needs: [changes, preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.changes.outputs.draft != 'true' }}
+    name: Parity scenarios (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    env:
+      NODE_OPTIONS: --max-old-space-size=1024
+      PARITY_LOG_DIR: ${{ github.workspace }}/parity-logs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/ci-node
+        with:
+          node-version: ${{ env.MITZO_CI_NODE_VERSION }}
+      - name: Prepare Linux SDK sandbox prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap socat
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+          if sudo sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Run parity scenarios
+        run: npm run test:parity -- --reporter=default --reporter=github-actions
+      - name: Retain server logs from a failed run
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: parity-logs-${{ github.sha }}-${{ github.run_attempt }}
+          path: parity-logs
+          if-no-files-found: ignore
+          retention-days: 7
 
   ci:
     name: ci

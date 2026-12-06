@@ -542,6 +542,8 @@ it('composes native worker evidence, explicit source review and Read Once with c
       itemId: 'role-slice',
       requestId: 'retired-native-lead',
       expectedRevision: (freshChild.item as { revision: string }).revision,
+      // A status change keeps its Agent-mode card, during which the lead is replaced.
+      status: 'active',
       note: 'Must never commit after canonical lead replacement.',
     },
     'once',

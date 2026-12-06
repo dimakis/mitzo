@@ -1,0 +1,19 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "health",
+  "source": "synthetic",
+  "description": "Service health changed.",
+  "message": {
+    "event": "health",
+    "data": {
+      "services": [
+        {
+          "name": "yapper",
+          "status": "up"
+        }
+      ]
+    }
+  }
+}

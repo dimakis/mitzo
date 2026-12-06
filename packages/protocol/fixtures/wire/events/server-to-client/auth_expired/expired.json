@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "auth_expired",
+  "source": "synthetic",
+  "description": "Login expired.",
+  "message": {
+    "event": "auth_expired",
+    "data": {
+      "reason": "expired"
+    }
+  }
+}

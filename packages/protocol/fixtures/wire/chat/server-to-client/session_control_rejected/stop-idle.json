@@ -1,0 +1,14 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "session_control_rejected",
+  "source": "synthetic",
+  "description": "Control refused for the session.",
+  "message": {
+    "type": "session_control_rejected",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "control": "stop",
+    "error": "No running turn"
+  }
+}

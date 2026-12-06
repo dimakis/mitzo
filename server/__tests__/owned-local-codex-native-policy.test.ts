@@ -56,7 +56,7 @@ afterEach(() => {
   rmSync(fixtureHome, { recursive: true, force: true });
 });
 
-it('uses the host GitHub CLI login with native network and external Git approvals, retaining other credential denials', () => {
+it('denies the host gh config store while native gh keeps network and external Git approvals', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-native-github-')));
   try {
     state.home = join(root, 'home');
@@ -73,42 +73,45 @@ it('uses the host GitHub CLI login with native network and external Git approval
     for (const mode of ['ask', 'agent', 'auto'] as const) {
       session.mode = mode;
       const policy = composeOwnedLocalNativeExecutionPolicy(input);
-      expect(policy.deniedRoots).not.toContain(realpathSync(github));
+      // Native gh authenticates with the host login delivered as GH_TOKEN; its
+      // stored config/hosts store is a credential store like any other.
+      expect(policy.deniedRoots).toContain(realpathSync(github));
       expect(policy.approvalPolicy).toBe('on-request');
       for (const [name, profile] of Object.entries(
         codexNativePermissionProfiles(policy).permissions,
       )) {
-        expect(profile.filesystem).not.toHaveProperty(github);
-        expect(profile.filesystem).not.toHaveProperty(`${github}{,/**}`);
+        expect(profile.filesystem).toHaveProperty([github], 'deny');
+        expect(profile.filesystem).toHaveProperty([`${github}{,/**}`], 'deny');
         expect(profile.network.enabled).toBe(name === 'mitzo-native-auto');
       }
-      const request = NativeApprovalRequestSchema.parse({
-        method: 'item/commandExecution/requestApproval',
-        id: 'native-gh',
-        params: {
-          threadId: 'thread',
-          turnId: 'turn',
-          itemId: 'item',
-          startedAtMs: Date.now(),
-          kind: 'command',
-          environmentId: 'local',
-          command: 'gh pr checks 358 --repo owner/repo',
-          additionalPermissions: {
-            network: { enabled: true },
-            fileSystem: { read: [github], write: [join(root, 'git-administration')] },
+      const approval = (read: string[]) =>
+        NativeApprovalRequestSchema.parse({
+          method: 'item/commandExecution/requestApproval',
+          id: 'native-gh',
+          params: {
+            threadId: 'thread',
+            turnId: 'turn',
+            itemId: 'item',
+            startedAtMs: Date.now(),
+            kind: 'command',
+            environmentId: 'local',
+            command: 'gh pr checks 358 --repo owner/repo',
+            additionalPermissions: {
+              network: { enabled: true },
+              fileSystem: { read, write: [join(root, 'git-administration')] },
+            },
           },
-        },
-      });
+        });
       expect(() =>
-        nativeGrantFence(request, policy.deniedRoots, policy.writeProtectedRoots)(),
+        nativeGrantFence(approval([]), policy.deniedRoots, policy.writeProtectedRoots)(),
       ).not.toThrow();
+      expect(() =>
+        nativeGrantFence(approval([github]), policy.deniedRoots, policy.writeProtectedRoots)(),
+      ).toThrow();
       expect(policy.deniedRoots).toEqual(
-        expect.arrayContaining(
-          privatePaths.privateCodexPathSnapshot().roots.filter((path) => path !== github),
-        ),
+        expect.arrayContaining(privatePaths.privateCodexPathSnapshot().roots),
       );
     }
-    // The exception belongs only to native Local Mac execution, not host file services.
     expect(privatePaths.privateCodexPathSnapshot().isPrivate(github)).toBe(true);
     const narrow = composeOwnedLocalNativeExecutionPolicy({ ...input, readableRoots: [cwd] });
     expect(narrow.readableRoots).toEqual([cwd]);

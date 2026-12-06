@@ -1,0 +1,21 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "progress_replace",
+  "source": "synthetic",
+  "description": "Progress list replaced.",
+  "message": {
+    "type": "progress_replace",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 28,
+    "progressId": "progress-fixture-1",
+    "items": [
+      {
+        "id": "item-1",
+        "label": "Read files",
+        "status": "done"
+      }
+    ]
+  }
+}

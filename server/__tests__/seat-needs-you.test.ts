@@ -263,3 +263,37 @@ it('omits the resume item when no timer is blocked and scopes unlinked timers ou
     chat: { id: 'worker-a', href: '/chat/worker-a' },
   });
 });
+
+it('leads with one "Not enough disk" item below the floor, in both scopes, linking to the Disk page', () => {
+  approval('p1', 'worker-a');
+  const GiB = 1024 ** 3;
+  const below = { freeBytes: 19.1 * GiB, floorBytes: 20 * GiB, belowFloor: true };
+  const base = {
+    seatId: 'cos',
+    seats,
+    inbox: { reconcile: () => void reconciled++, store: notifications },
+    sessionTitle: () => undefined,
+    now: NOW,
+  };
+  for (const scope of ['all', 'seat'] as const) {
+    const result = needsYouView({ ...base, diskFloor: () => below, scope });
+    expect(result.items[0]).toMatchObject({
+      id: 'disk:below-floor',
+      kind: 'disk',
+      title: 'Not enough disk: 19.1 GB free, need 20 GB',
+      chat: null,
+      respond: null,
+      disk: { freeBytes: below.freeBytes, floorBytes: below.floorBytes, href: '/disk' },
+    });
+    expect(result.items.filter((item) => item.kind === 'disk')).toHaveLength(1);
+    expect(result.count).toBe(result.items.length);
+  }
+  // Above the floor, or when the volume cannot be read, there is no disk item.
+  for (const diskFloor of [
+    () => ({ ...below, freeBytes: 40 * GiB, belowFloor: false }),
+    () => undefined,
+  ])
+    expect(needsYouView({ ...base, diskFloor }).items.some((item) => item.kind === 'disk')).toBe(
+      false,
+    );
+});

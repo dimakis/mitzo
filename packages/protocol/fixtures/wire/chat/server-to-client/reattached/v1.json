@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "reattached",
+  "source": "synthetic",
+  "description": "v1 handler: reattached to a session.",
+  "message": {
+    "type": "reattached",
+    "sessionId": "00000000-0000-4000-8000-00000000a001"
+  }
+}

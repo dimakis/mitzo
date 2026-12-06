@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
 import request from 'supertest';
-import { afterEach, beforeEach, expect, it } from 'vitest';
-import { SeatStore } from '../seat-store.js';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { SeatError, SeatStore } from '../seat-store.js';
 import { seatRouter } from '../seat-routes.js';
 import type { SeatSnapshotSink } from '../seat-snapshot.js';
 
@@ -51,7 +51,12 @@ afterEach(() => {
 it('creates a seat, starts terms with a snapshot at handover, and serves summaries and ledgers', async () => {
   await request(app)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'Chief of Staff', telosItemId: '9023449ff7a06d01' })
+    .send({
+      id: 'cos',
+      title: 'Chief of Staff',
+      seatClass: 'work',
+      telosItemId: '9023449ff7a06d01',
+    })
     .expect(201);
   const first = await request(app)
     .post('/api/seats/cos/terms')
@@ -142,7 +147,7 @@ it('binds terms, workers and predecessors and decides agent binding requests', a
       bindingDecided: (request) => settled.push(`${request.id}:${request.status}`),
     }),
   );
-  seats.ensurePermanentSeats();
+  seats.seedDefaultSeats();
   const list = await request(app).get('/api/seats').expect(200);
   expect(list.body.seats.map((entry: { seat: { id: string } }) => entry.seat.id)).toEqual([
     'mitzo',
@@ -257,10 +262,91 @@ it('binds terms, workers and predecessors and decides agent binding requests', a
   expect(changed.length).toBeGreaterThan(4);
 });
 
+it('edits the seat charters (null restores the default) without touching the snapshot item', async () => {
+  seats.seedDefaultSeats();
+  await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: 'x'.repeat(8001) })
+    .expect(400);
+  const edited = await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: '  Only merge on Tuesdays.  ', workerCharter: 'Report daily.' })
+    .expect(200);
+  expect(edited.body).toMatchObject({
+    charter: 'Only merge on Tuesdays.',
+    workerCharter: 'Report daily.',
+    telosItemId: null,
+  });
+  // A charter edit is an ordinary seat edit: it bumps the revision.
+  expect(edited.body.revision).toBe(seats.seat('mitzo').revision);
+  await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: 'stale', expectedRevision: edited.body.revision - 1 })
+    .expect(409);
+  const reset = await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: null, telosItemId: '9023449ff7a06d01' })
+    .expect(200);
+  expect(reset.body).toMatchObject({
+    charter: null,
+    workerCharter: 'Report daily.',
+    telosItemId: '9023449ff7a06d01',
+  });
+  // An unknown snapshot item refuses the whole edit.
+  await request(app)
+    .patch('/api/seats/mitzo')
+    .send({ charter: 'changed', telosItemId: 'deadbeefdeadbeef' })
+    .expect(400);
+  expect(seats.seat('mitzo').charter).toBeNull();
+});
+
+it('serves stored ledgers through the reader view, so Workers carry live runtime state', async () => {
+  const viewed = express();
+  viewed.use(express.json());
+  viewed.use(
+    '/api/seats',
+    seatRouter({
+      seats,
+      sink,
+      needsYou: (seat, scope) => ({
+        ledger: 'needs_you',
+        seat,
+        scope,
+        generatedAt: 1,
+        count: 0,
+        items: [],
+      }),
+      operatorAuth: (_req, _res, next) => next(),
+      telosItemExists: () => true,
+      ledgerView: (seatId, ledger) => ({
+        ...seats.ledger(seatId, ledger),
+        runtime: {
+          w1: {
+            chatId: 'w1',
+            title: 'Worker',
+            state: 'idle',
+            lastActivityAt: 5,
+            telosItemId: null,
+            prs: [],
+          },
+        },
+      }),
+    }),
+  );
+  seats.seedDefaultSeats();
+  const body = (await request(viewed).get('/api/seats/mitzo/ledgers/workers').expect(200)).body;
+  expect(body).toMatchObject({ ledger: 'workers', runtime: { w1: { state: 'idle' } } });
+});
+
 it('refuses a seat whose Telos snapshot item does not exist', async () => {
   const refused = await request(app)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'Chief of Staff', telosItemId: 'deadbeefdeadbeef' })
+    .send({
+      id: 'cos',
+      title: 'Chief of Staff',
+      seatClass: 'work',
+      telosItemId: 'deadbeefdeadbeef',
+    })
     .expect(400);
   expect(refused.body).toMatchObject({ code: 'telos_item_not_found' });
   expect(seats.seats()).toEqual([]);
@@ -300,8 +386,104 @@ it('reports failures with structured codes and keeps the current term on a faile
   await request(app).get('/api/seats/cos/ledgers/health').expect(404);
   await request(app)
     .post('/api/seats')
-    .send({ id: 'cos', title: 'x', telosItemId: '9023449ff7a06d01' })
+    .send({ id: 'cos', title: 'x', seatClass: 'work', telosItemId: '9023449ff7a06d01' })
     .expect(409);
   authorized = false;
   await request(app).get('/api/seats').expect(403);
+});
+
+it('serves rotation state in the seat list, receipts, and Start it now under the operator login', async () => {
+  const login = { id: 'operator-login', expiresAt: Date.now() + 3_600_000 };
+  const status = {
+    seat: 'cos',
+    term: 1,
+    termChatId: 'term-1',
+    context: 0.4,
+    stuckSince: 1000,
+    rotatesAt: 301_000,
+    waiting: null,
+    rotation: null,
+    settleAvailable: false as const,
+  };
+  const rotation = {
+    status: vi.fn(() => status),
+    startNow: vi.fn((seatId: string) => ({ id: 'rotation-1', seat: seatId, state: 'planned' })),
+    tick: vi.fn(async () => undefined),
+  };
+  const rotating = express();
+  rotating.use(express.json());
+  rotating.use(
+    '/api/seats',
+    seatRouter({
+      seats,
+      sink,
+      needsYou: (seat, scope) => ({
+        ledger: 'needs_you',
+        seat,
+        scope,
+        generatedAt: 1,
+        count: 0,
+        items: [],
+      }),
+      operatorAuth: (_req, res, next) => {
+        res.locals.authSession = login;
+        next();
+      },
+      telosItemExists: () => true,
+      rotation: () => rotation as never,
+    }),
+  );
+  await request(rotating)
+    .post('/api/seats')
+    .send({ id: 'cos', title: 'PR train', seatClass: 'work', telosItemId: '9023449ff7a06d01' })
+    .expect(201);
+  // Creating the seat is the operator's consent to automatic rotation.
+  expect(seats.rotationAuthority('cos')).toEqual(login);
+  await request(rotating)
+    .post('/api/seats/cos/terms')
+    .send({
+      chatId: 'term-1',
+      reason: 'bound',
+      expectedTerm: 0,
+      requestId: '6a3f1c52-5a0e-4d0e-9e5b-3d7d1d2f4a10',
+    })
+    .expect(201);
+  // An operator bind makes the former term's check-ins follow right away.
+  expect(rotation.tick).toHaveBeenCalledTimes(1);
+
+  // The banner's state rides on the one seat-list read chats already make.
+  const list = await request(rotating).get('/api/seats').expect(200);
+  expect(
+    list.body.seats.find((s: { seat: { id: string } }) => s.seat.id === 'cos').rotation,
+  ).toEqual(status);
+  expect(seats.chatRole('term-1')).toEqual({
+    seat: 'cos',
+    title: 'PR train',
+    role: 'term',
+    term: 1,
+    currentTerm: 1,
+    currentChatId: 'term-1',
+  });
+  const read = await request(rotating).get('/api/seats/cos/rotation').expect(200);
+  expect(read.body).toEqual({
+    status,
+    available: true,
+    receipts: [],
+    checkIns: { delivered: 0, skipped: 0 },
+  });
+  expect(read.headers['cache-control']).toBe('no-store');
+  await request(rotating).post('/api/seats/cos/rotate').send({}).expect(202);
+  expect(rotation.startNow).toHaveBeenCalledWith('cos', login);
+  await request(rotating).post('/api/seats/missing/rotate').send({}).expect(202);
+  rotation.startNow.mockImplementationOnce(() => {
+    throw new SeatError('seat_term_missing', 'No chat holds this seat yet', { seat: 'x' });
+  });
+  const refused = await request(rotating).post('/api/seats/x/rotate').send({}).expect(409);
+  expect(refused.body).toMatchObject({ status: 'refused', code: 'seat_term_missing' });
+});
+
+it('reports rotation unavailable until the prompt queue starts', async () => {
+  await request(app).post('/api/seats/cos/rotate').send({}).expect(503);
+  const list = await request(app).get('/api/seats').expect(200);
+  for (const summary of list.body.seats) expect(summary.rotation).toBeNull();
 });

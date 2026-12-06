@@ -14,8 +14,14 @@ import {
   useSessionTimerList,
 } from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
-import { SEAT_ROTATION_PERCENT, formatClock, shortId } from '../lib/cos-seat';
-import { closeSeatDialog, useSeatDialog } from '../lib/seat-dialogs';
+import { formatClock, nextSeatTerm, shortId } from '../lib/cos-seat';
+import {
+  closeSeatDialog,
+  openSeatEditor,
+  openSeatManager,
+  useSeatDialog,
+} from '../lib/seat-dialogs';
+import { SeatEditorDialog, SeatManagerDialog } from './SeatManager';
 import { createBrowserId } from '../lib/browser-crypto';
 import { readContextUsage } from '../lib/context-usage';
 import { recordTitle } from '../lib/record-title';
@@ -110,8 +116,8 @@ function useTermBinding(summary: SeatSummary) {
 function termEffect(summary: SeatSummary, chat: string) {
   const current = summary.seat.currentTerm;
   return current
-    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. The check-in timer stays on the old chat until rotation moves it (slice 4).`
-    : `${chat} becomes Term 1. It can read and write all five ledgers.`;
+    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. Its check-in timers, queued messages and PR Watch then move to ${chat}.`
+    : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.`;
 }
 
 function SnapshotItemForm({ detail }: { detail: SeatDetail }) {
@@ -240,39 +246,47 @@ function WorkersSection({
       ) : (
         workers.value && <p className="workspace-muted">No workers registered.</p>
       )}
-      <form
-        className="seat-inline-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void run(
-            base,
-            { chatId, role: role.trim() },
-            `add:${chatId}:${role}`,
-            'Worker registered.',
-          ).then((ok) => ok && setChatId(''));
-        }}
-      >
-        <ChatSelect
-          id={`seat-worker-chat-${detail.seat.id}`}
-          label="Register a worker chat"
-          sessions={sessions}
-          exclude={new Set([...rows.map((row) => row.key), detail.seat.currentTerm?.chatId ?? ''])}
-          value={chatId}
-          onChange={setChatId}
-        />
-        <label className="seat-field" htmlFor={`seat-worker-role-${detail.seat.id}`}>
-          <span>Role</span>
-          <input
-            id={`seat-worker-role-${detail.seat.id}`}
-            value={role}
-            maxLength={120}
-            onChange={(event) => setRole(event.target.value)}
+      {detail.seat.archivedAt === null && (
+        <form
+          className="seat-inline-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void run(
+              base,
+              { chatId, role: role.trim() },
+              `add:${chatId}:${role}`,
+              'Worker registered.',
+            ).then((ok) => ok && setChatId(''));
+          }}
+        >
+          <ChatSelect
+            id={`seat-worker-chat-${detail.seat.id}`}
+            label="Register a worker chat"
+            sessions={sessions}
+            exclude={
+              new Set([...rows.map((row) => row.key), detail.seat.currentTerm?.chatId ?? ''])
+            }
+            value={chatId}
+            onChange={setChatId}
           />
-        </label>
-        <button type="submit" className="home-secondary" disabled={busy || !chatId || !role.trim()}>
-          Register worker
-        </button>
-      </form>
+          <label className="seat-field" htmlFor={`seat-worker-role-${detail.seat.id}`}>
+            <span>Role</span>
+            <input
+              id={`seat-worker-role-${detail.seat.id}`}
+              value={role}
+              maxLength={120}
+              onChange={(event) => setRole(event.target.value)}
+            />
+          </label>
+          <button
+            type="submit"
+            className="home-secondary"
+            disabled={busy || !chatId || !role.trim()}
+          >
+            Register worker
+          </button>
+        </form>
+      )}
       {message && (
         <p
           className={message.error ? 'seat-error' : 'seat-success'}
@@ -297,26 +311,61 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
   const needsSnapshotItem = !!current && !detail.seat.telosItemId;
   const history = [...detail.terms].sort((a, b) => b.term - a.term);
   const personal = detail.seat.seatClass === 'personal';
+  const archived = detail.seat.archivedAt !== null;
+  const readsPersonal = detail.seat.readableLabels.includes('personal');
+  const rotation = detail.seat.rotation;
   return (
     <div className="seat-info">
       <p className="workspace-muted">
         The seat outlives any one chat. Terms rotate; ledgers, check-ins and decisions stay with the
         seat.
       </p>
+      <div className="seat-banner-actions">
+        <button
+          type="button"
+          className="home-secondary"
+          onClick={() => openSeatEditor(detail.seat.id, 'info')}
+        >
+          <UiIcon name="edit" size={16} /> Edit seat
+        </button>
+        <button type="button" className="home-secondary" onClick={openSeatManager}>
+          Manage seats
+        </button>
+      </div>
+      {archived && (
+        <p className="seat-archived" role="status">
+          Archived {formatClock(detail.seat.archivedAt!)}. Its terms and ledgers are read-only
+          history. Restore it in Manage seats to choose a new term chat.
+        </p>
+      )}
       <dl className="seat-kv">
         <div>
           <dt>Scope</dt>
           <dd>{detail.seat.scope || 'Not described'}</dd>
         </div>
         <div>
+          <dt>Seat id</dt>
+          <dd>
+            <code>{detail.seat.id}</code> · a chat asks to join with this id
+          </dd>
+        </div>
+        <div>
           <dt>Labels</dt>
           <dd>
             {personal
               ? 'Personal data only. Chats that have joined a work seat can’t join.'
-              : 'Work and personal data. Chats that have joined a personal seat can’t join.'}{' '}
+              : readsPersonal
+                ? 'Work and personal data. Chats that have joined a personal seat can’t join.'
+                : 'Work data only. Chats that have joined a personal seat can’t join.'}{' '}
             Confidential data needs a per-grant record, which isn’t available yet.
           </dd>
         </div>
+        {detail.seat.symposiumProfileId && (
+          <div>
+            <dt>Profile</dt>
+            <dd>Symposium profile {detail.seat.symposiumProfileId}</dd>
+          </div>
+        )}
         <div>
           <dt>Current term</dt>
           <dd>
@@ -336,17 +385,19 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         <div>
           <dt>Context</dt>
           <dd>
-            {usage === null ? 'Not reported' : `${usage}%`} · new term at {SEAT_ROTATION_PERCENT}%
+            {usage === null ? 'Not reported' : `${usage}%`} · new term at {rotation.contextPercent}%
           </dd>
         </div>
       </dl>
-      {current && <SeatMeter percentage={usage} size="large" />}
+      {current && <SeatMeter percentage={usage} threshold={rotation.contextPercent} size="large" />}
       <dl className="seat-kv">
         <div>
           <dt>Rotation</dt>
           <dd>
-            At {SEAT_ROTATION_PERCENT}% context, before the first compaction, or 5 minutes after a
-            stuck turn. Automatic rotation isn’t live yet; until it is, choose the next chat below.
+            {rotation.mode === 'auto'
+              ? `Automatic at ${rotation.contextPercent}% context or after a compaction, at an idle check-in once the term has run 2 hours, or 5 minutes after a stuck turn. No approval; check-ins and PR Watch move with the seat.`
+              : `You start each new term (Start it now in the seat chat); Mitzo shows it as due at ${rotation.contextPercent}% context, after a compaction or a stuck turn.`}{' '}
+            To choose the next chat yourself, use the chooser below.
           </dd>
         </div>
         <div>
@@ -364,7 +415,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dd>
             {detail.seat.telosItemId
               ? `Saved to Telos item ${detail.seat.telosItemId} at each handover.`
-              : 'No Telos item yet. Term 1 needs none; a later handover does.'}
+              : 'No Telos item yet. A term that starts while none is current needs none; a handover does.'}
           </dd>
         </div>
       </dl>
@@ -384,69 +435,75 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         </section>
       )}
 
-      <section aria-labelledby={`seat-bind-${detail.seat.id}`}>
-        <h3 id={`seat-bind-${detail.seat.id}`}>
-          {current ? 'Start a new term' : 'Choose the term chat'}
-        </h3>
-        <ChatSelect
-          id={`seat-term-chat-${detail.seat.id}`}
-          label="Chat"
-          sessions={sessions}
-          exclude={new Set(current ? [current.chatId] : [])}
-          value={chatId}
-          onChange={(value) => {
-            setChatId(value);
-            setConfirming(false);
-          }}
-        />
-        {needsSnapshotItem && (
-          <p className="workspace-muted">Set the Telos item for snapshots above first.</p>
-        )}
-        {confirming && chatId ? (
-          <div className="seat-confirm" role="group" aria-label="Confirm term change">
-            <p>{termEffect(detail, chatName(sessions, chatId))}</p>
-            <div className="seat-banner-actions">
-              <button
-                type="button"
-                className="seat-primary"
-                disabled={binding.busy}
-                onClick={() =>
-                  void binding.bind(chatId).then((ok) => {
-                    if (ok) {
-                      setConfirming(false);
-                      setChatId('');
-                    }
-                  })
-                }
-              >
-                Make it the {detail.seat.title} term
-              </button>
-              <button type="button" className="home-secondary" onClick={() => setConfirming(false)}>
-                Back
-              </button>
+      {!archived && (
+        <section aria-labelledby={`seat-bind-${detail.seat.id}`}>
+          <h3 id={`seat-bind-${detail.seat.id}`}>
+            {current ? 'Start a new term' : 'Choose the term chat'}
+          </h3>
+          <ChatSelect
+            id={`seat-term-chat-${detail.seat.id}`}
+            label="Chat"
+            sessions={sessions}
+            exclude={new Set(current ? [current.chatId] : [])}
+            value={chatId}
+            onChange={(value) => {
+              setChatId(value);
+              setConfirming(false);
+            }}
+          />
+          {needsSnapshotItem && (
+            <p className="workspace-muted">Set the Telos item for snapshots above first.</p>
+          )}
+          {confirming && chatId ? (
+            <div className="seat-confirm" role="group" aria-label="Confirm term change">
+              <p>{termEffect(detail, chatName(sessions, chatId))}</p>
+              <div className="seat-banner-actions">
+                <button
+                  type="button"
+                  className="seat-primary"
+                  disabled={binding.busy}
+                  onClick={() =>
+                    void binding.bind(chatId).then((ok) => {
+                      if (ok) {
+                        setConfirming(false);
+                        setChatId('');
+                      }
+                    })
+                  }
+                >
+                  Make it the {detail.seat.title} term
+                </button>
+                <button
+                  type="button"
+                  className="home-secondary"
+                  onClick={() => setConfirming(false)}
+                >
+                  Back
+                </button>
+              </div>
             </div>
-          </div>
-        ) : (
-          <button
-            type="button"
-            className="home-secondary"
-            disabled={!chatId || needsSnapshotItem}
-            onClick={() => setConfirming(true)}
-          >
-            Continue
-          </button>
-        )}
-        {binding.error && (
-          <p className="seat-error" role="alert">
-            {binding.error}
-          </p>
-        )}
-        {binding.done && (
-          <p className="seat-success" role="status">
-            {binding.done}
-          </p>
-        )}
-      </section>
+          ) : (
+            <button
+              type="button"
+              className="home-secondary"
+              disabled={!chatId || needsSnapshotItem}
+              onClick={() => setConfirming(true)}
+            >
+              Continue
+            </button>
+          )}
+          {binding.error && (
+            <p className="seat-error" role="alert">
+              {binding.error}
+            </p>
+          )}
+          {binding.done && (
+            <p className="seat-success" role="status">
+              {binding.done}
+            </p>
+          )}
+        </section>
+      )}
 
       <WorkersSection detail={detail} sessions={sessions} />
 
@@ -600,7 +657,7 @@ export function SeatBindDialog({
       onBack={choice ? () => setChoice(null) : undefined}
     >
       <p className="workspace-muted">{chatTitle}</p>
-      {seats.value?.status !== 'ready' && (
+      {seats.value?.status !== 'ready' && seats.value?.status !== 'not_set_up' && (
         <p
           className={seats.error ? 'seat-error' : 'workspace-muted'}
           role={seats.error ? 'alert' : undefined}
@@ -641,6 +698,13 @@ export function SeatBindDialog({
               Back
             </button>
           </div>
+        </div>
+      ) : seats.value?.status === 'not_set_up' ? (
+        <div className="seat-confirm">
+          <p>There are no seats yet. Add one, then make this chat its term or a worker.</p>
+          <button type="button" className="seat-primary" onClick={() => openSeatEditor(null)}>
+            Add a seat
+          </button>
         </div>
       ) : (
         <ul className="seat-list seat-bind-list">
@@ -704,6 +768,16 @@ export function SeatBindDialog({
 export function SeatDialogHost() {
   const state = useSeatDialog();
   if (!state) return null;
+  if (state.kind === 'manage') return <SeatManagerDialog onClose={closeSeatDialog} />;
+  if (state.kind === 'edit')
+    return (
+      <SeatEditorDialog
+        key={state.seatId ?? 'new'}
+        seatId={state.seatId}
+        back={state.back}
+        onClose={closeSeatDialog}
+      />
+    );
   return state.kind === 'info' ? (
     <SeatInfoDialog key={state.seatId} seatId={state.seatId} onClose={closeSeatDialog} />
   ) : (

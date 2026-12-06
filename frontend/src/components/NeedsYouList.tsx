@@ -19,7 +19,9 @@ import {
   type NeedsYouDecision,
   type NeedsYouEntry,
   type ResumeTimersResult,
+  withDiskEntry,
 } from '../lib/needs-you';
+import { useDiskFloorReading } from '../hooks/useDiskFloor';
 import type { LiveRead } from '../hooks/useLiveRead';
 import type { InboxNeeds } from '../hooks/useCosSeat';
 
@@ -128,13 +130,17 @@ function Row({
               <p className="workspace-muted">
                 {expired
                   ? 'This request has expired. Its chat shows what happened next.'
-                  : entry.kind === 'resume'
-                    ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
-                    : entry.respond
-                      ? 'Open the chat to review the full request.'
-                      : entry.kind === 'inbox'
-                        ? 'Review this in Inbox.'
-                        : 'This request is answered in its own chat.'}
+                  : entry.kind === 'merge_ready'
+                    ? 'These PRs pass every check PR Watch can see on their head. Their owner chat is not working on them: open it to merge through the exact-head gate, or hand the PRs to another worker.'
+                    : entry.kind === 'disk'
+                      ? 'Free space is below the floor, so Mitzo refuses new chats, workspaces and sub-agents. Disk retention reclaims idle workspaces automatically; the Disk page shows what is using space and what can be reclaimed.'
+                      : entry.kind === 'resume'
+                        ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
+                        : entry.respond
+                          ? 'Open the chat to review the full request.'
+                          : entry.kind === 'inbox'
+                            ? 'Review this in Inbox.'
+                            : 'This request is answered in its own chat.'}
               </p>
               <Link className="home-secondary" to={entry.target}>
                 {entry.targetLabel}
@@ -176,18 +182,30 @@ export const NeedsYouList = forwardRef<
   const resumeRequests = useRef(new Map<string, string>());
   const [showAll, setShowAll] = useState(false);
   const source = seatView.value ? seatView : inbox;
+  const disk = useDiskFloorReading();
   const entries = useMemo(() => {
+    // A disk below the floor blocks every new chat, so its row leads either source.
+    // The seat view already carries it; the Inbox fallback adds it from the live reading.
     if (seatView.value)
-      return sortNeedsYou(seatView.value.items.map((item) => entryFromSeatItem(item, chatTitles)));
+      return withDiskEntry(
+        sortNeedsYou(seatView.value.items.map((item) => entryFromSeatItem(item, chatTitles))),
+        null,
+        now,
+      );
     if (inbox.value)
-      return sortNeedsYou(inbox.value.items.map((item) => entryFromNotification(item, chatTitles)));
+      return withDiskEntry(
+        sortNeedsYou(inbox.value.items.map((item) => entryFromNotification(item, chatTitles))),
+        disk,
+        now,
+      );
     return null;
-  }, [seatView.value, inbox.value, chatTitles]);
+  }, [seatView.value, inbox.value, chatTitles, disk, now]);
   const records = useMemo(
     () => new Map((inbox.value?.items ?? []).map((item) => [item.id, item] as const)),
     [inbox.value],
   );
-  const total = seatView.value?.count ?? inbox.value?.total ?? 0;
+  const fallbackDisk = !seatView.value && !!entries?.some((entry) => entry.kind === 'disk');
+  const total = seatView.value?.count ?? (inbox.value?.total ?? 0) + (fallbackDisk ? 1 : 0);
   const shown = entries ? (showAll ? entries : entries.slice(0, INITIAL_ROWS)) : [];
 
   async function respond(entry: NeedsYouEntry, decision: NeedsYouDecision) {

@@ -1,4 +1,12 @@
-import type { MitzoNotification, NeedsYouItem } from '@mitzo/protocol';
+import {
+  DISK_FLOOR_DETAIL,
+  DISK_FLOOR_ITEM_ID,
+  DISK_PAGE_PATH,
+  diskFloorTitle,
+  type DiskFloorReading,
+  type MitzoNotification,
+  type NeedsYouItem,
+} from '@mitzo/protocol';
 import { approvalPresentation } from './approval-presentation';
 import { inboxSource, inboxTitle } from './unified-inbox';
 
@@ -34,7 +42,43 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   question: 'Question',
   inbox: 'Inbox',
   resume: 'Timers',
+  merge_ready: 'Merge queue',
+  disk: 'Disk',
 };
+
+const DISK_TARGET_LABEL = 'See what can be reclaimed';
+
+/** The "Not enough disk" row: from the seat view, or from the live reading when
+ * Needs you falls back to Inbox (no seat). One row either way. */
+export function diskEntry(reading: DiskFloorReading, now: number): NeedsYouEntry | null {
+  if (!reading.belowFloor) return null;
+  return {
+    id: DISK_FLOOR_ITEM_ID,
+    kind: 'disk',
+    asked: diskFloorTitle(reading),
+    excerpt: DISK_FLOOR_DETAIL,
+    where: 'Mitzo',
+    relation: 'unlinked',
+    createdAt: now,
+    target: DISK_PAGE_PATH,
+    targetLabel: DISK_TARGET_LABEL,
+    respond: null,
+  };
+}
+
+/** Adds the live disk row unless the seat view already carries it; it always leads. */
+export function withDiskEntry(
+  entries: NeedsYouEntry[],
+  reading: DiskFloorReading | null | undefined,
+  now: number,
+): NeedsYouEntry[] {
+  if (entries.some((entry) => entry.kind === 'disk')) {
+    const disk = entries.filter((entry) => entry.kind === 'disk');
+    return [...disk, ...entries.filter((entry) => entry.kind !== 'disk')];
+  }
+  const entry = reading ? diskEntry(reading, now) : null;
+  return entry ? [entry, ...entries] : entries;
+}
 export const needsYouType = (entry: NeedsYouEntry) => TYPE_LABELS[entry.kind];
 
 const DECISIONS: readonly NeedsYouDecision[] = ['once', 'deny'];
@@ -44,6 +88,20 @@ export function entryFromSeatItem(
   item: NeedsYouItem,
   chatTitles: ReadonlyMap<string, string>,
 ): NeedsYouEntry {
+  // Only the same-origin Disk page is followed.
+  if (item.kind === 'disk')
+    return {
+      id: item.id,
+      kind: 'disk',
+      asked: item.title,
+      ...(item.detail.trim() ? { excerpt: item.detail } : {}),
+      where: 'Mitzo',
+      relation: item.relation,
+      createdAt: item.createdAt,
+      target: DISK_PAGE_PATH,
+      targetLabel: DISK_TARGET_LABEL,
+      respond: null,
+    };
   const where =
     item.chat?.title ||
     (item.chat && chatTitles.get(item.chat.id)) ||
