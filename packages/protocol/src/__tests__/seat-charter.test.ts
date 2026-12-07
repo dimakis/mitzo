@@ -5,6 +5,7 @@ import {
   DEFAULT_WORKER_CHARTER,
   DEFAULT_SEAT_SEEDS,
   MERGE_QUEUE_PR_WATCH_FIELDS,
+  SEAT_CHARTER_MAX_CHARS,
   SEAT_LEDGER_ENTRY_EXAMPLES,
   STORED_SEAT_LEDGERS,
   SeatUpdateInput,
@@ -102,6 +103,41 @@ describe('seat charters', () => {
     }
     expect(DEFAULT_SEAT_CHARTERS.mitzo).toContain('Do not assume the gate checks every part');
     expect(DEFAULT_WORKER_CHARTER).toContain('do not assume the gate checks it');
+  });
+
+  it('tells the Mitzo term its job, loop and what effective ledger rows look like', () => {
+    const mitzo = DEFAULT_SEAT_CHARTERS.mitzo;
+    for (const part of [
+      'Own the current deploy',
+      'never implement code in this chat',
+      'Read the ledgers first',
+      'PR Watch fills head, ci, centaurOnHead and gate',
+      'if the owner is offline, merge it yourself under the merge rule',
+      'the same job red twice on one head',
+      'base is not current main: never merge',
+      'Sequence landing turns one PR at a time',
+      "close only rows it doesn't own (a close carries no data)",
+      'gh pr update-branch N -R dimakis/mitzo once',
+      'When two PRs are ready together, you call the order',
+      'Main red: open an incident',
+      'One append per touched ledger per check-in',
+      "relay Dimitri's authority",
+      'Effective ledger rows name who acts next',
+      'Bad rows: no owner or next action',
+      // Retention: merged rows stay until their deploy; the term never closes them early.
+      'Merged rows stay open with gate merged and their merge sha until the deploy that ships them',
+      'An open row with gate merged is not a mistake: it waits for its deploy',
+      'ledger_row_cap',
+      'ask Dimitri to promote it to the charter',
+    ])
+      expect(mitzo).toContain(part);
+    // The store refuses a close that carries data; never ask for a note on close.
+    expect(mitzo).not.toMatch(/close[^.]*\bnote\b/i);
+    expect(mitzo).not.toContain('merged PRs left open');
+    expect(mitzo).not.toMatch(/PR Watch closes[^.]*\bmerged\b/);
+    // Every default fits the editor, so an edited copy of it can be saved.
+    for (const text of [...Object.values(DEFAULT_SEAT_CHARTERS), DEFAULT_WORKER_CHARTER])
+      expect(text.length).toBeLessThanOrEqual(SEAT_CHARTER_MAX_CHARS);
   });
 
   it('carries the Mitzo seat merge rules', () => {
