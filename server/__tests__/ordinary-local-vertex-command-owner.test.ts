@@ -42,7 +42,11 @@ const command = (id: string, model = 'first') => ({
     thinking: model === 'first' ? null : 'enabled',
   },
 });
-function setup(turnLifecycle?: OrdinaryTurnLifecycle, recordEvidence = false) {
+function setup(
+  turnLifecycle?: OrdinaryTurnLifecycle,
+  recordEvidence = false,
+  publish?: (event: Record<string, unknown>) => void,
+) {
   const store = new EventStore(':memory:');
   stores.push(store);
   store.admitOrdinaryLocalVertexCommand(meta, binding, command('first'));
@@ -80,6 +84,7 @@ function setup(turnLifecycle?: OrdinaryTurnLifecycle, recordEvidence = false) {
     turnEvidence: recordEvidence
       ? new OrdinarySdkTurnEvidence(store, 'session', 'sdk-thread')
       : undefined,
+    publish,
     ownsClaim: (id: string) =>
       store.getOrdinaryLocalVertexCommandAdmission(id)?.state === 'consumed',
     query,
@@ -921,6 +926,43 @@ it('shows a waiting command restored by a new owner after a restart as running, 
   expect(commandStates(f.store)).toEqual(['second:queued', 'second:running']);
   await recovered.complete('second', true);
   expect(commandStates(f.store)).toEqual(['second:queued', 'second:running', 'second:failed']);
+});
+it('delivers each display state live, in sequence, as it is stored; a turn that never waited adds none', async () => {
+  // Stored-only events reached watchers only on the 5 s re-delivery, after later
+  // events (parity reconnect scenario saw seq 127 before 126).
+  const published: Record<string, unknown>[] = [];
+  const f = setup(undefined, true, (event) => published.push(event));
+  await f.owner.enqueue('first');
+  f.owner.inputObserved('first-input');
+  await f.owner.resultObserved('first-input');
+  expect(commandStates(f.store)).toEqual([]);
+  expect(published).toEqual([]);
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  await f.owner.enqueue('second');
+  expect(commandStates(f.store)).toEqual([]);
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('third'));
+  await f.owner.enqueue('third');
+  expect(published).toHaveLength(1);
+  f.owner.inputObserved('second-input');
+  await f.owner.resultObserved('second-input');
+  f.owner.inputObserved('third-input');
+  await f.owner.resultObserved('third-input');
+  const stored = f.store
+    .getSessionEvents('session')
+    .filter((event) => event.type === 'ordinary_command_state');
+  expect(published.map((event) => `${event.messageId}:${event.commandState}`)).toEqual([
+    'third:queued',
+    'third:running',
+    'third:completed',
+  ]);
+  expect(published.map((event) => event.seq)).toEqual(stored.map((event) => event.seq));
+  for (const event of published)
+    expect(event).toMatchObject({
+      v: 2,
+      type: 'ordinary_command_state',
+      sessionId: 'session',
+      prevSessionSeq: expect.any(Number),
+    });
 });
 it('reads a command display state through an index on every dispatch, never a history scan', () => {
   // #dispatch consults this for each command, so it must not walk the chat's events.

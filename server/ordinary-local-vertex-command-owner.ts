@@ -61,6 +61,8 @@ export class OrdinaryLocalVertexCommandOwner {
       turnEvidence?: OrdinarySdkTurnEvidence;
       ownsClaim?(commandId: string): boolean;
       onTerminal?(commandId: string): void;
+      /** Live delivery of a display-state event just appended with its seq. */
+      publish?(event: Record<string, unknown>): void;
       query: Partial<OrdinarySdkQueryControl> & {
         applySettings?(selection: OrdinaryLocalCommandAdmission['selection']): Promise<void>;
         setModel(model: string): Promise<void>;
@@ -87,7 +89,6 @@ export class OrdinaryLocalVertexCommandOwner {
   drainingQueue(): boolean {
     return !this.#paused && !this.#failed;
   }
-  /** Display state only. A failed write never changes admission or dispatch. */
   /** Durable display state, so a new owner after a restart continues it. */
   #displayedState(commandId: string): string | undefined {
     try {
@@ -112,12 +113,17 @@ export class OrdinaryLocalVertexCommandOwner {
     this.#shownQueued.delete(commandId);
     if (this.#shownRunning.delete(commandId)) this.#showCommandState(commandId, commandState);
   }
+  /** Display state only. A failed write never changes admission or dispatch.
+   * The durable append and its live delivery happen in one synchronous step, so
+   * watchers receive it in sequence rather than only from a later re-delivery. */
   #showCommandState(
     commandId: string,
     commandState: 'queued' | 'running' | 'completed' | 'interrupted' | 'failed' | 'cancelled',
   ) {
+    const { sessionId } = this.owners;
+    let seq: number;
     try {
-      this.owners.store.append(this.owners.sessionId, 'ordinary_command_state', {
+      seq = this.owners.store.append(sessionId, 'ordinary_command_state', {
         messageId: commandId,
         commandState,
       });
@@ -128,6 +134,30 @@ export class OrdinaryLocalVertexCommandOwner {
         sessionId: this.owners.sessionId,
         commandId,
         commandState,
+        cause: error instanceof Error ? error.name : typeof error,
+      });
+      return;
+    }
+    if (!this.owners.publish) return;
+    try {
+      this.owners.publish({
+        v: 2,
+        type: 'ordinary_command_state',
+        sessionId,
+        messageId: commandId,
+        commandState,
+        seq,
+        prevSessionSeq: this.owners.store.getSessionPredecessorSeq(sessionId, seq),
+      });
+    } catch (error) {
+      // Durable already: a later re-delivery or reload still shows it.
+      log.warn('SDK command display state could not be delivered live', {
+        stage: 'command_state',
+        code: 'sdk_command_state_undelivered',
+        sessionId,
+        commandId,
+        commandState,
+        seq,
         cause: error instanceof Error ? error.name : typeof error,
       });
     }
@@ -740,14 +770,10 @@ export class OrdinaryLocalVertexCommandOwner {
     ).token;
     this.#active = { commandId, execution, skillContext, inputReleased: false };
     this.#dispatchingCommandId = undefined;
-    // A command that waited (shown queued here, or restored from the durable
-    // queue by a new owner after a restart) is shown running when it starts.
-    // A previous owner's durable "queued" state also counts.
-    if (
-      this.#shownQueued.delete(commandId) ||
-      commandId !== admittingCommandId ||
-      this.#displayedState(commandId) === 'queued'
-    ) {
+    // Only a command shown as queued (here, or durably by a previous owner
+    // before a restart) moves to running and later a final state. A turn that
+    // never waited records nothing extra.
+    if (this.#shownQueued.delete(commandId) || this.#displayedState(commandId) === 'queued') {
       this.#shownRunning.add(commandId);
       this.#showCommandState(commandId, 'running');
     }
