@@ -354,7 +354,7 @@ describe('SseConnection', () => {
       es._emit('message', { type: 'session_resumed', sessionId: 's1' });
       expect(resync).not.toHaveBeenCalled();
       vi.advanceTimersByTime(30_001);
-      expect(resync).toHaveBeenCalledWith(true);
+      expect(resync).toHaveBeenCalledWith(true, 'delivery_resync');
       expect(conn.getLastSeq('s1')).toBe(0);
     } finally {
       conn.disconnect();
@@ -867,16 +867,23 @@ describe('SseConnection', () => {
     vi.stubGlobal('document', doc);
     vi.stubGlobal('addEventListener', vi.fn());
     vi.stubGlobal('removeEventListener', vi.fn());
-    const conn = new SseConnection(createConfig());
+    const onTransportReset = vi.fn();
+    const conn = new SseConnection(createConfig({ onTransportReset }));
     try {
       conn.connect();
       const old = lastES();
       old._emit('welcome', { connectionId: 'old' });
+      conn.trackSeq('watched-session', 4);
       doc.dispatchEvent(new Event('visibilitychange'));
       await vi.advanceTimersByTimeAsync(1000);
       expect(old.readyState).toBe(2);
       expect(MockEventSource.instances).toHaveLength(2);
       expect(conn.isConnected()).toBe(false);
+      // The server detaches every watched session on this close: name why.
+      expect(onTransportReset).toHaveBeenCalledExactlyOnceWith({
+        reason: 'liveness_probe_timeout',
+        watchedSessions: 1,
+      });
     } finally {
       conn.disconnect();
       vi.unstubAllGlobals();
@@ -890,7 +897,8 @@ describe('SseConnection', () => {
     vi.stubGlobal('addEventListener', vi.fn());
     vi.stubGlobal('removeEventListener', vi.fn());
     const fetch = vi.fn().mockResolvedValue({ ok: true });
-    const conn = new SseConnection(createConfig({ fetch }));
+    const onTransportReset = vi.fn();
+    const conn = new SseConnection(createConfig({ fetch, onTransportReset }));
     try {
       conn.connect();
       const es = lastES();
@@ -902,6 +910,7 @@ describe('SseConnection', () => {
       es._emit('message', { type: '_probe', nonce: JSON.parse(String(call![1].body)).nonce });
       await vi.advanceTimersByTimeAsync(1000);
       expect(MockEventSource.instances).toHaveLength(1);
+      expect(onTransportReset).not.toHaveBeenCalled();
       expect(fetch.mock.calls.some(([url]) => url.endsWith('/reconnect'))).toBe(true);
       expect(conn.isConnected()).toBe(true);
     } finally {
