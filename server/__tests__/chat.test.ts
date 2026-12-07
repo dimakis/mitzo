@@ -51,6 +51,25 @@ describe('chat module exports', () => {
     expect(isActive('nonexistent-client')).toBe(false);
   });
 
+  it('marks a user interrupt, and clears the mark when the interrupt fails', async () => {
+    const { interruptByUser } = await import('../chat.js');
+    const session = {} as ManagedSession;
+    await interruptByUser(session, { interrupt: async () => {} });
+    expect(session.userInterruptRequested).toBe(true);
+
+    const failure = new Error('interrupt failed');
+    session.userInterruptRequested = undefined;
+    await expect(
+      interruptByUser(session, {
+        interrupt: async () => {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    // The turn may still end in a genuine failure, which must be shown.
+    expect(session.userInterruptRequested).toBe(false);
+  });
+
   it('stopChat is safe to call for unknown client', async () => {
     const { stopChat } = await import('../chat.js');
     expect(() => stopChat('nonexistent-client')).not.toThrow();

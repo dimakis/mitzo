@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { SessionTransport } from '../../packages/harness/src/session-transport.js';
 import { ConnectionRegistry } from '../../packages/harness/src/connection-registry.js';
-import { runQueryLoop, drainQueryLoopFinalization } from '../query-loop.js';
+import {
+  runQueryLoop,
+  drainQueryLoopFinalization,
+  UNCLASSIFIED_TURN_FAILURE,
+} from '../query-loop.js';
 import { classifyProviderFailure } from '../provider-failure.js';
 import * as notificationCenter from '../notification-center.js';
 import * as ntfyTransport from '../notify.js';
@@ -2498,6 +2502,156 @@ describe('runQueryLoop', () => {
       expect(transport.sent).toContainEqual(
         expect.objectContaining({ type: 'error', providerFailure: failure }),
       );
+      expect(stored.filter((event) => event.type === 'error')).toHaveLength(1);
+    });
+
+    it('persists a named error before the failed terminal event of an unclassified error result', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-unclassified-failure';
+
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            subtype: 'success',
+            session_id: 'sess-unclassified-failure',
+            is_error: true,
+            result: 'API Error: 400 Bearer sk-private',
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      const stored = store.getSessionEvents('sess-unclassified-failure');
+      const failures = stored.filter((event) => event.type === 'error');
+      const terminalEvent = stored.find((event) => event.type === 'session_end');
+      expect(failures).toHaveLength(1);
+      expect(failures[0].payload).toMatchObject({
+        sessionId: 'sess-unclassified-failure',
+        code: 'provider_turn_failed',
+        stage: 'provider_result',
+        correlationId: expect.any(String),
+        error: UNCLASSIFIED_TURN_FAILURE,
+      });
+      expect(failures[0].payload).not.toHaveProperty('nonfatal');
+      expect(terminalEvent?.payload).toMatchObject({ terminalReason: 'failed' });
+      expect(failures[0].seq).toBeLessThan(terminalEvent!.seq);
+      // The provider's raw result text is never published.
+      expect(JSON.stringify(stored)).not.toContain('sk-private');
+      expect(transport.sent).toContainEqual(
+        expect.objectContaining({ type: 'error', error: UNCLASSIFIED_TURN_FAILURE }),
+      );
+    });
+
+    it('does not add a second error when a tool failure notice already explains the failed turn', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-tool-notice';
+
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            session_id: 'sess-tool-notice',
+            is_error: true,
+            tool_failure_notice: true,
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      const failures = store
+        .getSessionEvents('sess-tool-notice')
+        .filter((event) => event.type === 'error');
+      expect(failures).toHaveLength(1);
+      expect(failures[0].payload.error).not.toBe(UNCLASSIFIED_TURN_FAILURE);
+    });
+
+    it('does not report a stopped turn as a failure', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-stopped';
+      const stopped = async function* () {
+        yield { type: 'system', session_id: 'sess-stopped' };
+        abortController.abort();
+        yield { type: 'result', session_id: 'sess-stopped', is_error: true };
+      };
+
+      await runQueryLoop(stopped(), clientId, registry, abortController, store);
+
+      expect(store.getSessionEvents('sess-stopped').some((event) => event.type === 'error')).toBe(
+        false,
+      );
+    });
+
+    it('does not report a turn the user stopped or steered without aborting the loop', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-steered';
+      // Stop and steer interrupt the runtime; the CLI then ends the running turn
+      // with an error result while the query loop keeps running.
+      const steered = async function* () {
+        yield { type: 'system', session_id: 'sess-steered' };
+        session.userInterruptRequested = true;
+        yield {
+          type: 'result',
+          subtype: 'error_during_execution',
+          session_id: 'sess-steered',
+          is_error: true,
+        };
+        // The marker is consumed: a later turn's real failure is still shown.
+        yield { type: 'result', session_id: 'sess-steered', is_error: true };
+      };
+
+      await runQueryLoop(steered(), clientId, registry, abortController, store);
+
+      expect(
+        store
+          .getSessionEvents('sess-steered')
+          .filter((event) => event.type === 'error')
+          .map((event) => event.payload.code),
+      ).toEqual(['provider_turn_failed']);
+      expect(session.userInterruptRequested).toBe(false);
+    });
+
+    it('clears a user interrupt mark when the loop ends without a result', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-interrupt-no-result';
+      const interrupted = async function* () {
+        yield { type: 'system', session_id: 'sess-interrupt-no-result' };
+        session.userInterruptRequested = true;
+      };
+
+      await runQueryLoop(interrupted(), clientId, registry, abortController, store);
+
+      expect(session.userInterruptRequested).toBe(false);
+    });
+
+    it('does not report a sub-agent error result as the turn failing', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-child-error';
+
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            session_id: 'sess-child-error',
+            parent_tool_use_id: 'agent-tool',
+            is_error: true,
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      expect(
+        store.getSessionEvents('sess-child-error').some((event) => event.type === 'error'),
+      ).toBe(false);
     });
 
     it('names a missing agent conversation, ends the session first and records its reset', async () => {
@@ -2533,6 +2687,8 @@ describe('runQueryLoop', () => {
         error: expect.stringMatching(/Send it again to continue in a fresh Claude conversation/),
       });
       expect(notice!.seq).toBeLessThan(terminal!.seq);
+      // The named notice is the turn's only error, not followed by a generic one.
+      expect(stored.filter((event) => event.type === 'error')).toHaveLength(1);
       expect(transport.sent).toContainEqual(
         expect.objectContaining({ type: 'error', code: 'agent_conversation_missing' }),
       );
@@ -2566,6 +2722,13 @@ describe('runQueryLoop', () => {
           .some((event) => event.payload.code === 'agent_conversation_missing'),
       ).toBe(false);
       expect(store.hasPendingAgentConversationReset('sess-other-error')).toBe(false);
+      // It still ends with a named, user-visible error.
+      expect(
+        store
+          .getSessionEvents('sess-other-error')
+          .filter((event) => event.type === 'error')
+          .map((event) => event.payload.code),
+      ).toEqual(['provider_turn_failed']);
     });
 
     it('injects seq into sent transport messages when store is provided', async () => {
