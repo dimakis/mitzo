@@ -3314,9 +3314,19 @@ is a two-step confirm with destructive styling; a `seat_in_use` refusal stays
 in place as an alert and offers **Archive … instead**. The editor groups class,
 labels and rotation in fieldsets with native radios, a checkbox and selects.
 The class fieldset is disabled with an explanation once the seat has history.
+A **Repositories** fieldset lists owned repositories as `.seat-repository-row`
+groups ("Repository N"): an owner/name field (`aria-invalid` and a danger
+border when malformed; a malformed row is refused before sending), an optional
+comma-separated paths field, a **Sequences landing turns here** checkbox and a
+44px remove icon button named after the repository, then **Add a repository**
+(at most 20). Fields wrap to one column on a phone. A `seat_merge_order_conflict`
+refusal stays as an alert naming the seat that holds the order.
 A stale edit is refused, never overwritten. Seat info offers **Edit seat** and
-**Manage seats**, and an archived seat shows a muted read-only notice instead
-of the term chooser and worker form.
+**Manage seats**, lists the seat's repositories (with "sequences landing turns")
+or says none are recorded, and an archived seat shows a muted read-only notice
+instead of the term chooser and worker form. Choosing the first term chat of a
+seat with empty ledgers says the new term will be asked to seed them before its
+first check-in.
 
 Seat info's **Charter** section shows, as `.seat-kv` rows, where the term and
 worker charters come from (Built-in default for this seat, Generic default,

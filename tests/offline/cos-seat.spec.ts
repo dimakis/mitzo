@@ -624,6 +624,7 @@ test('Today lays out eight seats; Manage seats reorders, archives and adds one',
     method: 'POST',
     path: '/api/seats',
     body: {
+      repositories: [],
       title: 'Garden',
       scope: '',
       seatClass: 'personal',

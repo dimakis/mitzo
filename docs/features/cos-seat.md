@@ -195,8 +195,11 @@ otherwise (a renamed, re-classed or recreated default seat, or any other seat),
 and `DEFAULT_WORKER_CHARTER` (`packages/protocol/src/seat-charter.ts`). Every
 default makes the loop cheap: the ledgers are the state (no private state files
 or hand-written handovers); wake on PR Watch and worker reports instead of
-polling; exactly one check-in timer for the seat; replies to Dimitri in at most
-5 lines with `[title](/chat/<uuid>)` links; message workers only for blockers.
+polling; exactly one check-in timer for the seat; replies to Dimitri with no
+fixed length limit, leading with what changed or what he must decide, as short
+as the content allows, detail in ledgers, Telos or links, and
+`[title](/chat/<uuid>)` links (decision `reply-length`, Dimitri, 7 Dec 2026,
+which replaced a fixed five-line limit); message workers only for blockers.
 The Mitzo charter carries the strict merge rule and tells agents to verify the
 follow-up part themselves rather than assume the gate checks it.
 
@@ -207,7 +210,7 @@ prepare deploy commands, orchestrate only and delegate), a numbered loop for
 each wake (read the ledgers first; act on each merge queue row: gate-ready,
 Centaur fix, no verdict for 60 minutes, known flake, the same job red twice,
 stale base or conflict; main red opens an incident; keep workers current; one
-append per touched ledger; a reply of at most 5 lines), what never to do, and
+append per touched ledger; a reply that leads with what changed), what never to do, and
 example rows for each ledger that name who acts next, what and why, plus the
 bad rows term 1 left for about 20 hours. PR Watch fills the merge queue's head,
 CI, verdict and gate, so the term writes only deploy, order and notes.
@@ -221,8 +224,30 @@ entry points"): it saves only changed charters from the revision it opened,
 absorbs unrelated seat edits and charters it didn't change, and only when a
 charter it changed was also changed elsewhere keeps the draft and offers the
 latest copy or keeping the draft (never reverting the other charter). Changes
-reach the term
-at its next turn.
+reach the term at its next turn.
+
+**Repositories and merge order.** A seat's scope is free text; the repositories
+it owns are a structured field, `repositories: [{repo, paths?, mergeOrder?}]`
+(`SeatCreateInput` / `SeatUpdateInput`, at most 20, each repository once).
+`mergeOrder: true` means the seat sequences landing turns in that repository; at
+most one active seat holds it per repository (`seat_merge_order_conflict`, also
+checked when an archived seat is restored). The seat context lists a term's and
+a worker's repositories and, for each, which seat sequences its landing turns
+(with a link to that seat's term), so seats sharing a repository (the Mitzo seat
+and Mitzo Core in `dimakis/mitzo`) follow one order. The Mitzo default seat is
+seeded with `dimakis/mitzo` and `mergeOrder: true`; a store seeded before the
+field existed gets the same once, unless the seat was renamed or archived.
+Edit it in Seat info → **Edit seat** (Repositories).
+
+**Cold start.** A term whose seat's ledgers were never written (a first term,
+or terms that recorded nothing) gets a "Cold start" section: seed workers,
+merge_queue, decisions and incidents before the first check-in, from the
+seat's sources. The sources (predecessor chats, former terms, the Telos item
+and the owned repositories) follow as data, since predecessor names can come
+from an agent's binding request. The section disappears with the first ledger
+write. Choosing a term chat for such a seat in Seat info says the new term will
+be asked to do this. A successor term of a seat with history gets the
+generated handover instead (#1573).
 
 **Delivery.** `server/seat-context.ts` reads the seat store fresh for the chat
 and renders host context, never a user message:
