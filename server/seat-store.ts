@@ -42,6 +42,7 @@ import {
   type SeatLedgerView,
   type SeatLedgerWrite,
   type SeatRecord,
+  type SeatSnapshotPending,
   type SeatSnapshotReceipt,
   type SeatTerm,
   type StoredSeatLedgerName,
@@ -73,7 +74,6 @@ export type SeatErrorCode =
   | 'seat_label_conflict'
   | 'seat_term_held_elsewhere'
   | 'seat_already_member'
-  | 'seat_snapshot_target_missing'
   | 'binding_not_found'
   | 'binding_not_pending'
   | 'binding_request_conflict'
@@ -123,7 +123,21 @@ interface TermRow {
   reason: string;
   ledger_revisions: string | null;
   snapshot: string | null;
+  pending_snapshot?: string | null;
 }
+/** A handover snapshot rendered at handover and kept here until Telos saves it. */
+export interface PendingSeatSnapshot {
+  seatId: string;
+  term: number;
+  markdown: string;
+  requestId: string;
+  sessionId: string;
+  since: number;
+  attempts: number;
+  lastAttemptAt: number;
+  code: string;
+}
+type StoredPendingSnapshot = Omit<PendingSeatSnapshot, 'seatId' | 'term'>;
 interface WriteRow {
   seat_id: string;
   ledger: StoredSeatLedgerName;
@@ -249,7 +263,14 @@ function term(row: TermRow): SeatTerm {
     reason: row.reason,
     ledgerRevisions: row.ledger_revisions ? JSON.parse(row.ledger_revisions) : null,
     snapshot: row.snapshot ? JSON.parse(row.snapshot) : null,
+    snapshotPending: pendingStatus(row.pending_snapshot),
   };
+}
+function pendingStatus(raw: string | null | undefined): SeatSnapshotPending | null {
+  if (!raw) return null;
+  // The markdown stays on the host; reads carry only its status.
+  const { since, attempts, lastAttemptAt, code } = JSON.parse(raw) as StoredPendingSnapshot;
+  return { since, attempts, lastAttemptAt, code };
 }
 function write(row: WriteRow): SeatLedgerWrite {
   return {
@@ -392,6 +413,8 @@ export class SeatStore {
     add('seats', 'rotation', 'TEXT');
     add('seats', 'symposium_profile_id', 'TEXT');
     add('seats', 'revision', 'INTEGER NOT NULL DEFAULT 0');
+    // A handover snapshot Telos could not take yet (seat-snapshot.ts retries it).
+    add('seat_terms', 'pending_snapshot', 'TEXT');
   }
 
   /**
@@ -455,6 +478,76 @@ export class SeatStore {
       .prepare('UPDATE seats SET telos_item_id=?, revision=revision+1 WHERE id=?')
       .run(telosItemId, id);
     return this.seat(id);
+  }
+
+  /**
+   * Record the seat's own provisioned Telos item only if it still has none,
+   * so a concurrent provisioning or the operator's own choice is never
+   * overwritten. Returns the seat's item after the call. Not an operator
+   * edit, so the seat revision is unchanged.
+   */
+  claimSnapshotItem(id: string, telosItemId: string): string {
+    this.seat(id);
+    this.db
+      .prepare("UPDATE seats SET telos_item_id=? WHERE id=? AND telos_item_id=''")
+      .run(telosItemId, id);
+    return this.seat(id).telosItemId!;
+  }
+
+  /** Handover snapshots kept on this host because Telos couldn't take them yet. */
+  pendingSnapshots(seatId?: string): PendingSeatSnapshot[] {
+    const rows = (
+      seatId
+        ? this.db
+            .prepare(
+              'SELECT seat_id, term, pending_snapshot FROM seat_terms WHERE seat_id=? AND pending_snapshot IS NOT NULL ORDER BY term',
+            )
+            .all(seatId)
+        : this.db
+            .prepare(
+              'SELECT seat_id, term, pending_snapshot FROM seat_terms WHERE pending_snapshot IS NOT NULL ORDER BY seat_id, term',
+            )
+            .all()
+    ) as Array<{ seat_id: string; term: number; pending_snapshot: string }>;
+    return rows.map((row) => ({
+      seatId: row.seat_id,
+      term: row.term,
+      ...(JSON.parse(row.pending_snapshot) as StoredPendingSnapshot),
+    }));
+  }
+
+  /** A retry failed: count it, keep the snapshot. */
+  recordPendingSnapshotFailure(seatId: string, term: number, code: string) {
+    const row = this.db
+      .prepare('SELECT pending_snapshot FROM seat_terms WHERE seat_id=? AND term=?')
+      .get(seatId, term) as { pending_snapshot: string | null } | undefined;
+    if (!row?.pending_snapshot) return;
+    const stored = JSON.parse(row.pending_snapshot) as StoredPendingSnapshot;
+    this.db
+      .prepare(
+        'UPDATE seat_terms SET pending_snapshot=? WHERE seat_id=? AND term=? AND pending_snapshot IS NOT NULL',
+      )
+      .run(
+        JSON.stringify({
+          ...stored,
+          attempts: stored.attempts + 1,
+          lastAttemptAt: this.now(),
+          code,
+        }),
+        seatId,
+        term,
+      );
+  }
+
+  /** Telos saved a pending snapshot: record its receipt; compaction may then use it. */
+  settlePendingSnapshot(seatId: string, term: number, receipt: SeatSnapshotReceipt): boolean {
+    return (
+      this.db
+        .prepare(
+          'UPDATE seat_terms SET snapshot=?, pending_snapshot=NULL WHERE seat_id=? AND term=? AND pending_snapshot IS NOT NULL AND ended_at IS NOT NULL',
+        )
+        .run(JSON.stringify(receipt), seatId, term).changes === 1
+    );
   }
 
   predecessors(id: string): SeatPredecessor[] {
@@ -1156,6 +1249,8 @@ export class SeatStore {
     requestId: string;
     expectedRevisions?: LedgerRevisions;
     snapshot?: SeatSnapshotReceipt;
+    /** Telos couldn't take the snapshot: keep it on the ending term for retry. */
+    pendingSnapshot?: { markdown: string; requestId: string; sessionId: string; code: string };
   }): SeatTerm {
     return this.db
       .transaction(() => {
@@ -1180,15 +1275,28 @@ export class SeatStore {
             { seat: seat.id, ledgerRevisions: revisions },
           );
         const at = this.now();
+        const pending: StoredPendingSnapshot | null =
+          input.pendingSnapshot && !input.snapshot
+            ? {
+                markdown: input.pendingSnapshot.markdown,
+                requestId: input.pendingSnapshot.requestId,
+                sessionId: input.pendingSnapshot.sessionId,
+                since: at,
+                attempts: 1,
+                lastAttemptAt: at,
+                code: input.pendingSnapshot.code,
+              }
+            : null;
         if (seat.currentTerm)
           this.db
             .prepare(
-              'UPDATE seat_terms SET ended_at=?, ledger_revisions=?, snapshot=? WHERE seat_id=? AND term=?',
+              'UPDATE seat_terms SET ended_at=?, ledger_revisions=?, snapshot=?, pending_snapshot=? WHERE seat_id=? AND term=?',
             )
             .run(
               at,
               JSON.stringify(revisions),
               input.snapshot ? JSON.stringify(input.snapshot) : null,
+              pending ? JSON.stringify(pending) : null,
               seat.id,
               current,
             );

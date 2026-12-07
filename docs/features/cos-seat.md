@@ -18,11 +18,12 @@ tool, binding) reads the seat list; nothing assumes a fixed set.
 
 A seat is: a title, a scope description, a class (`work` or `personal`), a label
 policy, a rotation policy (`auto` or `manual`, at 50–90% context, default
-`auto` at 75%), an optional Symposium profile, an optional Telos item for
-handover snapshots, and its order. Ids are immutable: derived from the title
+`auto` at 75%), an optional Symposium profile, its own Telos item for
+handover snapshots and compacted history (see [Seat Telos item](#seat-telos-item)),
+and its order. Ids are immutable: derived from the title
 when created (`Health CoS` → `health-cos`, then `health-cos-2`). Route words
 (`chat`, `order`, `bindings`) become `chat-seat` etc. and are refused as explicit
-ids. An edit can clear the snapshot item (`telosItemId: null`). Term numbers
+ids. Term numbers
 continue across archive and restore (the next term is the last one plus one).
 
 Default seeds. On an empty store Mitzo seeds three seats once
@@ -41,8 +42,8 @@ ledgers. Seeding only marks it seeded (`INSERT OR IGNORE`), keeps every row, and
 moves other seats after the defaults. Slice 1's single `chief-of-staff` seat is
 folded into `mitzo` (keeping its snapshot item) only when it never held a term,
 write, request or predecessor; otherwise it stays listed. A new seat starts
-without a snapshot item. Term 1 needs none; a later handover is refused with
-`seat_snapshot_target_missing` until the operator sets one.
+without a Telos item; Mitzo creates it the first time a handover or compaction
+needs it. A seat that already has one keeps it.
 
 Lifecycle:
 
@@ -312,24 +313,25 @@ and return `Cache-Control: no-store`. A successful agent append broadcasts the
 SSE event `seats_changed`; Inbox changes keep broadcasting
 `notifications_changed`. Refresh Needs you on either.
 
-| Method and path                                                              | Response                                                                                 |
-| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `GET /api/seats?include=archived`                                            | `{ seats: SeatSummary[] }` (active in order; archived after them when included)          |
-| `POST /api/seats/order` `{order}`                                            | `{seats}`; 409 `seat_order_conflict`                                                     |
-| `POST /api/seats/:id/archive`, `/unarchive`                                  | `SeatRecord`                                                                             |
-| `DELETE /api/seats/:id`                                                      | `{status: 'deleted'}`; 409 `seat_in_use` with `history` counts                           |
-| `GET /api/seats/:id`                                                         | `SeatSummary & { terms: SeatTerm[] }`                                                    |
-| `GET /api/seats/:id/needs-you?scope=all\|seat`                               | `NeedsYouView`                                                                           |
-| `GET /api/seats/:id/ledgers/:ledger?historyAfterRevision=N`                  | `SeatLedgerView` (+ `history`), or `NeedsYouView` for `needs_you`                        |
-| `POST /api/seats` `SeatCreateInput`                                          | `SeatRecord` (201); 400 `seat_invalid`, or `telos_item_not_found` for a missing item     |
-| `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}`      | `{term, snapshot, ledgerRevisions, replayed}` (201; 200 when an exact retry is replayed) |
-| `POST /api/seats/:id/snapshot` `{reason, requestId}`                         | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                          |
-| `PATCH /api/seats/:id` `SeatUpdateInput` (incl. `charter`, `workerCharter`)  | `SeatRecord`; 409 `seat_revision_conflict`/`seat_class_locked`; 400 as for create        |
-| `POST /api/seats/:id/workers` `{chatId, role, requestId}`                    | append receipt (201; 200 on exact replay)                                                |
-| `POST /api/seats/:id/workers/remove` `{chatId, requestId}`                   | append receipt                                                                           |
-| `POST /api/seats/:id/predecessors` `{predecessors: [{chatId, name, note?}]}` | `{predecessors}`                                                                         |
-| `GET /api/seats/chat/:chatId`                                                | `SeatChatMembership` (seats, roles, term numbers, binding requests)                      |
-| `POST /api/seats/bindings/:requestId/decision` `{decision}`                  | the decided `SeatBindingRequest`; 409 `binding_not_pending`                              |
+| Method and path                                                              | Response                                                                                                 |
+| ---------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `GET /api/seats?include=archived`                                            | `{ seats: SeatSummary[] }` (active in order; archived after them when included)                          |
+| `POST /api/seats/order` `{order}`                                            | `{seats}`; 409 `seat_order_conflict`                                                                     |
+| `POST /api/seats/:id/archive`, `/unarchive`                                  | `SeatRecord`                                                                                             |
+| `DELETE /api/seats/:id`                                                      | `{status: 'deleted'}`; 409 `seat_in_use` with `history` counts                                           |
+| `GET /api/seats/:id`                                                         | `SeatSummary & { terms: SeatTerm[] }`                                                                    |
+| `GET /api/seats/:id/needs-you?scope=all\|seat`                               | `NeedsYouView`                                                                                           |
+| `GET /api/seats/:id/ledgers/:ledger?historyAfterRevision=N`                  | `SeatLedgerView` (+ `history`), or `NeedsYouView` for `needs_you`                                        |
+| `POST /api/seats` `SeatCreateInput`                                          | `SeatRecord` (201); 400 `seat_invalid`, or `telos_item_not_found` for a missing item                     |
+| `POST /api/seats/:id/terms` `{chatId, reason, expectedTerm, requestId}`      | `{term, snapshot, snapshotPending, ledgerRevisions, replayed}` (201; 200 on exact replay)                |
+| `GET /api/seats/:id/telos-items?q=`                                          | `{items: SeatSnapshotItem[]}`: open items by name within the seat's labels; 503 `telos_item_unavailable` |
+| `POST /api/seats/:id/snapshot` `{reason, requestId}`                         | `SeatSnapshotReceipt & {ledgerRevisions}` (201)                                                          |
+| `PATCH /api/seats/:id` `SeatUpdateInput` (incl. `charter`, `workerCharter`)  | `SeatRecord`; 409 `seat_revision_conflict`/`seat_class_locked`; 400 as for create                        |
+| `POST /api/seats/:id/workers` `{chatId, role, requestId}`                    | append receipt (201; 200 on exact replay)                                                                |
+| `POST /api/seats/:id/workers/remove` `{chatId, requestId}`                   | append receipt                                                                                           |
+| `POST /api/seats/:id/predecessors` `{predecessors: [{chatId, name, note?}]}` | `{predecessors}`                                                                                         |
+| `GET /api/seats/chat/:chatId`                                                | `SeatChatMembership` (seats, roles, term numbers, binding requests)                                      |
+| `POST /api/seats/bindings/:requestId/decision` `{decision}`                  | the decided `SeatBindingRequest`; 409 `binding_not_pending`                                              |
 
 `GET /api/seats` lists active seats in the operator's order with pending
 `bindingRequests`; `GET /api/seats/:id` is a `SeatDetail` (terms, predecessors,
@@ -339,8 +341,10 @@ readable labels and `history` counts, which decide delete and the class lock).
 `SeatSummary.counts` = `{needsYou, mergeQueue (not merged or dropped), openIncidents (not resolved), workers}`,
 for the Today card and the pinned row.
 
-Errors: 404 `seat_not_found`/`ledger_not_found`, 400 invalid input, 409
-conflicts, 502 `seat_snapshot_failed`, 503 `seat_store_unavailable`.
+Errors: 404 `seat_not_found`/`ledger_not_found`, 400 invalid input
+(`telos_item_not_found`, `telos_item_label_mismatch`), 409 conflicts, 502
+`seat_snapshot_failed`/`telos_item_unavailable` (manual snapshot only), 503
+`seat_store_unavailable`.
 
 ## Needs you aggregation
 
@@ -392,13 +396,46 @@ into the artifact.
    refused with `seat_term_request_conflict`.
 2. A stale `expectedTerm` is refused with `seat_term_conflict` before anything
    is written.
-3. With a current term, snapshot first. On failure it throws
-   `seat_snapshot_failed` (logged with stage and code), and the old term stays
-   the holder.
+3. With a current term, render the snapshot, then save it to the seat's Telos
+   item (created on first need). Binding never waits on Telos: if the item
+   can't be created (`telos_item_unavailable`) or the save fails
+   (`seat_snapshot_failed`), the rendered snapshot is kept on the ending term
+   (`seat_terms.pending_snapshot`) and the handover goes on. The response and
+   `SeatTerm.snapshotPending` (since, attempts, last attempt, code) say so;
+   Seat info shows a warning and the term history says "waiting for Telos".
 4. Commit the new term against the same ledger revisions. If a write landed in
    between, it is refused with `handover_ledgers_changed`. Retry with a new
    `requestId`.
-5. The ending term records `ledgerRevisions` and the snapshot receipt.
+5. The ending term records `ledgerRevisions` and the snapshot receipt, or the
+   pending snapshot.
+
+`retryPendingSnapshots` saves pending snapshots every 10 minutes and before each
+compaction, with the handover's own request id and exact bytes, so an uncertain
+earlier save is recovered rather than doubled. Each failed attempt is counted.
+Compaction never passes a term whose snapshot is pending (`no_snapshot`), so
+ledger history stays on the host until it is archived.
+
+### Seat Telos item
+
+Dimitri, 7 Dec 2026: starting a term must never wait on a hand-linked Telos
+item. Each seat's item is a standalone Telos feature, "CoS seat: <title> — term
+history", created by `ensureSeatTelosItem` (`server/seat-telos-item.ts`) the
+first time a handover snapshot or compaction archive needs it:
+
+- **Idempotent.** The creation request derives from the seat id and creation
+  time under session `seat:<id>`; a committed creation receipt is reused before
+  anything is written, and the seat records the item only if it still has none
+  (compare-and-set), so retries, races and a renamed seat never duplicate it.
+- **Labels.** A work seat's item is filed under the Telos `work` profile, a
+  personal seat's under `personal`. An operator-chosen item must exist and
+  match: a personal seat only takes `personal` items and a work seat never
+  does (`telos_item_label_mismatch`). Confidential data has no Telos profile
+  and stays refused.
+- **Migration.** Seats with an item keep it; seats without one get theirs
+  lazily.
+- **Seat info** shows the item as a link to `/todos/<id>` with **Change…**,
+  which searches open items by name (`GET /:id/telos-items?q=`). Neither Seat
+  info nor the seat editor has a raw id field.
 
 ## Seat chat UI (slice 3)
 
@@ -414,7 +451,7 @@ into the artifact.
   Archive and Delete (confirmed; a refusal offers Archive instead), then
   archived seats with Restore. **Add a seat** / **Edit seat** opens the seat
   editor: title, scope, class (locked once the seat has history), labels it
-  reads, rotation, Symposium profile and snapshot item.
+  reads, rotation and Symposium profile.
 - **Seat row** (under the chat header, the term chat only): **Ledgers** with the
   needs-you count, **Term N** with a context meter and a tick at 75%, and the
   next check-in (the term chat's soonest active timer; seat-owned check-ins
@@ -429,7 +466,8 @@ into the artifact.
   tool returns), rows, and provenance (revision, last writer, time; Needs you
   says it is a live Inbox view and its scope).
 - **Seat info:** scope, labels, current term, context meter, rotation rule,
-  check-ins, snapshot item, binding requests, term chooser with confirmation,
+  check-ins, the seat's Telos item (link and Change… picker), a warning while a
+  handover snapshot waits for Telos, binding requests, term chooser with confirmation,
   workers (register/remove), guardrails, and term history with snapshot
   receipts and pre-seat predecessors.
 
@@ -601,9 +639,12 @@ updatedBy, updatedAt, source, requestId, entries`) to the seat's own Telos
    changed (`seat_compaction_conflict`). Otherwise every write is kept and
    the failure is recorded (`archive_failed`, `archive_unconfirmed`).
 
-Blocked compaction is recorded and shown, never silent: `no_telos_item` (set
-the seat's Telos item), `no_snapshot` (no handover snapshot yet),
-`archive_unavailable`, `confidential_entries` (never archived).
+Blocked compaction is recorded and shown, never silent: `no_snapshot` (no
+handover snapshot in Telos yet, including a pending one), `archive_unavailable`,
+`confidential_entries` (never archived). A seat without a Telos item gets its
+own first (see [Seat Telos item](#seat-telos-item)); if Telos can't create it the
+run fails with `telos_item_unavailable` and every write is kept. `no_telos_item`
+remains only for a host without an item creator.
 
 After compaction:
 

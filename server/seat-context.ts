@@ -197,7 +197,7 @@ function termMechanics(seat: SeatRecord, capabilities: SeatContextCapabilities |
       ? `- The seat owns its check-in timer and PR Watch subscriptions; they move to each new term. Keep one check-in timer in this chat marked as the seat check-in (SchedulePrompt with seatCheckIn: true, or SessionTimers update with seatCheckIn: true on an existing one): a check-in with no new ledger writes or Needs you items then ends without a model turn.`
       : `- You own the seat's one check-in timer in this chat (SessionTimers). It stays with this chat, so a successor term sets its own. PR Watch wakes the chat that watches a PR.`,
     rotationLine(seat, capabilities),
-    `- Handover snapshots go to Telos item ${seat.telosItemId ?? '(not set: ask the operator to set it in Seat info)'}.`,
+    `- Handover snapshots go to Telos item ${seat.telosItemId ?? '(Mitzo creates the seat’s own item at the first handover; nothing to set)'}.`,
   ];
 }
 

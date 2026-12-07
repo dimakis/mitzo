@@ -933,6 +933,48 @@
 .seat-info section > .home-secondary {
   margin-top: var(--space-2);
 }
+/* Seat info's Telos item: a link with a "Change…" picker of rows. */
+.seat-link-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height);
+  padding: 0 var(--space-1);
+  border: 0;
+  background: none;
+  color: var(--color-accent);
+  font: inherit;
+  font-weight: 600;
+}
+.seat-link-button:focus-visible,
+.seat-item-option:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.seat-item-picker {
+  display: grid;
+  gap: var(--space-2);
+}
+.seat-item-options > li {
+  padding: 0;
+}
+.seat-item-option {
+  display: grid;
+  width: 100%;
+  min-height: var(--control-height);
+  padding: var(--space-2) 0;
+  border: 0;
+  background: none;
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+}
+.seat-item-option b {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.seat-item-option[aria-current] b {
+  color: var(--color-muted);
+}
 
 /* Manage seats and the seat editor (slice 6). Rows reuse .seat-list. */
 .seat-manage-list > li[data-archived] .seat-manage-title {

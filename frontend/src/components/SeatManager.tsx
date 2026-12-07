@@ -332,7 +332,6 @@ interface Draft {
   readsPersonal: boolean;
   rotation: SeatRotationPolicy;
   symposiumProfileId: string;
-  telosItemId: string;
 }
 
 function draftFrom(seat: SeatRecord | null): Draft {
@@ -343,7 +342,6 @@ function draftFrom(seat: SeatRecord | null): Draft {
     readsPersonal: seat ? seat.readableLabels.includes('personal') : true,
     rotation: seat?.rotation ?? { ...DEFAULT_SEAT_ROTATION_POLICY },
     symposiumProfileId: seat?.symposiumProfileId ?? '',
-    telosItemId: seat?.telosItemId ?? '',
   };
 }
 
@@ -410,12 +408,8 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
       readableLabels: labelsFor(draft),
       rotation: draft.rotation,
       symposiumProfileId: draft.symposiumProfileId || null,
-      // An emptied field clears the snapshot item (a later handover then asks for one).
-      ...(draft.telosItemId.trim()
-        ? { telosItemId: draft.telosItemId.trim() }
-        : seat?.telosItemId
-          ? { telosItemId: null }
-          : {}),
+      // The Telos item is the seat's own (created at its first handover);
+      // Seat info's picker changes it, so the editor never sends it.
     };
     try {
       const saved = seat
@@ -551,17 +545,6 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
         value={draft.symposiumProfileId}
         onChange={(value) => update('symposiumProfileId', value)}
       />
-      <label className="seat-field" htmlFor="seat-edit-telos">
-        <span>Telos item for handover snapshots (optional)</span>
-        <input
-          id="seat-edit-telos"
-          value={draft.telosItemId}
-          placeholder="Telos item id"
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => update('telosItemId', event.target.value)}
-        />
-      </label>
       {message && (
         <p className="seat-error" role="alert">
           {message.text}

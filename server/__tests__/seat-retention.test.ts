@@ -12,6 +12,7 @@ import {
 import { SeatError, SeatStore } from '../seat-store.js';
 import { createSeatRetention, gitIsAncestor, seatHistoryFilename } from '../seat-retention.js';
 import type { SeatSnapshotSink } from '../seat-snapshot.js';
+import { fakeSeatTelosItems } from './seat-telos-items-fixture.js';
 
 const DAY = 24 * 60 * 60_000;
 const MERGED = 'a'.repeat(40);
@@ -610,6 +611,91 @@ describe('write-log compaction', () => {
     expect(store.storage('cos').ledgers.find((l) => l.ledger === 'incidents')!.retainedWrites).toBe(
       3,
     );
+  });
+
+  it('provisions the seat’s own item instead of blocking, and archives there', () => {
+    seedHistory();
+    store.updateSeat('cos', { telosItemId: null });
+    const items = fakeSeatTelosItems();
+    const calls: Array<Parameters<SeatSnapshotSink>[0]> = [];
+    expect(retention({ sink: sink(calls), items }).compact('cos')).toMatchObject({
+      status: 'compacted',
+    });
+    const itemId = store.seat('cos').telosItemId!;
+    expect(items.calls).toMatchObject([{ sessionId: 'seat:cos', profile: 'work' }]);
+    expect(calls).toMatchObject([{ itemId, filename: seatHistoryFilename('cos') }]);
+  });
+
+  it('stays fail closed while Telos is down: no item, no archive, every write kept', () => {
+    seedHistory();
+    store.updateSeat('cos', { telosItemId: null });
+    const items = fakeSeatTelosItems();
+    items.down = true;
+    const calls: Array<Parameters<SeatSnapshotSink>[0]> = [];
+    const writes = () => store.storage('cos').ledgers.reduce((n, l) => n + l.retainedWrites, 0);
+    const before = writes();
+    expect(retention({ sink: sink(calls), items }).compact('cos')).toEqual({
+      status: 'failed',
+      code: 'telos_item_unavailable',
+    });
+    expect(calls).toEqual([]);
+    expect(writes()).toBe(before);
+    expect(store.storage('cos').lastCompaction).toMatchObject({
+      status: 'failed',
+      code: 'telos_item_unavailable',
+    });
+  });
+
+  it('saves a pending handover snapshot first, and only then compacts that term', () => {
+    for (let i = 0; i < 3; i += 1)
+      write('incidents', [{ key: `i${i}`, data: { incident: 'x', status: 'open' } }]);
+    // Term 1 ended during a Telos outage: its snapshot waits on the host.
+    const current = store.seat('cos').currentTerm!;
+    store.startTerm({
+      seatId: 'cos',
+      chatId: 'term-2',
+      reason: 'rotation',
+      expectedTerm: current.term,
+      requestId: randomUUID(),
+      pendingSnapshot: {
+        markdown: '# Chief of Staff: ledger snapshot',
+        requestId: 'handover-1',
+        sessionId: 'term-1',
+        code: 'telos_item_unavailable',
+      },
+    });
+    rotate('term-3');
+    clock += SEAT_RETENTION.writeRetentionMs + DAY;
+    const items = fakeSeatTelosItems();
+    const calls: Array<Parameters<SeatSnapshotSink>[0]> = [];
+    const saving = sink(calls);
+    let telosDown = true;
+    const outage: SeatSnapshotSink = (input) => {
+      if (telosDown) throw new Error('Telos database unavailable');
+      return saving(input);
+    };
+    const down = retention({ sink: outage, items });
+    expect(down.compactAll()).toEqual([{ seat: 'cos', status: 'blocked', code: 'no_snapshot' }]);
+    expect(calls).toEqual([]);
+    expect(store.terms('cos')[0].snapshotPending).toMatchObject({
+      attempts: 2,
+      code: 'seat_snapshot_failed',
+    });
+
+    telosDown = false;
+    const changed: string[] = [];
+    const up = retention({ sink: outage, items, changed: (seatId) => changed.push(seatId) });
+    expect(up.compactAll()).toMatchObject([{ seat: 'cos', status: 'compacted' }]);
+    expect(store.terms('cos')[0]).toMatchObject({
+      snapshot: { itemId: '9023449ff7a06d01' },
+      snapshotPending: null,
+    });
+    expect(calls.map((call) => call.filename)).toEqual([
+      'cos-seat-cos-ledgers.md',
+      seatHistoryFilename('cos'),
+    ]);
+    expect(calls[0]).toMatchObject({ requestId: 'handover-1', sessionId: 'term-1' });
+    expect(changed).toContain('cos');
   });
 
   it('splits a large backlog into archive batches under the Telos limit, in UTF-8 bytes', () => {
