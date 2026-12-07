@@ -921,7 +921,12 @@ describe('SseConnection', () => {
       conn.connect();
       const old = lastES();
       old._emit('welcome', { connectionId: 'stalled' });
-      await vi.advanceTimersByTimeAsync(11_000);
+      // The idle probe fires at 10 s and its POST is accepted, so its echo gets
+      // one liveness interval: a stalled stream with a working POST path is
+      // replaced within about 20 s, not 11 s (the accepted trade-off).
+      await vi.advanceTimersByTimeAsync(19_900);
+      expect(old.readyState).not.toBe(2);
+      await vi.advanceTimersByTimeAsync(200);
       expect(old.readyState).toBe(2);
       expect(MockEventSource.instances).toHaveLength(2);
     } finally {
@@ -971,6 +976,103 @@ describe('SseConnection', () => {
       conn.disconnect();
       vi.unstubAllGlobals();
     }
+  });
+
+  describe('idle liveness probe echo window', () => {
+    function idleProbe(probeResponse: () => Promise<{ ok: boolean }>) {
+      const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+      vi.stubGlobal('document', doc);
+      vi.stubGlobal('addEventListener', vi.fn());
+      vi.stubGlobal('removeEventListener', vi.fn());
+      const fetch = vi.fn(
+        async (url: string, _init?: RequestInit) =>
+          (url.endsWith('/probe') ? await probeResponse() : { ok: true }) as Response,
+      );
+      const conn = new SseConnection(createConfig({ fetch }));
+      conn.connect();
+      const es = lastES();
+      es._emit('welcome', { connectionId: 'idle' });
+      conn.trackSeq('background-chat', 3);
+      const nonce = () =>
+        JSON.parse(String(fetch.mock.calls.find(([url]) => url.endsWith('/probe'))![1]!.body))
+          .nonce as string;
+      const replaced = () => es.readyState === 2;
+      return { doc, fetch, conn, es, nonce, replaced };
+    }
+
+    it('keeps a healthy stream whose accepted idle probe echoes after one second', async () => {
+      const p = idleProbe(async () => ({ ok: true }));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        // The server accepted the probe; the echo is late on a busy host.
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(MockEventSource.instances).toHaveLength(1);
+        p.es._emit('message', { type: '_probe', nonce: p.nonce() });
+        await vi.advanceTimersByTimeAsync(10_000);
+        // No replacement, so no watched session is detached.
+        expect(p.replaced()).toBe(false);
+        expect(MockEventSource.instances).toHaveLength(1);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('replaces an accepted idle probe whose echo never arrives after one interval', async () => {
+      const p = idleProbe(async () => ({ ok: true }));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(9_900);
+        expect(p.replaced()).toBe(false);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it.each([
+      ['refused', async () => ({ ok: false })],
+      ['failed', async () => Promise.reject(new Error('offline'))],
+    ] as const)('still replaces fast when the idle probe POST is %s', async (_kind, response) => {
+      const p = idleProbe(response);
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('keeps the fast deadline for an idle probe whose POST has not settled', async () => {
+      const p = idleProbe(() => new Promise(() => {}));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('restores the fast deadline when a foreground transition joins an accepted idle probe', async () => {
+      const p = idleProbe(async () => ({ ok: true }));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(p.replaced()).toBe(false);
+        p.doc.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
   });
 
   it('submits the first prompt while SSE and reconnect are unavailable', async () => {

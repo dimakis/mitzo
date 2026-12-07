@@ -40,6 +40,8 @@ const MAX_PENDING_SENDS = 100;
 const MAX_RETIRED_SESSION_MARKERS = 256;
 const CONNECTION_POST_TIMEOUT_MS = 10_000;
 const LIVENESS_PROBE_INTERVAL_MS = 10_000;
+/** Echo deadline for foreground probes, and for any probe whose POST is unsettled. */
+const FAST_PROBE_DEADLINE_MS = 1000;
 
 export class SseConnection implements ChatConnection {
   private es: EventSource | null = null;
@@ -54,8 +56,13 @@ export class SseConnection implements ChatConnection {
     dirty: boolean;
   } | null = null;
   private outbox: SendOutbox;
-  private foregroundProbe: { nonce: string; resumeSessions: boolean; cancel: () => void } | null =
-    null;
+  private foregroundProbe: {
+    nonce: string;
+    resumeSessions: boolean;
+    cancel: () => void;
+    /** Restore the fast echo deadline when a foreground transition joins it. */
+    expedite: () => void;
+  } | null = null;
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private probeCounter = 0;
   private lastStreamActivity = 0;
@@ -1214,7 +1221,10 @@ export class SseConnection implements ChatConnection {
       return;
     }
     if (this.foregroundProbe) {
-      this.foregroundProbe.resumeSessions ||= resumeSessions;
+      if (resumeSessions && !this.foregroundProbe.resumeSessions) {
+        this.foregroundProbe.resumeSessions = true;
+        this.foregroundProbe.expedite();
+      }
       return;
     }
     const es = this.es;
@@ -1231,8 +1241,14 @@ export class SseConnection implements ChatConnection {
       cancel();
       if (this.es === es && this._connectionId === connectionId) this.checkAndReconnect(true);
     };
-    const timer = setTimeout(fail, 1000);
-    this.foregroundProbe = { nonce, resumeSessions, cancel };
+    let timer = setTimeout(fail, FAST_PROBE_DEADLINE_MS);
+    let accepted = false;
+    const expedite = () => {
+      if (!accepted) return; // The original fast deadline is still armed.
+      clearTimeout(timer);
+      timer = setTimeout(fail, FAST_PROBE_DEADLINE_MS);
+    };
+    this.foregroundProbe = { nonce, resumeSessions, cancel, expedite };
     void this.config
       .fetch(`${this.config.baseUrl}/api/chat/probe`, {
         method: 'POST',
@@ -1241,7 +1257,18 @@ export class SseConnection implements ChatConnection {
         body: JSON.stringify({ nonce }),
       })
       .then((res) => {
-        if (!res.ok) fail();
+        if (!res.ok) return fail();
+        const probe = this.foregroundProbe;
+        if (probe?.nonce !== nonce || probe.resumeSessions) return;
+        // Idle liveness only: the server accepted this probe on the current
+        // connection, so the stream path is the remaining question. A busy
+        // host or slow network can deliver the echo after one second while
+        // the stream is healthy, and replacing it detaches every watched
+        // session. Allow one liveness interval for the echo. A failed or
+        // refused POST still replaces fast; foreground probes keep 1 s.
+        accepted = true;
+        clearTimeout(timer);
+        timer = setTimeout(fail, LIVENESS_PROBE_INTERVAL_MS);
       }, fail);
   }
 
