@@ -99,7 +99,20 @@ export function admitHostGithubToken(
   payload.env = { ...payload.env, GH_TOKEN: token };
 }
 
-/** Add deny-only rules to the pinned SRT Seatbelt policy. Its allowGitConfig is global; the
+/** Every SDK session runs as the same user. SRT allows process information only
+ * for its own sandbox, yet one session could still read another process's
+ * arguments and starting environment, which can hold a provider key. Only an
+ * unconditional, last-matching process-info* deny refuses that on macOS (a
+ * target-others deny does not). Seatbelt still answers a process's queries about
+ * itself, so Claude Code starts; denying the individual pidinfo/listpids/pidfdinfo
+ * operations instead crashed it at startup. Sessions can no longer list or inspect
+ * other processes (pgrep, pkill, lsof, top). Signals to processes in the same
+ * sandbox stay allowed, so Claude Code can stop its timed-out commands. */
+export const SDK_PROCESS_INFORMATION_DENY = '(deny process-info*)';
+export const SDK_SAME_SANDBOX_SIGNALS = '(allow signal (target same-sandbox))';
+
+/** Add deny-only rules to the pinned SRT Seatbelt policy: Git metadata, workspace
+ * pinning and process information. Its allowGitConfig is global; the
  * SDK must only gain config writes for repositories created below its workspace.
  * macOS cannot apply a second sandbox_init after entering the first sandbox.
  * Decode only SRT's literal single-quote encoding, never execute a shell parser,
@@ -173,6 +186,8 @@ export function wrapSdkGitMetadata(command: string, root: string): string {
         (path) => `(deny file-write-unlink file-write-create (literal ${string(path)}))`,
       );
     })(),
+    SDK_PROCESS_INFORMATION_DENY,
+    SDK_SAME_SANDBOX_SIGNALS,
   ].join('\n');
   argv[sandbox + 2] = argv[sandbox + 2]! + '\n' + restrictions;
   const quote = (part: string) => "'" + part.replaceAll("'", "'\\''") + "'";
