@@ -188,6 +188,25 @@ it('sends directly to a connection with no known delivery position, as before', 
   }
 });
 
+it('forwards an unsent durable event to a connection positioned only by an earlier live send', () => {
+  const f = resumedFixture();
+  try {
+    // A plain watcher: no reset, no applied mode. Its first event goes direct
+    // and gives it a delivery position.
+    const tablet: Array<Record<string, unknown>> = [];
+    f.registry.register('tablet', { send: (event) => void tablet.push(event), isOpen: () => true });
+    f.registry.watch('tablet', 'chat');
+    f.registry.broadcast('chat', { type: 'block_delta', sessionId: 'chat', seq: 5 });
+    // Seq 6 is internal and never broadcast; seq 7 is the next live event.
+    f.append(6);
+    f.append(7);
+    f.registry.broadcast('chat', { type: 'block_delta', sessionId: 'chat', seq: 7 });
+    expect(tablet.map((event) => event.seq)).toEqual([5, 6, 7]);
+  } finally {
+    f.registry.dispose();
+  }
+});
+
 it('keeps contiguous live deltas streaming while a catch-up batch awaits HTTP acknowledgement', () => {
   const f = fixture(51);
   try {
