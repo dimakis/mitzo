@@ -24,6 +24,8 @@ function canSpawnPty() {
     return false;
   }
 }
+/** Real process start-up (node, tmux and a shell) on a shared CI runner. */
+const TEST_TIMEOUT = 30_000;
 const ptyAvailable = canSpawnPty();
 const tmuxAvailable = ptyAvailable && spawnSync('tmux', ['-V']).status === 0;
 
@@ -42,17 +44,22 @@ describe('key bar sequences reach a real arrow-key menu through a PTY', () => {
       try {
         await vi.waitFor(() => expect(output).toContain('MENU_READY'), { timeout: 5000 });
         expect(applicationCursor(output)).toBe(true);
+        // Only output after this key press counts: earlier rows repeat the same states,
+        // and the menu restores the cursor mode after its final line.
         const press = async (key: TerminalKey, expected: string) => {
           const sequence = terminalKeySequence(key, {
             applicationCursor: applicationCursor(output),
           });
+          const before = output.length;
           menu.write(sequence);
-          await vi.waitFor(() => expect(output).toContain(`RAW:${hex(sequence)}`), {
-            timeout: 5000,
-          });
-          await vi.waitFor(() => expect(output.trimEnd().endsWith(expected)).toBe(true), {
-            timeout: 5000,
-          });
+          await vi.waitFor(
+            () => {
+              const after = output.slice(before);
+              expect(after).toContain(`RAW:${hex(sequence)}`);
+              expect(after).toContain(`${expected}\r\n`);
+            },
+            { timeout: 8000 },
+          );
         };
         await press('down', 'CURSOR:beta');
         // SS3 cursor keys, exactly as xterm sends them in application cursor mode.
@@ -66,22 +73,27 @@ describe('key bar sequences reach a real arrow-key menu through a PTY', () => {
         menu.kill();
       }
     },
+    TEST_TIMEOUT,
   );
 
-  it.skipIf(!ptyAvailable)('interrupts the menu with the key bar Ctrl-C byte', async () => {
-    let output = '';
-    let exitCode: number | undefined;
-    const menu = pty.spawn(process.execPath, [MENU], {
-      name: 'xterm-256color',
-      env: { PATH: process.env.PATH ?? '', TERM: 'xterm-256color' },
-    });
-    menu.onData((data) => (output += data));
-    menu.onExit(({ exitCode: code }) => (exitCode = code));
-    await vi.waitFor(() => expect(output).toContain('MENU_READY'), { timeout: 5000 });
-    menu.write(ctrlSequence('c')!);
-    await vi.waitFor(() => expect(output).toContain('CANCELLED'), { timeout: 5000 });
-    await vi.waitFor(() => expect(exitCode).toBe(130), { timeout: 5000 });
-  });
+  it.skipIf(!ptyAvailable)(
+    'interrupts the menu with the key bar Ctrl-C byte',
+    async () => {
+      let output = '';
+      let exitCode: number | undefined;
+      const menu = pty.spawn(process.execPath, [MENU], {
+        name: 'xterm-256color',
+        env: { PATH: process.env.PATH ?? '', TERM: 'xterm-256color' },
+      });
+      menu.onData((data) => (output += data));
+      menu.onExit(({ exitCode: code }) => (exitCode = code));
+      await vi.waitFor(() => expect(output).toContain('MENU_READY'), { timeout: 8000 });
+      menu.write(ctrlSequence('c')!);
+      await vi.waitFor(() => expect(output).toContain('CANCELLED'), { timeout: 8000 });
+      await vi.waitFor(() => expect(exitCode).toBe(130), { timeout: 8000 });
+    },
+    TEST_TIMEOUT,
+  );
 
   it.skipIf(!tmuxAvailable)(
     'drives the menu inside the owned tmux session in both cursor modes',
@@ -125,8 +137,10 @@ describe('key bar sequences reach a real arrow-key menu through a PTY', () => {
           ['up', true, 'CURSOR:beta'],
           ['enter', true, 'SELECTED:beta'],
         ] as const) {
+          // The shell prompt follows the final line, so look among rows added by this press.
+          const before = (await text()).length;
           live.write(terminalKeySequence(key, { applicationCursor: appMode }));
-          await vi.waitFor(async () => expect((await text()).at(-1)).toBe(expected), {
+          await vi.waitFor(async () => expect((await text()).slice(before)).toContain(expected), {
             timeout: 8000,
           });
         }
@@ -134,9 +148,13 @@ describe('key bar sequences reach a real arrow-key menu through a PTY', () => {
         expect(await text()).toContain(`RAW:${hex('\u001bOB')}`);
       } finally {
         live.detach();
-        await backend.end(record).catch(() => {});
+        // Cleanup must not hide the test's own failure; report it instead.
+        await backend
+          .end(record)
+          .catch((cause) => console.warn('tmux test session cleanup failed', cause));
         rmSync(home, { recursive: true, force: true });
       }
     },
+    TEST_TIMEOUT,
   );
 });

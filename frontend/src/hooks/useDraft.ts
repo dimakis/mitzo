@@ -29,6 +29,7 @@ import {
   saveChatDraft,
   deleteChatDraft,
   chatDraftRichSignature,
+  getSessionChatDraft,
 } from '../lib/chat-drafts';
 
 const KEY_PREFIX = 'mitzo-draft-';
@@ -104,11 +105,21 @@ function readDraft(key: string, initialText?: string, scoped = false): string {
 }
 
 /**
- * The unsent composer text of an existing conversation. A handoff that opens
- * the chat with `?prompt=` replaces that text, so callers prepend it first.
+ * Appends text after an existing conversation's unsent draft, in whichever store
+ * its composer reads (a bound rich draft or the conversation's plain draft).
+ * Keeps the text out of URLs and history. Returns false when storage refuses it.
  */
-export function readConversationDraftText(sessionId: string): string {
-  return readDraft(draftKey(sessionId));
+export function appendConversationDraftText(sessionId: string, text: string): boolean {
+  const join = (existing: string) =>
+    existing.trimEnd() ? `${existing.trimEnd()}\n\n${text}` : text;
+  try {
+    const rich = getSessionChatDraft(sessionId);
+    if (rich) return saveChatDraft({ ...rich, text: join(rich.text) });
+    const key = draftKey(sessionId);
+    return saveDraft(key, join(readDraft(key)));
+  } catch {
+    return false;
+  }
 }
 
 function saveDraft(key: string, text: string, preserveEmpty = false): boolean {

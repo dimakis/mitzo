@@ -6,6 +6,12 @@ import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
 import { UiIcon } from './UiIcon';
 import { readTerminalStream } from '../lib/terminal-stream';
 import { ctrlSequence } from '@mitzo/protocol';
+import {
+  TERMINAL_INPUT_BACKLOGGED,
+  TERMINAL_INPUT_NOT_CONNECTED,
+  TerminalInputRejected,
+  terminalInputFailureMessage,
+} from '../lib/terminal-input-errors';
 export interface TerminalConsoleHandle {
   send(data: string): Promise<void>;
   scroll(lines: number | null): Promise<void>;
@@ -15,8 +21,6 @@ export interface TerminalConsoleHandle {
   applicationCursor(): boolean;
 }
 export type TerminalStatus = 'connecting' | 'connected' | 'reconnecting' | 'ended' | 'unavailable';
-/** Rejected before dispatch: the bytes never reached the server. */
-export const TERMINAL_INPUT_NOT_SENT = 'Terminal input not sent';
 /** A press held this long without moving opens the selectable output view. */
 const LONG_PRESS_MS = 550;
 const LONG_PRESS_SLOP_PX = 10;
@@ -40,7 +44,7 @@ export const TerminalConsole = forwardRef<
   const element = useRef<HTMLDivElement>(null),
     terminal = useRef<Terminal | null>(null),
     send = useRef<(data: string) => Promise<void>>(async () => {
-      throw Error(TERMINAL_INPUT_NOT_SENT);
+      throw new TerminalInputRejected(TERMINAL_INPUT_NOT_CONNECTED);
     });
   const callbacks = useRef({ onStatus, onError, ctrlLatched, onCtrlConsumed, onLongPress });
   callbacks.current = { onStatus, onError, ctrlLatched, onCtrlConsumed, onLongPress };
@@ -95,8 +99,10 @@ export const TerminalConsole = forwardRef<
       flushingScroll = false;
     send.current = (data: string) => {
       pendingScroll = 0;
-      if (!connected || disposed || queued + data.length > 65536)
-        return Promise.reject(Error(TERMINAL_INPUT_NOT_SENT));
+      if (!connected || disposed)
+        return Promise.reject(new TerminalInputRejected(TERMINAL_INPUT_NOT_CONNECTED));
+      if (queued + data.length > 65536)
+        return Promise.reject(new TerminalInputRejected(TERMINAL_INPUT_BACKLOGGED));
       queued += data.length;
       const operation = queue
         .then(async () => {
@@ -231,8 +237,8 @@ export const TerminalConsole = forwardRef<
       }
       void send.current(data).catch((cause) => {
         // Dispatch failures already report through error(); a rejected send never left the page.
-        if (!disposed && cause instanceof Error && cause.message === TERMINAL_INPUT_NOT_SENT)
-          callbacks.current.onError('Terminal is not connected. That input was not sent.');
+        if (!disposed && cause instanceof TerminalInputRejected)
+          callbacks.current.onError(terminalInputFailureMessage(cause));
       });
     });
     let resizeTimer: ReturnType<typeof setTimeout> | undefined;

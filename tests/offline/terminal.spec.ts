@@ -859,7 +859,9 @@ test('copies terminal output ranges and sends the selected range to a chat draft
   await page.screenshot({ path: testInfo.outputPath('terminal-send-to-chat.png') });
   await chats.getByRole('button', { name: 'Explore terminal routing' }).click();
   await page.waitForURL((url) => url.pathname === '/chat/chat-a');
-  expect(new URL(page.url()).searchParams.get('prompt')).toBe(
+  // The output goes to that chat's message-box draft, never into the URL or history.
+  expect(new URL(page.url()).search).toBe('');
+  expect(await page.evaluate(() => localStorage.getItem('mitzo-draft-chat-a'))).toBe(
     [
       'Terminal output (since last command) from Your Mac:',
       '',

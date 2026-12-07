@@ -2,10 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { HomeDialog } from './HomeDialog';
 import { UiIcon } from './UiIcon';
+import { MitzoApiClient } from '@mitzo/client';
 import { apiFetch } from '../lib/api-fetch';
 import { copyToClipboard } from '../lib/clipboard';
 import { terminalOutputScopes } from '../lib/terminal-output-scopes';
-import { readConversationDraftText } from '../hooks/useDraft';
+import { appendConversationDraftText } from '../hooks/useDraft';
+import { useSessionSearch } from '../hooks/useSessionSearch';
+import { newChatPathWithDraft } from '../lib/chat-drafts';
 
 type Scope = 'lastOutput' | 'sinceCommand' | 'all';
 const SCOPE_LABELS: Record<Scope, string> = {
@@ -17,6 +20,7 @@ const SCOPE_LABELS: Record<Scope, string> = {
 const CHAT_OUTPUT_MAX_CHARS = 24 * 1024;
 type Capture = { text: string; truncated: boolean; screenOnly: boolean };
 type ChatChoice = { id: string; summary: string };
+const api = new MitzoApiClient(apiFetch);
 
 export function chatPromptForTerminalOutput(
   text: string,
@@ -67,7 +71,7 @@ export function TerminalOutputSheet({
   const [view, setView] = useState<'output' | 'chats'>('output');
   const [chats, setChats] = useState<ChatChoice[] | null>(null);
   const [chatError, setChatError] = useState('');
-  const [search, setSearch] = useState('');
+  const search = useSessionSearch();
   const [attempt, setAttempt] = useState(0);
   const textRef = useRef<HTMLPreElement>(null);
   const screen = useRef(visibleScreen);
@@ -81,21 +85,9 @@ export function TerminalOutputSheet({
     setFailure('');
     setSelected('');
     setView('output');
-    void apiFetch(`/api/terminals/${encodeURIComponent(terminalId)}/text`, {
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) throw Error('Terminal output unavailable');
-        const body: unknown = await response.json();
-        if (
-          !body ||
-          typeof body !== 'object' ||
-          typeof (body as { text?: unknown }).text !== 'string'
-        )
-          throw Error('Invalid terminal output');
-        const result = body as { text: string; truncated?: unknown };
-        setCapture({ text: result.text, truncated: result.truncated === true, screenOnly: false });
-      })
+    void api
+      .getTerminalText(terminalId, controller.signal)
+      .then((result) => setCapture({ ...result, screenOnly: false }))
       .catch(() => {
         if (controller.signal.aborted) return;
         // Keep the operator able to copy what is on screen; say plainly what is missing.
@@ -149,40 +141,46 @@ export function TerminalOutputSheet({
 
   function openChats() {
     setView('chats');
-    setSearch('');
+    search.clear();
     setChatError('');
     if (chats) return;
-    void apiFetch('/api/sessions')
-      .then(async (response) => {
-        if (!response.ok) throw Error('Chats unavailable');
-        const body: unknown = await response.json();
-        const list = Array.isArray(body) ? body : (body as { sessions?: unknown })?.sessions;
-        if (!Array.isArray(list)) throw Error('Invalid chats');
-        setChats(
-          list
-            .filter(
-              (item): item is ChatChoice =>
-                !!item && typeof item.id === 'string' && typeof item.summary === 'string',
-            )
-            .map(({ id, summary }) => ({ id, summary })),
-        );
-      })
-      .catch(() => setChatError('Couldn’t load chats. You can still start a new chat.'));
+    void api
+      .listSessionChoices()
+      .then(setChats)
+      .catch(() => setChatError('Couldn’t load recent chats. Search, or start a new chat.'));
   }
 
   function sendTo(chat?: ChatChoice) {
+    setChatError('');
     const block = chatPromptForTerminalOutput(outgoing, outgoingLabel, source);
-    const existing = chat ? readConversationDraftText(chat.id).trimEnd() : '';
-    const prompt = existing ? `${existing}\n\n${block}` : block;
+    // The output travels through draft storage, never the URL, so it stays out of
+    // browser history and request headers and is gone once the draft is edited or sent.
+    let path: string;
+    if (chat) {
+      if (!appendConversationDraftText(chat.id, block)) {
+        setChatError('Couldn’t add the output to that chat’s message box. Retry or copy it.');
+        return;
+      }
+      path = `/chat/${encodeURIComponent(chat.id)}`;
+    } else {
+      try {
+        path = newChatPathWithDraft(block);
+      } catch {
+        setChatError('Couldn’t save the new chat draft. Retry or copy the output.');
+        return;
+      }
+    }
     onClose();
-    navigate(
-      `${chat ? `/chat/${encodeURIComponent(chat.id)}` : '/chat'}?prompt=${encodeURIComponent(prompt)}`,
-    );
+    navigate(path);
   }
 
-  const filtered = (chats ?? []).filter((chat) =>
-    chat.summary.toLowerCase().includes(search.trim().toLowerCase()),
-  );
+  const searching = !!search.query.trim();
+  const shown: ChatChoice[] = searching
+    ? search.results.map((result) => ({
+        id: result.sessionId,
+        summary: result.summary ?? '',
+      }))
+    : (chats ?? []);
 
   return (
     <HomeDialog
@@ -308,11 +306,12 @@ export function TerminalOutputSheet({
           <label className="home-search">
             Find a chat
             <input
-              value={search}
-              placeholder="Search by chat name…"
-              onChange={(event) => setSearch(event.target.value)}
+              value={search.query}
+              placeholder="Search all chats…"
+              onChange={(event) => search.setQuery(event.target.value)}
             />
           </label>
+          <p className="terminal-output-note">{searching ? 'Search results' : 'Recent chats'}</p>
           <ul aria-label="Chats">
             <li>
               <button type="button" onClick={() => sendTo()}>
@@ -320,7 +319,7 @@ export function TerminalOutputSheet({
                 New chat
               </button>
             </li>
-            {filtered.map((chat) => (
+            {shown.map((chat) => (
               <li key={chat.id}>
                 <button type="button" onClick={() => sendTo(chat)}>
                   <UiIcon name="chats" size={16} />
@@ -329,12 +328,22 @@ export function TerminalOutputSheet({
               </li>
             ))}
           </ul>
-          {chats === null && !chatError && (
+          {(searching ? search.searching : chats === null && !chatError) && (
             <p className="terminal-output-note" role="status">
-              Loading chats…
+              {searching ? 'Searching…' : 'Loading chats…'}
             </p>
           )}
-          {chats && !filtered.length && <p className="terminal-output-note">No matching chats.</p>}
+          {searching && !search.searching && !search.error && !shown.length && (
+            <p className="terminal-output-note">No matching chats.</p>
+          )}
+          {searching && search.error && (
+            <p className="terminal-output-error" role="alert">
+              {search.error}{' '}
+              <button type="button" className="home-text-action" onClick={search.retry}>
+                Retry
+              </button>
+            </p>
+          )}
           {chatError && (
             <p className="terminal-output-error" role="alert">
               {chatError}

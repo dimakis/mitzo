@@ -51,8 +51,14 @@ vi.mock('../../components/AccountModelPicker', () => ({
 vi.mock('../../hooks/useHomePreferences', () => ({
   useHomePreferences: () => ({ preferences: { names: mocks.names } }),
 }));
-vi.mock('../../lib/api-fetch', () => ({ apiFetch: vi.fn() }));
+vi.mock('../../lib/api-fetch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/api-fetch')>()),
+  apiFetch: vi.fn(),
+}));
 import { apiFetch } from '../../lib/api-fetch';
+import { chatStorage } from '../../lib/large-chat-storage';
+import { getChatDraft } from '../../lib/chat-drafts';
+import { TerminalInputRejected } from '../../lib/terminal-input-errors';
 import { TerminalView } from '../TerminalView';
 afterEach(() => {
   cleanup();
@@ -463,7 +469,7 @@ it('copies captured output, falls back to the visible screen and hands output to
       ),
     );
   });
-  localStorage.setItem('mitzo-draft-chat-b', 'Earlier note');
+  chatStorage.setItem('mitzo-draft-chat-b', 'Earlier note');
   let location = '';
   function Location() {
     const value = useLocation();
@@ -491,9 +497,9 @@ it('copies captured output, falls back to the visible screen and hands output to
   await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('❯ npm test\nok 4 tests'));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Send to chat' }));
   fireEvent.click(await within(dialog).findByRole('button', { name: 'Deploy follow-up' }));
-  await waitFor(() => expect(location.startsWith('/chat/chat-b?prompt=')).toBe(true));
-  const prompt = new URLSearchParams(location.split('?')[1]).get('prompt');
-  expect(prompt).toBe(
+  // The output goes into that chat's own draft, never the URL or browser history.
+  await waitFor(() => expect(location).toBe('/chat/chat-b'));
+  expect(chatStorage.getItem('mitzo-draft-chat-b')).toBe(
     'Earlier note\n\nTerminal output (since last command) from Your Mac:\n\n```text\n❯ npm test\nok 4 tests\n```',
   );
   expect(mocks.send).not.toHaveBeenCalled();
@@ -513,6 +519,94 @@ it('copies captured output, falls back to the visible screen and hands output to
   expect(within(fallback).getByLabelText('Terminal output text').textContent).toBe(
     'private terminal output',
   );
+});
+
+it('searches all chats on the server and starts a new chat from a saved draft, not the URL', async () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.setAttribute('open', '');
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.removeAttribute('open');
+  };
+  vi.mocked(apiFetch).mockImplementation(async (url) => {
+    const path = String(url);
+    if (path.endsWith('/text'))
+      return new Response(JSON.stringify({ text: '$ make\nbuilt\n$', truncated: false }));
+    if (path.startsWith('/api/sessions/search'))
+      return new Response(
+        JSON.stringify({
+          results: [{ sessionId: 'chat-old', summary: 'Old deploy notes', snippet: '' }],
+        }),
+      );
+    if (path.startsWith('/api/sessions'))
+      return new Response(JSON.stringify({ sessions: [{ id: 'chat-new', summary: null }] }));
+    return new Response(
+      JSON.stringify(
+        path.includes('/context')
+          ? {}
+          : { id: 'owned', label: 'Your Mac', kind: 'host', cwd: '/home', state: 'running' },
+      ),
+    );
+  });
+  let location = '';
+  function Location() {
+    const value = useLocation();
+    location = `${value.pathname}${value.search}`;
+    return null;
+  }
+  render(
+    <MemoryRouter initialEntries={['/terminal']}>
+      <TerminalView />
+      <Location />
+    </MemoryRouter>,
+  );
+  await screen.findByText('Shell output');
+  fireEvent.click(screen.getByRole('button', { name: 'Copy or send output' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Terminal output' });
+  await within(dialog).findByText('built');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Send to chat' }));
+  // An untitled recent chat stays selectable.
+  expect(await within(dialog).findByRole('button', { name: 'Untitled chat' })).toBeTruthy();
+  fireEvent.change(within(dialog).getByLabelText('Find a chat'), { target: { value: 'deploy' } });
+  expect(await within(dialog).findByRole('button', { name: 'Old deploy notes' })).toBeTruthy();
+  expect(apiFetch).toHaveBeenCalledWith('/api/sessions/search?q=deploy', expect.anything());
+  fireEvent.click(within(dialog).getByRole('button', { name: 'New chat' }));
+  await waitFor(() => expect(location).toMatch(/^\/chat\?draft=/));
+  expect(location).not.toContain('prompt');
+  const draftId = new URLSearchParams(location.split('?')[1]).get('draft')!;
+  expect(getChatDraft(draftId)?.text).toBe(
+    'Terminal output (last output) from Your Mac:\n\n```text\nbuilt\n```',
+  );
+});
+
+it('keeps a drafted command when Tab completion is not delivered, with the specific cause', async () => {
+  const keys = await connectedKeys();
+  mocks.send.mockRejectedValueOnce(new TerminalInputRejected('terminal_input_backlogged'));
+  fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'git sta' } });
+  fireEvent.click(within(keys).getByRole('button', { name: 'Tab' }));
+  expect(
+    await screen.findByText(
+      'Input is arriving faster than the terminal accepts it. That input was not sent.',
+    ),
+  ).toBeTruthy();
+  expect(screen.getByLabelText('Command')).toHaveProperty('value', 'git sta');
+});
+
+it('types a character with no Ctrl form normally and releases the latch', async () => {
+  const keys = await connectedKeys();
+  const ctrl = within(keys).getByRole('button', { name: 'Control' });
+  fireEvent.click(ctrl);
+  const typed = new InputEvent('beforeinput', {
+    data: 'é',
+    inputType: 'insertText',
+    cancelable: true,
+  });
+  act(() => {
+    screen.getByLabelText('Command').dispatchEvent(typed);
+  });
+  expect(typed.defaultPrevented).toBe(false);
+  expect(ctrl.getAttribute('aria-pressed')).toBe('false');
+  expect(mocks.send).not.toHaveBeenCalled();
 });
 
 it('always offers return to live output after a terminal attachment without writing input', async () => {

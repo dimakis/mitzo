@@ -10,6 +10,7 @@ import {
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
 import { CommandHistory } from '../lib/terminal-history';
+import { terminalInputFailureMessage } from '../lib/terminal-input-errors';
 import { useHomePreferences } from '../hooks/useHomePreferences';
 import { AccountModelPicker, type AccountSelection } from '../components/AccountModelPicker';
 import {
@@ -259,36 +260,42 @@ export function TerminalView() {
         setDraft('');
         console.current?.focus();
       }
-    } catch {
-      setError('Input was not acknowledged. Check the terminal before retrying.');
+    } catch (cause) {
+      setError(terminalInputFailureMessage(cause));
     } finally {
       setWriting(false);
     }
   }
   /** Raw key-bar bytes go straight to the PTY; they are never added to command history. */
-  function sendRaw(data: string) {
-    if (status !== 'connected' || !console.current) return;
+  function sendRaw(data: string): Promise<boolean> {
+    if (status !== 'connected' || !console.current) return Promise.resolve(false);
     setError('');
-    void console.current
-      .send(data)
-      .catch(() => setError('Input was not acknowledged. Check the terminal before retrying.'));
+    return console.current.send(data).then(
+      () => true,
+      (cause) => {
+        setError(terminalInputFailureMessage(cause));
+        return false;
+      },
+    );
+  }
+  /** Hands a drafted command to the shell for completion; the draft stays until acknowledged. */
+  async function completeDraft() {
+    if (!isReviewableTerminalCommand(command)) {
+      setError('Remove invisible control characters before running this command.');
+      return;
+    }
+    const revision = draftRevision.current;
+    if ((await sendRaw(`${command}\t`)) && draftRevision.current === revision) setDraft('');
   }
   function pressKey(entry: KeyBarEntry) {
     const withCtrl = ctrlRef.current;
     setCtrl(false);
-    if ('data' in entry) return sendRaw(entry.data);
+    if ('data' in entry) return void sendRaw(entry.data);
     // A drafted command goes to the shell's line editor first, so Tab completes it
     // and Enter runs it exactly as typed.
-    if (!withCtrl && command && (entry.key === 'tab' || entry.key === 'enter')) {
-      if (entry.key === 'enter') return void run();
-      if (!isReviewableTerminalCommand(command)) {
-        setError('Remove invisible control characters before running this command.');
-        return;
-      }
-      setDraft('');
-      return sendRaw(`${command}\t`);
-    }
-    sendRaw(
+    if (!withCtrl && command && (entry.key === 'tab' || entry.key === 'enter'))
+      return void (entry.key === 'enter' ? run() : completeDraft());
+    void sendRaw(
       terminalKeySequence(entry.key, {
         applicationCursor: console.current?.applicationCursor() ?? false,
         ctrl: withCtrl,
@@ -298,13 +305,15 @@ export function TerminalView() {
   useEffect(() => {
     const input = commandInput.current;
     if (!input) return;
-    // With Ctrl armed, the next typed character becomes its control byte instead of draft text.
+    // With Ctrl armed, the next typed character becomes its control byte instead of draft
+    // text. A character without a Ctrl form is typed normally, as in the terminal itself.
     const intercept = (event: InputEvent) => {
       if (!ctrlRef.current || event.inputType !== 'insertText' || !event.data) return;
-      const control = ctrlSequence(event.data);
-      event.preventDefault();
       setCtrl(false);
-      if (control !== null) sendRaw(control);
+      const control = ctrlSequence(event.data);
+      if (control === null) return;
+      event.preventDefault();
+      void sendRaw(control);
     };
     input.addEventListener('beforeinput', intercept);
     return () => input.removeEventListener('beforeinput', intercept);
