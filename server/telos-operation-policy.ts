@@ -34,7 +34,8 @@ export type TelosModeDecision = 'auto' | 'review';
 
 /** Operation × mode table. Documented in docs/features/approval-modes-reusable-access.md. */
 const TABLE: Record<TelosOperationClass, Record<MitzoMode, TelosModeDecision>> = {
-  read: { ask: 'review', agent: 'auto', auto: 'auto' },
+  // Ask permits read-only work: reads never card in any mode.
+  read: { ask: 'auto', agent: 'auto', auto: 'auto' },
   progress_note: { ask: 'review', agent: 'auto', auto: 'auto' },
   progress_status: { ask: 'review', agent: 'review', auto: 'auto' },
   artifact_save: { ask: 'review', agent: 'review', auto: 'auto' },
