@@ -965,7 +965,7 @@ it.each([false, true])(
 );
 
 it.each(['agent', 'auto'] as const)(
-  'reads and notes assigned Telos work without a card in %s; status follows the mode table and Ask keeps its card',
+  'reads and notes assigned Telos work without a card in %s; status follows the mode table and Ask reads without a card',
   async (mode) => {
     const f = await fixture();
     assignLead(f);
@@ -997,11 +997,13 @@ it.each(['agent', 'auto'] as const)(
     const statusCards = mode === 'agent' ? ['mcp__telos__TelosUpdateItem'] : [];
     expect(f.cards).toEqual(statusCards);
     f.session.mode = 'ask';
+    // Ask permits read-only work: Telos reads proceed without a card.
     expect((await f.call('TelosGetItem', { itemId: 'studio' })).isError).toBe(false);
-    expect(f.cards).toEqual([...statusCards, 'mcp__telos__TelosGetItem']);
+    expect((await f.call('TelosFindArtifacts', { itemId: 'studio' })).isError).toBe(false);
+    expect(f.cards).toEqual(statusCards);
     const denied = await f.call('TelosUpdateItem', { ...update, requestId: 'ask-progress' });
     expect(denied.isError).toBe(true);
-    expect(f.cards).toHaveLength(statusCards.length + 1);
+    expect(f.cards).toEqual(statusCards);
   },
 );
 
