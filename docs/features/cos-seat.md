@@ -198,11 +198,31 @@ or hand-written handovers); wake on PR Watch and worker reports instead of
 polling; exactly one check-in timer for the seat; replies to Dimitri in at most
 5 lines with `[title](/chat/<uuid>)` links; message workers only for blockers.
 The Mitzo charter carries the strict merge rule and tells agents to verify the
-follow-up part themselves rather than assume the gate checks it. They are
-ordinary seat fields: set them in `SeatCreateInput` or edit them with
+follow-up part themselves rather than assume the gate checks it.
+
+The default Mitzo charter (Dimitri, 6 Dec 2026: "a CoS autonomously knows what
+its job is and what effective ledgers look like") is distilled from term 1's live
+run: the job (own the deploy scope, keep main green, run the merge train,
+prepare deploy commands, orchestrate only and delegate), a numbered loop for
+each wake (read the ledgers first; act on each merge queue row: gate-ready,
+Centaur fix, no verdict for 60 minutes, known flake, the same job red twice,
+stale base or conflict; main red opens an incident; keep workers current; one
+append per touched ledger; a reply of at most 5 lines), what never to do, and
+example rows for each ledger that name who acts next, what and why, plus the
+bad rows term 1 left for about 20 hours. PR Watch fills the merge queue's head,
+CI, verdict and gate, so the term writes only deploy, order and notes.
+
+They are ordinary seat fields: set them in `SeatCreateInput` or edit them with
 `PATCH /api/seats/:id` (`SeatUpdateInput` `charter` / `workerCharter`, max 8000
 characters; `null` restores the default; the edit bumps the seat revision like
-any other). Changes reach the term at its next turn.
+any other). In the app, Seat info → **Charter** shows where each comes from and
+**Edit charter** opens the editor (see the UI design contract, "Permanent seat
+entry points"): it saves only changed charters from the revision it opened,
+absorbs unrelated seat edits and charters it didn't change, and only when a
+charter it changed was also changed elsewhere keeps the draft and offers the
+latest copy or keeping the draft (never reverting the other charter). Changes
+reach the term
+at its next turn.
 
 **Delivery.** `server/seat-context.ts` reads the seat store fresh for the chat
 and renders host context, never a user message:

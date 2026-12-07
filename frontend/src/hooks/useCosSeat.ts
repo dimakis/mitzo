@@ -246,9 +246,22 @@ export function seatCheckInDetail(checkIn: SeatCheckIn, now = Date.now()): strin
   }
 }
 
+/** A refused seat request: a readable message plus the server's stable code. */
+export class SeatRequestError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | null,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'SeatRequestError';
+  }
+}
+
 /**
  * One operator seat mutation. Resolves with the reply body; rejects with a
- * readable message. Callers keep the request id for an exact retry.
+ * readable message (a `SeatRequestError` when the server answered). Callers
+ * keep the request id for an exact retry.
  */
 export async function seatMutation<T>(
   path: string,
@@ -268,7 +281,13 @@ export async function seatMutation<T>(
     });
   }
   const reply: unknown = await response.json().catch(() => undefined);
-  if (!response.ok) throw new Error(seatErrorMessage(reply, response.status));
+  if (!response.ok) {
+    const code =
+      reply && typeof reply === 'object' && typeof (reply as { code?: unknown }).code === 'string'
+        ? (reply as { code: string }).code
+        : null;
+    throw new SeatRequestError(seatErrorMessage(reply, response.status), code, response.status);
+  }
   return reply as T;
 }
 

@@ -18,11 +18,14 @@ import { useSessionList } from '../hooks/useSessionList';
 import { formatClock, nextSeatTerm, shortId } from '../lib/cos-seat';
 import {
   closeSeatDialog,
+  openSeatCharter,
   openSeatEditor,
   openSeatManager,
   useSeatDialog,
 } from '../lib/seat-dialogs';
+import { charterPreview, charterSource, defaultCharter, storedCharter } from '../lib/seat-charter';
 import { SeatEditorDialog, SeatManagerDialog } from './SeatManager';
+import { SeatCharterDialog } from './SeatCharterEditor';
 import { createBrowserId } from '../lib/browser-crypto';
 import { readContextUsage } from '../lib/context-usage';
 import { recordTitle } from '../lib/record-title';
@@ -541,6 +544,33 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
       </dl>
       <SnapshotItemForm key={detail.seat.telosItemId ?? ''} detail={detail} />
 
+      <section aria-labelledby={`seat-charter-${detail.seat.id}`}>
+        <h3 id={`seat-charter-${detail.seat.id}`}>Charter</h3>
+        <p className="workspace-muted">
+          Standing instructions the term and workers receive with every turn.
+        </p>
+        <dl className="seat-kv">
+          {(['term', 'worker'] as const).map((kind) => {
+            const text = storedCharter(detail.seat, kind) ?? defaultCharter(detail.seat, kind);
+            return (
+              <div key={kind}>
+                <dt>{kind === 'term' ? 'Term' : 'Workers'}</dt>
+                <dd>
+                  <b>{charterSource(detail.seat, kind)}</b> · {charterPreview(text)}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+        <button
+          type="button"
+          className="home-secondary"
+          onClick={() => openSeatCharter(detail.seat.id)}
+        >
+          <UiIcon name="edit" size={16} /> {archived ? 'Read charter' : 'Edit charter'}
+        </button>
+      </section>
+
       {!!detail.bindingRequests?.length && (
         <section aria-labelledby={`seat-requests-${detail.seat.id}`}>
           <h3 id={`seat-requests-${detail.seat.id}`}>Requests from chats</h3>
@@ -891,6 +921,8 @@ export function SeatDialogHost() {
   const state = useSeatDialog();
   if (!state) return null;
   if (state.kind === 'manage') return <SeatManagerDialog onClose={closeSeatDialog} />;
+  if (state.kind === 'charter')
+    return <SeatCharterDialog key={state.seatId} seatId={state.seatId} onClose={closeSeatDialog} />;
   if (state.kind === 'edit')
     return (
       <SeatEditorDialog
