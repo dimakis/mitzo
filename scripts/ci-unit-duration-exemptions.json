@@ -1,4 +1,12 @@
 {
-  "reasons": {},
-  "exemptions": []
+  "reasons": {
+    "actual-collaboration-app-journey": "Renders the real collaboration application against the Symposium journey fixture (real Git repositories, application server and runtime protocol) through add, edit, refreeze, silent join and an attributed fan-out reply; the end-to-end UI journey is the behavior under test. Observed 26.9-34.3 s of a 60 s timeout on Linux CI, about 20 s locally."
+  },
+  "exemptions": [
+    {
+      "file": "server/__tests__/collaboration-application-fresh-agent-ui.test.tsx",
+      "test": "adds an agent, edits and refreezes its brief, silently joins and sends an attributed reply",
+      "reason": "actual-collaboration-app-journey"
+    }
+  ]
 }

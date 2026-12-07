@@ -89,6 +89,19 @@ try {
       `${budget.violations.length} unit tests in this change exceeded their duration budget and ${budget.stale.length} exemptions are stale; see "Unit test duration budget" in CLAUDE.md`,
     );
 } catch (error) {
-  console.error(`Core CI incomplete: ${error.message}`);
+  const reason = `Core CI incomplete: ${error.message}`;
+  console.error(reason);
+  // The job log is not always readable by reviewers or agents; the check
+  // annotation and step summary are. Name the failed check in both.
+  const escaped = reason.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+  console.log(`::error title=Unit gate::${escaped}`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    try {
+      appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Unit gate failed\n\n${reason}\n`);
+    } catch (summaryError) {
+      // The annotation above already carries the reason; keep the original exit.
+      console.error(`Unit gate summary unavailable: ${summaryError.message}`);
+    }
+  }
   process.exit(1);
 }
