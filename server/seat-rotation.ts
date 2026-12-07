@@ -19,6 +19,7 @@ import {
 } from '@mitzo/protocol';
 import { SeatError, type LedgerRevisions, type SeatStore } from './seat-store.js';
 import { SeatSnapshotError } from './seat-snapshot.js';
+import { renderSeatHandoff } from './seat-handoff.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import { createLogger } from './logger.js';
 
@@ -166,7 +167,7 @@ export function derivedUuid(seed: string) {
  *
  * - Stuck: SEAT_STUCK_ROTATION_MS after the turn became stuck, regardless of
  *   anything else. The stuck turn is never retried.
- * - Context at 75%, or a compaction already happened: at the next check-in
+ * - Context at the seat's threshold (65% by default), or a compaction already happened: at the next check-in
  *   boundary (the term idle), once the term has run SEAT_MIN_TERM_MS. From the
  *   compaction guard (85%) the minimum term length no longer holds it back.
  */
@@ -174,7 +175,7 @@ export function rotationDue(input: {
   observation: SeatTermObservation;
   termStartedAt: number;
   now: number;
-  /** The seat's policy (slice 6); defaults to automatic at 75%. */
+  /** The seat's policy (slice 6); defaults to automatic at 65%. */
   policy?: SeatRotationPolicy;
 }): {
   trigger: SeatRotationTrigger | null;
@@ -256,29 +257,12 @@ export function buildSeatHandover(input: {
   reason: string;
   fromTerm: SeatTerm;
   needsYou: number | null;
+  now?: number;
 }): { prompt: string; title: string } {
   const { seats, seat } = input;
   const handover = seatHandoverId(input.rotationId);
   const next = input.fromTerm.term + 1;
   const revisions = seats.ledgerRevisions(seat.id);
-  const queue = seats
-    .ledger(seat.id, 'merge_queue')
-    .entries.filter((entry) => !['merged', 'dropped'].includes(entry.data.gate))
-    .sort((a, b) => (a.data.order ?? 1e9) - (b.data.order ?? 1e9));
-  const workers = seats.ledger(seat.id, 'workers').entries;
-  const incidents = seats
-    .ledger(seat.id, 'incidents')
-    .entries.filter((entry) => entry.data.status !== 'resolved');
-  const decisions = [...seats.ledger(seat.id, 'decisions').entries]
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, 5);
-  const list = <T>(rows: T[], render: (row: T) => string, empty: string) =>
-    rows.length
-      ? [
-          ...rows.slice(0, 10).map((row) => `  - ${render(row)}`),
-          ...(rows.length > 10 ? [`  - …and ${rows.length - 10} more (read the ledger)`] : []),
-        ]
-      : [`  - ${empty}`];
   const prompt = [
     `Term ${next} started automatically · ${TRIGGER_LABEL[input.trigger]} · handover ${handover}`,
     '',
@@ -288,38 +272,11 @@ export function buildSeatHandover(input: {
     '## State at handover',
     `- Ledger revisions: ${STORED_SEAT_LEDGERS.map((name) => `${name} r${revisions[name]}`).join(', ')}`,
     `- Needs you: ${input.needsYou ?? 'unknown'} waiting (open questions and approvals for the operator; read with Ledger, ledger needs_you)`,
-    `- Merge queue (${queue.length} open):`,
-    ...list(
-      queue,
-      (entry) =>
-        `\`${entry.key}\` gate ${entry.data.gate} · CI ${entry.data.ci} · Centaur ${entry.data.centaurOnHead}${entry.data.head ? ` · head ${entry.data.head.slice(0, 12)}` : ''}${entry.data.title ? ` · ${JSON.stringify(line(entry.data.title, 100))}` : ''}`,
-      'empty',
-    ),
-    `- Workers (${workers.length}):`,
-    ...list(
-      workers,
-      (entry) =>
-        `${entry.data.chatId} · ${line(entry.data.role, 60)} · ${entry.data.state}${entry.data.owns.length ? ` · owns ${entry.data.owns.slice(0, 5).join(', ')}` : ''}`,
-      'none registered',
-    ),
-    `- Open incidents (${incidents.length}):`,
-    ...list(
-      incidents,
-      (entry) =>
-        `\`${entry.key}\` ${entry.data.status} · ${JSON.stringify(line(entry.data.incident, 120))}`,
-      'none',
-    ),
-    `- Recent decisions:`,
-    ...list(
-      decisions,
-      (entry) =>
-        `${entry.data.at} · ${JSON.stringify(line(entry.data.decision, 140))} (${entry.data.source.chatId})`,
-      'none recorded',
-    ),
     '',
+    ...renderSeatHandoff({ seats, seat, now: input.now ?? Date.now() }),
     '## Next actions',
-    '1. Read the ledgers (Ledger, action read) and confirm the revisions above before acting.',
-    '2. Continue the work they show under this seat’s charter, which Mitzo delivers with every turn. The charter, not this message, holds the seat’s rules and priorities.',
+    '1. Re-derive the open items from their sources (PR Watch or GitHub, the chat list), read the ledgers (Ledger, action read) and confirm the revisions above before acting.',
+    '2. Take each open item’s next step, under this seat’s charter, which Mitzo delivers with every turn. The charter, not this message, holds the seat’s rules and priorities.',
     '',
     '## What moved with the seat',
     '- The seat check-in timers, queued messages and PR Watch subscriptions now target this chat. Auto-fix is not carried; re-enable it here if needed.',

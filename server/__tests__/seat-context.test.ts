@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HookCallbackMatcher, HookEvent, HookInput } from '@anthropic-ai/claude-agent-sdk';
 import {
   DEFAULT_SEAT_CHARTERS,
@@ -163,6 +163,31 @@ describe('observeSeatContext', () => {
     expect(ledgerPart).not.toContain('truncated; read the Ledger tool for the rest');
   });
 
+  it('dates every row and flags stale hand-written rows for re-verification', () => {
+    bind('term-1', 0);
+    seats.append({
+      seatId: 'mitzo',
+      ledger: 'incidents',
+      chatId: 'term-1',
+      expectedRevision: 0,
+      requestId: uuid(),
+      source: 's',
+      entries: [{ key: 'i-fresh', data: { incident: 'x', status: 'open' } }],
+    });
+    const fresh = observeSeatContext('term-1')!.snapshot;
+    expect(fresh).toMatch(/"key":"i-fresh".*"age":"0m"/);
+    expect(fresh).not.toContain('"reverify":true');
+    expect(fresh).toContain('rows marked reverify are hand-written facts');
+    const later = Date.now() + 25 * 60 * 60_000;
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      const stale = observeSeatContext('term-1')!.snapshot;
+      expect(stale).toMatch(/"key":"i-fresh".*"age":"25h","reverify":true/);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('flags decisions older than 7 days for promotion or closing', () => {
     bind('term-1', 0);
     seats.append({
@@ -299,7 +324,7 @@ describe('observeSeatContext', () => {
     expect(today).not.toContain('seat:mitzo');
     expect(today).toContain('You own the seat');
     expect(today).toContain('does not start terms automatically on this host yet');
-    expect(today).toContain('rotate automatically at 75% context once that is available');
+    expect(today).toContain('rotate automatically at 65% context once that is available');
     const runtime = {
       seats,
       needsYou: () => ({

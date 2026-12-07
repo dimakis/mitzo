@@ -2508,11 +2508,15 @@ export class SeatStore {
             key: input.key,
           });
         const charter = resolveSeatCharter(seat).text;
-        const heading = 'Standing decisions (promoted from the decisions ledger):';
-        const line = `- ${row.data.decision.replace(/\s+/g, ' ').trim()} (${row.data.by}, ${row.data.at})`;
-        const next = charter.includes(heading)
-          ? `${charter}\n${line}`
-          : `${charter}\n\n${heading}\n${line}`;
+        // A rejected approach becomes a durable lesson ("don't retry"), kept
+        // apart from the standing rules; each carries its stated why.
+        const heading =
+          row.data.outcome === 'rejected'
+            ? REJECTED_CHARTER_HEADING
+            : 'Standing decisions (promoted from the decisions ledger):';
+        const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
+        const line = `- ${flat(row.data.decision)}${row.data.why ? ` Why: ${flat(row.data.why)}.` : ''} (${row.data.by}, ${row.data.at})`;
+        const next = addUnderHeading(charter, heading, line);
         if (next.length > SEAT_CHARTER_MAX_CHARS)
           throw new SeatError(
             'seat_charter_full',
@@ -2527,6 +2531,16 @@ export class SeatStore {
       })
       .immediate();
   }
+}
+
+/** Charter heading for promoted rejected approaches (failed attempts). */
+export const REJECTED_CHARTER_HEADING = "Rejected approaches (don't retry):";
+/** Add a line at the end of a heading's paragraph, creating the heading last if absent. */
+function addUnderHeading(charter: string, heading: string, line: string): string {
+  const at = charter.indexOf(heading);
+  if (at < 0) return `${charter}\n\n${heading}\n${line}`;
+  const end = charter.indexOf('\n\n', at);
+  return end < 0 ? `${charter}\n${line}` : `${charter.slice(0, end)}\n${line}${charter.slice(end)}`;
 }
 
 export interface CompactionLedgerPlan {
