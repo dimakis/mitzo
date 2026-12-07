@@ -955,7 +955,11 @@ export class SseConnection implements ChatConnection {
 
   private reportTransportReset(reason: TransportResetReason): void {
     try {
-      this.config.onTransportReset?.({ reason, watchedSessions: this.seqBySession.size });
+      // Count what reconnect advertises (current interest), not retained cursors.
+      this.config.onTransportReset?.({
+        reason,
+        watchedSessions: this.getTrackedSessions().length,
+      });
     } catch {
       // Diagnostics never change transport recovery; keep the failure visible.
       console.warn('[SseConnection] Transport reset diagnostic failed', {

@@ -890,6 +890,36 @@ describe('SseConnection', () => {
     }
   });
 
+  it('counts the sessions reconnect advertises, not retained cursors, in a reset report', () => {
+    const interests = new Set(['watched-with-cursor', 'watched-without-cursor']);
+    const onTransportReset = vi.fn();
+    const conn = new SseConnection(
+      createConfig({
+        onTransportReset,
+        sessionInterest: {
+          has: (id) => interests.has(id),
+          sessions: () => [...interests],
+          generation: () => '1',
+          accepts: () => true,
+        },
+      }),
+    );
+    try {
+      conn.connect();
+      lastES()._emit('welcome', { connectionId: 'interest-count' });
+      conn.trackSeq('watched-with-cursor', 3);
+      // A retained cursor for a session no longer of interest is not watched.
+      conn.trackSeq('no-longer-watched', 7);
+      conn.checkAndReconnect(true, 'external');
+      expect(onTransportReset).toHaveBeenCalledExactlyOnceWith({
+        reason: 'external',
+        watchedSessions: 2,
+      });
+    } finally {
+      conn.disconnect();
+    }
+  });
+
   it('keeps a stream that delivers the foreground probe over SSE', async () => {
     const doc = new EventTarget();
     Object.assign(doc, { visibilityState: 'visible' });
