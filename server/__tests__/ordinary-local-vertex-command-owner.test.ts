@@ -922,6 +922,31 @@ it('shows a waiting command restored by a new owner after a restart as running, 
   await recovered.complete('second', true);
   expect(commandStates(f.store)).toEqual(['second:queued', 'second:running', 'second:failed']);
 });
+it('reads a command display state through an index on every dispatch, never a history scan', () => {
+  // #dispatch consults this for each command, so it must not walk the chat's events.
+  const f = setup();
+  const db = (f.store as unknown as { db: import('better-sqlite3').Database }).db;
+  const prepare = vi.spyOn(db, 'prepare');
+  expect(f.store.getLatestCommandDisplayState('session', 'first')).toBeUndefined();
+  const [sql] = prepare.mock.calls.at(-1)!;
+  prepare.mockRestore();
+  const plan = (
+    db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('session', 'first') as {
+      detail: string;
+    }[]
+  ).map((row) => row.detail);
+  expect(plan.join('; ')).toMatch(/SEARCH events USING INDEX idx_events_user_msg_dedup/);
+  expect(plan.join('; ')).not.toMatch(/SCAN events/);
+  f.store.append('session', 'ordinary_command_state', {
+    messageId: 'first',
+    commandState: 'queued',
+  });
+  f.store.append('session', 'ordinary_command_state', {
+    messageId: 'first',
+    commandState: 'running',
+  });
+  expect(f.store.getLatestCommandDisplayState('session', 'first')).toBe('running');
+});
 it('keeps admission and dispatch when the queued display state cannot be saved', async () => {
   const f = setup(undefined, true);
   await f.owner.enqueue('first');
