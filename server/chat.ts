@@ -3481,9 +3481,16 @@ async function _startChatInner(
       const prepareSdkStartupContext = async (signal: AbortSignal) => {
         sdkStartupContextPrepared = false;
         if (sdkStartupContext) {
-          await observeLocalCodexPhase('sdk_startup_context', () =>
-            sdkStartupContext.prepare(signal),
-          );
+          try {
+            await observeLocalCodexPhase('sdk_startup_context', () =>
+              sdkStartupContext.prepare(signal),
+            );
+          } catch (error) {
+            // A refused command reports its own failure; an earlier command's
+            // reduced-context notice must not describe it.
+            bindStartupContextStatus(session, {});
+            throw error;
+          }
           // Reduced context stays visible to the chat's operator for this command.
           bindStartupContextStatus(session, sdkStartupContext.degradation());
         }

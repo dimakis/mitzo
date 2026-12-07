@@ -1074,6 +1074,31 @@ it('starts Claude without a failed Tool Library source and reports which one is 
   expect(decision).toMatchObject({ behavior: 'allow' });
 }, 30_000);
 
+it('starts Claude without slow published knowledge and tells only its operator', async () => {
+  const x = await fixture(false);
+  // The publisher never answers within the start-up budget (a conversion).
+  x.reconcile.mockReset();
+  x.reconcile.mockImplementation(() => new Promise(() => {}));
+  await x.owner.admit(x.f.request);
+  // The command started; its context says what is missing, never a selection.
+  const append = (x.calls[0].systemPrompt as { append: string }).append;
+  expect(append).toContain('Keep the admitted branch.');
+  expect(append).toMatch(/# Published MGMT knowledge\nUnavailable for this turn/);
+  expect(append).not.toContain(x.first.sourceCommit);
+  const status = await import('../startup-context-status.js');
+  const conversation = x.f.reservation.conversationId;
+  expect(
+    status.readAuthorizedStartupContextStatus(x.chat.registry, conversation, x.owner.authSessionId),
+  ).toEqual({
+    allowed: true,
+    status: { live: true, knowledge: { state: 'omitted', reason: 'timeout' } },
+  });
+  // Another sign-in cannot read this chat's status.
+  expect(
+    status.readAuthorizedStartupContextStatus(x.chat.registry, conversation, 'another-login'),
+  ).toEqual({ allowed: false });
+}, 30_000);
+
 it('keeps cancellation and authority failures out of tool_discovery_failed', async () => {
   const x = await fixture(false, true);
   const library = await import('../tool-library-sdk.js');

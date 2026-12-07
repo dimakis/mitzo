@@ -23,7 +23,11 @@ export function startupContextStatusMessage(
         : `Shared knowledge couldn’t be refreshed, so this reply uses ${version}.`,
     );
   } else if (knowledge?.state === 'omitted')
-    parts.push('Shared knowledge wasn’t ready in time, so this reply started without it.');
+    parts.push(
+      knowledge.reason === 'timeout' || knowledge.reason === 'refresh_in_progress'
+        ? 'Shared knowledge wasn’t ready in time, so this reply started without it.'
+        : 'Shared knowledge couldn’t be loaded, so this reply started without it.',
+    );
   if (status.project?.state === 'omitted')
     parts.push('Project instructions took too long to load, so this reply started without them.');
   return parts.length ? parts.join(' ') : null;

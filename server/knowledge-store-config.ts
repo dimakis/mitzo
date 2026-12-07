@@ -410,7 +410,7 @@ export function knowledgeFailureReason(error: unknown): string {
   const adapter = knowledgeAdapterDiagnostic(error).adapterReason;
   if (adapter) return adapter;
   for (let depth = 0; depth < 16 && error instanceof Error; depth++) {
-    if (error instanceof KnowledgeRefreshPendingError) return 'refresh_in_progress';
+    if (error instanceof KnowledgeRefreshPendingError) return error.reason;
     if (error instanceof KnowledgePublicationUnavailableError) return 'publisher_unavailable';
     error = error.cause;
   }

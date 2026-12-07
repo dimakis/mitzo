@@ -12,8 +12,7 @@ import {
   retryToolLibrary,
 } from './tool-library-status.js';
 import {
-  hasStartupContextStatus,
-  readStartupContextStatus,
+  readAuthorizedStartupContextStatus,
   startupContextDegraded,
 } from './startup-context-status.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
@@ -4175,24 +4174,17 @@ app.get('/api/sessions/:id/tool-library', (req, res) => {
   }
   res.json(readToolLibraryStatus(session));
 });
-/** The live Claude chat's own operator only; reports what its latest command
- * started without. An ended chat prepares its context again at its next start. */
-function startupContextOwner(sessionId: string, authSessionId: string | undefined) {
-  const session = registry.findBySessionId(sessionId)?.session;
-  if (!session || !hasStartupContextStatus(session)) return { session: undefined, allowed: true };
-  const owner = session.ordinaryRuntimeOwner?.authSessionId ?? session.ownedLocalAuthSessionId;
-  return {
-    session,
-    allowed: !!authSessionId && ordinaryOperatorOwnsConversation(owner, authSessionId),
-  };
-}
 app.get('/api/sessions/:id/startup-context', (req, res) => {
-  const { session, allowed } = startupContextOwner(req.params.id, res.locals.authSession?.id);
-  if (!allowed) {
+  const read = readAuthorizedStartupContextStatus(
+    registry,
+    req.params.id,
+    res.locals.authSession?.id,
+  );
+  if (!read.allowed) {
     res.status(403).json({ error: 'Use the original sign-in to inspect this chat’s context.' });
     return;
   }
-  res.json(readStartupContextStatus(session));
+  res.json(read.status);
 });
 app.post('/api/sessions/:id/tool-library/retry', requireSameOriginJson, async (req, res) => {
   const { session, allowed } = toolLibraryOwner(String(req.params.id), res.locals.authSession?.id);
@@ -4535,11 +4527,14 @@ async function readSessionMetadata(req: express.Request<{ id: string }>, res: ex
     toolLibraryOwnerView.session && toolLibraryOwnerView.allowed
       ? readToolLibraryStatus(toolLibraryOwnerView.session)
       : undefined;
-  const startupContextOwnerView = startupContextOwner(meta.sessionId, res.locals.authSession?.id);
-  const startupContext =
-    startupContextOwnerView.session && startupContextOwnerView.allowed
-      ? readStartupContextStatus(startupContextOwnerView.session)
-      : undefined;
+  // A running chat whose latest command started with reduced context says so to
+  // its own operator; healthy, ended and other operators' chats add nothing.
+  const startupContextRead = readAuthorizedStartupContextStatus(
+    registry,
+    meta.sessionId,
+    res.locals.authSession?.id,
+  );
+  const startupContext = startupContextRead.allowed ? startupContextRead.status : undefined;
   res.json({
     sessionId: meta.sessionId,
     ...(toolLibrary?.unavailable.length ? { toolLibrary } : {}),

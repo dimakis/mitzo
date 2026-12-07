@@ -84,9 +84,10 @@ export const REFRESH_IN_PROGRESS = 'refresh_in_progress';
  * verified bundle can be served meanwhile. Callers that must not fail a user's
  * message start without published knowledge and say so. */
 export class KnowledgeRefreshPendingError extends Error {
-  readonly reason = REFRESH_IN_PROGRESS;
   constructor(
     readonly budgetMs: number,
+    /** `refresh_in_progress`, or the recorded failure category while refreshes fail. */
+    readonly reason: string = REFRESH_IN_PROGRESS,
     options?: { cause?: unknown },
   ) {
     super('Fresh knowledge publication is still being prepared', options);
@@ -130,7 +131,8 @@ export interface LastKnownGoodOptions {
 type FlightOutcome =
   | { ok: true; selection: KnowledgeBundleSelection }
   | { ok: false; error: unknown; failure: { since: number; reason: string; applied: boolean } };
-type Flight = { startedAt: number; outcome: Promise<FlightOutcome> };
+/** `startedAt` is unset while a follow-up refresh waits for the one ahead of it. */
+type Flight = { startedAt?: number; outcome: Promise<FlightOutcome> };
 
 /** The flight's outcome, or `undefined` once `budgetMs` elapses. Rejects with the
  * caller's abort reason; the shared flight itself is never cancelled by a caller. */
@@ -293,17 +295,22 @@ export function lastKnownGoodKnowledgeStore(
     freshness,
   });
 
-  // One fresh refresh at a time. Concurrent command starts share it instead of
-  // each queueing a publisher pass and a conversion behind the previous one. It
-  // is detached from every caller: a command that stops waiting (budget or
-  // cancellation) leaves the refresh running, so a later command finds it ready.
+  // Every command's selection passes a publisher reconciliation that started at
+  // or after its admission (the per-command freshness barrier). A command never
+  // joins a refresh that was already running when it arrived: it joins the one
+  // follow-up refresh queued behind it, shared by everything arriving
+  // meanwhile, so a burst costs at most two publisher passes. Refreshes are
+  // detached from callers: a command that stops waiting (budget or Stop) leaves
+  // them running, so a later command finds the result ready.
   let flight: Flight | undefined;
+  let queued: Flight | undefined;
   const refreshTimeoutMs = options.refreshTimeoutMs ?? 20 * 60_000;
-  const fresh = (): Flight => {
-    if (flight) return flight;
+  const run = (entry: Flight): Promise<FlightOutcome> => {
     const attempt = ++started;
-    const entry = { startedAt: now() } as Flight;
-    entry.outcome = (async (): Promise<FlightOutcome> => {
+    entry.startedAt = now();
+    // Owned before the work starts, so even a synchronous throw clears it.
+    flight = entry;
+    return (async (): Promise<FlightOutcome> => {
       try {
         const selection = await store.reconcile(AbortSignal.timeout(refreshTimeoutMs));
         return { ok: true, selection: remember(selection, attempt) };
@@ -313,47 +320,85 @@ export function lastKnownGoodKnowledgeStore(
         if (flight === entry) flight = undefined;
       }
     })();
-    flight = entry;
+  };
+  const admit = (): Flight => {
+    if (queued) return queued;
+    if (!flight) {
+      const entry = {} as Flight;
+      entry.outcome = run(entry);
+      return entry;
+    }
+    const entry = {} as Flight;
+    entry.outcome = flight.outcome.then(() => {
+      if (queued === entry) queued = undefined;
+      return run(entry);
+    });
+    queued = entry;
     return entry;
   };
+  /** A refresh running this long is not merely in progress; operators get a warning. */
+  const SLOW_REFRESH_MS = 5 * 60_000;
 
   return {
     id: store.id,
     freshness: () => latest,
     async reconcile(signal, request) {
       signal.throwIfAborted();
-      const entry = fresh();
+      const entry = admit();
+      // The refresh this command waits behind: its own, or the one ahead of it.
+      const ahead = entry.startedAt === undefined ? flight : entry;
+      const aheadElapsedMs = ahead?.startedAt === undefined ? 0 : now() - ahead.startedAt;
       // A refresh already running longer than the budget is known to be slow
       // (typically converting a new revision): serve the retained bundle now
       // instead of making every command during the conversion wait again.
       const budgetMs =
         request?.budgetMs === undefined
           ? undefined
-          : now() - entry.startedAt >= request.budgetMs
+          : aheadElapsedMs >= request.budgetMs
             ? 0
             : request.budgetMs;
       const outcome = await within(entry, signal, budgetMs);
       signal.throwIfAborted();
       if (!outcome) {
         // The budget elapsed and the refresh continues for later commands. This
-        // command keeps the last verified revision for its whole turn.
-        const record = await fallback(signal, REFRESH_IN_PROGRESS);
+        // command keeps the last verified revision for its whole turn. A recorded
+        // failure keeps its real reason and age; only a refresh with no failure
+        // behind it is reported as in progress.
+        const pending = failure
+          ? { reason: failure.reason, since: failure.since }
+          : { reason: REFRESH_IN_PROGRESS, since: ahead?.startedAt ?? now() };
+        const record = await fallback(signal, pending.reason);
         signal.throwIfAborted();
-        if (!record) throw new KnowledgeRefreshPendingError(request?.budgetMs ?? 0);
-        options.log?.info?.('Knowledge refresh still running; serving last verified bundle', {
+        if (!record) throw new KnowledgeRefreshPendingError(request?.budgetMs ?? 0, pending.reason);
+        const refreshElapsedMs = Math.max(0, now() - pending.since);
+        const fields = {
           stage: 'knowledge_last_known_good',
-          code: 'knowledge_refresh_pending',
+          code:
+            refreshElapsedMs >= SLOW_REFRESH_MS
+              ? 'knowledge_refresh_slow'
+              : 'knowledge_refresh_pending',
+          reason: pending.reason,
           sourceCommit: record.sourceCommit.slice(0, 12),
           verifiedAgeMs: Math.max(0, now() - record.verifiedAt),
-          refreshElapsedMs: Math.max(0, now() - entry.startedAt),
+          refreshElapsedMs,
           budgetMs: request?.budgetMs,
-        });
+        };
+        if (failure || refreshElapsedMs >= SLOW_REFRESH_MS)
+          options.log?.warn(
+            'Knowledge refresh not completing; serving last verified bundle',
+            fields,
+          );
+        else
+          options.log?.info?.(
+            'Knowledge refresh still running; serving last verified bundle',
+            fields,
+          );
         return served(record, {
           status: 'stale',
           sourceCommit: record.sourceCommit,
           verifiedAt: record.verifiedAt,
-          failingSince: entry.startedAt,
-          reason: REFRESH_IN_PROGRESS,
+          failingSince: pending.since,
+          reason: pending.reason,
         });
       }
       if (outcome.ok) return outcome.selection;

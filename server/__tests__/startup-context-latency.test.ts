@@ -10,8 +10,8 @@
  *
  * CI runs the same scenario at 1/10 time with a 1/10 corpus, scaled budgets and
  * a 2× scaled bound as a regression guard (an unbounded wait is ~5× over it).
- * `MITZO_STARTUP_CONTEXT_BENCHMARK=1` runs it in real time and prints a
- * JSON summary, including an unbounded comparison (the previous behaviour). */
+ * `MITZO_STARTUP_CONTEXT_BENCHMARK=1` runs it in real time and prints a JSON
+ * summary; `=compare` also runs an unbounded comparison (the previous wait). */
 import './fixtures/offline-user-home.js';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -28,7 +28,8 @@ vi.mock('../logger.js', () => ({
   createLogger: () => ({ warn: vi.fn(), debug: vi.fn(), info: vi.fn(), error: vi.fn() }),
 }));
 
-const FULL = process.env.MITZO_STARTUP_CONTEXT_BENCHMARK === '1';
+const MODE = process.env.MITZO_STARTUP_CONTEXT_BENCHMARK;
+const FULL = MODE === '1' || MODE === 'compare';
 const SCALE = FULL ? 1 : 0.1;
 // CI guards against an unbounded regression with slack for a loaded runner; the
 // real-time run proves the agreed bound itself.
@@ -190,7 +191,7 @@ it(
   'keeps p95 start-up context under the agreed bound through new-revision conversions',
   async () => {
     const bounded = await scenario(STARTUP_CONTEXT_BUDGETS);
-    const unbounded = FULL ? await scenario(undefined) : undefined;
+    const unbounded = MODE === 'compare' ? await scenario(undefined) : undefined;
     if (FULL)
       process.stdout.write(
         JSON.stringify({ workload: 'startup-context', boundMs: BOUND_MS, bounded, unbounded }) +

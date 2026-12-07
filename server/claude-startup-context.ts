@@ -1,5 +1,5 @@
 import { compileProjectInstructions } from './agent-context-compiler.js';
-import { KnowledgeRefreshPendingError, REFRESH_IN_PROGRESS } from './knowledge-last-known-good.js';
+import { KnowledgeRefreshPendingError } from './knowledge-last-known-good.js';
 import { observeLocalCodexPhase } from './local-codex-observation.js';
 import { createLogger } from './logger.js';
 import { prepareHostKnowledge, hostKnowledgeReceipt } from './published-host-knowledge.js';
@@ -27,6 +27,8 @@ class StageTimeout extends Error {
   }
 }
 
+const isAbortError = (cause: unknown) => cause instanceof Error && cause.name === 'AbortError';
+
 /** The stage's result, or `timeout` once its own budget elapses. The stage's
  * signal is aborted on timeout so late completions cannot attach context; a
  * late failure is logged, never thrown. Parent cancellation still rejects. */
@@ -50,15 +52,18 @@ async function bounded<T>(
   try {
     const result = await Promise.race([running, expired]);
     if (result === 'timeout') {
-      parent.throwIfAborted();
+      // Once the budget aborted the stage, its rejection (StageTimeout or an
+      // AbortError carrying it) is the expected outcome, already reported as
+      // `startup_context_degraded`. Only an unrelated late failure is logged.
       running.catch((cause: unknown) => {
-        if (cause instanceof StageTimeout || parent.aborted) return;
+        if (parent.aborted || cause instanceof StageTimeout || isAbortError(cause)) return;
         log.warn('Startup context stage failed after its budget', {
           code: 'startup_context_late_failure',
           stage,
           errorName: cause instanceof Error ? cause.name : 'unknown',
         });
       });
+      parent.throwIfAborted();
     }
     return result;
   } finally {
@@ -92,22 +97,24 @@ export function createClaudeStartupContext(owners: {
       // Preparation only reads. Authority is checked after the reads, before
       // the context can be used; each check reruns workspace reservation and
       // checkout validation, so a second check before the reads is not repeated.
+      // Each phase observes its bounded wait: a budget timeout is a completed
+      // stage (named when slow), not a failed one, so it is reported once.
       const [knowledgeResult, projectResult] = await Promise.allSettled([
-        bounded(
-          'knowledge',
-          budgets.knowledgeFreshnessMs + budgets.knowledgeGraceMs,
-          signal,
-          (stageSignal) =>
-            observeLocalCodexPhase('sdk_startup_knowledge', () =>
+        observeLocalCodexPhase('sdk_startup_knowledge', () =>
+          bounded(
+            'knowledge',
+            budgets.knowledgeFreshnessMs + budgets.knowledgeGraceMs,
+            signal,
+            (stageSignal) =>
               prepareHostKnowledge(owners.session, owners.preserveProfile, stageSignal, undefined, {
                 freshnessBudgetMs: budgets.knowledgeFreshnessMs,
               }),
-            ),
+          ),
         ),
         owners.preserveProfile
           ? Promise.resolve(undefined)
-          : bounded('project', budgets.projectMs, signal, (stageSignal) =>
-              observeLocalCodexPhase('sdk_startup_project', () =>
+          : observeLocalCodexPhase('sdk_startup_project', () =>
+              bounded('project', budgets.projectMs, signal, (stageSignal) =>
                 compileProjectInstructions(owners.cwd, stageSignal),
               ),
             ),
@@ -117,7 +124,7 @@ export function createClaudeStartupContext(owners: {
       if (knowledgeResult.status === 'rejected') {
         if (!(knowledgeResult.reason instanceof KnowledgeRefreshPendingError))
           throw knowledgeResult.reason;
-        degradation.knowledge = { state: 'omitted', reason: REFRESH_IN_PROGRESS };
+        degradation.knowledge = { state: 'omitted', reason: knowledgeResult.reason.reason };
       } else if (knowledgeResult.value === 'timeout') {
         degradation.knowledge = { state: 'omitted', reason: 'timeout' };
       } else {

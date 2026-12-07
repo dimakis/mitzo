@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { ManagedSession } from '@mitzo/harness';
 import { createLogger } from './logger.js';
+import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { runtimeFailureDiagnostics } from './runtime-failure-diagnostics.js';
 
 const log = createLogger('startup-context-status');
@@ -17,7 +18,7 @@ export interface StartupContextDegradation {
         sourceCommit: string;
         verifiedAt: number;
       }
-    | { state: 'omitted'; reason: 'refresh_in_progress' | 'timeout' };
+    | { state: 'omitted'; reason: string };
   project?: { state: 'omitted'; reason: 'timeout' };
 }
 export interface StartupContextStatus extends StartupContextDegradation {
@@ -65,6 +66,22 @@ export function readStartupContextStatus(
 
 export function startupContextDegraded(status: StartupContextDegradation): boolean {
   return !!status.knowledge || !!status.project;
+}
+
+/** The live Claude chat's own operator only. An ended chat, or one without a
+ * prepared command, reports `live: false`: its next start prepares again. */
+export function readAuthorizedStartupContextStatus(
+  registry: { findBySessionId(sessionId: string): { session: ManagedSession } | null | undefined },
+  sessionId: string,
+  authSessionId: string | undefined,
+): { allowed: false } | { allowed: true; status: StartupContextStatus } {
+  const session = registry.findBySessionId(sessionId)?.session;
+  if (!session || !bindings.has(session))
+    return { allowed: true, status: readStartupContextStatus(undefined) };
+  const owner = session.ordinaryRuntimeOwner?.authSessionId ?? session.ownedLocalAuthSessionId;
+  if (!authSessionId || !ordinaryOperatorOwnsConversation(owner, authSessionId))
+    return { allowed: false };
+  return { allowed: true, status: readStartupContextStatus(session) };
 }
 
 /** Content-free invalidation; clients reread their own authorized chat status. */

@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   KnowledgeRefreshPendingError,
   knowledgeFreshnessNotice,
@@ -301,6 +301,7 @@ function racingFixture() {
       enrollment,
       classify: knowledgeFailureReason,
       now: () => clock.value,
+      log: { warn: (message) => f.warnings.push(message), info: () => {} },
     },
   );
   const recorded = () =>
@@ -309,26 +310,58 @@ function racingFixture() {
   return { ...f, store, settle, recorded, clock };
 }
 
-it('shares one fresh refresh between concurrent commands instead of queueing passes', async () => {
+it('gives every command a refresh started after its admission, at most two passes per burst', async () => {
   const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
   const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
-  const older = f.store.reconcile(f.signal);
-  const newer = f.store.reconcile(f.signal);
-  // Both commands wait on the same publisher pass and conversion.
+  const first = f.store.reconcile(f.signal);
+  // Arrivals while that pass runs share one follow-up pass that starts after them.
+  const second = f.store.reconcile(f.signal);
+  const third = f.store.reconcile(f.signal);
   expect(f.settle).toHaveLength(1);
-  f.settle[0](b);
-  expect((await older).sourceCommit).toBe(b.sourceCommit);
-  expect((await newer).sourceCommit).toBe(b.sourceCommit);
+  // The publisher accepted B after the first pass was already reading A.
+  f.settle[0](a);
+  expect((await first).sourceCommit).toBe(a.sourceCommit);
+  await vi.waitFor(() => expect(f.settle).toHaveLength(2));
+  f.settle[1](b);
+  expect((await second).sourceCommit).toBe(b.sourceCommit);
+  expect((await third).sourceCommit).toBe(b.sourceCommit);
+  expect(f.settle).toHaveLength(2);
   expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
   expect(f.recorded()).toBe(b.sourceCommit);
   // A later command starts its own refresh; its failure falls back to the newest bundle.
   const failing = f.store.reconcile(f.signal);
-  expect(f.settle).toHaveLength(2);
-  f.settle[1](new KnowledgeAdapterError('conversion_failed'));
+  expect(f.settle).toHaveLength(3);
+  f.settle[2](new KnowledgeAdapterError('conversion_failed'));
   expect(await failing).toMatchObject({
     sourceCommit: b.sourceCommit,
     freshness: { status: 'stale', reason: 'conversion_failed' },
   });
+});
+
+it('does not keep a refresh that failed synchronously as the shared one', async () => {
+  const f = fixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  let calls = 0;
+  const store = lastKnownGoodKnowledgeStore(
+    {
+      id: 'mgmt',
+      // Deliberately not async: a wrapped store may throw before returning a promise.
+      reconcile: (() => {
+        if (++calls === 1) throw new KnowledgeAdapterError('builder_unavailable');
+        return Promise.resolve(a);
+      }) as never,
+    },
+    {
+      recordPath: join(f.root, 'private/knowledge/mgmt-last-verified.json'),
+      bundleRoot: join(f.root, 'publications'),
+      enrollment,
+      classify: knowledgeFailureReason,
+    },
+  );
+  await expect(store.reconcile(f.signal)).rejects.toThrow();
+  expect((await store.reconcile(f.signal)).sourceCommit).toBe(a.sourceCommit);
+  expect(calls).toBe(2);
 });
 
 it('does not let a superseded failure mark a newer verified selection stale', async () => {
@@ -377,10 +410,12 @@ describe('bounded freshness wait', () => {
     );
     // Waiting is not a failure: operator freshness and the record are unchanged.
     expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: a.sourceCommit });
-    // A command arriving during the same refresh joins it instead of starting another.
+    // A later command gets a pass that starts after it, queued behind the running one.
     const joining = f.store.reconcile(f.signal, { budgetMs: 1_000 });
     expect(f.settle).toHaveLength(2);
     f.settle[1](b);
+    await vi.waitFor(() => expect(f.settle).toHaveLength(3));
+    f.settle[2](b);
     expect((await joining).sourceCommit).toBe(b.sourceCommit);
     expect(f.recorded()).toBe(b.sourceCommit);
   });
@@ -391,9 +426,9 @@ describe('bounded freshness wait', () => {
     const first = f.store.reconcile(f.signal);
     f.settle[0](a);
     await first;
-    void f.store.reconcile(f.signal, { budgetMs: 5 });
-    // The shared refresh has now run longer than any command's budget.
-    f.clock.value += 60_000;
+    await f.store.reconcile(f.signal, { budgetMs: 5 });
+    // The running refresh has now run longer than any command's budget.
+    f.clock.value += 6 * 60_000;
     const started = performance.now();
     const late = await f.store.reconcile(f.signal, { budgetMs: 10_000 });
     expect(performance.now() - started).toBeLessThan(1_000);
@@ -402,7 +437,33 @@ describe('bounded freshness wait', () => {
       reason: 'refresh_in_progress',
       failingSince: 1_000_000,
     });
+    // One running pass and one queued follow-up; nothing else started.
     expect(f.settle).toHaveLength(2);
+    // A refresh running this long is reported to operators, not only as info.
+    expect(f.warnings).toContain('Knowledge refresh not completing; serving last verified bundle');
+  });
+
+  it('keeps a recorded failure reason and age while slow refreshes keep failing', async () => {
+    const f = racingFixture();
+    const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+    const first = f.store.reconcile(f.signal);
+    f.settle[0](a);
+    await first;
+    const failing = f.store.reconcile(f.signal);
+    f.settle[1](new KnowledgeAdapterError('builder_unavailable'));
+    await failing;
+    f.clock.value += 2 * 60 * 60_000;
+    // The next refresh is slow too; the command must not claim it is merely in progress.
+    const slow = await f.store.reconcile(f.signal, { budgetMs: 5 });
+    expect(slow.freshness).toMatchObject({
+      status: 'stale',
+      reason: 'builder_unavailable',
+      failingSince: 1_000_000,
+    });
+    expect(knowledgeFreshnessNotice(slow.freshness, f.clock.value)).toMatch(
+      /Fresh publication has failed for 2 h \(reason: builder_unavailable\)/,
+    );
+    expect(f.warnings).toContain('Knowledge refresh not completing; serving last verified bundle');
   });
 
   it('reports a pending refresh when no verified bundle exists, without failing the refresh', async () => {
@@ -411,9 +472,10 @@ describe('bounded freshness wait', () => {
     const error = await f.store.reconcile(f.signal, { budgetMs: 5 }).catch((cause) => cause);
     expect(error).toBeInstanceOf(KnowledgeRefreshPendingError);
     expect(knowledgeFailureReason(error)).toBe('refresh_in_progress');
+    // The refresh continues detached and verifies the bundle for later commands.
     f.settle[0](b);
-    expect((await f.store.reconcile(f.signal)).sourceCommit).toBe(b.sourceCommit);
-    expect(f.settle).toHaveLength(1);
+    await vi.waitFor(() => expect(f.recorded()).toBe(b.sourceCommit));
+    expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
   });
 
   it('never cancels the shared refresh when one waiting command is stopped', async () => {
@@ -424,8 +486,11 @@ describe('bounded freshness wait', () => {
     const waiting = f.store.reconcile(f.signal);
     controller.abort();
     await expect(stopped).rejects.toThrow();
+    // The stopped command's refresh still completes and is recorded.
     f.settle[0](b);
+    await vi.waitFor(() => expect(f.recorded()).toBe(b.sourceCommit));
+    await vi.waitFor(() => expect(f.settle).toHaveLength(2));
+    f.settle[1](b);
     expect((await waiting).sourceCommit).toBe(b.sourceCommit);
-    expect(f.recorded()).toBe(b.sourceCommit);
   });
 });
