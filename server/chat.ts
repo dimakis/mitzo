@@ -6328,6 +6328,7 @@ export async function interruptChat(
     if (session.sessionId && eventStore.getSessionRuntimeBinding(session.sessionId)) {
       // Cancellation remains available while later-turn admission is unenrolled.
       // Interrupting cannot authorize the accompanying replacement prompt/settings.
+      markUserInterrupt(session);
       await session.queryInstance.interrupt();
       if (
         prompt.trim() ||
@@ -6350,6 +6351,7 @@ export async function interruptChat(
     const codex = getCodexRuntime(session);
     const responses = getResponsesRuntime(session);
     if (responses && session.accountBinding?.provider !== 'google-vertex') {
+      markUserInterrupt(session);
       await session.queryInstance.interrupt();
       return false;
     }
@@ -6419,6 +6421,7 @@ export async function interruptChat(
         return false;
       }
       if (model) codex.validateModel(model, reasoningEffort);
+      markUserInterrupt(session);
       await codex.interrupt();
       return sendToChat(
         clientId,
@@ -6453,6 +6456,7 @@ export async function interruptChat(
         )
       )
         return true;
+      markUserInterrupt(session);
       await session.queryInstance.interrupt();
       return sendToChat(
         clientId,
@@ -6594,6 +6598,7 @@ export async function interruptChat(
       });
       return false;
     }
+    markUserInterrupt(session);
     await runtime.interrupt();
     // Only push to inputQueue on first delivery — a retried interrupt should
     // still call interrupt() (to halt the agent) but not double-queue the prompt.
@@ -6602,6 +6607,18 @@ export async function interruptChat(
     }
     return true;
   });
+}
+
+/**
+ * The user stopped or steered the running turn. Runtimes end that turn with an
+ * error result; the query loop consumes this marker at that result so the stop
+ * is not shown as a model failure. An idle chat has no turn to mark.
+ */
+function markUserInterrupt(session: ManagedSession): void {
+  const phase = session.sessionId
+    ? eventStore.getSession(session.sessionId)?.executionPhase
+    : undefined;
+  if (phase !== 'TERMINAL') session.userInterruptRequested = true;
 }
 
 // --- Session management ---
@@ -6957,6 +6974,7 @@ export function stopOrdinaryChat(clientId: string): void {
       }, ordinarySdkStopEscalation.timeoutMs);
       timer.unref?.();
       outcome('requested');
+      markUserInterrupt(session);
       void turns.stop(requestId).then(
         () => outcome('accepted'),
         (cause: unknown) => {

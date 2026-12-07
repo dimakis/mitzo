@@ -2588,6 +2588,59 @@ describe('runQueryLoop', () => {
       );
     });
 
+    it('does not report a turn the user stopped or steered without aborting the loop', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-steered';
+      // Stop and steer interrupt the runtime; the CLI then ends the running turn
+      // with an error result while the query loop keeps running.
+      const steered = async function* () {
+        yield { type: 'system', session_id: 'sess-steered' };
+        session.userInterruptRequested = true;
+        yield {
+          type: 'result',
+          subtype: 'error_during_execution',
+          session_id: 'sess-steered',
+          is_error: true,
+        };
+        // The marker is consumed: a later turn's real failure is still shown.
+        yield { type: 'result', session_id: 'sess-steered', is_error: true };
+      };
+
+      await runQueryLoop(steered(), clientId, registry, abortController, store);
+
+      expect(
+        store
+          .getSessionEvents('sess-steered')
+          .filter((event) => event.type === 'error')
+          .map((event) => event.payload.code),
+      ).toEqual(['provider_turn_failed']);
+      expect(session.userInterruptRequested).toBe(false);
+    });
+
+    it('does not report a sub-agent error result as the turn failing', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-child-error';
+
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'result',
+            session_id: 'sess-child-error',
+            parent_tool_use_id: 'agent-tool',
+            is_error: true,
+          },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        store,
+      );
+
+      expect(
+        store.getSessionEvents('sess-child-error').some((event) => event.type === 'error'),
+      ).toBe(false);
+    });
+
     it('names a missing agent conversation, ends the session first and records its reset', async () => {
       const session = registry.get(clientId)!;
       session.sessionId = 'sess-missing-conversation';

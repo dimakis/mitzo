@@ -30,6 +30,9 @@ describe.skipIf(!parityAvailable)('stop', () => {
     // The cut answer never completes.
     const texts = device.state().messages.messages.flatMap((m) => m.blocks.map((b) => b.content));
     expect(texts.some((text) => text.includes(`Parity answer ${t}.`))).toBe(false);
+    // A Stop is the user's choice, not a failure: no error is sent or shown.
+    expect(device.frames(sessionId).filter((m) => m.type === 'error')).toEqual([]);
+    expect(texts.some((text) => text.startsWith('**Error:**'))).toBe(false);
     await parity.survivors('after stop while answering');
 
     const next = tag();
@@ -49,11 +52,17 @@ describe.skipIf(!parityAvailable)('stop', () => {
     const device = await parity.client();
     const t = tag();
     const witness = `${parity.server.dirs.workspace}/stop-${t}`;
-    await device.open(slowBashTurn(t, witness, 20), 'auto');
+    const sessionId = await device.open(slowBashTurn(t, witness, 20), 'auto');
     const toolUseId = await toolUseIdFor(parity.model, t);
     await toolAllowed(device, toolUseId);
     device.state().stopGeneration();
     await device.idle(15_000);
+    // No model-failure error for a Stop (a tool outcome notice is separate).
+    expect(
+      device
+        .frames(sessionId)
+        .filter((m) => m.type === 'error' && m.code === 'provider_turn_failed'),
+    ).toEqual([]);
     await parity.survivors('after stop during a tool');
     // Long enough for the command to have finished had it kept running.
     await pause(20_000);

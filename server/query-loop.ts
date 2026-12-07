@@ -123,11 +123,15 @@ function send(transport: SessionTransport, data: Record<string, unknown>) {
   }
 }
 
-/** Shape of the SDK result event — fields we extract for usage tracking. */
-/** Shown when a turn ends in an error result the provider did not classify. */
+/**
+ * Shown when a turn ends in an error result the provider did not classify. The
+ * turn may already have replied or run tools, so it claims neither and asks
+ * for a check before a resend that could repeat their effects.
+ */
 export const UNCLASSIFIED_TURN_FAILURE =
-  'The model request failed and the turn ended without a reply. Your message was kept. Send it again to retry.';
+  'The turn ended with a model error before it finished. Your message was kept. Check any reply or tool results above before sending it again.';
 
+/** Shape of the SDK result event — fields we extract for usage tracking. */
 interface SdkResultEvent {
   modelUsage?: Record<string, { contextWindow?: unknown; maxOutputTokens?: unknown }>;
   is_error?: boolean;
@@ -1166,6 +1170,11 @@ async function _runQueryLoopInner(
             }
           }
           const isError = result.is_error === true;
+          // A user Stop or steer ends the running turn with an error result.
+          // Consume the marker here so it never applies to a later turn.
+          const userInterrupted =
+            !msg.parent_tool_use_id && currentSession.userInterruptRequested === true;
+          if (!msg.parent_tool_use_id) currentSession.userInterruptRequested = false;
           if (
             !isError &&
             !result.provider_failure &&
@@ -1262,6 +1271,9 @@ async function _runQueryLoopInner(
             isError &&
             !toolFailureNotice &&
             !missingConversation &&
+            !msg.parent_tool_use_id &&
+            !userInterrupted &&
+            msg.account_use_cancelled !== true &&
             !abortController.signal.aborted
           ) {
             // An error result the provider did not classify still ends the
