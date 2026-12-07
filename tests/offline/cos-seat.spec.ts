@@ -1113,8 +1113,19 @@ test('phone seat strip hides while the keyboard is open; Seat info explains a bl
   await page.goto('/chat/seat-term-3');
   await expect(page.getByRole('group', { name: 'Mitzo seat' })).toBeVisible();
 
-  // Keyboard open: the strip gives its line back to the conversation.
-  const input = page.getByRole('textbox', { name: 'Message Mitzo', exact: true });
+  // Keyboard open: the strip gives its line back to the conversation. With no
+  // chat runtime in this fixture the composer is disabled and can't take
+  // focus, so a stand-in text field holds it. The chat's keyboard signal
+  // (lib/keyboard.ts) reads exactly this: a focused editable field and a
+  // visual viewport shorter than the layout.
+  await page.evaluate(() => {
+    const field = document.createElement('textarea');
+    field.setAttribute('aria-label', 'Keyboard stand-in');
+    field.style.position = 'fixed';
+    field.style.bottom = '0';
+    document.body.append(field);
+  });
+  const input = page.getByRole('textbox', { name: 'Keyboard stand-in' });
   await input.focus();
   await expect(input).toBeFocused();
   await page.evaluate(() => {
