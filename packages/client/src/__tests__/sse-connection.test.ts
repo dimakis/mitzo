@@ -891,7 +891,7 @@ describe('SseConnection', () => {
   });
 
   it('counts the sessions reconnect advertises, not retained cursors, in a reset report', () => {
-    const interests = new Set(['watched-with-cursor', 'watched-without-cursor']);
+    const interests = new Set(['watched-with-cursor', 'watched-without-cursor', 'also-without']);
     const onTransportReset = vi.fn();
     const conn = new SseConnection(
       createConfig({
@@ -913,7 +913,8 @@ describe('SseConnection', () => {
       conn.checkAndReconnect(true, 'external');
       expect(onTransportReset).toHaveBeenCalledExactlyOnceWith({
         reason: 'external',
-        watchedSessions: 2,
+        // Three advertised interests; the two retained cursors would say 2.
+        watchedSessions: 3,
       });
     } finally {
       conn.disconnect();
