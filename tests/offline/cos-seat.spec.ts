@@ -1098,23 +1098,19 @@ test('phone seat strip stays one line with a blocked check-in at 390 and 320 px'
     expect(row.height).toBeLessThan(a.height * 1.5);
     // Seat info takes the remaining width, so Ledgers ends the line.
     expect(Math.abs(b.x + b.width - (row.x + row.width))).toBeLessThan(1);
-    // The strip reserves its height and is opaque: chat content never shows
-    // through it, and whatever follows it starts below it.
+    // The strip keeps its own height in the chat column: whatever follows it
+    // starts below it.
     const strip = await page.locator('.seat-chat-row-wrap').evaluate((element) => {
-      const style = getComputedStyle(element);
       let sibling = element.nextElementSibling;
       while (sibling && sibling.getBoundingClientRect().height === 0)
         sibling = sibling.nextElementSibling;
       const next = sibling?.getBoundingClientRect();
       return {
-        shrink: style.flexShrink,
-        background: style.backgroundColor,
+        shrink: getComputedStyle(element).flexShrink,
         overlap: next ? element.getBoundingClientRect().bottom - next.top : 0,
       };
     });
     expect(strip.shrink).toBe('0');
-    expect(strip.background).not.toMatch(/^(transparent|rgba\(0, 0, 0, 0\))$/);
-    expect(strip.background).not.toMatch(/rgba\([^)]*, 0(\.\d+)?\)$/);
     expect(strip.overlap).toBeLessThanOrEqual(1);
     await noHorizontalOverflow(page);
     await page.screenshot({ path: testInfo.outputPath(`seat-strip-phone-${width}.png`) });

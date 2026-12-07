@@ -531,17 +531,14 @@
   background: var(--color-text);
 }
 
-/* Seat row under the chat header, like the Telos context row: it reserves its
-   own height in the chat column (never shrinks under the transcript) and is
-   opaque, so messages never show through or slide under the chips. */
+/* Seat row under the chat header. Like the Telos context row, it keeps its own
+   height in the chat's flex column instead of being squeezed when the
+   transcript is long. */
 .seat-chat-row-wrap {
-  position: relative;
-  z-index: 1;
   display: grid;
   flex-shrink: 0;
   gap: var(--space-2);
   padding: 0 var(--space-3) var(--space-2);
-  background: var(--workspace-bg);
 }
 .seat-chat-row {
   display: flex;
