@@ -2617,6 +2617,19 @@ describe('runQueryLoop', () => {
       expect(session.userInterruptRequested).toBe(false);
     });
 
+    it('clears a user interrupt mark when the loop ends without a result', async () => {
+      const session = registry.get(clientId)!;
+      session.sessionId = 'sess-interrupt-no-result';
+      const interrupted = async function* () {
+        yield { type: 'system', session_id: 'sess-interrupt-no-result' };
+        session.userInterruptRequested = true;
+      };
+
+      await runQueryLoop(interrupted(), clientId, registry, abortController, store);
+
+      expect(session.userInterruptRequested).toBe(false);
+    });
+
     it('does not report a sub-agent error result as the turn failing', async () => {
       const session = registry.get(clientId)!;
       session.sessionId = 'sess-child-error';

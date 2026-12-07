@@ -6328,8 +6328,7 @@ export async function interruptChat(
     if (session.sessionId && eventStore.getSessionRuntimeBinding(session.sessionId)) {
       // Cancellation remains available while later-turn admission is unenrolled.
       // Interrupting cannot authorize the accompanying replacement prompt/settings.
-      markUserInterrupt(session);
-      await session.queryInstance.interrupt();
+      await interruptByUser(session, session.queryInstance);
       if (
         prompt.trim() ||
         images?.length ||
@@ -6351,8 +6350,7 @@ export async function interruptChat(
     const codex = getCodexRuntime(session);
     const responses = getResponsesRuntime(session);
     if (responses && session.accountBinding?.provider !== 'google-vertex') {
-      markUserInterrupt(session);
-      await session.queryInstance.interrupt();
+      await interruptByUser(session, session.queryInstance);
       return false;
     }
     if (
@@ -6421,8 +6419,7 @@ export async function interruptChat(
         return false;
       }
       if (model) codex.validateModel(model, reasoningEffort);
-      markUserInterrupt(session);
-      await codex.interrupt();
+      await interruptByUser(session, codex);
       return sendToChat(
         clientId,
         prompt,
@@ -6456,8 +6453,7 @@ export async function interruptChat(
         )
       )
         return true;
-      markUserInterrupt(session);
-      await session.queryInstance.interrupt();
+      await interruptByUser(session, session.queryInstance);
       return sendToChat(
         clientId,
         prompt,
@@ -6598,8 +6594,7 @@ export async function interruptChat(
       });
       return false;
     }
-    markUserInterrupt(session);
-    await runtime.interrupt();
+    await interruptByUser(session, runtime);
     // Only push to inputQueue on first delivery — a retried interrupt should
     // still call interrupt() (to halt the agent) but not double-queue the prompt.
     if (!isDup) {
@@ -6619,6 +6614,23 @@ function markUserInterrupt(session: ManagedSession): void {
     ? eventStore.getSession(session.sessionId)?.executionPhase
     : undefined;
   if (phase !== 'TERMINAL') session.userInterruptRequested = true;
+}
+
+/**
+ * Interrupt the running turn for the user. A rejected interrupt may leave the
+ * turn running to a genuine failure, so the marker must not outlive it.
+ */
+export async function interruptByUser(
+  session: ManagedSession,
+  runtime: { interrupt: () => Promise<void> },
+): Promise<void> {
+  markUserInterrupt(session);
+  try {
+    await runtime.interrupt();
+  } catch (error) {
+    session.userInterruptRequested = false;
+    throw error;
+  }
 }
 
 // --- Session management ---
@@ -6978,6 +6990,9 @@ export function stopOrdinaryChat(clientId: string): void {
       void turns.stop(requestId).then(
         () => outcome('accepted'),
         (cause: unknown) => {
+          // The interrupt was not confirmed, so the turn may still end in a
+          // genuine failure that must be shown.
+          session.userInterruptRequested = false;
           // Stop already moved this execution to STOPPING before awaiting the
           // native interrupt, so a rejected or uncertain report must not drop
           // the escalation bound: keep it while that exact execution is still

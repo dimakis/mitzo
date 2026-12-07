@@ -2568,6 +2568,9 @@ async function _runQueryLoopInner(
           closeUnconfirmedCompaction(finalSession.sessionId ?? resolvedSessionId),
         );
         finalSession.currentSnapshot = null;
+        // An interrupted turn that produced no result must not hide a later
+        // runtime's failure.
+        finalSession.userInterruptRequested = false;
         messageState.clear();
         if (!doneSent) {
           // Use sendOrBuffer to persist to EventStore (not just send) so that
