@@ -1,30 +1,127 @@
+# Mitzo iOS lanes. Run through scripts/deploy-testflight.sh, which loads the
+# operator's App Store Connect API key configuration, pins the commit and
+# writes the receipt. No Apple ID, password or interactive prompt is used.
+require "json"
+require "shellwords"
+require "time"
+
 default_platform(:ios)
 
+APP_IDENTIFIER = "com.mitzo.app"
+# Build the project directly. The embedded project.xcworkspace is only Xcode's
+# per-project workspace; fastlane listed no schemes from it (2 Dec 2026).
+PROJECT = "App/App.xcodeproj"
+SCHEME = "App"
+
+def required_env(name)
+  value = ENV[name].to_s.strip
+  UI.user_error!("#{name} is not set; run scripts/deploy-testflight.sh") if value.empty?
+  value
+end
+
+# App Store Connect API key from operator config. Only the key ID, issuer ID
+# and key path are read here; the key itself never enters logs or the repo.
+def asc_api_key
+  app_store_connect_api_key(
+    key_id: required_env("ASC_KEY_ID"),
+    issuer_id: required_env("ASC_ISSUER_ID"),
+    key_filepath: required_env("ASC_KEY_PATH"),
+    in_house: false
+  )
+end
+
+# xcodebuild uses the same key to manage automatic signing without an Xcode
+# account login.
+def xcode_auth_args
+  [
+    "-allowProvisioningUpdates",
+    "-authenticationKeyPath", required_env("ASC_KEY_PATH"),
+    "-authenticationKeyID", required_env("ASC_KEY_ID"),
+    "-authenticationKeyIssuerID", required_env("ASC_ISSUER_ID")
+  ].map { |arg| Shellwords.escape(arg) }.join(" ")
+end
+
+def next_build_number(api_key)
+  override = ENV["MITZO_IOS_BUILD_NUMBER"].to_s.strip
+  unless override.empty?
+    UI.user_error!("MITZO_IOS_BUILD_NUMBER must be a positive integer") unless override.match?(/\A[1-9][0-9]*\z/)
+    return override.to_i
+  end
+  latest = latest_testflight_build_number(
+    api_key: api_key,
+    app_identifier: APP_IDENTIFIER,
+    initial_build_number: 0
+  ).to_i
+  project_build = ENV["MITZO_IOS_PROJECT_BUILD"].to_s.to_i
+  [latest + 1, project_build].max
+end
+
+def write_receipt(fields)
+  path = ENV["MITZO_TESTFLIGHT_RECEIPT"].to_s
+  return if path.empty?
+  File.write(path, JSON.pretty_generate(fields) + "\n")
+end
+
 platform :ios do
-  desc "Build and upload to TestFlight"
-  lane :beta do
-    build_app(
-      workspace: "App/App.xcodeproj/project.xcworkspace",
-      scheme: "App",
-      export_method: "app-store",
-      clean: true,
-      output_directory: "./build",
-      output_name: "Mitzo.ipa"
+  desc "Verify the App Store Connect API key and report the latest TestFlight build (no build, no upload)"
+  lane :api_key_check do
+    api_key = asc_api_key
+    latest = latest_testflight_build_number(
+      api_key: api_key,
+      app_identifier: APP_IDENTIFIER,
+      initial_build_number: 0
     )
-    upload_to_testflight(
-      skip_waiting_for_build_processing: true
-    )
+    UI.message("App Store Connect API key accepted; latest TestFlight build: #{latest}")
   end
 
-  desc "Build only (no upload)"
-  lane :build do
-    build_app(
-      workspace: "App/App.xcodeproj/project.xcworkspace",
-      scheme: "App",
+  desc "Archive with the build SHA, bump the build number and upload to TestFlight"
+  lane :beta do
+    api_key = asc_api_key
+    version = required_env("MITZO_IOS_MARKETING_VERSION")
+    sha = required_env("MITZO_BUILD_SHA")
+    UI.user_error!("MITZO_BUILD_SHA must be a full commit SHA") unless sha.match?(/\A[0-9a-f]{40}\z/)
+    build_number = next_build_number(api_key)
+    UI.message("Building #{APP_IDENTIFIER} #{version} (#{build_number}) from #{sha}")
+
+    settings = {
+      "MARKETING_VERSION" => version,
+      "CURRENT_PROJECT_VERSION" => build_number.to_s,
+      "MITZO_BUILD_SHA" => sha
+    }.map { |key, value| "#{key}=#{Shellwords.escape(value)}" }.join(" ")
+
+    ipa = build_app(
+      project: PROJECT,
+      scheme: SCHEME,
+      configuration: "Release",
       export_method: "app-store",
       clean: true,
       output_directory: "./build",
-      output_name: "Mitzo.ipa"
+      output_name: "Mitzo.ipa",
+      archive_path: "./build/Mitzo.xcarchive",
+      derived_data_path: "./build/DerivedData",
+      skip_profile_detection: true,
+      xcargs: "#{xcode_auth_args} #{settings}",
+      export_xcargs: xcode_auth_args,
+      export_options: { signingStyle: "automatic", manageAppVersionAndBuildNumber: false }
+    )
+
+    upload_to_testflight(
+      api_key: api_key,
+      app_identifier: APP_IDENTIFIER,
+      ipa: ipa,
+      skip_waiting_for_build_processing: true,
+      skip_submission: true
+    )
+
+    write_receipt(
+      kind: "ios-testflight",
+      outcome: "uploaded",
+      appIdentifier: APP_IDENTIFIER,
+      version: version,
+      buildNumber: build_number.to_s,
+      buildSha: sha,
+      ipa: File.basename(ipa.to_s),
+      uploadedAt: Time.now.utc.iso8601
     )
   end
 end

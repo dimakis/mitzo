@@ -9,6 +9,11 @@ import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { telosBacklogInstructions } from './telos-backlog-tools.js';
 import { createSdkToolLibrary } from './tool-library-sdk.js';
 import { bindToolLibraryStatus } from './tool-library-status.js';
+import {
+  isMissingAgentConversation,
+  missingAgentConversationNotice,
+  recordMissingAgentConversation,
+} from './agent-conversation-missing.js';
 import { CONNECTION_ACCESS_INSTRUCTIONS } from './session-connection-tools.js';
 import {
   reconcilableLocalCodexCommand,
@@ -2831,14 +2836,29 @@ async function _startChatInner(
       ReturnType<typeof createOrdinaryLocalVertexSdkQuery>['isCommandInputEcho'] | undefined;
     let sdkPeerMessages: SdkAgentMessageRuntime | undefined;
     let resolvedResume: string | undefined;
+    // Claude Code reported this chat's saved conversation missing, and the user
+    // was told the next message starts fresh. Resuming would only fail again:
+    // start a new agent conversation under the same SDK session ID instead.
+    let freshAgentSessionId: string | undefined;
     if (options.resume && !codexProfile && !apiKey && !gemini) {
       if (!BASE_REPO) {
         log.warn('REPO_PATH unset — resume will use raw worktree ID, SDK may reject it');
       }
-      resolvedResume =
+      const resumeTarget =
         options.ordinarySdkAuthority?.sdkSessionId() ??
         (BASE_REPO ? getSessionSdkId(BASE_REPO, options.resume) : undefined) ??
         options.resume;
+      if (
+        !options.ordinarySdkAuthority &&
+        eventStore.hasPendingAgentConversationReset(options.resume)
+      ) {
+        freshAgentSessionId = resumeTarget;
+        log.info('Starting a fresh agent conversation for a missing one', {
+          code: 'agent_conversation_restarted',
+          stage: 'sdk_startup',
+          sessionId: options.resume,
+        });
+      } else resolvedResume = resumeTarget;
     }
 
     // Bound sessions have durable routing before the SDK can create history or side effects.
@@ -3575,6 +3595,7 @@ async function _startChatInner(
         ...(options.model ? { model: parseModelSpec(options.model, exactSdkModelId).model } : {}),
         ...(resolvedResume ? { resume: resolvedResume } : {}),
         ...(newSdkSessionId ? { sessionId: newSdkSessionId } : {}),
+        ...(freshAgentSessionId ? { sessionId: freshAgentSessionId } : {}),
         mcpServers: options.ordinarySdkAuthority
           ? {
               'mitzo-connections': connectionServer,
@@ -3809,7 +3830,7 @@ async function _startChatInner(
           input: inputQueue,
           controller: abortController,
           lifetime: sdkHookLifetime,
-          sdkSessionId: resolvedResume ?? newSdkSessionId!,
+          sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!,
           cwd,
           onUnsent: (message, error) =>
             reportRetainedRuntimeFailure({
@@ -4056,6 +4077,25 @@ async function _startChatInner(
           }
         },
         onSuccessfulAccountUse: (binding) => getAccountUseStore().record(binding),
+        // The fresh agent conversation exists once the CLI answers; later
+        // messages resume it. A failed first event keeps the reset pending.
+        ...(freshAgentSessionId
+          ? {
+              onFirstSdkEvent: (failed: boolean) => {
+                if (failed) return;
+                try {
+                  eventStore.completeAgentConversationReset(options.resume!);
+                } catch (cause) {
+                  log.warn('Fresh agent conversation reset could not be completed', {
+                    code: 'agent_conversation_reset_incomplete',
+                    stage: 'sdk_first_event',
+                    sessionId: options.resume,
+                    ...runtimeFailureDiagnostics(cause),
+                  });
+                }
+              },
+            }
+          : {}),
       },
     );
   } catch (err: unknown) {
@@ -4136,12 +4176,26 @@ async function _startChatInner(
           ...findSessionRuntimeError(err)?.telemetry(),
           ...runtimeFailureDiagnostics(err),
         });
-      } else if (message.includes('No conversation found') && options.resume) {
-        log.warn('SDK rejected resume, session expired', { sessionId: options.resume, cwd });
-        send(transport, {
-          type: 'error',
-          error: 'Session expired. Send your message again to start fresh.',
-        });
+      } else if (isMissingAgentConversation(err) && options.resume) {
+        // The same named, durable notice as a resume failure reported in a
+        // result; the next message starts a fresh agent conversation.
+        const missingSessionId = session.sessionId ?? options.resume;
+        const notice = missingAgentConversationNotice(missingSessionId);
+        let noticeSeq: number | undefined;
+        try {
+          noticeSeq = eventStore.append(missingSessionId, 'error', notice);
+        } catch (cause) {
+          log.warn('Missing agent conversation notice could not be saved', {
+            code: 'agent_conversation_notice_unsaved',
+            stage: 'sdk_startup',
+            sessionId: missingSessionId,
+            ...runtimeFailureDiagnostics(cause),
+          });
+        }
+        const delivered = noticeSeq === undefined ? notice : { ...notice, seq: noticeSeq };
+        send(transport, delivered);
+        broadcastToObservers(session.observers, delivered);
+        recordMissingAgentConversation(eventStore, missingSessionId, noticeSeq, 'sdk_startup');
       } else {
         log.error('startChat failed after register, cleaning up', {
           clientId,
@@ -5887,7 +5941,9 @@ export async function sendToChat(
       throw Error('Adviser history is read-only; ask again with a reviewed snapshot');
     if (session?.sessionId && eventStore.getSession(session.sessionId)?.symposiumConfig)
       throw new Error('Use Symposium directed prompts for this session');
-    if (!session?.inputQueue) return false;
+    // A closed queue drops pushes silently; refuse visibly so the caller can
+    // route the message to a fresh start instead of losing it.
+    if (!session?.inputQueue || session.inputQueue.isClosed) return false;
     const codex = getCodexRuntime(session);
     const responses = getResponsesRuntime(session);
     if (responses && session.accountBinding?.provider !== 'google-vertex')
