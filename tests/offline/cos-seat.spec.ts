@@ -435,6 +435,15 @@ async function serve(page: Page, scenario: Scenario) {
         return scenario.needs === 'fail'
           ? route.fulfill({ status: 503, json: { code: 'seat_store_unavailable' } })
           : route.fulfill({ json: seatView(pending()) });
+      if (path === '/api/seats/mitzo' && route.request().method() === 'PATCH') {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        posts.push({ path, body });
+        const changes = { ...body };
+        delete changes.expectedRevision;
+        return route.fulfill({
+          json: { ...seatDetail.seat, ...changes, revision: (seatDetail.seat.revision ?? 0) + 1 },
+        });
+      }
       if (path === '/api/seats/mitzo') return route.fulfill({ json: seatDetail });
       const ledger = path.match(/^\/api\/seats\/mitzo\/ledgers\/(\w+)$/)?.[1];
       const ledgers = { ...storedLedgers, ...scenario.ledgers };
@@ -615,6 +624,7 @@ test('Today lays out eight seats; Manage seats reorders, archives and adds one',
     method: 'POST',
     path: '/api/seats',
     body: {
+      repositories: [],
       title: 'Garden',
       scope: '',
       seatClass: 'personal',
@@ -978,6 +988,58 @@ test('the seat chat shows its row, Ledgers (page on phone, panel on desktop) and
   await page.keyboard.press('Escape');
   await expect(info).toHaveCount(0);
   await expect(term).toBeFocused();
+});
+
+test('Seat info opens the charter editor, which fits a phone and saves only the changed charter', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  await serve(page, { seat: { status: 200, body: { seats: allSeats } }, needs: 'ok' });
+  if (isMobile) await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto('/chat/seat-term-3');
+  await page
+    .getByRole('group', { name: 'Mitzo seat' })
+    .getByRole('button', { name: /^Mitzo seat info: term 3/ })
+    .click();
+  const info = page.getByRole('dialog', { name: 'Mitzo seat' });
+  const charter = info.getByRole('region', { name: 'Charter' });
+  await expect(charter.getByText('Built-in default for this seat')).toBeVisible();
+  await charter.getByRole('button', { name: 'Edit charter' }).click();
+
+  const editor = page.getByRole('dialog', { name: 'Mitzo charter' });
+  const field = editor.getByRole('textbox', { name: /Term charter/ });
+  await expect(field).toHaveValue(/^You are the Mitzo seat/);
+  const width = page.viewportSize()!.width;
+  const box = (await field.boundingBox())!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(width + 0.5);
+  for (const control of await editor.getByRole('button').all())
+    if (await control.isVisible())
+      expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-charter-editor.png') });
+
+  await expect(editor.getByRole('button', { name: 'Save charters' })).toBeDisabled();
+  await field.fill('Run the merge train; Dimitri deploys.');
+  await editor.getByRole('button', { name: 'Worker charter' }).click();
+  await expect(editor.getByRole('textbox', { name: /Worker charter/ })).toHaveValue(
+    /^You are a registered worker/,
+  );
+  await editor.getByRole('button', { name: 'Save charters' }).click();
+  await expect(editor.getByRole('status')).toContainText('Saved.');
+  expect(posts.filter((post) => post.path === '/api/seats/mitzo')).toEqual([
+    {
+      path: '/api/seats/mitzo',
+      body: {
+        charter: 'Run the merge train; Dimitri deploys.',
+        expectedRevision: seatDetail.seat.revision ?? 0,
+      },
+    },
+  ]);
+  await noHorizontalOverflow(page);
+  await page.screenshot({ path: testInfo.outputPath('cos-seat-charter-saved.png') });
+  await editor.getByRole('button', { name: 'Back' }).click();
+  await expect(page.getByRole('dialog', { name: 'Mitzo seat' })).toBeVisible();
 });
 
 test('PR Watch fills the Merge queue and the runtime fills Workers', async ({

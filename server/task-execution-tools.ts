@@ -27,6 +27,7 @@ import {
   publicGrant,
   repositoriesWithoutLocalRoot,
 } from './task-execution-scope.js';
+import { decideWithModeAdmission } from './mode-admission.js';
 import { executeTaskOperation } from './task-execution-operation.js';
 import { taskExecutionFailure, TaskExecutionRefusal } from './task-execution-failure.js';
 import { retainCallbackOutcome } from './turn-callbacks.js';
@@ -235,18 +236,38 @@ export function sessionTaskExecutionTools(options: {
               permissions:
                 'Run arbitrary project commands and local commits with writes confined to these host task roots. The repositories list grants GitHub reads only: it does not create a checkout or add a local folder. Prepare another repository before authorizing its task roots. Ordinary host reads remain available except protected storage. Shell networking uses the displayed network scope. Credentials, merges and production are excluded.',
             };
-            const decision = await buildPermissionHandler(source.clientId, registry)(
-              prefix + 'TaskExecution',
-              display,
-              {
-                signal,
-                toolUseID: call.callId,
-                forcePrompt: true,
-                allowSessionGrant: false,
-                rememberSessionGrant: false,
-                approvalScope: 'request',
-                title: 'Authorize this task and its selected workers?',
-              },
+            // A Local Mac chat in Auto already runs commands on this host in its
+            // own workspace, so a grant for this chat alone, without internet,
+            // adds no authority: admit it without a card and record a `policy`
+            // audit row. Named repositories (read-only GitHub GETs) qualify only
+            // when each is attached to this chat; the match is by attached
+            // checkout name, not a verified remote URL. Other workers, internet,
+            // unattached repositories and sandboxed (OpenShell) or unowned
+            // runtimes keep the card in every mode.
+            const { decision } = await decideWithModeAdmission(
+              () =>
+                effectivePermissionMode(session) === 'auto' &&
+                session.ordinaryRuntimeOwner?.location === 'local' &&
+                members.length === 1 &&
+                members[0].sessionId === sessionId &&
+                scope.network !== 'internet' &&
+                repositoriesWithoutLocalRoot(scope.repositories, session).length === 0,
+              'task-execution-mode:auto:self-offline',
+              (hostPolicy) =>
+                buildPermissionHandler(source.clientId, registry)(
+                  prefix + 'TaskExecution',
+                  display,
+                  {
+                    signal,
+                    toolUseID: call.callId,
+                    forcePrompt: true,
+                    allowSessionGrant: false,
+                    rememberSessionGrant: false,
+                    approvalScope: 'request',
+                    title: 'Authorize this task and its selected workers?',
+                    ...(hostPolicy ? { hostPolicy } : {}),
+                  },
+                ),
             );
             assertScope();
             throwIfApprovalExpired(decision);

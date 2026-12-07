@@ -5,7 +5,8 @@ import { MemoryRouter } from 'react-router-dom';
 import type { SeatDetail } from '@mitzo/protocol';
 import { SeatLedgers } from '../SeatLedgers';
 import { SeatChatRow } from '../SeatChatRow';
-import { SeatBindDialog, SeatInfoDialog } from '../SeatDialogs';
+import { SeatBindDialog, SeatDialogHost, SeatInfoDialog } from '../SeatDialogs';
+import { closeSeatDialog } from '../../lib/seat-dialogs';
 import {
   personalSeatFixture,
   seatSummaryFixture,
@@ -664,6 +665,28 @@ describe('Seat info', () => {
     ).toBeTruthy();
   });
 
+  it('shows where each charter comes from and opens the charter editor', async () => {
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+        <SeatDialogHost />
+      </MemoryRouter>,
+    );
+    await settle();
+    // No repositories recorded on this fixture: Seat info says where to add them.
+    expect(
+      screen.getByText(/None recorded\. Edit seat to add the repositories it owns\./),
+    ).toBeTruthy();
+    const section = screen.getByRole('region', { name: 'Charter' });
+    expect(within(section).getByText('Built-in default for this seat')).toBeTruthy();
+    expect(within(section).getByText('Default')).toBeTruthy();
+    expect(section.textContent).toContain('You are the Mitzo seat');
+    fireEvent.click(within(section).getByRole('button', { name: 'Edit charter' }));
+    await settle();
+    expect(screen.getByRole('heading', { name: 'Mitzo charter' })).toBeTruthy();
+    closeSeatDialog();
+  });
+
   it('shows term history with receipts, predecessors, workers, check-ins and guardrails', async () => {
     render(
       <MemoryRouter>
@@ -743,6 +766,10 @@ describe('Chat ⋯ menu: Seat', () => {
       within(dialog).getByRole('button', { name: 'Make this chat the Work CoS term' }),
     );
     expect(within(dialog).getByText(/This chat becomes Term 1/)).toBeTruthy();
+    // Work CoS has never written a ledger: the new term is told to seed them first.
+    expect(
+      within(dialog).getByText(/The ledgers are empty, so before its first check-in it is asked/),
+    ).toBeTruthy();
     await act(async () => {
       fireEvent.click(
         within(dialog).getByRole('button', { name: 'Make this chat the Work CoS term' }),
