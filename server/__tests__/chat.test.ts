@@ -27,6 +27,12 @@ vi.mock('../repo-config.js', async (importOriginal) => {
 });
 
 describe('chat module exports', () => {
+  // The first import transforms the whole chat module graph; keep that one-off
+  // cost out of the first test's duration budget.
+  beforeAll(async () => {
+    await import('../chat.js');
+  }, 30_000);
+
   it('exports expected functions', async () => {
     const chat = await import('../chat.js');
     expect(typeof chat.startChat).toBe('function');
@@ -43,6 +49,25 @@ describe('chat module exports', () => {
   it('isActive returns false for unknown client', async () => {
     const { isActive } = await import('../chat.js');
     expect(isActive('nonexistent-client')).toBe(false);
+  });
+
+  it('marks a user interrupt, and clears the mark when the interrupt fails', async () => {
+    const { interruptByUser } = await import('../chat.js');
+    const session = {} as ManagedSession;
+    await interruptByUser(session, { interrupt: async () => {} });
+    expect(session.userInterruptRequested).toBe(true);
+
+    const failure = new Error('interrupt failed');
+    session.userInterruptRequested = undefined;
+    await expect(
+      interruptByUser(session, {
+        interrupt: async () => {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    // The turn may still end in a genuine failure, which must be shown.
+    expect(session.userInterruptRequested).toBe(false);
   });
 
   it('stopChat is safe to call for unknown client', async () => {
@@ -424,8 +449,9 @@ describe('resume resolves SDK session ID', () => {
     const queryIdx = chatSource.indexOf('createSdkTurnQuery({');
     expect(resolveIdx).toBeGreaterThan(-1);
     expect(queryIdx).toBeGreaterThan(resolveIdx);
+    // A fresh start for a missing agent conversation keeps the same SDK identity.
     expect(chatSource.slice(queryIdx)).toContain(
-      'sdkSessionId: resolvedResume ?? newSdkSessionId!',
+      'sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!',
     );
   });
 
