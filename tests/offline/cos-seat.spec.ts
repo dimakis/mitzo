@@ -1066,16 +1066,18 @@ test('a chat ⋯ menu makes the chat a seat term after confirmation', async ({
   ]);
 });
 
-test('phone seat strip stays one line, hides with the keyboard and shows a blocked check-in', async ({
+const blockedCheckIn: Scenario = {
+  seat: { status: 200, body: { seats: allSeats } },
+  needs: 'ok',
+  checkIn: 'blocked',
+};
+
+test('phone seat strip stays one line with a blocked check-in at 390 and 320 px', async ({
   page,
   isMobile,
 }, testInfo) => {
   test.skip(!isMobile, 'The desktop seat row is unchanged and covered above.');
-  await serve(page, {
-    seat: { status: 200, body: { seats: allSeats } },
-    needs: 'ok',
-    checkIn: 'blocked',
-  });
+  await serve(page, blockedCheckIn);
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto('/chat/seat-term-3');
@@ -1099,10 +1101,21 @@ test('phone seat strip stays one line, hides with the keyboard and shows a block
     await noHorizontalOverflow(page);
     await page.screenshot({ path: testInfo.outputPath(`seat-strip-phone-${width}.png`) });
   }
+});
+
+test('phone seat strip hides while the keyboard is open; Seat info explains a blocked check-in', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  test.skip(!isMobile, 'The desktop seat row has no keyboard state.');
+  await serve(page, blockedCheckIn);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/chat/seat-term-3');
+  await expect(page.getByRole('group', { name: 'Mitzo seat' })).toBeVisible();
 
   // Keyboard open: the strip gives its line back to the conversation.
-  const input = page.getByRole('textbox', { name: 'Message Mitzo' });
-  await input.click();
+  const input = page.getByRole('textbox', { name: 'Message Mitzo', exact: true });
+  await input.focus();
   await expect(input).toBeFocused();
   await page.evaluate(() => {
     Object.defineProperty(window.visualViewport!, 'height', {
@@ -1111,6 +1124,8 @@ test('phone seat strip stays one line, hides with the keyboard and shows a block
     });
     window.visualViewport!.dispatchEvent(new Event('resize'));
   });
+  // The chat's own keyboard signal first, so a failure says which half broke.
+  await expect(page.locator('.chat-page.keyboard-open')).toHaveCount(1);
   await expect(page.getByRole('group', { name: 'Mitzo seat' })).toHaveCount(0);
   await expect(input).toBeFocused();
   await page.screenshot({ path: testInfo.outputPath('seat-strip-keyboard-open.png') });
