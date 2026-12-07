@@ -11,7 +11,7 @@ import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 import { getAgentLibrary } from './agent-library-runtime.js';
 import { getRepositoryWorkspaces } from './repository-workspace-runtime.js';
 import type { HostRepositoryReservationInput } from './repository-workspaces.js';
-import { eventStore, registry, startChat, BASE_REPO } from './chat.js';
+import { eventStore, registry, startChat, BASE_REPO, getConnectionRegistry } from './chat.js';
 import {
   OrdinaryLocalVertexOwnedRuntime,
   type OrdinaryLocalVertexOwnedDispatch,
@@ -19,6 +19,7 @@ import {
 import { OrdinaryLocalVertexSdkAuthority } from './ordinary-local-vertex-sdk-authority.js';
 import { OrdinaryLocalVertexCommandOwner } from './ordinary-local-vertex-command-owner.js';
 import { OrdinarySdkTurnEvidence } from './ordinary-sdk-turn-evidence.js';
+import { deliverRetainedSessionEvent } from './query-loop.js';
 import type { OrdinarySdkCommandToolAuthority } from './ordinary-local-vertex-sdk-query.js';
 import type { OrdinaryTurnLifecycle } from './ordinary-turn-lifecycle.js';
 import { OrdinaryLocalVertexCommandRequestSchema } from './ordinary-local-codex-admission.js';
@@ -299,6 +300,15 @@ export async function startOwnedLocalVertexCommand(
               authority.sdkSessionId(),
             ),
             turnLifecycle: (id) => turnLifecycles.get(id),
+            // Live delivery of a just-appended display state through the normal
+            // session path (watchers, suspend buffer), so it arrives in sequence.
+            publish: (event) =>
+              deliverRetainedSessionEvent(
+                event,
+                clientId,
+                registry,
+                getConnectionRegistry() ?? undefined,
+              ),
             ownsClaim: (id) => owner.hasPendingCommand(id),
             onTerminal: (id) => {
               owner.commandTerminal(id);
@@ -354,6 +364,7 @@ export async function startOwnedLocalVertexCommand(
                 queue!.stopBeforeInput(commandId, requestId),
               escalateStop: () => queue!.escalateStop(),
               resumeQueue: () => queue!.resumeQueue(),
+              drainingQueue: () => queue!.drainingQueue(),
               captureInterruptTarget: () => queue!.captureInterruptTarget(),
               interruptIfCurrent: (requestId, target) =>
                 queue!.interruptIfCurrent(requestId, target),

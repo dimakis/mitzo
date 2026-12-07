@@ -38,6 +38,7 @@ import { selectSdkChildEnvironment } from './sdk-child-environment.js';
 import { reportClaudeChildDiagnostic } from './claude-child-diagnostics.js';
 import { claudePersonalToolPermission } from './claude-personal-policy.js';
 import { createClaudeStartupContext } from './claude-startup-context.js';
+import { bindStartupContextStatus } from './startup-context-status.js';
 import { observeLocalCodexPhase } from './local-codex-observation.js';
 import { repositoryWorkspacePrompt } from './repository-workspace-prompt.js';
 import { SDK_REPOSITORY_INSTRUCTIONS } from './sdk-local-repository-tools.js';
@@ -2685,6 +2686,7 @@ async function _startChatInner(
             preserveProfile: agentContext?.source === 'packs',
             assertCurrent: (signal) =>
               options.ordinarySdkAuthority!.assertCurrent(signal, 'startup'),
+            sessionId: () => session.sessionId ?? stateSessionId ?? newSdkSessionId,
           })
         : undefined;
     let sdkStartupContextPrepared = false;
@@ -3493,10 +3495,20 @@ async function _startChatInner(
       const webAccess = createSdkWebAccess();
       const prepareSdkStartupContext = async (signal: AbortSignal) => {
         sdkStartupContextPrepared = false;
-        if (sdkStartupContext)
-          await observeLocalCodexPhase('sdk_startup_context', () =>
-            sdkStartupContext.prepare(signal),
-          );
+        if (sdkStartupContext) {
+          try {
+            await observeLocalCodexPhase('sdk_startup_context', () =>
+              sdkStartupContext.prepare(signal),
+            );
+          } catch (error) {
+            // A refused command reports its own failure; an earlier command's
+            // reduced-context notice must not describe it.
+            bindStartupContextStatus(session, {});
+            throw error;
+          }
+          // Reduced context stays visible to the chat's operator for this command.
+          bindStartupContextStatus(session, sdkStartupContext.degradation());
+        }
         sdkStartupContextPrepared = !!sdkStartupContext;
       };
       // Preparation is read-only and checks authority after its reads; the

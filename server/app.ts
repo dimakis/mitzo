@@ -11,6 +11,10 @@ import {
   readToolLibraryStatus,
   retryToolLibrary,
 } from './tool-library-status.js';
+import {
+  readAuthorizedStartupContextStatus,
+  startupContextDegraded,
+} from './startup-context-status.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
 import { reconcilableLocalCodexCommand } from './retained-local-codex-effects.js';
 import { sessionMetadataDiagnostic } from './session-metadata-error.js';
@@ -4200,6 +4204,18 @@ app.get('/api/sessions/:id/tool-library', (req, res) => {
   }
   res.json(readToolLibraryStatus(session));
 });
+app.get('/api/sessions/:id/startup-context', (req, res) => {
+  const read = readAuthorizedStartupContextStatus(
+    registry,
+    req.params.id,
+    res.locals.authSession?.id,
+  );
+  if (!read.allowed) {
+    res.status(403).json({ error: 'Use the original sign-in to inspect this chat’s context.' });
+    return;
+  }
+  res.json(read.status);
+});
 app.post('/api/sessions/:id/tool-library/retry', requireSameOriginJson, async (req, res) => {
   const { session, allowed } = toolLibraryOwner(String(req.params.id), res.locals.authSession?.id);
   if (!allowed) {
@@ -4541,9 +4557,18 @@ async function readSessionMetadata(req: express.Request<{ id: string }>, res: ex
     toolLibraryOwnerView.session && toolLibraryOwnerView.allowed
       ? readToolLibraryStatus(toolLibraryOwnerView.session)
       : undefined;
+  // A running chat whose latest command started with reduced context says so to
+  // its own operator; healthy, ended and other operators' chats add nothing.
+  const startupContextRead = readAuthorizedStartupContextStatus(
+    registry,
+    meta.sessionId,
+    res.locals.authSession?.id,
+  );
+  const startupContext = startupContextRead.allowed ? startupContextRead.status : undefined;
   res.json({
     sessionId: meta.sessionId,
     ...(toolLibrary?.unavailable.length ? { toolLibrary } : {}),
+    ...(startupContext && startupContextDegraded(startupContext) ? { startupContext } : {}),
     ...(hasNativeCodexConversation !== undefined ? { hasNativeCodexConversation } : {}),
     ...(Number.isSafeInteger(meta.createdAt) &&
     meta.createdAt >= 0 &&
@@ -4854,10 +4879,9 @@ mountObservedRouter(
                 commandId,
                 registry.findBySessionId(id)?.session,
               );
-      if (
-        result === 'cancelled' &&
-        eventStore.getSessionRuntimeBinding(id)?.harness.implementation === 'codex'
-      )
+      const harness = eventStore.getSessionRuntimeBinding(id)?.harness.implementation;
+      // Claude rows can show "queued" too; a cancelled one must not keep waiting.
+      if (result === 'cancelled' && (harness === 'codex' || harness === 'claude-sdk'))
         eventStore.append(id, 'ordinary_command_state', {
           messageId: commandId,
           commandState: 'cancelled',
