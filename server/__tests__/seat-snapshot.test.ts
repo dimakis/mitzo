@@ -91,7 +91,7 @@ it('saves every ledger at its revision as one Telos artifact on the seat item', 
     itemId: '9023449ff7a06d01',
     filename: seatSnapshotFilename('cos'),
     sessionId: 'term-1',
-    requestId: '22222222-2222-4222-8222-222222222222',
+    requestId: '22222222-2222-4222-8222-222222222222:9023449ff7a06d01',
   });
   const markdown = saved[0].bytes.toString('utf8');
   expect(markdown).toContain('merge_queue r1');
@@ -422,10 +422,12 @@ describe('a seat without a Telos item', () => {
     expect(seats.seat('ops').telosItemId).toBeNull();
     expect(saved).toHaveLength(0);
 
-    // Still down: the attempt is counted, nothing is lost.
-    expect(retryPendingSnapshots({ seats, sink, items, now: () => 20 })).toMatchObject({
+    // Still down: the attempt is counted, nothing is lost. The same failure
+    // code doesn't re-notify Seat info.
+    expect(retryPendingSnapshots({ seats, sink, items, now: () => 20 })).toEqual({
       saved: 0,
       pending: 1,
+      changed: [],
     });
     expect(seats.terms('ops')[0].snapshotPending).toMatchObject({
       attempts: 2,
@@ -447,7 +449,7 @@ describe('a seat without a Telos item', () => {
     // The saved bytes are the ledgers as handed over, under the handover's request.
     expect(saved.at(-1)).toMatchObject({
       sessionId: 'ops-term-1',
-      requestId: '7d7d7d7d-7d7d-47d7-87d7-7d7d7d7d7d7d',
+      requestId: `7d7d7d7d-7d7d-47d7-87d7-7d7d7d7d7d7d:${itemId}`,
     });
     expect(saved.at(-1)!.bytes.toString('utf8')).toContain('- Term: 1 (chat ops-term-1)');
     // Nothing left to retry.
@@ -470,5 +472,78 @@ describe('a seat without a Telos item', () => {
     };
     const first = handoverSeat(input);
     expect(handoverSeat(input)).toEqual({ ...first, replayed: true });
+  });
+
+  it('recovers an uncertain save as itself, and saves anew after Change… picks another item', () => {
+    // Telos commits a save, but the reply is lost: the snapshot stays pending.
+    const committed = new Map<string, { id: string; revision: number; sha256: string }>();
+    let replyLost = true;
+    const uncertain: SeatSnapshotSink = (input) => {
+      const key = `${input.sessionId}\n${input.requestId}`;
+      const receipt = committed.get(key) ?? sink(input);
+      committed.set(key, receipt);
+      if (replyLost) throw new Error('Telos reply lost');
+      return receipt;
+    };
+    const handoverWith = (requestId: string, newChatId: string, expectedTerm: number) =>
+      handoverSeat({
+        seats,
+        seatId: 'cos',
+        sink: uncertain,
+        items,
+        newChatId,
+        expectedTerm,
+        reason: 'rotate',
+        requestId,
+      });
+    handoverWith('7f7f7f7f-7f7f-47f7-87f7-7f7f7f7f7f7f', 'term-2', 1);
+    replyLost = false;
+    // Same item: the committed save is recovered, not doubled.
+    expect(retryPendingSnapshots({ seats, sink: uncertain, items })).toMatchObject({ saved: 1 });
+    expect(saved).toHaveLength(1);
+    expect(seats.terms('cos')[0].snapshot).toMatchObject({ itemId: '9023449ff7a06d01' });
+
+    // The next handover's save is uncertain too, then the operator picks another item.
+    replyLost = true;
+    handoverWith('80808080-8080-4080-8080-808080808080', 'term-3', 2);
+    seats.updateSeat('cos', { telosItemId: 'feedfeedfeedfeed' });
+    replyLost = false;
+    expect(retryPendingSnapshots({ seats, sink: uncertain, items })).toMatchObject({
+      saved: 1,
+      pending: 0,
+    });
+    expect(seats.terms('cos')[1]).toMatchObject({
+      snapshot: { itemId: 'feedfeedfeedfeed' },
+      snapshotPending: null,
+    });
+    expect(saved.at(-1)).toMatchObject({
+      itemId: 'feedfeedfeedfeed',
+      requestId: '80808080-8080-4080-8080-808080808080:feedfeedfeedfeed',
+    });
+  });
+
+  it('reports a changed failure code to Seat info once, not every retry', () => {
+    seats.createSeat({ id: 'ops', title: 'Ops', seatClass: 'work' });
+    startHolder('ops');
+    items.down = true;
+    handoverSeat({
+      seats,
+      seatId: 'ops',
+      sink,
+      items,
+      newChatId: 'ops-term-2',
+      expectedTerm: 1,
+      reason: 'rotate',
+      requestId: '81818181-8181-4181-8181-818181818181',
+    });
+    expect(retryPendingSnapshots({ seats, sink, items }).changed).toEqual([]);
+    // Telos is back for item creation, but the artifact save now fails.
+    items.down = false;
+    expect(retryPendingSnapshots({ seats, sink: failing, items }).changed).toEqual(['ops']);
+    expect(seats.terms('ops')[0].snapshotPending).toMatchObject({
+      attempts: 3,
+      code: 'seat_snapshot_failed',
+    });
+    expect(retryPendingSnapshots({ seats, sink: failing, items }).changed).toEqual([]);
   });
 });

@@ -410,8 +410,12 @@ into the artifact.
    pending snapshot.
 
 `retryPendingSnapshots` saves pending snapshots every 10 minutes and before each
-compaction, with the handover's own request id and exact bytes, so an uncertain
-earlier save is recovered rather than doubled. Each failed attempt is counted.
+compaction, with the exact bytes and the handover's request id scoped to the
+target item (`<requestId>:<itemId>`). An uncertain earlier save to the same item
+is recovered rather than doubled; after **Change…** picks another item the save
+there is a new request, so a retry never wedges on a reused identity. Each
+failed attempt is counted. A new failure code is logged as an error and
+updates Seat info; a repeat logs a warning about hourly and is otherwise debug.
 Compaction never passes a term whose snapshot is pending (`no_snapshot`), so
 ledger history stays on the host until it is archived.
 
@@ -422,15 +426,19 @@ item. Each seat's item is a standalone Telos feature, "CoS seat: <title> — ter
 history", created by `ensureSeatTelosItem` (`server/seat-telos-item.ts`) the
 first time a handover snapshot or compaction archive needs it:
 
-- **Idempotent.** The creation request derives from the seat id and creation
-  time under session `seat:<id>`; a committed creation receipt is reused before
+- **Idempotent.** The creation request derives from the seat id, creation time
+  and class under session `seat:<id>`; a committed creation receipt is reused before
   anything is written, and the seat records the item only if it still has none
   (compare-and-set), so retries, races and a renamed seat never duplicate it.
 - **Labels.** A work seat's item is filed under the Telos `work` profile, a
   personal seat's under `personal`. An operator-chosen item must exist and
   match: a personal seat only takes `personal` items and a work seat never
-  does (`telos_item_label_mismatch`). Confidential data has no Telos profile
-  and stays refused.
+  does (`telos_item_label_mismatch`). A class change (possible only before any
+  history) re-checks the seat's item and lets go of one of the old class, so a
+  correctly filed item is created when first needed; if Telos can't be read the
+  change is refused (503 `telos_item_unavailable`). Search applies the profile
+  rule in SQL, before its row limit. Confidential data has no Telos profile and
+  stays refused.
 - **Migration.** Seats with an item keep it; seats without one get theirs
   lazily.
 - **Seat info** shows the item as a link to `/todos/<id>` with **Change…**,

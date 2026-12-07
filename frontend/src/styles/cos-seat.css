@@ -933,7 +933,11 @@
 .seat-info section > .home-secondary {
   margin-top: var(--space-2);
 }
-/* Seat info's Telos item: a link with a "Change…" picker of rows. */
+/* Seat info's Telos item: a link with a "Change…" picker of rows. Its row is a
+   separate <dl> (the picker can't live inside one) that reads as the same list. */
+.seat-kv-continued {
+  margin-top: 0;
+}
 .seat-link-button {
   display: inline-flex;
   align-items: center;

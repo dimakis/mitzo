@@ -369,6 +369,40 @@ it('serves stored ledgers through the reader view, so Workers carry live runtime
   expect(body).toMatchObject({ ledger: 'workers', runtime: { w1: { state: 'idle' } } });
 });
 
+it('lets go of an item of the old class when a seat changes class', async () => {
+  seats.createSeat({
+    id: 'side',
+    title: 'Side',
+    seatClass: 'work',
+    telosItemId: '9023449ff7a06d01',
+  });
+  // Telos unreadable: nothing changes, and the operator is told why.
+  telosItems.down = true;
+  const unavailable = await request(app)
+    .patch('/api/seats/side')
+    .send({ seatClass: 'personal', readableLabels: ['personal'] })
+    .expect(503);
+  expect(unavailable.body).toMatchObject({ code: 'telos_item_unavailable' });
+  expect(seats.seat('side')).toMatchObject({ seatClass: 'work', telosItemId: '9023449ff7a06d01' });
+  telosItems.down = false;
+  // A work item can't hold a personal seat's history: it is let go.
+  const personal = await request(app)
+    .patch('/api/seats/side')
+    .send({ seatClass: 'personal', readableLabels: ['personal'] })
+    .expect(200);
+  expect(personal.body).toMatchObject({ seatClass: 'personal', telosItemId: null });
+  // A matching item is kept through an edit that doesn't change the class.
+  await request(app).patch('/api/seats/side').send({ telosItemId: 'a1b2c3d4e5f60718' }).expect(200);
+  await request(app).patch('/api/seats/side').send({ title: 'Side gig' }).expect(200);
+  expect(seats.seat('side').telosItemId).toBe('a1b2c3d4e5f60718');
+  // And back to work: the personal item is let go too.
+  const work = await request(app)
+    .patch('/api/seats/side')
+    .send({ seatClass: 'work', readableLabels: ['work'] })
+    .expect(200);
+  expect(work.body).toMatchObject({ seatClass: 'work', telosItemId: null });
+});
+
 it('refuses a seat whose Telos snapshot item does not exist', async () => {
   const refused = await request(app)
     .post('/api/seats')

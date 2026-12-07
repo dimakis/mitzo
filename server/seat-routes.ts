@@ -362,15 +362,38 @@ export function seatRouter(deps: SeatRouteDeps) {
     const body = SeatUpdateInput.safeParse(req.body);
     if (!body.success) return invalid(res, body.error);
     try {
+      const current = deps.seats.seat(id);
+      const seatClass = body.data.seatClass ?? current.seatClass;
+      if (refusedTelosItem(res, seatClass, body.data.telosItemId)) return;
+      let update = body.data;
+      // A class change (only possible before any history) re-checks the item
+      // the seat keeps. One of the old class is let go, so the seat's own item
+      // is created under its new class when first needed.
       if (
-        refusedTelosItem(
-          res,
-          body.data.seatClass ?? deps.seats.seat(id).seatClass,
-          body.data.telosItemId,
-        )
-      )
-        return;
-      const seat = deps.seats.updateSeat(id, body.data);
+        body.data.telosItemId === undefined &&
+        seatClass !== current.seatClass &&
+        current.telosItemId
+      ) {
+        let profile: string | null;
+        try {
+          profile = deps.items.profile(current.telosItemId);
+        } catch (error) {
+          log.error('Seat Telos item unreadable during a class change', {
+            err: error,
+            stage: 'seat_update',
+            code: 'telos_item_unavailable',
+            seatId: id,
+          });
+          return res.status(503).json({
+            status: 'failed',
+            code: 'telos_item_unavailable',
+            message: 'The seat’s Telos item can’t be checked right now; nothing was changed',
+          });
+        }
+        if (profile === null || !seatMayUseProfile(seatClass, profile))
+          update = { ...body.data, telosItemId: null };
+      }
+      const seat = deps.seats.updateSeat(id, update);
       deps.changed?.(id);
       res.json(seat);
     } catch (error) {

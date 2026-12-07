@@ -694,7 +694,10 @@ describe('write-log compaction', () => {
       'cos-seat-cos-ledgers.md',
       seatHistoryFilename('cos'),
     ]);
-    expect(calls[0]).toMatchObject({ requestId: 'handover-1', sessionId: 'term-1' });
+    expect(calls[0]).toMatchObject({
+      requestId: 'handover-1:9023449ff7a06d01',
+      sessionId: 'term-1',
+    });
     expect(changed).toContain('cos');
   });
 

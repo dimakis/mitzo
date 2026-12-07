@@ -83,7 +83,7 @@ it('is idempotent: a lost seat save and a renamed seat reuse the committed item'
   expect(ensureSeatTelosItem(seats, 'ops', port)).toBe(first);
   const items = new TelosItemStore(telos.dbPath, { readOnly: true });
   try {
-    expect(items.searchOpen('CoS seat', () => true)).toHaveLength(1);
+    expect(items.searchOpen('CoS seat', {})).toHaveLength(1);
   } finally {
     items.close();
   }
@@ -95,7 +95,7 @@ it('keeps an operator-chosen item and never provisions over it', () => {
   expect(ensureSeatTelosItem(seats, 'ops', port)).toBe('studio');
   const items = new TelosItemStore(telos.dbPath, { readOnly: true });
   try {
-    expect(items.searchOpen('CoS seat', () => true)).toHaveLength(0);
+    expect(items.searchOpen('CoS seat', {})).toHaveLength(0);
   } finally {
     items.close();
   }
@@ -129,6 +129,35 @@ it('searches open items by name within the seat label policy', () => {
   expect(port.describe('studio')).toMatchObject({ id: 'studio', summary: 'Home studio' });
   expect(port.describe('nope0000')).toBeNull();
   expect(port.profile('nope0000')).toBeNull();
+});
+
+it('finds a personal item behind hundreds of newer work items', () => {
+  const port = telosSeatItems(() => telos.dbPath);
+  seats.createSeat({ id: 'home', title: 'Home', seatClass: 'personal' });
+  const home = ensureSeatTelosItem(seats, 'home', port);
+  const insert = telos.db.prepare(
+    `INSERT INTO items (id,summary,intent,rationale,acceptance_criteria,profile,priority,context_hints,
+     first_seen,last_seen,created_at,updated_at) VALUES (?,?,'','','[]','work',5,'{}',?,?,?,?)`,
+  );
+  const later = '2999-01-01T00:00:00';
+  for (let i = 0; i < 250; i += 1)
+    insert.run(`work${String(i).padStart(4, '0')}`, `Work item ${i}`, later, later, later, later);
+  expect(port.search('', 'personal').map((item) => item.id)).toEqual([home]);
+  expect(port.search('', 'work')).toHaveLength(20);
+});
+
+it('creates a new item under the new class after a class change before history', () => {
+  const port = telosSeatItems(() => telos.dbPath);
+  seats.createSeat({ id: 'side', title: 'Side', seatClass: 'work' });
+  const work = ensureSeatTelosItem(seats, 'side', port);
+  seats.updateSeat('side', {
+    seatClass: 'personal',
+    readableLabels: ['personal'],
+    telosItemId: null,
+  });
+  const personal = ensureSeatTelosItem(seats, 'side', port);
+  expect(personal).not.toBe(work);
+  expect(port.profile(personal)).toBe('personal');
 });
 
 it('keeps personal and work history apart', () => {

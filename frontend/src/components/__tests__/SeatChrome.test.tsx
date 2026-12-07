@@ -644,6 +644,9 @@ describe('Seat info', () => {
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Change…' }));
     const picker = within(dialog).getByRole('group', { name: 'Choose a Telos item' });
+    // Valid markup: the picker is not key/value list content.
+    expect(picker.closest('dl')).toBeNull();
+    expect(link.closest('dl')).toBeTruthy();
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 300));
     });

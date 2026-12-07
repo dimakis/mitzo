@@ -339,25 +339,31 @@ export class TelosItemStore {
 
   /**
    * Open items whose summary contains `query` (case-insensitive), newest
-   * first, limited to the allowed profiles. Archived and trashed items are
-   * left out.
+   * first, within the profile filter. The filter is applied in SQL, before the
+   * candidate limit, so newer items of other profiles never crowd out matches.
+   * Archived and trashed items are left out.
    */
   searchOpen(
     query: string,
-    allow: (profile: string) => boolean,
+    filter: { profile?: string; excludeProfile?: string },
     limit = 20,
   ): Array<{ id: string; summary: string; status: string; profile: string }> {
     return this.db.transaction(() => {
       const pattern = `%${query.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-      const rows = (
-        this.db
-          .prepare(
-            `SELECT id, summary, status, profile FROM items
-             WHERE status IN ('active','acknowledged') AND summary LIKE ? ESCAPE '\\'
-             ORDER BY updated_at DESC LIMIT 200`,
-          )
-          .all(pattern) as Array<{ id: string; summary: string; status: string; profile: string }>
-      ).filter((row) => allow(row.profile));
+      const rows = this.db
+        .prepare(
+          `SELECT id, summary, status, profile FROM items
+           WHERE status IN ('active','acknowledged') AND summary LIKE ? ESCAPE '\\'
+             AND (? IS NULL OR profile = ?) AND (? IS NULL OR profile <> ?)
+           ORDER BY updated_at DESC LIMIT 200`,
+        )
+        .all(
+          pattern,
+          filter.profile ?? null,
+          filter.profile ?? null,
+          filter.excludeProfile ?? null,
+          filter.excludeProfile ?? null,
+        ) as Array<{ id: string; summary: string; status: string; profile: string }>;
       if (!rows.length) return [];
       const visible = new Set(
         readTelosLifecycleVisibility(

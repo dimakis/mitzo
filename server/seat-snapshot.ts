@@ -132,8 +132,19 @@ function render(input: Parameters<typeof renderSeatSnapshot>[0] & { requestId: s
 }
 
 /**
+ * The artifact save request for a snapshot request on one item. Scoping it to
+ * the item means an uncertain save is recovered as itself on the same item,
+ * while a snapshot whose item the operator changed in between is a new save
+ * there, never a reused identity with different input.
+ */
+export function seatSnapshotSaveRequestId(requestId: string, itemId: string) {
+  return `${requestId}:${itemId}`;
+}
+
+/**
  * Save rendered snapshot bytes to the seat's Telos item, creating the item on
  * first need. Throws SeatTelosItemError (no item) or SeatSnapshotError (save).
+ * `quiet`: a retry whose caller reports the outcome; failures log at debug.
  */
 function save(input: {
   seats: SeatStore;
@@ -144,8 +155,11 @@ function save(input: {
   sessionId: string;
   requestId: string;
   at: number;
+  quiet?: boolean;
 }): SeatSnapshotReceipt {
-  const itemId = ensureSeatTelosItem(input.seats, input.seatId, input.items);
+  const itemId = ensureSeatTelosItem(input.seats, input.seatId, input.items, {
+    quiet: input.quiet,
+  });
   try {
     const saved = input.sink({
       itemId,
@@ -153,7 +167,7 @@ function save(input: {
       title: `CoS seat ${input.seatId} ledger snapshot`,
       bytes: Buffer.from(input.markdown, 'utf8'),
       sessionId: input.sessionId,
-      requestId: input.requestId,
+      requestId: seatSnapshotSaveRequestId(input.requestId, itemId),
     });
     return {
       artifactId: saved.id,
@@ -163,7 +177,7 @@ function save(input: {
       savedAt: input.at,
     };
   } catch (cause) {
-    log.error('Seat snapshot save failed', {
+    log[input.quiet ? 'debug' : 'error']('Seat snapshot save failed', {
       err: cause,
       stage: 'seat_snapshot_save',
       code: 'seat_snapshot_failed',
@@ -312,10 +326,16 @@ export function handoverSeat(input: {
   };
 }
 
+/** Retries between repeated-failure warnings (about hourly at the 10-minute cadence). */
+const RETRY_WARN_EVERY = 6;
+
 /**
  * Save handover snapshots that Telos couldn't take at handover. Each retry
- * reuses the handover's request id and exact bytes, so an uncertain earlier
- * save is recovered, not doubled. Failures are counted and kept.
+ * reuses the handover's request id (scoped to the item) and exact bytes, so an
+ * uncertain earlier save is recovered, not doubled. Failures are counted and
+ * kept. Logging stays bounded through an outage: a new failure code logs an
+ * error, a repeat logs a warning about hourly and is otherwise debug; Seat
+ * info shows the status and is told only when the code changes.
  */
 export function retryPendingSnapshots(input: {
   seats: SeatStore;
@@ -339,6 +359,7 @@ export function retryPendingSnapshots(input: {
         sessionId: entry.sessionId,
         requestId: entry.requestId,
         at: now(),
+        quiet: true,
       });
       if (input.seats.settlePendingSnapshot(entry.seatId, entry.term, receipt)) {
         saved += 1;
@@ -360,10 +381,26 @@ export function retryPendingSnapshots(input: {
         error instanceof SeatTelosItemError || error instanceof SeatSnapshotError
           ? error.code
           : 'seat_snapshot_failed';
-      // save() logged the cause; record the attempt so Seat info shows it.
+      const attempts = entry.attempts + 1;
+      const known = error instanceof SeatTelosItemError || error instanceof SeatSnapshotError;
+      const codeChanged = code !== entry.code;
+      // save() logged the cause at debug; report the attempt once here.
+      const level =
+        codeChanged || !known ? 'error' : attempts % RETRY_WARN_EVERY === 0 ? 'warn' : 'debug';
+      log[level]('Pending seat snapshot still not in Telos', {
+        stage: 'seat_snapshot_retry',
+        code,
+        previousCode: entry.code,
+        seatId: entry.seatId,
+        term: entry.term,
+        attempts,
+        pendingSince: entry.since,
+        err: error,
+      });
+      // Record the attempt so Seat info shows it.
       try {
         input.seats.recordPendingSnapshotFailure(entry.seatId, entry.term, code);
-        changed.add(entry.seatId);
+        if (codeChanged) changed.add(entry.seatId);
       } catch (recordError) {
         log.error('Pending seat snapshot attempt could not be recorded', {
           stage: 'seat_snapshot_retry',
@@ -373,14 +410,6 @@ export function retryPendingSnapshots(input: {
           err: recordError,
         });
       }
-      if (!(error instanceof SeatTelosItemError || error instanceof SeatSnapshotError))
-        log.error('Pending seat snapshot retry failed', {
-          stage: 'seat_snapshot_retry',
-          code,
-          seatId: entry.seatId,
-          term: entry.term,
-          err: error,
-        });
     }
   }
   return { saved, pending, changed: [...changed] };

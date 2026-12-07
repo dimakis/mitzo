@@ -163,33 +163,36 @@ function SnapshotItemField({ detail }: { detail: SeatDetail }) {
     }
   }
   const searchId = `seat-telos-search-${detail.seat.id}`;
+  // Its own key/value list, so the picker and status below stay outside any <dl>.
   return (
     <>
-      <div>
-        <dt>Telos item</dt>
-        <dd>
-          {item ? (
-            <Link to={`/todos/${encodeURIComponent(item.id)}`}>
-              {item.summary ?? 'Open the seat’s Telos item'}
-            </Link>
-          ) : (
-            'Created automatically at the first handover.'
-          )}{' '}
-          · handover snapshots and compacted history{' '}
-          {!open && (
-            <button
-              type="button"
-              className="seat-link-button"
-              onClick={() => {
-                setOpen(true);
-                setMessage(null);
-              }}
-            >
-              {item ? 'Change…' : 'Choose…'}
-            </button>
-          )}
-        </dd>
-      </div>
+      <dl className="seat-kv seat-kv-continued">
+        <div>
+          <dt>Telos item</dt>
+          <dd>
+            {item ? (
+              <Link to={`/todos/${encodeURIComponent(item.id)}`}>
+                {item.summary ?? 'Open the seat’s Telos item'}
+              </Link>
+            ) : (
+              'Created automatically at the first handover.'
+            )}{' '}
+            · handover snapshots and compacted history{' '}
+            {!open && (
+              <button
+                type="button"
+                className="seat-link-button"
+                onClick={() => {
+                  setOpen(true);
+                  setMessage(null);
+                }}
+              >
+                {item ? 'Change…' : 'Choose…'}
+              </button>
+            )}
+          </dd>
+        </div>
+      </dl>
       {open && (
         <div
           className="seat-confirm seat-item-picker"
@@ -641,8 +644,8 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
                 : 'No check-in timer on the term chat.'}
           </dd>
         </div>
-        <SnapshotItemField key={detail.seat.telosItemId ?? ''} detail={detail} />
       </dl>
+      <SnapshotItemField key={detail.seat.telosItemId ?? ''} detail={detail} />
       <PendingSnapshotNotice detail={detail} />
 
       {!!detail.bindingRequests?.length && (

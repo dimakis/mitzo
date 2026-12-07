@@ -62,12 +62,24 @@ export function seatMayUseProfile(seatClass: SeatClass, profile: string): boolea
   return seatClass === 'personal' ? profile === 'personal' : profile !== 'personal';
 }
 
+/** seatMayUseProfile as a store filter, so search applies it before its row limit. */
+export function seatProfileFilter(seatClass: SeatClass): {
+  profile?: string;
+  excludeProfile?: string;
+} {
+  return seatClass === 'personal' ? { profile: 'personal' } : { excludeProfile: 'personal' };
+}
+
 export const SEAT_TELOS_SESSION_PREFIX = 'seat:';
 
-/** The stable creation request for a seat (a recreated seat id gets a new one). */
-export function seatTelosRequestId(seat: Pick<SeatRecord, 'id' | 'createdAt'>) {
+/**
+ * The stable creation request for a seat. A recreated seat id, or a seat whose
+ * class changed before it had history, gets a new one (and so a new item filed
+ * under its class).
+ */
+export function seatTelosRequestId(seat: Pick<SeatRecord, 'id' | 'createdAt' | 'seatClass'>) {
   const hex = createHash('sha256')
-    .update(`seat-telos-item:${seat.id}:${seat.createdAt}`)
+    .update(`seat-telos-item:${seat.id}:${seat.createdAt}:${seat.seatClass}`)
     .digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
@@ -91,8 +103,14 @@ function featureFor(seat: SeatRecord): TelosCreateFeatureInput {
  * The seat's Telos item, creating it on first need. A seat that already has
  * one (set by the operator or provisioned earlier) keeps it. Throws
  * SeatTelosItemError when Telos can't create it; nothing on the seat changes.
+ * `quiet` (a retry the caller reports itself) logs the failure at debug.
  */
-export function ensureSeatTelosItem(seats: SeatStore, seatId: string, items: SeatTelosItems) {
+export function ensureSeatTelosItem(
+  seats: SeatStore,
+  seatId: string,
+  items: SeatTelosItems,
+  options: { quiet?: boolean } = {},
+) {
   const seat = seats.seat(seatId);
   if (seat.telosItemId) return seat.telosItemId;
   const profile = seatTelosProfile(seat.seatClass);
@@ -106,7 +124,7 @@ export function ensureSeatTelosItem(seats: SeatStore, seatId: string, items: Sea
       feature,
     });
   } catch (cause) {
-    log.error('Seat Telos item not created', {
+    log[options.quiet ? 'debug' : 'error']('Seat Telos item not created', {
       err: cause,
       stage: 'seat_telos_item',
       code: 'telos_item_unavailable',
@@ -168,7 +186,7 @@ export function telosSeatItems(path: () => string): SeatTelosItems {
       const items = open(true);
       try {
         return items
-          .searchOpen(query, (profile) => seatMayUseProfile(seatClass, profile))
+          .searchOpen(query, seatProfileFilter(seatClass))
           .map((row) => ({ id: row.id, summary: row.summary, status: row.status }));
       } finally {
         items.close();

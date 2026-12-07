@@ -1010,6 +1010,11 @@ test('the seat chat shows its row, Ledgers (page on phone, panel on desktop) and
   expect((await change.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
   await change.click();
   const picker = info.getByRole('group', { name: 'Choose a Telos item' });
+  // Outside the key/value grid: the search field spans the picker's width.
+  expect(await picker.evaluate((node) => node.closest('dl'))).toBeNull();
+  const pickerBox = (await picker.boundingBox())!;
+  const searchBox = (await picker.getByLabel(/Search Telos items/).boundingBox())!;
+  expect(searchBox.width).toBeGreaterThan(pickerBox.width * 0.8);
   await picker.getByLabel(/Search Telos items/).fill('train');
   const option = picker.getByRole('button', { name: /Mitzo PR train/ });
   await expect(option).toBeVisible();
