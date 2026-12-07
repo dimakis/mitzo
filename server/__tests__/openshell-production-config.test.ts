@@ -474,6 +474,10 @@ describe('OpenShell production bundle validation', () => {
     expect(release).toContain('MITZO_RELEASE_SEED is not a directory');
     expect(release).toContain('MITZO_RELEASE_SEED has no sibling baseline.json');
     expect(release).toContain('rewrite_env_value MITZO_OPENSHELL_SEED "$RELEASE_SEED"');
+    expect(release).toContain(
+      'bash "$RELEASE_DIR/scripts/link-release-certs.sh" "$RUNTIME_ROOT" "$RELEASE_ROOT" "$RELEASE_DIR"',
+    );
+    expect(release).not.toContain('ln -s "$RUNTIME_ROOT/certs"');
     expect(release).toContain('shlock -f "$LOCK_FILE" -p "$$"');
     expect(release).toContain('LOCK_FILE="/tmp/com.mitzo.server.$(id -u).deploy.lock"');
     expect(release).not.toContain('LOCK_FILE="$RELEASE_ROOT');
