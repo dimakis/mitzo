@@ -102,7 +102,17 @@ export function mergeQueueLive(
     gateLabel: status.gateReady.label.slice(0, 240),
     ownerChatId,
     ...(snapshot.openedAt !== undefined ? { openedAt: snapshot.openedAt } : {}),
+    ...(snapshot.state === 'merged' && snapshot.mergeCommit
+      ? { mergedSha: snapshot.mergeCommit }
+      : {}),
   };
+}
+
+/** A row without the fields whose change alone is not a state transition. */
+function transition(row: MergeQueueRow): Omit<MergeQueueRow, 'gateLabel'> {
+  const rest: Partial<MergeQueueRow> = { ...row };
+  delete rest.gateLabel;
+  return rest as Omit<MergeQueueRow, 'gateLabel'>;
 }
 
 const keyOf = (view: PrMonitorObservation) =>
@@ -225,11 +235,26 @@ export function createSeatPrFeed(deps: {
       const existing = rows.get(key);
       if (finished) {
         if (!existing) return [];
-        // Merged is final whoever observed it. Closed can be reopened, so
-        // another member's closed evidence counts only if it is no older than
-        // the row: a stale snapshot replayed at sync never closes a live row.
+        // A merged row stays (gate merged, hidden from the per-turn context)
+        // until the deploy that ships it; retention closes it then
+        // (seat-retention.ts). Merged is final whoever observed it.
+        if (live.gate === 'merged') {
+          if (existing.data.gate === 'merged' && existing.data.mergedAt !== undefined) return [];
+          const data: MergeQueueRow = {
+            ...existing.data,
+            ...live,
+            ...(!live.title && existing.data.title ? { title: existing.data.title } : {}),
+            // Whoever observed the merge, the PR keeps its owner.
+            ownerChatId: existing.data.ownerChatId ?? live.ownerChatId,
+            mergedAt: now(),
+          };
+          for (const field of ['readySince', 'gateLabel', 'threads'] as const) delete data[field];
+          return [{ key, data }];
+        }
+        // Closed can be reopened, so another member's closed evidence counts
+        // only if it is no older than the row: a stale snapshot replayed at
+        // sync never closes a live row.
         const stale =
-          live.gate === 'dropped' &&
           existing.data.ownerChatId !== chatId &&
           (view.snapshot?.observedAt ?? 0) < existing.updatedAt;
         return stale ? [] : [{ key, op: 'close' }];
@@ -260,7 +285,9 @@ export function createSeatPrFeed(deps: {
         ...(!live.title && existing?.data.title ? { title: existing.data.title } : {}),
         ...(readySince !== undefined ? { readySince } : {}),
       };
-      if (existing && isDeepStrictEqual(existing.data, data)) return [];
+      // Write only on a state transition: the readiness label's wording alone
+      // rides along with the next real change rather than adding a revision.
+      if (existing && isDeepStrictEqual(transition(existing.data), transition(data))) return [];
       return [{ key, data }];
     });
   }

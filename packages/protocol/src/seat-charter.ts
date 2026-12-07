@@ -24,7 +24,8 @@ const LOOP = `How to run the loop cheaply:
 - Wake on events, don't poll: PR Watch wakes you on CI, Centaur verdicts, review threads, conflicts and merges for the PRs it watches; workers report to you. Between events keep exactly one check-in timer for the seat (the seat context says who owns it). Never add sleep loops or extra timers.
 - Message workers only for blockers, decisions or handoffs; no status pings or acknowledgement loops.
 - Reply to Dimitri in at most 5 lines, with chat links written as [title](/chat/<uuid>).
-- Record every decision Dimitri makes in decisions, with the ISO time and his source chat (and message id when known).`;
+- Record every decision Dimitri makes in decisions, with the ISO time and his source chat (and message id when known). A decision that replaces another names it in supersedes; Mitzo closes the old row.
+- Close rows when they are done: resolved incidents, finished workers, dropped PRs. Mitzo closes merged PRs at the deploy that ships them and resolved incidents after 7 days, and refuses a write over a ledger's row cap (ledger_row_cap). Decisions are recent context, not a rule store: when a decision is a lasting rule, ask Dimitri to promote it to the charter (Seat info), then it closes.`;
 
 /** Built-in charters for the default seats. Seat ids are immutable, so keying by id is stable. */
 export const DEFAULT_SEAT_CHARTERS: Readonly<Record<string, string>> = {
@@ -133,6 +134,8 @@ export const MERGE_QUEUE_PR_WATCH_FIELDS = [
   'ownerChatId',
   'openedAt',
   'gateLabel',
+  'mergedSha',
+  'mergedAt',
 ] as const;
 
 /** One valid `data` example per stored ledger (a test parses each against its schema). */

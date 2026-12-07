@@ -143,6 +143,12 @@ cache, ETag revalidation that GitHub does not charge). A `mitzo-gh: ... quota
 wait` message names the wait and its expected end; do not retry before then.
 See [the quota evidence](docs/features/github-read-quota-evidence.md).
 
+To learn why a CI job failed, do not request job logs. Read the failed job's
+check run: `gh api repos/dimakis/mitzo/check-runs/ID --jq .output.summary`
+lists each failing test (`file › name`), its source line and first assertion
+lines, real failures first; `/annotations` carries the same. See [reading CI
+failures without logs](docs/operations/ci-delivery.md#reading-ci-failures-without-logs).
+
 ## Required merge gate
 
 Green CI is insufficient to merge. Follow [the canonical landing policy](skills/land-pr/SKILL.md): one thorough approved review plus verification of later changes; a second independent full pass for concrete high-impact risks or stronger repository rules. Main advancing does not erase the baseline. Use targeted integration review for relevant upstream changes and trusted continuity reconciliation only when unchanged reviewed work can be proved. Conflict resolutions and extra edits require review.

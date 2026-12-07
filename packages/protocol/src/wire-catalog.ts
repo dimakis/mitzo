@@ -421,6 +421,12 @@ const serverToClientEvents: Record<string, z.ZodType> = {
     'tool_library_status',
     z.strictObject({ action: z.literal('refresh') }),
   ),
+  // Content-free: a running chat's latest command started with reduced context
+  // (or recovered); clients reread their own authorized chat's status.
+  startup_context_status: broadcast(
+    'startup_context_status',
+    z.strictObject({ action: z.literal('refresh') }),
+  ),
   update_available: broadcast('update_available', empty),
 };
 

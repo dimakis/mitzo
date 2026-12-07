@@ -2,6 +2,7 @@
 import './deployment-maintenance-entry.js';
 import { bindTelosWorkUpdateBroadcast } from './telos-work-updates.js';
 import { bindToolLibraryStatusBroadcast } from './tool-library-status.js';
+import { bindStartupContextStatusBroadcast } from './startup-context-status.js';
 import { installHostKnowledgeStore } from './published-host-knowledge.js';
 import { knowledgePrewarmDiagnostic, localKnowledgeStore } from './knowledge-store-config.js';
 import { createDeploymentRuntime } from './deployment-runtime.js';
@@ -498,6 +499,7 @@ setWorkloadBroadcast((event) => {
 });
 const releaseTelosWorkUpdates = bindTelosWorkUpdateBroadcast(sseRegistry);
 const releaseToolLibraryStatus = bindToolLibraryStatusBroadcast(sseRegistry);
+const releaseStartupContextStatus = bindStartupContextStatusBroadcast(sseRegistry);
 
 // --- Workflow layer ---
 const wfTemplateStore = new WorkflowTemplateStore(taskStore.getDatabase());
@@ -1490,6 +1492,7 @@ async function shutdown(signal: string) {
         overviewEmitter.destroy();
         releaseTelosWorkUpdates();
         releaseToolLibraryStatus();
+        releaseStartupContextStatus();
         sseRegistry.destroy();
         chatSseRegistry.destroy();
         connRegistry.dispose(); // Stop periodic sync + clear state
