@@ -161,7 +161,8 @@ it('sends screenshots above the former 1 MiB command cap without removing them',
   );
 });
 
-it('keeps guarded queued drafts unsent, retains their reply and drains one after completion', async () => {
+it('hands a guarded queued draft to the server queue mid-turn, with its reply and identity', async () => {
+  // The server runs it after the current turn even if this page is gone by then.
   const send = vi.fn((..._args: unknown[]) => true);
   const reply = { messageId: 'earlier', role: 'assistant' as const, text: 'Earlier answer' };
   const props = {
@@ -172,16 +173,39 @@ it('keeps guarded queued drafts unsent, retains their reply and drains one after
     onStop: vi.fn(),
     replyTarget: reply,
   };
-  const { rerender } = render(<ChatInput {...props} running />);
+  render(<ChatInput {...props} running />);
   const input = screen.getByRole('textbox', { name: 'Message Mitzo' });
   await waitFor(() => expect(input).toHaveValue('Next task'));
   fireEvent.click(screen.getByRole('button', { name: 'Queue message' }));
-  await waitFor(() => expect(input).toHaveValue(''));
-  expect(send).not.toHaveBeenCalled();
-  expect(queuedRegion()).toBeDefined();
-  rerender(<ChatInput {...props} running={false} />);
   await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(input).toHaveValue('');
+  expect(send.mock.calls[0][0]).toBe('Next task');
   expect(send.mock.calls[0][6]).toEqual(reply);
+  expect(send.mock.calls[0][7]).toEqual(expect.any(String));
+});
+it('keeps a queued draft in this browser while the queue is paused and sends it on resume', async () => {
+  localStorage.setItem('mitzo-queue-paused:paused-queue', 'true');
+  const send = vi.fn((..._args: unknown[]) => true);
+  render(
+    <ChatInput
+      sessionId="paused-queue"
+      guardedConversation
+      initialText="Hold this"
+      onSend={send}
+      onStop={vi.fn()}
+      running
+    />,
+  );
+  const input = screen.getByRole('textbox', { name: 'Message Mitzo' });
+  await waitFor(() => expect(input).toHaveValue('Hold this'));
+  fireEvent.click(screen.getByRole('button', { name: 'Queue message' }));
+  await waitFor(() => expect(input).toHaveValue(''));
+  await act(async () => {});
+  expect(send).not.toHaveBeenCalled();
+  expect(queuedRegion()).toHaveTextContent('Hold this');
+  fireEvent.click(queuedButton('Resume queue'));
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(send.mock.calls[0][0]).toBe('Hold this');
 });
 
 it('queues Enter during a guarded running turn and leaves steering as an explicit action', async () => {
@@ -203,7 +227,8 @@ it('queues Enter during a guarded running turn and leaves steering as an explici
   expect(screen.getByRole('button', { name: 'Steer current turn' })).toBeDefined();
   fireEvent.keyDown(input, { key: 'Enter' });
   await waitFor(() => expect(input).toHaveValue(''));
-  expect(onSend).not.toHaveBeenCalled();
+  // Queued (to run after this turn), not steered into it.
+  await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
   expect(onInterrupt).not.toHaveBeenCalled();
 });
 
@@ -242,8 +267,8 @@ it.each([{ metaKey: true }, { ctrlKey: true }])(
     const { input, onSend, onInterrupt } = renderGuardedTurn('steer-enter-queue');
     fireEvent.keyDown(input, { key: 'Enter', ...modifier });
     await waitFor(() => expect(input).toHaveValue(''));
+    await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
     expect(onInterrupt).not.toHaveBeenCalled();
-    expect(onSend).not.toHaveBeenCalled();
   },
 );
 
@@ -254,12 +279,12 @@ it('still queues Enter when steering is unavailable even if Enter steers', async
   );
   fireEvent.keyDown(input, { key: 'Enter' });
   await waitFor(() => expect(input).toHaveValue(''));
+  await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
   expect(onInterrupt).not.toHaveBeenCalled();
-  expect(onSend).not.toHaveBeenCalled();
 });
 
 it('allows a distinct queued draft after uncertain steering without resending the correction', async () => {
-  const send = vi.fn(() => true),
+  const send = vi.fn((..._args: unknown[]) => true),
     steer = vi.fn((_text, _images, _context, delivery) => delivery('uncertain'));
   render(
     <ChatInput
@@ -278,7 +303,8 @@ it('allows a distinct queued draft after uncertain steering without resending th
   fireEvent.change(input, { target: { value: 'A different next task' } });
   fireEvent.click(screen.getByRole('button', { name: 'Queue message' }));
   await waitFor(() => expect(input).toHaveValue(''));
-  expect(send).not.toHaveBeenCalled();
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(send.mock.calls[0][0]).toBe('A different next task');
   expect(steer).toHaveBeenCalledOnce();
 });
 function seedQueued(sessionId: string, texts: string[]) {
@@ -289,7 +315,7 @@ function seedQueued(sessionId: string, texts: string[]) {
     ),
   );
 }
-it('remembers completion while sending is temporarily unavailable and sends only one queued draft', async () => {
+it('holds queued drafts while sending is unavailable, then hands each to the server in order', async () => {
   seedQueued('blocked-completion', ['First', 'Second']);
   const send = vi.fn((...args: unknown[]) => {
     (args[3] as (status: 'accepted') => void)('accepted');
@@ -302,38 +328,28 @@ it('remembers completion while sending is temporarily unavailable and sends only
     onSend: send,
     onStop: vi.fn(),
   };
-  const view = render(<ChatInput {...props} running />);
-  view.rerender(
-    <ChatInput {...props} running={false} sendDisabledReason="Loading conversation settings…" />,
+  const view = render(
+    <ChatInput {...props} running sendDisabledReason="Loading conversation settings…" />,
   );
+  await act(async () => {});
   expect(send).not.toHaveBeenCalled();
-  view.rerender(<ChatInput {...props} running={false} />);
-  await waitFor(() => expect(send).toHaveBeenCalledOnce());
-  expect(send.mock.calls[0][0]).toBe('First');
-  await waitFor(() =>
-    expect(JSON.parse(chatStorage.getItem('mitzo-queue-blocked-completion')!)).toMatchObject([
-      { text: 'Second' },
-    ]),
-  );
-  expect(send).toHaveBeenCalledOnce();
+  view.rerender(<ChatInput {...props} running />);
+  // The server queue runs them one turn each; it no longer needs a browser per turn.
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(send.mock.calls.map((call) => call[0])).toEqual(['First', 'Second']);
+  expect(send.mock.calls.map((call) => call[7])).toEqual(['entry-0', 'entry-1']);
+  await waitFor(() => expect(chatStorage.getItem('mitzo-queue-blocked-completion')).toBeNull());
   expect(screen.getByRole('textbox', { name: 'Message Mitzo' })).toHaveValue('Keep my newer draft');
 });
 
-it('does not carry a blocked completion into another chat or replay on an idle mount', async () => {
+it('sends a queued draft stranded on an idle chat when that chat opens, and never another chat’s', async () => {
+  // Previously a reload onto an idle chat saw no running-to-idle edge, so the
+  // prompt stayed unsent until some other turn ran.
   seedQueued('old-completion', ['Old queued draft']);
   seedQueued('new-completion', ['New queued draft']);
-  const send = vi.fn(() => true);
+  const send = vi.fn((..._args: unknown[]) => true);
   const props = { guardedConversation: true, onSend: send, onStop: vi.fn() };
-  const view = render(<ChatInput {...props} sessionId="old-completion" running />);
-  view.rerender(
-    <ChatInput
-      {...props}
-      sessionId="old-completion"
-      running={false}
-      sendDisabledReason="Loading…"
-    />,
-  );
-  view.rerender(
+  const view = render(
     <ChatInput
       {...props}
       sessionId="new-completion"
@@ -341,27 +357,18 @@ it('does not carry a blocked completion into another chat or replay on an idle m
       sendDisabledReason="Loading…"
     />,
   );
+  await act(async () => {});
+  expect(send).not.toHaveBeenCalled();
   view.rerender(<ChatInput {...props} sessionId="new-completion" running={false} />);
-  await act(async () => {});
-  expect(send).not.toHaveBeenCalled();
-  view.unmount();
-  const reopened = render(
-    <ChatInput
-      {...props}
-      sessionId="old-completion"
-      running={false}
-      sendDisabledReason="Loading…"
-    />,
-  );
-  reopened.rerender(<ChatInput {...props} sessionId="old-completion" running={false} />);
-  await act(async () => {});
-  expect(send).not.toHaveBeenCalled();
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(send.mock.calls[0]).toEqual(expect.arrayContaining(['New queued draft']));
   expect(JSON.parse(chatStorage.getItem('mitzo-queue-old-completion')!)).toMatchObject([
     { text: 'Old queued draft' },
   ]);
-  expect(JSON.parse(chatStorage.getItem('mitzo-queue-new-completion')!)).toMatchObject([
-    { text: 'New queued draft' },
-  ]);
+  view.unmount();
+  render(<ChatInput {...props} sessionId="old-completion" running={false} />);
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(send.mock.calls[1]).toEqual(expect.arrayContaining(['Old queued draft']));
 });
 
 it('drains the next queued draft after completion precedes its delivery receipt', async () => {
@@ -423,13 +430,17 @@ it('uses the same command identity when two views drain one saved draft', async 
       running={false}
     />,
   );
-  await waitFor(() => expect(first).toHaveBeenCalledOnce());
-  await waitFor(() => expect(second).toHaveBeenCalledOnce());
-  expect(first.mock.calls[0][7]).toBe('entry-0');
-  expect(second.mock.calls[0][7]).toBe('entry-0');
+  await waitFor(() =>
+    expect(first.mock.calls.length + second.mock.calls.length).toBeGreaterThan(0),
+  );
+  await act(async () => {});
+  // Either view may hand it off; any dispatch reuses the one saved identity,
+  // which the server deduplicates.
+  for (const call of [...first.mock.calls, ...second.mock.calls]) expect(call[7]).toBe('entry-0');
 });
 it('keeps a definitely rejected queued correction editable and pauses automatic dispatch', async () => {
   seedQueued('stale-queued', ['Correct that']);
+  localStorage.setItem('mitzo-queue-paused:stale-queued', 'true');
   const send = vi.fn(() => true),
     steer = vi.fn((_text, _images, _ctx, receipt) => receipt('failed'));
   render(
@@ -478,24 +489,51 @@ it('waits for the queued dispatch fence to commit before sending and keeps a ref
   expect(send).not.toHaveBeenCalled();
   expect(queuedButton('Resume queue')).toBeDefined();
 });
-it('does not drain another prompt merely because admission is accepted before the next turn starts', async () => {
-  seedQueued('one-per-response', ['First', 'Second']);
+it('hands queued prompts to the server one at a time, the next only after the previous receipt', async () => {
+  seedQueued('one-per-receipt', ['First', 'Second']);
+  const receipts: Array<(status: 'accepted' | 'failed') => void> = [];
   const send = vi.fn((_text, _images, _context, receipt) => {
-    receipt('accepted');
+    receipts.push(receipt);
     return true;
   });
-  const props = {
-    sessionId: 'one-per-response',
-    guardedConversation: true,
-    onSend: send,
-    onStop: vi.fn(),
-  };
-  const view = render(<ChatInput {...props} running />);
-  view.rerender(<ChatInput {...props} running={false} />);
+  render(
+    <ChatInput
+      sessionId="one-per-receipt"
+      guardedConversation
+      onSend={send}
+      onStop={vi.fn()}
+      running
+    />,
+  );
   await waitFor(() => expect(send).toHaveBeenCalledOnce());
   await act(async () => {});
   expect(send).toHaveBeenCalledOnce();
   expect(queuedRegion()).toHaveTextContent('Second');
+  await act(async () => receipts[0]('accepted'));
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  expect(send.mock.calls.map((call) => call[0])).toEqual(['First', 'Second']);
+});
+it('keeps a refused queued prompt visible with Retry and stops automatic dispatch', async () => {
+  seedQueued('refused-queue', ['Refused prompt', 'Later prompt']);
+  const send = vi.fn((_text, _images, _context, receipt) => {
+    receipt('failed');
+    return true;
+  });
+  render(
+    <ChatInput
+      sessionId="refused-queue"
+      guardedConversation
+      onSend={send}
+      onStop={vi.fn()}
+      running
+    />,
+  );
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  await waitFor(() => expect(queuedButton('Resume queue')).toBeDefined());
+  await act(async () => {});
+  expect(send).toHaveBeenCalledOnce();
+  expect(queuedRegion()).toHaveTextContent('Refused prompt');
+  expect(queuedRegion()).toHaveTextContent('Later prompt');
 });
 it('cold-opens a fenced ordinary prompt without replay and explicitly recovers the same identity', async () => {
   localStorage.setItem(

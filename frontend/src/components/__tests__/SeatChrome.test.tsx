@@ -412,6 +412,113 @@ describe('SeatChatRow', () => {
     );
   });
 
+  it('keeps the phone strip to one Seat info chip and Ledgers with the needs-you count', async () => {
+    const onOpenLedgers = vi.fn();
+    render(
+      <SeatChatRow
+        chatId="chat/16a7bade"
+        summaries={seats.seats}
+        onOpenLedgers={onOpenLedgers}
+        compact
+      />,
+    );
+    await settle();
+    const row = screen.getByRole('group', { name: 'Mitzo seat' });
+    expect(row.hasAttribute('data-compact')).toBe(true);
+    const buttons = within(row).getAllByRole('button');
+    expect(buttons).toHaveLength(2);
+    const info = within(row).getByRole('button', {
+      name: /^Mitzo seat info: term 3, 70% context, new term at 75%, next check-in /,
+    });
+    expect(info.textContent).toMatch(/^Term 3.*70%/);
+    expect(info.hasAttribute('data-warn')).toBe(true);
+    const ledgers = within(row).getByRole('button', { name: 'Ledgers, 1 needs you' });
+    // The count is a small badge, not a wrapping "1 needs you" pill.
+    expect(ledgers.textContent).toBe('Ledgers1');
+    fireEvent.click(ledgers);
+    expect(onOpenLedgers).toHaveBeenCalled();
+  });
+
+  it('hides the phone strip while the keyboard is open but keeps a rotation banner', async () => {
+    const stuck = {
+      ...seatSummaryFixture,
+      rotation: {
+        seat: 'mitzo',
+        term: 3,
+        termChatId: 'chat/16a7bade',
+        context: 0.7,
+        stuckSince: at - 60_000,
+        rotatesAt: at + 4 * 60_000,
+        waiting: null,
+        rotation: null,
+        settleAvailable: false as const,
+      },
+    };
+    const view = render(
+      <SeatChatRow
+        chatId="chat/16a7bade"
+        summaries={[stuck]}
+        onOpenLedgers={() => {}}
+        compact
+        keyboardOpen
+      />,
+    );
+    await settle();
+    expect(screen.queryByRole('group', { name: 'Mitzo seat' })).toBeNull();
+    expect(view.container.querySelector('.seat-banner')).not.toBeNull();
+    view.rerender(
+      <SeatChatRow
+        chatId="chat/16a7bade"
+        summaries={[stuck]}
+        onOpenLedgers={() => {}}
+        compact
+        keyboardOpen={false}
+      />,
+    );
+    expect(screen.getByRole('group', { name: 'Mitzo seat' })).toBeTruthy();
+  });
+
+  it('shows a blocked check-in instead of "No check-in" (phone and desktop)', async () => {
+    route('GET', '/api/session-timers', [
+      {
+        id: '75a151d9',
+        sessionId: 'chat/16a7bade',
+        prompt: 'PR-train check-in',
+        intervalMinutes: 30,
+        maxRuns: null,
+        revision: 55,
+        status: 'blocked',
+        createdBy: 'agent',
+        sourceSessionId: 'chat/16a7bade',
+        createdAt: 1,
+        updatedAt: 2,
+        nextRunAt: null,
+        lastRunAt: at - 60 * 60_000,
+        runCount: 53,
+        lastError: 'Timer authorization expired or was revoked. Sign in and resume the timer.',
+      },
+    ]);
+    const view = render(
+      <SeatChatRow chatId="chat/16a7bade" summaries={seats.seats} onOpenLedgers={() => {}} />,
+    );
+    await settle();
+    const chip = screen.getByRole('button', { name: 'Mitzo seat info: check-in blocked' });
+    expect(chip.textContent).toBe('Check-in blocked');
+    expect(chip.hasAttribute('data-warn')).toBe(true);
+    view.unmount();
+    render(
+      <SeatChatRow
+        chatId="chat/16a7bade"
+        summaries={seats.seats}
+        onOpenLedgers={() => {}}
+        compact
+      />,
+    );
+    await settle();
+    const info = screen.getByRole('button', { name: /check-in blocked$/ });
+    expect(info.textContent).toMatch(/blocked$/);
+  });
+
   it('renders nothing for an ordinary chat and makes no request for it', async () => {
     const view = render(
       <SeatChatRow chatId="plain" summaries={seats.seats} onOpenLedgers={() => {}} />,

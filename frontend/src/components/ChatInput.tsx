@@ -1021,11 +1021,15 @@ function ChatInputContent({
     ],
   );
 
-  // Auto-send next queued message when agent finishes its turn
+  // Guarded conversations hand each queued prompt to the server's durable FIFO
+  // straight away, even mid-turn. The server then runs it when the current turn
+  // ends, ahead of timer and peer prompts, whether or not this page is still
+  // open (a backgrounded phone or a reload onto an idle chat no longer strands
+  // it). Other conversations still send on this page's turn-end edge.
+  const serverQueue = !!guardedConversation && !sharedControl;
   useEffect(() => {
     if (
-      prevRunning.current.running &&
-      !running &&
+      (serverQueue || (prevRunning.current.running && !running)) &&
       !sendPending.current &&
       !interruptPending.current &&
       !previewOpen &&
@@ -1056,6 +1060,7 @@ function ChatInputContent({
       prevRunning.current.running = running;
   }, [
     running,
+    serverQueue,
     queuedMessages,
     sendOrdinary,
     dequeue,

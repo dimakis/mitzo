@@ -6,7 +6,8 @@ import { UiIcon } from './UiIcon';
 import { SeatMeter } from './SeatMeter';
 import { BindingRequestBanner } from './SeatChatRow';
 import {
-  nextCheckIn,
+  seatCheckIn,
+  seatCheckInDetail,
   seatMutation,
   useCosSeats,
   useSeatDetail,
@@ -429,7 +430,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
   const current = detail.seat.currentTerm;
   const termChat = current ? sessions.find((session) => session.id === current.chatId) : undefined;
   const usage = readContextUsage(termChat?.contextUsage)?.percentage ?? null;
-  const checkIn = nextCheckIn(timers.value, current?.chatId);
+  const checkIn = seatCheckIn(timers, current?.chatId);
   const needsSnapshotItem = !!current && !detail.seat.telosItemId;
   const history = [...detail.terms].sort((a, b) => b.term - a.term);
   const personal = detail.seat.seatClass === 'personal';
@@ -524,12 +525,12 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         </div>
         <div>
           <dt>Check-ins</dt>
-          <dd>
-            {checkIn?.nextRunAt
-              ? `Next ${formatClock(checkIn.nextRunAt)} · every ${checkIn.intervalMinutes} min (term chat timer)`
-              : timers.error && !timers.value
-                ? 'Timers couldn’t be read.'
-                : 'No check-in timer on the term chat.'}
+          <dd
+            data-tone={
+              checkIn.state === 'blocked' || checkIn.state === 'paused' ? 'warning' : undefined
+            }
+          >
+            {current ? seatCheckInDetail(checkIn) : 'No term chat.'}
           </dd>
         </div>
         <div>

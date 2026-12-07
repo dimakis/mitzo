@@ -404,6 +404,8 @@ interface Scenario {
   needs: 'ok' | 'fail';
   /** Replaces the stored ledgers this scenario serves. */
   ledgers?: Record<string, object>;
+  /** The term chat's check-in timer status (default active). */
+  checkIn?: 'active' | 'blocked';
 }
 const posts: Array<{ path: string; body: unknown }> = [];
 async function serve(page: Page, scenario: Scenario) {
@@ -460,15 +462,20 @@ async function serve(page: Page, scenario: Scenario) {
               intervalMinutes: 30,
               maxRuns: null,
               revision: 1,
-              status: 'active',
               createdBy: 'user',
               sourceSessionId: null,
               createdAt: 1,
               updatedAt: 1,
-              nextRunAt: Date.now() + 25 * 60_000,
               lastRunAt: null,
               runCount: 0,
-              lastError: null,
+              ...(scenario.checkIn === 'blocked'
+                ? {
+                    status: 'blocked',
+                    nextRunAt: null,
+                    lastError:
+                      'Timer authorization expired or was revoked. Sign in and resume the timer.',
+                  }
+                : { status: 'active', nextRunAt: Date.now() + 25 * 60_000, lastError: null }),
             },
           ],
         });
@@ -917,12 +924,19 @@ test('the seat chat shows its row, Ledgers (page on phone, panel on desktop) and
   await page.goto('/chat/seat-term-3');
   const seatRow = page.getByRole('group', { name: 'Mitzo seat' });
   await expect(seatRow.getByRole('button', { name: /Ledgers/ })).toBeVisible();
-  await expect(seatRow.getByText('3 need you')).toBeVisible();
+  // Phone: one line, the needs-you count is a badge on Ledgers and the check-in
+  // joins the Seat info chip. Desktop keeps the three labelled chips.
+  if (isMobile)
+    await expect(seatRow.getByRole('button', { name: 'Ledgers, 3 need you' })).toBeVisible();
+  else await expect(seatRow.getByText('3 need you')).toBeVisible();
   const term = seatRow.getByRole('button', {
-    name: 'Mitzo seat info: term 3, 38% context, new term at 75%',
+    name: /^Mitzo seat info: term 3, 38% context, new term at 75%/,
   });
   await expect(term).toBeVisible();
-  await expect(seatRow.getByRole('button', { name: /next check-in/ })).toContainText('Check-in');
+  await expect(seatRow.getByRole('button', { name: /next check-in/ })).toContainText(
+    isMobile ? /\d/ : 'Check-in',
+  );
+  if (isMobile) await expect(seatRow.getByRole('button')).toHaveCount(2);
   // Every seat-row control keeps a 44px touch target.
   for (const control of await seatRow.getByRole('button').all())
     expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
@@ -1111,4 +1125,115 @@ test('a chat ⋯ menu makes the chat a seat term after confirmation', async ({
       body: expect.objectContaining({ chatId: 'investigator', expectedTerm: 0 }),
     },
   ]);
+});
+
+const blockedCheckIn: Scenario = {
+  seat: { status: 200, body: { seats: allSeats } },
+  needs: 'ok',
+  checkIn: 'blocked',
+};
+
+test('phone seat strip stays one line with a blocked check-in at 390 and 320 px', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  test.skip(!isMobile, 'The desktop seat row is unchanged and covered above.');
+  await serve(page, blockedCheckIn);
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto('/chat/seat-term-3');
+    const seatRow = page.getByRole('group', { name: 'Mitzo seat' });
+    const info = seatRow.getByRole('button', {
+      name: 'Mitzo seat info: term 3, 38% context, new term at 75%, check-in blocked',
+    });
+    const ledgers = seatRow.getByRole('button', { name: 'Ledgers, 3 need you' });
+    await expect(info).toBeVisible();
+    await expect(info).toContainText('blocked');
+    await expect(ledgers).toBeVisible();
+    await expect(ledgers.locator('.seat-chip-count')).toHaveText('3');
+    // One line: both chips share a row and the strip is one touch target tall.
+    const [a, b] = [(await info.boundingBox())!, (await ledgers.boundingBox())!];
+    expect(Math.abs(a.y - b.y)).toBeLessThan(1);
+    for (const box of [a, b]) expect(box.height).toBeGreaterThanOrEqual(43.5);
+    const row = (await seatRow.boundingBox())!;
+    expect(row.height).toBeLessThan(a.height * 1.5);
+    // Seat info takes the remaining width, so Ledgers ends the line.
+    expect(Math.abs(b.x + b.width - (row.x + row.width))).toBeLessThan(1);
+    // The strip keeps its own height in the chat column: whatever follows it
+    // starts below it.
+    const strip = await page.locator('.seat-chat-row-wrap').evaluate((element) => {
+      let sibling = element.nextElementSibling;
+      while (sibling && sibling.getBoundingClientRect().height === 0)
+        sibling = sibling.nextElementSibling;
+      const next = sibling?.getBoundingClientRect();
+      return {
+        shrink: getComputedStyle(element).flexShrink,
+        overlap: next ? element.getBoundingClientRect().bottom - next.top : 0,
+      };
+    });
+    expect(strip.shrink).toBe('0');
+    expect(strip.overlap).toBeLessThanOrEqual(1);
+    await noHorizontalOverflow(page);
+    await page.screenshot({ path: testInfo.outputPath(`seat-strip-phone-${width}.png`) });
+  }
+});
+
+test('phone seat strip hides while the keyboard is open; Seat info explains a blocked check-in', async ({
+  page,
+  isMobile,
+}, testInfo) => {
+  test.skip(!isMobile, 'The desktop seat row has no keyboard state.');
+  await serve(page, blockedCheckIn);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/chat/seat-term-3');
+  await expect(page.getByRole('group', { name: 'Mitzo seat' })).toBeVisible();
+
+  // Keyboard open: the strip gives its line back to the conversation. With no
+  // chat runtime in this fixture the composer is disabled and can't take
+  // focus, so a stand-in text field holds it. The chat's keyboard signal
+  // (lib/keyboard.ts) reads exactly this: a focused editable field and a
+  // visual viewport shorter than the layout.
+  await page.evaluate(() => {
+    const field = document.createElement('textarea');
+    field.setAttribute('aria-label', 'Keyboard stand-in');
+    field.style.position = 'fixed';
+    field.style.bottom = '0';
+    document.body.append(field);
+  });
+  const input = page.getByRole('textbox', { name: 'Keyboard stand-in' });
+  await input.focus();
+  await expect(input).toBeFocused();
+  await page.evaluate(() => {
+    Object.defineProperty(window.visualViewport!, 'height', {
+      value: innerHeight - 336,
+      configurable: true,
+    });
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  // The chat's own keyboard signal first, so a failure says which half broke.
+  await expect(page.locator('.chat-page.keyboard-open')).toHaveCount(1);
+  await expect(page.getByRole('group', { name: 'Mitzo seat' })).toHaveCount(0);
+  await expect(input).toBeFocused();
+  await page.screenshot({ path: testInfo.outputPath('seat-strip-keyboard-open.png') });
+  await page.evaluate(() => {
+    Reflect.deleteProperty(window.visualViewport!, 'height');
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
+  await expect(page.getByRole('group', { name: 'Mitzo seat' })).toBeVisible();
+
+  // Full detail is one tap away: Seat info explains the blocked timer.
+  await page
+    .getByRole('group', { name: 'Mitzo seat' })
+    .getByRole('button', { name: /^Mitzo seat info/ })
+    .click();
+  const dialog = page.getByRole('dialog', { name: 'Mitzo seat' });
+  await expect(
+    dialog.getByText(
+      /^Blocked: the every-30-min term chat timer isn’t running\. Timer authorization expired .* Resume it from Needs you\.$/,
+    ),
+  ).toBeVisible();
+  await page.screenshot({
+    path: testInfo.outputPath('seat-strip-info-blocked.png'),
+    fullPage: true,
+  });
 });

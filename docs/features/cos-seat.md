@@ -437,8 +437,16 @@ into the artifact.
   reads, rotation, Symposium profile and snapshot item.
 - **Seat row** (under the chat header, the term chat only): **Ledgers** with the
   needs-you count, **Term N** with a context meter and a tick at 75%, and the
-  next check-in (the term chat's soonest active timer; seat-owned check-ins
-  arrive with rotation). Former terms and workers get one chip; a pending
+  check-in. The check-in is the term chat's active seat check-in
+  (`seatCheckIn`), else its soonest active timer (hand-made timers from before
+  rotation count). A blocked or paused timer shows as **Check-in blocked** /
+  **paused** (warning), never "No check-in"; Seat info gives the reason and
+  points to Needs you, which resumes blocked timers. "No check-in" means the
+  term chat has no live, blocked or paused timer. On phone the row is one
+  line: a Seat info chip (term, meter, %, check-in) that truncates last, and
+  Ledgers with a needs-you count badge; it is hidden while the keyboard is open
+  (rotation and binding banners still show). Desktop keeps the three labelled
+  chips. Former terms and workers get one chip; a pending
   binding request shows its approval banner. Roles come from the one
   `GET /api/seats` read per saved chat (`workerChatIds`, `formerTerms`,
   `bindingRequests`); a new chat reads nothing. Other chats render nothing.

@@ -362,6 +362,53 @@ it('auto-watches the open PR of a natively pushed branch through one shared-quot
   ).rejects.toThrow('invalid_pull_request');
   await f.controller.close();
 });
+it('registers a local-only task branch only for the PR whose head is exactly its local commit', async () => {
+  const f = await fixture();
+  const original = f.read.getMockImplementation()!;
+  const branch = 'mitzo/repo-f1d5e93b-e95d-8ba7-9d82-ede8a894ad49';
+  let prHead = 'b'.repeat(40);
+  const lookup = `/repos/owner/repo/pulls?state=all&head=${encodeURIComponent(`owner:${branch}`)}&sort=created&direction=desc&per_page=5`;
+  f.read.mockImplementation(async (endpoint, signal, current) => {
+    const response = await original(endpoint, signal, current);
+    return endpoint === lookup
+      ? {
+          ...response,
+          data: [
+            {
+              number: 7,
+              state: 'open',
+              head: { ref: branch, sha: prHead },
+              base: { repo: { name: 'repo', owner: { login: 'owner' } } },
+            },
+          ] as never,
+        }
+      : response;
+  });
+  const discover = () =>
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/repo',
+      branch,
+      headSha: head,
+    });
+  // The PR's head is not this checkout's commit (an unpushed local commit, or
+  // another head): nothing is attributed and the lookup keeps trying.
+  expect(await discover()).toEqual({ found: false, registered: [] });
+  expect(f.controller.watchedRepository('chat', 'owner/repo')).toEqual([]);
+  // Pushed: the PR head is exactly the local commit, so it is watched here.
+  prHead = head;
+  expect(await discover()).toMatchObject({ found: true, registered: [{ pr: 7, started: true }] });
+  expect(f.controller.watchedRepository('chat', 'owner/repo')).toHaveLength(1);
+  await expect(
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/repo',
+      branch,
+      headSha: 'not-a-sha',
+    }),
+  ).rejects.toThrow('invalid_pull_request');
+  await f.controller.close();
+});
 it('finishes an auto-Watch start that failed after the PR was registered', async () => {
   const f = await fixture();
   // A registration whose standing start failed (e.g. connection_busy) is left

@@ -531,9 +531,12 @@
   background: var(--color-text);
 }
 
-/* Seat row under the chat header, like the Telos context row. */
+/* Seat row under the chat header. Like the Telos context row, it keeps its own
+   height in the chat's flex column instead of being squeezed when the
+   transcript is long. */
 .seat-chat-row-wrap {
   display: grid;
+  flex-shrink: 0;
   gap: var(--space-2);
   padding: 0 var(--space-3) var(--space-2);
 }
@@ -564,6 +567,64 @@
 .seat-chip[data-warn] {
   border-color: color-mix(in srgb, var(--color-warning) 45%, var(--color-border));
   color: var(--color-warning);
+}
+/* Phone: the term chat's chips stay on one line. Seat info (term, context,
+   check-in) takes the remaining width and its text truncates with an
+   ellipsis; Ledgers keeps its needs-you count whole. A former-term or worker
+   chip truncates its label the same way; Open Term N stays whole. */
+.seat-chat-row-wrap[data-compact] {
+  padding-bottom: var(--space-1);
+}
+.seat-chat-row-wrap[data-compact] .seat-chat-row {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.seat-chat-row-wrap[data-compact] .seat-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: var(--space-1);
+  overflow: hidden;
+}
+.seat-chat-row-wrap[data-compact] .seat-chip-summary {
+  flex: 1 1 auto;
+}
+.seat-chat-row-wrap[data-compact] .seat-chip-ledgers,
+.seat-chat-row-wrap[data-compact] .seat-chip-successor {
+  flex: 0 0 auto;
+}
+.seat-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.seat-chip-fixed {
+  flex-shrink: 0;
+}
+.seat-chip > svg {
+  flex-shrink: 0;
+}
+.seat-chip-count {
+  flex-shrink: 0;
+  min-width: calc(var(--space-4) + var(--space-1));
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-control);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: calc(var(--space-4) + var(--space-1));
+  text-align: center;
+  color: var(--color-warning);
+  background: color-mix(in srgb, var(--color-warning) 14%, transparent);
+}
+/* The narrowest phones keep the Ledgers icon and count; its name stays accessible. */
+@media (max-width: 359px) {
+  .seat-chat-row-wrap[data-compact] .seat-chip-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 }
 .seat-chip:focus-visible,
 .cos-seat-info:focus-visible,
@@ -833,6 +894,9 @@
 .seat-kv dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+.seat-kv dd[data-tone='warning'] {
+  color: var(--color-warning);
 }
 .seat-list {
   margin: 0;
