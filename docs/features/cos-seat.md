@@ -610,7 +610,16 @@ not the truth.
   the charter is never restated) → open items with next steps → decisions and
   why → failed attempts → dated facts (oldest first, with re-verify flags).
 - **Rotation at 65%** (was 75%), between turns only (the trigger waits while
-  the term is busy). Seats that stored their own `contextPercent` keep it.
+  the term is busy). A seat follows the default unless it chose another
+  policy: the store keeps `rotation` null for the default, and an edit that
+  does not name a policy (title, scope, Telos item) keeps what is stored.
+  Before this, every edit stored the policy it was shown, so seats that never
+  chose a threshold held the old default verbatim; a one-time migration
+  (`seat_meta` `rotation_default_65`) returns stored `{auto, 75}` to the
+  default. A deliberate 75 cannot be told apart from that, so set 75 again in
+  Manage seats if wanted. The per-turn snapshot puts `by`, `at`, `age` and
+  `reverify` before `data`, so cutting a long row at 600 characters only ever
+  removes data.
 - **Not in this change:** a cheaper check-in loop. The CoS seat measured about
   78 check-ins in term 1 each adding 2–3 KB of PR and timer output to context;
   that, more than ledger reads, drove the term to rotation. The follow-up

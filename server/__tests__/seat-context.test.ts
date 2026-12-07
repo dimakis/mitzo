@@ -178,11 +178,36 @@ describe('observeSeatContext', () => {
     expect(fresh).toMatch(/"key":"i-fresh".*"age":"0m"/);
     expect(fresh).not.toContain('"reverify":true');
     expect(fresh).toContain('rows marked reverify are hand-written facts');
+    // A long row is cut at 600 characters, but only its data: the age and the
+    // re-verify flag come first and always survive.
+    seats.append({
+      seatId: 'mitzo',
+      ledger: 'incidents',
+      chatId: 'term-1',
+      expectedRevision: 1,
+      requestId: uuid(),
+      source: 's',
+      entries: [
+        {
+          key: 'i-long',
+          data: {
+            incident: 'x'.repeat(1000),
+            status: 'open',
+            nextStep: { who: 'term', what: 'y'.repeat(500) },
+          },
+        },
+      ],
+    });
     const later = Date.now() + 25 * 60 * 60_000;
     const spy = vi.spyOn(Date, 'now').mockReturnValue(later);
     try {
       const stale = observeSeatContext('term-1')!.snapshot;
-      expect(stale).toMatch(/"key":"i-fresh".*"age":"25h","reverify":true/);
+      expect(stale).toMatch(
+        /"key":"i-fresh","by":"term-1","at":"[^"]+","age":"25h","reverify":true/,
+      );
+      const long = stale.split('\n').find((row) => row.includes('"key":"i-long"'))!;
+      expect(long).toMatch(/"age":"25h","reverify":true/);
+      expect(long).toContain('…(truncated; read the Ledger tool)');
     } finally {
       spy.mockRestore();
     }

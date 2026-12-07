@@ -392,6 +392,33 @@ export class SeatStore {
     add('seats', 'rotation', 'TEXT');
     add('seats', 'symposium_profile_id', 'TEXT');
     add('seats', 'revision', 'INTEGER NOT NULL DEFAULT 0');
+    // Rotation default 65% (7 Dec 2026, was 75%). Every edit used to store the
+    // policy it was shown, so seats that never chose a threshold hold the old
+    // default verbatim. Return those to "follow the default" once. A stored
+    // value is indistinguishable from an operator who picked 75 by hand; the
+    // decision is to follow Dimitri's new default, and an operator can set
+    // 75 again in Manage seats.
+    if (!this.db.prepare("SELECT 1 FROM seat_meta WHERE key='rotation_default_65'").get())
+      this.db
+        .transaction(() => {
+          this.db
+            .prepare('UPDATE seats SET rotation=NULL WHERE rotation=?')
+            .run(JSON.stringify({ mode: 'auto', contextPercent: 75 }));
+          this.db
+            .prepare("INSERT INTO seat_meta (key, value) VALUES ('rotation_default_65', ?)")
+            .run(String(this.now()));
+        })
+        .immediate();
+  }
+
+  /**
+   * The rotation column for a policy: null means "follow the default", so a
+   * later change of the default reaches the seat. Choosing the default itself
+   * keeps following it.
+   */
+  private rotationColumn(policy: SeatRotationPolicy | null): string | null {
+    if (!policy || isDeepStrictEqual(policy, DEFAULT_SEAT_ROTATION_POLICY)) return null;
+    return JSON.stringify(policy);
   }
 
   /**
@@ -798,7 +825,7 @@ export class SeatStore {
             seatClass,
             this.nextSort(),
             JSON.stringify(labels),
-            rotation ? JSON.stringify(rotation) : null,
+            this.rotationColumn(rotation),
             input.symposiumProfileId ?? null,
             input.charter?.trim() || null,
             input.workerCharter?.trim() || null,
@@ -895,7 +922,16 @@ export class SeatStore {
             input.scope?.trim() ?? seat.scope,
             seatClass,
             JSON.stringify(labels),
-            JSON.stringify(input.rotation ? this.rotationPolicy(input.rotation) : seat.rotation),
+            // Only a supplied policy is written; otherwise the stored column
+            // (null = follow the default) is kept, so editing a title or the
+            // Telos item never pins today's default.
+            input.rotation
+              ? this.rotationColumn(this.rotationPolicy(input.rotation))
+              : (
+                  this.db.prepare('SELECT rotation FROM seats WHERE id=?').get(id) as {
+                    rotation: string | null;
+                  }
+                ).rotation,
             input.symposiumProfileId === undefined
               ? seat.symposiumProfileId
               : input.symposiumProfileId,

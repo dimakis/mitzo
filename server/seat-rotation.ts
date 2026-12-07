@@ -731,6 +731,8 @@ export class SeatRotationService {
       reason: rotation.reason,
       fromTerm,
       needsYou: this.ports.needsYouCount?.(seat.id) ?? null,
+      // Ages and re-verify flags use the rotation's clock, like the store's.
+      now: this.now(),
     });
     const frozen = { config, prompt, title };
     this.ports.seats.updateRotationPlan(rotation.id, frozen);

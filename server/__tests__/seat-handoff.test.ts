@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_SEAT_ROTATION_POLICY,
@@ -221,6 +222,40 @@ describe('schema', () => {
     expect(SEAT_ROTATION_CONTEXT_THRESHOLD).toBe(0.65);
     const updated = store.updateSeat('cos', { rotation: { mode: 'auto', contextPercent: 75 } });
     expect(updated.rotation.contextPercent).toBe(75);
+  });
+
+  it('never pins the default: edits keep "follow the default", and old saved defaults migrate', () => {
+    const column = (id: string) => {
+      const db = new Database(join(dir, 'seats.db'), { readonly: true });
+      try {
+        return (
+          db.prepare('SELECT rotation FROM seats WHERE id=?').get(id) as { rotation: string | null }
+        ).rotation;
+      } finally {
+        db.close();
+      }
+    };
+    // Editing anything else, or saving the form with the default, stores no policy.
+    store.updateSeat('cos', { title: 'PR train 2' });
+    store.updateSeat('cos', { rotation: { ...DEFAULT_SEAT_ROTATION_POLICY } });
+    expect(column('cos')).toBeNull();
+    store.updateSeat('cos', { rotation: { mode: 'manual', contextPercent: 70 } });
+    store.updateSeat('cos', { scope: 'Still manual' });
+    expect(JSON.parse(column('cos')!)).toEqual({ mode: 'manual', contextPercent: 70 });
+    // A database from before 65%: seats that stored the old default verbatim
+    // follow the new default after the one-time migration; others keep theirs.
+    store.createSeat({ id: 'old', title: 'Old', rotation: { mode: 'manual', contextPercent: 70 } });
+    store.close();
+    const db = new Database(join(dir, 'seats.db'));
+    db.prepare("UPDATE seats SET rotation=? WHERE id='old'").run(
+      JSON.stringify({ mode: 'auto', contextPercent: 75 }),
+    );
+    db.prepare("DELETE FROM seat_meta WHERE key='rotation_default_65'").run();
+    db.close();
+    store = new SeatStore(join(dir, 'seats.db'), () => clock);
+    expect(column('old')).toBeNull();
+    expect(store.seat('old').rotation).toEqual({ mode: 'auto', contextPercent: 65 });
+    expect(store.seat('cos').rotation).toEqual({ mode: 'manual', contextPercent: 70 });
   });
 });
 

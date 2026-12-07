@@ -120,17 +120,19 @@ function termSnapshot(runtime: SeatLedgerRuntime, seat: SeatRecord, now: number)
     const view = runtime.seats.ledger(seat.id, ledger) as { entries: SeatLedgerEntry[] };
     const { shown, note } = rowsFor(ledger, view.entries);
     // The seat's own class is the default label; only a different one is shown.
-    // Dated facts: every row carries its age; stale hand-written rows say re-verify.
+    // Dated facts: every row carries its age; stale hand-written rows say
+    // re-verify. Metadata comes before `data`, so cutting a long row at
+    // ROW_CHARS only ever removes data, never the age or the flag.
     const all = shown.map(
       (row) =>
         `- ${json({
           key: row.key,
-          data: row.data,
-          ...(row.label !== seat.seatClass ? { label: row.label } : {}),
           by: row.updatedBy,
           at: iso(row.updatedAt),
           age: seatRowAge(row.updatedAt, now),
           ...(seatRowNeedsReverify(ledger, row, now) ? { reverify: true } : {}),
+          ...(row.label !== seat.seatClass ? { label: row.label } : {}),
+          data: row.data,
         })}`,
     );
     const total = all.reduce((sum, line) => sum + line.length + 1, 0);
