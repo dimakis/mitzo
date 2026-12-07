@@ -461,11 +461,17 @@ export function createPrMonitorController(options: Options) {
    * managed publisher) and watch every open one in this chat. One background
    * list read through the shared quota owner; registration then reuses
    * autoRegister, so a Watch the operator stopped stays stopped. `found` is
-   * true when any PR (open or finished) exists for the branch. */
+   * true when any PR (open or finished) exists for the branch.
+   *
+   * `headSha` (a local-only repository-task branch, whose push left no
+   * remote-tracking ref): only a PR whose head is exactly that commit counts,
+   * for registration and for `found`, so an unpushed local commit keeps
+   * looking and nothing else is attributed to this chat. */
   async function discoverBranch(input: {
     conversationId: string;
     repository: string;
     branch: string;
+    headSha?: string;
   }) {
     if (closed) throw Error('authority_unavailable');
     const owner = options.ownerLogin?.(input.conversationId);
@@ -478,7 +484,8 @@ export function createPrMonitorController(options: Options) {
       !/^[\w.-]{1,100}$/.test(repoOwner) ||
       !/^[\w.-]{1,100}$/.test(name) ||
       !/^[\w./-]{1,255}$/.test(input.branch) ||
-      input.branch.includes('..')
+      input.branch.includes('..') ||
+      (input.headSha !== undefined && !/^[a-f0-9]{40}$/.test(input.headSha))
     )
       throw Error('invalid_pull_request');
     const execution = options.execution(input.conversationId);
@@ -519,6 +526,7 @@ export function createPrMonitorController(options: Options) {
       .filter(
         (p) =>
           p.head.ref === input.branch &&
+          (input.headSha === undefined || p.head.sha === input.headSha) &&
           p.base.repo.owner.login.toLowerCase() === repoOwner.toLowerCase() &&
           p.base.repo.name.toLowerCase() === name.toLowerCase(),
       );

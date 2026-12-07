@@ -5,7 +5,8 @@ import { MemoryRouter } from 'react-router-dom';
 import type { SeatDetail } from '@mitzo/protocol';
 import { SeatLedgers } from '../SeatLedgers';
 import { SeatChatRow } from '../SeatChatRow';
-import { SeatBindDialog, SeatInfoDialog } from '../SeatDialogs';
+import { SeatBindDialog, SeatDialogHost, SeatInfoDialog } from '../SeatDialogs';
+import { closeSeatDialog } from '../../lib/seat-dialogs';
 import {
   personalSeatFixture,
   seatSummaryFixture,
@@ -662,6 +663,24 @@ describe('Seat info', () => {
     expect(
       within(banner).getByRole('button', { name: 'Make Next orchestrator the Mitzo term' }),
     ).toBeTruthy();
+  });
+
+  it('shows where each charter comes from and opens the charter editor', async () => {
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+        <SeatDialogHost />
+      </MemoryRouter>,
+    );
+    await settle();
+    const section = screen.getByRole('region', { name: 'Charter' });
+    expect(within(section).getByText('Built-in default for this seat')).toBeTruthy();
+    expect(within(section).getByText('Default')).toBeTruthy();
+    expect(section.textContent).toContain('You are the Mitzo seat');
+    fireEvent.click(within(section).getByRole('button', { name: 'Edit charter' }));
+    await settle();
+    expect(screen.getByRole('heading', { name: 'Mitzo charter' })).toBeTruthy();
+    closeSeatDialog();
   });
 
   it('shows term history with receipts, predecessors, workers, check-ins and guardrails', async () => {

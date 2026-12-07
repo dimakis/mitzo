@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { access, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 import { createLogger } from './logger.js';
 
@@ -18,6 +18,11 @@ export type PushedBranch = {
   headSha: string;
   /** Committer time of that head, ms since epoch. */
   committedAt: number;
+  /** The repository-task worktree's own feature branch (`mitzo/repo-<id>`). */
+  ownTask?: boolean;
+  /** No remote-tracking ref: headSha is the local head, and a PR registers
+   * only when its head is exactly that commit. */
+  localOnly?: boolean;
 };
 type Watched = { subscriptionId: string; lifecycle: string; headSha: string | null };
 export type PrBranchDiscoveryPorts = {
@@ -29,10 +34,13 @@ export type PrBranchDiscoveryPorts = {
   pushedBranches(cwd: string): Promise<PushedBranch[]>;
   watched(conversationId: string, repository: string): Watched[];
   refreshSoon(conversationId: string, subscriptionId: string): boolean;
+  /** `headSha`: register only an open PR whose head is exactly this commit
+   * (a local-only branch, where no remote-tracking ref proves the push). */
   discover(input: {
     conversationId: string;
     repository: string;
     branch: string;
+    headSha?: string;
   }): Promise<{ found: boolean; registered: { pr: number; started: boolean }[] }>;
   now?(): number;
 };
@@ -53,6 +61,16 @@ const NUDGE_SPACING_MS = 60_000;
  * consuming an attempt. */
 const TRANSIENT = new Set(['conversation_busy', 'connection_busy', 'quota_delayed']);
 const NOT_WATCHABLE = new Set(['connection_unavailable', 'connection_ambiguous']);
+/** A repository no single read-only connection covers is retried this often,
+ * so adding it to the connection takes effect without a new push. */
+export const PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS = 1_800_000;
+/** A local-only branch cannot see its push (no remote-tracking ref), so it
+ * keeps looking every 10 minutes at most until its PR appears. */
+export const PR_DISCOVERY_LOCAL_RETRY_CAP_MS = 600_000;
+const retryDelay = (attempts: number, localOnly?: boolean) => {
+  const delay = PR_DISCOVERY_RETRY_MS[Math.min(attempts, PR_DISCOVERY_RETRY_MS.length - 1)];
+  return localOnly ? Math.min(delay, PR_DISCOVERY_LOCAL_RETRY_CAP_MS) : delay;
+};
 
 type Entry = {
   sha: string;
@@ -72,6 +90,8 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
   const entries = new Map<string, Entry>();
   const nudged = new Map<string, number>();
   const unreadable = new Set<string>();
+  /** Repositories already reported as not watchable (one warning each). */
+  const notWatchable = new Set<string>();
   let lastScan = -Infinity;
   let running: Promise<void> | undefined;
   let closed = false;
@@ -160,7 +180,9 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
             conversationId: chat.conversationId,
             repository: b.repository,
             branch: b.branch,
+            ...(b.localOnly ? { headSha: b.headSha } : {}),
           });
+          notWatchable.delete(b.repository.toLowerCase());
           if (result.registered.length)
             log.info('PR Watch registered for a pushed branch', {
               stage: 'discover',
@@ -171,9 +193,7 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
             });
           if (result.found) entry.resolved = true;
           else {
-            entry.nextLookupAt =
-              at +
-              PR_DISCOVERY_RETRY_MS[Math.min(entry.attempts, PR_DISCOVERY_RETRY_MS.length - 1)];
+            entry.nextLookupAt = at + retryDelay(entry.attempts, b.localOnly);
             entry.attempts++;
           }
         } catch (error) {
@@ -185,20 +205,26 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
             entry.nextLookupAt = at + PR_DISCOVERY_SCAN_MS;
             continue;
           }
-          // No single read-only connection covers this repository: an expected
-          // configuration state, reported once per pushed head, not retried.
+          // No single read-only connection covers this repository. PRs there stay
+          // unwatched until the operator adds it, so say so once per repository
+          // (a warning: this silently left mgmt PRs unwatched) and retry slowly
+          // without consuming attempts, so a connection change takes effect.
           if (NOT_WATCHABLE.has(code)) {
-            entry.resolved = true;
-            log.info('Pushed branch is not watchable without one read-only GitHub connection', {
-              stage: 'discover',
-              code,
-              conversationId: chat.conversationId,
-              repository: b.repository,
-            });
+            entry.nextLookupAt = at + PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS;
+            const repository = b.repository.toLowerCase();
+            if (!notWatchable.has(repository)) {
+              notWatchable.add(repository);
+              log.warn('Pushed branch is not watchable without one read-only GitHub connection', {
+                stage: 'discover',
+                code,
+                conversationId: chat.conversationId,
+                repository: b.repository,
+                remedy: 'Add the repository to exactly one read-only GitHub connection',
+              });
+            }
             continue;
           }
-          entry.nextLookupAt =
-            at + PR_DISCOVERY_RETRY_MS[Math.min(entry.attempts, PR_DISCOVERY_RETRY_MS.length - 1)];
+          entry.nextLookupAt = at + retryDelay(entry.attempts, b.localOnly);
           entry.attempts++;
           log.warn('PR Watch branch lookup did not complete', {
             stage: 'discover',
@@ -248,21 +274,45 @@ export function githubRepositoryFromRemote(url: string): string | null {
 }
 
 const DEFAULT_BRANCHES = new Set(['main', 'master', 'HEAD']);
+const REPOSITORY_TASK_DIRECTORY = /^repo-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/**
+ * The branch Mitzo created for a repository-task worktree: the directory is
+ * `repo-<workspace id>` and its feature branch `mitzo/repo-<workspace id>`
+ * (local-repository-allocation-facts). The id is unique to that workspace, so
+ * no other chat's branch can carry this name. Null for any other checkout.
+ */
+export function repositoryTaskBranch(directory: string): string | null {
+  const name = basename(directory);
+  return REPOSITORY_TASK_DIRECTORY.test(name) ? `mitzo/${name}` : null;
+}
 /** Parse `git for-each-ref` output (see readPushedBranches). Candidates: the
  * current branch's upstream, the same-named remote branch, and any remote
- * branch pointing at the current head (e.g. `git push origin HEAD:topic`). */
+ * branch pointing at the current head (e.g. `git push origin HEAD:topic`).
+ *
+ * `ownTaskBranch` (repositoryTaskBranch of this checkout) adds the workspace's
+ * own feature branch when it is checked out but has no remote-tracking ref:
+ * pushes from a linked worktree (write-protected shared storage) or through
+ * the managed publisher record none. Its head is the local commit, so a PR
+ * must match it exactly (`localOnly`). A head that is still the base (equal to
+ * a remote branch, e.g. origin/main) has nothing to look up. */
 export function pushedBranchesFromRefs(
   directory: string,
   repository: string,
   output: string,
+  ownTaskBranch: string | null = null,
 ): PushedBranch[] {
-  let head: { sha: string; branch: string; upstream: string } | undefined;
+  let head: { sha: string; branch: string; upstream: string; committedAt: number } | undefined;
   const remote = new Map<string, { sha: string; committedAt: number }>();
   for (const line of output.split('\n')) {
     const [marker, ref, sha, date, upstream] = line.split('\t');
     if (!ref || !sha || !/^[a-f0-9]{40}$/.test(sha)) continue;
     if (ref.startsWith('refs/heads/') && marker === '*')
-      head = { sha, branch: ref.slice(11), upstream: upstream ?? '' };
+      head = {
+        sha,
+        branch: ref.slice(11),
+        upstream: upstream ?? '',
+        committedAt: Number(date) * 1000 || 0,
+      };
     else if (ref.startsWith('refs/remotes/origin/'))
       remote.set(ref.slice(20), { sha, committedAt: Number(date) * 1000 || 0 });
   }
@@ -271,7 +321,7 @@ export function pushedBranchesFromRefs(
   if (head.upstream.startsWith('refs/remotes/origin/')) names.add(head.upstream.slice(20));
   names.add(head.branch);
   for (const [name, r] of remote) if (r.sha === head.sha) names.add(name);
-  return [...names]
+  const result: PushedBranch[] = [...names]
     .filter((name) => !DEFAULT_BRANCHES.has(name) && remote.has(name))
     .map((name) => ({
       directory,
@@ -279,7 +329,24 @@ export function pushedBranchesFromRefs(
       branch: name,
       headSha: remote.get(name)!.sha,
       committedAt: remote.get(name)!.committedAt,
+      ...(name === ownTaskBranch ? { ownTask: true } : {}),
     }));
+  if (
+    ownTaskBranch &&
+    head.branch === ownTaskBranch &&
+    !remote.has(ownTaskBranch) &&
+    ![...remote.values()].some((r) => r.sha === head!.sha)
+  )
+    result.push({
+      directory,
+      repository,
+      branch: ownTaskBranch,
+      headSha: head.sha,
+      committedAt: head.committedAt,
+      ownTask: true,
+      localOnly: true,
+    });
+  return result;
 }
 
 const git = async (directory: string, args: string[]) =>
@@ -349,8 +416,17 @@ export async function readPushedBranches(cwd: string): Promise<PushedBranch[]> {
       'refs/heads',
       'refs/remotes/origin',
     ]);
-    for (const candidate of pushedBranchesFromRefs(directory, repository, refs))
-      if (await pushedFromHere(directory, candidate.branch)) result.push(candidate);
+    // Another branch counts only when its reflog shows this checkout pushed it,
+    // so fetching or checking out another chat's PR never makes this chat its
+    // owner. The workspace's own task branch is unique to it and needs no reflog.
+    for (const candidate of pushedBranchesFromRefs(
+      directory,
+      repository,
+      refs,
+      repositoryTaskBranch(directory),
+    ))
+      if (candidate.ownTask || (await pushedFromHere(directory, candidate.branch)))
+        result.push(candidate);
   }
   return result;
 }
