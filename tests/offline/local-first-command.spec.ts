@@ -1,4 +1,3 @@
-import { reviewQueuedDrafts, closeComposerStatus } from '../support/composer-status';
 import { readChatStorage } from '../support/persisted-chat-storage';
 import { navigateWithServiceHealth } from '../support/service-health-navigation';
 import {
@@ -807,12 +806,9 @@ test('Local conversation: future thinking and queued command retain independent 
   await page.getByRole('button', { name: 'Done', exact: true }).click();
   await page.getByRole('textbox', { name: 'Message Mitzo' }).fill('Queued follow-up');
   await page.getByRole('button', { name: 'Queue message', exact: true }).click();
-  await reviewQueuedDrafts(page);
-  await expect(page.getByRole('region', { name: 'Up next' })).toBeVisible();
-  await closeComposerStatus(page);
-  expect(fixture.requests).toHaveLength(1);
-  await emitLocalState(page, 'idle');
+  // Handed to the server's own queue mid-turn; it runs after this turn without the page.
   await expect.poll(() => fixture.requests.length).toBe(2);
+  await emitLocalState(page, 'idle');
   expect(fixture.requests).toMatchObject([
     { sessionId, selection: { thinking: 'high' }, payload: { text: 'First follow-up' } },
     { sessionId, selection: { thinking: 'low' }, payload: { text: 'Queued follow-up' } },
@@ -907,12 +903,8 @@ test('OpenShell conversation: default route starts and continues without legacy 
   ).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Queue message', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Queue message', exact: true }).click();
-  await reviewQueuedDrafts(page);
-  await expect(page.getByRole('region', { name: 'Up next' })).toBeVisible();
-  await closeComposerStatus(page);
-  expect(fixture.requests).toHaveLength(1);
-  await emitLocalState(page, 'idle');
   await expect.poll(() => fixture.requests.length).toBe(2);
+  await emitLocalState(page, 'idle');
   expect(fixture.requests).toMatchObject([
     { runOn: 'openshell', capabilityRevision: 'sandbox-caps-r1', selection: { thinking: 'low' } },
     {
