@@ -267,13 +267,17 @@ export async function connectDevice(baseUrl: string, token?: string) {
     pendingPermission: (timeoutMs?: number) =>
       until(() => store.getState().messages.permission, 'permission request', timeoutMs),
     /**
-     * Cut the event stream as a lost network would, for `outageMs`; the client
-     * notices and reconnects by itself, as a phone's EventSource does.
+     * Delay this device's applied-event acknowledgements for `ms`. Keep it
+     * under the client's 10 s acknowledgement timeout: past it, the client
+     * treats the acknowledgement as failed and reconnects.
      */
-    /** Delay this device's applied-event acknowledgements for `ms`. */
     holdAcks: (ms: number) => {
       ackHeldUntil = Date.now() + ms;
     },
+    /**
+     * Cut the event stream as a lost network would, for `outageMs`; the client
+     * notices and reconnects by itself, as a phone's EventSource does.
+     */
     dropStream: (outageMs = 0) => {
       for (const source of wire.sources) source.drop(outageMs);
     },

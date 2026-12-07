@@ -112,20 +112,35 @@ describe.skipIf(!parityAvailable)('connection drop and reconnect', () => {
   // The server delivers at least once: every 5 s it re-sends events after the
   // client's last acknowledged one. A phone that acknowledges slowly therefore
   // receives events again, possibly after later ones. Seen intermittently in
-  // CI (seq 51 again after 52). Holding the acknowledgements makes it certain.
+  // CI (seq 51 again after 52). Holding the acknowledgements for 8 s makes it
+  // certain: longer than the 5 s retry interval, shorter than the client's
+  // 10 s acknowledgement timeout, after which it would reconnect instead.
   it('re-delivered events before a slow acknowledgement are applied once', async () => {
     const { sessionId, device, watcher } = await sharedChat();
     const t = tag();
     const witness = `${parity.server.dirs.workspace}/redelivery-${t}`;
-    device.holdAcks(12_000);
+    const streams = device.streamCount;
+    const mark = device.wire.length;
+    const held = Date.now() + 8_000;
+    device.holdAcks(8_000);
     device.send(bashTurn(t, witness));
     await device.until(() => answered(device, t).length > 0, 'answer', 30_000);
+    // The re-delivery arrives while acknowledgements are still held, so it
+    // comes from the server's periodic retry, not from a later reconnect.
     await device.until(
       () => deliveries(device, sessionId).repeats.length > 0,
       'a delivery retry while acknowledgements are held',
-      15_000,
+      Math.max(1, held - Date.now()),
     );
     await device.idle();
+    // Same stream throughout: no reconnect, no reconnect snapshot.
+    expect(device.streamCount).toBe(streams);
+    expect(device.streamEnds).toEqual([]);
+    expect(
+      device.wire
+        .slice(mark)
+        .some((m) => m.type === 'session_reconnect_snapshot' || m.type === 'welcome'),
+    ).toBe(false);
     await watcher.until(() => answered(watcher, t).length > 0, 'watcher answer');
     await watcher.idle();
     await pause(1_000);
