@@ -62,7 +62,7 @@ export type { ProtocolCallbacks, ProtocolParserState, ParseResult } from './prot
 export type { ServerMessage, WsMsg } from './server-messages.js';
 
 // API client
-export { MitzoApiClient, parseToolLibraryStatus } from './api-client.js';
+export { MitzoApiClient, parseStartupContextStatus, parseToolLibraryStatus } from './api-client.js';
 export { sessionRoutes } from './session-routes.js';
 export { CollaborationApiClient, CollaborationApiError } from './collaboration-api.js';
 export {
@@ -88,6 +88,7 @@ export type {
   SessionMetaResponse,
   ToolLibraryMissingSource,
   ToolLibraryStatus,
+  StartupContextStatus,
 } from './api-client.js';
 
 // WS connection (v2)

@@ -5,6 +5,9 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { SessionRuntimeError, findSessionRuntimeError } from './session-runtime-error.js';
 import { isDeepStrictEqual } from 'node:util';
+import { performance } from 'node:perf_hooks';
+import { createLogger } from './logger.js';
+import { beginOperationObservation } from './operation-observation.js';
 import {
   parsePortableSpokePolicy,
   parsePortableSpokePolicyText,
@@ -168,6 +171,35 @@ export function knowledgePublicationFailure(error: unknown): {
   return result('unexpected_failure');
 }
 
+const timingLog = createLogger('knowledge-publication');
+type SelectionStage = 'publisher_request' | 'publication_verify' | 'adapter' | 'bundle_check';
+/** One `knowledge.<stage>` span per selection stage, and a log line naming the
+ * stage when it is slow or fails. Fixed labels only; never paths or bodies. */
+async function timed<T>(stage: SelectionStage, fresh: boolean, work: () => Promise<T>) {
+  const observation = beginOperationObservation(`knowledge.${stage}`, {
+    'knowledge.fresh': fresh,
+  });
+  const started = performance.now();
+  let failed = false;
+  try {
+    return await observation.run(work);
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    const elapsedMs = Math.round(performance.now() - started);
+    observation.annotate({ 'phase.elapsed_ms': elapsedMs });
+    observation.end(failed);
+    if (failed || elapsedMs >= 500)
+      timingLog.info('Knowledge selection stage completed', {
+        stage,
+        fresh,
+        elapsedMs,
+        outcome: failed ? 'failed' : 'success',
+      });
+  }
+}
+
 export class KnowledgePublicationBridge {
   private readonly config: KnowledgePublicationBridgeConfig;
   private readonly url: string;
@@ -218,41 +250,44 @@ export class KnowledgePublicationBridge {
 
   private async select(signal: AbortSignal, fresh: boolean): Promise<KnowledgeBundleSelection> {
     signal.throwIfAborted();
-    let response: Response;
-    try {
-      response = await this.fetcher(
-        this.url + '/api/publications/' + this.config.source.id + (fresh ? '/reconcile' : ''),
-        {
-          method: fresh ? 'POST' : 'GET',
-          redirect: 'error',
-          headers: { authorization: 'Bearer ' + this.config.token },
-          signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
-        },
+    const selection = await timed('publisher_request', fresh, async () => {
+      let response: Response;
+      try {
+        response = await this.fetcher(
+          this.url + '/api/publications/' + this.config.source.id + (fresh ? '/reconcile' : ''),
+          {
+            method: fresh ? 'POST' : 'GET',
+            redirect: 'error',
+            headers: { authorization: 'Bearer ' + this.config.token },
+            signal: AbortSignal.any([signal, AbortSignal.timeout(180000)]),
+          },
+        );
+      } catch (error) {
+        signal.throwIfAborted();
+        throw new KnowledgePublicationUnavailableError('publisher_unreachable', undefined, error);
+      }
+      if (!response.ok)
+        throw new KnowledgePublicationUnavailableError('publisher_status', response.status);
+      return stage('publisher_response_invalid', signal, () =>
+        this.readSelection(response, signal),
       );
-    } catch (error) {
-      signal.throwIfAborted();
-      throw new KnowledgePublicationUnavailableError('publisher_unreachable', undefined, error);
-    }
-    if (!response.ok)
-      throw new KnowledgePublicationUnavailableError('publisher_status', response.status);
-    const selection = await stage('publisher_response_invalid', signal, () =>
-      this.readSelection(response, signal),
-    );
-    const manifest = await stage('publication_rejected', signal, () =>
-      this.verify(selection, signal),
+    });
+    const manifest = await timed('publication_verify', fresh, () =>
+      stage('publication_rejected', signal, () => this.verify(selection, signal)),
     );
     signal.throwIfAborted();
-    let bundle: Omit<KnowledgeBundleSelection, 'baselineSha256'>;
-    try {
-      bundle = await this.adapt(selection, signal);
-    } catch (error) {
-      signal.throwIfAborted();
-      // Retain the cause privately; wrappers can preserve a reviewed diagnosis
-      // without copying adapter output or granting permission to resend.
-      throw new SessionRuntimeError('knowledge_unavailable', { cause: error });
-    }
-    return stage('adapter_failed', signal, () =>
-      this.checkBundle(bundle, selection, manifest, signal),
+    const bundle = await timed('adapter', fresh, async () => {
+      try {
+        return await this.adapt(selection, signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        // Retain the cause privately; wrappers can preserve a reviewed diagnosis
+        // without copying adapter output or granting permission to resend.
+        throw new SessionRuntimeError('knowledge_unavailable', { cause: error });
+      }
+    });
+    return timed('bundle_check', fresh, () =>
+      stage('adapter_failed', signal, () => this.checkBundle(bundle, selection, manifest, signal)),
     );
   }
 
