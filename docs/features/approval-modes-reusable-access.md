@@ -185,13 +185,13 @@ audit logs (5 Dec 13:41 to 7 Dec 17:07) found 202 cards in Auto chats, none
 denied and 45 expired. After #1544, the remaining Auto sources were these.
 Dimitri approved the following changes ("yes to all"):
 
-| Operation                                                                                               | Ask  | Agent | Auto                      |
-| ------------------------------------------------------------------------------------------------------- | ---- | ----- | ------------------------- |
-| `Agent` / `Task` sub-agents                                                                             | deny | card  | proceed (tier `elevated`) |
-| `AgentCommunication` send                                                                               | deny | card  | proceed, `policy` audit   |
-| `TaskExecution` authorize from a Local Mac chat: this chat only, network none/loopback, no repositories | deny | card  | proceed, `policy` audit   |
-| `TaskExecution` authorize otherwise (other workers, internet, repositories, OpenShell or unowned chat)  | deny | card  | card                      |
-| `Monitor`                                                                                               | deny | card  | card                      |
+| Operation                                                                                                                       | Ask  | Agent | Auto                      |
+| ------------------------------------------------------------------------------------------------------------------------------- | ---- | ----- | ------------------------- |
+| `Agent` / `Task` sub-agents                                                                                                     | deny | card  | proceed (tier `elevated`) |
+| `AgentCommunication` send                                                                                                       | deny | card  | proceed, `policy` audit   |
+| `TaskExecution` authorize from a Local Mac chat: this chat only, network none/loopback, only repositories attached to this chat | deny | card  | proceed, `policy` audit   |
+| `TaskExecution` authorize otherwise (other workers, internet, unattached repositories, OpenShell or unowned chat)               | deny | card  | card                      |
+| `Monitor`                                                                                                                       | deny | card  | card                      |
 
 - Sub-agents add no authority: each tool a sub-agent calls passes this session's
   handler. They were previously untiered (`unknown`), which cards in every mode.
@@ -207,8 +207,11 @@ Dimitri approved the following changes ("yes to all"):
 - An Auto authorize uses scope `task-execution-mode:auto:self-offline`. A Local
   Mac chat in Auto already runs commands on this host in its own workspace, so
   this adds no authority. OpenShell chats keep the card because task commands run
-  on the host, outside their sandbox. Named repositories keep the card because
-  they grant authenticated GitHub reads, a separate capability. The grant is
+  on the host, outside their sandbox. Named repositories grant only read-only GitHub GETs for those repositories
+  (no checkout, folder, push or write). They qualify only when each is attached
+  to this chat (`repositoriesWithoutLocalRoot` is empty); the match is by the
+  attached checkout name, not a verified remote URL. Any other repository keeps
+  the card. The grant is
   still stored with its operator, chat, scope and expiry.
 - Every admission keeps its `evaluated` audit row; the two `hostPolicy` routes
   also add a `policy` row (who, tool, call ID, scope and time; no arguments).
