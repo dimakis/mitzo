@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { SessionRuntimeError } from './session-runtime-error.js';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 
 const Thread = z.object({
   id: z.string().min(1),
@@ -34,8 +35,13 @@ type IdentityCheck =
   | 'child_model_provider'
   | 'thread_changed'
   | 'child_turn_changed';
-const identity = (failedCheck: IdentityCheck) =>
-  new SessionRuntimeError('provider_identity', { failedCheck });
+/** The check name is a log/span diagnostic only (`runtimeFailureDiagnostics`);
+ * the public runtimeFailure payload stays `{runtimeFailureCode, diagnosticId}`. */
+const identity = (check: IdentityCheck) =>
+  annotateAuthorityFailure(
+    new SessionRuntimeError('provider_identity'),
+    `recovery.provider_identity.${check}`,
+  );
 
 /** A child belongs to the root's native session. A loaded child reports the
  * tree's session. Codex reads an unloaded thread from its stored metadata and

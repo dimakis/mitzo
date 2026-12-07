@@ -8,26 +8,18 @@ export function sessionRuntimeMessage(code: keyof typeof messages): string {
 /** Reviewed, account-independent diagnostics. Raw upstream exceptions stay in cause. */
 export class SessionRuntimeError extends Error {
   readonly diagnosticId = randomUUID();
-  /** Reviewed, fixed name of the check that refused, for logs only. Never
-   * upstream text: it identifies the failing stage without exposing values. */
-  readonly failedCheck?: string;
   constructor(
     readonly code: keyof typeof messages,
-    options?: ErrorOptions & { failedCheck?: string },
+    options?: ErrorOptions,
   ) {
     super(messages[code], options);
     this.name = 'SessionRuntimeError';
-    if (options?.failedCheck) this.failedCheck = options.failedCheck;
   }
   publicMessage() {
     return `${this.message} Reference: ${this.diagnosticId}`;
   }
   telemetry() {
-    return {
-      runtimeFailureCode: this.code,
-      diagnosticId: this.diagnosticId,
-      ...(this.failedCheck ? { failedCheck: this.failedCheck } : {}),
-    };
+    return { runtimeFailureCode: this.code, diagnosticId: this.diagnosticId };
   }
 }
 

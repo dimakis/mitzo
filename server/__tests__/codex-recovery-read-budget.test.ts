@@ -8,6 +8,12 @@ import {
   settledNativeEffectCalls,
 } from '../codex-interrupted-effects.js';
 import { CodexConversationStore } from '../codex-conversation-store.js';
+import { RuntimeFailureSchema } from '@mitzo/protocol';
+import { SessionRuntimeError } from '../session-runtime-error.js';
+import {
+  runtimeFailureAttributes,
+  runtimeFailureDiagnostics,
+} from '../runtime-failure-diagnostics.js';
 
 const stores: CodexConversationStore[] = [];
 const roots: string[] = [];
@@ -495,15 +501,34 @@ it('verifies every terminal child turn and parent link before recovering a tree'
         ),
       ).toHaveLength(3);
     } else await expect(result).rejects.toThrow();
-    if (variant === 'foreign' || variant === 'loaded-own-session')
-      await expect(result).rejects.toMatchObject({
-        code: 'provider_identity',
-        failedCheck: 'child_session',
-        telemetry: expect.any(Function),
+    const identityCheck = {
+      foreign: 'child_session',
+      'loaded-own-session': 'child_session',
+      cwd: 'child_cwd',
+      cycle: 'lineage_cycle',
+    }[variant as string];
+    if (identityCheck) {
+      const error = await result.then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+      expect(error).toBeInstanceOf(SessionRuntimeError);
+      const failure = error as SessionRuntimeError;
+      expect(failure.code).toBe('provider_identity');
+      // The failing check reaches logs and spans only; the public runtimeFailure
+      // payload keeps its strict reviewed shape.
+      expect(runtimeFailureDiagnostics(failure)).toMatchObject({
+        failedCheck: `recovery.provider_identity.${identityCheck}`,
       });
-    if (variant === 'cwd') await expect(result).rejects.toMatchObject({ failedCheck: 'child_cwd' });
-    if (variant === 'cycle')
-      await expect(result).rejects.toMatchObject({ failedCheck: 'lineage_cycle' });
+      expect(runtimeFailureAttributes(failure)).toMatchObject({
+        'runtime.failure_code': 'provider_identity',
+        'runtime.failed_check': `recovery.provider_identity.${identityCheck}`,
+      });
+      expect(RuntimeFailureSchema.parse(failure.telemetry())).toEqual({
+        runtimeFailureCode: 'provider_identity',
+        diagnosticId: failure.diagnosticId,
+      });
+    }
     expect(
       request.mock.calls.every(([method]) =>
         ['thread/read', 'thread/turns/list', 'thread/items/list'].includes(method),
