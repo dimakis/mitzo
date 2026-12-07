@@ -25,7 +25,7 @@ services:
 
   loki:
     container_name: mitzo-loki-persistent
-    image: grafana/loki:3.4.2
+    image: grafana/loki:3.7.11
     restart: always
     ports:
       - '3200:3100' # 3200 externally — 3100 conflicts with Mitzo server
