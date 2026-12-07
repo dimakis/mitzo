@@ -557,8 +557,11 @@ export function buildPermissionHandler(
 
     // A host-classified read (for example TelosManageItem operation read) can
     // only resolve through the no-card host policy below, never a card or grant.
+    // Limited to Telos tools, its only classifier, so a future misuse elsewhere
+    // cannot widen Ask.
     const hostReadOnly =
       opts.hostPolicy?.readOnly === true &&
+      /^(mcp__telos__)?Telos[A-Z]/.test(toolName) &&
       !questions &&
       !nativeApproval &&
       !telosReview &&

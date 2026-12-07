@@ -711,20 +711,48 @@ describe('authorize by session mode', () => {
     stop();
     audits.splice(0);
   });
-  const selfOnly = (f: ReturnType<typeof fixture>, network: string) => ({
+  type Fixture = ReturnType<typeof fixture>;
+  const selfOnly = (f: Fixture, network: string) => ({
     ...f.request,
     requestId: randomUUID(),
     memberSessionIds: [],
+    repositories: [],
     network,
   });
-  const cards = (f: ReturnType<typeof fixture>) =>
-    f.sent.filter((event) => event.type === 'permission_request');
+  const cards = (f: Fixture) => f.sent.filter((event) => event.type === 'permission_request');
+  /** The parent chat as a live runtime at `location` (Local Mac by default). */
+  const parentIn = (
+    f: Fixture,
+    mode: 'ask' | 'agent' | 'auto',
+    location?: 'local' | 'openshell',
+  ) => {
+    const session = f.registry.findBySessionId('parent')!.session;
+    session.mode = mode;
+    if (location)
+      session.ordinaryRuntimeOwner = {
+        location,
+        authSessionId: f.auth.id,
+        identity: {},
+        initialCommandId: 'initial',
+        admit: vi.fn(async () => ({ dispatched: true })),
+        retryInitial: vi.fn(async () => ({ dispatched: false })),
+        close() {},
+      };
+    return session;
+  };
+  const expectCard = async (f: Fixture, input: Record<string, unknown>) => {
+    const pending = f.tools('parent').execute(input, f.signal, f.call);
+    await vi.waitFor(() => expect(cards(f)).toHaveLength(1));
+    resolvePending(cards(f)[0].permId as string, 'deny', undefined, 'parent');
+    expect((await pending).isError).toBe(true);
+    expect(audits.filter((event) => event.phase === 'policy')).toEqual([]);
+  };
 
   it.each(['none', 'loopback'])(
-    'Auto admits a self-only %s grant without a card and records a policy audit',
+    'Auto admits a Local Mac self-only %s grant without a card and records a policy audit',
     async (network) => {
       const f = fixture();
-      f.registry.findBySessionId('parent')!.session.mode = 'auto';
+      parentIn(f, 'auto', 'local');
       const result = await f.tools('parent').execute(selfOnly(f, network), f.signal, f.call);
       expect(result.isError, result.content).toBe(false);
       expect(cards(f)).toHaveLength(0);
@@ -741,23 +769,34 @@ describe('authorize by session mode', () => {
   );
 
   it.each([
-    ['internet access', (f: ReturnType<typeof fixture>) => selfOnly(f, 'internet')],
+    ['internet access', (f: Fixture) => selfOnly(f, 'internet')],
+    ['another worker', (f: Fixture) => ({ ...selfOnly(f, 'none'), memberSessionIds: ['worker'] })],
+    // Repository names grant authenticated GitHub reads, a separate capability.
     [
-      'another worker',
-      (f: ReturnType<typeof fixture>) => ({ ...f.request, requestId: randomUUID() }),
+      'a remote-only repository',
+      (f: Fixture) => ({ ...selfOnly(f, 'none'), repositories: ['owner/remote-only'] }),
     ],
   ])('Auto keeps the card for %s', async (_label, input) => {
     const f = fixture();
-    f.registry.findBySessionId('parent')!.session.mode = 'auto';
-    const pending = f.tools('parent').execute(input(f), f.signal, f.call);
-    await vi.waitFor(() => expect(cards(f)).toHaveLength(1));
-    resolvePending(cards(f)[0].permId as string, 'deny', undefined, 'parent');
-    expect((await pending).isError).toBe(true);
-    expect(audits.filter((event) => event.phase === 'policy')).toEqual([]);
+    parentIn(f, 'auto', 'local');
+    await expectCard(f, input(f));
+  });
+
+  it('Auto keeps the card for a sandboxed OpenShell chat, whose commands would move to the host', async () => {
+    const f = fixture();
+    parentIn(f, 'auto', 'openshell');
+    await expectCard(f, selfOnly(f, 'none'));
+  });
+
+  it('Auto keeps the card for a chat without a verified runtime owner', async () => {
+    const f = fixture();
+    parentIn(f, 'auto');
+    await expectCard(f, selfOnly(f, 'none'));
   });
 
   it('Agent mode still cards a self-only offline grant', async () => {
     const f = fixture();
+    parentIn(f, 'agent', 'local');
     const pending = f.tools('parent').execute(selfOnly(f, 'none'), f.signal, f.call);
     await vi.waitFor(() => expect(cards(f)).toHaveLength(1));
     resolvePending(cards(f)[0].permId as string, 'once', undefined, 'parent');
@@ -767,7 +806,7 @@ describe('authorize by session mode', () => {
 
   it('Ask mode still refuses authorization without a card', async () => {
     const f = fixture();
-    f.registry.findBySessionId('parent')!.session.mode = 'ask';
+    parentIn(f, 'ask', 'local');
     const result = await f.tools('parent').execute(selfOnly(f, 'none'), f.signal, f.call);
     expect(result.isError).toBe(true);
     expect(cards(f)).toHaveLength(0);

@@ -36,16 +36,6 @@ export interface TelosApprovalConsent {
   linkedParent?: boolean;
 }
 
-/** Outside Ask, reviewed Telos reads rely on their owners' pin, role, hash and
- * current() checks rather than a once card. Ask keeps its existing card. */
-export function isUncardedTelosRead(
-  session: ManagedSession,
-  name: string,
-  input: Record<string, unknown>,
-): boolean {
-  return modeAdmits(session, name, input, {}) && classifyTelosOperation(name, input) === 'read';
-}
-
 function modeAdmits(
   session: ManagedSession,
   name: string,

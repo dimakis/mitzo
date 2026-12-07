@@ -76,12 +76,12 @@ const DEFAULT_TOOL_TIERS: Record<string, ToolTier> = {
 
   Bash: 'elevated',
   Shell: 'elevated',
-  // Sub-agents and background command monitors add no authority of their own:
-  // every tool a sub-agent calls passes this session's handler, and Monitor
-  // runs a command exactly as Bash would. Auto admits them; Agent still cards.
+  // Sub-agents add no authority of their own: every tool a sub-agent calls
+  // passes this session's handler. Auto admits them; Agent still cards.
+  // Monitor stays untiered: its command does not pass the Bash/Shell worktree
+  // and sandbox-flag guards, so a person still reviews it.
   Agent: 'elevated',
   Task: 'elevated',
-  Monitor: 'elevated',
 };
 
 let activeTiers: Record<string, ToolTier> = { ...DEFAULT_TOOL_TIERS };

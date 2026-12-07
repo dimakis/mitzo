@@ -43,13 +43,16 @@ describe('tool-tiers', () => {
       expect(getToolTier('TodoWrite')).toBe('standard');
       expect(shouldAutoAllow('TodoWrite', 'ask')).toBe(false);
       expect(shouldAutoAllow('TodoWrite', 'agent')).toBe(true);
-      // Sub-agents and monitors: Auto admits them, Agent cards, Ask denies.
-      for (const tool of ['Agent', 'Task', 'Monitor']) {
+      // Sub-agents: Auto admits them, Agent cards, Ask denies.
+      for (const tool of ['Agent', 'Task']) {
         expect(getToolTier(tool)).toBe('elevated');
         expect(shouldAutoAllow(tool, 'auto')).toBe(true);
         expect(shouldAutoAllow(tool, 'agent')).toBe(false);
         expect(shouldAutoAllow(tool, 'ask')).toBe(false);
       }
+      // Monitor's command skips the Bash/Shell guards: it cards in every mode.
+      expect(getToolTier('Monitor')).toBe('unknown');
+      expect(shouldAutoAllow('Monitor', 'auto')).toBe(false);
     });
 
     it('returns unknown for other mcp tools', () => {

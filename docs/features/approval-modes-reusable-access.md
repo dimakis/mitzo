@@ -185,29 +185,38 @@ audit logs (5 Dec 13:41 to 7 Dec 17:07) found 202 cards in Auto chats, none
 denied and 45 expired. After #1544, the remaining Auto sources were these.
 Dimitri approved the following changes ("yes to all"):
 
-| Operation                                                        | Ask  | Agent | Auto                      |
-| ---------------------------------------------------------------- | ---- | ----- | ------------------------- |
-| `Agent` / `Task` sub-agents, `Monitor`                           | deny | card  | proceed (tier `elevated`) |
-| `AgentCommunication` send                                        | deny | card  | proceed, `policy` audit   |
-| `TaskExecution` authorize, this chat only, network none/loopback | deny | card  | proceed, `policy` audit   |
-| `TaskExecution` authorize with other workers or internet         | deny | card  | card                      |
+| Operation                                                                                               | Ask  | Agent | Auto                      |
+| ------------------------------------------------------------------------------------------------------- | ---- | ----- | ------------------------- |
+| `Agent` / `Task` sub-agents                                                                             | deny | card  | proceed (tier `elevated`) |
+| `AgentCommunication` send                                                                               | deny | card  | proceed, `policy` audit   |
+| `TaskExecution` authorize from a Local Mac chat: this chat only, network none/loopback, no repositories | deny | card  | proceed, `policy` audit   |
+| `TaskExecution` authorize otherwise (other workers, internet, repositories, OpenShell or unowned chat)  | deny | card  | card                      |
+| `Monitor`                                                                                               | deny | card  | card                      |
 
 - Sub-agents add no authority: each tool a sub-agent calls passes this session's
-  handler. `Monitor` runs a command exactly as `Bash` would. They were previously
-  untiered (`unknown`), which cards in every mode.
-- An Auto send uses `hostPolicy` scope `agent-communication-mode:auto:send`. It
-  creates no session grant. If the chat leaves Auto before delivery, the send's
-  `assertCurrent` fails; if it leaves during the check, the call re-decides once
-  through the ordinary grant or card.
-- An Auto self-only offline authorize uses scope
-  `task-execution-mode:auto:self-offline`. Auto already runs commands in the
-  chat's own workspace, so this adds no authority. The grant is still stored with
-  its operator, chat, scope and expiry.
+  handler. They were previously untiered (`unknown`), which cards in every mode.
+- `Monitor` was also approved for Auto, but review found its command skips the
+  `Bash`/`Shell` worktree guard and the sandbox-flag refusal, so it stays
+  untiered and carded (2 cards in the audit window).
+- Both `hostPolicy` routes share `server/mode-admission.ts`: admission applies
+  after the Ask, skill, workspace and authority checks and is re-observed there.
+  If the chat leaves Auto during the check, the call re-decides once through the
+  ordinary grant or card. Neither creates a session grant.
+- An Auto send uses scope `agent-communication-mode:auto:send`. If the chat
+  leaves Auto before delivery, the send's `assertCurrent` fails.
+- An Auto authorize uses scope `task-execution-mode:auto:self-offline`. A Local
+  Mac chat in Auto already runs commands on this host in its own workspace, so
+  this adds no authority. OpenShell chats keep the card because task commands run
+  on the host, outside their sandbox. Named repositories keep the card because
+  they grant authenticated GitHub reads, a separate capability. The grant is
+  still stored with its operator, chat, scope and expiry.
 - Every admission keeps its `evaluated` audit row; the two `hostPolicy` routes
   also add a `policy` row (who, tool, call ID, scope and time; no arguments).
+- Telos reads in Ask use `hostPolicy.readOnly`, which the harness honors only
+  for Telos tool names.
 
 Still carded in Auto: connection access, publication, merges, credentials,
-governed Telos operations and cross-chat or internet `TaskExecution` grants.
+governed Telos operations, `Monitor` and the `TaskExecution` grants above.
 
 ## Recovery and validation evidence
 
