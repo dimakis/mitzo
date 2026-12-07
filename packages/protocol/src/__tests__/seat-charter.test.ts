@@ -123,11 +123,18 @@ describe('seat charters', () => {
       'One append per touched ledger per check-in',
       "relay Dimitri's authority",
       'Effective ledger rows name who acts next',
-      'Bad rows: no owner or next action; merged PRs left open; an empty workers ledger',
+      'Bad rows: no owner or next action',
+      // Retention: merged rows stay until their deploy; the term never closes them early.
+      'Merged rows stay open with gate merged and their merge sha until the deploy that ships them',
+      'An open row with gate merged is not a mistake: it waits for its deploy',
+      'ledger_row_cap',
+      'ask Dimitri to promote it to the charter',
     ])
       expect(mitzo).toContain(part);
     // The store refuses a close that carries data; never ask for a note on close.
     expect(mitzo).not.toMatch(/close[^.]*\bnote\b/i);
+    expect(mitzo).not.toContain('merged PRs left open');
+    expect(mitzo).not.toMatch(/PR Watch closes[^.]*\bmerged\b/);
     // Every default fits the editor, so an edited copy of it can be saved.
     for (const text of [...Object.values(DEFAULT_SEAT_CHARTERS), DEFAULT_WORKER_CHARTER])
       expect(text.length).toBeLessThanOrEqual(SEAT_CHARTER_MAX_CHARS);
