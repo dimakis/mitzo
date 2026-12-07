@@ -92,8 +92,12 @@ function rowsFor(ledger: StoredSeatLedgerName, entries: SeatLedgerEntry[]) {
   return { shown: entries, note: '' };
 }
 
-function termSnapshot(runtime: SeatLedgerRuntime, seat: SeatRecord, now: number) {
-  const revisions = runtime.seats.ledgerRevisions(seat.id);
+function termSnapshot(
+  runtime: SeatLedgerRuntime,
+  seat: SeatRecord,
+  now: number,
+  revisions: ReturnType<SeatLedgerRuntime['seats']['ledgerRevisions']>,
+) {
   let needsYou: number | string;
   try {
     const view = runtime.needsYou(seat.id, 'seat');
@@ -241,8 +245,11 @@ function repositoryLines(seat: SeatRecord, owners: MergeOrderOwners, role: 'term
  * the seat's sources before its first check-in; the sources themselves
  * (predecessor names may come from an agent's binding request) are data.
  */
-function coldStart(runtime: SeatLedgerRuntime, seat: SeatRecord) {
-  const revisions = runtime.seats.ledgerRevisions(seat.id);
+function coldStart(
+  runtime: SeatLedgerRuntime,
+  seat: SeatRecord,
+  revisions: ReturnType<SeatLedgerRuntime['seats']['ledgerRevisions']>,
+) {
   if (STORED_SEAT_LEDGERS.some((name) => revisions[name] > 0)) return null;
   const predecessors = runtime.seats.predecessors(seat.id);
   const former = runtime.seats.terms(seat.id).filter((term) => term.endedAt !== null);
@@ -334,7 +341,9 @@ export function observeSeatContext(
       revoked.push(`the ${seat.title} seat is archived`);
     } else if (role === 'term' && current) {
       const charter = resolveSeatCharter(seat);
-      const cold = coldStart(runtime, seat);
+      // One read of the revisions serves the snapshot and the cold-start check.
+      const revisions = runtime.seats.ledgerRevisions(seat.id);
+      const cold = coldStart(runtime, seat, revisions);
       sections.push(
         [
           `${header}: you are its current term (term ${current.term})`,
@@ -345,7 +354,7 @@ export function observeSeatContext(
           ...(cold ? [cold.instructions] : []),
         ].join('\n'),
       );
-      const snapshot = termSnapshot(runtime, seat, at);
+      const snapshot = termSnapshot(runtime, seat, at, revisions);
       data.push(
         `${snapshot.text}\nTerm record: ${json({ term: current.term, startedAt: iso(current.startedAt), reason: current.reason })}`,
       );

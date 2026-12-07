@@ -305,6 +305,26 @@ describe('Seat editor', () => {
     // Remove has an accessible name and drops the row.
     fireEvent.click(screen.getByRole('button', { name: 'Remove dimakis/mgmt' }));
     expect(screen.queryByRole('group', { name: 'Repository 2' })).toBeNull();
+    // A row with paths or merge order but no repository is refused, not dropped.
+    fireEvent.click(screen.getByRole('button', { name: 'Add a repository' }));
+    const blank = screen.getByRole('group', { name: 'Repository 2' });
+    fireEvent.click(within(blank).getByRole('checkbox', { name: /Sequences landing turns here/ }));
+    const sent = posted('PATCH', '/api/seats/mitzo').length;
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(screen.getByRole('alert').textContent).toBe('Write each repository as owner/name.');
+    expect(posted('PATCH', '/api/seats/mitzo')).toHaveLength(sent);
+    // A wholly empty row is simply left out.
+    fireEvent.click(within(blank).getByRole('checkbox', { name: /Sequences landing turns here/ }));
+    route('PATCH', '/api/seats/mitzo', {
+      ...seatSummaryFixture.seat,
+      repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true }],
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo').at(-1)).toMatchObject({
+      repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true }],
+    });
   });
 
   it('clears the snapshot item when its field is emptied', async () => {

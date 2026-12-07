@@ -436,9 +436,11 @@ export class SeatStore {
 
   /** At most one active seat sequences landing turns per repository. */
   private assertMergeOrder(id: string, repositories: readonly SeatRepository[]) {
+    if (!repositories.some((entry) => entry.mergeOrder)) return;
+    const owners = this.mergeOrderOwners();
     for (const entry of repositories) {
       if (!entry.mergeOrder) continue;
-      const held = this.mergeOrderOwners().get(entry.repo.toLowerCase());
+      const held = owners.get(entry.repo.toLowerCase());
       if (held && held.seat !== id)
         throw new SeatError(
           'seat_merge_order_conflict',
@@ -446,6 +448,32 @@ export class SeatStore {
           { seat: id, repo: entry.repo, heldBy: held.seat },
         );
     }
+  }
+
+  /** Seats whose stored repositories were reported unreadable (once per seat). */
+  private readonly unreadableRepositories = new Set<string>();
+
+  /** A stored list that no longer parses reads as none, reported once per seat. */
+  private readRepositories(seatId: string, stored: string | null): SeatRepository[] {
+    if (!stored) return [];
+    let parsed: ReturnType<typeof SeatRepositories.safeParse> | undefined;
+    let causeType: string | undefined;
+    try {
+      parsed = SeatRepositories.safeParse(JSON.parse(stored));
+    } catch (cause) {
+      causeType = cause instanceof Error ? cause.name : typeof cause;
+    }
+    if (parsed?.success) return parsed.data;
+    if (!this.unreadableRepositories.has(seatId)) {
+      this.unreadableRepositories.add(seatId);
+      repositoryLog.warn('Stored seat repositories are unreadable; reading them as none', {
+        stage: 'seat_repositories_read',
+        code: 'seat_repositories_invalid',
+        seat: seatId,
+        ...(causeType ? { causeType } : {}),
+      });
+    }
+    return [];
   }
 
   private repositoriesFor(input: readonly SeatRepository[]): SeatRepository[] {
@@ -1163,7 +1191,7 @@ export class SeatStore {
       telosItemId: row.telos_item_id || null,
       charter: row.charter ?? null,
       workerCharter: row.worker_charter ?? null,
-      repositories: readRepositories(row.repositories),
+      repositories: this.readRepositories(row.id, row.repositories),
       createdAt: row.created_at,
       currentTerm: current ? term(current) : null,
     };
@@ -2670,26 +2698,4 @@ function rotation(row: RotationRow): SeatRotation {
   };
 }
 
-/** A stored list that no longer parses reads as none, with a logged diagnostic. */
-function readRepositories(stored: string | null): SeatRepository[] {
-  if (!stored) return [];
-  let value: unknown;
-  try {
-    value = JSON.parse(stored);
-  } catch (cause) {
-    repositoryLog.warn('Stored seat repositories are unreadable', {
-      stage: 'seat_repositories_read',
-      code: 'seat_repositories_invalid',
-      causeType: cause instanceof Error ? cause.name : typeof cause,
-    });
-    return [];
-  }
-  const parsed = SeatRepositories.safeParse(value);
-  if (parsed.success) return parsed.data;
-  repositoryLog.warn('Stored seat repositories are unreadable', {
-    stage: 'seat_repositories_read',
-    code: 'seat_repositories_invalid',
-  });
-  return [];
-}
 const repositoryLog = createLogger('seat-store');

@@ -344,9 +344,13 @@ interface RepositoryDraft {
 }
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 
-/** The `repositories` field the server accepts; null when a row is not owner/name. */
+/**
+ * The `repositories` field the server accepts; null when a row is not
+ * owner/name. Only a wholly empty row is dropped: a row with paths or merge
+ * order but no repository is refused, never silently discarded.
+ */
 function repositoriesFor(rows: RepositoryDraft[]) {
-  const filled = rows.filter((row) => row.repo.trim());
+  const filled = rows.filter((row) => row.repo.trim() || row.paths.trim() || row.mergeOrder);
   if (filled.some((row) => !REPO_PATTERN.test(row.repo.trim()))) return null;
   return filled.map((row) => {
     const paths = row.paths
