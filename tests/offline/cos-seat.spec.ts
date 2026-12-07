@@ -170,7 +170,28 @@ const storedLedgers: Record<string, object> = {
 };
 const seatDetail = {
   ...seat,
+  snapshotItem: {
+    id: '9023449ff7a06d01',
+    summary: 'CoS seat: Mitzo — term history',
+    status: 'active',
+  },
   terms: [
+    {
+      // Telos was down at this handover: the snapshot waits on the host.
+      term: 2,
+      chatId: '16a7bade',
+      startedAt: Date.now() - 3 * 86_400_000,
+      endedAt: Date.now() - 86_400_000,
+      reason: 'Automatic: 75% context',
+      ledgerRevisions: { merge_queue: 40, workers: 7, decisions: 1, incidents: 2 },
+      snapshot: null,
+      snapshotPending: {
+        since: Date.now() - 86_400_000,
+        attempts: 4,
+        lastAttemptAt: Date.now() - 600_000,
+        code: 'telos_item_unavailable',
+      },
+    },
     {
       term: 3,
       chatId: 'seat-term-3',
@@ -434,6 +455,22 @@ async function serve(page: Page, scenario: Scenario) {
           ? route.fulfill({ status: 503, json: { code: 'seat_store_unavailable' } })
           : route.fulfill({ json: seatView(pending()) });
       if (path === '/api/seats/mitzo') return route.fulfill({ json: seatDetail });
+      if (path === '/api/seats/mitzo/telos-items')
+        return route.fulfill({
+          json: {
+            items: [
+              seatDetail.snapshotItem,
+              {
+                id: 'f00dfeedf00dfeed',
+                summary:
+                  'Mitzo PR train: merge order, landing turns and deploy notes with a deliberately long title',
+                status: 'active',
+              },
+            ].filter((item) =>
+              item.summary.toLowerCase().includes((url.searchParams.get('q') ?? '').toLowerCase()),
+            ),
+          },
+        });
       const ledger = path.match(/^\/api\/seats\/mitzo\/ledgers\/(\w+)$/)?.[1];
       const ledgers = { ...storedLedgers, ...scenario.ledgers };
       if (ledger && ledgers[ledger]) return route.fulfill({ json: ledgers[ledger] });
@@ -955,12 +992,36 @@ test('the seat chat shows its row, Ledgers (page on phone, panel on desktop) and
   const info = page.getByRole('dialog', { name: 'Mitzo seat' });
   await expect(info.getByText('Merges only through the exact-head gate')).toBeVisible();
   const terms = info.getByRole('list', { name: 'Terms' });
-  await expect(terms.getByRole('listitem')).toHaveCount(4);
-  await expect(terms.getByRole('listitem').nth(1)).toContainText('Before the seat · Marge');
+  await expect(terms.getByRole('listitem')).toHaveCount(5);
+  await expect(terms.getByRole('listitem').nth(1)).toContainText(
+    'snapshot waiting for Telos (retrying)',
+  );
+  await expect(terms.getByRole('listitem').nth(2)).toContainText('Before the seat · Marge');
   await expect(info.getByText(/every 30 min \(term chat timer\)/)).toBeVisible();
   await expect(info.getByRole('button', { name: /Remove worker/ })).toHaveCount(2);
+  // The seat's Telos item is a link with a name picker; no raw id to type.
+  const item = info.getByRole('link', { name: 'CoS seat: Mitzo — term history' });
+  await expect(item).toHaveAttribute('href', '/todos/9023449ff7a06d01');
+  await expect(info.getByPlaceholder(/Telos item id/)).toHaveCount(0);
+  await expect(info.getByText(/The Term 2 handover snapshot isn’t in Telos yet/)).toBeVisible();
   await noHorizontalOverflow(page);
   await page.screenshot({ path: testInfo.outputPath('cos-seat-info.png'), fullPage: true });
+  const change = info.getByRole('button', { name: 'Change…' });
+  expect((await change.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  await change.click();
+  const picker = info.getByRole('group', { name: 'Choose a Telos item' });
+  await picker.getByLabel(/Search Telos items/).fill('train');
+  const option = picker.getByRole('button', { name: /Mitzo PR train/ });
+  await expect(option).toBeVisible();
+  await expect(picker.getByRole('button', { name: /CoS seat: Mitzo/ })).toHaveCount(0);
+  expect((await option.boundingBox())!.height).toBeGreaterThanOrEqual(43.5);
+  await noHorizontalOverflow(page);
+  await page.screenshot({
+    path: testInfo.outputPath('cos-seat-info-telos-picker.png'),
+    fullPage: true,
+  });
+  await picker.getByRole('button', { name: 'Cancel' }).click();
+  await expect(picker).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(info).toHaveCount(0);
   await expect(term).toBeFocused();
