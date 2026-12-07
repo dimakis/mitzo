@@ -6,11 +6,24 @@ import { expect as browserExpect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import { createJoinedOrdinaryApplication } from './joined-ordinary-application';
+import {
+  createJoinedOrdinaryApplication,
+  provisionedJourneyTimeout,
+  runProvisionedJourney,
+} from './joined-ordinary-application';
 import { openChatSetting, chooseSetting, chooseAgent } from '../../../support/chat-settings';
 
-it('CT15/16 actual App: chooser and explicit replacement preserve independent state and truthful assignment labels after reconnect', async () => {
-  const h = await createJoinedOrdinaryApplication();
+// The journey keeps its 120 s deadline; provisioning is bounded separately
+// (runProvisionedJourney).
+type JoinedApplication = Awaited<ReturnType<typeof createJoinedOrdinaryApplication>>;
+const journeyMs = 120_000;
+it(
+  'CT15/16 actual App: chooser and explicit replacement preserve independent state and truthful assignment labels after reconnect',
+  () => runProvisionedJourney(() => createJoinedOrdinaryApplication(), chooserJourney, journeyMs),
+  provisionedJourneyTimeout(journeyMs),
+);
+
+async function chooserJourney(h: JoinedApplication) {
   const { f, canonical, chat, page, api, http, ordinary, front, nativeSessions } = h;
   f.library.saveDraft('user', {
     profileId: 'independent-reviewer',
@@ -441,4 +454,4 @@ it('CT15/16 actual App: chooser and explicit replacement preserve independent st
         'Open ' + observation.expectedLabel + (observation.title ? ': ' + observation.title : ''),
       );
   }
-}, 120_000);
+}

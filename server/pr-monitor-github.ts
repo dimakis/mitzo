@@ -16,6 +16,7 @@ export const githubMonitorPullSchema = z.object({
   title: z.string().max(1024),
   state: z.enum(['open', 'closed']),
   merged: z.boolean().nullable(),
+  merge_commit_sha: z.string().nullable().optional(),
   // Computed lazily by GitHub: null until known. Absent in older fixtures.
   mergeable: z.boolean().nullable().optional(),
   mergeable_state: z.string().max(40).optional(),
@@ -181,6 +182,11 @@ export function createPrMonitorGitHubReader(options: {
           mergeable: p.mergeable ?? null,
           conflict: p.state === 'open' && p.mergeable === false && p.mergeable_state === 'dirty',
           ...(p.created_at ? { createdAt: Date.parse(p.created_at) } : {}),
+          // Only a merged PR's merge commit says what shipped; an open PR's is
+          // GitHub's test merge, which moves with the base.
+          ...(p.merged && p.merge_commit_sha && /^[a-f0-9]{40}$/.test(p.merge_commit_sha)
+            ? { mergeCommit: p.merge_commit_sha }
+            : {}),
         },
       };
     }

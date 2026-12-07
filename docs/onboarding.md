@@ -536,6 +536,8 @@ Mitzo reads your Cursor MCP config (`~/.cursor/mcp.json` by default, or `MCP_CON
 
 The home screen shows which MCP servers are connected. Tool calls to MCP servers show up as tool pills in chat, just like built-in tools.
 
+Sessions (Claude and local Codex) receive only an allowlisted environment, not the Mitzo server's own environment. A stdio MCP server that needs a token or setting must declare it in its `env` block in the MCP config; it no longer inherits server variables such as `MITZO_*` settings or service tokens. Process basics, proxy and CA settings, and model routing variables still pass through (see `server/sdk-child-environment.ts`).
+
 MCP tools default to the `unknown` tier (always prompted). Use `toolTierOverrides` in `.mitzo.json` to promote trusted tools.
 
 ## Observability (optional)
