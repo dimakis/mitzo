@@ -200,6 +200,8 @@ export const PrMonitorSnapshotSchema = z.strictObject({
   ciGate: z.enum(['none', 'pending', 'green', 'red']).optional(),
   /** When the pull request was opened. */
   openedAt: timestamp.optional(),
+  /** The merge commit GitHub reported for a merged pull request. */
+  mergeCommit: sha.optional(),
 });
 export type PrMonitorSnapshot = z.infer<typeof PrMonitorSnapshotSchema>;
 export type PrMonitorEvent = PrMonitorFinding & {

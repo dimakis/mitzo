@@ -483,6 +483,9 @@ it('prepares exact existing native ownership under uncertainty and runs shared s
   vi.stubEnv('MITZO_OPENSHELL_ENABLED', '1');
   vi.stubEnv('AUTH_SECRET', 'private-controller-secret');
   vi.stubEnv('GH_TOKEN', 'private-github-token');
+  // Codex chats share the Claude SDK session allowlist: controller-only settings stay out.
+  vi.stubEnv('CONTEXGIN_PUBLICATION_READ_TOKEN', 'synthetic-controller-token');
+  vi.stubEnv('MITZO_KNOWLEDGE_STORE_CONFIG', '/synthetic/knowledge.json');
   const prepared = await chat.prepareOwnedLocalCodexChat(f.transport, f.id, f.input, {
     ownerConnectionId: 'browser',
     onEnded: f.ended,
@@ -503,6 +506,9 @@ it('prepares exact existing native ownership under uncertainty and runs shared s
   });
   expect(options.env.AUTH_SECRET).toBeUndefined();
   expect(options.env.GH_TOKEN).toBeUndefined();
+  expect(options.env).not.toHaveProperty('CONTEXGIN_PUBLICATION_READ_TOKEN');
+  expect(options.env).not.toHaveProperty('MITZO_KNOWLEDGE_STORE_CONFIG');
+  expect(options.env.PATH).toBeTruthy();
   expect(f.lease.client.initialize).not.toHaveBeenCalled();
   expect(createWorktree).not.toHaveBeenCalled();
   expect(query).not.toHaveBeenCalled();

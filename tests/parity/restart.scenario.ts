@@ -166,55 +166,58 @@ describe.skipIf(!parityAvailable)('server restart', () => {
 
   // A crash can land before Claude Code has saved the conversation (as on a
   // fast first turn), or its saved file can be lost. Removing the saved file
-  // makes that case deterministic. Today the resumed turn fails with "No
-  // conversation found" and ends silently: no answer and no error.
-  knownDivergence(
-    'a chat whose saved agent conversation is missing still answers or shows an error',
-    'the resume fails ("No conversation found") and the next message gets neither an answer nor an error',
-    async () => {
-      const device = await parity.client();
-      const t = tag();
-      const sessionId = await device.open(textTurn(t));
-      await device.idle();
-      const saved = await untilAgentSaved(sessionId, t);
-      await rm(saved);
-      await crashAndRecover(device, sessionId, 'missing conversation');
-      // Wait for the end of the follow-up turn itself: a session_end after the
-      // follow-up's own user_message, so a session_end replayed during
-      // recovery cannot end the wait early.
-      const sent = device.wire.length;
-      const next = tag();
-      device.send(textTurn(next));
-      await device.until(
-        () => {
-          const after = device.wire.slice(sent);
-          const prompt = after.findIndex(
-            (m) =>
-              m.type === 'user_message' &&
-              m.sessionId === sessionId &&
-              String(m.text).includes(`PARITY_ID ${next}`),
-          );
-          return (
-            prompt >= 0 &&
-            after
-              .slice(prompt + 1)
-              .find((m) => m.type === 'session_end' && m.sessionId === sessionId)
-          );
-        },
-        'end of the follow-up turn',
-        45_000,
+  // makes that case deterministic. The resumed turn cannot run ("No
+  // conversation found"): the chat names that, and the next message starts a
+  // fresh agent conversation and is answered.
+  it('a chat whose saved agent conversation is missing names it, then answers the next message', async () => {
+    const device = await parity.client();
+    const t = tag();
+    const sessionId = await device.open(textTurn(t));
+    await device.idle();
+    const saved = await untilAgentSaved(sessionId, t);
+    await rm(saved);
+    await crashAndRecover(device, sessionId, 'missing conversation');
+    // Wait for the end of the follow-up turn itself: a session_end after the
+    // follow-up's own user_message, so a session_end replayed during
+    // recovery cannot end the wait early.
+    const sent = device.wire.length;
+    const next = tag();
+    device.send(textTurn(next));
+    await device.until(
+      () => {
+        const after = device.wire.slice(sent);
+        const prompt = after.findIndex(
+          (m) =>
+            m.type === 'user_message' &&
+            m.sessionId === sessionId &&
+            String(m.text).includes(`PARITY_ID ${next}`),
+        );
+        return (
+          prompt >= 0 &&
+          after.slice(prompt + 1).find((m) => m.type === 'session_end' && m.sessionId === sessionId)
+        );
+      },
+      'end of the follow-up turn',
+      45_000,
+    );
+    await device.idle();
+    // A named, session-scoped error the user sees in this chat.
+    const notice = device.wire
+      .slice(sent)
+      .find(
+        (m) =>
+          m.type === 'error' &&
+          m.sessionId === sessionId &&
+          m.code === 'agent_conversation_missing',
       );
-      await device.idle();
-      return () => {
-        const answered = device.transcript().some((m) => m.text.includes(`Parity answer ${next}.`));
-        const errorShown =
-          device.wire.slice(sent).some((m) => m.type === 'error' && m.sessionId === sessionId) ||
-          Boolean(device.state().sendError);
-        expect(answered || errorShown).toBe(true);
-      };
-    },
-    90_000,
-  );
+    expect(notice).toBeDefined();
+    expect(String(notice!.error)).toMatch(
+      /Send it again to continue in a fresh Claude conversation/,
+    );
+    expect(device.transcript().some((m) => m.text.includes(`Parity answer ${next}.`))).toBe(false);
+    // The safe next action: sending again starts a fresh agent conversation.
+    await expectChatContinues(device);
+  }, 90_000);
 
   // kernel-v1 R5: open turns end `interrupted`, and the client is told.
   knownDivergence(
