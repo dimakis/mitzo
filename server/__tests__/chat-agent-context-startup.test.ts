@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,6 +34,11 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
+
+// The first chat.js import is slow; warm it once so per-test budgets measure the tests.
+beforeAll(async () => {
+  await import('../chat.js');
+}, 30_000);
 
 async function setup(contextRecipe?: AgentContextRecipe, withFixtureMcp = false) {
   vi.clearAllMocks();
