@@ -4810,6 +4810,19 @@ export class EventStore {
     return row.seq;
   }
 
+  /** Latest recorded display state of one ordinary command. The equality terms
+   * match idx_events_user_msg_dedup (session_id, type, $.messageId), so this is
+   * an index search, not a scan of the chat's events (pinned by a plan test). */
+  getLatestCommandDisplayState(sessionId: string, messageId: string): string | undefined {
+    const row = this.db!.prepare(
+      `SELECT json_extract(payload, '$.commandState') AS state FROM events
+       WHERE session_id = ? AND type = 'ordinary_command_state'
+         AND json_extract(payload, '$.messageId') = ?
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(sessionId, messageId) as { state: unknown } | undefined;
+    return typeof row?.state === 'string' ? row.state : undefined;
+  }
+
   getLatestEvent(sessionId: string, type: string): StoredEvent | null {
     const row = this.db!.prepare(
       'SELECT * FROM events WHERE session_id = ? AND type = ? ORDER BY seq DESC LIMIT 1',
