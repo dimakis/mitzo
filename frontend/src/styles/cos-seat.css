@@ -566,8 +566,9 @@
   color: var(--color-warning);
 }
 /* Phone: the term chat's chips stay on one line. Seat info (term, context,
-   check-in) takes the remaining width and truncates last; Ledgers keeps its
-   needs-you count whole. Former-term and worker chips truncate the same way. */
+   check-in) takes the remaining width and its text truncates with an
+   ellipsis; Ledgers keeps its needs-you count whole. A former-term or worker
+   chip truncates its label the same way; Open Term N stays whole. */
 .seat-chat-row-wrap[data-compact] {
   padding-bottom: var(--space-1);
 }
@@ -581,13 +582,11 @@
   gap: var(--space-1);
   overflow: hidden;
 }
-.seat-chip-summary {
+.seat-chat-row-wrap[data-compact] .seat-chip-summary {
   flex: 1 1 auto;
 }
-.seat-chip-ledgers {
-  flex-shrink: 0;
-}
-.seat-chat-row-wrap[data-compact] .seat-chip-ledgers {
+.seat-chat-row-wrap[data-compact] .seat-chip-ledgers,
+.seat-chat-row-wrap[data-compact] .seat-chip-successor {
   flex: 0 0 auto;
 }
 .seat-chip-text {

@@ -403,7 +403,11 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         </div>
         <div>
           <dt>Check-ins</dt>
-          <dd data-tone={checkIn.state === 'blocked' ? 'warning' : undefined}>
+          <dd
+            data-tone={
+              checkIn.state === 'blocked' || checkIn.state === 'paused' ? 'warning' : undefined
+            }
+          >
             {current ? seatCheckInDetail(checkIn) : 'No term chat.'}
           </dd>
         </div>

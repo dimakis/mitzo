@@ -298,12 +298,17 @@ function SeatChatRowBody({
           <div key={entry.seat} className="seat-chat-row" role="group" aria-label={`${title} seat`}>
             <button type="button" className="seat-chip" onClick={() => openSeatInfo(entry.seat)}>
               <UiIcon name="seat" size={16} />
-              {entry.role === 'worker'
-                ? `${title} worker`
-                : `${title} · Term ${entry.term ?? '?'} ended · read-only history`}
+              <span className="seat-chip-text">
+                {entry.role === 'worker'
+                  ? `${title} worker`
+                  : `${title} · Term ${entry.term ?? '?'} ended · read-only history`}
+              </span>
             </button>
             {successor && successor.chatId !== chatId && (
-              <Link className="seat-chip" to={`/chat/${encodeURIComponent(successor.chatId)}`}>
+              <Link
+                className="seat-chip seat-chip-successor"
+                to={`/chat/${encodeURIComponent(successor.chatId)}`}
+              >
                 Open Term {successor.term}
               </Link>
             )}

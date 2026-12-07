@@ -1092,14 +1092,18 @@ test('phone seat strip stays one line, hides with the keyboard and shows a block
     const [a, b] = [(await info.boundingBox())!, (await ledgers.boundingBox())!];
     expect(Math.abs(a.y - b.y)).toBeLessThan(1);
     for (const box of [a, b]) expect(box.height).toBeGreaterThanOrEqual(43.5);
-    expect((await seatRow.boundingBox())!.height).toBeLessThan(a.height * 1.5);
+    const row = (await seatRow.boundingBox())!;
+    expect(row.height).toBeLessThan(a.height * 1.5);
+    // Seat info takes the remaining width, so Ledgers ends the line.
+    expect(Math.abs(b.x + b.width - (row.x + row.width))).toBeLessThan(1);
     await noHorizontalOverflow(page);
     await page.screenshot({ path: testInfo.outputPath(`seat-strip-phone-${width}.png`) });
   }
 
   // Keyboard open: the strip gives its line back to the conversation.
-  const input = page.getByRole('textbox').first();
-  await input.focus();
+  const input = page.getByRole('textbox', { name: 'Message Mitzo' });
+  await input.click();
+  await expect(input).toBeFocused();
   await page.evaluate(() => {
     Object.defineProperty(window.visualViewport!, 'height', {
       value: innerHeight - 336,
