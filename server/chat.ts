@@ -9,6 +9,11 @@ import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { telosBacklogInstructions } from './telos-backlog-tools.js';
 import { createSdkToolLibrary } from './tool-library-sdk.js';
 import { bindToolLibraryStatus } from './tool-library-status.js';
+import {
+  isMissingAgentConversation,
+  missingAgentConversationNotice,
+  recordMissingAgentConversation,
+} from './agent-conversation-missing.js';
 import { CONNECTION_ACCESS_INSTRUCTIONS } from './session-connection-tools.js';
 import {
   reconcilableLocalCodexCommand,
@@ -29,9 +34,11 @@ import {
 } from './task-worker-authority.js';
 import { assertTurnCallbackEffects, type TurnCallbackRunner } from './turn-callbacks.js';
 import { createSdkTurnQuery } from './sdk-turn-query.js';
+import { selectSdkChildEnvironment } from './sdk-child-environment.js';
 import { reportClaudeChildDiagnostic } from './claude-child-diagnostics.js';
 import { claudePersonalToolPermission } from './claude-personal-policy.js';
 import { createClaudeStartupContext } from './claude-startup-context.js';
+import { bindStartupContextStatus } from './startup-context-status.js';
 import { observeLocalCodexPhase } from './local-codex-observation.js';
 import { repositoryWorkspacePrompt } from './repository-workspace-prompt.js';
 import { SDK_REPOSITORY_INSTRUCTIONS } from './sdk-local-repository-tools.js';
@@ -898,7 +905,9 @@ const IPV4_PRELOAD = join(dirname(fileURLToPath(import.meta.url)), 'ipv4-preload
 export { readSshAuthSock as resolveSshAuthSock } from './chat-metadata.js';
 
 function sdkChildEnvironmentBase(): Record<string, string> {
-  const env = { ...process.env } as Record<string, string>;
+  // Only what Claude Code needs crosses into the session; the controller's own
+  // configuration and secrets, including publisher tokens, are not allowlisted.
+  const env = selectSdkChildEnvironment(process.env);
   env.CLAUDE_CODE_USE_VERTEX = process.env.CLAUDE_CODE_USE_VERTEX || '1';
   env.ANTHROPIC_VERTEX_PROJECT_ID = process.env.ANTHROPIC_VERTEX_PROJECT_ID || '';
   env.CLOUD_ML_REGION = process.env.CLOUD_ML_REGION || 'us-east5';
@@ -914,14 +923,6 @@ function sdkChildEnvironmentBase(): Record<string, string> {
   }
 
   prependConfiguredVenvPaths(env);
-
-  delete env.AUTH_PASSPHRASE;
-  delete env.AUTH_SECRET;
-  delete env.NTFY_AUTH_TOKEN;
-  // The approved publisher uses these on the controller; models must not inherit them.
-  delete env.GH_TOKEN;
-  delete env.GITHUB_TOKEN;
-  delete env.MITZO_TELOS_IMPORT_TOKEN;
   return env;
 }
 
@@ -2685,6 +2686,7 @@ async function _startChatInner(
             preserveProfile: agentContext?.source === 'packs',
             assertCurrent: (signal) =>
               options.ordinarySdkAuthority!.assertCurrent(signal, 'startup'),
+            sessionId: () => session.sessionId ?? stateSessionId ?? newSdkSessionId,
           })
         : undefined;
     let sdkStartupContextPrepared = false;
@@ -2836,14 +2838,29 @@ async function _startChatInner(
       ReturnType<typeof createOrdinaryLocalVertexSdkQuery>['isCommandInputEcho'] | undefined;
     let sdkPeerMessages: SdkAgentMessageRuntime | undefined;
     let resolvedResume: string | undefined;
+    // Claude Code reported this chat's saved conversation missing, and the user
+    // was told the next message starts fresh. Resuming would only fail again:
+    // start a new agent conversation under the same SDK session ID instead.
+    let freshAgentSessionId: string | undefined;
     if (options.resume && !codexProfile && !apiKey && !gemini) {
       if (!BASE_REPO) {
         log.warn('REPO_PATH unset — resume will use raw worktree ID, SDK may reject it');
       }
-      resolvedResume =
+      const resumeTarget =
         options.ordinarySdkAuthority?.sdkSessionId() ??
         (BASE_REPO ? getSessionSdkId(BASE_REPO, options.resume) : undefined) ??
         options.resume;
+      if (
+        !options.ordinarySdkAuthority &&
+        eventStore.hasPendingAgentConversationReset(options.resume)
+      ) {
+        freshAgentSessionId = resumeTarget;
+        log.info('Starting a fresh agent conversation for a missing one', {
+          code: 'agent_conversation_restarted',
+          stage: 'sdk_startup',
+          sessionId: options.resume,
+        });
+      } else resolvedResume = resumeTarget;
     }
 
     // Bound sessions have durable routing before the SDK can create history or side effects.
@@ -3478,10 +3495,20 @@ async function _startChatInner(
       const webAccess = createSdkWebAccess();
       const prepareSdkStartupContext = async (signal: AbortSignal) => {
         sdkStartupContextPrepared = false;
-        if (sdkStartupContext)
-          await observeLocalCodexPhase('sdk_startup_context', () =>
-            sdkStartupContext.prepare(signal),
-          );
+        if (sdkStartupContext) {
+          try {
+            await observeLocalCodexPhase('sdk_startup_context', () =>
+              sdkStartupContext.prepare(signal),
+            );
+          } catch (error) {
+            // A refused command reports its own failure; an earlier command's
+            // reduced-context notice must not describe it.
+            bindStartupContextStatus(session, {});
+            throw error;
+          }
+          // Reduced context stays visible to the chat's operator for this command.
+          bindStartupContextStatus(session, sdkStartupContext.degradation());
+        }
         sdkStartupContextPrepared = !!sdkStartupContext;
       };
       // Preparation is read-only and checks authority after its reads; the
@@ -3580,6 +3607,7 @@ async function _startChatInner(
         ...(options.model ? { model: parseModelSpec(options.model, exactSdkModelId).model } : {}),
         ...(resolvedResume ? { resume: resolvedResume } : {}),
         ...(newSdkSessionId ? { sessionId: newSdkSessionId } : {}),
+        ...(freshAgentSessionId ? { sessionId: freshAgentSessionId } : {}),
         mcpServers: options.ordinarySdkAuthority
           ? {
               'mitzo-connections': connectionServer,
@@ -3814,7 +3842,7 @@ async function _startChatInner(
           input: inputQueue,
           controller: abortController,
           lifetime: sdkHookLifetime,
-          sdkSessionId: resolvedResume ?? newSdkSessionId!,
+          sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!,
           cwd,
           onUnsent: (message, error) =>
             reportRetainedRuntimeFailure({
@@ -4061,6 +4089,25 @@ async function _startChatInner(
           }
         },
         onSuccessfulAccountUse: (binding) => getAccountUseStore().record(binding),
+        // The fresh agent conversation exists once the CLI answers; later
+        // messages resume it. A failed first event keeps the reset pending.
+        ...(freshAgentSessionId
+          ? {
+              onFirstSdkEvent: (failed: boolean) => {
+                if (failed) return;
+                try {
+                  eventStore.completeAgentConversationReset(options.resume!);
+                } catch (cause) {
+                  log.warn('Fresh agent conversation reset could not be completed', {
+                    code: 'agent_conversation_reset_incomplete',
+                    stage: 'sdk_first_event',
+                    sessionId: options.resume,
+                    ...runtimeFailureDiagnostics(cause),
+                  });
+                }
+              },
+            }
+          : {}),
       },
     );
   } catch (err: unknown) {
@@ -4141,12 +4188,26 @@ async function _startChatInner(
           ...findSessionRuntimeError(err)?.telemetry(),
           ...runtimeFailureDiagnostics(err),
         });
-      } else if (message.includes('No conversation found') && options.resume) {
-        log.warn('SDK rejected resume, session expired', { sessionId: options.resume, cwd });
-        send(transport, {
-          type: 'error',
-          error: 'Session expired. Send your message again to start fresh.',
-        });
+      } else if (isMissingAgentConversation(err) && options.resume) {
+        // The same named, durable notice as a resume failure reported in a
+        // result; the next message starts a fresh agent conversation.
+        const missingSessionId = session.sessionId ?? options.resume;
+        const notice = missingAgentConversationNotice(missingSessionId);
+        let noticeSeq: number | undefined;
+        try {
+          noticeSeq = eventStore.append(missingSessionId, 'error', notice);
+        } catch (cause) {
+          log.warn('Missing agent conversation notice could not be saved', {
+            code: 'agent_conversation_notice_unsaved',
+            stage: 'sdk_startup',
+            sessionId: missingSessionId,
+            ...runtimeFailureDiagnostics(cause),
+          });
+        }
+        const delivered = noticeSeq === undefined ? notice : { ...notice, seq: noticeSeq };
+        send(transport, delivered);
+        broadcastToObservers(session.observers, delivered);
+        recordMissingAgentConversation(eventStore, missingSessionId, noticeSeq, 'sdk_startup');
       } else {
         log.error('startChat failed after register, cleaning up', {
           clientId,
@@ -5892,7 +5953,9 @@ export async function sendToChat(
       throw Error('Adviser history is read-only; ask again with a reviewed snapshot');
     if (session?.sessionId && eventStore.getSession(session.sessionId)?.symposiumConfig)
       throw new Error('Use Symposium directed prompts for this session');
-    if (!session?.inputQueue) return false;
+    // A closed queue drops pushes silently; refuse visibly so the caller can
+    // route the message to a fresh start instead of losing it.
+    if (!session?.inputQueue || session.inputQueue.isClosed) return false;
     const codex = getCodexRuntime(session);
     const responses = getResponsesRuntime(session);
     if (responses && session.accountBinding?.provider !== 'google-vertex')
@@ -6272,7 +6335,7 @@ export async function interruptChat(
     if (session.sessionId && eventStore.getSessionRuntimeBinding(session.sessionId)) {
       // Cancellation remains available while later-turn admission is unenrolled.
       // Interrupting cannot authorize the accompanying replacement prompt/settings.
-      await session.queryInstance.interrupt();
+      await interruptByUser(session, session.queryInstance);
       if (
         prompt.trim() ||
         images?.length ||
@@ -6294,7 +6357,7 @@ export async function interruptChat(
     const codex = getCodexRuntime(session);
     const responses = getResponsesRuntime(session);
     if (responses && session.accountBinding?.provider !== 'google-vertex') {
-      await session.queryInstance.interrupt();
+      await interruptByUser(session, session.queryInstance);
       return false;
     }
     if (
@@ -6363,7 +6426,7 @@ export async function interruptChat(
         return false;
       }
       if (model) codex.validateModel(model, reasoningEffort);
-      await codex.interrupt();
+      await interruptByUser(session, codex);
       return sendToChat(
         clientId,
         prompt,
@@ -6397,7 +6460,7 @@ export async function interruptChat(
         )
       )
         return true;
-      await session.queryInstance.interrupt();
+      await interruptByUser(session, session.queryInstance);
       return sendToChat(
         clientId,
         prompt,
@@ -6538,7 +6601,7 @@ export async function interruptChat(
       });
       return false;
     }
-    await runtime.interrupt();
+    await interruptByUser(session, runtime);
     // Only push to inputQueue on first delivery — a retried interrupt should
     // still call interrupt() (to halt the agent) but not double-queue the prompt.
     if (!isDup) {
@@ -6546,6 +6609,35 @@ export async function interruptChat(
     }
     return true;
   });
+}
+
+/**
+ * The user stopped or steered the running turn. Runtimes end that turn with an
+ * error result; the query loop consumes this marker at that result so the stop
+ * is not shown as a model failure. An idle chat has no turn to mark.
+ */
+function markUserInterrupt(session: ManagedSession): void {
+  const phase = session.sessionId
+    ? eventStore.getSession(session.sessionId)?.executionPhase
+    : undefined;
+  if (phase !== 'TERMINAL') session.userInterruptRequested = true;
+}
+
+/**
+ * Interrupt the running turn for the user. A rejected interrupt may leave the
+ * turn running to a genuine failure, so the marker must not outlive it.
+ */
+export async function interruptByUser(
+  session: ManagedSession,
+  runtime: { interrupt: () => Promise<void> },
+): Promise<void> {
+  markUserInterrupt(session);
+  try {
+    await runtime.interrupt();
+  } catch (error) {
+    session.userInterruptRequested = false;
+    throw error;
+  }
 }
 
 // --- Session management ---
@@ -6901,9 +6993,13 @@ export function stopOrdinaryChat(clientId: string): void {
       }, ordinarySdkStopEscalation.timeoutMs);
       timer.unref?.();
       outcome('requested');
+      markUserInterrupt(session);
       void turns.stop(requestId).then(
         () => outcome('accepted'),
         (cause: unknown) => {
+          // The interrupt was not confirmed, so the turn may still end in a
+          // genuine failure that must be shown.
+          session.userInterruptRequested = false;
           // Stop already moved this execution to STOPPING before awaiting the
           // native interrupt, so a rejected or uncertain report must not drop
           // the escalation bound: keep it while that exact execution is still

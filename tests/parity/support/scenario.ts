@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { afterAll, afterEach, beforeAll, it } from 'vitest';
-import { connectDevice, login, type ParityDevice } from './parity-client.js';
+import { connectDevice, login, type ParityDevice, type WireMessage } from './parity-client.js';
 import {
   claudeExecutableAvailable,
   createParityServer,
@@ -158,6 +158,37 @@ export const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve
 /** Wire frames for one session that carry the durable sequence number. */
 export const sequenced = (device: ParityDevice, sessionId: string) =>
   device.frames(sessionId).filter((m) => typeof m.seq === 'number');
+
+/**
+ * Delivery is at least once: until the client acknowledges an applied event,
+ * the server's periodic retry re-sends every event after the last
+ * acknowledged one, so a seq can arrive again after later ones. The client
+ * must apply each event once. This splits a session's sequenced frames into
+ * first deliveries, in arrival order, and re-deliveries.
+ */
+export function deliveries(device: ParityDevice, sessionId: string) {
+  const first = new Map<number, WireMessage>();
+  const repeats: WireMessage[] = [];
+  for (const frame of sequenced(device, sessionId)) {
+    const seq = frame.seq as number;
+    if (first.has(seq)) repeats.push(frame);
+    else first.set(seq, frame);
+  }
+  return { first: [...first.values()], repeats, firstOf: (seq: number) => first.get(seq) };
+}
+
+/** The parts of an event a re-delivery must repeat exactly. */
+export const eventIdentity = (frame: WireMessage) => ({
+  type: frame.type,
+  seq: frame.seq,
+  sessionId: frame.sessionId,
+  messageId: frame.messageId,
+  blockId: frame.blockId,
+  toolId: frame.toolId,
+  delta: frame.delta,
+  text: frame.text,
+  result: frame.result,
+});
 
 // ─── Scripted turns for the stub model ──────────────────────────────────────
 

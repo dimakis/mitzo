@@ -187,6 +187,8 @@ export function useExplicitLocalChat(
     nativeConstraint?: NativeContinuationConstraint;
     /** Unvalidated Tool Library degradation; ToolLibraryStatus parses it. */
     toolLibrary?: unknown;
+    /** Unvalidated reduced-context status; StartupContextStatus parses it. */
+    startupContext?: unknown;
   } | null>(null);
   const currentMeta =
     meta?.sessionId === sessionId && meta.workspaceRevision === workspaceRevision ? meta : null;
@@ -462,6 +464,7 @@ export function useExplicitLocalChat(
               : undefined,
           mode: body.mode,
           toolLibrary: body.toolLibrary,
+          startupContext: body.startupContext,
         });
         setMetadataLoadingForSession(null);
       })
@@ -672,6 +675,7 @@ export function useExplicitLocalChat(
     mode: currentMeta?.mode,
     nativeConstraint: currentMeta?.nativeConstraint,
     toolLibrary: metadataPending ? undefined : currentMeta?.toolLibrary,
+    startupContext: metadataPending ? undefined : currentMeta?.startupContext,
     accountNeedsConfirmation,
     visible,
     selectedLocal,

@@ -30,10 +30,16 @@ vi.mock('../codex-chat-session.js', async (original) => ({
   readCodexQueue: () => undefined,
   getCodexConversationStore: () => native,
 }));
+/** A test-only header stands in for the sign-in cookie's resolved login. */
+const signIn = vi.hoisted(() => (req: Request, res: Response, next: NextFunction) => {
+  const login = req.headers['x-test-login'];
+  if (typeof login === 'string') res.locals.authSession = { id: login };
+  next();
+});
 vi.mock('../auth.js', async (original) => ({
   ...(await original<object>()),
-  authMiddleware: (_req: Request, _res: Response, next: NextFunction) => next(),
-  operatorAuthMiddleware: (_req: Request, _res: Response, next: NextFunction) => next(),
+  authMiddleware: signIn,
+  operatorAuthMiddleware: signIn,
 }));
 vi.mock('../internal-token.js', () => ({
   INTERNAL_TOKEN: '0'.repeat(64),
@@ -95,6 +101,64 @@ afterAll(async () => {
   if (root) rmSync(root, { recursive: true, force: true });
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+});
+it('shows a reduced start-up context only to the running chat’s own operator', async () => {
+  const id = 'reduced-context-chat';
+  store.upsertSession({ sessionId: id, cwd: root });
+  const { registry } = await import('../chat.js');
+  const status = await import('../startup-context-status.js');
+  registry.register(`client:${id}`, {
+    sessionId: id,
+    ownerConnectionId: 'operator',
+    transport: { send() {}, isOpen: () => true },
+    abortController: new AbortController(),
+    mode: 'agent',
+    sessionAllowList: new Set(),
+    ordinaryRuntimeOwner: {
+      location: 'local',
+      authSessionId: 'owner-login',
+      identity: {},
+      initialCommandId: 'initial',
+      admit: vi.fn(),
+      retryInitial: vi.fn(),
+      close() {},
+    },
+  } as never);
+  const session = registry.findBySessionId(id)!.session;
+  status.bindStartupContextStatus(session, {
+    knowledge: { state: 'omitted', reason: 'timeout' },
+  });
+  try {
+    const owner = await request(server)
+      .get(`/api/sessions/${id}/startup-context`)
+      .set('x-test-login', 'owner-login');
+    expect(owner.status).toBe(200);
+    expect(owner.body).toEqual({
+      live: true,
+      knowledge: { state: 'omitted', reason: 'timeout' },
+    });
+    const ownerMeta = await request(server)
+      .get(`/api/sessions/${id}/meta`)
+      .set('x-test-login', 'owner-login');
+    expect(ownerMeta.body.startupContext).toEqual(owner.body);
+    for (const login of ['another-login', undefined]) {
+      const read = request(server).get(`/api/sessions/${id}/startup-context`);
+      const response = login ? await read.set('x-test-login', login) : await read;
+      expect(response.status).toBe(403);
+      const meta = request(server).get(`/api/sessions/${id}/meta`);
+      const metaResponse = login ? await meta.set('x-test-login', login) : await meta;
+      expect(metaResponse.status).toBe(200);
+      expect(metaResponse.body).not.toHaveProperty('startupContext');
+    }
+    // A healthy next command clears it from metadata.
+    status.bindStartupContextStatus(session, {});
+    const cleared = await request(server)
+      .get(`/api/sessions/${id}/meta`)
+      .set('x-test-login', 'owner-login');
+    expect(cleared.body).not.toHaveProperty('startupContext');
+  } finally {
+    registry.remove(`client:${id}`);
+  }
 });
 it('reports authoritative visibility while preserving hidden session metadata and missing 404', async () => {
   store.upsertSession({ sessionId: 'retained-briefing', summary: 'Report discussion' });
