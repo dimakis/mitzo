@@ -20,7 +20,12 @@ export interface TelosApprovalScope {
   isRetainedSessionGrantCurrent?: () => boolean;
   sessionGrantDescription?: string;
   approvalScope?: 'session' | 'request';
-  hostPolicy?: { readonly scope: string; readonly audit?: boolean; isCurrent(): boolean };
+  hostPolicy?: {
+    readonly scope: string;
+    readonly audit?: boolean;
+    readonly readOnly?: boolean;
+    isCurrent(): boolean;
+  };
 }
 
 /** Facts and consents the canonical owner observed for this exact call. */
@@ -98,6 +103,8 @@ export async function decideTelosApproval<R extends Pick<PermissionResult, 'beha
         scope: telosModePolicyScope(mode, operation),
         // Reads keep their single `evaluated` audit; only admitted writes add a policy event.
         audit: operation !== 'read',
+        // Only a classified read may cross Ask's read-only ceiling, without a card.
+        readOnly: operation === 'read',
         // Re-observed inside the shared handler after its awaited checks. A
         // lapsed policy makes the handler refuse without a card.
         isCurrent: () => {

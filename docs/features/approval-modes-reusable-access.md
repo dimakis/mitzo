@@ -71,18 +71,21 @@ operation class and each class × mode to _proceed_ or _review_. The shared
 the stdio Telos MCP server path in `chat.ts`, and Codex native, backlog and
 OpenShell routes in `codex-chat-session.ts`.
 
-| Operation class   | Calls                                                                                                                                                                                                                                                         | Ask    | Agent   | Auto    |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ------- | ------- |
-| `read`            | `TelosGetItem`, `TelosListItems`, `TelosSearchItems`, `TelosFindArtifacts`, `TelosReadArtifact`, `TelosManageItem`/`TelosManageTeam` read, `TelosWorkControl` read/inbox                                                                                      | card\* | proceed | proceed |
-| `progress_note`   | `TelosUpdateItem` / `TelosManageItem update` without `status`                                                                                                                                                                                                 | deny   | proceed | proceed |
-| `progress_status` | `TelosUpdateItem` / `TelosManageItem update` with `active`, `acknowledged` or `completed`                                                                                                                                                                     | deny   | card    | proceed |
-| `artifact_save`   | `TelosSaveArtifact`                                                                                                                                                                                                                                           | deny   | card    | proceed |
-| `child_linked`    | `TelosCreateChild` under a parent the chat is linked to: a work link (origin, lead, advisor, worker, reviewer) or creator on the parent or any ancestor                                                                                                       | deny   | card    | proceed |
-| `create_other`    | `TelosCreateChild` under an unlinked parent; `TelosCreateFeature`                                                                                                                                                                                             | deny   | card    | card    |
-| `governed`        | `TelosManageItem` edit/archive/unarchive/restore; `TelosManageTeam` mutations; `TelosCreateSession` (including `replaceOwner`); `TelosStartSlice`; `TelosWorkControl` request/acknowledge/release; `TelosCreateOutcome`; `TelosAdoptSource`; any unknown tool | deny   | card    | card    |
+| Operation class   | Calls                                                                                                                                                                                                                                                         | Ask       | Agent   | Auto    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ------- | ------- |
+| `read`            | `TelosGetItem`, `TelosListItems`, `TelosSearchItems`, `TelosFindArtifacts`, `TelosReadArtifact`, `TelosManageItem`/`TelosManageTeam` read, `TelosWorkControl` read/inbox                                                                                      | proceed\* | proceed | proceed |
+| `progress_note`   | `TelosUpdateItem` / `TelosManageItem update` without `status`                                                                                                                                                                                                 | deny      | proceed | proceed |
+| `progress_status` | `TelosUpdateItem` / `TelosManageItem update` with `active`, `acknowledged` or `completed`                                                                                                                                                                     | deny      | card    | proceed |
+| `artifact_save`   | `TelosSaveArtifact`                                                                                                                                                                                                                                           | deny      | card    | proceed |
+| `child_linked`    | `TelosCreateChild` under a parent the chat is linked to: a work link (origin, lead, advisor, worker, reviewer) or creator on the parent or any ancestor                                                                                                       | deny      | card    | proceed |
+| `create_other`    | `TelosCreateChild` under an unlinked parent; `TelosCreateFeature`                                                                                                                                                                                             | deny      | card    | card    |
+| `governed`        | `TelosManageItem` edit/archive/unarchive/restore; `TelosManageTeam` mutations; `TelosCreateSession` (including `replaceOwner`); `TelosStartSlice`; `TelosWorkControl` request/acknowledge/release; `TelosCreateOutcome`; `TelosAdoptSource`; any unknown tool | deny      | card    | card    |
 
-\* Ask keeps its existing read card on the reviewed routes; Ask's harness ceiling
-denies every mutation before any card or grant.
+\* Since 7 December 2026 Ask reads Telos without a card: Ask permits read-only
+work. The host classifies the exact call as a read (`hostPolicy.readOnly`), which
+is the only way a tool outside the harness read-only list crosses Ask's ceiling,
+and only through the no-card admission. Ask's ceiling still denies every
+mutation before any card or grant.
 
 Admission rules:
 
@@ -173,6 +176,38 @@ commands, shared by Codex and Claude/Vertex. Different CI jobs/logs reuse that
 scope; unrelated commands retain exact consent. It also consolidates approval
 delivery and suppresses repeated unread-chat alerts. Automatic review remains
 unqualified; source implementation and offline tests do not prove deployment.
+
+## Auto mode admissions beyond Telos
+
+On 7 December 2026 Dimitri asked for a review of approval noise in Auto ("an
+approval for reading telos is nonsense"). An audit of production permission
+audit logs (5 Dec 13:41 to 7 Dec 17:07) found 202 cards in Auto chats, none
+denied and 45 expired. After #1544, the remaining Auto sources were these.
+Dimitri approved the following changes ("yes to all"):
+
+| Operation                                                        | Ask  | Agent | Auto                      |
+| ---------------------------------------------------------------- | ---- | ----- | ------------------------- |
+| `Agent` / `Task` sub-agents, `Monitor`                           | deny | card  | proceed (tier `elevated`) |
+| `AgentCommunication` send                                        | deny | card  | proceed, `policy` audit   |
+| `TaskExecution` authorize, this chat only, network none/loopback | deny | card  | proceed, `policy` audit   |
+| `TaskExecution` authorize with other workers or internet         | deny | card  | card                      |
+
+- Sub-agents add no authority: each tool a sub-agent calls passes this session's
+  handler. `Monitor` runs a command exactly as `Bash` would. They were previously
+  untiered (`unknown`), which cards in every mode.
+- An Auto send uses `hostPolicy` scope `agent-communication-mode:auto:send`. It
+  creates no session grant. If the chat leaves Auto before delivery, the send's
+  `assertCurrent` fails; if it leaves during the check, the call re-decides once
+  through the ordinary grant or card.
+- An Auto self-only offline authorize uses scope
+  `task-execution-mode:auto:self-offline`. Auto already runs commands in the
+  chat's own workspace, so this adds no authority. The grant is still stored with
+  its operator, chat, scope and expiry.
+- Every admission keeps its `evaluated` audit row; the two `hostPolicy` routes
+  also add a `policy` row (who, tool, call ID, scope and time; no arguments).
+
+Still carded in Auto: connection access, publication, merges, credentials,
+governed Telos operations and cross-chat or internet `TaskExecution` grants.
 
 ## Recovery and validation evidence
 

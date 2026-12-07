@@ -240,9 +240,16 @@ export function buildPermissionHandler(
        * pass, is re-observed synchronously at admission, and records a `policy`
        * audit event carrying `scope` (unless `audit` is false, for reads that
        * keep only their `evaluated` event). A lapsed policy refuses without a
-       * card so the caller can re-evaluate once.
+       * card so the caller can re-evaluate once. `readOnly` declares that the
+       * host classified this exact call as a read; only then may it cross Ask's
+       * read-only ceiling, and only through this no-card admission.
        */
-      hostPolicy?: { readonly scope: string; readonly audit?: boolean; isCurrent(): boolean };
+      hostPolicy?: {
+        readonly scope: string;
+        readonly audit?: boolean;
+        readonly readOnly?: boolean;
+        isCurrent(): boolean;
+      };
       /** Server-owned operation/service identity; never taken from a permission response. */
       sessionGrantKey?: string;
       /** Trusted host-owned correlated grant; shared mode, skill and workspace
@@ -548,13 +555,22 @@ export function buildPermissionHandler(
       questions = parsed.data.map((question) => ({ id: question.question, ...question }));
     }
 
+    // A host-classified read (for example TelosManageItem operation read) can
+    // only resolve through the no-card host policy below, never a card or grant.
+    const hostReadOnly =
+      opts.hostPolicy?.readOnly === true &&
+      !questions &&
+      !nativeApproval &&
+      !telosReview &&
+      !onDecision;
     // Ask is a harness-enforced ceiling, including cached grants and providers
     // without a native read-only mode. Check before any on-demand worktree write.
     const askDenial = (): PermissionResult | undefined =>
       !nativeApproval &&
       !questions &&
       effectivePermissionMode(session) === 'ask' &&
-      !isReadOnlyTool(toolName)
+      !isReadOnlyTool(toolName) &&
+      !hostReadOnly
         ? {
             behavior: 'deny',
             message:

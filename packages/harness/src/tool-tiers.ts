@@ -67,7 +67,6 @@ const DEFAULT_TOOL_TIERS: Record<string, ToolTier> = {
   mcp__telos__TelosReadArtifact: 'safe',
 
   TodoWrite: 'standard',
-  Task: 'unknown',
 
   Write: 'standard',
   Edit: 'standard',
@@ -77,6 +76,12 @@ const DEFAULT_TOOL_TIERS: Record<string, ToolTier> = {
 
   Bash: 'elevated',
   Shell: 'elevated',
+  // Sub-agents and background command monitors add no authority of their own:
+  // every tool a sub-agent calls passes this session's handler, and Monitor
+  // runs a command exactly as Bash would. Auto admits them; Agent still cards.
+  Agent: 'elevated',
+  Task: 'elevated',
+  Monitor: 'elevated',
 };
 
 let activeTiers: Record<string, ToolTier> = { ...DEFAULT_TOOL_TIERS };

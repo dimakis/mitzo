@@ -39,12 +39,17 @@ describe('tool-tiers', () => {
       }
     });
 
-    it('treats local planning as a write and delegated execution as requiring approval', () => {
+    it('treats local planning as a write and delegated execution like a command', () => {
       expect(getToolTier('TodoWrite')).toBe('standard');
-      expect(getToolTier('Task')).toBe('unknown');
       expect(shouldAutoAllow('TodoWrite', 'ask')).toBe(false);
       expect(shouldAutoAllow('TodoWrite', 'agent')).toBe(true);
-      expect(shouldAutoAllow('Task', 'auto')).toBe(false);
+      // Sub-agents and monitors: Auto admits them, Agent cards, Ask denies.
+      for (const tool of ['Agent', 'Task', 'Monitor']) {
+        expect(getToolTier(tool)).toBe('elevated');
+        expect(shouldAutoAllow(tool, 'auto')).toBe(true);
+        expect(shouldAutoAllow(tool, 'agent')).toBe(false);
+        expect(shouldAutoAllow(tool, 'ask')).toBe(false);
+      }
     });
 
     it('returns unknown for other mcp tools', () => {

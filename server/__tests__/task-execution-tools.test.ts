@@ -1,9 +1,14 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { SessionRegistry, resolvePending } from '@mitzo/harness';
+import {
+  SessionRegistry,
+  onPermissionAudit,
+  resolvePending,
+  type PermissionAuditEvent,
+} from '@mitzo/harness';
 import {
   bindAgentLibraryTransport,
   OperatorAuthorizationError,
@@ -695,3 +700,76 @@ it.each(['anthropic-vertex', 'openai', 'openai-codex'])(
     expect(worker.account.provider).toBe(provider);
   },
 );
+
+describe('authorize by session mode', () => {
+  const audits: PermissionAuditEvent[] = [];
+  let stop: () => void = () => {};
+  beforeEach(() => {
+    stop = onPermissionAudit((event) => audits.push(event));
+  });
+  afterEach(() => {
+    stop();
+    audits.splice(0);
+  });
+  const selfOnly = (f: ReturnType<typeof fixture>, network: string) => ({
+    ...f.request,
+    requestId: randomUUID(),
+    memberSessionIds: [],
+    network,
+  });
+  const cards = (f: ReturnType<typeof fixture>) =>
+    f.sent.filter((event) => event.type === 'permission_request');
+
+  it.each(['none', 'loopback'])(
+    'Auto admits a self-only %s grant without a card and records a policy audit',
+    async (network) => {
+      const f = fixture();
+      f.registry.findBySessionId('parent')!.session.mode = 'auto';
+      const result = await f.tools('parent').execute(selfOnly(f, network), f.signal, f.call);
+      expect(result.isError, result.content).toBe(false);
+      expect(cards(f)).toHaveLength(0);
+      expect(audits.filter((event) => event.phase === 'policy')).toEqual([
+        expect.objectContaining({
+          sessionId: 'parent',
+          toolName: 'TaskExecution',
+          approvalScope: 'task-execution-mode:auto:self-offline',
+          outcome: 'allowed',
+        }),
+      ]);
+      expect(JSON.parse(result.content).grant.members).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ['internet access', (f: ReturnType<typeof fixture>) => selfOnly(f, 'internet')],
+    [
+      'another worker',
+      (f: ReturnType<typeof fixture>) => ({ ...f.request, requestId: randomUUID() }),
+    ],
+  ])('Auto keeps the card for %s', async (_label, input) => {
+    const f = fixture();
+    f.registry.findBySessionId('parent')!.session.mode = 'auto';
+    const pending = f.tools('parent').execute(input(f), f.signal, f.call);
+    await vi.waitFor(() => expect(cards(f)).toHaveLength(1));
+    resolvePending(cards(f)[0].permId as string, 'deny', undefined, 'parent');
+    expect((await pending).isError).toBe(true);
+    expect(audits.filter((event) => event.phase === 'policy')).toEqual([]);
+  });
+
+  it('Agent mode still cards a self-only offline grant', async () => {
+    const f = fixture();
+    const pending = f.tools('parent').execute(selfOnly(f, 'none'), f.signal, f.call);
+    await vi.waitFor(() => expect(cards(f)).toHaveLength(1));
+    resolvePending(cards(f)[0].permId as string, 'once', undefined, 'parent');
+    expect((await pending).isError).toBe(false);
+    expect(audits.filter((event) => event.phase === 'policy')).toEqual([]);
+  });
+
+  it('Ask mode still refuses authorization without a card', async () => {
+    const f = fixture();
+    f.registry.findBySessionId('parent')!.session.mode = 'ask';
+    const result = await f.tools('parent').execute(selfOnly(f, 'none'), f.signal, f.call);
+    expect(result.isError).toBe(true);
+    expect(cards(f)).toHaveLength(0);
+  });
+});

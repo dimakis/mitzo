@@ -235,10 +235,17 @@ export function sessionTaskExecutionTools(options: {
               permissions:
                 'Run arbitrary project commands and local commits with writes confined to these host task roots. The repositories list grants GitHub reads only: it does not create a checkout or add a local folder. Prepare another repository before authorizing its task roots. Ordinary host reads remain available except protected storage. Shell networking uses the displayed network scope. Credentials, merges and production are excluded.',
             };
-            const decision = await buildPermissionHandler(source.clientId, registry)(
-              prefix + 'TaskExecution',
-              display,
-              {
+            // Auto already runs commands in this chat's own workspace, so a grant
+            // for this chat alone without internet adds no authority: admit it
+            // without a card and record a `policy` audit row. Other workers or
+            // internet access keep the card in every mode.
+            const selfOnlyOffline =
+              members.length === 1 &&
+              members[0].sessionId === sessionId &&
+              scope.network !== 'internet';
+            let lapsed = false;
+            const request = (byMode: boolean) =>
+              buildPermissionHandler(source.clientId, registry)(prefix + 'TaskExecution', display, {
                 signal,
                 toolUseID: call.callId,
                 forcePrompt: true,
@@ -246,8 +253,23 @@ export function sessionTaskExecutionTools(options: {
                 rememberSessionGrant: false,
                 approvalScope: 'request',
                 title: 'Authorize this task and its selected workers?',
-              },
+                ...(byMode
+                  ? {
+                      hostPolicy: {
+                        scope: 'task-execution-mode:auto:self-offline',
+                        isCurrent: () => {
+                          lapsed = effectivePermissionMode(session) !== 'auto';
+                          return !lapsed;
+                        },
+                      },
+                    }
+                  : {}),
+              });
+            let decision = await request(
+              selfOnlyOffline && effectivePermissionMode(session) === 'auto',
             );
+            // Left Auto during the shared checks: decide once through the card.
+            if (lapsed) decision = await request(false);
             assertScope();
             throwIfApprovalExpired(decision);
             if (decision.behavior !== 'allow')
