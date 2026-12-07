@@ -4,7 +4,12 @@ import type { SeatBindingRequest, SeatChatMembership, SeatSummary } from '@mitzo
 import { UiIcon } from './UiIcon';
 import { SeatMeter } from './SeatMeter';
 import { SeatTermBanner } from './SeatTermBanner';
-import { nextCheckIn, seatMutation, useSessionTimerList } from '../hooks/useCosSeat';
+import {
+  seatCheckIn,
+  seatCheckInLabel,
+  seatMutation,
+  useSessionTimerList,
+} from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
 import {
   SEAT_ROTATION_PERCENT,
@@ -118,16 +123,25 @@ export function BindingRequestBanner({
  * rotation threshold) and the
  * next check-in. Former terms and workers get one chip; pending binding
  * requests for this chat show an approval banner. Other chats render nothing.
+ *
+ * `compact` (the phone chat) keeps the term chat's chips on one line: one
+ * Seat info chip (term, context, check-in) and Ledgers with a needs-you count.
+ * While the keyboard is open the chip line is hidden so the conversation keeps
+ * the screen; rotation and binding banners still show because they need action.
  */
 export function SeatChatRow({
   chatId,
   summaries,
   onOpenLedgers,
+  compact = false,
+  keyboardOpen = false,
 }: {
   chatId: string | null;
   /** The seat list the chat screen already reads; no per-chat request. */
   summaries: readonly SeatSummary[];
   onOpenLedgers: () => void;
+  compact?: boolean;
+  keyboardOpen?: boolean;
 }) {
   if (!chatId) return null;
   const value = chatSeatMembership(summaries, chatId);
@@ -140,6 +154,8 @@ export function SeatChatRow({
       pending={pending}
       summaries={summaries}
       onOpenLedgers={onOpenLedgers}
+      compact={compact}
+      keyboardOpen={keyboardOpen}
     />
   );
 }
@@ -151,21 +167,33 @@ function SeatChatRowBody({
   pending,
   summaries,
   onOpenLedgers,
+  compact,
+  keyboardOpen,
 }: {
   chatId: string;
   membership: SeatChatMembership;
   pending: SeatBindingRequest[];
   summaries: readonly SeatSummary[];
   onOpenLedgers: () => void;
+  compact: boolean;
+  keyboardOpen: boolean;
 }) {
   const timers = useSessionTimerList();
   // The shared, cached chat list carries each chat's latest context use.
   const { sessions } = useSessionList();
   const contextUsage = sessions.find((session) => session.id === chatId)?.contextUsage;
   const usage = readContextUsage(contextUsage)?.percentage ?? null;
-  const checkIn = nextCheckIn(timers.value, chatId);
+  const checkIn = seatCheckIn(timers, chatId);
+  const checkInWarn = checkIn.state === 'blocked' || checkIn.state === 'paused';
+  const checkInSpoken =
+    checkIn.state === 'scheduled'
+      ? `next check-in ${formatClock(checkIn.nextRunAt)}`
+      : checkIn.state === 'none'
+        ? 'no check-in scheduled'
+        : seatCheckInLabel(checkIn).toLowerCase();
+  const hideChips = compact && keyboardOpen;
   return (
-    <div className="seat-chat-row-wrap">
+    <div className="seat-chat-row-wrap" data-compact={compact || undefined}>
       {pending.map((request) => (
         <BindingRequestBanner key={request.id} request={request} seats={summaries} />
       ))}
@@ -176,6 +204,57 @@ function SeatChatRowBody({
           const term = summary.seat.currentTerm.term;
           const needs = summary.counts.needsYou;
           const threshold = summary.seat.rotation?.contextPercent ?? SEAT_ROTATION_PERCENT;
+          const contextWarn = usage !== null && usage >= threshold - 10;
+          const contextSpoken = `term ${term}, ${usage === null ? 'context not reported' : `${usage}% context`}, new term at ${threshold}%`;
+          const needsSpoken = needs > 0 ? `${needs} need${needs === 1 ? 's' : ''} you` : '';
+          if (compact)
+            return (
+              <Fragment key={entry.seat}>
+                <SeatTermBanner summary={summary} />
+                {!hideChips && (
+                  <div
+                    className="seat-chat-row"
+                    data-compact=""
+                    role="group"
+                    aria-label={`${title} seat`}
+                  >
+                    <button
+                      type="button"
+                      className="seat-chip seat-chip-summary"
+                      data-warn={contextWarn || checkInWarn ? '' : undefined}
+                      aria-label={`${title} seat info: ${contextSpoken}, ${checkInSpoken}`}
+                      onClick={() => openSeatInfo(entry.seat)}
+                    >
+                      <span className="seat-chip-text">Term {term}</span>
+                      <SeatMeter percentage={usage} threshold={threshold} />
+                      <span className="seat-chip-fixed">{usage === null ? '–' : `${usage}%`}</span>
+                      <UiIcon name="clock" size={16} />
+                      <span className="seat-chip-text">
+                        {checkIn.state === 'scheduled'
+                          ? formatClock(checkIn.nextRunAt)
+                          : checkIn.state === 'none'
+                            ? 'None'
+                            : seatCheckInLabel(checkIn).replace(/^Check-in /, '')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="seat-chip seat-chip-ledgers"
+                      aria-label={needsSpoken ? `Ledgers, ${needsSpoken}` : 'Ledgers'}
+                      onClick={onOpenLedgers}
+                    >
+                      <UiIcon name="layers" size={16} />
+                      <b className="seat-chip-label">Ledgers</b>
+                      {needs > 0 && (
+                        <span className="seat-chip-count" data-tone="warning">
+                          {needs}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </Fragment>
+            );
           return (
             <Fragment key={entry.seat}>
               <SeatTermBanner summary={summary} />
@@ -192,8 +271,8 @@ function SeatChatRowBody({
                 <button
                   type="button"
                   className="seat-chip"
-                  data-warn={usage !== null && usage >= threshold - 10 ? '' : undefined}
-                  aria-label={`${title} seat info: term ${term}, ${usage === null ? 'context not reported' : `${usage}% context`}, new term at ${threshold}%`}
+                  data-warn={contextWarn ? '' : undefined}
+                  aria-label={`${title} seat info: ${contextSpoken}`}
                   onClick={() => openSeatInfo(entry.seat)}
                 >
                   Term {term}
@@ -203,13 +282,12 @@ function SeatChatRowBody({
                 <button
                   type="button"
                   className="seat-chip"
-                  aria-label={`${title} seat info: ${checkIn?.nextRunAt ? `next check-in ${formatClock(checkIn.nextRunAt)}` : 'no check-in scheduled'}`}
+                  data-warn={checkInWarn ? '' : undefined}
+                  aria-label={`${title} seat info: ${checkInSpoken}`}
                   onClick={() => openSeatInfo(entry.seat)}
                 >
                   <UiIcon name="clock" size={16} />
-                  {checkIn?.nextRunAt
-                    ? `Check-in ${formatClock(checkIn.nextRunAt)}`
-                    : 'No check-in'}
+                  {seatCheckInLabel(checkIn)}
                 </button>
               </div>
             </Fragment>
@@ -220,12 +298,17 @@ function SeatChatRowBody({
           <div key={entry.seat} className="seat-chat-row" role="group" aria-label={`${title} seat`}>
             <button type="button" className="seat-chip" onClick={() => openSeatInfo(entry.seat)}>
               <UiIcon name="seat" size={16} />
-              {entry.role === 'worker'
-                ? `${title} worker`
-                : `${title} · Term ${entry.term ?? '?'} ended · read-only history`}
+              <span className="seat-chip-text">
+                {entry.role === 'worker'
+                  ? `${title} worker`
+                  : `${title} · Term ${entry.term ?? '?'} ended · read-only history`}
+              </span>
             </button>
             {successor && successor.chatId !== chatId && (
-              <Link className="seat-chip" to={`/chat/${encodeURIComponent(successor.chatId)}`}>
+              <Link
+                className="seat-chip seat-chip-successor"
+                to={`/chat/${encodeURIComponent(successor.chatId)}`}
+              >
                 Open Term {successor.term}
               </Link>
             )}

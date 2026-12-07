@@ -21,13 +21,28 @@ export function SeatLedgersPageHost({ summary }: { summary: SeatSummary | null }
   );
 }
 
-/** Phone seat chrome: the seat row under the header and the Ledgers page. */
-export function SeatChatChrome({ chatId }: { chatId: string | null }) {
+/**
+ * Phone seat chrome: the one-line seat row under the header (hidden while the
+ * keyboard is open) and the Ledgers page.
+ */
+export function SeatChatChrome({
+  chatId,
+  keyboardOpen = false,
+}: {
+  chatId: string | null;
+  keyboardOpen?: boolean;
+}) {
   const { summaries, seat } = useChatSeats(chatId);
   const { open } = useSeatLedgerParam();
   return (
     <>
-      <SeatChatRow chatId={chatId} summaries={summaries} onOpenLedgers={() => open('needs_you')} />
+      <SeatChatRow
+        chatId={chatId}
+        summaries={summaries}
+        onOpenLedgers={() => open('needs_you')}
+        compact
+        keyboardOpen={keyboardOpen}
+      />
       <SeatLedgersPageHost summary={seat} />
     </>
   );
