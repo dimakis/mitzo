@@ -299,6 +299,125 @@ function WorkersSection({
   );
 }
 
+const LEDGER_TITLES: Record<string, string> = {
+  merge_queue: 'Merge queue',
+  workers: 'Workers',
+  decisions: 'Decisions',
+  incidents: 'Incidents',
+};
+const COMPACTION_REASONS: Record<string, string> = {
+  no_telos_item: 'Set the Telos item above; compaction archives old writes there first.',
+  no_snapshot: 'Waiting for a handover snapshot in Telos before older writes can be compacted.',
+  archive_unavailable: 'The Telos archive is unavailable on this host.',
+  archive_failed: 'The Telos archive failed; every write was kept and it retries later.',
+  archive_unconfirmed: 'The Telos archive was not confirmed; every write was kept.',
+  confidential_entries: 'Confidential entries are never archived.',
+};
+function kilobytes(bytes: number) {
+  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+/** Ledger storage: open rows against caps, retained writes, compaction, decisions to review. */
+export function LedgerStorageSection({ detail }: { detail: SeatDetail }) {
+  const storage = detail.storage;
+  const decisions = useSeatLedger(detail.seat.id, 'decisions');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
+  const request = useRef<{ key: string; id: string } | null>(null);
+  if (!storage) return null;
+  const rows = (decisions.value as SeatLedgerView<'decisions'> | null)?.entries ?? [];
+  const review = rows.filter((row) => storage.decisionsToReview.includes(row.key));
+  const last = storage.lastCompaction;
+  async function promote(key: string) {
+    if (request.current?.key !== key) request.current = { key, id: createBrowserId() };
+    setBusy(true);
+    setMessage(null);
+    try {
+      await seatMutation(`/${encodeURIComponent(detail.seat.id)}/decisions/promote`, {
+        key,
+        requestId: request.current.id,
+      });
+      request.current = null;
+      setMessage({ error: false, text: 'Promoted to the charter; the decision row closed.' });
+    } catch (failure) {
+      setMessage({
+        error: true,
+        text: failure instanceof Error ? failure.message : 'Not confirmed.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section aria-labelledby={`seat-storage-${detail.seat.id}`}>
+      <h3 id={`seat-storage-${detail.seat.id}`}>Ledger storage</h3>
+      <ul className="seat-list" aria-label="Ledger storage">
+        {storage.ledgers.map((ledger) => (
+          <li key={ledger.ledger}>
+            <span>
+              <b>{LEDGER_TITLES[ledger.ledger] ?? ledger.ledger}</b>
+              <small>
+                {ledger.openRows}/{ledger.cap} open rows
+                {ledger.openRows > ledger.cap ? ' (over cap)' : ''} · {ledger.retainedWrites} writes
+                kept ({kilobytes(ledger.retainedBytes)}) · revision {ledger.revision}
+                {ledger.checkpoint
+                  ? ` · ${ledger.checkpoint.writes} compacted through revision ${ledger.checkpoint.throughRevision}`
+                  : ''}
+              </small>
+            </span>
+          </li>
+        ))}
+      </ul>
+      <p className="workspace-muted">
+        {last
+          ? last.status === 'compacted'
+            ? `Last compaction ${formatClock(last.at)}: ${last.writes ?? 0} writes archived to Telos.`
+            : last.status === 'nothing_due'
+              ? `Checked ${formatClock(last.at)}: nothing due for compaction.`
+              : `Compaction ${last.status} ${formatClock(last.at)}: ${COMPACTION_REASONS[last.code ?? ''] ?? last.code ?? 'unknown reason'}`
+          : 'Not compacted yet.'}
+      </p>
+      {review.length > 0 && (
+        <>
+          <p>
+            Decisions older than 7 days: promote lasting rules to the charter, or let the term close
+            them.
+          </p>
+          <ul className="seat-list" aria-label="Decisions to review">
+            {review.map((row) => (
+              <li key={row.key}>
+                <span>
+                  {row.data.decision}
+                  <small>
+                    {row.data.by} · {row.data.at}
+                  </small>
+                </span>
+                <button
+                  type="button"
+                  className="home-secondary"
+                  disabled={busy || detail.seat.archivedAt !== null}
+                  aria-label={`Promote decision ${row.key} to the charter`}
+                  onClick={() => void promote(row.key)}
+                >
+                  Promote to charter
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {message && (
+        <p
+          className={message.error ? 'seat-error' : 'seat-success'}
+          role={message.error ? 'alert' : 'status'}
+        >
+          {message.text}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: readonly Session[] }) {
   const timers = useSessionTimerList();
   const [chatId, setChatId] = useState('');
@@ -506,6 +625,8 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
       )}
 
       <WorkersSection detail={detail} sessions={sessions} />
+
+      <LedgerStorageSection detail={detail} />
 
       <section aria-labelledby={`seat-guardrails-${detail.seat.id}`}>
         <h3 id={`seat-guardrails-${detail.seat.id}`}>Guardrails</h3>
