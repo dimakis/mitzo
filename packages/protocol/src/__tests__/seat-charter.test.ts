@@ -67,7 +67,11 @@ describe('seat charters', () => {
       const resolved = resolveSeatCharter({ ...seat, charter: null });
       expect(resolved).toEqual({ text: DEFAULT_SEAT_CHARTERS[seat.id], source: 'default' });
       expect(resolved.text).toContain('The ledgers ARE the seat');
-      expect(resolved.text).toContain('at most 5 lines');
+      // Dimitri's wording verbatim (decision reply-length, 7 Dec 2026); no fixed limit.
+      expect(resolved.text).toContain(
+        'No fixed reply-length limit. Lead with what changed or what Dimitri must decide; be as short as the content allows.',
+      );
+      expect(resolved.text).not.toMatch(/\b5 lines|five lines/i);
     }
     const generic = resolveSeatCharter({ id: 'health-cos', title: 'Health CoS', scope: 'health' });
     expect(generic.source).toBe('default');

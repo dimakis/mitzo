@@ -673,6 +673,10 @@ describe('Seat info', () => {
       </MemoryRouter>,
     );
     await settle();
+    // No repositories recorded on this fixture: Seat info says where to add them.
+    expect(
+      screen.getByText(/None recorded\. Edit seat to add the repositories it owns\./),
+    ).toBeTruthy();
     const section = screen.getByRole('region', { name: 'Charter' });
     expect(within(section).getByText('Built-in default for this seat')).toBeTruthy();
     expect(within(section).getByText('Default')).toBeTruthy();
@@ -762,6 +766,10 @@ describe('Chat ⋯ menu: Seat', () => {
       within(dialog).getByRole('button', { name: 'Make this chat the Work CoS term' }),
     );
     expect(within(dialog).getByText(/This chat becomes Term 1/)).toBeTruthy();
+    // Work CoS has never written a ledger: the new term is told to seed them first.
+    expect(
+      within(dialog).getByText(/The ledgers are empty, so before its first check-in it is asked/),
+    ).toBeTruthy();
     await act(async () => {
       fireEvent.click(
         within(dialog).getByRole('button', { name: 'Make this chat the Work CoS term' }),

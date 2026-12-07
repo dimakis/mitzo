@@ -121,7 +121,15 @@ function termEffect(summary: SeatSummary, chat: string) {
   const current = summary.seat.currentTerm;
   return current
     ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. Its check-in timers, queued messages and PR Watch then move to ${chat}.`
-    : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.`;
+    : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.${coldStartNote(summary)}`;
+}
+
+/** An empty seat hands nothing over; say what the new term will be asked to do. */
+function coldStartNote(summary: SeatSummary) {
+  const empty = Object.values(summary.ledgerRevisions).every((revision) => revision === 0);
+  return empty
+    ? ' The ledgers are empty, so before its first check-in it is asked to seed them from the predecessors and Telos item shown here.'
+    : '';
 }
 
 function SnapshotItemForm({ detail }: { detail: SeatDetail }) {
@@ -470,6 +478,19 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dt>Seat id</dt>
           <dd>
             <code>{detail.seat.id}</code> · a chat asks to join with this id
+          </dd>
+        </div>
+        <div>
+          <dt>Repositories</dt>
+          <dd>
+            {detail.seat.repositories.length
+              ? detail.seat.repositories
+                  .map(
+                    (entry) =>
+                      `${entry.repo}${entry.paths?.length ? ` (${entry.paths.join(', ')})` : ''}${entry.mergeOrder ? ' · sequences landing turns' : ''}`,
+                  )
+                  .join('; ')
+              : 'None recorded. Edit seat to add the repositories it owns.'}
           </dd>
         </div>
         <div>

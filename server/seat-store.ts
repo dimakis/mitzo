@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import Database from 'better-sqlite3';
+import { createLogger } from './logger.js';
 import {
   SEAT_CHARTER_MAX_CHARS,
   SEAT_LEDGER_ROW_CAPS,
@@ -16,7 +17,9 @@ import {
   SEAT_ADDRESS_PREFIX,
   SEAT_ID_PATTERN,
   STORED_SEAT_LEDGERS,
+  SeatRepositories,
   SeatRotationPolicy,
+  type SeatRepository,
   mergeQueueKey,
   seatHandoverId,
   seatLabelPolicy,
@@ -57,6 +60,7 @@ export type SeatErrorCode =
   | 'seat_revision_conflict'
   | 'seat_order_conflict'
   | 'seat_class_locked'
+  | 'seat_merge_order_conflict'
   | 'seat_ambiguous'
   | 'seat_membership_missing'
   | 'seat_term_conflict'
@@ -205,6 +209,7 @@ interface SeatRow {
   sort: number;
   charter: string | null;
   worker_charter: string | null;
+  repositories: string | null;
   archived_at: number | null;
   readable_labels: string | null;
   rotation: string | null;
@@ -392,6 +397,69 @@ export class SeatStore {
     add('seats', 'rotation', 'TEXT');
     add('seats', 'symposium_profile_id', 'TEXT');
     add('seats', 'revision', 'INTEGER NOT NULL DEFAULT 0');
+    // Owned repositories (JSON SeatRepository[]); null reads as none.
+    const hadRepositories = (
+      this.db.prepare('PRAGMA table_info(seats)').all() as { name: string }[]
+    ).some((entry) => entry.name === 'repositories');
+    add('seats', 'repositories', 'TEXT');
+    // Once, when the column arrives: a store seeded before it gives the Mitzo
+    // default seat its seed repositories (it sequences dimakis/mitzo today),
+    // unless the operator renamed or archived it.
+    if (!hadRepositories)
+      for (const seed of DEFAULT_SEAT_SEEDS)
+        if (seed.repositories.length)
+          this.db
+            .prepare(
+              'UPDATE seats SET repositories=? WHERE id=? AND title=? AND archived_at IS NULL AND repositories IS NULL',
+            )
+            .run(JSON.stringify(seed.repositories), seed.id, seed.title);
+  }
+
+  /**
+   * Which active seat sequences landing turns in each repository (lower-cased
+   * key). A seat's context uses it to name the merge-order owner of shared
+   * repositories.
+   */
+  mergeOrderOwners(): Map<string, { seat: string; title: string; termChatId: string | null }> {
+    const owners = new Map<string, { seat: string; title: string; termChatId: string | null }>();
+    for (const seat of this.seats())
+      if (seat.archivedAt === null)
+        for (const entry of seat.repositories)
+          if (entry.mergeOrder)
+            owners.set(entry.repo.toLowerCase(), {
+              seat: seat.id,
+              title: seat.title,
+              termChatId: seat.currentTerm?.chatId ?? null,
+            });
+    return owners;
+  }
+
+  /** At most one active seat sequences landing turns per repository. */
+  private assertMergeOrder(id: string, repositories: readonly SeatRepository[]) {
+    for (const entry of repositories) {
+      if (!entry.mergeOrder) continue;
+      const held = this.mergeOrderOwners().get(entry.repo.toLowerCase());
+      if (held && held.seat !== id)
+        throw new SeatError(
+          'seat_merge_order_conflict',
+          `The ${held.title} seat already sequences landing turns in ${entry.repo}; turn it off there first`,
+          { seat: id, repo: entry.repo, heldBy: held.seat },
+        );
+    }
+  }
+
+  private repositoriesFor(input: readonly SeatRepository[]): SeatRepository[] {
+    const parsed = SeatRepositories.safeParse(input);
+    if (!parsed.success)
+      throw new SeatError(
+        'seat_invalid',
+        'Repositories must be owner/name, each listed once, with at most 20 paths',
+      );
+    return parsed.data.map((entry) => ({
+      repo: entry.repo,
+      ...(entry.paths?.length ? { paths: entry.paths } : {}),
+      ...(entry.mergeOrder ? { mergeOrder: true } : {}),
+    }));
   }
 
   /**
@@ -425,8 +493,8 @@ export class SeatStore {
           .run(defaults.length, ...defaults);
         // Slice 3 stores already hold the defaults: INSERT OR IGNORE keeps them as they are.
         const insert = this.db.prepare(
-          `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class, permanent, sort)
-           VALUES (?,?,?,?,?,?,1,?)`,
+          `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class, permanent, sort, repositories)
+           VALUES (?,?,?,?,?,?,1,?,?)`,
         );
         DEFAULT_SEAT_SEEDS.forEach((definition, index) =>
           insert.run(
@@ -437,6 +505,7 @@ export class SeatStore {
             definition.scope,
             definition.seatClass,
             index,
+            JSON.stringify(definition.repositories),
           ),
         );
         if (legacyEmpty) this.db.prepare('DELETE FROM seats WHERE id=?').run(LEGACY_SEAT_ID);
@@ -763,8 +832,10 @@ export class SeatStore {
     symposiumProfileId?: string | null;
     charter?: string | null;
     workerCharter?: string | null;
+    repositories?: SeatRepository[];
   }): SeatRecord {
     const seatClass = input.seatClass ?? 'work';
+    const repositories = this.repositoriesFor(input.repositories ?? []);
     const labels = this.labelPolicy(seatClass, input.readableLabels);
     const rotation = input.rotation ? this.rotationPolicy(input.rotation) : null;
     const title = input.title.trim();
@@ -783,11 +854,13 @@ export class SeatStore {
           for (let n = 2; this.db.prepare('SELECT 1 FROM seats WHERE id=?').get(id); n += 1)
             id = `${base}-${n}`;
         }
+        this.assertMergeOrder(id, repositories);
         const created = this.db
           .prepare(
             `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class,
-               sort, readable_labels, rotation, symposium_profile_id, charter, worker_charter)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+               sort, readable_labels, rotation, symposium_profile_id, charter, worker_charter,
+               repositories)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           )
           .run(
             id,
@@ -802,6 +875,7 @@ export class SeatStore {
             input.symposiumProfileId ?? null,
             input.charter?.trim() || null,
             input.workerCharter?.trim() || null,
+            JSON.stringify(repositories),
           ).changes;
         if (!created) throw new SeatError('seat_exists', 'Seat already exists', { seat: id });
         return this.seat(id);
@@ -884,11 +958,16 @@ export class SeatStore {
         const title = input.title?.trim() ?? seat.title;
         if (!title || title.length > 200)
           throw new SeatError('seat_invalid', 'A seat needs a title of up to 200 characters');
+        const repositories =
+          input.repositories === undefined
+            ? seat.repositories
+            : this.repositoriesFor(input.repositories);
+        if (seat.archivedAt === null) this.assertMergeOrder(id, repositories);
         this.db
           .prepare(
             `UPDATE seats SET title=?, scope=?, seat_class=?, readable_labels=?, rotation=?,
                symposium_profile_id=?, telos_item_id=?, charter=?, worker_charter=?,
-               revision=revision+1 WHERE id=?`,
+               repositories=?, revision=revision+1 WHERE id=?`,
           )
           .run(
             title,
@@ -905,6 +984,7 @@ export class SeatStore {
             input.workerCharter === undefined
               ? seat.workerCharter
               : (input.workerCharter?.trim() ?? null),
+            JSON.stringify(repositories),
             id,
           );
         return this.seat(id);
@@ -969,6 +1049,8 @@ export class SeatStore {
               { seat: id, chatId: row.key, workerSeat: other.seat },
             );
         }
+        // An archived seat releases its merge order; another seat may hold it now.
+        this.assertMergeOrder(id, seat.repositories);
         this.db
           .prepare('UPDATE seats SET archived_at=NULL, sort=?, revision=revision+1 WHERE id=?')
           .run(this.nextSort(), id);
@@ -1081,6 +1163,7 @@ export class SeatStore {
       telosItemId: row.telos_item_id || null,
       charter: row.charter ?? null,
       workerCharter: row.worker_charter ?? null,
+      repositories: readRepositories(row.repositories),
       createdAt: row.created_at,
       currentTerm: current ? term(current) : null,
     };
@@ -2586,3 +2669,27 @@ function rotation(row: RotationRow): SeatRotation {
     receipt: row.receipt ? JSON.parse(row.receipt) : null,
   };
 }
+
+/** A stored list that no longer parses reads as none, with a logged diagnostic. */
+function readRepositories(stored: string | null): SeatRepository[] {
+  if (!stored) return [];
+  let value: unknown;
+  try {
+    value = JSON.parse(stored);
+  } catch (cause) {
+    repositoryLog.warn('Stored seat repositories are unreadable', {
+      stage: 'seat_repositories_read',
+      code: 'seat_repositories_invalid',
+      causeType: cause instanceof Error ? cause.name : typeof cause,
+    });
+    return [];
+  }
+  const parsed = SeatRepositories.safeParse(value);
+  if (parsed.success) return parsed.data;
+  repositoryLog.warn('Stored seat repositories are unreadable', {
+    stage: 'seat_repositories_read',
+    code: 'seat_repositories_invalid',
+  });
+  return [];
+}
+const repositoryLog = createLogger('seat-store');
