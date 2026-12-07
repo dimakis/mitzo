@@ -148,7 +148,12 @@ import {
   retryCapacityAfterReattachment,
   waitForReattachedCodexRuntime,
 } from './codex-capacity-reattachment.js';
-import type { AccountBinding, ServiceHealthPayload, StoredSeatLedgerName } from '@mitzo/protocol';
+import {
+  seatLedgerHealth,
+  type AccountBinding,
+  type ServiceHealthPayload,
+  type StoredSeatLedgerName,
+} from '@mitzo/protocol';
 import { SymposiumReviewActionAuthority } from './symposium-review-action-authority.js';
 import { createSymposiumSuccessorFixAuthority } from './symposium-artifact-successor-authority.js';
 import { createSymposiumReaderAuthorityBridge } from './symposium-reader-authority-bridge.js';
@@ -2160,12 +2165,13 @@ app.get('/api/service-health', (_req, res) => {
     services: [],
     checkedAt: 0,
   };
-  // Seat ledger storage: open rows against caps, retained writes, compaction.
+  // Seat ledger counts (open rows against caps, retained writes, compaction).
+  // Counts only: row keys and archive ids stay in operator-only Seat info.
   let seatLedgers: ServiceHealthPayload['seatLedgers'];
   try {
     seatLedgers = seatStore
       .seats({ includeArchived: true })
-      .map((seat) => seatStore.storage(seat.id));
+      .map((seat) => seatLedgerHealth(seatStore.storage(seat.id)));
   } catch (error) {
     log.warn('Seat ledger storage unavailable for health', {
       stage: 'service_health',
@@ -6175,7 +6181,11 @@ seatRetentionRef.current = createSeatRetention({
     // A chat unknown to the store but live in the registry is not gone.
     return meta ? meta.isHidden : !registry.findBySessionId(chatId);
   },
-  changed: () => sseRegistry.broadcast('seats_changed', {}),
+  changed: (_seatId, ledgers) => {
+    sseRegistry.broadcast('seats_changed', {});
+    // A closed Workers row moves membership: that worker's PRs leave the seat.
+    if (ledgers.includes('workers')) scheduleSeatFeedSync();
+  },
 });
 if (!diagnosticReleaseRevision)
   log.warn('Seat retention: no release commit; merged Merge queue rows stay until one is known', {

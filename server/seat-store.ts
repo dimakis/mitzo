@@ -1000,6 +1000,9 @@ export class SeatStore {
           // a seat that never held a term is deleted with them.
           this.db.prepare('DELETE FROM seat_rotation_authority WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seat_checkins WHERE seat_id=?').run(id);
+          // Compaction outcomes are status, not history (a seat with compacted
+          // writes has terms, so it never reaches here).
+          this.db.prepare('DELETE FROM seat_compactions WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seats WHERE id=?').run(id);
         } catch (error) {
           // A table added later (for example rotation state) still references it.
@@ -2347,8 +2350,10 @@ export class SeatStore {
           requestId: row.request_id,
           entries,
         });
-        if (jsonlBytes + line.length + 1 > maxBytes) break;
-        jsonlBytes += line.length + 1;
+        // UTF-8 bytes, as the artifact store measures them.
+        const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+        if (jsonlBytes + lineBytes > maxBytes) break;
+        jsonlBytes += lineBytes;
         included.push(row);
         ledgerBytes += row.entries.length;
         lines.push(line);

@@ -553,17 +553,23 @@ Finished rows close by rule, attributed to the host-only `lifecycle` author
 (closes only). The sweep runs 30 s after start, every 6 hours, and about 2 s
 after a chat is archived or deleted.
 
-| Ledger      | Closes when                                                                                                                                                                                                                                                                                                                                                                                                            |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| merge_queue | A merged PR of the deployed repository (`MITZO_DEPLOY_REPO`, default `dimakis/mitzo`) whose `mergedSha` is an ancestor of the running release (`release.txt` `source_commit`, `git merge-base --is-ancestor`). Not yet contained: kept, closed after 14 days with "deploy not confirmed". Other repositories, and rows without a merge commit: a day after the merge. Hand-written dropped rows: a day after the drop. |
-| incidents   | `resolved`, 7 days after it was last written. Open and mitigated incidents never close by rule.                                                                                                                                                                                                                                                                                                                        |
-| workers     | The worker chat is deleted or archived.                                                                                                                                                                                                                                                                                                                                                                                |
-| decisions   | Another decision names it in `supersedes` (at write time; the sweep covers older rows).                                                                                                                                                                                                                                                                                                                                |
+| Ledger      | Closes when                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| merge_queue | A merged PR of the deployed repository (`MITZO_DEPLOY_REPO`, default `dimakis/mitzo`) whose `mergedSha` is an ancestor of the running release (`release.txt` `source_commit`, `git merge-base --is-ancestor`). Not yet contained, or no release known: kept, closed after 14 days with "deploy not confirmed". Other repositories, and rows without a merge commit: a day after the merge. Hand-written dropped rows: a day after the drop. |
+| incidents   | `resolved`, 7 days after it was last written. Open and mitigated incidents never close by rule.                                                                                                                                                                                                                                                                                                                                             |
+| workers     | The worker chat is deleted or archived.                                                                                                                                                                                                                                                                                                                                                                                                     |
+| decisions   | Another decision names it in `supersedes` (at write time; the sweep covers older rows).                                                                                                                                                                                                                                                                                                                                                     |
 
 Fail safe: without a readable release commit nothing closes as deployed (logged
-once as `seat_deploy_unknown`); when Git cannot tell, the row waits
-(`seat_deploy_ancestry_unknown`). A row rewritten after the sweep judged it is
-left for the next sweep.
+once as `seat_deploy_unknown`); such a host (a standalone checkout) still closes
+the row after 14 days with "deploy not confirmed after 14 days (release
+unknown)", so merged rows never pile up against the cap. A merge commit missing
+from the release clone (any PR merged after the release was built) is simply
+not contained. Only a real Git failure, or a missing release commit, leaves the
+answer unknown; the row then waits (`seat_deploy_ancestry_unknown`). A row
+rewritten after the sweep judged it is left for the next sweep. When the sweep
+closes Workers rows, the Merge queue re-syncs, so that worker's PRs leave the
+seat.
 
 **Decisions and the charter.** The decisions ledger holds recent decisions that
 are not in the charter yet. Decisions older than 7 days are listed in Seat info
@@ -581,7 +587,7 @@ days. Older writes are due only through the revisions recorded by the newest
 ended term whose handover snapshot is in Telos (`seat_terms.snapshot`), so their
 resulting state is already retained. Each run (at start and every 6 hours):
 
-1. `SeatStore.compactionPlan` selects the due writes (at most 4 MB per batch,
+1. `SeatStore.compactionPlan` selects the due writes (at most 4 MB of UTF-8 per batch,
    under the Telos 5 MB artifact limit; the rest goes in the next run).
 2. The writes are saved as JSON lines (`seat, ledger, revision, term,
 updatedBy, updatedAt, source, requestId, entries`) to the seat's own Telos
@@ -620,9 +626,14 @@ deletes nothing; nothing is compacted before its archive receipt exists.
 revision, open rows against the cap, retained writes and bytes and the
 checkpoint, plus decisions to review and the last compaction outcome (newest
 50 kept per seat). Seat info shows it as **Ledger storage**.
-`GET /api/service-health` adds `seatLedgers` (the same, for every seat).
-Compactions log `seat_compaction` with counts and the archive revision;
-failures log `seat_compaction_<code>`.
+`GET /api/service-health` (any signed-in caller, not only the operator) adds
+`seatLedgers` (`SeatLedgerHealth`, for every seat): counts and the last
+compaction outcome only, with no row keys or archive identifiers. The detail
+stays in the operator-only seat API. Compaction runs each seat separately; one
+seat's failure is logged with its id and never skips the others. Compactions log
+`seat_compaction` with counts and the archive revision; failures log
+`seat_compaction_<code>`. Compaction outcomes are status, not history: deleting
+a never-used seat removes them.
 
 ## Term rotation (slice 4, Telos `146e3ebad3de9797`)
 

@@ -543,7 +543,46 @@ export interface SeatLedgerStorageLedger {
   retainedBytes: number;
   checkpoint: SeatLedgerCheckpoint | null;
 }
-/** Ledger storage for Seat info and health: rows, retained writes, compaction. */
+/**
+ * Health summary of one seat's ledgers (`/api/service-health`): counts and the
+ * last compaction outcome only. Row keys and archive identifiers stay in the
+ * operator-only Seat info (`SeatLedgerStorage`).
+ */
+export interface SeatLedgerHealth {
+  seat: string;
+  ledgers: Array<{
+    ledger: StoredSeatLedgerName;
+    openRows: number;
+    cap: number;
+    retainedWrites: number;
+    retainedBytes: number;
+    compactedWrites: number;
+  }>;
+  decisionsToReview: number;
+  lastCompaction: { at: number; status: string; code?: string } | null;
+}
+export function seatLedgerHealth(storage: SeatLedgerStorage): SeatLedgerHealth {
+  return {
+    seat: storage.seat,
+    ledgers: storage.ledgers.map((ledger) => ({
+      ledger: ledger.ledger,
+      openRows: ledger.openRows,
+      cap: ledger.cap,
+      retainedWrites: ledger.retainedWrites,
+      retainedBytes: ledger.retainedBytes,
+      compactedWrites: ledger.checkpoint?.writes ?? 0,
+    })),
+    decisionsToReview: storage.decisionsToReview.length,
+    lastCompaction: storage.lastCompaction
+      ? {
+          at: storage.lastCompaction.at,
+          status: storage.lastCompaction.status,
+          ...(storage.lastCompaction.code ? { code: storage.lastCompaction.code } : {}),
+        }
+      : null,
+  };
+}
+/** Ledger storage for Seat info (operator only): rows, retained writes, compaction. */
 export interface SeatLedgerStorage {
   seat: string;
   ledgers: SeatLedgerStorageLedger[];

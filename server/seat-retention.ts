@@ -50,7 +50,8 @@ export interface SeatRetentionDeps {
   isAncestor(sha: string, commit: string): Promise<boolean | undefined>;
   /** A chat that was deleted or archived: its workers rows close. */
   chatGone?(chatId: string): boolean;
-  changed?(seatId: string): void;
+  /** Rows of these ledgers closed (empty after a compaction). */
+  changed?(seatId: string, ledgers: StoredSeatLedgerName[]): void;
   now?: () => number;
 }
 
@@ -87,12 +88,17 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
         continue;
       }
       if (!deps.deployedCommit) {
-        // Fail safe: nothing closes without a readable release.
+        // Fail safe: without a readable release nothing closes as shipped. A
+        // host without one (a standalone checkout) still closes the row after
+        // 14 days, saying the deploy was never confirmed, so rows can't pile
+        // up against the Merge queue cap.
         reportOnce('deploy_unknown', 'Merged rows wait: the running release commit is unknown', {
           stage: 'seat_retention_deploy',
           code: 'seat_deploy_unknown',
           seatId,
         });
+        if (at - mergedAt >= SEAT_RETENTION.mergedUnconfirmedMs)
+          close(`${row.key} merged; deploy not confirmed after 14 days (release unknown)`);
         continue;
       }
       const shipped = await deps.isAncestor(data.mergedSha, deps.deployedCommit);
@@ -151,11 +157,11 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
   }
 
   /** Close the planned rows, one revision per ledger, skipping rows changed since. */
-  function apply(seatId: string, closes: Close[]): number {
-    let closed = 0;
+  function apply(seatId: string, closes: Close[]): Map<StoredSeatLedgerName, number> {
+    const closed = new Map<StoredSeatLedgerName, number>();
     for (const ledger of new Set(closes.map((close) => close.ledger))) {
       const planned = closes.filter((close) => close.ledger === ledger);
-      closed += deps.seats.transact(() => {
+      const count = deps.seats.transact(() => {
         const view = deps.seats.ledger(seatId, ledger);
         const current = new Map(view.entries.map((row) => [row.key, row.revision]));
         // A row rewritten after the decision is judged again on the next sweep.
@@ -173,6 +179,7 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
         });
         return receipt.status === 'appended' ? still.length : 0;
       });
+      if (count) closed.set(ledger, count);
     }
     return closed;
   }
@@ -187,10 +194,11 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
           ...(await mergeQueueCloses(seat.id, deps.seats.ledger(seat.id, 'merge_queue').entries)),
           ...otherCloses(seat.id),
         ];
-        const count = closes.length ? apply(seat.id, closes) : 0;
-        if (count) {
-          closed += count;
-          deps.changed?.(seat.id);
+        const byLedger = closes.length ? apply(seat.id, closes) : new Map();
+        if (byLedger.size) {
+          for (const count of byLedger.values()) closed += count;
+          // Closed Workers rows move membership: the caller re-syncs the Merge queue.
+          deps.changed?.(seat.id, [...byLedger.keys()]);
         }
       } catch (error) {
         failed.push(seat.id);
@@ -217,11 +225,11 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
       return failed(seatId, 'plan_failed', error);
     }
     if (plan.status === 'nothing_due') {
-      deps.seats.recordCompaction(seatId, 'nothing_due');
+      record(seatId, 'nothing_due');
       return { status: 'nothing_due' };
     }
     if (plan.status === 'blocked') {
-      deps.seats.recordCompaction(seatId, 'blocked', plan.code);
+      record(seatId, 'blocked', plan.code);
       reportOnce(`blocked:${seatId}:${plan.code}`, 'Seat ledger compaction is blocked', {
         stage: 'seat_compaction',
         code: `seat_compaction_${plan.code}`,
@@ -230,7 +238,7 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
       return { status: 'blocked', code: plan.code };
     }
     if (!deps.sink) {
-      deps.seats.recordCompaction(seatId, 'blocked', 'archive_unavailable');
+      record(seatId, 'blocked', 'archive_unavailable');
       return { status: 'blocked', code: 'archive_unavailable' };
     }
     const bytes = Buffer.from(plan.jsonl, 'utf8');
@@ -281,10 +289,29 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
         artifactId: receipt.id,
         artifactRevision: receipt.revision,
       });
-      deps.changed?.(seatId);
+      deps.changed?.(seatId, []);
       return { status: 'compacted', writes };
     } catch (error) {
       return failed(seatId, error instanceof SeatError ? error.code : 'compaction_failed', error);
+    }
+  }
+
+  /** Record an outcome for Seat info; a recording failure is logged, never thrown. */
+  function record(
+    seatId: string,
+    status: Parameters<SeatStore['recordCompaction']>[1],
+    code?: string,
+  ) {
+    try {
+      deps.seats.recordCompaction(seatId, status, code);
+    } catch (recordError) {
+      log.error('Seat compaction outcome could not be recorded', {
+        stage: 'seat_compaction_record',
+        code: 'seat_compaction_record_failed',
+        seatId,
+        status,
+        error: recordError instanceof Error ? recordError.message : String(recordError),
+      });
     }
   }
 
@@ -295,47 +322,62 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
       seatId,
       error: error instanceof Error ? error.message : String(error),
     });
-    try {
-      deps.seats.recordCompaction(seatId, 'failed', code);
-    } catch (recordError) {
-      log.error('Seat compaction outcome could not be recorded', {
-        stage: 'seat_compaction_record',
-        code: 'seat_compaction_record_failed',
-        seatId,
-        error: recordError instanceof Error ? recordError.message : String(recordError),
-      });
-    }
+    record(seatId, 'failed', code);
     return { status: 'failed', code };
   }
 
-  /** Every seat, archived ones included (their writes are history too). */
+  /**
+   * Every seat, archived ones included (their writes are history too). One
+   * seat's failure is logged with its id and never skips the others.
+   */
   function compactAll() {
-    return deps.seats
-      .seats({ includeArchived: true })
-      .map((seat) => ({ seat: seat.id, ...compact(seat.id) }));
+    return deps.seats.seats({ includeArchived: true }).map((seat) => {
+      try {
+        return { seat: seat.id, ...compact(seat.id) };
+      } catch (error) {
+        log.error('Seat ledger compaction failed; every write is kept', {
+          stage: 'seat_compaction',
+          code: 'seat_compaction_failed',
+          seatId: seat.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return { seat: seat.id, status: 'failed', code: 'compaction_failed' };
+      }
+    });
   }
 
   return { sweep, compact, compactAll };
 }
 export type SeatRetention = ReturnType<typeof createSeatRetention>;
 
-/** `git merge-base --is-ancestor`: true/false, undefined when Git can't answer. */
-export function gitIsAncestor(repoRoot: string) {
-  return (sha: string, commit: string) =>
-    new Promise<boolean | undefined>((resolve) => {
-      if (!/^[a-f0-9]{7,64}$/.test(sha) || !/^[a-f0-9]{40}$/.test(commit)) {
-        resolve(undefined);
-        return;
-      }
-      execFile(
-        'git',
-        ['-C', repoRoot, 'merge-base', '--is-ancestor', sha, commit],
-        { timeout: 10_000 },
-        (error) => {
-          if (!error) resolve(true);
-          else if ((error as { code?: unknown }).code === 1) resolve(false);
-          else resolve(undefined);
-        },
-      );
+/** Run git; resolves its exit code (0 success), or undefined when it did not run. */
+type GitRun = (args: string[]) => Promise<number | undefined>;
+function runGit(repoRoot: string): GitRun {
+  return (args) =>
+    new Promise((resolve) => {
+      execFile('git', ['-C', repoRoot, ...args], { timeout: 10_000 }, (error) => {
+        if (!error) resolve(0);
+        else {
+          const code = (error as { code?: unknown }).code;
+          resolve(typeof code === 'number' ? code : undefined);
+        }
+      });
     });
+}
+
+/**
+ * Is `sha` contained in `commit`? true/false, undefined only when Git can't
+ * answer. The release clone holds `commit` and its whole history, so a merge
+ * commit missing from it (any PR merged after the release was built) is not
+ * an ancestor: that is a plain `false`, not an uncertain answer.
+ */
+export function gitIsAncestor(repoRoot: string, git: GitRun = runGit(repoRoot)) {
+  return async (sha: string, commit: string): Promise<boolean | undefined> => {
+    if (!/^[a-f0-9]{7,64}$/.test(sha) || !/^[a-f0-9]{40}$/.test(commit)) return undefined;
+    // Without the release commit itself nothing can be judged.
+    if ((await git(['cat-file', '-e', `${commit}^{commit}`])) !== 0) return undefined;
+    if ((await git(['cat-file', '-e', `${sha}^{commit}`])) !== 0) return false;
+    const code = await git(['merge-base', '--is-ancestor', sha, commit]);
+    return code === 0 ? true : code === 1 ? false : undefined;
+  };
 }

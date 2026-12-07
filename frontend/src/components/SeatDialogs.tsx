@@ -318,7 +318,7 @@ function kilobytes(bytes: number) {
 }
 
 /** Ledger storage: open rows against caps, retained writes, compaction, decisions to review. */
-function LedgerStorageSection({ detail }: { detail: SeatDetail }) {
+export function LedgerStorageSection({ detail }: { detail: SeatDetail }) {
   const storage = detail.storage;
   const decisions = useSeatLedger(detail.seat.id, 'decisions');
   const [busy, setBusy] = useState(false);

@@ -2,10 +2,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { SEAT_LEDGER_ROW_CAPS, SEAT_RETENTION, resolveSeatCharter } from '@mitzo/protocol';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  SEAT_LEDGER_ROW_CAPS,
+  SEAT_RETENTION,
+  resolveSeatCharter,
+  seatLedgerHealth,
+} from '@mitzo/protocol';
 import { SeatError, SeatStore } from '../seat-store.js';
-import { createSeatRetention, seatHistoryFilename } from '../seat-retention.js';
+import { createSeatRetention, gitIsAncestor, seatHistoryFilename } from '../seat-retention.js';
 import type { SeatSnapshotSink } from '../seat-snapshot.js';
 
 const DAY = 24 * 60 * 60_000;
@@ -141,15 +146,50 @@ describe('row lifecycle', () => {
     );
   });
 
-  it('fails safe without a release commit or when Git cannot tell: nothing closes', async () => {
+  it('fails safe without a release commit or when Git cannot tell: nothing closes as shipped', async () => {
     feed([mq(1, { gate: 'merged', mergedSha: MERGED })]);
     await retention({ deployedCommit: undefined }).sweep();
-    clock += SEAT_RETENTION.mergedUnconfirmedMs * 2;
-    await retention({ deployedCommit: undefined }).sweep();
-    expect(keys('merge_queue')).toEqual(['dimakis/mitzo#1']);
-    clock -= SEAT_RETENTION.mergedUnconfirmedMs * 2;
     await retention({ isAncestor: async () => undefined }).sweep();
     expect(keys('merge_queue')).toEqual(['dimakis/mitzo#1']);
+    // A host without a release (standalone checkout) still closes it after 14
+    // days, saying the deploy was never confirmed, so rows can't pile up.
+    clock += SEAT_RETENTION.mergedUnconfirmedMs;
+    await retention({ deployedCommit: undefined }).sweep();
+    expect(keys('merge_queue')).toEqual([]);
+    expect(store.history('cos', 'merge_queue').writes.at(-1)!.source).toContain(
+      'deploy not confirmed after 14 days (release unknown)',
+    );
+  });
+
+  it('tells Git’s answers apart: a merge missing from the release clone is not shipped', async () => {
+    const exits = new Map<string, number | undefined>();
+    const git = async (args: string[]) => exits.get(args.join(' ')) ?? 0;
+    const ask = gitIsAncestor('/repo', git);
+    const commit = `${RELEASE}^{commit}`;
+    expect(await ask(MERGED, RELEASE)).toBe(true);
+    exits.set(`merge-base --is-ancestor ${MERGED} ${RELEASE}`, 1);
+    expect(await ask(MERGED, RELEASE)).toBe(false);
+    exits.set(`merge-base --is-ancestor ${MERGED} ${RELEASE}`, 128);
+    expect(await ask(MERGED, RELEASE)).toBeUndefined();
+    // Merged after the release was built: absent from its clone, so not contained.
+    exits.set(`cat-file -e ${MERGED}^{commit}`, 128);
+    expect(await ask(MERGED, RELEASE)).toBe(false);
+    // Without the release commit itself, nothing can be judged.
+    exits.set(`cat-file -e ${commit}`, 128);
+    expect(await ask(MERGED, RELEASE)).toBeUndefined();
+    expect(await ask('not-a-sha', RELEASE)).toBeUndefined();
+  });
+
+  it('reports which ledgers it closed, so a closed Workers row re-syncs the Merge queue', async () => {
+    write('workers', [{ key: 'w-gone', data: { chatId: 'w-gone', role: 'b', state: 'idle' } }]);
+    write('incidents', [{ key: 'i', data: { incident: 'x', status: 'resolved' } }]);
+    clock += SEAT_RETENTION.resolvedIncidentMs;
+    const changed: Array<[string, string[]]> = [];
+    await retention({
+      chatGone: (id) => id === 'w-gone',
+      changed: (seat, ledgers) => changed.push([seat, [...ledgers].sort()]),
+    }).sweep();
+    expect(changed).toEqual([['cos', ['incidents', 'workers']]]);
   });
 
   it('closes other repos and hand rows a day after merge, and dropped rows a day after drop', async () => {
@@ -572,12 +612,80 @@ describe('write-log compaction', () => {
     );
   });
 
-  it('splits a large backlog into archive batches under the Telos limit', () => {
-    seedHistory();
-    const plan = store.compactionPlan('cos', 600);
+  it('splits a large backlog into archive batches under the Telos limit, in UTF-8 bytes', () => {
+    // Non-ASCII text: characters undercount the bytes the artifact store measures.
+    for (let i = 0; i < 4; i += 1)
+      write('incidents', [
+        { key: `u${i}`, data: { incident: 'Δίσκος γεμάτος ✓'.repeat(8), status: 'open' } },
+      ]);
+    rotate('term-2');
+    rotate('term-3');
+    clock += SEAT_RETENTION.writeRetentionMs + DAY;
+    const plan = store.compactionPlan('cos', 900);
     if (plan.status !== 'due') throw new Error('expected a due plan');
-    expect(plan.jsonl.length).toBeLessThanOrEqual(600);
-    expect(plan.ledgers.reduce((n, l) => n + l.count, 0)).toBeLessThan(6);
+    expect(Buffer.byteLength(plan.jsonl, 'utf8')).toBeLessThanOrEqual(900);
+    expect(plan.ledgers.reduce((n, l) => n + l.count, 0)).toBeLessThan(4);
+  });
+
+  it('still deletes a never-used seat after compaction runs recorded its outcome', () => {
+    store.createSeat({ id: 'spare', title: 'Spare' });
+    retention({ sink: sink([]) }).compactAll();
+    expect(store.storage('spare').lastCompaction).toMatchObject({ status: 'nothing_due' });
+    store.deleteSeat('spare');
+    expect(store.seats().map((seat) => seat.id)).not.toContain('spare');
+  });
+
+  it('keeps compacting other seats when one seat fails, logging it with the seat id', () => {
+    store.createSeat({ id: 'other', title: 'Other' });
+    const original = store.recordCompaction.bind(store);
+    store.recordCompaction = (seatId, ...rest) => {
+      if (seatId === 'cos') throw new Error('disk full');
+      return original(seatId, ...rest);
+    };
+    const results = retention({ sink: sink([]) }).compactAll();
+    expect(results.map((r) => [r.seat, r.status])).toEqual(
+      expect.arrayContaining([
+        ['cos', 'nothing_due'],
+        ['other', 'nothing_due'],
+      ]),
+    );
+    expect(store.storage('other').lastCompaction).toMatchObject({ status: 'nothing_due' });
+    const plan = vi.spyOn(store, 'compactionPlan').mockImplementation((id) => {
+      if (id === 'cos') throw new Error('corrupt');
+      return { status: 'nothing_due' };
+    });
+    expect(
+      retention({ sink: sink([]) })
+        .compactAll()
+        .map((r) => [r.seat, r.status]),
+    ).toEqual(
+      expect.arrayContaining([
+        ['cos', 'failed'],
+        ['other', 'nothing_due'],
+      ]),
+    );
+    plan.mockRestore();
+  });
+
+  it('gives the health output counts only: no row keys or archive identifiers', () => {
+    seedHistory();
+    retention({ sink: sink([]) }).compact('cos');
+    write('decisions', [{ key: 'd-secret-key', data: decision('x') }], 'term-3');
+    clock += SEAT_RETENTION.decisionReviewMs;
+    const health = seatLedgerHealth(store.storage('cos'));
+    const text = JSON.stringify(health);
+    expect(text).not.toContain('d-secret-key');
+    expect(text).not.toContain('a1a1a1');
+    expect(text).not.toContain('9023449ff7a06d01');
+    expect(health).toMatchObject({
+      seat: 'cos',
+      decisionsToReview: 2,
+      lastCompaction: { status: 'compacted' },
+    });
+    expect(health.ledgers.find((l) => l.ledger === 'incidents')).toMatchObject({
+      compactedWrites: 5,
+      retainedWrites: 2,
+    });
   });
 });
 
