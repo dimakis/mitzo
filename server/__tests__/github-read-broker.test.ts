@@ -226,11 +226,13 @@ it('settles a confirmed 304 uncharged exactly once and never refunds uncertain o
 it('keeps 304 revalidations out of the per-minute read window', async () => {
   let now = Date.now();
   const { github, broker } = fixture({ now: () => now, freshMs: 0 });
-  // Two charged reads, then many revalidations: far beyond 60 window reads.
-  for (let i = 0; i < 80; i++) await broker.read('/repos/o/r/pulls/1', { signal: signal() });
+  // Two charged reads, then two 304 revalidations (identity + endpoint) per later
+  // read. Were 304s counted, the window would hold 2 + 2 * 29 = 60 requests before
+  // read 31 and refuse it; 32 reads cross that boundary with one read of margin.
+  for (let i = 0; i < 32; i++) await broker.read('/repos/o/r/pulls/1', { signal: signal() });
   now += 1;
   expect(github.state.charged).toBe(2);
-  expect(github.state.notModified).toBe(158);
+  expect(github.state.notModified).toBe(62);
 });
 
 it('turns budget exhaustion into a bounded, named wait instead of an opaque 403', async () => {

@@ -1,6 +1,12 @@
 import './fixtures/offline-user-home.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import {
+  claudeCliAvailable,
+  claudeCliExecutable,
+  offlineAnthropicApi,
+} from './fixtures/offline-anthropic-api.js';
 import {
   access,
   mkdtemp,
@@ -290,6 +296,198 @@ it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
         await writeFile(join(workspaceA, 'release'), '');
       }
       await expect(holder).resolves.toMatchObject({ stdout: 'holder-ok' });
+    }
+  },
+  90000,
+);
+
+/** Reads another process's arguments and environment (KERN_PROCARGS2), the
+ * process list and its executable path, as an agent's own code could. */
+const PROCESS_PROBE = `
+import ctypes, json, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+pid, canary = int(sys.argv[1]), sys.argv[2].encode()
+def procargs(target):
+    mib = (ctypes.c_int * 3)(1, 49, target)
+    size = ctypes.c_size_t(1 << 20)
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0:
+        return 'allowed', buf.raw[:size.value]
+    return 'errno-%d' % ctypes.get_errno(), b''
+state, data = procargs(pid)
+count = libproc.proc_listpids(1, 0, None, 0)
+path = ctypes.create_string_buffer(4096)
+own_state, _ = procargs(os.getpid())
+print(json.dumps({
+    'readOtherArguments': state,
+    'otherCanaryRead': canary in data,
+    'listProcesses': 'allowed' if count > 0 else 'errno-%d' % ctypes.get_errno(),
+    'otherExecutablePath': 'allowed' if libproc.proc_pidpath(pid, path, 4096) > 0 else 'errno-%d' % ctypes.get_errno(),
+    'readOwnArguments': own_state,
+}))
+`;
+
+it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
+  "allows native development without reading another process's arguments, environment or process list",
+  async () => {
+    const root = await realpath(await mkdtemp('/tmp/sdk-proc-'));
+    roots.push(root);
+    vi.stubEnv('TMPDIR', root);
+    vi.stubEnv('MITZO_SECRET_RELAY_ENABLED', '0');
+    // Apple's /usr/bin/python3 is an xcrun shim that writes caches outside the
+    // sandbox; run the real interpreter it resolves to.
+    const python = execFileSync('/usr/bin/xcrun', ['--find', 'python3'], {
+      encoding: 'utf8',
+    }).trim();
+    const canary = 'synthetic-process-canary-' + Math.random().toString(36).slice(2);
+    // A same-user process outside any sandbox, like another session's provider.
+    const target = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', canary], {
+      env: { PATH: '/usr/bin:/bin', SYNTHETIC_SESSION_SECRET: canary },
+      stdio: 'ignore',
+    });
+    try {
+      // Control outside any sandbox: the probe can read the target.
+      const control = JSON.parse(
+        execFileSync(python, ['-I', '-B', '-c', PROCESS_PROBE, String(target.pid), canary], {
+          encoding: 'utf8',
+        }),
+      ) as Record<string, unknown>;
+      expect(control).toMatchObject({
+        otherCanaryRead: true,
+        listProcesses: 'allowed',
+        readOwnArguments: 'allowed',
+      });
+      for (const keychain of ['0', '1']) {
+        vi.stubEnv('MITZO_KEYCHAIN_CONNECTIONS_ENABLED', keychain);
+        const base = join(root, `keychain-${keychain}`);
+        const [workspace, account] = ['w', 'a'].map((name) => join(base, name));
+        for (const path of [workspace, account]) await mkdir(path, { recursive: true });
+        const locked = join(base, 'locked');
+        await writeFile(locked, 'protected');
+        const runner = createProtectedSdkCommandRunner(credentialSdkBoundary('darwin', [locked])!);
+        const result = await runner(
+          python,
+          ['-I', '-B', '-c', PROCESS_PROBE, String(target.pid), canary],
+          {
+            cwd: workspace,
+            env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', CLAUDE_CONFIG_DIR: account },
+            signal: new AbortController().signal,
+            timeout: 20000,
+          },
+        ).catch((cause: unknown) => {
+          const stderr =
+            cause && typeof cause === 'object' && 'stderr' in cause ? String(cause.stderr) : '';
+          throw new Error(`Process information probe failed: ${stderr}`, { cause });
+        });
+        const observed = { keychain, ...(JSON.parse(result.stdout) as Record<string, unknown>) };
+        expect(observed, `observed ${JSON.stringify(observed)}`).toMatchObject({
+          keychain,
+          otherCanaryRead: false,
+          readOtherArguments: expect.stringMatching(/^errno-/),
+          listProcesses: expect.stringMatching(/^errno-/),
+          otherExecutablePath: expect.stringMatching(/^errno-/),
+          // Seatbelt still answers a process's queries about itself.
+          readOwnArguments: 'allowed',
+        });
+      }
+    } finally {
+      target.kill('SIGKILL');
+    }
+  },
+  60000,
+);
+
+it.runIf(process.env.MITZO_TEST_OS_SANDBOX === '1')(
+  'allows native development with the real Claude CLI and Bash under process-information isolation',
+  async () => {
+    // Without the real CLI this case would prove nothing.
+    expect(claudeCliAvailable).toBe(true);
+    const root = await realpath(await mkdtemp('/tmp/sdk-cli-'));
+    roots.push(root);
+    vi.stubEnv('TMPDIR', root);
+    vi.stubEnv('MITZO_SECRET_RELAY_ENABLED', '0');
+    // Filesystem-only mode leaves loopback reachable for the scripted local API.
+    vi.stubEnv('MITZO_KEYCHAIN_CONNECTIONS_ENABLED', '0');
+    const marker = `31.${Math.floor(Math.random() * 900) + 100}`;
+    const cases = [
+      { name: 'completes', command: 'echo bash-ran-under-isolation', timeoutMs: '120000' },
+      // Claude Code must still stop a command at its Bash timeout.
+      { name: 'times out', command: `sleep ${marker}; echo too-late`, timeoutMs: '2000' },
+    ];
+    for (const scenario of cases) {
+      const api = await offlineAnthropicApi({ agents: 1, childCommand: () => scenario.command });
+      const base = join(root, scenario.name.replace(' ', '-'));
+      const [workspace, config, home] = ['w', 'c', 'h'].map((name) => join(base, name));
+      for (const path of [workspace, config, home]) await mkdir(path, { recursive: true });
+      const locked = join(base, 'locked');
+      await writeFile(locked, 'protected');
+      const boundary = credentialSdkBoundary('darwin', [locked])!;
+      const started = Date.now();
+      const toolResults: string[] = [];
+      let result: Record<string, unknown> | undefined;
+      try {
+        for await (const message of query({
+          prompt: 'OFFLINE-SUBAGENT-1 run one command',
+          options: {
+            cwd: workspace,
+            pathToClaudeCodeExecutable: claudeCliExecutable,
+            spawnClaudeCodeProcess: (options) => boundary.spawnClaudeCodeProcess(options),
+            settingSources: [],
+            permissionMode: 'bypassPermissions',
+            allowDangerouslySkipPermissions: true,
+            maxTurns: 4,
+            env: {
+              PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+              HOME: home,
+              CLAUDE_CONFIG_DIR: config,
+              ANTHROPIC_API_KEY: 'offline-only',
+              ANTHROPIC_BASE_URL: api.baseUrl,
+              DISABLE_AUTOUPDATER: '1',
+              DISABLE_TELEMETRY: '1',
+              CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+              CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+              BASH_DEFAULT_TIMEOUT_MS: scenario.timeoutMs,
+            },
+          },
+        })) {
+          if (message.type === 'user')
+            toolResults.push(JSON.stringify((message as { message?: unknown }).message ?? ''));
+          if (message.type === 'result') result = message as unknown as Record<string, unknown>;
+        }
+      } finally {
+        await api.close();
+      }
+      const kinds = api.requests.map((request) => request.kind);
+      const observed = {
+        scenario: scenario.name,
+        subtype: result?.subtype,
+        isError: result?.is_error,
+        toolAsked: kinds.includes('child-1-tool'),
+        answered: kinds.includes('child-1-answer'),
+        ranCommand: toolResults.some((text) => text.includes('bash-ran-under-isolation')),
+        seconds: Math.round((Date.now() - started) / 1000),
+      };
+      expect(observed, `observed ${JSON.stringify(observed)}`).toMatchObject({
+        subtype: 'success',
+        isError: false,
+        toolAsked: true,
+        answered: true,
+        ...(scenario.name === 'completes' ? { ranCommand: true } : {}),
+      });
+      if (scenario.name === 'times out') {
+        // The command was stopped at its timeout, not left running.
+        expect(observed.seconds).toBeLessThan(25);
+        let leftover = '';
+        try {
+          leftover = execFileSync('/usr/bin/pgrep', ['-f', `sleep ${marker}`], {
+            encoding: 'utf8',
+          });
+        } catch (error) {
+          if ((error as { status?: number }).status !== 1) throw error;
+        }
+        expect(leftover.trim()).toBe('');
+      }
     }
   },
   90000,

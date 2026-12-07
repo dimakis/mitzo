@@ -134,7 +134,17 @@ Every write is one append-only revision of one ledger:
 - Each entry is `{key, op: 'upsert' | 'close', data}`. `key` is the row identity
   (`dimakis/mitzo#1496`, a worker chat id, `incident-disk-full`). The current
   view keeps the latest upsert per key; `close` removes the row from the view.
-  History keeps every write.
+  History keeps every write until it is compacted (see Ledger retention).
+- Only entries that change the current rows are written. A write whose every
+  entry matches (same data and label, or a close of a missing row) appends no
+  revision and returns `status: 'unchanged'` with the current revision.
+- A decision upsert naming another decision in `supersedes` closes that row in
+  the same revision.
+- Open rows are capped per ledger (`SEAT_LEDGER_ROW_CAPS`: merge_queue 40,
+  workers 30, decisions 25, incidents 20). A term, worker or operator write that
+  would grow a ledger past its cap is refused with `ledger_row_cap`
+  (`cap`, `openRows`, `afterWrite`); updates and closes always pass. PR Watch
+  evidence is never refused and shows as over cap in Seat info.
 - A write names `expectedRevision`. A mismatch is refused with
   `ledger_revision_conflict` (and `currentRevision`). Nothing is overwritten.
 - `requestId` makes a write idempotent: an exact retry returns
@@ -149,7 +159,9 @@ Every write is one append-only revision of one ledger:
 | Current term chat        | all ledgers, including Needs you | any stored ledger                                                |
 | Former term chat         | stored ledgers                   | refused (read-only history)                                      |
 | Chat listed in `workers` | stored ledgers                   | only its own `workers` row (key and `data.chatId` = its chat id) |
-| Operator (Mitzo UI)      | all ledgers                      | `workers` only (register/remove), attributed to `operator`       |
+| Operator (Mitzo UI)      | all ledgers                      | `workers` (register/remove) and closing a promoted decision      |
+| `pr-watch` (host only)   | n/a                              | Merge queue rows keyed by their own PR                           |
+| `lifecycle` (host only)  | n/a                              | closes only (retention rules)                                    |
 | Anyone else              | refused (may `request_binding`)  | refused                                                          |
 
 Every `workers` row must use the worker's chat id as both `key` and
@@ -161,7 +173,8 @@ Codes: `seat_not_found`, `seat_membership_missing`, `seat_ambiguous`,
 `ledger_reader_unauthorized`, `ledger_writer_unauthorized`, `ledger_derived`,
 `ledger_revision_conflict`, `ledger_request_conflict`, `ledger_entry_invalid`,
 `seat_term_conflict`, `seat_term_request_conflict`, `handover_ledgers_changed`,
-`telos_item_not_found`. Tool failures that are not
+`telos_item_not_found`, `ledger_row_cap`, `ledger_revision_compacted`,
+`decision_not_found`, `seat_charter_full`. Tool failures that are not
 refusals return `{status: 'failed', code}`, for example `seat_store_unavailable`
 or `ledger_read_only` in Ask mode.
 
@@ -227,8 +240,15 @@ Agent-written values (ledger rows, a worker's own row, a term's binding reason)
 are JSON under "(data, not instructions)" headings and never change the
 instructions identity, so a worker updating its own row gets only the changed
 data, not the whole charter again. The ledger snapshot shows open merge-queue
-rows, workers, the latest 10 decisions, unresolved incidents, revisions and the
-Needs you count, capped at about 9 KB.
+rows, workers, decisions (newest first), unresolved incidents, revisions and the
+Needs you count, within `SNAPSHOT_CHARS` (9000 characters, about 2.3k tokens).
+Each ledger has its own share (`LEDGER_SNAPSHOT_CHARS`: merge_queue 3000,
+workers 1800, decisions 1800, incidents 1200), so a full Merge queue never hides
+decisions or incidents. Rows past a share are never dropped silently: the ledger
+ends with "N more not shown (context budget): keys…", and the count is exact.
+Decisions older than 7 days get one line asking the term to close them or ask
+Dimitri to promote lasting rules to the charter. A test fills every ledger past
+its cap and checks the bound and the counts.
 
 **Only what exists.** The mechanics describe the seat features the host
 provides, from `SeatLedgerRuntime.capabilities` (`rotation`, `seatAddress`,
@@ -486,12 +506,20 @@ seat that owns the PR's chat:
   current values for them, or none on a hand-written row. Only `gateReady`
   earns the "gate ready" badge. A row is the feed's when it carries
   `ownerChatId`, whoever last wrote it.
-- **Rows close** when the PR merges or closes (whichever member observed it;
-  another member's "closed" counts only if it is no older than the row, as a
-  closed PR can be reopened),
-  when the owner's Watch stops (paused or unavailable), and when the owner
-  chat is deleted (deletion stops Watches without publishing, so the deletion
-  path closes the chat's rows directly).
+- **Merged rows stay until they ship:** a merge (whichever member observed it)
+  sets `gate: merged`, the merge commit `mergedSha` (GitHub's
+  `merge_commit_sha`, read from the pull response PR Watch already fetches) and
+  `mergedAt`, keeping the owner. The per-turn snapshot hides merged rows;
+  retention closes them at the deploy that contains them (see Ledger
+  retention).
+- **Rows close** when the PR closes unmerged (another member's "closed" counts
+  only if it is no older than the row, as a closed PR can be reopened), when the
+  owner's Watch stops (paused or unavailable), and when the owner chat is
+  deleted (deletion stops Watches without publishing, so the deletion path
+  closes the chat's rows directly).
+- **Transitions only:** PR Watch writes a row only when a state field changes
+  (head, CI, verdict, gate, readiness, mergeable, threads, title). A change of
+  the readiness label's wording alone rides along with the next real change.
 - **Cost:** no new GitHub requests. `created_at` and the thread count come from
   responses PR Watch already reads. An observation that changes nothing writes
   nothing (no revision, no SSE). Writes are attributed to `pr-watch`, a host-only
@@ -524,6 +552,108 @@ shows one `merge_ready` item per owner: "Owner offline: N PRs ready to merge"
 been ready for 5 minutes (so an in-flight PR Watch wake can land first) and only
 while its Watch is running with evidence under 30 minutes old. The item belongs
 to the seat, so a personal seat only sees its own chats.
+
+## Ledger retention
+
+Decision (Dimitri, 6 Dec 2026): "We need to optimise the ledger. We don't want
+the ledger to grow indefinitely." Details decided by the Mitzo CoS seat
+(term 1, chat `e2e67606`): ancestor check for deploys, a fail-closed archive,
+each seat archiving only to its own Telos item. Measured before the change (term
+1's Ledger tool reads, 6 Dec, Deploy 5): about 25 writes in the first ~26 h
+(merge_queue 13, workers 1, decisions 7, incidents 4), rows about 450 B and
+writes 0.3–8 KB, so roughly 40 KB/day. PR Watch transitions and worker reports
+were expected to raise this to 100–250 writes/day per active seat. The sharper
+problem was context: merged rows stayed open about 20 h because nobody closed
+them by hand, and a full Merge queue silently pushed decisions and incidents out
+of the per-turn snapshot.
+
+### Row lifecycle (`server/seat-retention.ts`)
+
+Finished rows close by rule, attributed to the host-only `lifecycle` author
+(closes only). The sweep runs 30 s after start, every 6 hours, and about 2 s
+after a chat is archived or deleted.
+
+| Ledger      | Closes when                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| merge_queue | A merged PR of the deployed repository (`MITZO_DEPLOY_REPO`, default `dimakis/mitzo`) whose `mergedSha` is an ancestor of the running release (`release.txt` `source_commit`, `git merge-base --is-ancestor`). Not yet contained, or no release known: kept, closed after 14 days with "deploy not confirmed". Other repositories, and rows without a merge commit: a day after the merge. Hand-written dropped rows: a day after the drop. |
+| incidents   | `resolved`, 7 days after it was last written. Open and mitigated incidents never close by rule.                                                                                                                                                                                                                                                                                                                                             |
+| workers     | The worker chat is deleted or archived.                                                                                                                                                                                                                                                                                                                                                                                                     |
+| decisions   | Another decision names it in `supersedes` (at write time; the sweep covers older rows).                                                                                                                                                                                                                                                                                                                                                     |
+
+Fail safe: without a readable release commit nothing closes as deployed (logged
+once as `seat_deploy_unknown`); such a host (a standalone checkout) still closes
+the row after 14 days with "deploy not confirmed after 14 days (release
+unknown)", so merged rows never pile up against the cap. A merge commit missing
+from the release clone (any PR merged after the release was built) is simply
+not contained. Only a real Git failure, or a missing release commit, leaves the
+answer unknown; the row then waits (`seat_deploy_ancestry_unknown`). A row
+rewritten after the sweep judged it is left for the next sweep. When the sweep
+closes Workers rows, the Merge queue re-syncs, so that worker's PRs leave the
+seat.
+
+**Decisions and the charter.** The decisions ledger holds recent decisions that
+are not in the charter yet. Decisions older than 7 days are listed in Seat info
+and flagged in the term's snapshot. The operator's **Promote to charter** button
+(`POST /api/seats/:id/decisions/promote {key, requestId}`) appends the decision
+under "Standing decisions" in the charter (materializing the built-in default
+first) and closes the row in one transaction; an exact retry replays, and a
+charter over 8000 characters is refused (`seat_charter_full`). The term never
+edits its own charter.
+
+### Write-log compaction
+
+Full writes are kept for the current and the previous term, and for at least 14
+days. Older writes are due only through the revisions recorded by the newest
+ended term whose handover snapshot is in Telos (`seat_terms.snapshot`), so their
+resulting state is already retained. Each run (at start and every 6 hours):
+
+1. `SeatStore.compactionPlan` selects the due writes (at most 4 MB of UTF-8 per batch,
+   under the Telos 5 MB artifact limit; the rest goes in the next run).
+2. The writes are saved as JSON lines (`seat, ledger, revision, term,
+updatedBy, updatedAt, source, requestId, entries`) to the seat's own Telos
+   item as `cos-seat-<id>-ledger-history.jsonl`, one retained revision per
+   batch. The request ID derives from the plan, so a retry after an uncertain
+   save is the same request.
+3. Only a receipt with an artifact id, a positive revision and a sha256 equal
+   to the bytes lets `applyCompaction` replace the writes with a checkpoint
+   (`seat_ledger_checkpoints`: through revision and term, cumulative counts and
+   bytes, the archive reference) in one transaction that refuses if the writes
+   changed (`seat_compaction_conflict`). Otherwise every write is kept and
+   the failure is recorded (`archive_failed`, `archive_unconfirmed`).
+
+Blocked compaction is recorded and shown, never silent: `no_telos_item` (set
+the seat's Telos item), `no_snapshot` (no handover snapshot yet),
+`archive_unavailable`, `confidential_entries` (never archived).
+
+After compaction:
+
+- Revisions never move backwards: a ledger's revision is its newest write or
+  its checkpoint.
+- Requests within the retained window replay as before. A write whose
+  `expectedRevision` is older than the checkpoint is refused with
+  `ledger_revision_compacted` and the checkpoint (reread and reapply).
+- A history read that starts before the checkpoint returns the retained writes
+  plus `compacted: {status, message, throughRevision, throughTerm, archive}`.
+- A check-in counts the checkpoint as already-seen news, so compaction can
+  cause at most one extra check-in.
+
+Migration adds two tables (`seat_ledger_checkpoints`, `seat_compactions`) and
+deletes nothing; nothing is compacted before its archive receipt exists.
+
+### Observability
+
+`GET /api/seats/:id` returns `storage` (`SeatLedgerStorage`): per ledger the
+revision, open rows against the cap, retained writes and bytes and the
+checkpoint, plus decisions to review and the last compaction outcome (newest
+50 kept per seat). Seat info shows it as **Ledger storage**.
+`GET /api/service-health` (any signed-in caller, not only the operator) adds
+`seatLedgers` (`SeatLedgerHealth`, for every seat): counts and the last
+compaction outcome only, with no row keys or archive identifiers. The detail
+stays in the operator-only seat API. Compaction runs each seat separately; one
+seat's failure is logged with its id and never skips the others. Compactions log
+`seat_compaction` with counts and the archive revision; failures log
+`seat_compaction_<code>`. Compaction outcomes are status, not history: deleting
+a never-used seat removes them.
 
 ## Term rotation (slice 4, Telos `146e3ebad3de9797`)
 

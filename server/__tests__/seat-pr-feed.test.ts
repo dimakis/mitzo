@@ -315,28 +315,53 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').entries[0]!.data.readySince).toBeUndefined();
   });
 
-  it('closes the row when the PR merges or closes, or its owner chat is deleted', () => {
+  it('keeps a merged row (with its merge commit) for the deploy, closes closed PRs and deleted owners', () => {
     worker('mitzo', 'w');
     const feed = createSeatPrFeed({ seats: store });
     feed.observed(observation('w', 1));
     feed.observed(observation('w', 2));
     feed.observed(observation('w', 3));
-    feed.observed(observation('w', 1, { state: 'merged' }));
+    const MERGE = 'e'.repeat(40);
+    feed.observed(observation('w', 1, { state: 'merged', mergeCommit: MERGE }));
     feed.observed(observation('w', 2, { state: 'closed' }));
     feed.observed(observation('w', 3, {}, 'removed'));
-    expect(queue('mitzo').entries).toEqual([]);
+    // Merged stays until the deploy that ships it (seat-retention.ts closes it).
+    expect(queue('mitzo').entries.map((row) => [row.key, row.data.gate])).toEqual([
+      ['dimakis/mitzo#1', 'merged'],
+    ]);
+    const merged = queue('mitzo').entries[0]!.data;
+    expect(merged).toMatchObject({
+      mergedSha: MERGE,
+      mergedAt: expect.any(Number),
+      gateReady: false,
+    });
+    expect(merged.readySince).toBeUndefined();
     const sources = store
       .history('mitzo', 'merge_queue')
       .writes.slice(3)
-      .map((write) => [write.source, write.entries]);
+      .map((write) => [write.source, write.entries.map((entry) => [entry.key, entry.op])]);
     expect(sources).toEqual([
-      [`PR Watch: merged at ${HEAD.slice(0, 12)}`, [{ key: 'dimakis/mitzo#1', op: 'close' }]],
-      [`PR Watch: closed at ${HEAD.slice(0, 12)}`, [{ key: 'dimakis/mitzo#2', op: 'close' }]],
-      ['PR Watch: owner chat deleted', [{ key: 'dimakis/mitzo#3', op: 'close' }]],
+      [`PR Watch: merged at ${HEAD.slice(0, 12)}`, [['dimakis/mitzo#1', 'upsert']]],
+      [`PR Watch: closed at ${HEAD.slice(0, 12)}`, [['dimakis/mitzo#2', 'close']]],
+      ['PR Watch: owner chat deleted', [['dimakis/mitzo#3', 'close']]],
     ]);
-    // A finished PR that never had a row writes nothing.
+    // A repeated merged observation and a finished PR without a row write nothing.
+    feed.observed(observation('w', 1, { state: 'merged', mergeCommit: MERGE }));
     feed.observed(observation('w', 4, { state: 'merged' }));
     expect(queue('mitzo').revision).toBe(6);
+  });
+
+  it('writes only on state transitions: a readiness-label change alone adds no revision', () => {
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1, { ci: 'pending' }));
+    const first = queue('mitzo').revision;
+    // Same state, later observation: nothing changes.
+    feed.observed(observation('w', 1, { ci: 'pending', observedAt: clock + 60_000 }));
+    expect(queue('mitzo').revision).toBe(first);
+    // A real transition writes once.
+    feed.observed(observation('w', 1, { ci: 'passed' }));
+    expect(queue('mitzo').revision).toBe(first + 1);
   });
 
   it('respects seat scoping: no seat, one seat per worker, and a personal seat keeps its own label', () => {
@@ -402,8 +427,9 @@ describe('PR Watch feed', () => {
     feed.observed(observation('t', 1, { ci: 'failed' }));
     expect(queue('mitzo').revision).toBe(revision);
     // Merged is final whoever observed it (the owner's Watch may be stopped).
+    // The row is kept for the deploy, still owned by the worker.
     feed.observed(observation('t', 1, { state: 'merged' }));
-    expect(queue('mitzo').entries).toEqual([]);
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ gate: 'merged', ownerChatId: 'w' });
   });
 
   it("ignores another member's stale closed evidence, so a reopened PR keeps its row", () => {

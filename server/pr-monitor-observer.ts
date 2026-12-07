@@ -32,6 +32,8 @@ const pullSchema = z.object({
   conflict: z.boolean().optional(),
   // When the PR was opened (epoch ms); display only, not identity.
   createdAt: z.number().int().nonnegative().optional(),
+  // A merged PR's merge commit: deploy tracking only, not identity.
+  mergeCommit: sha.optional(),
 });
 const ciSchema = z.object({
   id: ref,
@@ -386,6 +388,7 @@ export class PrMonitorObserver {
         mergeable: _m,
         conflict: _c,
         createdAt: _o,
+        mergeCommit: _mc,
         ...rest
       }: typeof opening) => rest;
       const openingIdentity = identity(opening);
@@ -607,6 +610,9 @@ export class PrMonitorObserver {
           ...(threads !== undefined ? { threads } : {}),
           ...(centaurIssues !== undefined ? { centaurIssues } : {}),
           ...(openedAt !== undefined ? { openedAt } : {}),
+          ...(closing.state === 'merged' && closing.mergeCommit
+            ? { mergeCommit: closing.mergeCommit }
+            : {}),
         },
         findings,
         refreshAfterMs: prMonitorRefreshAfter({

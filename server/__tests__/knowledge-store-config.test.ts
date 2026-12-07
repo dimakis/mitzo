@@ -169,7 +169,7 @@ it.each(['secret', 'source', 'default', 'adapter'])(
   },
 );
 
-it('requires host enrollment agreement and never reuses a bundle from another policy mode', () => {
+it('requires host enrollment agreement and never reuses a bundle from another policy mode', async () => {
   const f = fixture();
   const identity = {
     revision: 'c'.repeat(40),
@@ -185,7 +185,11 @@ it('requires host enrollment agreement and never reuses a bundle from another po
   };
   writeFileSync(join(f.root, 'adapter/state.json'), JSON.stringify(state));
   expect(
-    cachedKnowledgeConversion(join(f.root, 'adapter'), identity, new AbortController().signal),
+    await cachedKnowledgeConversion(
+      join(f.root, 'adapter'),
+      identity,
+      new AbortController().signal,
+    ),
   ).toBeUndefined();
   const adapter = JSON.parse(readFileSync(f.adapterConfig, 'utf8'));
   for (const value of [true, '1']) {
@@ -201,7 +205,7 @@ it('requires host enrollment agreement and never reuses a bundle from another po
     JSON.stringify({ ...state, portablePolicy: true }),
   );
   expect(
-    cachedKnowledgeConversion(
+    await cachedKnowledgeConversion(
       join(f.root, 'adapter'),
       { ...identity, portablePolicy: false },
       new AbortController().signal,
