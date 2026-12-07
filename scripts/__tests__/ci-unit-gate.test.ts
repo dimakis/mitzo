@@ -84,7 +84,7 @@ function fixture() {
     git('merge', '-q', '--no-ff', '-m', 'merge', 'pr');
     event = 'pull_request';
   }
-  function run() {
+  function run(summary = '') {
     return spawnSync(process.execPath, [script, root, join(root, 'exemptions.json')], {
       cwd: root,
       encoding: 'utf8',
@@ -93,7 +93,7 @@ function fixture() {
         CI_CORE_NEEDS: JSON.stringify(needs),
         GITHUB_EVENT_NAME: event,
         // Fixture runs must not write into the enclosing CI job's summary.
-        GITHUB_STEP_SUMMARY: '',
+        GITHUB_STEP_SUMMARY: summary,
       },
     });
   }
@@ -186,6 +186,19 @@ describe('required core CI gate', () => {
     },
     GIT_FIXTURE_TIMEOUT,
   );
+
+  it('names the failed check in an annotation and the step summary, not only the log', () => {
+    const f = fixture();
+    delete (f.reports[1].testResults[0] as { assertionResults?: unknown }).assertionResults;
+    f.write();
+    const summary = join(f.root, 'summary.md');
+    const result = f.run(summary);
+    expect(result.status).toBe(1);
+    const reason = 'Core CI incomplete: Missing per-test results for /checkout/test-2.test.ts';
+    expect(result.stderr).toContain(reason);
+    expect(result.stdout).toContain(`::error title=Unit gate::${reason}`);
+    expect(readFileSync(summary, 'utf8')).toContain(`### Unit gate failed\n\n${reason}\n`);
+  });
 
   it('rejects shard evidence without per-test results', () => {
     const f = fixture();
