@@ -403,8 +403,13 @@ it('verifies every terminal child turn and parent link before recovering a tree'
     'settled',
     'interrupted-child',
     'optional-child-error',
+    // Codex 0.171.0 reads an unloaded thread from stored metadata and reports
+    // its own id as sessionId. A transport restart (for example after a host
+    // tool admission timeout) leaves every thread cold; lineage proves the tree.
+    'cold-restart',
     'active',
     'foreign',
+    'loaded-own-session',
     'cycle',
     'cwd',
     'budget',
@@ -421,7 +426,12 @@ it('verifies every terminal child turn and parent link before recovering a tree'
         return {
           thread: {
             ...threads[threadId],
+            ...(variant === 'cold-restart' ? { sessionId: threadId } : {}),
             ...(threadId === 'child' && variant === 'foreign' ? { sessionId: 'foreign' } : {}),
+            // A loaded child must report the tree's session; its own id is not enough.
+            ...(threadId === 'child' && variant === 'loaded-own-session'
+              ? { sessionId: 'child', status: { type: 'idle' } }
+              : {}),
             ...(threadId === 'child' && variant === 'cycle' ? { parentThreadId: 'child' } : {}),
             ...(threadId === 'child' && variant === 'cwd' ? { cwd: '/other' } : {}),
             ...(threadId === 'child' && variant === 'active' ? { status: { type: 'active' } } : {}),
@@ -468,7 +478,9 @@ it('verifies every terminal child turn and parent link before recovering a tree'
       };
     });
     const result = observeNativeRecoveryTurn(request, 'app', target, true, guard, '/task');
-    if (['settled', 'interrupted-child', 'optional-child-error'].includes(variant)) {
+    if (
+      ['settled', 'interrupted-child', 'optional-child-error', 'cold-restart'].includes(variant)
+    ) {
       expect(settledNativeEffectCalls((await result).settledEffects!, 'app', target)).toEqual([
         expect.objectContaining({
           threadId: 'child',
@@ -483,6 +495,15 @@ it('verifies every terminal child turn and parent link before recovering a tree'
         ),
       ).toHaveLength(3);
     } else await expect(result).rejects.toThrow();
+    if (variant === 'foreign' || variant === 'loaded-own-session')
+      await expect(result).rejects.toMatchObject({
+        code: 'provider_identity',
+        failedCheck: 'child_session',
+        telemetry: expect.any(Function),
+      });
+    if (variant === 'cwd') await expect(result).rejects.toMatchObject({ failedCheck: 'child_cwd' });
+    if (variant === 'cycle')
+      await expect(result).rejects.toMatchObject({ failedCheck: 'lineage_cycle' });
     expect(
       request.mock.calls.every(([method]) =>
         ['thread/read', 'thread/turns/list', 'thread/items/list'].includes(method),

@@ -96,7 +96,7 @@ export async function observeNativeRecoveryTurn(
   )
     throw new SessionRuntimeError('provider_active');
   if (page.data.length !== 1 || page.data[0].id !== target.turnId)
-    throw new SessionRuntimeError('provider_identity');
+    throw new SessionRuntimeError('provider_identity', { failedCheck: 'root_turn' });
   const turn = page.data[0];
   const status = z.enum(['completed', 'failed', 'interrupted']).parse(turn.status);
   if (
