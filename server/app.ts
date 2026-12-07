@@ -148,7 +148,12 @@ import {
   retryCapacityAfterReattachment,
   waitForReattachedCodexRuntime,
 } from './codex-capacity-reattachment.js';
-import type { AccountBinding, StoredSeatLedgerName } from '@mitzo/protocol';
+import {
+  seatLedgerHealth,
+  type AccountBinding,
+  type ServiceHealthPayload,
+  type StoredSeatLedgerName,
+} from '@mitzo/protocol';
 import { SymposiumReviewActionAuthority } from './symposium-review-action-authority.js';
 import { createSymposiumSuccessorFixAuthority } from './symposium-artifact-successor-authority.js';
 import { createSymposiumReaderAuthorityBridge } from './symposium-reader-authority-bridge.js';
@@ -202,6 +207,8 @@ import {
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
+import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
+import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
@@ -2154,7 +2161,25 @@ app.get('/api/events', (req, res) => {
 
 // REST fallback for service health (iOS WebKit can't do SSE with self-signed certs)
 app.get('/api/service-health', (_req, res) => {
-  res.json(healthMonitor?.getSnapshot() ?? { services: [], checkedAt: 0 });
+  const payload = (healthMonitor?.getSnapshot() as ServiceHealthPayload | undefined) ?? {
+    services: [],
+    checkedAt: 0,
+  };
+  // Seat ledger counts (open rows against caps, retained writes, compaction).
+  // Counts only: row keys and archive ids stay in operator-only Seat info.
+  let seatLedgers: ServiceHealthPayload['seatLedgers'];
+  try {
+    seatLedgers = seatStore
+      .seats({ includeArchived: true })
+      .map((seat) => seatLedgerHealth(seatStore.storage(seat.id)));
+  } catch (error) {
+    log.warn('Seat ledger storage unavailable for health', {
+      stage: 'service_health',
+      code: 'seat_storage_unavailable',
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  res.json(seatLedgers ? { ...payload, seatLedgers } : payload);
 });
 
 // --- Task Board API ---
@@ -3968,6 +3993,8 @@ const resourceRemovals = new SessionResourceRemovalService({
     // Deletion stops Watches without publishing, so close the chat's Merge
     // queue rows here (logged, never thrown, inside the feed).
     seatPrFeedRef.current?.chatDeleted(id);
+    // Its Workers rows close on the next retention sweep.
+    scheduleSeatRetention();
   },
 });
 const localRemoval = createLocalSessionRemoval({
@@ -4029,6 +4056,8 @@ mountObservedRouter(
     },
     hide: hideSession,
     changed: (id) => {
+      // An archived or deleted worker chat leaves its seat's Workers ledger.
+      scheduleSeatRetention();
       clearPublicationControllerSessionGrants(registry, id);
       overviewEmitter?.scheduleBroadcast();
       sseRegistry.broadcast('sessions_changed', {});
@@ -4039,6 +4068,7 @@ mountObservedRouter(
 // Assigned once the seat store exists (below); observations published before
 // then are covered by the startup sync from stored PR Watch state.
 const seatPrFeedRef: { current?: SeatPrFeed } = {};
+const seatRetentionRef: { current?: SeatRetention } = {};
 const prMonitorReviewer = process.env.CENTAUR_REVIEWER_LOGIN?.trim();
 export const prMonitorController = createApplicationPrMonitor({
   eventStore,
@@ -6031,6 +6061,34 @@ const seatWatchCurrent = (ownerChatId: string, repo: string, pr: number) => {
     Date.now() - refreshed < MERGE_READY_EVIDENCE_MS
   );
 };
+const SEAT_RETENTION_INTERVAL_MS = 6 * 60 * 60_000;
+let seatRetentionTimer: ReturnType<typeof setTimeout> | undefined;
+let seatRetentionCompactDue = false;
+/** Coalesced retention run; `compact` adds write-log compaction to the sweep. */
+function scheduleSeatRetention(delayMs = 2000, compact = false) {
+  seatRetentionCompactDue ||= compact;
+  if (seatRetentionTimer) return;
+  seatRetentionTimer = setTimeout(() => {
+    seatRetentionTimer = undefined;
+    const retention = seatRetentionRef.current;
+    if (!retention) return;
+    const withCompaction = seatRetentionCompactDue;
+    seatRetentionCompactDue = false;
+    retention
+      .sweep()
+      .then(() => {
+        if (withCompaction) retention.compactAll();
+      })
+      .catch((error: unknown) =>
+        log.error('Seat retention run failed', {
+          stage: 'seat_retention',
+          code: 'seat_retention_failed',
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+  }, delayMs);
+  seatRetentionTimer.unref?.();
+}
 seatPrFeedRef.current = createSeatPrFeed({
   seats: seatStore,
   changed: () => sseRegistry.broadcast('seats_changed', {}),
@@ -6109,6 +6167,33 @@ const seatSnapshotSink: SeatSnapshotSink = (input) => {
     artifacts.close();
   }
 };
+// Ledger retention: lifecycle closes and write-log compaction (seat-retention.ts).
+// Runs shortly after start, every 6 hours, and soon after a chat is archived or
+// deleted. Merged rows of this repository close at the release that contains them.
+seatRetentionRef.current = createSeatRetention({
+  seats: seatStore,
+  sink: seatSnapshotSink,
+  deployedCommit: diagnosticReleaseRevision,
+  deployRepo: process.env.MITZO_DEPLOY_REPO || 'dimakis/mitzo',
+  isAncestor: gitIsAncestor(join(__dirname, '..')),
+  chatGone: (chatId) => {
+    const meta = eventStore.getSession(chatId);
+    // A chat unknown to the store but live in the registry is not gone.
+    return meta ? meta.isHidden : !registry.findBySessionId(chatId);
+  },
+  changed: (_seatId, ledgers) => {
+    sseRegistry.broadcast('seats_changed', {});
+    // A closed Workers row moves membership: that worker's PRs leave the seat.
+    if (ledgers.includes('workers')) scheduleSeatFeedSync();
+  },
+});
+if (!diagnosticReleaseRevision)
+  log.warn('Seat retention: no release commit; merged Merge queue rows stay until one is known', {
+    stage: 'seat_retention_deploy',
+    code: 'seat_deploy_unknown',
+  });
+scheduleSeatRetention(30_000, true);
+setInterval(() => scheduleSeatRetention(0, true), SEAT_RETENTION_INTERVAL_MS).unref?.();
 installSeatLedgerRuntime({
   seats: seatStore,
   // Slice 4 ships all three: automatic rotation (per seat policy), seat:<id>

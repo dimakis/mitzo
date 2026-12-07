@@ -46,6 +46,10 @@ const workerBody = z.strictObject({
   requestId: z.uuid(),
 });
 const removeWorkerBody = z.strictObject({ chatId, requestId: z.uuid() });
+const promoteBody = z.strictObject({
+  key: z.string().regex(/^[\w.:#/@-]{1,160}$/),
+  requestId: z.uuid(),
+});
 const predecessorsBody = z.strictObject({
   predecessors: z.array(SeatPredecessorInput).min(1).max(10),
 });
@@ -122,14 +126,16 @@ function fail(res: Parameters<RequestHandler>[1], error: unknown, stage: string,
       .status(
         error.code === 'seat_not_found' || error.code === 'binding_not_found'
           ? 404
-          : [
-                'seat_invalid',
-                'ledger_entry_invalid',
-                'ledger_derived',
-                'ledger_label_forbidden',
-              ].includes(error.code)
-            ? 400
-            : 409,
+          : error.code === 'decision_not_found'
+            ? 404
+            : [
+                  'seat_invalid',
+                  'ledger_entry_invalid',
+                  'ledger_derived',
+                  'ledger_label_forbidden',
+                ].includes(error.code)
+              ? 400
+              : 409,
       )
       .json(error.toJSON());
   if (error instanceof SeatSnapshotError) return res.status(502).json(error.toJSON());
@@ -303,6 +309,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         predecessors: deps.seats.predecessors(id),
         readableLabels: base.seat.readableLabels,
         history: deps.seats.historyCounts(id),
+        storage: deps.seats.storage(id),
       };
       res.json(detail);
     } catch (error) {
@@ -378,6 +385,23 @@ export function seatRouter(deps: SeatRouteDeps) {
       res.json(receipt);
     } catch (error) {
       fail(res, error, 'seat_worker_remove', id);
+    }
+  });
+  /**
+   * Promote a decision to the seat charter (the durable rule store) and close
+   * its row, in one transaction. Operator only: the term never edits its own
+   * instructions.
+   */
+  router.post('/:id/decisions/promote', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const body = promoteBody.safeParse(req.body);
+    if (!body.success) return res.status(400).json({ status: 'refused', code: 'promote_invalid' });
+    try {
+      const result = deps.seats.promoteDecision({ seatId: id, ...body.data });
+      if (result.receipt.status === 'appended') deps.changed?.(id);
+      res.json({ seat: result.seat, receipt: result.receipt });
+    } catch (error) {
+      fail(res, error, 'seat_decision_promote', id);
     }
   });
   /** Chats that held the role by hand before the seat existed. */
