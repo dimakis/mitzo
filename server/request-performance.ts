@@ -4,6 +4,11 @@ import { performance } from 'node:perf_hooks';
 import { context, trace, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { contextFromTraceparent } from './trace-context.js';
 import { tracer } from './tracing.js';
+import {
+  newWorkspaceCheckTally,
+  withWorkspaceCheckTally,
+  workspaceCheckTallyFields,
+} from './workspace-check-tally.js';
 
 const routerMounts = new WeakMap<object, string>();
 
@@ -54,6 +59,7 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
       { kind: SpanKind.SERVER, attributes: { 'http.request.method': req.method } },
       parent,
     );
+    const checks = newWorkspaceCheckTally();
     let ended = false;
     const finish = () => {
       if (ended) return;
@@ -68,6 +74,11 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
       if (routerMount) span.setAttribute('http.router.mount', routerMount);
       span.setAttribute('http.response.status_code', res.statusCode);
       span.setAttribute('http.streaming', streaming);
+      // Workspace validation done while serving this request (diagnosis of
+      // slow requests; counts only, no paths or identities).
+      const workspaceChecks = workspaceCheckTallyFields(checks);
+      for (const [key, value] of Object.entries(workspaceChecks))
+        span.setAttribute(`mitzo.${key}`, value);
       if (failed) span.setStatus({ code: SpanStatusCode.ERROR });
       span.end();
       if (!streaming && (failed || durationMs >= 500))
@@ -78,10 +89,11 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
           status: res.statusCode,
           durationMs,
           aborted: !res.writableFinished,
+          ...workspaceChecks,
         });
     };
     res.once('finish', finish);
     res.once('close', finish);
-    context.with(trace.setSpan(parent, span), next);
+    context.with(trace.setSpan(parent, span), () => withWorkspaceCheckTally(checks, next));
   };
 }

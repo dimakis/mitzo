@@ -2784,6 +2784,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../web-search-adapters.ts',
   '../web-search-errors.ts',
   '../workspace-check-scope.ts',
+  '../workspace-check-tally.ts',
   '../workspace-lifecycle.ts',
   '../workspace-preservation-helper.ts',
   '../workspace-preservation.ts',

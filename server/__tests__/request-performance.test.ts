@@ -6,6 +6,71 @@ const span = vi.hoisted(() => ({ setAttribute: vi.fn(), setStatus: vi.fn(), end:
 const startSpan = vi.hoisted(() => vi.fn());
 vi.mock('../tracing.js', () => ({ tracer: { startSpan } }));
 import { requestPerformance, mountObservedRouter } from '../request-performance.js';
+import { reuseWorkspaceCheck, withWorkspaceCheckScope } from '../workspace-check-scope.js';
+import { tallyPhysicalWorkspaceCheck } from '../workspace-check-tally.js';
+
+describe('workspace checks per request', () => {
+  const slowClock = () => {
+    let t = 0;
+    return () => (t += 1000);
+  };
+  it('logs physical and reused workspace checks made while serving a slow request', async () => {
+    vi.clearAllMocks();
+    startSpan.mockReturnValue(span);
+    const warn = vi.fn();
+    const app = express();
+    app.use(requestPerformance(warn, slowClock()));
+    app.use(express.json());
+    const owner = {};
+    const physical = () => tallyPhysicalWorkspaceCheck(async () => {});
+    app.post('/api/telos/work/roles/ordinary/setup-reviewed', async (_req, res) => {
+      await physical();
+      // A request-scoped reuse: one physical check, one reuse.
+      await withWorkspaceCheckScope(async () => {
+        const signal = new AbortController().signal;
+        await reuseWorkspaceCheck(owner, '/work', { id: 1 }, signal, physical);
+        await reuseWorkspaceCheck(owner, '/work', { id: 1 }, signal, physical);
+      });
+      res.json({ ok: true });
+    });
+    await request(app)
+      .post('/api/telos/work/roles/ordinary/setup-reviewed')
+      .send({ private: 'body' })
+      .expect(200);
+    expect(warn).toHaveBeenCalledWith(
+      'Slow API request',
+      expect.objectContaining({
+        route: '/api/telos/work/roles/ordinary/setup-reviewed',
+        workspaceChecks: 2,
+        workspaceCheckMs: expect.any(Number),
+        workspaceChecksReused: 1,
+      }),
+    );
+    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.workspaceChecks', 2);
+  });
+  it('adds no workspace-check fields when a request made no checks, and isolates requests', async () => {
+    vi.clearAllMocks();
+    startSpan.mockReturnValue(span);
+    const warn = vi.fn();
+    const app = express();
+    app.use(requestPerformance(warn, slowClock()));
+    app.get('/api/checked', async (_req, res) => {
+      await tallyPhysicalWorkspaceCheck(async () => {});
+      res.sendStatus(200);
+    });
+    app.get('/api/unchecked', (_req, res) => {
+      res.sendStatus(200);
+    });
+    await Promise.all([
+      request(app).get('/api/checked').expect(200),
+      request(app).get('/api/unchecked').expect(200),
+    ]);
+    const fields = (route: string) =>
+      warn.mock.calls.find(([, f]) => f.route === route)![1] as Record<string, unknown>;
+    expect(fields('/api/checked')).toMatchObject({ workspaceChecks: 1, workspaceChecksReused: 0 });
+    expect(fields('/api/unchecked')).not.toHaveProperty('workspaceChecks');
+  });
+});
 
 function setup(path = '/api/sessions/private-id/messages?token=secret') {
   vi.clearAllMocks();

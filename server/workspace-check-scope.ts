@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { onPermissionWaitSettled } from '@mitzo/harness';
+import { tallyReusedWorkspaceCheck } from './workspace-check-tally.js';
 
 /**
  * Request-scoped reuse of one owner's workspace check (approved by the
@@ -119,6 +120,7 @@ export async function reuseWorkspaceCheck(
   if (!entries) scope.owners.set(owner, (entries = new Map()));
   const existing = entries.get(key);
   if (existing) {
+    tallyReusedWorkspaceCheck();
     try {
       return await abandonOnAbort(existing.promise, signal);
     } catch (error) {
