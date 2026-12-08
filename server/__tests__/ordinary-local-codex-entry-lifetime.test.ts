@@ -466,9 +466,12 @@ it('keeps a later session cleanup failure separate from its completed first comm
   }
 });
 
-// On a macOS host the post-turn queue check's native workspace read takes
-// seconds, so a close often lands while it is still verifying. Hold that check
-// deterministically so every platform exercises the same interleaving.
+// Native Mac execution (process.platform === 'darwin') adds a runtime admission
+// boundary, so the post-turn queue check re-verifies the binding, including a
+// native workspace read that takes seconds; a close often lands meanwhile. On
+// macOS this holds that check and closes during it. Elsewhere the check does
+// not verify, so the race cannot occur; assert that and a clean close instead.
+const nativeMacExecution = process.platform === 'darwin';
 it('does not report a post-turn queue check that a runtime close interrupts', async () => {
   expect(await sendFirstCommand()).toMatchObject({ status: 202 });
   const sessionId = f.reservation.conversationId;
@@ -517,27 +520,29 @@ it('does not report a post-turn queue check that a runtime close interrupts', as
     threadId: 'offline-entry-thread',
     turn: { id: 'offline-entry-turn', status: 'completed' },
   });
-  // Bounded: if no verification is held, name what happened instead of timing out.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    holding,
-    new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(
-        () =>
-          reject(
-            Error(
-              `post-turn binding verification never ran; command status ${String(status())}; verifications at status ${JSON.stringify(verifications)}`,
+  await vi.waitFor(() => expect(status()).toBe('completed'));
+  if (nativeMacExecution) {
+    // Bounded: if no verification is held, name what happened instead of timing out.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      holding,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              Error(
+                `post-turn binding verification never ran; command status ${String(status())}; verifications at status ${JSON.stringify(verifications)}`,
+              ),
             ),
-          ),
-        8_000,
-      );
-    }),
-  ]).finally(() => clearTimeout(timer));
-  await vi.waitFor(() =>
-    expect(store().commandStatus(sessionId, f.reservation.binding, f.request.clientMsgId)).toBe(
-      'completed',
-    ),
-  );
+          8_000,
+        );
+      }),
+    ]).finally(() => clearTimeout(timer));
+  } else {
+    // Let the post-turn pump run to completion; it must not verify a binding.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(verifications).toEqual([]);
+  }
   codex.getCodexRuntime(original.session)!.close();
   release();
   // Let the held check settle and any report reach the store.
