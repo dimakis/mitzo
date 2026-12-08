@@ -481,9 +481,14 @@ it('does not report a post-turn queue check that a runtime close interrupts', as
         .nativeTarget,
     ).toBeDefined(),
   );
-  const { OrdinaryLocalCodexSelectionOwner } =
-    await import('../ordinary-local-codex-selection-owner.js');
-  const check = OrdinaryLocalCodexSelectionOwner.prototype.assertToolCurrent;
+  // Completion handling verifies no binding; the first verification after the
+  // turn completes is the queue pump's (beginNext). Hold it whatever the
+  // platform's store and check timing, then close the runtime during it.
+  const { CodexConversation } = await import('../codex-conversation.js');
+  const prototype = CodexConversation.prototype as unknown as {
+    verifyCurrentBinding(this: unknown, ...args: unknown[]): Promise<unknown>;
+  };
+  const verify = prototype.verifyCurrentBinding;
   let release!: () => void;
   const released = new Promise<void>((resolve) => {
     release = resolve;
@@ -492,24 +497,28 @@ it('does not report a post-turn queue check that a runtime close interrupts', as
   const holding = new Promise<void>((resolve) => {
     held = resolve;
   });
-  // Only checks that start after the command completed: the post-turn queue check.
-  vi.spyOn(OrdinaryLocalCodexSelectionOwner.prototype, 'assertToolCurrent').mockImplementation(
-    async function (this: InstanceType<typeof OrdinaryLocalCodexSelectionOwner>, ...args) {
-      if (
-        store().commandStatus(sessionId, f.reservation.binding, f.request.clientMsgId) ===
-        'completed'
-      ) {
-        held();
-        await released;
-      }
-      return Reflect.apply(check, this, args);
-    },
-  );
+  let armed = true;
+  vi.spyOn(prototype, 'verifyCurrentBinding').mockImplementation(async function (
+    this: unknown,
+    ...args: unknown[]
+  ) {
+    if (armed) {
+      armed = false;
+      held();
+      await released;
+    }
+    return Reflect.apply(verify, this, args);
+  });
   lifecycle!.onNotification('turn/completed', {
     threadId: 'offline-entry-thread',
     turn: { id: 'offline-entry-turn', status: 'completed' },
   });
   await holding;
+  await vi.waitFor(() =>
+    expect(store().commandStatus(sessionId, f.reservation.binding, f.request.clientMsgId)).toBe(
+      'completed',
+    ),
+  );
   codex.getCodexRuntime(original.session)!.close();
   release();
   // Let the held check settle and any report reach the store.
