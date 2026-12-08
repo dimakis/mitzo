@@ -94,3 +94,22 @@ quota owner (`discoverBranch`, at most 3 lookups per scan).
   (`connection_unavailable` or `connection_ambiguous`). Discovery logs one
   warning per repository and retries every 30 minutes, so adding the
   repository to the connection takes effect without a new push.
+- **Repository coverage approval.** When exactly one read-only connection is
+  assigned to the chat's account and only its repository scope is missing
+  (`repository_not_in_connection_scope`, typically a repository created from a
+  chat), discovery asks `server/pr-watch-coverage.ts` for one operator
+  approval card per repository (retained in `pr_watch_coverage`, a Needs you
+  notice, and listed in All pull requests and the chat's Links & access).
+  Approving adds exactly that repository to the connection recorded on the
+  card through the audited additive Connections operation
+  (`addGithubRepository`; no credential, identity, network policy or
+  base-branch change) and retries the repository's branches on the next scan.
+  The card does not grant publication: `github.publish-pr` keeps its own
+  per-repository approval. A declined card is not raised again (the remedy is
+  Connections). An unanswered card expires after 24 hours and a new push asks
+  again. A connection that changed since the card was raised fails the card
+  rather than extending a different connection. Every outcome is retained,
+  logged with a stable code, and shown by PrStatus (`notWatched.reason`,
+  `remedy`, `approval`). No or several connections are not fixable by one
+  approval and raise no card; PrStatus names them (`connection_unavailable`,
+  `connection_ambiguous`).

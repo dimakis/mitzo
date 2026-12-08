@@ -37,7 +37,18 @@ type ManagedConnection = Pick<
   | 'archivedAt'
   | 'desiredAccountIds'
   | 'publicConfig'
+  | 'label'
 >;
+/** PR Watch's read coverage of one repository for one AI account. */
+export type PrWatchRepositoryCoverage =
+  | { state: 'covered'; connectionId: string }
+  | {
+      state: 'repository_not_in_connection_scope';
+      connectionId: string;
+      connectionRevision: number;
+      connectionLabel: string;
+    }
+  | { state: 'connection_unavailable' | 'connection_ambiguous' };
 type Options = {
   eventStore: EventStore;
   execution(conversationId: string): PrMonitorSubscription['execution'];
@@ -65,6 +76,8 @@ type Options = {
   ownerLogin?(conversationId: string): AuthSession | undefined;
   /** Agent-publish auto-start: candidate operator connection IDs. */
   connectionIds?(): string[];
+  /** The chat's retained AI account (coverage reasons; never an authority). */
+  conversationAccountId?(conversationId: string): string | undefined;
 };
 type GrantedBy = 'agent-publish' | 'operator';
 /** Application-owned registration/observation only. No browser attachment, model
@@ -420,28 +433,68 @@ export function createPrMonitorController(options: Options) {
     );
     return { subscriptionId: registeredPr.projection.subscription.id, started: true };
   }
-  /** The single configured read-only operator connection that covers this
-   * repository for the chat's account; several or none refuse auto-Watch. */
-  function soleConnection(repository: string, execution: PrMonitorSubscription['execution']) {
-    const candidates = (options.connectionIds?.() ?? []).flatMap((id) => {
+  /** Active, verified read-only operator connections assigned to this account,
+   * whatever their repository scope. A connection change in progress is
+   * transient (connection_busy) rather than an absent connection. */
+  function accountConnections(accountId: string) {
+    return (options.connectionIds?.() ?? []).flatMap((id) => {
+      let c: ManagedConnection | undefined;
       try {
-        const c = options.connection(id);
-        if (!c) return [];
-        return [
-          selectedConnection(
-            id,
-            String(c.revision),
-            repository,
-            execution.binding.account.accountId,
-          ),
-        ];
-      } catch {
+        c = options.connection(id);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'connection_busy') throw error;
         return [];
       }
+      return c &&
+        c.id === id &&
+        c.ownerId === 'operator' &&
+        c.templateId === 'github-readonly' &&
+        c.status === 'active' &&
+        c.identity &&
+        c.verifiedAt &&
+        c.archivedAt === null &&
+        c.desiredAccountIds.includes(accountId) &&
+        Array.isArray(c.publicConfig.allowedRepositories)
+        ? [c]
+        : [];
     });
-    if (candidates.length !== 1)
-      throw Error(candidates.length ? 'connection_ambiguous' : 'connection_unavailable');
-    return candidates[0];
+  }
+  const covers = (c: ManagedConnection, repository: string) =>
+    (c.publicConfig.allowedRepositories as unknown[]).some(
+      (r) => typeof r === 'string' && r.toLowerCase() === repository.toLowerCase(),
+    );
+  /** Whether PR Watch can read `repository` for this account, and if not, why.
+   * `extendable`: exactly one read-only connection is assigned and only its
+   * repository scope is missing, so one operator approval can add it. */
+  function repositoryCoverage(repository: string, accountId: string): PrWatchRepositoryCoverage {
+    const assigned = accountConnections(accountId);
+    const covering = assigned.filter((c) => covers(c, repository));
+    if (covering.length === 1) return { state: 'covered', connectionId: covering[0].id };
+    if (covering.length > 1) return { state: 'connection_ambiguous' };
+    if (assigned.length > 1) return { state: 'connection_ambiguous' };
+    if (!assigned.length) return { state: 'connection_unavailable' };
+    const c = assigned[0];
+    return {
+      state: 'repository_not_in_connection_scope',
+      connectionId: c.id,
+      connectionRevision: c.revision,
+      connectionLabel: c.label,
+    };
+  }
+  /** The single configured read-only operator connection that covers this
+   * repository for the chat's account; several or none refuse auto-Watch with
+   * the reason (repository_not_in_connection_scope when one approval fixes it). */
+  function soleConnection(repository: string, execution: PrMonitorSubscription['execution']) {
+    const coverage = repositoryCoverage(repository, execution.binding.account.accountId);
+    if (coverage.state !== 'covered') throw Error(coverage.state);
+    const c = options.connection(coverage.connectionId);
+    if (!c) throw Error('connection_unavailable');
+    return selectedConnection(
+      c.id,
+      String(c.revision),
+      repository,
+      execution.binding.account.accountId,
+    );
   }
   // Principal attestation per connection revision for background discovery
   // reads, renewed hourly. The registration that follows attests again.
@@ -547,6 +600,14 @@ export function createPrMonitorController(options: Options) {
     register,
     autoRegister,
     discoverBranch,
+    /** The current interactive operator authority check used by every route. */
+    assertOperator: authorize,
+    /** Read coverage of a repository for a chat's AI account (no GitHub read).
+     * Undefined when the chat has no retained account binding. */
+    repositoryCoverage: (conversationId: string, repository: string) => {
+      const accountId = options.conversationAccountId?.(conversationId);
+      return accountId ? repositoryCoverage(repository, accountId) : undefined;
+    },
     /** Bring a watching subscription's next observation forward (a push to its
      * branch was seen locally). No read, grant or revival happens here. */
     refreshSoon: (conversationId: string, subscriptionId: string) =>

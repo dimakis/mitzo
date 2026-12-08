@@ -189,6 +189,90 @@ it('warns once per repository that no single read-only connection covers it', as
   expect(warned[0]![1]).toMatchObject({ repository: 'owner/repo', stage: 'discover' });
 });
 
+it('asks the operator once per pushed head of an uncovered repository and looks it up at once after approval', async () => {
+  const f = fixture();
+  const requestCoverage = vi.fn();
+  const covered = vi.fn();
+  let now = 10 * 86_400_000;
+  const discovery = createPrBranchDiscovery({
+    ...f.ports,
+    requestCoverage,
+    covered,
+    now: () => now,
+  });
+  const tick = async (ms: number) => {
+    now += ms;
+    await discovery.tick();
+  };
+  let head = sha('a');
+  f.ports.pushedBranches.mockImplementation(async (cwd) => [
+    {
+      directory: cwd,
+      repository: 'dimakis/mitzo-core',
+      branch: 'feat/x',
+      headSha: head,
+      committedAt: now,
+    },
+  ]);
+  f.ports.discover.mockRejectedValue(Error('repository_not_in_connection_scope'));
+  logs.warn.mockClear();
+  await tick(0);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  expect(requestCoverage).toHaveBeenCalledWith({
+    conversationId: 'chat',
+    repository: 'dimakis/mitzo-core',
+    headSha: sha('a'),
+  });
+  expect(logs.warn).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      code: 'repository_not_in_connection_scope',
+      repository: 'dimakis/mitzo-core',
+      remedy: expect.stringContaining('Approve the PR Watch card'),
+    }),
+  );
+  // Retried slowly without asking again for the same head.
+  await tick(PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS);
+  expect(f.ports.discover).toHaveBeenCalledTimes(2);
+  expect(requestCoverage).toHaveBeenCalledTimes(1);
+  // A new push asks again (the coverage owner keeps a single card).
+  head = sha('b');
+  await tick(PR_DISCOVERY_SCAN_MS);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  expect(requestCoverage).toHaveBeenCalledTimes(2);
+  // Approved: the next tick (well inside two minutes) looks the branch up,
+  // instead of waiting for the 30-minute not-watchable retry.
+  f.ports.discover.mockReset();
+  f.ports.discover.mockResolvedValue({ found: true, registered: [{ pr: 3, started: true }] });
+  discovery.retryRepository('Dimakis/Mitzo-Core');
+  await tick(1_000);
+  expect(f.ports.discover).toHaveBeenCalledTimes(1);
+  expect(covered).toHaveBeenCalledWith('dimakis/mitzo-core');
+  // A failing card port is reported, not swallowed, and discovery continues.
+  requestCoverage.mockImplementation(() => {
+    throw Error('notice store closed');
+  });
+  f.ports.discover.mockRejectedValue(Error('repository_not_in_connection_scope'));
+  head = sha('c');
+  logs.error.mockClear();
+  await tick(PR_DISCOVERY_SCAN_MS);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  expect(logs.error).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({ code: 'pr_watch_coverage_request_failed' }),
+  );
+  // A connection change in progress is transient: the same head asks again soon.
+  requestCoverage.mockReset();
+  requestCoverage.mockImplementationOnce(() => {
+    throw Error('connection_busy');
+  });
+  head = sha('d');
+  await tick(PR_DISCOVERY_SCAN_MS);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  expect(requestCoverage.mock.calls.map(([input]) => input.headSha)).toEqual([sha('d'), sha('d')]);
+});
+
 it('looks up a local-only task branch by its exact head, retrying at most every 10 minutes', async () => {
   const f = fixture();
   const branch = 'mitzo/repo-f1d5e93b-e95d-8ba7-9d82-ede8a894ad49';

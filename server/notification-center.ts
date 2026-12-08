@@ -314,6 +314,31 @@ export class NotificationCenter {
       sessionId: input.sessionId,
     });
   }
+  /** PR Watch asks to add a pushed repository to the read-only GitHub connection. */
+  prWatchCoverageRequest(input: {
+    requestId: string;
+    sessionId: string;
+    repository: string;
+    expiresAt: number;
+  }): void {
+    this.publish({
+      id: `pr-watch-coverage:${input.requestId}`,
+      kind: 'approval',
+      title: `Watch ${input.repository} with the read-only GitHub connection?`,
+      body: 'Approve in All pull requests or this chat’s Links & access. Nothing changes until you decide.',
+      sessionId: input.sessionId,
+      expiresAt: input.expiresAt,
+    });
+  }
+  resolvePrWatchCoverageRequest(
+    sessionId: string,
+    requestId: string,
+    resolution: 'allowed' | 'denied' | 'expired',
+  ): void {
+    this.assertAvailable();
+    if (this.store.resolveSessionNotice(`pr-watch-coverage:${requestId}`, sessionId, resolution))
+      this.changed();
+  }
   resolveSeatBindingRequest(
     sessionId: string,
     requestId: string,

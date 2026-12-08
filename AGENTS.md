@@ -130,7 +130,10 @@ wakes. Do not run the Monitor tool, `sleep` loops, `gh run watch`, `gh pr checks
 calls per chat, stop on restart and are invisible to the operator. The Watch
 shows in the chat's Links & access and in All pull requests; the operator can
 Stop it there. Registration needs exactly one read-only GitHub connection for
-the repository, so it can be absent: if no PR Watch wake arrives within about
+the repository. When that connection omits a repository a chat pushed to (for
+example one created today), Mitzo raises one approval card to add it, and
+`PrStatus` with `repository` reports `notWatched` with the reason and remedy.
+If no PR Watch wake arrives within about
 30 minutes of pushing, make one bounded read, then schedule a later check-in
 instead of looping. Only a push from the chat's own checkout registers a
 Watch; fetching or checking out another chat's PR does not. `gh pr view --json

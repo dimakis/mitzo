@@ -1,6 +1,13 @@
 import { z } from 'zod';
-import { describePrMonitor, type PrMonitorProjection } from '@mitzo/protocol';
+import {
+  describePrMonitor,
+  prWatchNotWatchedRemedy,
+  type PrMonitorProjection,
+  type PrWatchCoverageRequest,
+  type PrWatchNotWatchedReason,
+} from '@mitzo/protocol';
 import { createLogger } from './logger.js';
+import type { PrWatchRepositoryCoverage } from './pr-monitor-controller.js';
 
 const log = createLogger('pr-status-tool');
 
@@ -18,13 +25,52 @@ export const prStatusSchema = z.strictObject({
 export type PrStatusInput = z.infer<typeof prStatusSchema>;
 
 export const PR_STATUS_DESCRIPTION =
-  "Read PR Watch's cached GitHub state for watched pull requests: head, CI checks, Centaur verdict and final LGTM gate, review threads, mergeability, gate-readiness and freshness. Served from PR Watch's shared observation cache: it makes no GitHub call and needs no approval. Filter by repository (OWNER/REPO) and pr. Use this and PR Watch wakes instead of gh polling loops, sleep loops or Monitor. A pushed branch with an open PR is watched automatically; an unwatched PR returns watched: false. This is status evidence only: merging still requires the exact-head merge gate.";
+  "Read PR Watch's cached GitHub state for watched pull requests: head, CI checks, Centaur verdict and final LGTM gate, review threads, mergeability, gate-readiness and freshness. Served from PR Watch's shared observation cache: it makes no GitHub call and needs no approval. Filter by repository (OWNER/REPO) and pr. Use this and PR Watch wakes instead of gh polling loops, sleep loops or Monitor. A pushed branch with an open PR is watched automatically; when a repository filter matches nothing, notWatched gives the reason (for example repository_not_in_connection_scope), its remedy and any pending operator approval card. This is status evidence only: merging still requires the exact-head merge gate.";
 
 export const PR_STATUS_INSTRUCTIONS =
   '\nFor pull-request status (CI, Centaur verdict, final LGTM, threads, mergeability) call PrStatus: it reads the shared PR Watch cache and costs no GitHub quota. PR Watch wakes this chat on CI red/green, verdicts, new threads, conflicts and merge/close; end the turn and rely on those wakes. Never poll with gh, sleep loops, gh run watch, gh pr checks --watch or Monitor. If PrStatus reports stale or failed evidence, report that state rather than replacing it with repeated GitHub reads.\n';
 
 type Row = { conversationId: string; title: string | null; projection: PrMonitorProjection };
-type Source = { rows(): Row[] };
+type Source = {
+  rows(): Row[];
+  /** Why a repository has no watched PR for the calling chat's account. No
+   * GitHub read: connection scope and retained approval state only. */
+  coverage?(
+    callerConversationId: string,
+    repository: string,
+  ): {
+    coverage: PrWatchRepositoryCoverage['state'] | undefined;
+    request: PrWatchCoverageRequest | undefined;
+  };
+};
+
+/** The reason a repository is not watched, its remedy and any approval card. */
+export function describeNotWatched(
+  repository: string,
+  coverage: PrWatchRepositoryCoverage['state'] | undefined,
+  request: PrWatchCoverageRequest | undefined,
+) {
+  const reason: PrWatchNotWatchedReason =
+    coverage === 'covered'
+      ? 'no_watched_pull_request'
+      : (coverage ?? (request ? 'repository_not_in_connection_scope' : 'connection_unavailable'));
+  const card = reason === 'repository_not_in_connection_scope' ? request : undefined;
+  return {
+    repository,
+    reason,
+    remedy: prWatchNotWatchedRemedy(reason, card),
+    approval: card
+      ? {
+          state: card.state,
+          requestedAt: card.requestedAt,
+          expiresAt: card.expiresAt,
+          decidedAt: card.decidedAt,
+          connection: card.connectionLabel,
+          ...(card.failure ? { failure: card.failure } : {}),
+        }
+      : null,
+  };
+}
 let source: Source | undefined;
 let served = 0;
 /** Composition root wiring (app.ts). Absent on servers without PR Watch. */
@@ -87,6 +133,21 @@ export function readPrStatus(input: PrStatusInput, callerConversationId: string,
     githubCallsAvoided: PR_STATUS_GITHUB_CALLS_PER_LOOKUP * Math.max(1, pullRequests.length),
     servedTotal: served,
   });
+  let notWatched: ReturnType<typeof describeNotWatched> | undefined;
+  if (!pullRequests.length && input.repository && source.coverage) {
+    try {
+      const { coverage, request } = source.coverage(callerConversationId, input.repository);
+      notWatched = describeNotWatched(input.repository, coverage, request);
+    } catch (error) {
+      // The reason is evidence, not the answer: report it as unknown.
+      log.warn('PR Watch coverage reason unavailable', {
+        stage: 'read',
+        code: 'pr_status_coverage_unavailable',
+        conversationId: callerConversationId,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
+  }
   return {
     source: 'pr_watch_cache',
     githubCalls: 0,
@@ -95,8 +156,10 @@ export function readPrStatus(input: PrStatusInput, callerConversationId: string,
     ...(pullRequests.length
       ? {}
       : {
-          note:
-            input.pr !== undefined
+          notWatched: notWatched ?? null,
+          note: notWatched
+            ? `Not watched: ${notWatched.reason}. ${notWatched.remedy}`
+            : input.pr !== undefined
               ? 'This PR is not watched. PR Watch starts automatically for a branch this chat pushes; the user can also Watch it from Links & access.'
               : 'No watched pull requests match.',
         }),

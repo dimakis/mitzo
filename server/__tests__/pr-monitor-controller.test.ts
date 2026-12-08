@@ -2,6 +2,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { EventStore } from '../../packages/protocol/src/event-store.js';
 import { createPrMonitorController } from '../pr-monitor-controller.js';
+import { createPrBranchDiscovery, PR_DISCOVERY_SCAN_MS } from '../pr-monitor-branch-discovery.js';
+import { createPrWatchCoverage } from '../pr-watch-coverage.js';
 import { createInteractiveAuth } from '../interactive-auth-core.js';
 import type { PrMonitorSubscription } from '@mitzo/protocol';
 import express from 'express';
@@ -67,6 +69,7 @@ async function fixture(
     archivedAt: null,
     desiredAccountIds: ['a'],
     publicConfig: { allowedRepositories: ['owner/repo'] },
+    label: 'GitHub read-only',
   };
   let currentHead = head;
   const resetAt = Math.floor(Date.now() / 1000) + 3600;
@@ -177,6 +180,14 @@ async function fixture(
     },
     setConnectionIds: (ids: string[]) => {
       connectionIds = ids;
+    },
+    /** Replace the connection's repository scope (a Connections change). */
+    setScope: (repositories: string[]) => {
+      connection = {
+        ...connection,
+        revision: connection.revision + 1,
+        publicConfig: { allowedRepositories: repositories },
+      };
     },
     secondConnectionId,
   };
@@ -455,6 +466,137 @@ it('finishes an auto-Watch start that failed after the PR was registered', async
   expect(f.store.prMonitor.authority(stranded, 'pr-watch')).toMatchObject({
     issuer: { realm: 'standing', grantedBy: 'agent-publish' },
   });
+  await f.controller.close();
+});
+it('names why a newly created repository is not watchable and which connection one approval would extend', async () => {
+  const f = await fixture(':memory:', {
+    conversationAccountId: (id) => (id === 'chat' ? 'a' : undefined),
+  });
+  const discover = () =>
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/new-repo',
+      branch: 'feat/x',
+    });
+  // The single read-only connection omits the repository: no GitHub read is
+  // made and the refusal names the fix, distinct from a missing connection.
+  await expect(discover()).rejects.toThrow('repository_not_in_connection_scope');
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.controller.repositoryCoverage('chat', 'Owner/New-Repo')).toEqual({
+    state: 'repository_not_in_connection_scope',
+    connectionId,
+    connectionRevision: 1,
+    connectionLabel: 'GitHub read-only',
+  });
+  expect(f.controller.repositoryCoverage('chat', 'owner/repo')).toEqual({
+    state: 'covered',
+    connectionId,
+  });
+  // No retained account binding: no reason is invented.
+  expect(f.controller.repositoryCoverage('other', 'owner/repo')).toBeUndefined();
+  // Two assigned connections, neither covering: which to extend is ambiguous.
+  f.setConnectionIds([connectionId, f.secondConnectionId]);
+  expect(f.controller.repositoryCoverage('chat', 'owner/new-repo')).toEqual({
+    state: 'connection_ambiguous',
+  });
+  f.setConnectionIds([]);
+  expect(f.controller.repositoryCoverage('chat', 'owner/new-repo')).toEqual({
+    state: 'connection_unavailable',
+  });
+  await expect(discover()).rejects.toThrow('connection_unavailable');
+  // Once the scope includes it, the same lookup proceeds.
+  f.setConnectionIds([connectionId]);
+  f.setScope(['owner/repo', 'owner/new-repo']);
+  expect(f.controller.repositoryCoverage('chat', 'owner/new-repo')).toMatchObject({
+    state: 'covered',
+  });
+  await f.controller.close();
+});
+it('watches a PR opened from a chat in a newly created repository after one operator approval', async () => {
+  const f = await fixture(':memory:', { conversationAccountId: () => 'a' });
+  const original = f.read.getMockImplementation()!;
+  const lookup =
+    '/repos/owner/new-repo/pulls?state=all&head=owner%3Afeat%2Fx&sort=created&direction=desc&per_page=5';
+  const newRepo = { node_id: 'new-repo-node', name: 'new-repo', owner: { login: 'owner' } };
+  f.read.mockImplementation(async (endpoint, signal, current) => {
+    const response = await original(endpoint, signal, current);
+    if (endpoint === lookup)
+      return {
+        ...response,
+        data: [
+          { number: 7, state: 'open', head: { ref: 'feat/x', sha: head }, base: { repo: newRepo } },
+        ] as never,
+      };
+    if (endpoint === '/repos/owner/new-repo/pulls/7')
+      return {
+        ...response,
+        data: { ...(response.data as object), base: { sha: base, repo: newRepo } } as never,
+      };
+    return response;
+  });
+  let now = 50 * 86_400_000;
+  const notify = { requested: vi.fn(), resolved: vi.fn() };
+  const extend = vi.fn(async (input: { repository: string }) =>
+    f.setScope(['owner/repo', input.repository]),
+  );
+  const coverage = createPrWatchCoverage({
+    store: f.store.prWatchCoverage,
+    coverage: (c, r) => f.controller.repositoryCoverage(c, r),
+    extend,
+    notify,
+    covered: (r) => discovery.retryRepository(r),
+    now: () => now,
+  });
+  const discovery = createPrBranchDiscovery({
+    liveChats: () => [{ conversationId: 'chat', cwd: '/w/chat' }],
+    eligible: () => true,
+    pushedBranches: async (cwd) => [
+      {
+        directory: cwd,
+        repository: 'owner/new-repo',
+        branch: 'feat/x',
+        headSha: head,
+        committedAt: now,
+      },
+    ],
+    watched: (id, r) => f.controller.watchedRepository(id, r),
+    refreshSoon: (id, s) => f.controller.refreshSoon(id, s),
+    discover: (input) => f.controller.discoverBranch(input),
+    requestCoverage: (input) => void coverage.request(input),
+    covered: (r) => coverage.satisfied(r),
+    now: () => now,
+  });
+  const tick = async (ms: number) => {
+    now += ms;
+    await discovery.tick();
+  };
+  await tick(0);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  // Uncovered: one approval card, no GitHub read, and the reason is retained.
+  const card = coverage.forRepository('owner/new-repo')!;
+  expect(card).toMatchObject({ state: 'pending', conversationId: 'chat', connectionId });
+  expect(notify.requested).toHaveBeenCalledTimes(1);
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.controller.watchedRepository('chat', 'owner/new-repo')).toEqual([]);
+  // One operator approval extends the scope and the next scan registers it.
+  await coverage.approve({
+    id: card.id,
+    signal: AbortSignal.timeout(5000),
+    assertAuthorized: () => undefined,
+  });
+  expect(extend).toHaveBeenCalledTimes(1);
+  const approvedAt = now;
+  await tick(1_000);
+  const [watched] = f.controller.watchedRepository('chat', 'owner/new-repo');
+  expect(watched).toMatchObject({ lifecycle: 'watching' });
+  expect(now - approvedAt).toBeLessThan(120_000);
+  // Owned by the pushing chat, which is where its CI and Centaur wakes go.
+  expect(
+    f.store.prMonitor.read('ordinary:user', 'chat', watched!.subscriptionId).subscription,
+  ).toMatchObject({ conversationId: 'chat', github: { owner: 'owner', name: 'new-repo', pr: 7 } });
+  expect(coverage.forRepository('owner/new-repo')?.state).toBe('approved');
+  expect(notify.requested).toHaveBeenCalledTimes(1);
+  await discovery.close();
   await f.controller.close();
 });
 it('does not auto-watch without the owner login or exactly one matching read-only connection', async () => {
