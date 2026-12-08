@@ -281,7 +281,7 @@ function coldStart(
       `This seat's ledgers are empty, so nothing was handed to you. Before your first check-in, seed them, one append per ledger:`,
       `- workers: the chats working in this seat's scope (AgentCommunication list), each with role, owns, state and reportsTo this chat;`,
       `- merge_queue: open PRs in the repositories above (PR Watch fills their state; you add order, deploy and note);`,
-      `- decisions: Dimitri's standing decisions, in his words with time and source chat;`,
+      `- decisions: Dimitri's standing decisions, in his words with time, source chat and why (his stated reason, or "unknown"), and approaches he turned down as outcome: rejected;`,
       `- incidents: anything still open.`,
       `Read the sources listed under "Cold-start sources" with ReadPastSession (chats) and TelosManageItem (the Telos item). If there are none, ask Dimitri which chats held this role before, and record them in Seat info as predecessors.`,
     ].join('\n'),
