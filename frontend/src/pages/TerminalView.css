@@ -251,6 +251,8 @@
   inset: 0;
   touch-action: pinch-zoom;
   overscroll-behavior: contain;
+  /* Long press opens the selectable output sheet instead of the system callout. */
+  -webkit-touch-callout: none;
 }
 .terminal-console .xterm {
   height: 100%;
@@ -274,21 +276,45 @@
   overflow-y: auto;
   font-family: var(--font-mono);
 }
+/* One scrollable row directly above the phone keyboard; every key keeps a 44px target. */
 .terminal-keybar {
   display: flex;
-  gap: 6px;
-  margin-top: 8px;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.terminal-keybar::-webkit-scrollbar {
+  display: none;
 }
 .terminal-keybar button {
-  flex: 1;
-  min-width: 0;
+  display: grid;
+  place-items: center;
+  flex: 1 0 var(--control-height);
+  min-width: var(--control-height);
   min-height: var(--control-height);
-  padding: 6px 2px;
+  padding: 0 var(--space-2);
   background: transparent;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
   color: var(--color-text);
+  font-family: var(--font-mono);
   font-size: var(--text-xs);
+  white-space: nowrap;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.terminal-keybar button[aria-pressed='true'] {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-on-accent);
+}
+.terminal-keybar button:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 .terminal-history {
   position: absolute;
@@ -390,4 +416,104 @@
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+/* Copy-out sheet: native, selectable text with the range and actions retained. */
+.home-dialog.terminal-output-dialog {
+  width: min(calc(var(--control-height) * 16), calc(100vw - 2 * var(--space-3)));
+  max-height: min(85dvh, calc(100dvh - 2 * var(--space-3)));
+  overflow: hidden;
+}
+.terminal-output-dialog .home-dialog-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-height: min(85dvh, calc(100dvh - 2 * var(--space-3)));
+  box-sizing: border-box;
+  min-height: 0;
+  padding: var(--space-4);
+}
+.terminal-output-dialog .home-dialog-content > header {
+  flex-shrink: 0;
+}
+.terminal-output-scopes,
+.terminal-output-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+.terminal-output-scopes .home-secondary[aria-pressed='true'] {
+  border-color: var(--workspace-accent);
+  background: var(--workspace-panel);
+}
+.terminal-output-actions .home-secondary {
+  gap: var(--space-2);
+}
+.terminal-copy-text {
+  flex: 1 1 auto;
+  min-height: calc(var(--control-height) * 3);
+  margin: 0;
+  padding: var(--space-3);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--workspace-line);
+  border-radius: var(--radius-control);
+  background: var(--workspace-panel);
+  color: var(--workspace-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+.terminal-copy-text:focus-visible {
+  outline: 2px solid var(--workspace-accent);
+  outline-offset: 2px;
+}
+.home-dialog .terminal-output-note {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--workspace-muted);
+}
+.home-dialog .terminal-output-error {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--color-danger);
+}
+.terminal-output-chats {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-height: 0;
+}
+.terminal-output-chats ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.terminal-output-chats li {
+  border-bottom: 1px solid var(--workspace-line);
+}
+.terminal-output-chats li button {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--control-height);
+  padding: var(--space-2) 0;
+  background: transparent;
+  color: var(--workspace-text);
+  text-align: left;
+  font: inherit;
+  font-size: var(--text-sm);
+}
+.terminal-output-chats li span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
