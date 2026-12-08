@@ -12,6 +12,11 @@ vi.mock('../../lib/api-fetch', () => ({
     return new Response(JSON.stringify(api.reply.body), { status: api.reply.status });
   },
 }));
+const beacon = vi.hoisted(() => ({ reports: [] as unknown[] }));
+vi.mock('../../lib/client-diagnostics', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/client-diagnostics')>()),
+  reportBuildStatusUnavailable: (report: unknown) => beacon.reports.push(report),
+}));
 import { NativeAppUpdateNotice } from '../NativeAppUpdateNotice';
 import { resetNativeBuildStatusForTest } from '../../lib/native-build-status';
 
@@ -20,6 +25,7 @@ const installed = { sha: '6c34e38e19f0', builtAt: '2026-12-07T15:51:58Z' };
 const settle = () => act(async () => {});
 beforeEach(() => {
   resetNativeBuildStatusForTest();
+  beacon.reports = [];
   api.calls = [];
   api.reply = { status: 200, body: { status: 'behind', server: '7b1b01f2a1c3d4e5' } };
 });
@@ -68,5 +74,15 @@ it('logs a failed read with a stable code and shows nothing', async () => {
       clientBuild: '6c34e38e19f0',
     }),
   );
+  // The WebView console is unwatched in TestFlight builds: the server hears too.
+  expect(beacon.reports).toEqual([{ reason: 'http', httpStatus: 503 }]);
+  api.reply = { status: 200, body: { status: 'older' } };
+  cleanup();
+  render(<NativeAppUpdateNotice native build={installed} />);
+  await settle();
+  expect(beacon.reports).toEqual([
+    { reason: 'http', httpStatus: 503 },
+    { reason: 'invalid', httpStatus: null },
+  ]);
   warn.mockRestore();
 });

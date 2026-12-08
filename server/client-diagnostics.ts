@@ -63,6 +63,13 @@ const ClientEvent = z.discriminatedUnion('kind', [
     reason: z.enum(TRANSPORT_RESET_REASONS),
     watchedSessions: z.number().int().nonnegative().max(1000),
   }),
+  // The native app couldn't learn whether its bundled build is behind the release.
+  z.strictObject({
+    kind: z.literal('build_status_unavailable'),
+    ...ClientContext,
+    reason: z.enum(['http', 'network', 'invalid']),
+    httpStatus: z.number().int().min(100).max(599).nullable(),
+  }),
   // A successful server response this client's schemas rejected: usually release skew.
   z.strictObject({
     kind: z.literal('response_invalid'),
@@ -144,6 +151,13 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
         serverBundle: event.serverBundle,
         bundleSkew:
           !!event.clientBundle && !!event.serverBundle && event.clientBundle !== event.serverBundle,
+        ...context,
+      });
+    else if (event.kind === 'build_status_unavailable')
+      log.warn('Client could not read its app update status', {
+        code: 'native_build_status_unavailable',
+        reason: event.reason,
+        httpStatus: event.httpStatus,
         ...context,
       });
     else

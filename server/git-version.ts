@@ -1,4 +1,7 @@
 import { execFile, execFileSync } from 'child_process';
+import { createLogger } from './logger.js';
+
+const log = createLogger('git-version');
 
 const GIT_TIMEOUT_MS = 5_000;
 const REMOTE = 'origin';
@@ -78,10 +81,27 @@ export function clientBuildStatus(
   const cached = statusCache.get(key);
   if (cached) return cached;
   // Exit 0: an ancestor of the release. Exit 1 (not an ancestor) or 128
-  // (commit not in this checkout) both mean it can't be called older.
+  // (commit not in this checkout) are answers: the build can't be called
+  // older, and the answer stays true for this release. Anything else (a
+  // timeout, spawn failure or signal) is not an answer: report it and retry
+  // on the next read instead of hiding the notice for the server's lifetime.
   const status = run(['merge-base', '--is-ancestor', client, server]).then(
     (): ClientBuildStatus => 'behind',
-    (): ClientBuildStatus => 'unknown',
+    (error: unknown): ClientBuildStatus => {
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === 1 || code === 128) return 'unknown';
+      statusCache.delete(key);
+      log.warn('Client build status check failed; it will be retried', {
+        code: 'client_build_status_git_failed',
+        stage: 'merge_base_is_ancestor',
+        clientBuild: client,
+        serverBuild: server,
+        exitCode: typeof code === 'number' ? code : undefined,
+        errorCode: typeof code === 'string' ? code : undefined,
+        signal: (error as { signal?: unknown } | null)?.signal ?? undefined,
+      });
+      return 'unknown';
+    },
   );
   if (statusCache.size >= MAX_STATUS_CACHE) statusCache.clear();
   statusCache.set(key, status);

@@ -97,6 +97,33 @@ describe('client diagnostics beacon', () => {
       .expect(400);
   });
 
+  it('logs a native app that could not read its update status, with the reason only', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ kind: 'build_status_unavailable', ...context, reason: 'http', httpStatus: 503 })
+      .expect(204);
+    expect(log.warn).toHaveBeenCalledWith('Client could not read its app update status', {
+      code: 'native_build_status_unavailable',
+      reason: 'http',
+      httpStatus: 503,
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: 1830,
+    });
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({
+        kind: 'build_status_unavailable',
+        ...context,
+        reason: 'http',
+        httpStatus: 503,
+        message: 'x',
+      })
+      .expect(400);
+  });
+
   it('rejects malformed or oversized reports without logging them', async () => {
     await request(app())
       .post('/api/telemetry/client/events')
