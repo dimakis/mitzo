@@ -476,7 +476,7 @@ How it works:
 - Before reuse, the bundle's baseline digest, starting commit and every file's hash and mode are re-checked, and no extra files are allowed. OpenShell then applies its usual host and runtime verification.
 - Staleness notices and `ReadKnowledge` `freshness` use bounded categories: `builder_unavailable`, `conversion_failed`, `publisher_unavailable`, `publication_unverified` or `unexpected_failure`. The prewarm warning logs the finer stage `reason` listed below. Paths and messages are never included.
 - The failure start is held in memory, so after a restart the age reflects failures since that restart.
-- Rapid changes converge. Concurrent turns and prewarm can complete out of order, so only the attempt that started last changes freshness, the failure age and the retained record. A slow, superseded selection still serves its own turn. It can never regress the record to an older bundle, clear a newer failure, or mark a newer success stale.
+- Rapid changes converge. Fresh reconciliations run one at a time (one shared refresh plus at most one queued follow-up), so each completes in start order and changes freshness, the failure age and the retained record; no turn can be served an older commit as current. Prewarm runs beside them without the freshness barrier. A prewarm failure marks freshness stale only if no reconciliation that started after it has already applied, and it never outranks a reconciliation's success, even one that started before it.
 
 ## Coverage by route
 
