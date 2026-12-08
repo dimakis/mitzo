@@ -37,6 +37,14 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
+// These composed journeys admit a real owned local runtime, reopen its
+// Git/SQLite custody and exercise multiple refusals; that custody is the
+// behaviour under test. CI measured the cold journeys at 4.6–5.0s under shard
+// contention. The exact-retained command journeys and the TaskExecution read
+// journey measured 1.9–2.6s (38–52% of the 5s default) on main 7b1b01f2 and
+// 2.3–3.6s on #1589, so they share this bounded budget rather than the
+// default, without skipping any recovery assertions.
+const coldRecoveryTimeoutMs = 15_000;
 
 it.each(['before-enqueue', 'after-enqueue', 'accepted-paused', 'accepted-paused-rich'] as const)(
   'recovers the exact retained %s command without replacing the chat, checkout or receipt',
@@ -323,6 +331,7 @@ it.each(['before-enqueue', 'after-enqueue', 'accepted-paused', 'accepted-paused-
     }
     expect(turns).toBe(lastTurn);
   },
+  coldRecoveryTimeoutMs,
 );
 
 it.each([
@@ -1078,10 +1087,6 @@ async function reconcileRetainedColdTurn(
     nativeStatus !== 'completed',
   );
 }
-// These composed journeys reopen real Git/SQLite custody and exercise multiple
-// refusals. CI measured 4.6–5.0s under shard contention; retain a bounded budget
-// above the unit-test default without skipping any recovery assertions.
-const coldRecoveryTimeoutMs = 15_000;
 it.each(['interrupted', 'completed'] as const)(
   'reconciles an already dispatched cold turn observed %s without replay',
   (status) => reconcileRetainedColdTurn(status),
@@ -1116,8 +1121,11 @@ it.each(['interrupted', 'failed'] as const)(
   coldRecoveryTimeoutMs,
 );
 
-it('recovers an interrupted TaskExecution GitHub read with an uncertain receipt without replay', () =>
-  reconcileRetainedColdTurn('interrupted', false, false, true));
+it(
+  'recovers an interrupted TaskExecution GitHub read with an uncertain receipt without replay',
+  () => reconcileRetainedColdTurn('interrupted', false, false, true),
+  coldRecoveryTimeoutMs,
+);
 
 it.each(
   (['warm', 'cold'] as const).flatMap((retirement) =>
