@@ -465,3 +465,57 @@ it('keeps a later session cleanup failure separate from its completed first comm
     chat.setSessionChangeCallback(changes);
   }
 });
+
+// On a macOS host the post-turn queue check's native workspace read takes
+// seconds, so a close often lands while it is still verifying. Hold that check
+// deterministically so every platform exercises the same interleaving.
+it('does not report a post-turn queue check that a runtime close interrupts', async () => {
+  expect(await sendFirstCommand()).toMatchObject({ status: 202 });
+  const sessionId = f.reservation.conversationId;
+  const original = chat.registry.findBySessionId(sessionId)!;
+  const codex = await import('../codex-chat-session.js');
+  const store = () => codex.getCodexConversationStore();
+  await vi.waitFor(() =>
+    expect(
+      store().commandLifecycle(sessionId, f.reservation.binding, f.request.clientMsgId)
+        .nativeTarget,
+    ).toBeDefined(),
+  );
+  const { OrdinaryLocalCodexSelectionOwner } =
+    await import('../ordinary-local-codex-selection-owner.js');
+  const check = OrdinaryLocalCodexSelectionOwner.prototype.assertToolCurrent;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let held!: () => void;
+  const holding = new Promise<void>((resolve) => {
+    held = resolve;
+  });
+  // Only checks that start after the command completed: the post-turn queue check.
+  vi.spyOn(OrdinaryLocalCodexSelectionOwner.prototype, 'assertToolCurrent').mockImplementation(
+    async function (this: InstanceType<typeof OrdinaryLocalCodexSelectionOwner>, ...args) {
+      if (
+        store().commandStatus(sessionId, f.reservation.binding, f.request.clientMsgId) ===
+        'completed'
+      ) {
+        held();
+        await released;
+      }
+      return Reflect.apply(check, this, args);
+    },
+  );
+  lifecycle!.onNotification('turn/completed', {
+    threadId: 'offline-entry-thread',
+    turn: { id: 'offline-entry-turn', status: 'completed' },
+  });
+  await holding;
+  codex.getCodexRuntime(original.session)!.close();
+  release();
+  // Let the held check settle and any report reach the store.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(chat.eventStore.getSessionEvents(sessionId).filter((e) => e.type === 'error')).toEqual([]);
+  expect(store().commandStatus(sessionId, f.reservation.binding, f.request.clientMsgId)).toBe(
+    'completed',
+  );
+});
