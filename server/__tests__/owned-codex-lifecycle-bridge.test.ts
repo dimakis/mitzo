@@ -512,7 +512,16 @@ describe('owned Codex lifecycle bridge', () => {
       vi.useRealTimers();
     }
   });
-  it('keeps the transport closure for an approval request whose admission exceeds its bound', async () => {
+  // Pins today's behaviour (unchanged from main): an approval or question whose
+  // admission overruns closes the transport. The owned conversation then
+  // retains the command as ambiguous until the next message reconciles it; the
+  // handler never sees the request, so the user never sees the approval.
+  it.each([
+    'item/commandExecution/requestApproval',
+    'item/fileChange/requestApproval',
+    'item/permissions/requestApproval',
+    'item/tool/requestUserInput',
+  ])('keeps the transport closure for %s whose admission exceeds its bound', async (method) => {
     vi.useFakeTimers();
     const f = fixture();
     f.lease.assertToolCurrent = vi.fn(
@@ -523,12 +532,10 @@ describe('owned Codex lifecycle bridge', () => {
     );
     const bridge = new OwnedCodexLifecycleBridge(() => f.lease, { admissionTimeoutMs: 100 });
     bridge.attach(f.owner);
-    const request = bridge.lifecycle
-      .onRequest('item/commandExecution/requestApproval', {}, new AbortController().signal)
-      .then(
-        () => undefined,
-        (error: unknown) => error,
-      );
+    const request = bridge.lifecycle.onRequest(method, {}, new AbortController().signal).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
     try {
       await vi.advanceTimersByTimeAsync(100);
       const error = await request;
