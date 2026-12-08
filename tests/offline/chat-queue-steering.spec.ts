@@ -2,7 +2,7 @@ import {
   reviewQueuedDrafts as reviewQueue,
   closeComposerStatus as closeStatus,
 } from '../support/composer-status';
-import { readChatStorage } from '../support/persisted-chat-storage';
+import { readChatStorage, writeChatStorage } from '../support/persisted-chat-storage';
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
@@ -75,6 +75,21 @@ for (const theme of ['dark', 'light'])
     });
     await page.goto('/');
     const input = page.getByRole('textbox', { name: 'Message Mitzo' });
+    // Unpaused, a queued prompt goes straight to the server's queue mid-turn,
+    // so it runs after this turn even if the page is gone by then.
+    await input.fill('Run the checks after this turn.');
+    await input.press('Enter');
+    await expect(input).toHaveValue('');
+    await expect.poll(() => queued.length).toBe(1);
+    expect(queued[0]).toMatchObject({
+      text: 'Run the checks after this turn.',
+      clientMsgId: expect.any(String),
+    });
+    await expect(page.locator('.queued-draft-row')).toHaveCount(0);
+    queued.length = 0;
+    // A paused queue keeps prompts in this browser to edit, reorder or steer with.
+    await writeChatStorage(page, 'mitzo-queue-paused:queue-fixture', 'true');
+    await page.reload();
     await page
       .locator('[data-reply-source="first"]')
       .getByText('Review Akram’s accomplishments and current priorities.', { exact: true })
@@ -90,7 +105,7 @@ for (const theme of ['dark', 'light'])
     await expect(page.getByRole('button', { name: 'Expand queue' })).toContainText(
       'Please also check the previous quarter.',
     );
-    await expect(page.getByRole('button', { name: 'Pause queue' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Resume queue' })).toBeVisible();
     await page.getByRole('button', { name: 'Expand queue' }).click();
     await expect(page.getByRole('region', { name: 'Up next' })).toContainText(
       'Please also check the previous quarter.',
@@ -266,8 +281,9 @@ for (const theme of ['dark', 'light'])
     );
     expect(queued).toHaveLength(0);
     await page.getByRole('button', { name: 'Resume queue' }).click();
-    await expect.poll(() => queued.length).toBe(1);
-    expect(queued[0]).toMatchObject({ text: 'Edited next task' });
+    // Resuming hands every held prompt to the server queue, in the edited order.
+    await expect.poll(() => queued.length).toBe(2);
+    expect(queued).toMatchObject([{ text: 'Edited next task' }, { text: 'Check dates next.' }]);
     expect(errors).toEqual([]);
   });
 

@@ -9,8 +9,13 @@ import type { SeatClass } from '@mitzo/protocol';
 import { SeatError, SeatStore, seatIdFromTitle } from '../seat-store.js';
 import { seatRouter } from '../seat-routes.js';
 import { needsYouView } from '../seat-needs-you.js';
+import { fakeSeatTelosItems } from './seat-telos-items-fixture.js';
 
 /** Slice 6: seats are user-managed; nothing assumes the three defaults. */
+const telosItems = fakeSeatTelosItems({
+  '9023449ff7a06d01': { profile: 'work' },
+  b1c2d3e4f5a60718: { profile: 'personal' },
+});
 let dir: string;
 let store: SeatStore;
 let clock = 1_000;
@@ -54,7 +59,7 @@ function app(seats: SeatStore, changed: string[] = [], settled: string[] = []) {
         items: [],
       }),
       operatorAuth: (_req, _res, next) => next(),
-      telosItemExists: (itemId) => itemId === '9023449ff7a06d01',
+      items: telosItems,
       changed: (seat) => changed.push(seat),
       bindingDecided: (entry) => settled.push(`${entry.id}:${entry.status}`),
     }),
@@ -92,7 +97,7 @@ describe('creating seats', () => {
       order: 3,
       seatClass: 'personal',
       readableLabels: ['personal'],
-      rotation: { mode: 'auto', contextPercent: 75 },
+      rotation: { mode: 'auto', contextPercent: 65 },
       symposiumProfileId: null,
       archivedAt: null,
       revision: 0,
@@ -396,7 +401,7 @@ describe('migration from slice 3', () => {
       telosItemId: '9023449ff7a06d01',
       currentTerm: { term: 1, chatId: 'frank' },
       readableLabels: ['work', 'personal'],
-      rotation: { mode: 'auto', contextPercent: 75 },
+      rotation: { mode: 'auto', contextPercent: 65 },
     });
     expect(store.ledger('mitzo', 'incidents').entries).toHaveLength(1);
     // Defaults are ordinary: rename, archive or delete like any other seat.
@@ -503,9 +508,15 @@ describe('seat routes', () => {
       .expect(400)
       .expect((res) => expect(res.body.code).toBe('seat_invalid'));
 
-    const edited = await request(server)
+    // A personal seat's history never goes to a work item.
+    await request(server)
       .patch('/api/seats/health-cos')
       .send({ expectedRevision: 0, title: 'Health', telosItemId: '9023449ff7a06d01' })
+      .expect(400)
+      .expect((res) => expect(res.body.code).toBe('telos_item_label_mismatch'));
+    const edited = await request(server)
+      .patch('/api/seats/health-cos')
+      .send({ expectedRevision: 0, title: 'Health', telosItemId: 'b1c2d3e4f5a60718' })
       .expect(200);
     expect(edited.body).toMatchObject({ title: 'Health', revision: 1 });
     await request(server)

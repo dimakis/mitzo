@@ -3320,9 +3320,39 @@ is a two-step confirm with destructive styling; a `seat_in_use` refusal stays
 in place as an alert and offers **Archive … instead**. The editor groups class,
 labels and rotation in fieldsets with native radios, a checkbox and selects.
 The class fieldset is disabled with an explanation once the seat has history.
+A **Repositories** fieldset lists owned repositories as `.seat-repository-row`
+groups ("Repository N"): an owner/name field (`aria-invalid` and a danger
+border when malformed; a malformed row is refused before sending), an optional
+comma-separated paths field, a **Sequences landing turns here** checkbox and a
+44px remove icon button named after the repository, then **Add a repository**
+(at most 20). Fields wrap to one column on a phone. A `seat_merge_order_conflict`
+refusal stays as an alert naming the seat that holds the order.
 A stale edit is refused, never overwritten. Seat info offers **Edit seat** and
-**Manage seats**, and an archived seat shows a muted read-only notice instead
-of the term chooser and worker form.
+**Manage seats**, lists the seat's repositories (with "sequences landing turns")
+or says none are recorded, and an archived seat shows a muted read-only notice
+instead of the term chooser and worker form. Choosing the first term chat of a
+seat with empty ledgers says the new term will be asked to seed them before its
+first check-in.
+
+Seat info's **Charter** section shows, as `.seat-kv` rows, where the term and
+worker charters come from (Built-in default for this seat, Generic default,
+Default or Edited) with a one-line preview, and **Edit charter** (**Read
+charter** when archived). The charter editor reuses `HomeDialog` with Back to
+Seat info: a `.seat-pills` pair of `aria-pressed` buttons switches between Term
+and Worker charter (an unsaved charter shows an accent dot with a screen-reader
+"(unsaved)"), then one full-width labelled text field (`.seat-charter-field`,
+at least 18rem tall for long instructions) prefilled with the effective text,
+with a character count against the 8000 limit in the error colour when over it.
+**Save charters** sends only changed charters with the revision the editor
+opened from; emptied or default text saves as the default. A newer copy is
+absorbed when it doesn't clash: unrelated seat edits, a charter this editor
+didn't change (it takes the latest text) or this editor's own write arriving by
+refresh. Only another change to a charter this editor changed keeps the draft and
+offers **Use the latest** or **Keep my draft** in a `.seat-confirm` alert; Keep
+my draft still takes the latest copy of any charter it didn't change. **Restore the default** and **Done**/**Discard changes**
+follow; an archived seat's field is read-only with a muted notice. The offline
+sweep (`tests/offline/cos-seat.spec.ts`) opens it from Seat info at 320px and
+desktop, checks overflow, the field width and 44px controls, and the saved body.
 
 Needs you below the cards is the one place for every pending approval, question
 and Inbox request across chats. It uses rows, not nested cards: what is asked,

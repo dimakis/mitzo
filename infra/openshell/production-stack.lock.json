@@ -61,8 +61,8 @@
     "webSearch": "live"
   },
   "supervisor": {
-    "image": "localhost/openshell/supervisor:mitzo-header-auth-6ed9a64-20260924",
-    "digest": "sha256:cb2e79db0d4f6475ae9901871d555511ba5e79a6f279f4e43bd42a86fe1d2d82",
+    "image": "localhost/openshell/supervisor:mitzo-header-auth-6ed9a64-20261208",
+    "digest": "sha256:0f1e2a36013bf8ca340beca80f8e30816624c6b6af119711e7ea1dad08a17a2a",
     "sourceCommit": "6ed9a64473615e05224a67b8cee49579a7cf95bc"
   }
 }

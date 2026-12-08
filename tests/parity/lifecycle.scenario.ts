@@ -5,6 +5,8 @@ import {
   sequenced,
   tag,
   textTurn,
+  deliveries,
+  eventIdentity,
   knownDivergence,
   toolUseIdFor,
   useParityServer,
@@ -55,12 +57,15 @@ describe.skipIf(!parityAvailable)('session lifecycle', () => {
     await device.idle();
     await device.wireFrame('session_end', (m) => m.sessionId === sessionId);
 
-    // Durable sequence numbers only increase, and each chained event names the
-    // one before it (or the snapshot cursor it continues from).
-    const frames = sequenced(device, sessionId);
+    // Delivery is at least once (see `deliveries`): first deliveries arrive in
+    // durable seq order, each chained event names the one before it (or the
+    // snapshot cursor it continues from), and any re-delivery is the same
+    // event again. reconnect.scenario.ts forces re-delivery deterministically.
+    const { first: frames, repeats, firstOf } = deliveries(device, sessionId);
     const seqs = frames.map((m) => m.seq as number);
     expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
-    expect(new Set(seqs).size).toBe(seqs.length);
+    for (const repeat of repeats)
+      expect(eventIdentity(repeat)).toEqual(eventIdentity(firstOf(repeat.seq as number)!));
     const cursors = device
       .frames(sessionId)
       .filter((m) => m.type === 'session_reconnect_snapshot')
@@ -68,6 +73,13 @@ describe.skipIf(!parityAvailable)('session lifecycle', () => {
     for (const [index, frame] of frames.entries())
       if (typeof frame.prevSessionSeq === 'number')
         expect([frames[index - 1]?.seq, ...cursors]).toContain(frame.prevSessionSeq);
+    // The client applied each event once.
+    expect(
+      device
+        .transcript()
+        .filter((m) => m.role === 'assistant')
+        .map((m) => m.text),
+    ).toEqual(['', `Parity answer ${t}.`]);
 
     // Stream order within each assistant message.
     const order = (type: string, messageId: string) =>
@@ -161,27 +173,35 @@ describe.skipIf(!parityAvailable)('session lifecycle', () => {
   // Failures must be visible. Here the model refuses every request, so the
   // turn ends in an error result with no output; the same wire shape appears
   // when a resumed turn fails before any model request (seen on Linux CI).
-  // The server marks session_end with terminalReason "failed", but sends no
-  // error and the client shows nothing.
-  knownDivergence(
-    'a turn that ends in an error result shows the user an error',
-    'session_end carries terminalReason "failed", but no error reaches the client and nothing is shown',
-    async () => {
-      const device = await parity.client();
-      const t = tag();
-      const sessionId = await device.open(`Parity refusal. PARITY_ID ${t} PARITY_REFUSE`);
-      const end = await device.wireFrame('session_end', (m) => m.sessionId === sessionId, 45_000);
-      await device.idle();
-      expect(end.terminalReason).toBe('failed');
-      expect(parity.model.requests.some((r) => r.tag === t && r.kind === 'answer')).toBe(false);
-      return () => {
-        const shown =
-          device.frames(sessionId).some((m) => m.type === 'error') ||
-          Boolean(device.state().sendError) ||
-          device.transcript().some((m) => m.role !== 'user');
-        expect(shown).toBe(true);
-      };
-    },
-    90_000,
-  );
+  // The server sends a typed, durable error before session_end (terminalReason
+  // "failed"), so the failure is shown live and to a device that opens the
+  // chat later, with the next safe action.
+  it('a turn that ends in an error result shows the user an error', async () => {
+    const device = await parity.client();
+    const t = tag();
+    const sessionId = await device.open(`Parity refusal. PARITY_ID ${t} PARITY_REFUSE`);
+    const end = await device.wireFrame('session_end', (m) => m.sessionId === sessionId, 45_000);
+    await device.idle();
+    expect(end.terminalReason).toBe('failed');
+    expect(parity.model.requests.some((r) => r.tag === t && r.kind === 'answer')).toBe(false);
+
+    const frames = sequenced(device, sessionId);
+    const error = frames.findIndex((m) => m.type === 'error');
+    expect(error).toBeGreaterThanOrEqual(0);
+    expect(error).toBeLessThan(frames.findIndex((m) => m.type === 'session_end'));
+    const failure = (d: ParityDevice) =>
+      d
+        .transcript()
+        .filter((m) => m.role === 'assistant')
+        .map((m) => m.text);
+    const shown = failure(device);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toMatch(/^\*\*Error:\*\* .+/);
+
+    // Another device opening the chat later shows the same failure.
+    const later = await parity.client();
+    await later.select(sessionId);
+    await later.idle();
+    expect(failure(later)).toEqual(shown);
+  }, 90_000);
 });

@@ -12,6 +12,7 @@ import type { SessionRegistry } from './session-registry.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import type { SeatStore } from './seat-store.js';
 import { handoverSeat, type SeatSnapshotSink } from './seat-snapshot.js';
+import type { SeatTelosItems } from './seat-telos-item.js';
 import {
   derivedUuid,
   SeatRotationService,
@@ -275,6 +276,8 @@ export interface SeatRotationRuntimeDeps {
   registry: SessionRegistry;
   prompts: SessionPromptService;
   sink: SeatSnapshotSink;
+  /** The seat's own Telos item, created at its first handover. */
+  items: SeatTelosItems;
   needsYou(seatId: string, scope: NeedsYouScope): NeedsYouView;
   accounts(): { resume(binding: AccountBinding): AccountBinding };
   launchPort(): Promise<SessionLaunchPort>;
@@ -310,6 +313,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
       handoverSeat({
         seats,
         sink: deps.sink,
+        items: deps.items,
         ...input,
         needsYou: deps.needsYou(input.seatId, 'all'),
       }),

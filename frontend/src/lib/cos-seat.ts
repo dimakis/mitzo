@@ -82,6 +82,9 @@ export function withSeatDefaults<T extends SeatSummary>(summary: T): T {
       order: seat.order ?? 0,
       archivedAt: seat.archivedAt ?? null,
       revision: seat.revision ?? 0,
+      charter: seat.charter ?? null,
+      repositories: seat.repositories ?? [],
+      workerCharter: seat.workerCharter ?? null,
     },
   };
 }
@@ -195,9 +198,8 @@ export function seatErrorMessage(body: unknown, status: number): string {
     seat_worker_elsewhere:
       'A chat works for one seat at a time. Remove it from its other seat first, so its pull requests feed one Merge queue.',
     seat_term_conflict: 'The seat changed while you were deciding. Check it and try again.',
-    seat_snapshot_target_missing:
-      'Set the Telos item for handover snapshots in Seat info before starting a new term.',
-    seat_snapshot_failed: 'The handover snapshot wasn’t saved to Telos, so the term didn’t change.',
+    seat_snapshot_failed: 'The ledger snapshot wasn’t saved to Telos.',
+    telos_item_unavailable: 'Telos is unavailable right now. Nothing was changed.',
     handover_ledgers_changed: 'The ledgers changed during the handover. Try again.',
     binding_not_pending: 'This request was already decided.',
     telos_item_not_found: 'That Telos item doesn’t exist.',

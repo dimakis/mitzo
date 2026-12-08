@@ -62,7 +62,7 @@ export type { ProtocolCallbacks, ProtocolParserState, ParseResult } from './prot
 export type { ServerMessage, WsMsg } from './server-messages.js';
 
 // API client
-export { MitzoApiClient, parseToolLibraryStatus } from './api-client.js';
+export { MitzoApiClient, parseStartupContextStatus, parseToolLibraryStatus } from './api-client.js';
 export { sessionRoutes } from './session-routes.js';
 export { CollaborationApiClient, CollaborationApiError } from './collaboration-api.js';
 export {
@@ -88,6 +88,7 @@ export type {
   SessionMetaResponse,
   ToolLibraryMissingSource,
   ToolLibraryStatus,
+  StartupContextStatus,
 } from './api-client.js';
 
 // WS connection (v2)
@@ -103,7 +104,7 @@ export type { ChatConnection } from './chat-connection.js';
 
 // SSE chat connection (v2 — SSE + HTTP POST transport)
 export { SseConnection } from './sse-connection.js';
-export type { SseConnectionConfig } from './sse-connection.js';
+export type { SseConnectionConfig, TransportResetReason } from './sse-connection.js';
 
 // SSE event bus (broadcast events)
 export { EventBus } from './event-bus.js';

@@ -96,6 +96,7 @@ import { WorkspaceControls } from '../components/WorkspaceControls';
 import type { WorkspaceSummary } from '../types/workspace';
 import { CodexQueueStatus } from '../components/CodexQueueStatus';
 import { ToolLibraryStatus } from '../components/ToolLibraryStatus';
+import { StartupContextStatus } from '../components/StartupContextStatus';
 import { WebSearchConsent } from '../components/WebSearchConsent';
 import { AccountModelPicker, type AccountSelection } from '../components/AccountModelPicker';
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
@@ -1882,7 +1883,7 @@ function ChatViewContent() {
           conversationId={activeSessionId ?? undefined}
           hideItemLink={!!telosRoute.data}
         />
-        {!isSymposium && <SeatChatChrome chatId={activeSessionId} />}
+        {!isSymposium && <SeatChatChrome chatId={activeSessionId} keyboardOpen={keyboardOpen} />}
         <AgentLibraryChatLink sources={builderSources} />
         {builderLinkError && <p role="alert">{builderLinkError}</p>}
         {isSymposium && (
@@ -2090,6 +2091,10 @@ function ChatViewContent() {
               <ToolLibraryStatus
                 sessionId={conversationScopeBlocked ? null : activeSessionId}
                 initial={localRuntime.toolLibrary}
+              />
+              <StartupContextStatus
+                sessionId={conversationScopeBlocked ? null : activeSessionId}
+                initial={localRuntime.startupContext}
               />
               <CodexQueueStatus
                 sessionId={conversationScopeBlocked ? null : activeSessionId}

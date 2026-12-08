@@ -97,7 +97,7 @@ describe('classifier', () => {
     expect(classifyTelosOperation(name, input, facts)).toBe(expected);
   });
 
-  it('admits only routine classes and never governed work, in any mode', () => {
+  it('admits reads in every mode, routine writes by mode and never governed work', () => {
     expect(
       (['ask', 'agent', 'auto'] as const).map((mode) =>
         (
@@ -113,7 +113,7 @@ describe('classifier', () => {
         ).filter((c) => telosModeDecision(mode, c) === 'auto'),
       ),
     ).toEqual([
-      [],
+      ['read'],
       ['read', 'progress_note'],
       ['read', 'progress_note', 'progress_status', 'artifact_save', 'child_linked'],
     ]);

@@ -5,6 +5,7 @@
 import { Capacitor } from '@capacitor/core';
 import { getApiBaseUrl } from './api-base-url';
 import { getStoredAuthToken } from './api-fetch';
+import type { TransportResetReason } from '@mitzo/client';
 
 export type ClientErrorSource = 'window_error' | 'unhandled_rejection' | 'error_boundary' | 'boot';
 
@@ -14,13 +15,16 @@ export const clientBuild = {
 };
 
 const MAX_ERROR_REPORTS = 10;
+const MAX_TRANSPORT_RESET_REPORTS = 20;
 let errorReports = 0;
+let transportResetReports = 0;
 const reported = new Set<string>();
 let installed = false;
 
 /** @internal test-only */
 export function _resetForTest(): void {
   errorReports = 0;
+  transportResetReports = 0;
   reported.clear();
   installed = false;
 }
@@ -49,7 +53,9 @@ function context() {
 }
 
 function send(
-  event: { kind: 'boot' | 'error' | 'response_invalid' } & Record<string, unknown>,
+  event: {
+    kind: 'boot' | 'error' | 'response_invalid' | 'transport_reset';
+  } & Record<string, unknown>,
 ): void {
   const token = getStoredAuthToken();
   fetch(`${getApiBaseUrl()}/api/telemetry/client/events`, {
@@ -88,6 +94,25 @@ function send(
 export function reportClientBoot(): void {
   if (!Capacitor.isNativePlatform()) return;
   send({ kind: 'boot', ...context() });
+}
+
+/**
+ * A replaced chat stream detaches every session it watched on the server, so
+ * each reset names its stable reason. Bounded per page load: a reset loop must
+ * not crowd out boot and error reports.
+ */
+export function reportTransportReset(event: {
+  reason: TransportResetReason;
+  watchedSessions: number;
+}): void {
+  if (transportResetReports >= MAX_TRANSPORT_RESET_REPORTS) return;
+  transportResetReports += 1;
+  send({
+    kind: 'transport_reset',
+    ...context(),
+    reason: event.reason,
+    watchedSessions: Math.min(event.watchedSessions, 1000),
+  });
 }
 
 /** A server response this client's schemas rejected: structure only, never values. */

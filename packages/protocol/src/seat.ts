@@ -57,27 +57,37 @@ export const DEFAULT_SEAT_SEEDS = [
     title: 'Mitzo',
     scope: 'Project owner: all Mitzo work and the merge queue',
     seatClass: 'work',
+    // Today the Mitzo seat sequences landing turns in dimakis/mitzo (7 Dec 2026).
+    repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true }],
   },
   {
     id: 'work-cos',
     title: 'Work CoS',
     scope: 'Work: Telos, sessions, pull requests and the work calendar',
     seatClass: 'work',
+    repositories: [],
   },
   {
     id: 'personal-cos',
     title: 'Personal CoS',
     scope: 'Personal life. Never reads work data',
     seatClass: 'personal',
+    repositories: [],
   },
 ] as const satisfies ReadonlyArray<{
   id: string;
   title: string;
   scope: string;
   seatClass: SeatClass;
+  repositories: ReadonlyArray<{ repo: string; mergeOrder?: boolean }>;
 }>;
-/** New term at this share of the context window (accepted spec, slice 4 automates it). */
-export const SEAT_ROTATION_CONTEXT_PERCENT = 75;
+/**
+ * New term at this share of the context window, between turns (slice 4
+ * automates it). 65% since 7 Dec 2026 (structured handoff, Dimitri: "Let's do
+ * it"; was 75%): an earlier rotation leaves room for a clean handover. Seats
+ * that stored their own `contextPercent` keep it.
+ */
+export const SEAT_ROTATION_CONTEXT_PERCENT = 65;
 
 const text = (max: number) => z.string().trim().min(1).max(max);
 
@@ -114,13 +124,36 @@ export const DEFAULT_SEAT_ROTATION_POLICY: SeatRotationPolicy = {
 
 export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
-const telosItemIdInput = z.string().regex(/^[a-z0-9]{8,64}$/);
+// Telos ids: 16-hex feature and child ids, and UUID outcome ids.
+const telosItemIdInput = z.string().regex(/^[a-z0-9][a-z0-9-]{7,63}$/);
 const profileIdInput = z.string().regex(/^[A-Za-z0-9][\w.:-]{0,127}$/);
 /** Seat charters (seat-charter.ts): operator instructions; null restores the default. */
 export const SEAT_CHARTER_MAX_CHARS = 8000;
 export const SeatCharterText = z.string().trim().min(1).max(SEAT_CHARTER_MAX_CHARS);
 export const SEAT_TITLE_MAX = 80;
 export const SEAT_SCOPE_MAX = 500;
+
+/**
+ * A repository a seat owns, optionally narrowed to paths. `mergeOrder`: this
+ * seat sequences landing turns in the repository; at most one active seat
+ * holds it per repository (refused with `seat_merge_order_conflict`). The
+ * seat context tells every seat that works in a shared repository which seat
+ * calls its landing order.
+ */
+export const SeatRepository = z.strictObject({
+  repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  paths: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
+  mergeOrder: z.boolean().optional(),
+});
+export type SeatRepository = z.infer<typeof SeatRepository>;
+export const SEAT_REPOSITORIES_MAX = 20;
+export const SeatRepositories = z
+  .array(SeatRepository)
+  .max(SEAT_REPOSITORIES_MAX)
+  .refine(
+    (list) => new Set(list.map((entry) => entry.repo.toLowerCase())).size === list.length,
+    'Each repository appears once',
+  );
 
 /** `POST /api/seats`: an operator-created seat. The id derives from the title when omitted. */
 export const SeatCreateInput = z.strictObject({
@@ -134,6 +167,7 @@ export const SeatCreateInput = z.strictObject({
   telosItemId: telosItemIdInput.nullable().optional(),
   charter: SeatCharterText.nullable().optional(),
   workerCharter: SeatCharterText.nullable().optional(),
+  repositories: SeatRepositories.optional(),
 });
 export type SeatCreateInput = z.infer<typeof SeatCreateInput>;
 /**
@@ -154,6 +188,8 @@ export const SeatUpdateInput = z.strictObject({
   charter: SeatCharterText.nullable().optional(),
   /** Worker charter; null restores the built-in default. */
   workerCharter: SeatCharterText.nullable().optional(),
+  /** Owned repositories and merge-order ownership; replaces the list. */
+  repositories: SeatRepositories.optional(),
 });
 export type SeatUpdateInput = z.infer<typeof SeatUpdateInput>;
 /** `POST /api/seats/order`: every active seat id, in the new order. */
@@ -166,11 +202,23 @@ const pr = z.strictObject({
   number: z.number().int().positive(),
 });
 
+/**
+ * The next concrete step on an open item: who acts, and what they do. Shown in
+ * the per-turn snapshot and the handover, so a new term starts from actions,
+ * not from a reread of history (structured handoff, 7 Dec 2026).
+ */
+export const SeatNextStep = z.strictObject({
+  who: text(200),
+  what: text(500),
+});
+export type SeatNextStep = z.infer<typeof SeatNextStep>;
+
 /** Merge queue: one row per PR, keyed by the caller (for example "dimakis/mitzo#1496"). */
 export const MergeQueueEntryData = z.strictObject({
   pr,
   title: text(240).optional(),
   deploy: text(80).optional(),
+  nextStep: SeatNextStep.optional(),
   order: z.number().int().nonnegative().optional(),
   head: sha.optional(),
   ci: z.enum(['unknown', 'pending', 'green', 'red']).default('unknown'),
@@ -194,6 +242,10 @@ export const MergeQueueEntryData = z.strictObject({
   ownerChatId: text(200).optional(),
   /** When the PR was opened on GitHub (epoch ms). */
   openedAt: z.number().int().nonnegative().optional(),
+  /** The merge commit GitHub reported; the row closes at the deploy that contains it. */
+  mergedSha: sha.optional(),
+  /** When PR Watch first saw the PR merged (epoch ms). */
+  mergedAt: z.number().int().nonnegative().optional(),
 });
 /** Workers roster. A worker's own report must use its own chat id. */
 export const WorkerEntryData = z.strictObject({
@@ -207,6 +259,7 @@ export const WorkerEntryData = z.strictObject({
   task: text(240).optional(),
   /** The Telos slice or item the worker owns. */
   telosItemId: text(200).optional(),
+  nextStep: SeatNextStep.optional(),
   /** Pull requests the worker reports, as `owner/name#number`. */
   prs: z
     .array(z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/))
@@ -228,20 +281,60 @@ export interface SeatWorkerRuntime {
   telosItemId: string | null;
   prs: string[];
 }
-/** Decisions always link to the user's source message. */
+/**
+ * Decisions always link to the user's source message. `why` is the reason the
+ * source stated, or "unknown"; never a rationale the agent inferred (an
+ * invented why is worse than none). `outcome: rejected` records an approach
+ * that was tried or proposed and turned down, so it is not retried; absent
+ * means adopted. Lasting lessons are promoted to the charter.
+ */
 export const DecisionEntryData = z.strictObject({
   decision: text(2000),
   by: text(120),
   at: z.iso.datetime({ offset: true }),
   source: z.strictObject({ chatId: text(200), messageId: text(200).optional() }),
   supersedes: text(120).optional(),
+  why: text(1000).optional(),
+  outcome: z.enum(['adopted', 'rejected']).optional(),
 });
 export const IncidentEntryData = z.strictObject({
   incident: text(1000),
   cause: text(2000).optional(),
   action: text(2000).optional(),
   status: z.enum(['open', 'mitigated', 'resolved']),
+  nextStep: SeatNextStep.optional(),
 });
+
+/**
+ * Dated facts: hand-written rows older than this are flagged "re-verify" in the
+ * per-turn snapshot and the handover. Rows PR Watch feeds (merge_queue rows
+ * with `ownerChatId`) are observed state and never flagged.
+ */
+export const SEAT_REVERIFY_AFTER_MS: Readonly<Record<StoredSeatLedgerName, number | null>> = {
+  merge_queue: 6 * 60 * 60_000,
+  workers: 12 * 60 * 60_000,
+  incidents: 24 * 60 * 60_000,
+  // Decisions are dated by `at`; they are reviewed for promotion, not re-verified.
+  decisions: null,
+};
+/** Does this row need re-verifying from its source before it is trusted? */
+export function seatRowNeedsReverify(
+  ledger: StoredSeatLedgerName,
+  row: { data: unknown; updatedAt: number },
+  now: number,
+): boolean {
+  const after = SEAT_REVERIFY_AFTER_MS[ledger];
+  if (after === null) return false;
+  if (ledger === 'merge_queue' && (row.data as { ownerChatId?: string }).ownerChatId) return false;
+  return now - row.updatedAt >= after;
+}
+/** A short age for dated facts: "45m", "6h", "3d". */
+export function seatRowAge(updatedAt: number, now: number): string {
+  const minutes = Math.max(0, Math.floor((now - updatedAt) / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 48 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
 export const seatLedgerEntrySchemas = {
   merge_queue: MergeQueueEntryData,
   workers: WorkerEntryData,
@@ -317,6 +410,19 @@ export interface SeatTerm {
   /** Ledger revisions at handover (set when the term ends). */
   ledgerRevisions: Record<StoredSeatLedgerName, number> | null;
   snapshot: SeatSnapshotReceipt | null;
+  /**
+   * The handover snapshot is kept on this host and not yet in Telos (Telos was
+   * unavailable at handover). Retried automatically; compaction of this term's
+   * writes waits for it. Null once saved or when no snapshot was due.
+   */
+  snapshotPending?: SeatSnapshotPending | null;
+}
+export interface SeatSnapshotPending {
+  since: number;
+  attempts: number;
+  lastAttemptAt: number;
+  /** Stable code of the last failure: telos_item_unavailable or seat_snapshot_failed. */
+  code: string;
 }
 export interface SeatSnapshotReceipt {
   artifactId: string;
@@ -346,8 +452,9 @@ export interface SeatRecord {
   /** Increments on every operator edit; PATCH may name it to refuse a stale edit. */
   revision: number;
   /**
-   * Telos item that receives handover snapshots. Null until the operator sets
-   * it; a first term needs none, a later handover is refused without it.
+   * Telos item that receives handover snapshots and compacted history. Null
+   * until first needed: Mitzo then creates the seat's own item (a work or
+   * personal item by seat class). The operator may choose another in Seat info.
    */
   telosItemId: string | null;
   /**
@@ -357,6 +464,8 @@ export interface SeatRecord {
   charter: string | null;
   /** Operator-edited charter for registered workers; null uses the default. */
   workerCharter: string | null;
+  /** Repositories this seat owns, and where it sequences landing turns. */
+  repositories: SeatRepository[];
   createdAt: number;
   currentTerm: SeatTerm | null;
 }
@@ -476,6 +585,17 @@ export interface SeatDetail extends SeatSummary {
   readableLabels: SeatLabel[];
   /** Rows that make the seat's history. Any history: delete is refused and the class is fixed. */
   history?: SeatHistoryCounts;
+  /** Ledger storage: open rows against caps, retained writes, last compaction. */
+  storage?: SeatLedgerStorage;
+  /** The seat's Telos item for Seat info's link; null before it exists. */
+  snapshotItem?: SeatSnapshotItem | null;
+}
+/** A Telos item a seat keeps its snapshots in (Seat info link and picker). */
+export interface SeatSnapshotItem {
+  id: string;
+  /** Null when the item can't be read right now (Telos unavailable). */
+  summary: string | null;
+  status?: string;
 }
 export interface SeatHistoryCounts {
   terms: number;
@@ -483,6 +603,112 @@ export interface SeatHistoryCounts {
   chats: number;
   predecessors: number;
   bindingRequests: number;
+}
+
+/**
+ * Ledger retention (Dimitri, 6 Dec 2026: "We don't want the ledger to grow
+ * indefinitely"). Rows close by lifecycle rule, open rows are capped, and the
+ * append-only write log is compacted into checkpoints once a Telos archive of
+ * the compacted writes is confirmed.
+ */
+export const SEAT_LEDGER_ROW_CAPS: Readonly<Record<StoredSeatLedgerName, number>> = {
+  merge_queue: 40,
+  workers: 30,
+  decisions: 25,
+  incidents: 20,
+};
+const DAY_MS = 24 * 60 * 60_000;
+export const SEAT_RETENTION = {
+  /** Full writes are kept for the current and previous term, and at least this long. */
+  writeRetentionMs: 14 * DAY_MS,
+  /** Resolved incidents close this long after they were last written. */
+  resolvedIncidentMs: 7 * DAY_MS,
+  /** Merged rows close at the deploy that ships them; without a deploy signal, after this. */
+  mergedWithoutDeployMs: DAY_MS,
+  /** Merged rows of the deployed repo whose deploy is never confirmed close after this. */
+  mergedUnconfirmedMs: 14 * DAY_MS,
+  /** Hand-written dropped rows close after this (PR Watch closes its own at once). */
+  droppedMs: DAY_MS,
+  /** Decisions older than this are flagged: promote to the charter, or close. */
+  decisionReviewMs: 7 * DAY_MS,
+} as const;
+
+/** The checkpoint that replaced a ledger's compacted writes. */
+export interface SeatLedgerCheckpoint {
+  ledger: StoredSeatLedgerName;
+  /** Writes up to and including this revision were compacted. */
+  throughRevision: number;
+  /** The last term whose writes were compacted (its handover snapshot is in Telos). */
+  throughTerm: number;
+  compactedAt: number;
+  /** Cumulative counts compacted for this ledger. */
+  writes: number;
+  bytes: number;
+  /** The Telos artifact revision holding the compacted writes (JSONL). */
+  archive: { itemId: string; artifactId: string; revision: number; sha256: string };
+}
+export interface SeatLedgerStorageLedger {
+  ledger: StoredSeatLedgerName;
+  revision: number;
+  openRows: number;
+  cap: number;
+  /** Writes still held in full, and their entry bytes. */
+  retainedWrites: number;
+  retainedBytes: number;
+  checkpoint: SeatLedgerCheckpoint | null;
+}
+/**
+ * Health summary of one seat's ledgers (`/api/service-health`): counts and the
+ * last compaction outcome only. Row keys and archive identifiers stay in the
+ * operator-only Seat info (`SeatLedgerStorage`).
+ */
+export interface SeatLedgerHealth {
+  seat: string;
+  ledgers: Array<{
+    ledger: StoredSeatLedgerName;
+    openRows: number;
+    cap: number;
+    retainedWrites: number;
+    retainedBytes: number;
+    compactedWrites: number;
+  }>;
+  decisionsToReview: number;
+  lastCompaction: { at: number; status: string; code?: string } | null;
+}
+export function seatLedgerHealth(storage: SeatLedgerStorage): SeatLedgerHealth {
+  return {
+    seat: storage.seat,
+    ledgers: storage.ledgers.map((ledger) => ({
+      ledger: ledger.ledger,
+      openRows: ledger.openRows,
+      cap: ledger.cap,
+      retainedWrites: ledger.retainedWrites,
+      retainedBytes: ledger.retainedBytes,
+      compactedWrites: ledger.checkpoint?.writes ?? 0,
+    })),
+    decisionsToReview: storage.decisionsToReview.length,
+    lastCompaction: storage.lastCompaction
+      ? {
+          at: storage.lastCompaction.at,
+          status: storage.lastCompaction.status,
+          ...(storage.lastCompaction.code ? { code: storage.lastCompaction.code } : {}),
+        }
+      : null,
+  };
+}
+/** Ledger storage for Seat info (operator only): rows, retained writes, compaction. */
+export interface SeatLedgerStorage {
+  seat: string;
+  ledgers: SeatLedgerStorageLedger[];
+  /** Decisions older than SEAT_RETENTION.decisionReviewMs: promote or close. */
+  decisionsToReview: string[];
+  lastCompaction: {
+    at: number;
+    status: 'compacted' | 'nothing_due' | 'blocked' | 'failed';
+    /** blocked/failed: a stable code, e.g. no_telos_item, no_snapshot, archive_unconfirmed. */
+    code?: string;
+    writes?: number;
+  } | null;
 }
 
 /**
@@ -637,7 +863,7 @@ export function parseLedgerToolInput(
  * pending) and a minimum term length, unless the context is already at the
  * compaction guard or a compaction has happened. Stuck turns rotate regardless.
  */
-export const SEAT_ROTATION_CONTEXT_THRESHOLD = 0.75;
+export const SEAT_ROTATION_CONTEXT_THRESHOLD = SEAT_ROTATION_CONTEXT_PERCENT / 100;
 /** Rotate even inside the minimum term length from here: compaction is near. */
 export const SEAT_ROTATION_COMPACTION_GUARD = 0.85;
 export const SEAT_STUCK_ROTATION_MS = 5 * 60_000;

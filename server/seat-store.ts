@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import Database from 'better-sqlite3';
+import { createLogger } from './logger.js';
 import {
+  SEAT_CHARTER_MAX_CHARS,
+  SEAT_LEDGER_ROW_CAPS,
+  SEAT_RETENTION,
+  resolveSeatCharter,
+  type SeatLedgerCheckpoint,
+  type SeatLedgerStorage,
   MERGE_QUEUE_PR_WATCH_FIELDS,
   SEAT_LEDGER_ENTRY_EXAMPLES,
   describeSeatLedgerEntry,
@@ -9,7 +17,9 @@ import {
   SEAT_ADDRESS_PREFIX,
   SEAT_ID_PATTERN,
   STORED_SEAT_LEDGERS,
+  SeatRepositories,
   SeatRotationPolicy,
+  type SeatRepository,
   mergeQueueKey,
   seatHandoverId,
   seatLabelPolicy,
@@ -35,6 +45,7 @@ import {
   type SeatLedgerView,
   type SeatLedgerWrite,
   type SeatRecord,
+  type SeatSnapshotPending,
   type SeatSnapshotReceipt,
   type SeatTerm,
   type StoredSeatLedgerName,
@@ -50,6 +61,7 @@ export type SeatErrorCode =
   | 'seat_revision_conflict'
   | 'seat_order_conflict'
   | 'seat_class_locked'
+  | 'seat_merge_order_conflict'
   | 'seat_ambiguous'
   | 'seat_membership_missing'
   | 'seat_term_conflict'
@@ -66,12 +78,16 @@ export type SeatErrorCode =
   | 'seat_label_conflict'
   | 'seat_term_held_elsewhere'
   | 'seat_already_member'
-  | 'seat_snapshot_target_missing'
   | 'binding_not_found'
   | 'binding_not_pending'
   | 'binding_request_conflict'
   | 'seat_worker_elsewhere'
-  | 'handover_ledgers_changed';
+  | 'handover_ledgers_changed'
+  | 'ledger_row_cap'
+  | 'ledger_revision_compacted'
+  | 'seat_compaction_conflict'
+  | 'decision_not_found'
+  | 'seat_charter_full';
 
 export class SeatError extends Error {
   constructor(
@@ -91,7 +107,8 @@ export type SeatRole = 'term' | 'former_term' | 'worker';
 export type LedgerRevisions = Record<StoredSeatLedgerName, number>;
 
 export interface AppendReceipt {
-  status: 'appended' | 'replayed';
+  /** unchanged: every entry matched the current rows, so no revision was written. */
+  status: 'appended' | 'replayed' | 'unchanged';
   seat: string;
   ledger: StoredSeatLedgerName;
   revision: number;
@@ -110,7 +127,21 @@ interface TermRow {
   reason: string;
   ledger_revisions: string | null;
   snapshot: string | null;
+  pending_snapshot?: string | null;
 }
+/** A handover snapshot rendered at handover and kept here until Telos saves it. */
+export interface PendingSeatSnapshot {
+  seatId: string;
+  term: number;
+  markdown: string;
+  requestId: string;
+  sessionId: string;
+  since: number;
+  attempts: number;
+  lastAttemptAt: number;
+  code: string;
+}
+type StoredPendingSnapshot = Omit<PendingSeatSnapshot, 'seatId' | 'term'>;
 interface WriteRow {
   seat_id: string;
   ledger: StoredSeatLedgerName;
@@ -165,7 +196,19 @@ export const PR_WATCH_FIELDS = [
   'ownerChatId',
   'openedAt',
   'gateLabel',
+  'mergedSha',
+  'mergedAt',
 ] as const;
+/**
+ * Author of rows closed by a retention rule (seat-retention.ts): a merged PR
+ * that shipped, a resolved incident past its window, a superseded decision or
+ * a worker whose chat is gone. Host composition only; it closes, never writes.
+ */
+export const LIFECYCLE_AUTHOR = 'lifecycle';
+/** Compaction outcomes kept per seat for Seat info and health. */
+const COMPACTION_LOG_LIMIT = 50;
+/** One archive revision stays well under Telos's 5 MB artifact limit. */
+export const COMPACTION_BATCH_BYTES = 4_000_000;
 /** The single pre-permanent seat slice 1 shipped; folded into `mitzo` when empty. */
 const LEGACY_SEAT_ID = 'chief-of-staff';
 
@@ -180,6 +223,7 @@ interface SeatRow {
   sort: number;
   charter: string | null;
   worker_charter: string | null;
+  repositories: string | null;
   archived_at: number | null;
   readable_labels: string | null;
   rotation: string | null;
@@ -224,7 +268,14 @@ function term(row: TermRow): SeatTerm {
     reason: row.reason,
     ledgerRevisions: row.ledger_revisions ? JSON.parse(row.ledger_revisions) : null,
     snapshot: row.snapshot ? JSON.parse(row.snapshot) : null,
+    snapshotPending: pendingStatus(row.pending_snapshot),
   };
+}
+function pendingStatus(raw: string | null | undefined): SeatSnapshotPending | null {
+  if (!raw) return null;
+  // The markdown stays on the host; reads carry only its status.
+  const { since, attempts, lastAttemptAt, code } = JSON.parse(raw) as StoredPendingSnapshot;
+  return { since, attempts, lastAttemptAt, code };
 }
 function write(row: WriteRow): SeatLedgerWrite {
   return {
@@ -324,6 +375,19 @@ export class SeatStore {
       );
       CREATE INDEX IF NOT EXISTS seat_chat_history_chat ON seat_chat_history(chat_id);
       CREATE TABLE IF NOT EXISTS seat_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS seat_ledger_checkpoints (
+        seat_id TEXT NOT NULL REFERENCES seats(id), ledger TEXT NOT NULL,
+        through_revision INTEGER NOT NULL, through_term INTEGER NOT NULL,
+        last_updated_by TEXT NOT NULL, last_updated_at INTEGER NOT NULL,
+        compacted_at INTEGER NOT NULL, writes INTEGER NOT NULL, bytes INTEGER NOT NULL,
+        archive TEXT NOT NULL,
+        PRIMARY KEY (seat_id, ledger)
+      );
+      CREATE TABLE IF NOT EXISTS seat_compactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, seat_id TEXT NOT NULL REFERENCES seats(id),
+        at INTEGER NOT NULL, status TEXT NOT NULL, code TEXT, writes INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS seat_compactions_seat ON seat_compactions(seat_id, id);
     `);
     // Backfill durable join history from terms and every workers write so far.
     this.db.exec(
@@ -354,6 +418,126 @@ export class SeatStore {
     add('seats', 'rotation', 'TEXT');
     add('seats', 'symposium_profile_id', 'TEXT');
     add('seats', 'revision', 'INTEGER NOT NULL DEFAULT 0');
+    // A handover snapshot Telos could not take yet (seat-snapshot.ts retries it).
+    add('seat_terms', 'pending_snapshot', 'TEXT');
+    // Owned repositories (JSON SeatRepository[]); null reads as none.
+    const hadRepositories = (
+      this.db.prepare('PRAGMA table_info(seats)').all() as { name: string }[]
+    ).some((entry) => entry.name === 'repositories');
+    add('seats', 'repositories', 'TEXT');
+    // Once, when the column arrives: a store seeded before it gives the Mitzo
+    // default seat its seed repositories (it sequences dimakis/mitzo today),
+    // unless the operator renamed or archived it.
+    if (!hadRepositories)
+      for (const seed of DEFAULT_SEAT_SEEDS)
+        if (seed.repositories.length)
+          this.db
+            .prepare(
+              'UPDATE seats SET repositories=? WHERE id=? AND title=? AND archived_at IS NULL AND repositories IS NULL',
+            )
+            .run(JSON.stringify(seed.repositories), seed.id, seed.title);
+    // Rotation default 65% (7 Dec 2026, was 75%). Every edit used to store the
+    // policy it was shown, so seats that never chose a threshold hold the old
+    // default verbatim. Return those to "follow the default" once. A stored
+    // value is indistinguishable from an operator who picked 75 by hand; the
+    // decision is to follow Dimitri's new default, and an operator can set
+    // 75 again in Manage seats.
+    if (!this.db.prepare("SELECT 1 FROM seat_meta WHERE key='rotation_default_65'").get())
+      this.db
+        .transaction(() => {
+          this.db
+            .prepare('UPDATE seats SET rotation=NULL WHERE rotation=?')
+            .run(JSON.stringify({ mode: 'auto', contextPercent: 75 }));
+          this.db
+            .prepare("INSERT INTO seat_meta (key, value) VALUES ('rotation_default_65', ?)")
+            .run(String(this.now()));
+        })
+        .immediate();
+  }
+
+  /**
+   * The rotation column for a policy: null means "follow the default", so a
+   * later change of the default reaches the seat. Choosing the default itself
+   * keeps following it.
+   */
+  private rotationColumn(policy: SeatRotationPolicy | null): string | null {
+    if (!policy || isDeepStrictEqual(policy, DEFAULT_SEAT_ROTATION_POLICY)) return null;
+    return JSON.stringify(policy);
+  }
+
+  /**
+   * Which active seat sequences landing turns in each repository (lower-cased
+   * key). A seat's context uses it to name the merge-order owner of shared
+   * repositories.
+   */
+  mergeOrderOwners(): Map<string, { seat: string; title: string; termChatId: string | null }> {
+    const owners = new Map<string, { seat: string; title: string; termChatId: string | null }>();
+    for (const seat of this.seats())
+      if (seat.archivedAt === null)
+        for (const entry of seat.repositories)
+          if (entry.mergeOrder)
+            owners.set(entry.repo.toLowerCase(), {
+              seat: seat.id,
+              title: seat.title,
+              termChatId: seat.currentTerm?.chatId ?? null,
+            });
+    return owners;
+  }
+
+  /** At most one active seat sequences landing turns per repository. */
+  private assertMergeOrder(id: string, repositories: readonly SeatRepository[]) {
+    if (!repositories.some((entry) => entry.mergeOrder)) return;
+    const owners = this.mergeOrderOwners();
+    for (const entry of repositories) {
+      if (!entry.mergeOrder) continue;
+      const held = owners.get(entry.repo.toLowerCase());
+      if (held && held.seat !== id)
+        throw new SeatError(
+          'seat_merge_order_conflict',
+          `The ${held.title} seat already sequences landing turns in ${entry.repo}; turn it off there first`,
+          { seat: id, repo: entry.repo, heldBy: held.seat },
+        );
+    }
+  }
+
+  /** Seats whose stored repositories were reported unreadable (once per seat). */
+  private readonly unreadableRepositories = new Set<string>();
+
+  /** A stored list that no longer parses reads as none, reported once per seat. */
+  private readRepositories(seatId: string, stored: string | null): SeatRepository[] {
+    if (!stored) return [];
+    let parsed: ReturnType<typeof SeatRepositories.safeParse> | undefined;
+    let causeType: string | undefined;
+    try {
+      parsed = SeatRepositories.safeParse(JSON.parse(stored));
+    } catch (cause) {
+      causeType = cause instanceof Error ? cause.name : typeof cause;
+    }
+    if (parsed?.success) return parsed.data;
+    if (!this.unreadableRepositories.has(seatId)) {
+      this.unreadableRepositories.add(seatId);
+      repositoryLog.warn('Stored seat repositories are unreadable; reading them as none', {
+        stage: 'seat_repositories_read',
+        code: 'seat_repositories_invalid',
+        seat: seatId,
+        ...(causeType ? { causeType } : {}),
+      });
+    }
+    return [];
+  }
+
+  private repositoriesFor(input: readonly SeatRepository[]): SeatRepository[] {
+    const parsed = SeatRepositories.safeParse(input);
+    if (!parsed.success)
+      throw new SeatError(
+        'seat_invalid',
+        'Repositories must be owner/name, each listed once, with at most 20 paths',
+      );
+    return parsed.data.map((entry) => ({
+      repo: entry.repo,
+      ...(entry.paths?.length ? { paths: entry.paths } : {}),
+      ...(entry.mergeOrder ? { mergeOrder: true } : {}),
+    }));
   }
 
   /**
@@ -387,8 +571,8 @@ export class SeatStore {
           .run(defaults.length, ...defaults);
         // Slice 3 stores already hold the defaults: INSERT OR IGNORE keeps them as they are.
         const insert = this.db.prepare(
-          `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class, permanent, sort)
-           VALUES (?,?,?,?,?,?,1,?)`,
+          `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class, permanent, sort, repositories)
+           VALUES (?,?,?,?,?,?,1,?,?)`,
         );
         DEFAULT_SEAT_SEEDS.forEach((definition, index) =>
           insert.run(
@@ -399,6 +583,7 @@ export class SeatStore {
             definition.scope,
             definition.seatClass,
             index,
+            JSON.stringify(definition.repositories),
           ),
         );
         if (legacyEmpty) this.db.prepare('DELETE FROM seats WHERE id=?').run(LEGACY_SEAT_ID);
@@ -417,6 +602,76 @@ export class SeatStore {
       .prepare('UPDATE seats SET telos_item_id=?, revision=revision+1 WHERE id=?')
       .run(telosItemId, id);
     return this.seat(id);
+  }
+
+  /**
+   * Record the seat's own provisioned Telos item only if it still has none,
+   * so a concurrent provisioning or the operator's own choice is never
+   * overwritten. Returns the seat's item after the call. Not an operator
+   * edit, so the seat revision is unchanged.
+   */
+  claimSnapshotItem(id: string, telosItemId: string): string {
+    this.seat(id);
+    this.db
+      .prepare("UPDATE seats SET telos_item_id=? WHERE id=? AND telos_item_id=''")
+      .run(telosItemId, id);
+    return this.seat(id).telosItemId!;
+  }
+
+  /** Handover snapshots kept on this host because Telos couldn't take them yet. */
+  pendingSnapshots(seatId?: string): PendingSeatSnapshot[] {
+    const rows = (
+      seatId
+        ? this.db
+            .prepare(
+              'SELECT seat_id, term, pending_snapshot FROM seat_terms WHERE seat_id=? AND pending_snapshot IS NOT NULL ORDER BY term',
+            )
+            .all(seatId)
+        : this.db
+            .prepare(
+              'SELECT seat_id, term, pending_snapshot FROM seat_terms WHERE pending_snapshot IS NOT NULL ORDER BY seat_id, term',
+            )
+            .all()
+    ) as Array<{ seat_id: string; term: number; pending_snapshot: string }>;
+    return rows.map((row) => ({
+      seatId: row.seat_id,
+      term: row.term,
+      ...(JSON.parse(row.pending_snapshot) as StoredPendingSnapshot),
+    }));
+  }
+
+  /** A retry failed: count it, keep the snapshot. */
+  recordPendingSnapshotFailure(seatId: string, term: number, code: string) {
+    const row = this.db
+      .prepare('SELECT pending_snapshot FROM seat_terms WHERE seat_id=? AND term=?')
+      .get(seatId, term) as { pending_snapshot: string | null } | undefined;
+    if (!row?.pending_snapshot) return;
+    const stored = JSON.parse(row.pending_snapshot) as StoredPendingSnapshot;
+    this.db
+      .prepare(
+        'UPDATE seat_terms SET pending_snapshot=? WHERE seat_id=? AND term=? AND pending_snapshot IS NOT NULL',
+      )
+      .run(
+        JSON.stringify({
+          ...stored,
+          attempts: stored.attempts + 1,
+          lastAttemptAt: this.now(),
+          code,
+        }),
+        seatId,
+        term,
+      );
+  }
+
+  /** Telos saved a pending snapshot: record its receipt; compaction may then use it. */
+  settlePendingSnapshot(seatId: string, term: number, receipt: SeatSnapshotReceipt): boolean {
+    return (
+      this.db
+        .prepare(
+          'UPDATE seat_terms SET snapshot=?, pending_snapshot=NULL WHERE seat_id=? AND term=? AND pending_snapshot IS NOT NULL AND ended_at IS NOT NULL',
+        )
+        .run(JSON.stringify(receipt), seatId, term).changes === 1
+    );
   }
 
   predecessors(id: string): SeatPredecessor[] {
@@ -725,8 +980,10 @@ export class SeatStore {
     symposiumProfileId?: string | null;
     charter?: string | null;
     workerCharter?: string | null;
+    repositories?: SeatRepository[];
   }): SeatRecord {
     const seatClass = input.seatClass ?? 'work';
+    const repositories = this.repositoriesFor(input.repositories ?? []);
     const labels = this.labelPolicy(seatClass, input.readableLabels);
     const rotation = input.rotation ? this.rotationPolicy(input.rotation) : null;
     const title = input.title.trim();
@@ -745,11 +1002,13 @@ export class SeatStore {
           for (let n = 2; this.db.prepare('SELECT 1 FROM seats WHERE id=?').get(id); n += 1)
             id = `${base}-${n}`;
         }
+        this.assertMergeOrder(id, repositories);
         const created = this.db
           .prepare(
             `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class,
-               sort, readable_labels, rotation, symposium_profile_id, charter, worker_charter)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+               sort, readable_labels, rotation, symposium_profile_id, charter, worker_charter,
+               repositories)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           )
           .run(
             id,
@@ -760,10 +1019,11 @@ export class SeatStore {
             seatClass,
             this.nextSort(),
             JSON.stringify(labels),
-            rotation ? JSON.stringify(rotation) : null,
+            this.rotationColumn(rotation),
             input.symposiumProfileId ?? null,
             input.charter?.trim() || null,
             input.workerCharter?.trim() || null,
+            JSON.stringify(repositories),
           ).changes;
         if (!created) throw new SeatError('seat_exists', 'Seat already exists', { seat: id });
         return this.seat(id);
@@ -846,18 +1106,32 @@ export class SeatStore {
         const title = input.title?.trim() ?? seat.title;
         if (!title || title.length > 200)
           throw new SeatError('seat_invalid', 'A seat needs a title of up to 200 characters');
+        const repositories =
+          input.repositories === undefined
+            ? seat.repositories
+            : this.repositoriesFor(input.repositories);
+        if (seat.archivedAt === null) this.assertMergeOrder(id, repositories);
         this.db
           .prepare(
             `UPDATE seats SET title=?, scope=?, seat_class=?, readable_labels=?, rotation=?,
                symposium_profile_id=?, telos_item_id=?, charter=?, worker_charter=?,
-               revision=revision+1 WHERE id=?`,
+               repositories=?, revision=revision+1 WHERE id=?`,
           )
           .run(
             title,
             input.scope?.trim() ?? seat.scope,
             seatClass,
             JSON.stringify(labels),
-            JSON.stringify(input.rotation ? this.rotationPolicy(input.rotation) : seat.rotation),
+            // Only a supplied policy is written; otherwise the stored column
+            // (null = follow the default) is kept, so editing a title or the
+            // Telos item never pins today's default.
+            input.rotation
+              ? this.rotationColumn(this.rotationPolicy(input.rotation))
+              : (
+                  this.db.prepare('SELECT rotation FROM seats WHERE id=?').get(id) as {
+                    rotation: string | null;
+                  }
+                ).rotation,
             input.symposiumProfileId === undefined
               ? seat.symposiumProfileId
               : input.symposiumProfileId,
@@ -867,6 +1141,7 @@ export class SeatStore {
             input.workerCharter === undefined
               ? seat.workerCharter
               : (input.workerCharter?.trim() ?? null),
+            JSON.stringify(repositories),
             id,
           );
         return this.seat(id);
@@ -931,6 +1206,8 @@ export class SeatStore {
               { seat: id, chatId: row.key, workerSeat: other.seat },
             );
         }
+        // An archived seat releases its merge order; another seat may hold it now.
+        this.assertMergeOrder(id, seat.repositories);
         this.db
           .prepare('UPDATE seats SET archived_at=NULL, sort=?, revision=revision+1 WHERE id=?')
           .run(this.nextSort(), id);
@@ -962,6 +1239,9 @@ export class SeatStore {
           // a seat that never held a term is deleted with them.
           this.db.prepare('DELETE FROM seat_rotation_authority WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seat_checkins WHERE seat_id=?').run(id);
+          // Compaction outcomes are status, not history (a seat with compacted
+          // writes has terms, so it never reaches here).
+          this.db.prepare('DELETE FROM seat_compactions WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seats WHERE id=?').run(id);
         } catch (error) {
           // A table added later (for example rotation state) still references it.
@@ -1040,6 +1320,7 @@ export class SeatStore {
       telosItemId: row.telos_item_id || null,
       charter: row.charter ?? null,
       workerCharter: row.worker_charter ?? null,
+      repositories: this.readRepositories(row.id, row.repositories),
       createdAt: row.created_at,
       currentTerm: current ? term(current) : null,
     };
@@ -1052,12 +1333,19 @@ export class SeatStore {
     ).map(term);
   }
 
+  /**
+   * The current revision of each ledger: its newest write, or its checkpoint
+   * when every write up to it was compacted. Revisions never move backwards.
+   */
   ledgerRevisions(id: string): LedgerRevisions {
     const rows = this.db
       .prepare(
-        'SELECT ledger, MAX(revision) AS revision FROM seat_ledger_writes WHERE seat_id=? GROUP BY ledger',
+        `SELECT ledger, MAX(revision) AS revision FROM (
+           SELECT ledger, revision FROM seat_ledger_writes WHERE seat_id=?
+           UNION ALL SELECT ledger, through_revision FROM seat_ledger_checkpoints WHERE seat_id=?
+         ) GROUP BY ledger`,
       )
-      .all(id) as { ledger: StoredSeatLedgerName; revision: number }[];
+      .all(id, id) as { ledger: StoredSeatLedgerName; revision: number }[];
     const result = Object.fromEntries(
       STORED_SEAT_LEDGERS.map((name) => [name, 0]),
     ) as LedgerRevisions;
@@ -1108,6 +1396,8 @@ export class SeatStore {
     requestId: string;
     expectedRevisions?: LedgerRevisions;
     snapshot?: SeatSnapshotReceipt;
+    /** Telos couldn't take the snapshot: keep it on the ending term for retry. */
+    pendingSnapshot?: { markdown: string; requestId: string; sessionId: string; code: string };
   }): SeatTerm {
     return this.db
       .transaction(() => {
@@ -1132,15 +1422,28 @@ export class SeatStore {
             { seat: seat.id, ledgerRevisions: revisions },
           );
         const at = this.now();
+        const pending: StoredPendingSnapshot | null =
+          input.pendingSnapshot && !input.snapshot
+            ? {
+                markdown: input.pendingSnapshot.markdown,
+                requestId: input.pendingSnapshot.requestId,
+                sessionId: input.pendingSnapshot.sessionId,
+                since: at,
+                attempts: 1,
+                lastAttemptAt: at,
+                code: input.pendingSnapshot.code,
+              }
+            : null;
         if (seat.currentTerm)
           this.db
             .prepare(
-              'UPDATE seat_terms SET ended_at=?, ledger_revisions=?, snapshot=? WHERE seat_id=? AND term=?',
+              'UPDATE seat_terms SET ended_at=?, ledger_revisions=?, snapshot=?, pending_snapshot=? WHERE seat_id=? AND term=?',
             )
             .run(
               at,
               JSON.stringify(revisions),
               input.snapshot ? JSON.stringify(input.snapshot) : null,
+              pending ? JSON.stringify(pending) : null,
               seat.id,
               current,
             );
@@ -1284,13 +1587,30 @@ export class SeatStore {
     return row.revision - 1;
   }
 
+  /** The newest write of a ledger, or its checkpoint when all writes were compacted. */
+  private head(
+    id: string,
+    ledger: StoredSeatLedgerName,
+  ): { revision: number; updated_by: string; updated_at: number } | undefined {
+    return (
+      (this.db
+        .prepare(
+          'SELECT revision, updated_by, updated_at FROM seat_ledger_writes WHERE seat_id=? AND ledger=? ORDER BY revision DESC LIMIT 1',
+        )
+        .get(id, ledger) as
+        { revision: number; updated_by: string; updated_at: number } | undefined) ??
+      (this.db
+        .prepare(
+          'SELECT through_revision AS revision, last_updated_by AS updated_by, last_updated_at AS updated_at FROM seat_ledger_checkpoints WHERE seat_id=? AND ledger=?',
+        )
+        .get(id, ledger) as
+        { revision: number; updated_by: string; updated_at: number } | undefined)
+    );
+  }
+
   ledger<L extends StoredSeatLedgerName>(id: string, ledger: L): SeatLedgerView<L> {
     this.seat(id);
-    const head = this.db
-      .prepare(
-        'SELECT revision, updated_by, updated_at FROM seat_ledger_writes WHERE seat_id=? AND ledger=? ORDER BY revision DESC LIMIT 1',
-      )
-      .get(id, ledger) as { revision: number; updated_by: string; updated_at: number } | undefined;
+    const head = this.head(id, ledger);
     const entries = (
       this.db
         .prepare('SELECT * FROM seat_ledger_rows WHERE seat_id=? AND ledger=? ORDER BY key')
@@ -1336,7 +1656,48 @@ export class SeatStore {
       ) as WriteRow[];
     const more = rows.length > Math.min(HISTORY_LIMIT, Math.max(1, limit));
     const page = rows.slice(0, rows.length - (more ? 1 : 0)).map(write);
-    return { writes: page, nextAfterRevision: more ? page[page.length - 1].revision : null };
+    // Writes up to the checkpoint were compacted into a Telos archive. A read
+    // that starts before it says so and where they are, never returns silence.
+    const checkpoint = this.checkpoint(id, ledger);
+    return {
+      writes: page,
+      nextAfterRevision: more ? page[page.length - 1].revision : null,
+      ...(checkpoint && afterRevision < checkpoint.throughRevision
+        ? {
+            compacted: {
+              status: 'compacted' as const,
+              message: `Writes through revision ${checkpoint.throughRevision} were compacted at a checkpoint after term ${checkpoint.throughTerm}; read them in the Telos archive`,
+              ...checkpoint,
+            },
+          }
+        : {}),
+    };
+  }
+
+  /** The checkpoint that replaced this ledger's compacted writes, if any. */
+  checkpoint(id: string, ledger: StoredSeatLedgerName): SeatLedgerCheckpoint | null {
+    const row = this.db
+      .prepare('SELECT * FROM seat_ledger_checkpoints WHERE seat_id=? AND ledger=?')
+      .get(id, ledger) as
+      | {
+          through_revision: number;
+          through_term: number;
+          compacted_at: number;
+          writes: number;
+          bytes: number;
+          archive: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      ledger,
+      throughRevision: row.through_revision,
+      throughTerm: row.through_term,
+      compactedAt: row.compacted_at,
+      writes: row.writes,
+      bytes: row.bytes,
+      archive: JSON.parse(row.archive),
+    };
   }
 
   /** Read authority: current and former terms, and registered workers. */
@@ -1371,8 +1732,8 @@ export class SeatStore {
     entries: SeatLedgerEntryInput[];
     /** Set only by operator-authenticated routes, never from tool input. */
     operator?: boolean;
-    /** Set only by host composition (the PR Watch feed), never from tool input. */
-    system?: typeof PR_WATCH_AUTHOR;
+    /** Set only by host composition (PR Watch feed, retention), never from tool input. */
+    system?: typeof PR_WATCH_AUTHOR | typeof LIFECYCLE_AUTHOR;
   }): AppendReceipt {
     if (input.ledger === 'needs_you')
       throw new SeatError(
@@ -1436,13 +1797,30 @@ export class SeatStore {
         ...(entry.label ? { label: entry.label } : {}),
       };
     });
-    if (input.operator && (input.chatId !== OPERATOR_AUTHOR || ledger !== 'workers'))
+    // The operator registers and removes workers, and closes a decision it
+    // promoted to the charter (promoteDecision).
+    const operatorScope =
+      ledger === 'workers' ||
+      (ledger === 'decisions' &&
+        entries.length > 0 &&
+        entries.every((entry) => entry.op === 'close'));
+    if (input.operator && (input.chatId !== OPERATOR_AUTHOR || !operatorScope))
       throw new SeatError('ledger_writer_unauthorized', 'The operator manages workers only', {
         seat: input.seatId,
         ledger,
       });
     if (
-      input.system &&
+      input.system === LIFECYCLE_AUTHOR &&
+      (input.operator ||
+        input.chatId !== LIFECYCLE_AUTHOR ||
+        entries.some((entry) => entry.op !== 'close'))
+    )
+      throw new SeatError('ledger_writer_unauthorized', 'Retention only closes rows', {
+        seat: input.seatId,
+        ledger,
+      });
+    if (
+      input.system === PR_WATCH_AUTHOR &&
       (input.operator ||
         input.chatId !== PR_WATCH_AUTHOR ||
         ledger !== 'merge_queue' ||
@@ -1541,6 +1919,29 @@ export class SeatStore {
               this.assertSingleWorkerSeat(seat.id, entry.key);
           }
         const current = this.ledgerRevisions(seat.id)[ledger];
+        const checkpoint = this.checkpoint(seat.id, ledger);
+        // A read from before the checkpoint (or a retry whose receipt was
+        // compacted): the caller gets the checkpoint, not a bare conflict.
+        if (
+          current !== input.expectedRevision &&
+          checkpoint &&
+          input.expectedRevision < checkpoint.throughRevision
+        )
+          throw new SeatError(
+            'ledger_revision_compacted',
+            'expectedRevision is older than the ledger checkpoint; reread the ledger and reapply',
+            {
+              seat: seat.id,
+              ledger,
+              expectedRevision: input.expectedRevision,
+              currentRevision: current,
+              checkpoint: {
+                throughRevision: checkpoint.throughRevision,
+                throughTerm: checkpoint.throughTerm,
+                archive: checkpoint.archive,
+              },
+            },
+          );
         if (current !== input.expectedRevision)
           throw new SeatError(
             'ledger_revision_conflict',
@@ -1575,6 +1976,75 @@ export class SeatStore {
               for (const field of MERGE_QUEUE_PR_WATCH_FIELDS)
                 if (kept[field] !== undefined) data[field] = kept[field];
           }
+        // Only entries that change the current rows are written. A write that
+        // changes nothing appends no revision (no write amplification).
+        const rowOf = this.db.prepare(
+          'SELECT data, label FROM seat_ledger_rows WHERE seat_id=? AND ledger=? AND key=?',
+        );
+        const existing = (key: string) =>
+          rowOf.get(seat.id, ledger, key) as { data: string; label: SeatLabel } | undefined;
+        const changed: typeof entries = entries.filter((entry) => {
+          const row = existing(entry.key);
+          if (entry.op === 'close') return !!row;
+          if (!row) return true;
+          const label = ('label' in entry && entry.label) || seat.seatClass;
+          return !(
+            row.label === label &&
+            isDeepStrictEqual(JSON.parse(row.data), JSON.parse(JSON.stringify(entry.data)))
+          );
+        });
+        // A decision that names the one it replaces closes it in the same revision.
+        if (ledger === 'decisions')
+          for (const entry of entries) {
+            const replaced =
+              entry.op === 'upsert'
+                ? (entry.data as SeatLedgerEntryData['decisions']).supersedes
+                : undefined;
+            if (
+              replaced &&
+              replaced !== entry.key &&
+              !entries.some((other) => other.key === replaced) &&
+              !changed.some((other) => other.key === replaced) &&
+              existing(replaced)
+            )
+              changed.push({ key: replaced, op: 'close', data: undefined });
+          }
+        if (!changed.length) {
+          const head = this.head(seat.id, ledger);
+          return {
+            status: 'unchanged',
+            seat: seat.id,
+            ledger,
+            revision: current,
+            term: seat.currentTerm?.term ?? 0,
+            updatedBy: head?.updated_by ?? input.chatId,
+            updatedAt: head?.updated_at ?? this.now(),
+            entries: 0,
+          };
+        }
+        // Open rows are capped so the per-turn context stays bounded. A write
+        // that would grow a ledger past its cap is refused (PR Watch evidence
+        // is exempt and shows as over cap); writes that update or close pass.
+        if (!input.system) {
+          const open = (
+            this.db
+              .prepare('SELECT COUNT(*) AS n FROM seat_ledger_rows WHERE seat_id=? AND ledger=?')
+              .get(seat.id, ledger) as { n: number }
+          ).n;
+          const after =
+            open +
+            changed.filter((entry) => entry.op === 'upsert' && !existing(entry.key)).length -
+            changed.filter((entry) => entry.op === 'close').length;
+          const cap = SEAT_LEDGER_ROW_CAPS[ledger];
+          if (after > cap && after > open)
+            throw new SeatError(
+              'ledger_row_cap',
+              ledger === 'decisions'
+                ? `Decisions holds at most ${cap} open rows. Close decisions that no longer apply, or ask the operator to promote lasting ones to the charter (Seat info), then reapply`
+                : `${ledger} holds at most ${cap} open rows. Close finished rows (merged or dropped PRs, finished workers, resolved incidents), then reapply`,
+              { seat: seat.id, ledger, cap, openRows: open, afterWrite: after },
+            );
+        }
         const revision = current + 1;
         const at = this.now();
         const termNumber = seat.currentTerm?.term ?? 0;
@@ -1591,7 +2061,7 @@ export class SeatStore {
             input.chatId,
             at,
             source,
-            JSON.stringify(entries),
+            JSON.stringify(changed),
             input.requestId,
             fingerprint,
           );
@@ -1601,7 +2071,7 @@ export class SeatStore {
         const remove = this.db.prepare(
           'DELETE FROM seat_ledger_rows WHERE seat_id=? AND ledger=? AND key=?',
         );
-        for (const entry of entries)
+        for (const entry of changed)
           if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
           else {
             if (ledger === 'workers') this.recordJoin(seat.id, entry.key, at);
@@ -1625,7 +2095,7 @@ export class SeatStore {
           term: termNumber,
           updatedBy: input.chatId,
           updatedAt: at,
-          entries: entries.length,
+          entries: changed.length,
         };
       })
       .immediate();
@@ -1980,18 +2450,375 @@ export class SeatStore {
    * A check-in compares these: the seat's own writes are not news to it.
    */
   externalRevisions(seatId: string, chatId: string): LedgerRevisions {
+    // Compacted writes are summarized by their checkpoint, which counts as
+    // already-seen news: compaction may cause at most one extra check-in.
     const rows = this.db
       .prepare(
-        'SELECT ledger, MAX(revision) AS revision FROM seat_ledger_writes WHERE seat_id=? AND updated_by<>? GROUP BY ledger',
+        `SELECT ledger, MAX(revision) AS revision FROM (
+           SELECT ledger, revision FROM seat_ledger_writes WHERE seat_id=? AND updated_by<>?
+           UNION ALL SELECT ledger, through_revision FROM seat_ledger_checkpoints WHERE seat_id=?
+         ) GROUP BY ledger`,
       )
-      .all(seatId, chatId) as { ledger: StoredSeatLedgerName; revision: number }[];
+      .all(seatId, chatId, seatId) as { ledger: StoredSeatLedgerName; revision: number }[];
     const result = Object.fromEntries(
       STORED_SEAT_LEDGERS.map((name) => [name, 0]),
     ) as LedgerRevisions;
     for (const row of rows) result[row.ledger] = row.revision;
     return result;
   }
+
+  /** Ledger storage for Seat info and health: open rows, retained writes, compaction. */
+  storage(seatId: string): SeatLedgerStorage {
+    this.seat(seatId);
+    const revisions = this.ledgerRevisions(seatId);
+    const ledgers = STORED_SEAT_LEDGERS.map((ledger) => {
+      const open = this.db
+        .prepare('SELECT COUNT(*) AS n FROM seat_ledger_rows WHERE seat_id=? AND ledger=?')
+        .get(seatId, ledger) as { n: number };
+      const retained = this.db
+        .prepare(
+          'SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(entries)), 0) AS bytes FROM seat_ledger_writes WHERE seat_id=? AND ledger=?',
+        )
+        .get(seatId, ledger) as { n: number; bytes: number };
+      return {
+        ledger,
+        revision: revisions[ledger],
+        openRows: open.n,
+        cap: SEAT_LEDGER_ROW_CAPS[ledger],
+        retainedWrites: retained.n,
+        retainedBytes: retained.bytes,
+        checkpoint: this.checkpoint(seatId, ledger),
+      };
+    });
+    const now = this.now();
+    const decisionsToReview = this.ledger(seatId, 'decisions')
+      .entries.filter((row) => {
+        const decided = Date.parse(row.data.at);
+        return (
+          now - (Number.isFinite(decided) ? decided : row.updatedAt) >=
+          SEAT_RETENTION.decisionReviewMs
+        );
+      })
+      .map((row) => row.key);
+    const last = this.db
+      .prepare(
+        'SELECT at, status, code, writes FROM seat_compactions WHERE seat_id=? ORDER BY id DESC LIMIT 1',
+      )
+      .get(seatId) as
+      | {
+          at: number;
+          status: NonNullable<SeatLedgerStorage['lastCompaction']>['status'];
+          code: string | null;
+          writes: number;
+        }
+      | undefined;
+    return {
+      seat: seatId,
+      ledgers,
+      decisionsToReview,
+      lastCompaction: last
+        ? {
+            at: last.at,
+            status: last.status,
+            ...(last.code ? { code: last.code } : {}),
+            ...(last.writes ? { writes: last.writes } : {}),
+          }
+        : null,
+    };
+  }
+
+  /**
+   * What compaction may remove now. Writes are kept for the current and the
+   * previous term, and for at least SEAT_RETENTION.writeRetentionMs. Older
+   * writes are due only up to the newest ended term whose handover snapshot is
+   * in Telos, and only through the revision that snapshot recorded, so their
+   * resulting state is already retained. The caller archives the returned
+   * JSONL to the seat's own Telos item and applies the plan only after a
+   * confirmed receipt (applyCompaction).
+   */
+  compactionPlan(seatId: string, maxBytes = COMPACTION_BATCH_BYTES): CompactionPlan {
+    const seat = this.seat(seatId);
+    const lastTerm =
+      seat.currentTerm?.term ??
+      (
+        this.db
+          .prepare('SELECT COALESCE(MAX(term), 0) AS last FROM seat_terms WHERE seat_id=?')
+          .get(seatId) as { last: number }
+      ).last;
+    // Current and previous term stay in full.
+    const oldest = lastTerm - 2;
+    if (oldest < 1) return { status: 'nothing_due' };
+    const handover = this.db
+      .prepare(
+        'SELECT term, ended_at, ledger_revisions, snapshot FROM seat_terms WHERE seat_id=? AND term<=? AND ended_at IS NOT NULL AND snapshot IS NOT NULL AND ledger_revisions IS NOT NULL ORDER BY term DESC LIMIT 1',
+      )
+      .get(seatId, oldest) as
+      { term: number; ended_at: number; ledger_revisions: string; snapshot: string } | undefined;
+    const cutoff = this.now() - SEAT_RETENTION.writeRetentionMs;
+    const old = (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM seat_ledger_writes w WHERE w.seat_id=? AND w.updated_at<=?
+             AND w.term<=?`,
+        )
+        .get(seatId, cutoff, oldest) as { n: number }
+    ).n;
+    if (!handover)
+      return old ? { status: 'blocked', code: 'no_snapshot' } : { status: 'nothing_due' };
+    const handedOver = JSON.parse(handover.ledger_revisions) as LedgerRevisions;
+    const ledgers: CompactionLedgerPlan[] = [];
+    const lines: string[] = [];
+    let bytes = 0;
+    let jsonlBytes = 0;
+    for (const ledger of STORED_SEAT_LEDGERS) {
+      // Through the revision the snapshot recorded, and only writes past retention.
+      const through = (
+        this.db
+          .prepare(
+            'SELECT MAX(revision) AS through FROM seat_ledger_writes WHERE seat_id=? AND ledger=? AND revision<=? AND updated_at<=?',
+          )
+          .get(seatId, ledger, handedOver[ledger] ?? 0, cutoff) as { through: number | null }
+      ).through;
+      if (!through) continue;
+      const rows = this.db
+        .prepare(
+          'SELECT * FROM seat_ledger_writes WHERE seat_id=? AND ledger=? AND revision<=? ORDER BY revision',
+        )
+        .all(seatId, ledger, through) as Array<WriteRow & { request_id: string }>;
+      let ledgerBytes = 0;
+      const included: typeof rows = [];
+      for (const row of rows) {
+        const entries = JSON.parse(row.entries) as SeatLedgerWrite['entries'];
+        // Confidential data is refused at write; never move any to an archive.
+        if (entries.some((entry) => entry.label === 'confidential'))
+          return { status: 'blocked', code: 'confidential_entries' };
+        // One archive revision stays under Telos's artifact limit; the rest
+        // compacts on the next run, oldest first.
+        const line = JSON.stringify({
+          seat: seatId,
+          ledger,
+          revision: row.revision,
+          term: row.term,
+          updatedBy: row.updated_by,
+          updatedAt: row.updated_at,
+          source: row.source,
+          requestId: row.request_id,
+          entries,
+        });
+        // UTF-8 bytes, as the artifact store measures them.
+        const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
+        if (jsonlBytes + lineBytes > maxBytes) break;
+        jsonlBytes += lineBytes;
+        included.push(row);
+        ledgerBytes += row.entries.length;
+        lines.push(line);
+      }
+      if (!included.length) continue;
+      const last = included[included.length - 1];
+      ledgers.push({
+        ledger,
+        throughRevision: last.revision,
+        count: included.length,
+        bytes: ledgerBytes,
+        lastUpdatedBy: last.updated_by,
+        lastUpdatedAt: last.updated_at,
+      });
+      bytes += ledgerBytes;
+    }
+    if (!ledgers.length) return { status: 'nothing_due' };
+    // Each seat archives only to its own Telos item (labels never cross seats).
+    if (!seat.telosItemId) return { status: 'blocked', code: 'no_telos_item' };
+    return {
+      status: 'due',
+      seat: seatId,
+      itemId: seat.telosItemId,
+      throughTerm: handover.term,
+      ledgers,
+      bytes,
+      jsonl: `${lines.join('\n')}\n`,
+    };
+  }
+
+  /**
+   * Replace the planned writes with checkpoints, after the archive receipt.
+   * Refused (nothing deleted) if the writes changed since the plan.
+   */
+  applyCompaction(
+    plan: Extract<CompactionPlan, { status: 'due' }>,
+    archive: SeatLedgerCheckpoint['archive'],
+  ): { writes: number } {
+    return this.db
+      .transaction(() => {
+        const at = this.now();
+        let total = 0;
+        for (const item of plan.ledgers) {
+          const found = this.db
+            .prepare(
+              'SELECT COUNT(*) AS n, MAX(revision) AS through FROM seat_ledger_writes WHERE seat_id=? AND ledger=? AND revision<=?',
+            )
+            .get(plan.seat, item.ledger, item.throughRevision) as {
+            n: number;
+            through: number | null;
+          };
+          if (found.n !== item.count || found.through !== item.throughRevision)
+            throw new SeatError(
+              'seat_compaction_conflict',
+              'The writes changed after the compaction plan; plan again',
+              { seat: plan.seat, ledger: item.ledger },
+            );
+        }
+        for (const item of plan.ledgers) {
+          const prior = this.checkpoint(plan.seat, item.ledger);
+          this.db
+            .prepare(
+              `INSERT INTO seat_ledger_checkpoints (seat_id, ledger, through_revision, through_term,
+                 last_updated_by, last_updated_at, compacted_at, writes, bytes, archive)
+               VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(seat_id, ledger) DO UPDATE SET
+                 through_revision=excluded.through_revision, through_term=excluded.through_term,
+                 last_updated_by=excluded.last_updated_by, last_updated_at=excluded.last_updated_at,
+                 compacted_at=excluded.compacted_at, writes=excluded.writes, bytes=excluded.bytes,
+                 archive=excluded.archive`,
+            )
+            .run(
+              plan.seat,
+              item.ledger,
+              item.throughRevision,
+              plan.throughTerm,
+              item.lastUpdatedBy,
+              item.lastUpdatedAt,
+              at,
+              (prior?.writes ?? 0) + item.count,
+              (prior?.bytes ?? 0) + item.bytes,
+              JSON.stringify(archive),
+            );
+          this.db
+            .prepare('DELETE FROM seat_ledger_writes WHERE seat_id=? AND ledger=? AND revision<=?')
+            .run(plan.seat, item.ledger, item.throughRevision);
+          total += item.count;
+        }
+        this.recordCompaction(plan.seat, 'compacted', undefined, total);
+        return { writes: total };
+      })
+      .immediate();
+  }
+
+  /** One compaction outcome for Seat info and health; the newest 50 per seat are kept. */
+  recordCompaction(
+    seatId: string,
+    status: NonNullable<SeatLedgerStorage['lastCompaction']>['status'],
+    code?: string,
+    writes = 0,
+  ) {
+    this.db
+      .prepare(
+        'INSERT INTO seat_compactions (seat_id, at, status, code, writes) VALUES (?,?,?,?,?)',
+      )
+      .run(seatId, this.now(), status, code ?? null, writes);
+    this.db
+      .prepare(
+        'DELETE FROM seat_compactions WHERE seat_id=? AND id NOT IN (SELECT id FROM seat_compactions WHERE seat_id=? ORDER BY id DESC LIMIT ?)',
+      )
+      .run(seatId, seatId, COMPACTION_LOG_LIMIT);
+  }
+
+  /**
+   * Operator: promote a decision to the seat charter (the durable rule store)
+   * and close its row, in one transaction. A default charter is materialized
+   * first, so the term keeps its built-in instructions. `requestId` makes an
+   * exact retry return the same result.
+   */
+  promoteDecision(input: { seatId: string; key: string; requestId: string }): {
+    seat: SeatRecord;
+    receipt: AppendReceipt;
+  } {
+    return this.db
+      .transaction(() => {
+        const seat = this.seat(input.seatId);
+        this.assertActive(seat);
+        const prior = this.db
+          .prepare('SELECT 1 FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
+          .get(seat.id, input.requestId);
+        const close = (expectedRevision: number) =>
+          this.append({
+            seatId: seat.id,
+            ledger: 'decisions',
+            chatId: OPERATOR_AUTHOR,
+            operator: true,
+            expectedRevision,
+            requestId: input.requestId,
+            source: 'Promoted to the seat charter by the operator in Mitzo',
+            entries: [{ key: input.key, op: 'close' }],
+          });
+        if (prior)
+          return {
+            seat,
+            receipt: close(this.priorExpectedRevision(seat.id, input.requestId)),
+          };
+        const row = this.ledger(seat.id, 'decisions').entries.find(
+          (entry) => entry.key === input.key,
+        );
+        if (!row)
+          throw new SeatError('decision_not_found', 'That decision is not open in this seat', {
+            seat: seat.id,
+            key: input.key,
+          });
+        const charter = resolveSeatCharter(seat).text;
+        // A rejected approach becomes a durable lesson ("don't retry"), kept
+        // apart from the standing rules; each carries its stated why.
+        const heading =
+          row.data.outcome === 'rejected'
+            ? REJECTED_CHARTER_HEADING
+            : 'Standing decisions (promoted from the decisions ledger):';
+        const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
+        const line = `- ${flat(row.data.decision)}${row.data.why ? ` Why: ${flat(row.data.why)}.` : ''} (${row.data.by}, ${row.data.at})`;
+        const next = addUnderHeading(charter, heading, line);
+        if (next.length > SEAT_CHARTER_MAX_CHARS)
+          throw new SeatError(
+            'seat_charter_full',
+            `The charter would exceed ${SEAT_CHARTER_MAX_CHARS} characters; edit it in Seat info first`,
+            { seat: seat.id, length: next.length },
+          );
+        this.db
+          .prepare('UPDATE seats SET charter=?, revision=revision+1 WHERE id=?')
+          .run(next, seat.id);
+        const receipt = close(this.ledgerRevisions(seat.id).decisions);
+        return { seat: this.seat(seat.id), receipt };
+      })
+      .immediate();
+  }
 }
+
+/** Charter heading for promoted rejected approaches (failed attempts). */
+export const REJECTED_CHARTER_HEADING = "Rejected approaches (don't retry):";
+/** Add a line at the end of a heading's paragraph, creating the heading last if absent. */
+function addUnderHeading(charter: string, heading: string, line: string): string {
+  const at = charter.indexOf(heading);
+  if (at < 0) return `${charter}\n\n${heading}\n${line}`;
+  const end = charter.indexOf('\n\n', at);
+  return end < 0 ? `${charter}\n${line}` : `${charter.slice(0, end)}\n${line}${charter.slice(end)}`;
+}
+
+export interface CompactionLedgerPlan {
+  ledger: StoredSeatLedgerName;
+  throughRevision: number;
+  count: number;
+  bytes: number;
+  lastUpdatedBy: string;
+  lastUpdatedAt: number;
+}
+export type CompactionPlan =
+  | { status: 'nothing_due' }
+  | { status: 'blocked'; code: 'no_snapshot' | 'no_telos_item' | 'confidential_entries' }
+  | {
+      status: 'due';
+      seat: string;
+      itemId: string;
+      throughTerm: number;
+      ledgers: CompactionLedgerPlan[];
+      bytes: number;
+      /** One JSON write per line, the archive's exact bytes. */
+      jsonl: string;
+    };
 
 interface RotationRow {
   id: string;
@@ -2028,3 +2855,5 @@ function rotation(row: RotationRow): SeatRotation {
     receipt: row.receipt ? JSON.parse(row.receipt) : null,
   };
 }
+
+const repositoryLog = createLogger('seat-store');

@@ -13,7 +13,8 @@ let active: SessionPromptService | undefined;
 let ordinaryPort: OrdinarySessionPromptPort | undefined;
 export function initializeSessionPrompts(
   path: string,
-  ctx: Pick<V2HandlerContext, 'eventStore' | 'sessionRegistry' | 'connRegistry'>,
+  ctx: Pick<V2HandlerContext, 'eventStore' | 'sessionRegistry' | 'connRegistry'> &
+    Pick<Parameters<typeof createSessionPromptPort>[0], 'ordinaryCommands'>,
   passive?: PassiveObservationLifecycle,
 ) {
   if (active) throw Error('Session prompt runtime already initialized');

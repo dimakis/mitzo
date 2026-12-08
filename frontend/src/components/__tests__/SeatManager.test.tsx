@@ -188,6 +188,7 @@ describe('Seat editor', () => {
     await settle();
     expect(posted('POST', '/api/seats')).toEqual([
       {
+        repositories: [],
         title: 'Health CoS',
         scope: 'Training and diet',
         seatClass: 'personal',
@@ -222,12 +223,12 @@ describe('Seat editor', () => {
     await settle();
     expect(posted('PATCH', '/api/seats/mitzo')).toEqual([
       {
+        repositories: [],
         title: 'Mitzo PO',
         scope: seatSummaryFixture.seat.scope,
         readableLabels: ['work'],
         rotation: { mode: 'auto', contextPercent: 75 },
         symposiumProfileId: null,
-        telosItemId: '9023449ff7a06d01',
         expectedRevision: 4,
       },
     ]);
@@ -237,22 +238,109 @@ describe('Seat editor', () => {
     expect(dialogs.openSeatInfo).not.toHaveBeenCalled();
   });
 
-  it('clears the snapshot item when its field is emptied', async () => {
+  it('edits owned repositories and merge order, and keeps a merge-order refusal visible', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      seat: {
+        ...seatSummaryFixture.seat,
+        revision: 2,
+        repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true }],
+      },
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    const first = screen.getByRole('group', { name: 'Repository 1' });
+    expect(
+      (within(first).getByLabelText(/Repository \(owner\/name\)/) as HTMLInputElement).value,
+    ).toBe('dimakis/mitzo');
+    expect(
+      (
+        within(first).getByRole('checkbox', {
+          name: /Sequences landing turns here/,
+        }) as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Add a repository' }));
+    const second = screen.getByRole('group', { name: 'Repository 2' });
+    // A malformed repository is refused before anything is sent.
+    fireEvent.change(within(second).getByLabelText(/Repository \(owner\/name\)/), {
+      target: { value: 'not a repo' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(screen.getByRole('alert').textContent).toBe('Write each repository as owner/name.');
+    expect(posted('PATCH', '/api/seats/mitzo')).toEqual([]);
+    fireEvent.change(within(second).getByLabelText(/Repository \(owner\/name\)/), {
+      target: { value: ' dimakis/mgmt ' },
+    });
+    fireEvent.change(within(second).getByLabelText(/Paths/), {
+      target: { value: 'mgmt_lib/pr_merge_gate.py, , docs/ ' },
+    });
+    fireEvent.click(within(second).getByRole('checkbox', { name: /Sequences landing turns here/ }));
+    route(
+      'PATCH',
+      '/api/seats/mitzo',
+      {
+        status: 'refused',
+        code: 'seat_merge_order_conflict',
+        message:
+          'The Mitzo Core seat already sequences landing turns in dimakis/mgmt; turn it off there first',
+      },
+      409,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({
+      repositories: [
+        { repo: 'dimakis/mitzo', mergeOrder: true },
+        { repo: 'dimakis/mgmt', paths: ['mgmt_lib/pr_merge_gate.py', 'docs/'], mergeOrder: true },
+      ],
+      expectedRevision: 2,
+    });
+    expect(screen.getByRole('alert').textContent).toMatch(/Mitzo Core seat already sequences/);
+    // Remove has an accessible name and drops the row.
+    fireEvent.click(screen.getByRole('button', { name: 'Remove dimakis/mgmt' }));
+    expect(screen.queryByRole('group', { name: 'Repository 2' })).toBeNull();
+    // A row with paths or merge order but no repository is refused, not dropped.
+    fireEvent.click(screen.getByRole('button', { name: 'Add a repository' }));
+    const blank = screen.getByRole('group', { name: 'Repository 2' });
+    fireEvent.click(within(blank).getByRole('checkbox', { name: /Sequences landing turns here/ }));
+    const sent = posted('PATCH', '/api/seats/mitzo').length;
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(screen.getByRole('alert').textContent).toBe('Write each repository as owner/name.');
+    expect(posted('PATCH', '/api/seats/mitzo')).toHaveLength(sent);
+    // A wholly empty row is simply left out.
+    fireEvent.click(within(blank).getByRole('checkbox', { name: /Sequences landing turns here/ }));
+    route('PATCH', '/api/seats/mitzo', {
+      ...seatSummaryFixture.seat,
+      repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true }],
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo').at(-1)).toMatchObject({
+      repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true }],
+    });
+  });
+
+  it('has no Telos item id field and never sends or clears the seat’s item', async () => {
     route('GET', '/api/seats/mitzo', {
       ...seatSummaryFixture,
       terms: [],
       predecessors: [],
       readableLabels: ['work', 'personal'],
     });
-    route('PATCH', '/api/seats/mitzo', { ...seatSummaryFixture.seat, telosItemId: null });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
     render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
     await settle();
-    fireEvent.change(screen.getByLabelText(/Telos item for handover snapshots/), {
-      target: { value: '' },
-    });
+    expect(screen.queryByLabelText(/Telos item/)).toBeNull();
+    expect(screen.queryByPlaceholderText(/Telos item id/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await settle();
-    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({ telosItemId: null });
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).not.toHaveProperty('telosItemId');
     expect(dialogs.openSeatInfo).toHaveBeenCalledWith('mitzo');
   });
 });
