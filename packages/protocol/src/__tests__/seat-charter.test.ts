@@ -85,6 +85,28 @@ describe('seat charters', () => {
     expect(resolveWorkerCharter({ workerCharter: null }).text).toBe(DEFAULT_WORKER_CHARTER);
   });
 
+  it('tells every built-in charter how to write a structured handoff', () => {
+    // A charter rewritten for one seat must not drop these (the Mitzo charter
+    // once lost them when it stopped including the shared loop).
+    const charters = [
+      ...Object.entries(DEFAULT_SEAT_CHARTERS),
+      ['generic', resolveSeatCharter({ id: 'garden', title: 'Garden', scope: 'garden' }).text],
+    ];
+    for (const [seat, text] of charters)
+      for (const rule of [
+        'set why to the reason he stated, or "unknown"',
+        'never',
+        'outcome: rejected',
+        'nextStep {who, what}',
+        'reverify',
+      ])
+        expect(text.toLowerCase(), `${seat}: ${rule}`).toContain(rule.toLowerCase());
+    // The Mitzo examples show the fields, not just the rules.
+    expect(DEFAULT_SEAT_CHARTERS.mitzo).toContain('"nextStep":{"who":');
+    expect(DEFAULT_SEAT_CHARTERS.mitzo).toContain('"why":"');
+    expect(DEFAULT_SEAT_CHARTERS.mitzo).toContain('"outcome":"rejected"');
+  });
+
   it('falls back to the generic charter when a default seat no longer matches its seed', () => {
     const generic = (seat: {
       id: string;

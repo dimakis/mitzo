@@ -18,7 +18,7 @@ tool, binding) reads the seat list; nothing assumes a fixed set.
 
 A seat is: a title, a scope description, a class (`work` or `personal`), a label
 policy, a rotation policy (`auto` or `manual`, at 50–90% context, default
-`auto` at 75%), an optional Symposium profile, an optional Telos item for
+`auto` at 65%), an optional Symposium profile, an optional Telos item for
 handover snapshots, and its order. Ids are immutable: derived from the title
 when created (`Health CoS` → `health-cos`, then `health-cos-2`). Route words
 (`chat`, `order`, `bindings`) become `chat-seat` etc. and are refused as explicit
@@ -461,8 +461,8 @@ into the artifact.
   editor: title, scope, class (locked once the seat has history), labels it
   reads, rotation, Symposium profile and snapshot item.
 - **Seat row** (under the chat header, the term chat only): **Ledgers** with the
-  needs-you count, **Term N** with a context meter and a tick at 75%, and the
-  check-in. The check-in is the term chat's active seat check-in
+  needs-you count, **Term N** with a context meter and a tick at the rotation
+  threshold (65% by default), and the check-in. The check-in is the term chat's active seat check-in
   (`seatCheckIn`), else its soonest active timer (hand-made timers from before
   rotation count). A blocked or paused timer shows as **Check-in blocked** /
   **paused** (warning), never "No check-in"; Seat info gives the reason and
@@ -630,8 +630,53 @@ and flagged in the term's snapshot. The operator's **Promote to charter** button
 (`POST /api/seats/:id/decisions/promote {key, requestId}`) appends the decision
 under "Standing decisions" in the charter (materializing the built-in default
 first) and closes the row in one transaction; an exact retry replays, and a
-charter over 8000 characters is refused (`seat_charter_full`). The term never
-edits its own charter.
+charter over 8000 characters is refused (`seat_charter_full`). A rejected
+decision goes under "Rejected approaches (don't retry)" instead, so lasting
+lessons live in the charter rather than in capped, expiring rows. Each promoted
+line carries its stated why. The term never edits its own charter.
+
+### Structured handoff
+
+Decision (Dimitri, 7 Dec 2026, "I think this makes sense for ledger design",
+then "Let's do it"; details critiqued and agreed with the Mitzo CoS seat). A
+handover is generated from the ledgers and is a cache of intent and lessons,
+not the truth.
+
+- **Decisions record why and outcome.** `why` (optional) is the reason the
+  source stated, or "unknown"; never a rationale the agent inferred, since a
+  required field invites fabrication. `outcome: rejected` records an approach
+  that was tried or proposed and turned down, so no term retries it; absent
+  means adopted. Cross-cutting intent ("freeze new sessions until flakes are
+  fixed") is a decision row; there is no free-text handover note, which would
+  recreate the hand-written state files the seat replaces.
+- **Next steps.** merge_queue, workers and incidents rows take an optional
+  `nextStep {who, what}`. It is a hand field: PR Watch keeps it.
+- **Dated facts.** Every row in the per-turn snapshot shows its `age`.
+  Hand-written rows past their window carry `reverify: true`
+  (`SEAT_REVERIFY_AFTER_MS`: merge_queue 6 h, workers 12 h, incidents 24 h).
+  Rows PR Watch feeds are observed state and are never flagged. Ages advance
+  only when the seat data is delivered (a change or a full delivery); the
+  unchanged one-line brief does not resend them.
+- **Order** (`server/seat-handoff.ts`, shared by the new term's handover prompt
+  and the Telos snapshot): before you act (re-derive volatile state from its
+  source: PR Watch or GitHub, the chat list, Inbox) → goal (the seat's scope;
+  the charter is never restated) → open items with next steps → decisions and
+  why → failed attempts → dated facts (oldest first, with re-verify flags).
+- **Rotation at 65%** (was 75%), between turns only (the trigger waits while
+  the term is busy). A seat follows the default unless it chose another
+  policy: the store keeps `rotation` null for the default, and an edit that
+  does not name a policy (title, scope, Telos item) keeps what is stored.
+  Before this, every edit stored the policy it was shown, so seats that never
+  chose a threshold held the old default verbatim; a one-time migration
+  (`seat_meta` `rotation_default_65`) returns stored `{auto, 75}` to the
+  default. A deliberate 75 cannot be told apart from that, so set 75 again in
+  Manage seats if wanted. The per-turn snapshot puts `by`, `at`, `age` and
+  `reverify` before `data`, so cutting a long row at 600 characters only ever
+  removes data.
+- **Not in this change:** a cheaper check-in loop. The CoS seat measured about
+  78 check-ins in term 1 each adding 2–3 KB of PR and timer output to context;
+  that, more than ledger reads, drove the term to rotation. The follow-up
+  should measure context bytes per check-in.
 
 ### Write-log compaction
 
@@ -701,12 +746,12 @@ Each seat's rotation policy (slice 6, `seat.rotation`) governs them:
 never starts a term by itself. It shows the rotation as due (`waiting: manual`,
 the banner's Start it now) for the same conditions, including a stuck turn.
 
-| Trigger      | When                                                                                                            |
-| ------------ | --------------------------------------------------------------------------------------------------------------- |
-| `stuck`      | 5 min after the term's turn became stuck. Regardless of term length or anything else.                           |
-| `context`    | Context at the seat's `contextPercent` (default 75%, the same reading the meters show), at a check-in boundary. |
-| `compaction` | A context compaction already happened in this term, at a check-in boundary.                                     |
-| `manual`     | `POST /api/seats/:id/rotate` ("Start it now" on the stuck banner, "Start new term now" later).                  |
+| Trigger      | When                                                                                                                                      |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `stuck`      | 5 min after the term's turn became stuck. Regardless of term length or anything else.                                                     |
+| `context`    | Context at the seat's `contextPercent` (default 65% since 7 Dec 2026, was 75%; the same reading the meters show), at a check-in boundary. |
+| `compaction` | A context compaction already happened in this term, at a check-in boundary.                                                               |
+| `manual`     | `POST /api/seats/:id/rotate` ("Start it now" on the stuck banner, "Start new term now" later).                                            |
 
 - **Check-in boundary:** the term is idle (no turn running, no approval
   pending). A rotation never starts mid-turn, so never mid-merge or mid-deploy.
@@ -723,9 +768,10 @@ the banner's Start it now) for the same conditions, including a stuck turn.
    second trigger, a tap or a restart reuses it.
 2. **Freeze.** The new chat reuses the current term's Local Mac account, model,
    thinking, agent profile, host and permission mode. The handover is built from
-   the ledgers (revisions, open merge queue, workers, open incidents, recent
-   decisions, Needs you count, next actions and what moves), never the
-   transcript. Ledger text is quoted as data. It restates no rules: the seat's
+   the ledgers, never the transcript, as a structured handoff (see Structured
+   handoff): revisions and the Needs you count, then goal, open items with next
+   steps, decisions with why, failed attempts and dated facts, then next actions
+   and what moves. Ledger text is quoted as data. It restates no rules: the seat's
    charter (#1545), delivered with every turn, holds them, so an operator edit
    is never contradicted.
 3. **Launch** through the reviewed StartSession owner

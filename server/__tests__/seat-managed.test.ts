@@ -92,7 +92,7 @@ describe('creating seats', () => {
       order: 3,
       seatClass: 'personal',
       readableLabels: ['personal'],
-      rotation: { mode: 'auto', contextPercent: 75 },
+      rotation: { mode: 'auto', contextPercent: 65 },
       symposiumProfileId: null,
       archivedAt: null,
       revision: 0,
@@ -396,7 +396,7 @@ describe('migration from slice 3', () => {
       telosItemId: '9023449ff7a06d01',
       currentTerm: { term: 1, chatId: 'frank' },
       readableLabels: ['work', 'personal'],
-      rotation: { mode: 'auto', contextPercent: 75 },
+      rotation: { mode: 'auto', contextPercent: 65 },
     });
     expect(store.ledger('mitzo', 'incidents').entries).toHaveLength(1);
     // Defaults are ordinary: rename, archive or delete like any other seat.

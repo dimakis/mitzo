@@ -413,6 +413,33 @@ export class SeatStore {
               'UPDATE seats SET repositories=? WHERE id=? AND title=? AND archived_at IS NULL AND repositories IS NULL',
             )
             .run(JSON.stringify(seed.repositories), seed.id, seed.title);
+    // Rotation default 65% (7 Dec 2026, was 75%). Every edit used to store the
+    // policy it was shown, so seats that never chose a threshold hold the old
+    // default verbatim. Return those to "follow the default" once. A stored
+    // value is indistinguishable from an operator who picked 75 by hand; the
+    // decision is to follow Dimitri's new default, and an operator can set
+    // 75 again in Manage seats.
+    if (!this.db.prepare("SELECT 1 FROM seat_meta WHERE key='rotation_default_65'").get())
+      this.db
+        .transaction(() => {
+          this.db
+            .prepare('UPDATE seats SET rotation=NULL WHERE rotation=?')
+            .run(JSON.stringify({ mode: 'auto', contextPercent: 75 }));
+          this.db
+            .prepare("INSERT INTO seat_meta (key, value) VALUES ('rotation_default_65', ?)")
+            .run(String(this.now()));
+        })
+        .immediate();
+  }
+
+  /**
+   * The rotation column for a policy: null means "follow the default", so a
+   * later change of the default reaches the seat. Choosing the default itself
+   * keeps following it.
+   */
+  private rotationColumn(policy: SeatRotationPolicy | null): string | null {
+    if (!policy || isDeepStrictEqual(policy, DEFAULT_SEAT_ROTATION_POLICY)) return null;
+    return JSON.stringify(policy);
   }
 
   /**
@@ -899,7 +926,7 @@ export class SeatStore {
             seatClass,
             this.nextSort(),
             JSON.stringify(labels),
-            rotation ? JSON.stringify(rotation) : null,
+            this.rotationColumn(rotation),
             input.symposiumProfileId ?? null,
             input.charter?.trim() || null,
             input.workerCharter?.trim() || null,
@@ -1002,7 +1029,16 @@ export class SeatStore {
             input.scope?.trim() ?? seat.scope,
             seatClass,
             JSON.stringify(labels),
-            JSON.stringify(input.rotation ? this.rotationPolicy(input.rotation) : seat.rotation),
+            // Only a supplied policy is written; otherwise the stored column
+            // (null = follow the default) is kept, so editing a title or the
+            // Telos item never pins today's default.
+            input.rotation
+              ? this.rotationColumn(this.rotationPolicy(input.rotation))
+              : (
+                  this.db.prepare('SELECT rotation FROM seats WHERE id=?').get(id) as {
+                    rotation: string | null;
+                  }
+                ).rotation,
             input.symposiumProfileId === undefined
               ? seat.symposiumProfileId
               : input.symposiumProfileId,
@@ -2619,11 +2655,15 @@ export class SeatStore {
             key: input.key,
           });
         const charter = resolveSeatCharter(seat).text;
-        const heading = 'Standing decisions (promoted from the decisions ledger):';
-        const line = `- ${row.data.decision.replace(/\s+/g, ' ').trim()} (${row.data.by}, ${row.data.at})`;
-        const next = charter.includes(heading)
-          ? `${charter}\n${line}`
-          : `${charter}\n\n${heading}\n${line}`;
+        // A rejected approach becomes a durable lesson ("don't retry"), kept
+        // apart from the standing rules; each carries its stated why.
+        const heading =
+          row.data.outcome === 'rejected'
+            ? REJECTED_CHARTER_HEADING
+            : 'Standing decisions (promoted from the decisions ledger):';
+        const flat = (text: string) => text.replace(/\s+/g, ' ').trim();
+        const line = `- ${flat(row.data.decision)}${row.data.why ? ` Why: ${flat(row.data.why)}.` : ''} (${row.data.by}, ${row.data.at})`;
+        const next = addUnderHeading(charter, heading, line);
         if (next.length > SEAT_CHARTER_MAX_CHARS)
           throw new SeatError(
             'seat_charter_full',
@@ -2638,6 +2678,16 @@ export class SeatStore {
       })
       .immediate();
   }
+}
+
+/** Charter heading for promoted rejected approaches (failed attempts). */
+export const REJECTED_CHARTER_HEADING = "Rejected approaches (don't retry):";
+/** Add a line at the end of a heading's paragraph, creating the heading last if absent. */
+function addUnderHeading(charter: string, heading: string, line: string): string {
+  const at = charter.indexOf(heading);
+  if (at < 0) return `${charter}\n\n${heading}\n${line}`;
+  const end = charter.indexOf('\n\n', at);
+  return end < 0 ? `${charter}\n${line}` : `${charter.slice(0, end)}\n${line}${charter.slice(end)}`;
 }
 
 export interface CompactionLedgerPlan {

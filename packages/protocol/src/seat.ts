@@ -81,8 +81,13 @@ export const DEFAULT_SEAT_SEEDS = [
   seatClass: SeatClass;
   repositories: ReadonlyArray<{ repo: string; mergeOrder?: boolean }>;
 }>;
-/** New term at this share of the context window (accepted spec, slice 4 automates it). */
-export const SEAT_ROTATION_CONTEXT_PERCENT = 75;
+/**
+ * New term at this share of the context window, between turns (slice 4
+ * automates it). 65% since 7 Dec 2026 (structured handoff, Dimitri: "Let's do
+ * it"; was 75%): an earlier rotation leaves room for a clean handover. Seats
+ * that stored their own `contextPercent` keep it.
+ */
+export const SEAT_ROTATION_CONTEXT_PERCENT = 65;
 
 const text = (max: number) => z.string().trim().min(1).max(max);
 
@@ -196,11 +201,23 @@ const pr = z.strictObject({
   number: z.number().int().positive(),
 });
 
+/**
+ * The next concrete step on an open item: who acts, and what they do. Shown in
+ * the per-turn snapshot and the handover, so a new term starts from actions,
+ * not from a reread of history (structured handoff, 7 Dec 2026).
+ */
+export const SeatNextStep = z.strictObject({
+  who: text(200),
+  what: text(500),
+});
+export type SeatNextStep = z.infer<typeof SeatNextStep>;
+
 /** Merge queue: one row per PR, keyed by the caller (for example "dimakis/mitzo#1496"). */
 export const MergeQueueEntryData = z.strictObject({
   pr,
   title: text(240).optional(),
   deploy: text(80).optional(),
+  nextStep: SeatNextStep.optional(),
   order: z.number().int().nonnegative().optional(),
   head: sha.optional(),
   ci: z.enum(['unknown', 'pending', 'green', 'red']).default('unknown'),
@@ -241,6 +258,7 @@ export const WorkerEntryData = z.strictObject({
   task: text(240).optional(),
   /** The Telos slice or item the worker owns. */
   telosItemId: text(200).optional(),
+  nextStep: SeatNextStep.optional(),
   /** Pull requests the worker reports, as `owner/name#number`. */
   prs: z
     .array(z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/))
@@ -262,20 +280,60 @@ export interface SeatWorkerRuntime {
   telosItemId: string | null;
   prs: string[];
 }
-/** Decisions always link to the user's source message. */
+/**
+ * Decisions always link to the user's source message. `why` is the reason the
+ * source stated, or "unknown"; never a rationale the agent inferred (an
+ * invented why is worse than none). `outcome: rejected` records an approach
+ * that was tried or proposed and turned down, so it is not retried; absent
+ * means adopted. Lasting lessons are promoted to the charter.
+ */
 export const DecisionEntryData = z.strictObject({
   decision: text(2000),
   by: text(120),
   at: z.iso.datetime({ offset: true }),
   source: z.strictObject({ chatId: text(200), messageId: text(200).optional() }),
   supersedes: text(120).optional(),
+  why: text(1000).optional(),
+  outcome: z.enum(['adopted', 'rejected']).optional(),
 });
 export const IncidentEntryData = z.strictObject({
   incident: text(1000),
   cause: text(2000).optional(),
   action: text(2000).optional(),
   status: z.enum(['open', 'mitigated', 'resolved']),
+  nextStep: SeatNextStep.optional(),
 });
+
+/**
+ * Dated facts: hand-written rows older than this are flagged "re-verify" in the
+ * per-turn snapshot and the handover. Rows PR Watch feeds (merge_queue rows
+ * with `ownerChatId`) are observed state and never flagged.
+ */
+export const SEAT_REVERIFY_AFTER_MS: Readonly<Record<StoredSeatLedgerName, number | null>> = {
+  merge_queue: 6 * 60 * 60_000,
+  workers: 12 * 60 * 60_000,
+  incidents: 24 * 60 * 60_000,
+  // Decisions are dated by `at`; they are reviewed for promotion, not re-verified.
+  decisions: null,
+};
+/** Does this row need re-verifying from its source before it is trusted? */
+export function seatRowNeedsReverify(
+  ledger: StoredSeatLedgerName,
+  row: { data: unknown; updatedAt: number },
+  now: number,
+): boolean {
+  const after = SEAT_REVERIFY_AFTER_MS[ledger];
+  if (after === null) return false;
+  if (ledger === 'merge_queue' && (row.data as { ownerChatId?: string }).ownerChatId) return false;
+  return now - row.updatedAt >= after;
+}
+/** A short age for dated facts: "45m", "6h", "3d". */
+export function seatRowAge(updatedAt: number, now: number): string {
+  const minutes = Math.max(0, Math.floor((now - updatedAt) / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 48 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
 export const seatLedgerEntrySchemas = {
   merge_queue: MergeQueueEntryData,
   workers: WorkerEntryData,
@@ -781,7 +839,7 @@ export function parseLedgerToolInput(
  * pending) and a minimum term length, unless the context is already at the
  * compaction guard or a compaction has happened. Stuck turns rotate regardless.
  */
-export const SEAT_ROTATION_CONTEXT_THRESHOLD = 0.75;
+export const SEAT_ROTATION_CONTEXT_THRESHOLD = SEAT_ROTATION_CONTEXT_PERCENT / 100;
 /** Rotate even inside the minimum term length from here: compaction is near. */
 export const SEAT_ROTATION_COMPACTION_GUARD = 0.85;
 export const SEAT_STUCK_ROTATION_MS = 5 * 60_000;

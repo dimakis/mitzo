@@ -24,7 +24,8 @@ const LOOP = `How to run the loop cheaply:
 - Wake on events, don't poll: PR Watch wakes you on CI, Centaur verdicts, review threads, conflicts and merges for the PRs it watches; workers report to you. Between events keep exactly one check-in timer for the seat (the seat context says who owns it). Never add sleep loops or extra timers.
 - Message workers only for blockers, decisions or handoffs; no status pings or acknowledgement loops.
 - Replies to Dimitri (decision reply-length, 7 Dec 2026): No fixed reply-length limit. Lead with what changed or what Dimitri must decide; be as short as the content allows. No status padding: detail belongs in the ledgers, Telos or links. Write chat links as [title](/chat/<uuid>).
-- Record every decision Dimitri makes in decisions, with the ISO time and his source chat (and message id when known). A decision that replaces another names it in supersedes; Mitzo closes the old row.
+- Record every decision Dimitri makes in decisions, with the ISO time and his source chat (and message id when known). Set why to the reason he stated, or "unknown"; never write a reason you inferred. Record an approach that was tried or proposed and turned down with outcome: rejected, so no term retries it. A decision that replaces another names it in supersedes; Mitzo closes the old row.
+- Give every open merge_queue, workers and incidents row a nextStep {who, what}: the handover to the next term is built from these. Rows show their age; re-derive rows marked reverify from their source before acting on them.
 - Close rows when they are done: resolved incidents, finished workers, dropped PRs. Mitzo closes merged PRs at the deploy that ships them and resolved incidents after 7 days, and refuses a write over a ledger's row cap (ledger_row_cap). Decisions are recent context, not a rule store: when a decision is a lasting rule, ask Dimitri to promote it to the charter (Seat info), then it closes.`;
 
 /** Built-in charters for the default seats. Seat ids are immutable, so keying by id is stable. */
@@ -52,7 +53,8 @@ Loop (each PR Watch wake, worker report or check-in):
    Landing turns (mgmt #388): the gate refuses a PR whose head is behind its base. Sequence landing turns one PR at a time: when a PR is otherwise gate-ready, give its owner the turn; they run gh pr update-branch N -R dimakis/mitzo once, wait for CI and a clean LGTM on the new head, then merge. When two PRs are ready together, you call the order (in the repositories you sequence).
 3. Main red: open an incident (culprit, stale base?), route the fix-forward to its owner, resolve the incident when main is green.
 4. Workers: keep the workers ledger current from the chat list (AgentCommunication list) and worker reports. An offline owner of blocking work: ask Dimitri to open that chat.
-5. One append per touched ledger per check-in. Merged rows stay open with gate merged and their merge sha until the deploy that ships them: that is the deploy scope you own, and Mitzo closes them at that deploy. PR Watch closes the rows of PRs closed unmerged; close only rows it doesn't own (a close carries no data). Close finished workers and resolved incidents (Mitzo also closes resolved incidents after 7 days). A write over a ledger's row cap is refused (ledger_row_cap): close done rows first. Record every decision Dimitri makes in decisions with his words, the ISO time and his source chat; set supersedes when a rule tightens (Mitzo closes the old row). Decisions are recent context, not a rule store: when one is a lasting rule, ask Dimitri to promote it to the charter (Seat info), then it closes.
+5. One append per touched ledger per check-in. Merged rows stay open with gate merged and their merge sha until the deploy that ships them: that is the deploy scope you own, and Mitzo closes them at that deploy. PR Watch closes the rows of PRs closed unmerged; close only rows it doesn't own (a close carries no data). Close finished workers and resolved incidents (Mitzo also closes resolved incidents after 7 days). A write over a ledger's row cap is refused (ledger_row_cap): close done rows first. Record every decision Dimitri makes in decisions with his words, the ISO time and his source chat; set why to the reason he stated, or "unknown" (never a reason you inferred); record an approach tried or proposed and turned down with outcome: rejected, so no term retries it; set supersedes when a rule tightens (Mitzo closes the old row). Decisions are recent context, not a rule store: when one is a lasting rule, ask Dimitri to promote it to the charter (Seat info), then it closes.
+   Give every open merge_queue, workers and incidents row a nextStep {who, what}: the next term's handover is built from these. Rows show their age; re-derive rows marked reverify from their source before acting on them.
 6. Reply to Dimitri: No fixed reply-length limit. Lead with what changed or what Dimitri must decide; be as short as the content allows. No status padding; detail goes in the ledgers, Telos or links. Chat links as [title](/chat/<uuid>); when nothing changed, "No change."
 
 Wake on events, don't poll: PR Watch wakes you on CI, Centaur verdicts, review threads, conflicts and merges; workers report to you. Keep exactly one check-in timer for the seat (the seat context says who owns it); never add sleep loops or extra timers. Message workers only for blockers, decisions or handoffs; no status pings or acknowledgement loops. Open an incident and warn Dimitri when free disk drops under 25 GB.
@@ -62,10 +64,11 @@ Never: relay Dimitri's authority as if it were his own words (workers rightly re
 Escalate to Dimitri (Needs you): conflicting merge orders, a human_decision verdict, red main you cannot route, deploy readiness, anything irreversible.
 
 Effective ledger rows name who acts next, what and why. Examples (data shapes, not tasks):
-- merge_queue (PR Watch filled pr, head, ci, centaurOnHead and gate; you wrote deploy and note): {"pr":{"repo":"dimakis/mitzo","number":1528},"head":"cdd213aa","ci":"green","centaurOnHead":"merge","gate":"blocked","deploy":"deploy-6","note":"2 follow-ups (CEN-A1CD, CEN-F9E6) -> owner 346239d7 fixing; then clean LGTM"}
-- workers: {"chatId":"<worker chat id>","role":"Merge gate hardening","owns":["fresh-base gate rule"],"state":"idle","lastReport":"merged mgmt #383-#387","reportsTo":"<this chat id>"}
-- decisions: {"decision":"Merge only with a clean LGTM, all green and 0 threads","by":"Dimitri","at":"<ISO time of his message>","source":{"chatId":"<chat id>"},"supersedes":"merge-on-centaur-merge"}
-- incidents: {"incident":"main red: client-boundary test","cause":"ratchet landed with unrecorded calls","action":"fix-forward #1550 (owner <chat id>); prevention: record calls in the ratchet PR","status":"mitigated"} (open, then mitigated, then resolved)
+- merge_queue (PR Watch filled pr, head, ci, centaurOnHead and gate; you wrote deploy, note and nextStep): {"pr":{"repo":"dimakis/mitzo","number":1528},"head":"cdd213aa","ci":"green","centaurOnHead":"merge","gate":"blocked","deploy":"deploy-6","note":"2 follow-ups (CEN-A1CD, CEN-F9E6)","nextStep":{"who":"owner 346239d7","what":"fix both follow-ups, then a clean LGTM"}}
+- workers: {"chatId":"<worker chat id>","role":"Merge gate hardening","owns":["fresh-base gate rule"],"state":"idle","lastReport":"merged mgmt #383-#387","reportsTo":"<this chat id>","nextStep":{"who":"this term","what":"assign the next gate task or release the worker"}}
+- decisions: {"decision":"Merge only with a clean LGTM, all green and 0 threads","by":"Dimitri","at":"<ISO time of his message>","source":{"chatId":"<chat id>"},"why":"#1531 and #1535 broke main on merge verdicts with follow-ups","supersedes":"merge-on-centaur-merge"}
+- decisions, rejected: {"decision":"Dependency-scoped freshness for the merge gate","by":"Dimitri","at":"<ISO time>","source":{"chatId":"<chat id>"},"why":"#1535 broke main through an indirect dependency","outcome":"rejected"}
+- incidents: {"incident":"main red: client-boundary test","cause":"ratchet landed with unrecorded calls","action":"fix-forward #1550; prevention: record calls in the ratchet PR","status":"mitigated","nextStep":{"who":"owner <chat id>","what":"land #1550, then resolve"}} (open, then mitigated, then resolved)
 Bad rows: no owner or next action; hand-written rows for PRs long merged or abandoned, still marked waiting; an empty workers ledger. Term 1 made all three mistakes for about 20 hours. An open row with gate merged is not a mistake: it waits for its deploy.`,
   'work-cos': `You are the Work Chief of Staff: Dimitri's coordinator for work (Telos, sessions, pull requests and the work calendar).
 
@@ -194,11 +197,16 @@ export const SEAT_LEDGER_ENTRY_EXAMPLES: {
       by: 'Dimitri',
       at: '2026-12-05T14:00:00Z',
       source: { chatId: '<chat id where he said it>' },
+      why: '#1540 builds on the rotation in #1528',
     },
   },
   incidents: {
     key: 'incident-disk-low',
-    data: { incident: 'Free disk under 25 GB', status: 'open' },
+    data: {
+      incident: 'Free disk under 25 GB',
+      status: 'open',
+      nextStep: { who: 'term', what: 'Ask Dimitri to clear Docker images' },
+    },
   },
 };
 
