@@ -18,6 +18,28 @@ import { setSkillPolicy } from '@mitzo/harness';
 import { SessionRuntimeError, findSessionRuntimeError } from '../session-runtime-error.js';
 import { retainedRuntimeFailure } from '../runtime-failure-diagnostics.js';
 import { codexLifecycleDiagnostic } from '../codex-lifecycle-failure.js';
+// Records warnings and errors per module while forwarding them unchanged.
+const logged = vi.hoisted(() => ({ entries: [] as Array<[string, string, string, unknown]> }));
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          logged.entries.push([module, 'warn', message, ctx]);
+          logger.warn(message, ctx);
+        },
+        error: (message: string, ctx?: Record<string, unknown>) => {
+          logged.entries.push([module, 'error', message, ctx]);
+          logger.error(message, ctx);
+        },
+      };
+    },
+  };
+});
 
 it('preserves a failed host callback cause and stage through physical retirement', async () => {
   const f = nativeTransportFixture();
@@ -490,6 +512,92 @@ describe('owned Codex lifecycle bridge', () => {
       vi.useRealTimers();
     }
   });
+  it('keeps the transport closure for an approval request whose admission exceeds its bound', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    f.lease.assertToolCurrent = vi.fn(
+      (signal: AbortSignal) =>
+        new Promise<void>((_, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+        ),
+    );
+    const bridge = new OwnedCodexLifecycleBridge(() => f.lease, { admissionTimeoutMs: 100 });
+    bridge.attach(f.owner);
+    const request = bridge.lifecycle
+      .onRequest('item/commandExecution/requestApproval', {}, new AbortController().signal)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      const error = await request;
+      expect(error).not.toBeInstanceOf(CodexHostToolRequestError);
+      expect(f.owner.onClose).toHaveBeenCalledOnce();
+      expect(vi.mocked(f.owner.onClose).mock.calls[0][0]).toMatchObject({
+        category: 'timeout',
+        diagnostic: { reason: 'host_tool_admission_timeout' },
+      });
+      expect(f.lease.close).toHaveBeenCalledOnce();
+      expect(f.owner.onRequest).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tells the agent to stop after consecutive refused admissions, and resets on success', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    let slow = true;
+    f.lease.assertToolCurrent = vi.fn((signal: AbortSignal) =>
+      slow
+        ? new Promise<void>((_, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+          )
+        : Promise.resolve(),
+    );
+    const bridge = new OwnedCodexLifecycleBridge(() => f.lease, { admissionTimeoutMs: 100 });
+    bridge.attach(f.owner);
+    const refusal = async () => {
+      const pending = bridge.lifecycle
+        .onRequest('item/tool/call', {}, new AbortController().signal)
+        .then(
+          () => undefined,
+          (error: unknown) => error as CodexHostToolRequestError,
+        );
+      await vi.advanceTimersByTimeAsync(100);
+      return pending;
+    };
+    try {
+      const before = logged.entries.length;
+      expect((await refusal())!.category).toBe('tool_admission_timeout');
+      expect((await refusal())!.category).toBe('tool_admission_timeout');
+      const third = (await refusal())!;
+      expect(third.category).toBe('tool_admission_exhausted');
+      expect(logged.entries.slice(before)).toContainEqual([
+        'owned-codex-lifecycle-bridge',
+        'error',
+        expect.any(String),
+        {
+          code: 'host_tool_admission_exhausted',
+          diagnosticId: third.diagnosticId,
+          consecutiveRefusals: 3,
+        },
+      ]);
+      // Still a refusal of that call only: the turn and transport survive.
+      expect(f.owner.onClose).not.toHaveBeenCalled();
+      expect(f.lease.close).not.toHaveBeenCalled();
+      // A completed admission resets the policy.
+      slow = false;
+      await bridge.lifecycle.onRequest('item/tool/call', {}, new AbortController().signal);
+      expect(f.owner.onRequest).toHaveBeenCalledOnce();
+      slow = true;
+      expect((await refusal())!.category).toBe('tool_admission_timeout');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps closing the transport when the admission fails for any other reason', async () => {
     const f = fixture();
     f.lease.assertToolCurrent = vi.fn(async () => {

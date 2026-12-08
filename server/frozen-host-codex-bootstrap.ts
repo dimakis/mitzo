@@ -37,7 +37,11 @@ import {
 } from './host-codex-custody.js';
 import { join } from 'node:path';
 import { codexPrivateDirectory } from './codex-private-path.js';
-import { abortedByAdmissionDeadline } from './host-tool-admission-deadline.js';
+import {
+  admissionDeadlineOf,
+  isAdmissionDeadlineCancellation,
+  type HostToolAdmissionDeadline,
+} from './host-tool-admission-deadline.js';
 const Runtime = z.strictObject({
   hostId: z.string().min(1).max(200),
   runtimeContractRevision: z.string().min(1).max(200),
@@ -82,6 +86,34 @@ export interface FrozenHostCodexBootstrapLease extends FrozenHostCodexLoginLease
 type Expected = OrdinaryLocalCodexAdmissionExpectation & { bootstrapId?: string };
 const unavailable = (cause?: unknown) => new Error('Host Codex bootstrap unavailable', { cause });
 const log = createLogger('frozen-host-codex-bootstrap');
+/** An admission deadline cancels validation without retiring the lease: no tool
+ * runs, and the next admission re-validates in full. A real failure that raced
+ * the deadline is reported here (stage and reviewed reason, never its message)
+ * rather than discarded, and the next admission meets it again. */
+function deferToNextAdmission(
+  error: unknown,
+  deadline: HostToolAdmissionDeadline,
+  stage: CodexToolValidationStage,
+): HostToolAdmissionDeadline {
+  if (!isAdmissionDeadlineCancellation(error, deadline)) {
+    let runtimeValidationReason = 'unclassified';
+    try {
+      runtimeValidationReason = new CodexToolValidationError(stage, error, false).reason;
+    } catch {
+      /* Classification is best-effort; the warning below still names the stage. */
+    }
+    log.warn(
+      'Host tool validation failed after its admission deadline; deferring to the next admission',
+      {
+        code: 'admission_deadline_failure_deferred',
+        diagnosticId: deadline.diagnosticId,
+        runtimeValidationStage: stage,
+        runtimeValidationReason,
+      },
+    );
+  }
+  return deadline;
+}
 function strictVoid(result: unknown): void {
   if (result === undefined) return;
   void Promise.resolve(result).catch(() => {});
@@ -660,9 +692,8 @@ export class FrozenHostCodexBootstrapAuthority implements OrdinaryLocalCodexBoot
           );
           current();
         } catch (error) {
-          // An admission deadline cancels this check without retiring the
-          // lease: no tool runs, and the next admission re-validates in full.
-          if (abortedByAdmissionDeadline(signal)) throw signal.reason;
+          const deadline = admissionDeadlineOf(signal);
+          if (deadline) throw deferToNextAdmission(error, deadline, stage);
           throw retireValidation(error, stage, signal.aborted);
         }
       };
@@ -846,7 +877,8 @@ export class FrozenHostCodexBootstrapAuthority implements OrdinaryLocalCodexBoot
         } catch (error) {
           // A read cancelled by an admission deadline stops (the finally below
           // retires its lifetime, helper and scratch) without retiring the lease.
-          if (abortedByAdmissionDeadline(operationSignal)) throw operationSignal.reason;
+          const deadline = admissionDeadlineOf(operationSignal);
+          if (deadline) throw deferToNextAdmission(error, deadline, 'workspace_check');
           closeLease();
           throw unavailable(error);
         } finally {

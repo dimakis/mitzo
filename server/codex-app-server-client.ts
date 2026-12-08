@@ -96,6 +96,8 @@ const hostToolFailureMessages = {
     'Mitzo could not record this tool request safely. No tool was executed. Inspect conversation recovery before retrying.',
   tool_admission_timeout:
     'Mitzo could not confirm this tool request in time because the host is busy. No tool was executed. Retry the same request.',
+  tool_admission_exhausted:
+    'Mitzo could not confirm several tool requests in a row because the host is busy. No tool was executed. Do not retry now: tell the user the host is busy and end this turn.',
 } as const;
 
 /** Server-authored classes only: never expose provider arguments or exception text.

@@ -17,8 +17,27 @@ export class HostToolAdmissionDeadline extends Error {
   }
 }
 
-/** Whether `signal` was aborted by an admission deadline (not by its turn,
- * owner or transport ending, which keep their existing retirement). */
-export function abortedByAdmissionDeadline(signal: AbortSignal | undefined): boolean {
-  return signal?.aborted === true && signal.reason instanceof HostToolAdmissionDeadline;
+/** The deadline that aborted `signal`, if an admission deadline (not its turn,
+ * owner or transport ending, which keep their existing retirement) did. */
+export function admissionDeadlineOf(
+  signal: AbortSignal | undefined,
+): HostToolAdmissionDeadline | undefined {
+  return signal?.aborted === true && signal.reason instanceof HostToolAdmissionDeadline
+    ? signal.reason
+    : undefined;
+}
+
+/** Whether `error` is the cancellation `deadline` itself: the deadline, or an
+ * error whose bounded cause chain carries it (an AbortError wrapping it). Any
+ * other error is a real failure that merely raced the deadline. */
+export function isAdmissionDeadlineCancellation(
+  error: unknown,
+  deadline: HostToolAdmissionDeadline,
+): boolean {
+  let current = error;
+  for (let depth = 0; depth < 8 && current !== undefined; depth++) {
+    if (current === deadline) return true;
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
 }
