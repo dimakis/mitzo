@@ -91,6 +91,18 @@ it('registers the open PR of a natively pushed branch after a short delay, witho
   expect(PR_DISCOVERY_FIRST_DELAY_MS).toBeLessThan(PR_DISCOVERY_SCAN_MS);
 });
 
+it('names the repositories a chat recently pushed to, from the last scan only', async () => {
+  const f = fixture();
+  expect(f.discovery.pushedRepositories('chat')).toEqual([]);
+  f.push(sha('a'));
+  await f.tick(0);
+  expect(f.discovery.pushedRepositories('chat')).toEqual(['owner/repo']);
+  expect(f.discovery.pushedRepositories('other')).toEqual([]);
+  // A head older than the discovery window is history, not current work.
+  await f.tick(PR_DISCOVERY_MAX_AGE_MS + 1);
+  expect(f.discovery.pushedRepositories('chat')).toEqual([]);
+});
+
 it('brings a watched PR forward on push and never looks up a head it already watches', async () => {
   const f = fixture();
   f.watch(sha('a'));

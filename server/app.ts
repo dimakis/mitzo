@@ -218,7 +218,7 @@ import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
-import { installSeatLedgerRuntime } from './session-ledger-tools.js';
+import { installSeatLedgerRuntime, type ChatRepositoryEvidence } from './session-ledger-tools.js';
 import { unifiedInboxRouter } from './unified-inbox-routes.js';
 import { discardInboxSource } from './unified-inbox.js';
 import {
@@ -6225,6 +6225,54 @@ setInterval(() => scheduleSeatRetention(0, true), SEAT_RETENTION_INTERVAL_MS).un
 // Handover snapshots Telos couldn't take at handover: retried every 10 minutes
 // (one small read when none are pending) and before every compaction.
 setInterval(() => seatRetentionRef.current?.retryPending(), 10 * 60_000).unref?.();
+/**
+ * Host-observed repositories a chat works in, for the seat notice: its claimed
+ * repository workspace, its open PR Watch subscriptions and branches it pushed
+ * (last discovery scan). Local reads only; each source fails on its own.
+ */
+const seatNoticeSourcesReported = new Set<string>();
+function seatChatRepositories(chatId: string): ChatRepositoryEvidence[] {
+  const evidence: ChatRepositoryEvidence[] = [];
+  const source = (name: string, read: () => void) => {
+    try {
+      read();
+    } catch (error) {
+      // Read every turn: warn once per source, then keep it at debug.
+      const first = !seatNoticeSourcesReported.has(name);
+      seatNoticeSourcesReported.add(name);
+      log[first ? 'warn' : 'debug']('Seat notice repository source unavailable', {
+        stage: 'seat_notice_evidence',
+        code: 'seat_notice_source_unavailable',
+        source: name,
+        chatId,
+        causeType: error instanceof Error ? error.name : typeof error,
+      });
+    }
+  };
+  source('workspace', () => {
+    const workspaceId = eventStore.getSession(chatId)?.repositoryWorkspaceId;
+    if (typeof workspaceId !== 'string') return;
+    const workspace = getRepositoryWorkspaces(true).get(workspaceId);
+    if (
+      workspace.state === 'claimed' &&
+      workspace.conversationId === chatId &&
+      typeof workspace.repository === 'string'
+    )
+      evidence.push({ repo: workspace.repository, via: 'workspace' });
+  });
+  source('pr', () => {
+    for (const view of eventStore.prMonitor.list('ordinary:user', chatId)) {
+      const { lifecycle, github } = view.subscription;
+      if (lifecycle === 'watching' || lifecycle === 'paused')
+        evidence.push({ repo: `${github.owner}/${github.name}`, via: 'pr', pr: github.pr });
+    }
+  });
+  source('branch', () => {
+    for (const repo of prMonitorController.discovery.pushedRepositories(chatId))
+      evidence.push({ repo, via: 'branch' });
+  });
+  return evidence;
+}
 installSeatLedgerRuntime({
   seats: seatStore,
   // Slice 4 ships all three: automatic rotation (per seat policy), seat:<id>
@@ -6246,6 +6294,14 @@ installSeatLedgerRuntime({
     });
     sseRegistry.broadcast('seats_changed', {});
   },
+  // A term registered a chat that had asked to join: settle the Inbox card.
+  bindingDecided: (request) =>
+    notificationCenter.resolveSeatBindingRequest(
+      request.chatId,
+      request.id,
+      request.status === 'approved' ? 'allowed' : 'denied',
+    ),
+  chatRepositories: seatChatRepositories,
 });
 installSeatTermGuard(seatStore);
 // Automatic term rotation starts with the prompt queue it moves check-ins in.

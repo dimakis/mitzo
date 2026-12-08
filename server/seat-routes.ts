@@ -326,11 +326,19 @@ export function seatRouter(deps: SeatRouteDeps) {
           result = { workersRevision: receipt.revision };
         }
       }
-      const decided = deps.seats.decideBinding(
-        request.id,
-        body.data.decision === 'approve' ? 'approved' : 'declined',
-        result,
-      );
+      // Registering the worker row already approved this request (seat-store
+      // append settles a chat's pending worker request with its row).
+      const settledByRow =
+        body.data.decision === 'approve' &&
+        request.role === 'worker' &&
+        deps.seats.bindingRequest(request.id).status === 'approved';
+      const decided = settledByRow
+        ? deps.seats.bindingRequest(request.id)
+        : deps.seats.decideBinding(
+            request.id,
+            body.data.decision === 'approve' ? 'approved' : 'declined',
+            result,
+          );
       settled(decided);
       deps.changed?.(decided.seat);
       res.json(decided);

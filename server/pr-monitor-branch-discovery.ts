@@ -240,6 +240,18 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
   }
 
   return {
+    /** Repositories (lowercase owner/name) this chat pushed a recent branch to,
+     * from the last scan (no git or GitHub read). Seat notices use it. */
+    pushedRepositories(conversationId: string): string[] {
+      const at = now();
+      const repositories = new Set<string>();
+      for (const [key, entry] of entries) {
+        const [chat, repository] = JSON.parse(key) as [string, string, string];
+        if (chat === conversationId && at - entry.committedAt <= PR_DISCOVERY_MAX_AGE_MS)
+          repositories.add(repository);
+      }
+      return [...repositories];
+    },
     /** Coalesced; scans at most every PR_DISCOVERY_SCAN_MS. Never throws. */
     tick(): Promise<void> {
       if (closed || running || now() - lastScan < PR_DISCOVERY_SCAN_MS)
