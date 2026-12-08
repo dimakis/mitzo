@@ -522,6 +522,28 @@ it.each([
   expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
   expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
 });
+it.each([
+  ['missing', undefined],
+  ['malformed', 'not-a-commit'],
+])('refuses a supervisor rebuild whose shared source commit is %s', (_, sourceCommit) => {
+  // Prior and candidate agree on the source commit, so only the source-commit
+  // check, not the unchanged-fields comparison, can refuse the rebuild.
+  const prior = {
+    image: priorSupervisor.image,
+    digest: priorSupervisor.digest,
+    ...(sourceCommit === undefined ? {} : { sourceCommit }),
+  };
+  const f = fixture(false, false, SUPPORTED_CODEX_CLI_VERSION, {
+    runtime: priorRuntime,
+    supervisor: prior,
+  });
+  const source = selectAcceptedLock(f, {
+    ...f.seedStackManifest,
+    supervisor: { ...prior, image: rebuiltSupervisor.image, digest: rebuiltSupervisor.digest },
+  });
+  expect(() => prepareRuntimeDeclarations(f.candidate, source, runtime)).toThrow();
+  expect(readPrivateEnvironment(join(f.candidate, '.env'))).toBe(source);
+});
 it('refuses an unaccepted supervisor rebuild', () => {
   const f = supervisorFixture();
   const source = selectAcceptedLock(
