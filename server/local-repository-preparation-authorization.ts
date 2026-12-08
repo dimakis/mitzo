@@ -31,6 +31,7 @@ import {
   type PendingHostTaskDecisionOwner,
 } from './pending-host-task.js';
 import { parseLocalRepositoryPreparationInput } from './local-repository-preparation-input.js';
+import { invalidateWorkspaceChecks } from './workspace-check-scope.js';
 export { inputSchema } from './local-repository-preparation-input.js';
 interface Identity {
   readonly dev: number;
@@ -463,6 +464,9 @@ export async function captureLocalRepositoryPreparationAuthorization(
           },
         },
       );
+      // A human approval wait can last minutes: nothing checked before it is
+      // reused after it, even within this one request.
+      invalidateWorkspaceChecks();
       owner.assertCurrentSync();
       if (result.failure?.code === 'approval_expired') {
         owners.workspaces.retainLocalRepositoryApprovalExpiry(request, owner);

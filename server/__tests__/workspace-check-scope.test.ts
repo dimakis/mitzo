@@ -1,0 +1,148 @@
+import { expect, it, vi } from 'vitest';
+import {
+  invalidateWorkspaceChecks,
+  registerWorkspaceMutationSource,
+  reuseWorkspaceCheck,
+  withWorkspaceCheckScope,
+} from '../workspace-check-scope.js';
+
+const record = { id: 'workspace', state: 'claimed', directory: '/task' };
+const live = () => new AbortController().signal;
+
+it('checks every time outside a request scope', async () => {
+  const owner = {};
+  const check = vi.fn(async () => {});
+  await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+  await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+  expect(check).toHaveBeenCalledTimes(2);
+});
+
+it('reuses one successful check within a request and checks again in the next request', async () => {
+  const owner = {};
+  const check = vi.fn(async () => {});
+  await withWorkspaceCheckScope(async () => {
+    for (let i = 0; i < 5; i++) await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+  });
+  expect(check).toHaveBeenCalledTimes(1);
+  await withWorkspaceCheckScope(async () => {
+    await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+  });
+  expect(check).toHaveBeenCalledTimes(2);
+});
+
+it('never reuses after the request settles, even from a callback it registered', async () => {
+  const owner = {};
+  const check = vi.fn(async () => {});
+  let later!: () => Promise<void>;
+  await withWorkspaceCheckScope(async () => {
+    await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    later = () => reuseWorkspaceCheck(owner, '/task', record, live(), check);
+  });
+  await later();
+  expect(check).toHaveBeenCalledTimes(2);
+});
+
+it('checks again for another owner, directory or workspace record', async () => {
+  const owner = {};
+  const check = vi.fn(async () => {});
+  await withWorkspaceCheckScope(async () => {
+    await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    await reuseWorkspaceCheck({}, '/task', record, live(), check);
+    await reuseWorkspaceCheck(owner, '/other', record, live(), check);
+    await reuseWorkspaceCheck(owner, '/task', { ...record, state: 'retired' }, live(), check);
+  });
+  expect(check).toHaveBeenCalledTimes(4);
+});
+
+it('checks again after any registered workspace write or explicit invalidation', async () => {
+  const owner = {};
+  const check = vi.fn(async () => {});
+  let writes = 0;
+  const unregister = registerWorkspaceMutationSource(() => writes);
+  try {
+    await withWorkspaceCheckScope(async () => {
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+      writes++;
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+      invalidateWorkspaceChecks();
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    });
+  } finally {
+    unregister();
+  }
+  expect(check).toHaveBeenCalledTimes(3);
+});
+
+it('does not retain a check during which the workspace was written', async () => {
+  const owner = {};
+  let writes = 0;
+  const unregister = registerWorkspaceMutationSource(() => writes);
+  const check = vi.fn(async () => {
+    writes++;
+  });
+  try {
+    await withWorkspaceCheckScope(async () => {
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    });
+  } finally {
+    unregister();
+  }
+  expect(check).toHaveBeenCalledTimes(2);
+});
+
+it('never retains a failed check', async () => {
+  const owner = {};
+  const failure = new Error('topology changed');
+  const check = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(undefined);
+  await withWorkspaceCheckScope(async () => {
+    await expect(reuseWorkspaceCheck(owner, '/task', record, live(), check)).rejects.toBe(failure);
+    await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+  });
+  expect(check).toHaveBeenCalledTimes(2);
+});
+
+it('shares one in-flight check and lets each caller stop waiting on its own signal', async () => {
+  const owner = {};
+  let finish!: () => void;
+  const check = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await withWorkspaceCheckScope(async () => {
+    const first = reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    const waiter = new AbortController();
+    const abandoned = reuseWorkspaceCheck(owner, '/task', record, waiter.signal, check);
+    const second = reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    waiter.abort(new Error('caller cancelled'));
+    await expect(abandoned).rejects.toThrow('caller cancelled');
+    finish();
+    await Promise.all([first, second]);
+  });
+  expect(check).toHaveBeenCalledOnce();
+});
+
+it("checks again itself when another caller's cancellation ended the shared check", async () => {
+  const owner = {};
+  const firstCaller = new AbortController();
+  const check = vi
+    .fn()
+    .mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) =>
+          firstCaller.signal.addEventListener('abort', () => reject(firstCaller.signal.reason)),
+        ),
+    )
+    .mockResolvedValue(undefined);
+  await withWorkspaceCheckScope(async () => {
+    const first = reuseWorkspaceCheck(owner, '/task', record, firstCaller.signal, check);
+    const second = reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    firstCaller.abort(new Error('first caller closed'));
+    await expect(first).rejects.toThrow('first caller closed');
+    await second;
+  });
+  expect(check).toHaveBeenCalledTimes(2);
+});

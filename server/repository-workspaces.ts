@@ -115,6 +115,7 @@ import { z } from 'zod';
 import { AccountBindingSchema } from '@mitzo/protocol';
 import { isDeepStrictEqual } from 'node:util';
 import type { SessionRuntimeBindingV2, AccountBinding } from '@mitzo/protocol';
+import { registerWorkspaceMutationSource } from './workspace-check-scope.js';
 import {
   canonicalRepositorySelection,
   GithubRepositoryPreviewSchema,
@@ -612,6 +613,8 @@ interface Dependencies {
 /** Durable preparations are bound to the exact selected AI account and GitHub connection revision. */
 export class RepositoryWorkspaces {
   private db: Database.Database;
+  /** Every row this connection writes voids request-scoped workspace-check reuse. */
+  private unregisterWorkspaceMutations: () => void = () => {};
   private readonlyLedgerProjection?: { bytes: string; record: RepositoryWorkspace };
   private ordinaryWorkspaceCustody?: OrdinaryWorkspaceCustody;
   private activeOperations = 0;
@@ -654,6 +657,10 @@ export class RepositoryWorkspaces {
       throw new Error('Repository preparation state requires a private canonical directory');
     const database = join(directory, 'workspaces.db');
     this.db = new Database(database);
+    const db = this.db;
+    this.unregisterWorkspaceMutations = registerWorkspaceMutationSource(
+      () => db.prepare('SELECT total_changes()').pluck().get() as number,
+    );
     chmodSync(database, 0o600);
     this.db.pragma('journal_mode = WAL');
     this.db.exec(
@@ -1097,6 +1104,7 @@ export class RepositoryWorkspaces {
     return record;
   }
   close() {
+    this.unregisterWorkspaceMutations();
     this.db.close();
     this.readonlyLedgerProjection = undefined;
   }
