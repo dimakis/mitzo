@@ -158,8 +158,10 @@ function finalReport(records, head, reviewer) {
     !(reports.length > 1 && timestamp(last) === timestamp(reports.at(-2))) &&
     last.state !== 'DISMISSED' &&
     (last.commit_id === undefined || last.commit_id === head) &&
+    // Only a clean LGTM approves: every finding, including non-blocking
+    // follow-ups, must be fixed before merge (Dimitri, 5 Dec 2026).
     new RegExp(
-      `^<!-- centaur:sha:${head} -->\\s*## Centaur Review\\s*(?:LGTM — no issues found\\.|Found \\*\\*\\d+\\*\\* issue\\(s\\)(?: \\(\\d+ warning\\))?\\.)\\s*### Convergence\\s*\\*\\*Recommendation:\\*\\* \x60merge\x60[^\\n]*\\n`,
+      `^<!-- centaur:sha:${head} -->\\s*## Centaur Review\\s*LGTM — no issues found\\.\\s*### Convergence\\s*\\*\\*Recommendation:\\*\\* \x60merge\x60[^\\n]*\\n`,
     ).test(body) &&
     [
       '**Recommendation:**',
@@ -167,9 +169,15 @@ function finalReport(records, head, reviewer) {
       '<!-- centaur:sha:',
       'New blocking findings:',
       'Unresolved blocking findings:',
+      'Non-blocking follow-ups:',
+      'Repeated/deferred findings:',
     ].every((marker) => body.split(marker).length === 2) &&
+    // Centaur always reports every count; each must be an exact zero line
+    // (deferred findings are not fixed findings).
     /^- New blocking findings: 0[ \t]*$/m.test(body) &&
-    /^- Unresolved blocking findings: 0[ \t]*$/m.test(body)
+    /^- Unresolved blocking findings: 0[ \t]*$/m.test(body) &&
+    /^- Non-blocking follow-ups: 0[ \t]*$/m.test(body) &&
+    /^- Repeated\/deferred findings: 0[ \t]*$/m.test(body)
   );
 }
 async function noThreads(g, c, number) {

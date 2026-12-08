@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "user_message",
+  "source": "synthetic",
+  "description": "User prompt recorded in the transcript.",
+  "message": {
+    "type": "user_message",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 9,
+    "messageId": "user-msg-fixture-1",
+    "text": "List the files in this repository."
+  }
+}

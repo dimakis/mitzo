@@ -6,6 +6,7 @@ import type {
   NativeReadIdentity,
 } from './native-file-operation.js';
 import type { LocalRepositoryReadEntry } from './local-repository-read-access.js';
+import { MAX_NATIVE_POLICY_ROOTS } from './sandbox-authority.js';
 
 export const nativePreparationObservationVersion = 'preparation-base-observation-v1' as const;
 /** Private typed protocol bounds. Generic ReadBytes/directory limits do not change. */
@@ -126,7 +127,7 @@ function array(value: unknown, max: number): unknown[] {
   });
 }
 function exclusions(value: unknown): readonly string[] {
-  const roots = array(value, 256);
+  const roots = array(value, MAX_NATIVE_POLICY_ROOTS);
   if (roots.some((root) => !path(root)) || Buffer.byteLength(JSON.stringify(roots)) > 65536)
     throw unavailable();
   return Object.freeze(roots as string[]);

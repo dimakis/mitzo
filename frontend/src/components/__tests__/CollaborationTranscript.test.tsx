@@ -702,6 +702,28 @@ it('attributes live visible text and preserves finalized answers beside a live s
   expect(screen.getByText(sharedReply.text)).toBeTruthy();
   expect(screen.getByRole('alert').textContent).toContain('Reviewer: The live reply is too large');
 });
+it('names a finished reply whose projection the host abandoned', () => {
+  const view = sharedConversationView();
+  render(
+    <MemoryRouter>
+      <CollaborationTranscript
+        projection={createCollaborationProjection(view)}
+        names={names}
+        progress={{
+          collaborationId: view.collaborationId,
+          membershipRevision: view.membershipRevision,
+          replies: [],
+          refusals: [
+            { deliveryId: uuid(5), sessionId: 'reviewer', code: 'reply_projection_failed' },
+          ],
+        }}
+      />
+    </MemoryRouter>,
+  );
+  expect(screen.getByRole('alert').textContent).toBe(
+    'Reviewer: A finished reply could not be added to this conversation. Open the agent’s own chat to read it.',
+  );
+});
 it('suppresses exactly a finalized source while another live source for the same delivery stays visible', () => {
   const view = sharedConversationView();
   render(

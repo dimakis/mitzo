@@ -218,6 +218,8 @@ for (const scope of ['new_worker_dispatch', 'publication', 'safe_point'] as cons
         return route.fulfill({
           json: item[2] ? records.find((r) => r.itemId === item[1]) : work(item[1]),
         });
+      // No Chief of Staff seat: the pinned seat row stays hidden (cos-seat.spec covers it).
+      if (path === '/api/seats') return route.fulfill({ json: { seats: [] } });
       if (path === '/api/sessions')
         return route.fulfill({
           json: {

@@ -4,14 +4,32 @@ import { expect as browserExpect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
-import { createJoinedOrdinaryApplication } from './joined-ordinary-application';
+import {
+  createJoinedOrdinaryApplication,
+  provisionedJourneyTimeout,
+  runProvisionedJourney,
+} from './joined-ordinary-application';
 import { navigateToChatMetadata, observeTaskChatReads } from './task-chat-read-observer';
 
 // UX18/21/22 bounded current-contract journey. Explicitly paused local queues
 // remain retained while cancellation and the unrelated response are exercised.
 // This does not assert full ordinary-control parity or Symposium qualification.
-it('Actual App Stop cancels only the selected unrelated outcome while retaining drafts, queues and the other native turn', async () => {
-  const h = await createJoinedOrdinaryApplication({ viewport: { width: 1280, height: 900 } });
+// The journey keeps its 90 s deadline; provisioning is bounded separately
+// (runProvisionedJourney). Every journey operation keeps its own bound.
+type JoinedApplication = Awaited<ReturnType<typeof createJoinedOrdinaryApplication>>;
+const journeyMs = 90_000;
+it(
+  'Actual App Stop cancels only the selected unrelated outcome while retaining drafts, queues and the other native turn',
+  () =>
+    runProvisionedJourney(
+      () => createJoinedOrdinaryApplication({ viewport: { width: 1280, height: 900 } }),
+      stopIsolationJourney,
+      journeyMs,
+    ),
+  provisionedJourneyTimeout(journeyMs),
+);
+
+async function stopIsolationJourney(h: JoinedApplication) {
   const { canonical, f, api, ordinary, chat, page, front, nativeSessions } = h;
   canonical.db
     .prepare(
@@ -260,4 +278,4 @@ it('Actual App Stop cancels only the selected unrelated outcome while retaining 
         2,
       ),
     );
-}, 90_000);
+}

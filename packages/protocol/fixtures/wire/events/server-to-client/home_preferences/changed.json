@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "home_preferences",
+  "source": "synthetic",
+  "description": "Home preferences changed.",
+  "message": {
+    "event": "home_preferences",
+    "data": {}
+  }
+}

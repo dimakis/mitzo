@@ -72,19 +72,21 @@ it.each([0, 3, 5, 10, 11])(
           ? { id: 42 }
           : endpoint.includes('/reviews') || endpoint.includes('/comments')
             ? []
-            : endpoint.includes('/jobs')
-              ? { total_count: 0, jobs: [] }
-              : endpoint.includes('/actions')
+            : endpoint.includes('/statuses?')
+              ? []
+              : endpoint.includes('/check-runs')
                 ? {
                     total_count: workflows,
-                    workflow_runs: Array.from({ length: workflows }, (_, i) => ({
+                    check_runs: Array.from({ length: workflows }, (_, i) => ({
                       id: i + 1,
-                      workflow_id: i + 1,
-                      run_number: 1,
-                      run_attempt: 1,
+                      name: `job ${i}`,
                       head_sha: head,
                       status: 'queued',
                       conclusion: null,
+                      started_at: null,
+                      completed_at: null,
+                      app: { id: 15368 },
+                      check_suite: { id: i + 1 },
                     })),
                   }
                 : {
@@ -125,19 +127,20 @@ it.each([0, 3, 5, 10, 11])(
       },
     );
     await runtime.reconcileDue();
-    // Opening and closing PR reads attest the principal (2 each); the runs page,
-    // reviews and comments cost one each, plus one job page per workflow run.
+    // Opening and closing PR reads attest the principal (2 each); the check-runs
+    // page, commit status, reviews, issue comments and review comments cost one
+    // each, however many workflows are running.
     const view = store.prMonitor.read('ordinary:user', 'chat', id);
     // A fresh quota epoch's background burst admits one whole collection, so
     // multi-workflow heads complete right after each reset (#1427).
-    expect(7 + workflows).toBeLessThanOrEqual(PR_MONITOR_MAX_REQUESTS);
+    expect(9).toBeLessThanOrEqual(PR_MONITOR_MAX_REQUESTS);
     expect(view.refreshState).toBe('current');
     expect(view.snapshot?.headSha).toBe(head);
     expect(view.counters.modelTurns).toBe(0);
-    expect(transport).toHaveBeenCalledTimes(7 + workflows);
-    expect(store.githubReadQuota.inspect('github:42').charged).toBe(7 + workflows);
+    expect(transport).toHaveBeenCalledTimes(9);
+    expect(store.githubReadQuota.inspect('github:42').charged).toBe(9);
     await runtime.close();
     await runtime.reconcileDue();
-    expect(transport).toHaveBeenCalledTimes(7 + workflows);
+    expect(transport).toHaveBeenCalledTimes(9);
   },
 );

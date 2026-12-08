@@ -1,0 +1,16 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "workload_item_created",
+  "source": "synthetic",
+  "description": "Workload item created.",
+  "message": {
+    "type": "workload_item_created",
+    "item": {
+      "id": "work-fixture-1",
+      "title": "Fixture item",
+      "status": "open"
+    }
+  }
+}

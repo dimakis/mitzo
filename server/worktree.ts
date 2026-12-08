@@ -24,6 +24,7 @@ import {
   WORKTREE_GIT_TIMEOUT_MS,
   WORKTREE_REMOVE_TIMEOUT_MS,
 } from './constants.js';
+import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import { createLogger } from './logger.js';
 import type { WorktreeCleanupPolicy } from './development-isolation.js';
 
@@ -365,6 +366,8 @@ export function createWorktree(
     return worktreePath;
   }
 
+  // Only a new checkout allocates disk; reattaching above must stay possible.
+  assertDiskSpaceForAllocation('workspace', dir);
   const startPoint = opts?.startPoint ?? fetchWorktreeBaseSync(baseRepo);
   try {
     execFileSync(
@@ -444,6 +447,8 @@ export async function createWorktreeAsync(
   if (safeGit && opts?.safeLocalRequireExisting)
     throw Error('Completed worktree is missing; preserve its original completion history');
 
+  // Only a new checkout allocates disk; reattaching above must stay possible.
+  assertDiskSpaceForAllocation('workspace', dir);
   const startPoint = opts?.startPoint ?? (await fetchWorktreeBase(baseRepo, opts?.abortSignal));
   const checkout = safeGit ? ['--no-checkout'] : [];
   if (safeGit && opts?.safeLocalRequireNew) {
@@ -730,7 +735,8 @@ export async function hasUncommittedWorkAsync(worktreePath: string): Promise<str
   }
 }
 
-/** Legacy inventory only. Age/status never grants retirement authority. */
+/** Legacy inventory only. Age/status never grants retirement authority here;
+ * reclamation is owned by the disk retention policy (disk-retention.ts). */
 export interface WorktreeCleanupSummary {
   policy: WorktreeCleanupPolicy;
   scanned: number;

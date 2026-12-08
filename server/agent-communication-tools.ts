@@ -1,6 +1,7 @@
 import { retainCallbackOutcome, copyCallbackOutcome } from './turn-callbacks.js';
 import { z } from 'zod';
 import { waitForChange } from './wait-for-change.js';
+import { routeSeatSend } from './seat-term-guard.js';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentMessageSendSchema, agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
 import {
@@ -228,7 +229,8 @@ export function sessionAgentCommunicationTools(owners: Owners) {
       let effectsStarted = false;
       const { input, source, captured, operation, connectionId } = (() => {
         try {
-          const input = AgentCommunicationInput.parse(raw);
+          // Messages to a seat (or a retired seat term) reach its current term.
+          const input = routeSeatSend(AgentCommunicationInput.parse(raw));
           const source = owners.registry.findBySessionId(owners.conversationId);
           if (
             !source ||

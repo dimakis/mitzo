@@ -189,9 +189,12 @@ export class PrMonitorConsent {
     });
     return result;
   }
+  /** `terminal` admits a finished (merged or closed) subscription for delivery
+   * of its final milestone wake only; observation always requires watching. */
   capture(
     conversationId: string,
     subscriptionId: string,
+    terminal = false,
   ): (() => void) & { authority: PrMonitorAuthority } {
     const saved = this.ports.store.authority(subscriptionId, 'pr-watch');
     if (!saved) throw Error('authority_unavailable');
@@ -213,7 +216,8 @@ export class PrMonitorConsent {
             id: current.issuer.authSessionId,
             expiresAt: current.issuer.authExpiresAt,
           })) ||
-        s.lifecycle !== 'watching' ||
+        (s.lifecycle !== 'watching' &&
+          !(terminal && (s.lifecycle === 'merged' || s.lifecycle === 'closed'))) ||
         s.watch?.id !== current.id ||
         s.watch.revision !== current.revision
       )

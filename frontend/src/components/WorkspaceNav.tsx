@@ -45,7 +45,9 @@ export function WorkspaceNav({ desktop = false }: { desktop?: boolean }) {
           (label === 'Chats' &&
             (pathname === '/chat' || pathname.startsWith('/chat/') || chatTerminal)) ||
           (label === 'Connections' && pathname === '/connections') ||
-          (label === 'More' && ['/mockups', '/sandboxes'].includes(pathname)) ||
+          (label === 'More' &&
+            (['/mockups', '/sandboxes', '/pull-requests'].includes(pathname) ||
+              pathname.startsWith('/pull-requests/'))) ||
           (!desktop &&
             label === 'More' &&
             !chatTerminal &&

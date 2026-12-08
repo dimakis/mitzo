@@ -90,7 +90,9 @@ export function finalKnowledgeApproval(
     latest.state !== 'DISMISSED' &&
     new RegExp(
       `^<!-- centaur:sha:${head} -->\\s*## Centaur Review\\s*` +
-        '(?:LGTM — no issues found\\.|Found \\*\\*\\d+\\*\\* issue\\(s\\)(?: \\(\\d+ warning\\))?\\.)\\s*### Convergence\\s*' +
+        // Only a clean LGTM approves: every finding, including non-blocking
+        // follow-ups, must be fixed before merge (Dimitri, 5 Dec 2026).
+        'LGTM — no issues found\\.\\s*### Convergence\\s*' +
         '\\*\\*Recommendation:\\*\\* `merge`[^\\n]*\\n',
     ).test(body) &&
     body.split('**Recommendation:**').length === 2 &&
@@ -99,7 +101,13 @@ export function finalKnowledgeApproval(
     body.split('New blocking findings:').length === 2 &&
     body.split('Unresolved blocking findings:').length === 2 &&
     /^- New blocking findings: 0[ \t]*$/m.test(body) &&
-    /^- Unresolved blocking findings: 0[ \t]*$/m.test(body)
+    /^- Unresolved blocking findings: 0[ \t]*$/m.test(body) &&
+    // Centaur always reports these counts; each must appear exactly once with
+    // an exact zero (deferred findings are not fixed findings).
+    body.split('Non-blocking follow-ups:').length === 2 &&
+    body.split('Repeated/deferred findings:').length === 2 &&
+    /^- Non-blocking follow-ups: 0[ \t]*$/m.test(body) &&
+    /^- Repeated\/deferred findings: 0[ \t]*$/m.test(body)
   );
 }
 /** Host-only adapter. Saving a review, accepting a source and consumer publication stay distinct. */

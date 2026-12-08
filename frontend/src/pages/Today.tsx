@@ -5,6 +5,7 @@ import { useSessionList } from '../hooks/useSessionList';
 import { useSessionSearch } from '../hooks/useSessionSearch';
 import { useHomePreferences } from '../hooks/useHomePreferences';
 import { HomePins } from '../components/HomePins';
+import { CosSeatsSection } from '../components/CosSeatCard';
 import { DailyQuoteLink } from '../components/DailyQuoteLink';
 import { recordTitle } from '../lib/record-title';
 import '../styles/home.css';
@@ -51,8 +52,13 @@ export function Today() {
       apiFetch(`/api/briefings/latest?date=${today}`)
         .then((response) => (response.ok ? response.json() : null))
         .then((result: Briefing | null) => {
+          // Only a dated briefing counts; a malformed reply must not print "Invalid Date".
+          const valid =
+            !!result &&
+            typeof result.path === 'string' &&
+            Number.isFinite(Date.parse(result.generatedAt));
           if (!cancelled && request === briefingRequest.current)
-            setBriefing({ date: today, result });
+            setBriefing({ date: today, result: valid ? result : null });
         })
         .catch(() => {
           if (!cancelled && request === briefingRequest.current)
@@ -128,76 +134,81 @@ export function Today() {
           )}
         </section>
       ) : (
+        // The grid sizes from its own width (a container), not the viewport: side
+        // panels can leave a wide window with a narrow page.
         <div className="today-home-grid">
-          <div>
-            <HomePins sessions={sessions} />
-            <section className="today-section" aria-labelledby="recent-title">
-              <div className="workspace-section-heading">
-                <h2 id="recent-title">Recent sessions</h2>
-                <Link to="/sessions">All sessions</Link>
-              </div>
-              {!loading && sessionsError && (
-                <div className="workspace-load-error" role="alert">
-                  <span>{sessionsError}</span>
-                  <button type="button" onClick={retrySessions}>
-                    Try again
-                  </button>
+          <div className="today-home-layout">
+            <CosSeatsSection sessions={sessions} />
+            <div className="today-home-main">
+              <HomePins sessions={sessions} />
+              <section className="today-section" aria-labelledby="recent-title">
+                <div className="workspace-section-heading">
+                  <h2 id="recent-title">Recent sessions</h2>
+                  <Link to="/sessions">All sessions</Link>
                 </div>
-              )}
-              {loading ? (
-                <p role="status">Loading recent chats…</p>
-              ) : recent.length === 0 ? (
-                !sessionsError && (
-                  <p className="workspace-muted">Your conversations will appear here.</p>
-                )
-              ) : (
-                recent.map((session) => (
-                  <Link
-                    className="workspace-record home-record"
-                    key={session.id}
-                    to={`/chat/${encodeURIComponent(session.id)}`}
-                  >
-                    <span>
-                      <strong>{recordTitle(session.summary || 'Untitled session')}</strong>
-                      <small>
-                        {session.isActive ? 'Active · ' : ''}
-                        {formatRelativeTime(session.lastModified)}
-                      </small>
-                      {showContext && <SessionContextUsage usage={session.contextUsage} />}
-                    </span>
-                    <span aria-hidden="true">
-                      <UiIcon name="forward" size={16} />
-                    </span>
-                  </Link>
-                ))
-              )}
+                {!loading && sessionsError && (
+                  <div className="workspace-load-error" role="alert">
+                    <span>{sessionsError}</span>
+                    <button type="button" onClick={retrySessions}>
+                      Try again
+                    </button>
+                  </div>
+                )}
+                {loading ? (
+                  <p role="status">Loading recent chats…</p>
+                ) : recent.length === 0 ? (
+                  !sessionsError && (
+                    <p className="workspace-muted">Your conversations will appear here.</p>
+                  )
+                ) : (
+                  recent.map((session) => (
+                    <Link
+                      className="workspace-record home-record"
+                      key={session.id}
+                      to={`/chat/${encodeURIComponent(session.id)}`}
+                    >
+                      <span>
+                        <strong>{recordTitle(session.summary || 'Untitled session')}</strong>
+                        <small>
+                          {session.isActive ? 'Active · ' : ''}
+                          {formatRelativeTime(session.lastModified)}
+                        </small>
+                        {showContext && <SessionContextUsage usage={session.contextUsage} />}
+                      </span>
+                      <span aria-hidden="true">
+                        <UiIcon name="forward" size={16} />
+                      </span>
+                    </Link>
+                  ))
+                )}
+              </section>
+            </div>
+            <section className="today-brief home-brief" aria-labelledby="brief-title">
+              <p className="workspace-eyebrow">Your saved daily brief</p>
+              <h2 id="brief-title">Morning briefing</h2>
+              <p>Calendar updates, meeting context and the details worth a closer look.</p>
+              <p className="workspace-muted">
+                {briefingResult
+                  ? `Briefing prepared at ${new Date(briefingResult.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
+                  : 'No saved briefing for today yet.'}
+              </p>
+              <div className="workspace-actions">
+                {briefingResult && (
+                  <>
+                    <Link className="home-secondary" to={`/briefings/${today}`}>
+                      Read briefing
+                    </Link>
+                    <Link className="workspace-text-link" to={`/briefings/${today}?ask=1`}>
+                      Ask {home.preferences?.names.briefing || 'Minion'}
+                    </Link>
+                  </>
+                )}
+                <Link className="workspace-text-link" to="/calendar">
+                  Open calendar
+                </Link>
+              </div>
             </section>
           </div>
-          <section className="today-brief home-brief" aria-labelledby="brief-title">
-            <p className="workspace-eyebrow">Your saved daily brief</p>
-            <h2 id="brief-title">Morning briefing</h2>
-            <p>Calendar updates, meeting context and the details worth a closer look.</p>
-            <p className="workspace-muted">
-              {briefingResult
-                ? `Briefing prepared at ${new Date(briefingResult.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
-                : 'No saved briefing for today yet.'}
-            </p>
-            <div className="workspace-actions">
-              {briefingResult && (
-                <>
-                  <Link className="home-secondary" to={`/briefings/${today}`}>
-                    Read briefing
-                  </Link>
-                  <Link className="workspace-text-link" to={`/briefings/${today}?ask=1`}>
-                    Ask {home.preferences?.names.briefing || 'Minion'}
-                  </Link>
-                </>
-              )}
-              <Link className="workspace-text-link" to="/calendar">
-                Open calendar
-              </Link>
-            </div>
-          </section>
         </div>
       )}
     </main>
