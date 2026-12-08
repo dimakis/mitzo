@@ -222,21 +222,23 @@ export function sessionLedgerTools(
                 causeType: cause instanceof Error ? cause.name : typeof cause,
               });
             }
-            // The term registered a chat that had asked to join: its request
-            // is approved by that row, so settle the operator's Inbox card.
-            for (const id of receipt.approvedBindings ?? [])
-              try {
-                selected!.bindingDecided?.(seats.bindingRequest(id));
-              } catch (cause) {
-                log.warn('Seat binding notice not settled', {
-                  stage: 'seat_binding_notice',
-                  code: 'seat_binding_notice_failed',
-                  sessionId,
-                  requestId: id,
-                  causeType: cause instanceof Error ? cause.name : typeof cause,
-                });
-              }
           }
+          // The term registered a chat that had asked to join: its request is
+          // approved by that row, so settle the operator's Inbox card. A replay
+          // re-derives them, so an interrupted first call is settled on retry
+          // (settling an already settled card changes nothing).
+          for (const id of receipt.approvedBindings ?? [])
+            try {
+              selected!.bindingDecided?.(seats.bindingRequest(id));
+            } catch (cause) {
+              log.warn('Seat binding notice not settled', {
+                stage: 'seat_binding_notice',
+                code: 'seat_binding_notice_failed',
+                sessionId,
+                requestId: id,
+                causeType: cause instanceof Error ? cause.name : typeof cause,
+              });
+            }
           assert(true);
           return { content: JSON.stringify(receipt), isError: false };
         }

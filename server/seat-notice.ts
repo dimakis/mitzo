@@ -1,4 +1,4 @@
-import type { SeatRecord } from '@mitzo/protocol';
+import type { SeatBindingRequest, SeatRecord } from '@mitzo/protocol';
 import type { ChatRepositoryEvidence, SeatLedgerRuntime } from './session-ledger-tools.js';
 
 /**
@@ -35,6 +35,10 @@ export interface SeatNotice {
   seats: string[];
 }
 
+type MergeOrderOwner = NonNullable<
+  ReturnType<ReturnType<SeatLedgerRuntime['seats']['mergeOrderOwners']>['get']>
+>;
+
 const chatLink = (title: string, chatId: string) =>
   `[${title}](/chat/${encodeURIComponent(chatId)})`;
 
@@ -59,8 +63,8 @@ function seatSection(
   runtime: SeatLedgerRuntime,
   seat: SeatRecord,
   touched: Array<{ repo: string; paths?: readonly string[]; evidence: ChatRepositoryEvidence[] }>,
-  owners: ReturnType<SeatLedgerRuntime['seats']['mergeOrderOwners']>,
-  pending: string[],
+  ownerOf: (repo: string) => MergeOrderOwner | 'other_class' | undefined,
+  pending: SeatBindingRequest[],
 ) {
   const address = runtime.capabilities?.seatAddress;
   const term = seat.currentTerm;
@@ -82,18 +86,28 @@ function seatSection(
       : `- The seat has no current term. Ask Dimitri before merging in ${shown.length === 1 ? 'this repository' : 'these repositories'}.`,
   ];
   for (const entry of shown) {
-    const owner = owners.get(entry.repo.toLowerCase());
+    const owner = ownerOf(entry.repo);
     lines.push(
-      owner
-        ? `- Landing turns in ${entry.repo}: the ${owner.title} seat sequences them. When your PR is otherwise ready, ask ${reach(owner.seat, owner.termChatId)} for your landing turn; at your turn run gh pr update-branch once, wait for CI and a clean LGTM on the new head, then merge. Never merge out of order.`
-        : `- Landing turns in ${entry.repo}: no seat sequences them; still update your branch to current main before merging.`,
+      owner === 'other_class'
+        ? // Sequenced by a seat of the class this chat cannot join: never named.
+          `- Landing turns in ${entry.repo}: they are sequenced, but not by a seat this chat can join. Ask Dimitri for your landing turn before merging. Never merge out of order.`
+        : owner
+          ? `- Landing turns in ${entry.repo}: the ${owner.title} seat sequences them. When your PR is otherwise ready, ask ${reach(owner.seat, owner.termChatId)} for your landing turn; at your turn run gh pr update-branch once, wait for CI and a clean LGTM on the new head, then merge. Never merge out of order.`
+          : `- Landing turns in ${entry.repo}: no seat sequences them; still update your branch to current main before merging.`,
     );
   }
+  const workerRequests = pending.filter((request) => request.role === 'worker');
+  const termRequests = pending.filter((request) => request.role === 'term');
   lines.push(
     `- Merge rule (Dimitri, 5 Dec 2026): merge only when ALL CI checks pass and Centaur says "LGTM — no issues found" on the exact head, with every finding fixed (non-blocking follow-ups included) and 0 unresolved review threads, on a base that is current main; only through the merge gate (python3 -m mgmt_lib.pr_merge_gate OWNER/REPO N --merge). Never admin-merge, force-push to protected branches or deploy.`,
-    pending.length
-      ? `- Your request to join (${pending.join(', ')}) is pending: the current term can register you, or the operator approves it in Mitzo. Retry the same Ledger request_binding call to check; do not act as the seat until then.`
+    workerRequests.length
+      ? `- Your request to join as a worker (${workerRequests.map((request) => request.id).join(', ')}) is pending: the current term can register you, or the operator approves it in Mitzo. Retry the same Ledger request_binding call to check; do not act as the seat until then.`
       : `- To join as a worker: Ledger request_binding {seatId: "${seat.id}", role: "worker", workerRole, reason, requestId}. The current term can register you directly, or the operator approves it in Mitzo; once joined, the seat context replaces this notice.`,
+    ...(termRequests.length
+      ? [
+          `- Your request to become the term (${termRequests.map((request) => request.id).join(', ')}) is pending with the operator; only the operator decides term requests. Do not act as the seat until it is approved.`,
+        ]
+      : []),
   );
   return lines.join('\n');
 }
@@ -129,6 +143,15 @@ export function observeSeatNotice(
   }
   if (!evidence.size) return undefined;
   const owners = seats.mergeOrderOwners();
+  // The owner of a repository's landing turns, unless it is a seat of the
+  // class this chat cannot join (then it is never named).
+  const ownerOf = (repo: string) => {
+    const owner = owners.get(repo.toLowerCase());
+    if (!owner) return undefined;
+    return classes.size && !classes.has(seats.seat(owner.seat).seatClass)
+      ? ('other_class' as const)
+      : owner;
+  };
   const sequences = (seat: SeatRecord, touched: Array<{ repo: string }>) =>
     touched.some((entry) => owners.get(entry.repo.toLowerCase())?.seat === seat.id);
   const matched = candidates
@@ -156,8 +179,8 @@ export function observeSeatNotice(
         runtime,
         seat,
         touched,
-        owners,
-        pending.filter((request) => request.seat === seat.id).map((request) => request.id),
+        ownerOf,
+        pending.filter((request) => request.seat === seat.id),
       ),
     )
     .join('\n\n');

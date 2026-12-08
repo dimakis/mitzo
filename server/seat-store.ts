@@ -930,6 +930,18 @@ export class SeatStore {
     ).map(binding);
   }
 
+  /** Worker requests approved by the Workers write at this revision (its new rows). */
+  private bindingsApprovedBy(seatId: string, workersRevision: number): string[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT id FROM seat_binding_requests WHERE seat_id=? AND role='worker' AND status='approved'
+             AND json_extract(result,'$.workersRevision')=? ORDER BY requested_at`,
+        )
+        .all(seatId, workersRevision) as { id: string }[]
+    ).map((row) => row.id);
+  }
+
   /** Record the operator's decision. The caller applies an approval's effect first. */
   decideBinding(
     id: string,
@@ -1876,6 +1888,10 @@ export class SeatStore {
                 requestId: input.requestId,
               },
             );
+          // A retry re-derives the requests that write approved, so a caller
+          // interrupted before settling their Inbox cards can settle them now.
+          const approvedBindings =
+            prior.ledger === 'workers' ? this.bindingsApprovedBy(seat.id, prior.revision) : [];
           return {
             status: 'replayed',
             seat: seat.id,
@@ -1885,6 +1901,7 @@ export class SeatStore {
             updatedBy: prior.updated_by,
             updatedAt: prior.updated_at,
             entries: JSON.parse(prior.entries).length,
+            ...(approvedBindings.length ? { approvedBindings } : {}),
           };
         }
         const role = this.memberships(input.chatId).find((entry) => entry.seat === seat.id)?.role;

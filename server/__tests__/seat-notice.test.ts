@@ -232,7 +232,55 @@ describe('seat notice for chats with no seat role', () => {
       reason: 'PR #1600',
     });
     expect(observeSeatContext('dev-1')!.instructions).toContain(
-      `Your request to join (${request.id}) is pending`,
+      `Your request to join as a worker (${request.id}) is pending: the current term can register you`,
+    );
+  });
+
+  it('tells a chat with a pending term request that only the operator decides it', () => {
+    evidence.set('dev-1', [pr(1600)]);
+    const { request } = seats.requestBinding({
+      id: uuid(),
+      seatId: 'mitzo',
+      chatId: 'dev-1',
+      role: 'term',
+      reason: 'take over the seat',
+    });
+    const text = observeSeatContext('dev-1')!.instructions;
+    expect(text).toContain(
+      `Your request to become the term (${request.id}) is pending with the operator; only the operator decides term requests.`,
+    );
+    expect(text).not.toContain('Your request to join as a worker');
+  });
+
+  it('never names a sequencing seat of the other class, even through a shared repository', () => {
+    // Personal CoS sequences dimakis/garden; Work CoS lists it too.
+    seats.updateSeat('personal-cos', {
+      repositories: [{ repo: 'dimakis/garden', mergeOrder: true }],
+    });
+    seats.updateSeat('work-cos', { repositories: [{ repo: 'dimakis/garden' }] });
+    seats.startTerm({
+      seatId: 'personal-cos',
+      chatId: 'home-term',
+      reason: 'operator bind',
+      expectedTerm: 0,
+      requestId: uuid(),
+    });
+    // A chat that has been in a work seat.
+    seats.registerWorker({ seatId: 'work-cos', chatId: 'office', role: 'r', requestId: uuid() });
+    seats.removeWorker({ seatId: 'work-cos', chatId: 'office', requestId: uuid() });
+    evidence.set('office', [{ repo: 'dimakis/garden', via: 'branch' }]);
+    const text = observeSeatContext('office')!.instructions;
+    expect(text).toContain('# Seat notice: Work CoS');
+    expect(text).toContain(
+      'Landing turns in dimakis/garden: they are sequenced, but not by a seat this chat can join. Ask Dimitri',
+    );
+    expect(text).not.toContain('Personal CoS');
+    expect(text).not.toContain('personal-cos');
+    expect(text).not.toContain('home-term');
+    // A chat with no seat history may be told who sequences it.
+    evidence.set('fresh', [{ repo: 'dimakis/garden', via: 'branch' }]);
+    expect(observeSeatContext('fresh')!.instructions).toContain(
+      'the Personal CoS seat sequences them',
     );
   });
 
@@ -252,7 +300,10 @@ describe('seat notice for chats with no seat role', () => {
     expect(observeSeatContext('dev-1')).toBeUndefined();
   });
 
-  it('keeps seat context when the evidence source fails', () => {
+  it('keeps a former member its seat context when the evidence source fails', () => {
+    // A removed worker is the case where seat context and notice are built together.
+    seats.registerWorker({ seatId: 'mitzo', chatId: 'former', role: 'r', requestId: uuid() });
+    seats.removeWorker({ seatId: 'mitzo', chatId: 'former', requestId: uuid() });
     release();
     release = installSeatLedgerRuntime({
       seats,
@@ -269,6 +320,9 @@ describe('seat notice for chats with no seat role', () => {
       },
     });
     expect(observeSeatContext('dev-1')).toBeUndefined();
+    const former = observeSeatContext('former')!;
+    expect(former.instructions).toContain('you are no longer a registered worker');
+    expect(former.instructions).not.toContain('Seat notice');
     expect(observeSeatContext('term-1')!.instructions).toContain('you are its current term');
   });
 });
