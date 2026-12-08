@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname, sep } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
@@ -141,16 +142,28 @@ function causedBy(cause: unknown, reason: unknown): boolean {
   return false;
 }
 
-/** Failures already reported by an inner phase, so an outer phase that only
- * propagates the same error names that phase instead of repeating its chain. */
-const reportedFailures = new WeakMap<object, Phase>();
-function reportedBy(cause: unknown): Phase | undefined {
+/** The active phase and its enclosing phases, across awaits. */
+interface PhaseFrame {
+  readonly phase: Phase;
+  readonly parent: PhaseFrame | undefined;
+}
+const phaseStack = new AsyncLocalStorage<PhaseFrame>();
+/** Failures already reported, with the frame of the phase that reported them.
+ * An outer phase propagating the same error names that phase instead of
+ * repeating its chain, but only when the reporter is actually nested inside
+ * it: a shared object such as a long-lived signal's abort reason, thrown by
+ * sibling or concurrent phases, keeps each phase's own record. */
+const reportedFailures = new WeakMap<object, PhaseFrame>();
+function reportedBy(cause: unknown, frame: PhaseFrame): Phase | undefined {
   try {
     const seen = new Set<unknown>();
     for (let error = cause; error !== undefined && seen.size < 16;) {
       if (typeof error !== 'object' || error === null || seen.has(error)) break;
-      const phase = reportedFailures.get(error);
-      if (phase) return phase;
+      const reporter = reportedFailures.get(error);
+      if (reporter) {
+        for (let ancestor = reporter.parent; ancestor; ancestor = ancestor.parent)
+          if (ancestor === frame) return reporter.phase;
+      }
       seen.add(error);
       error = (error as { cause?: unknown }).cause;
     }
@@ -162,8 +175,9 @@ function reportedBy(cause: unknown): Phase | undefined {
 function beginPhase(phase: Phase) {
   const observation = beginOperationObservation(`local_codex.${phase}`),
     start = performance.now();
+  const frame: PhaseFrame = { phase, parent: phaseStack.getStore() };
   return {
-    run: observation.run,
+    run: <T>(work: () => T): T => phaseStack.run(frame, () => observation.run(work)),
     end(
       outcome: 'success' | 'failed' | 'cancelled',
       failure?: { cause: unknown; abortReason?: unknown },
@@ -186,7 +200,7 @@ function beginPhase(phase: Phase) {
         // The innermost failing phase carries the bounded chains; an outer
         // phase propagating the same error names it instead of repeating them.
         if (outcome !== 'success') {
-          const propagatedFrom = failure ? reportedBy(failure.cause) : undefined;
+          const propagatedFrom = failure ? reportedBy(failure.cause, frame) : undefined;
           log.warn('Local Codex phase completed', {
             phase,
             elapsedMs,
@@ -216,7 +230,7 @@ function beginPhase(phase: Phase) {
             typeof failure.cause === 'object' &&
             failure.cause !== null
           )
-            reportedFailures.set(failure.cause, phase);
+            reportedFailures.set(failure.cause, frame);
         } else if (elapsedMs >= 500)
           log.info('Local Codex phase completed', { phase, elapsedMs, outcome });
       } catch {

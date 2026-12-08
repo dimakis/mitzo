@@ -202,6 +202,27 @@ it('logs the cause chain once at the innermost phase and tags outer phases as pr
   }
 });
 
+it('keeps the own chain of a sibling phase that fails with a shared abort reason', async () => {
+  diagnosticLog.warn.mockClear();
+  // One long-lived signal: throwIfAborted throws the same reason object everywhere.
+  const controller = new AbortController();
+  controller.abort(new DOMException('owner retired', 'AbortError'));
+  const fail = async () => controller.signal.throwIfAborted();
+  for (const phase of ['workspace_check', 'host_tool_admission'] as const)
+    await expect(observeLocalCodexPhase(phase, fail, controller.signal)).rejects.toBe(
+      controller.signal.reason,
+    );
+  const entries = diagnosticLog.warn.mock.calls.map(([, data]) => data);
+  expect(entries.map((entry) => entry.phase)).toEqual(['workspace_check', 'host_tool_admission']);
+  for (const entry of entries) {
+    expect(entry).toMatchObject({
+      outcome: 'cancelled',
+      causeChain: ['DOMException:AbortError'],
+    });
+    expect(entry).not.toHaveProperty('propagatedFrom');
+  }
+});
+
 it('falls back instead of dropping the record when an error getter throws', async () => {
   diagnosticLog.warn.mockClear();
   const exotic = new Error('exotic');
