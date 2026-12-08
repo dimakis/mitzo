@@ -42,7 +42,12 @@ type Phase =
   | 'sdk_startup_knowledge'
   | 'sdk_startup_project'
   | 'sdk_startup_authority'
-  | 'workspace_revalidation';
+  | 'workspace_revalidation'
+  // Sub-stages of one workspace check, so a slow check names its cost.
+  | 'workspace_credential_proof'
+  | 'workspace_physical_read'
+  | 'workspace_reader_capture'
+  | 'workspace_topology_read';
 const log = createLogger('local-codex-dispatch');
 // This module lives at <root>/server/*.ts in source runs and <root>/dist/*.js
 // when built, so its grandparent directory is the Mitzo installation root.
@@ -80,12 +85,45 @@ export function localCodexCauseSite(cause: unknown): string | undefined {
   }
   return undefined;
 }
+/** Bounded shape of a cause chain: error class, DOMException name and a short
+ * code only, innermost last, e.g. `["Error", "DOMException:AbortError"]`. A
+ * wrapper such as `unavailable(cause)` otherwise hides whether the original
+ * failure was an abort, a system error or a refused check. Messages, paths and
+ * data are never recorded. */
+export function localCodexCauseChain(cause: unknown): string[] {
+  const chain: string[] = [];
+  const seen = new Set<unknown>();
+  for (let error = cause; error !== undefined && chain.length < 8;) {
+    if (seen.has(error)) break;
+    seen.add(error);
+    if (!(error instanceof Error) && !(error instanceof DOMException)) {
+      chain.push(error === null ? 'null' : typeof error);
+      break;
+    }
+    const type = /^[A-Za-z][\w$]{0,40}$/.test(error.constructor?.name ?? '')
+      ? error.constructor.name
+      : 'Error';
+    const name = error instanceof DOMException && /^\w{1,40}$/.test(error.name) ? error.name : '';
+    // DOMException codes are legacy numbers implied by its name.
+    const code = name ? undefined : (error as { code?: unknown }).code;
+    const codeText =
+      (typeof code === 'string' && /^[\w.-]{1,40}$/.test(code)) || Number.isSafeInteger(code)
+        ? String(code)
+        : '';
+    chain.push(type + (name ? `:${name}` : '') + (codeText ? `(${codeText})` : ''));
+    error = (error as { cause?: unknown }).cause;
+  }
+  return chain;
+}
 function beginPhase(phase: Phase) {
   const observation = beginOperationObservation(`local_codex.${phase}`),
     start = performance.now();
   return {
     run: observation.run,
-    end(outcome: 'success' | 'failed', failure?: { cause: unknown }) {
+    end(
+      outcome: 'success' | 'failed' | 'cancelled',
+      failure?: { cause: unknown; abortReason?: unknown },
+    ) {
       try {
         const elapsedMs = Math.round(performance.now() - start);
         if (failure) {
@@ -98,7 +136,10 @@ function beginPhase(phase: Phase) {
         }
         observation.annotate({ 'phase.elapsed_ms': elapsedMs, 'phase.outcome': outcome });
         observation.end(outcome === 'failed');
-        if (outcome === 'failed')
+        // A phase interrupted because its own operation signal ended (its turn
+        // closed, its admission timed out) is reported as cancelled with the
+        // abort reason, so it is not mistaken for the check itself failing.
+        if (outcome !== 'success')
           log.warn('Local Codex phase completed', {
             phase,
             elapsedMs,
@@ -111,6 +152,10 @@ function beginPhase(phase: Phase) {
                     const causeSite = localCodexCauseSite(failure.cause);
                     return causeSite ? { causeSite } : {};
                   })(),
+                  causeChain: localCodexCauseChain(failure.cause),
+                  ...(outcome === 'cancelled'
+                    ? { abortReasonChain: localCodexCauseChain(failure.abortReason) }
+                    : {}),
                 }
               : {}),
           });
@@ -123,11 +168,17 @@ function beginPhase(phase: Phase) {
     },
   };
 }
-/** Bounded phase names only: no prompts, paths, credential material or provider errors. */
-export async function observeLocalCodexPhase<T>(phase: Phase, work: () => Promise<T>): Promise<T> {
+/** Bounded phase names only: no prompts, paths, credential material or provider errors.
+ * `signal` is the phase's own operation signal: a failure after it aborted is
+ * reported as `cancelled`. */
+export async function observeLocalCodexPhase<T>(
+  phase: Phase,
+  work: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
   const observation = beginPhase(phase);
-  let outcome: 'success' | 'failed' = 'success';
-  let failure: { cause: unknown } | undefined;
+  let outcome: 'success' | 'failed' | 'cancelled' = 'success';
+  let failure: { cause: unknown; abortReason?: unknown } | undefined;
   try {
     const result = await observation.run(work);
     // A native dynamic-tool failure is a fulfilled RPC with success:false.
@@ -143,8 +194,9 @@ export async function observeLocalCodexPhase<T>(phase: Phase, work: () => Promis
     }
     return result;
   } catch (error) {
-    outcome = 'failed';
-    failure = { cause: error };
+    const aborted = signal?.aborted === true;
+    outcome = aborted ? 'cancelled' : 'failed';
+    failure = aborted ? { cause: error, abortReason: signal!.reason } : { cause: error };
     throw error;
   } finally {
     observation.end(outcome, failure);

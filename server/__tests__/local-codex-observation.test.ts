@@ -11,6 +11,7 @@ import {
   observeLocalCodexPhase,
   observeLocalCodexSyncPhase,
   localCodexCauseSite,
+  localCodexCauseChain,
 } from '../local-codex-observation.js';
 import { FrozenHostCodexExecutable } from '../frozen-host-codex-executable.js';
 import { mkdtempSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -99,6 +100,69 @@ it('names the innermost cause site of an uncoded phase failure without its messa
   );
   expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toContain('SECRET');
   expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toContain(installation);
+});
+
+it('records the bounded cause chain of a wrapped failure without messages', async () => {
+  diagnosticLog.warn.mockClear();
+  const abort = new DOMException('SECRET aborted /private/account', 'AbortError');
+  const inner = Object.assign(new Error('SECRET inner', { cause: abort }), { code: 'EIO' });
+  const failure = new Error('Owned local Codex runtime unavailable', { cause: inner });
+  await expect(
+    observeLocalCodexPhase('workspace_check', async () => {
+      throw failure;
+    }),
+  ).rejects.toBe(failure);
+  expect(diagnosticLog.warn).toHaveBeenCalledWith(
+    'Local Codex phase completed',
+    expect.objectContaining({
+      phase: 'workspace_check',
+      outcome: 'failed',
+      causeChain: ['Error', 'Error(EIO)', 'DOMException:AbortError'],
+    }),
+  );
+  expect(localCodexCauseChain('plain string')).toEqual(['string']);
+  expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toMatch(/SECRET|private\/account/);
+});
+
+it('reports a phase that failed after its own signal aborted as cancelled with the abort reason', async () => {
+  diagnosticLog.warn.mockClear();
+  const controller = new AbortController();
+  controller.abort(new DOMException('turn closed', 'AbortError'));
+  const failure = new Error('Owned local Codex runtime unavailable');
+  await expect(
+    observeLocalCodexPhase(
+      'workspace_check',
+      async () => {
+        throw failure;
+      },
+      controller.signal,
+    ),
+  ).rejects.toBe(failure);
+  expect(diagnosticLog.warn).toHaveBeenCalledWith(
+    'Local Codex phase completed',
+    expect.objectContaining({
+      phase: 'workspace_check',
+      outcome: 'cancelled',
+      causeChain: ['Error'],
+      abortReasonChain: ['DOMException:AbortError'],
+    }),
+  );
+  diagnosticLog.warn.mockClear();
+  // A live signal keeps an ordinary failure classified as failed.
+  await expect(
+    observeLocalCodexPhase(
+      'workspace_check',
+      async () => {
+        throw failure;
+      },
+      new AbortController().signal,
+    ),
+  ).rejects.toBe(failure);
+  expect(diagnosticLog.warn).toHaveBeenCalledWith(
+    'Local Codex phase completed',
+    expect.objectContaining({ outcome: 'failed' }),
+  );
+  expect(diagnosticLog.warn.mock.calls[0][1]).not.toHaveProperty('abortReasonChain');
 });
 
 it('reads only real installation frames and falls back to an outer product site', () => {
