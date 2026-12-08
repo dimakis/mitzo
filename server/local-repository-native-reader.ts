@@ -40,6 +40,7 @@ import {
   type NativePreparationObservationScratch,
 } from './native-preparation-observation.js';
 import { preparedTopologyInput } from './native-repository-topology.js';
+import { observeLocalCodexPhase } from './local-codex-observation.js';
 import type { RepositoryTaskCheckout } from './repository-task-checkout.js';
 
 const unavailable = (cause?: unknown) =>
@@ -217,28 +218,35 @@ export async function captureLocalRepositoryReader(
           'VerifyRepositoryObservation',
         ].includes(input.operation);
         const run = observation ? executePrivateRepositoryObservation : executeSandboxedCommand;
-        const result = await run({
-          requestJson: request.requestJson,
-          command: request.command,
-          cwd: directory,
-          writableRoots: [directory],
-          deniedRoots: observation ? [...input.repositoryPlan.deniedRoots] : [...exclusions],
-          deniedReadPatterns,
-          // Omission is justified by this original immutable '/' scope ONLY.
-          env: { PATH: '/usr/bin:/bin' },
-          signal: request.signal,
-          privateOutput: 'separate',
-          timeoutMs: Math.max(1, Math.min(request.timeoutMs, deadline - Date.now())),
-          maxOutputBytes: request.maxOutputBytes,
-          beforeSpawnAsync: async () => {
-            await beforePhysicalRead();
-            current();
-          },
-          beforeSpawn: () => {
-            current();
-            custody.verify();
-          },
-        });
+        // One sandboxed helper (credential proof before spawn included), so a
+        // slow read names how many helpers it ran and how long they took.
+        const result = await observeLocalCodexPhase(
+          'native_read_helper',
+          () =>
+            run({
+              requestJson: request.requestJson,
+              command: request.command,
+              cwd: directory,
+              writableRoots: [directory],
+              deniedRoots: observation ? [...input.repositoryPlan.deniedRoots] : [...exclusions],
+              deniedReadPatterns,
+              // Omission is justified by this original immutable '/' scope ONLY.
+              env: { PATH: '/usr/bin:/bin' },
+              signal: request.signal,
+              privateOutput: 'separate',
+              timeoutMs: Math.max(1, Math.min(request.timeoutMs, deadline - Date.now())),
+              maxOutputBytes: request.maxOutputBytes,
+              beforeSpawnAsync: async () => {
+                await beforePhysicalRead();
+                current();
+              },
+              beforeSpawn: () => {
+                current();
+                custody.verify();
+              },
+            }),
+          request.signal,
+        );
         current();
         request.signal.throwIfAborted();
         await revalidate();

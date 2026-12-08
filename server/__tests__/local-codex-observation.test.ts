@@ -223,6 +223,29 @@ it('keeps the own chain of a sibling phase that fails with a shared abort reason
   }
 });
 
+it('rolls fast child phases up into their parent line by count and total time', async () => {
+  diagnosticLog.warn.mockClear();
+  diagnosticLog.info.mockClear();
+  const failure = new Error('topology changed');
+  await expect(
+    observeLocalCodexPhase('workspace_topology_read', async () => {
+      for (let i = 0; i < 3; i++)
+        await observeLocalCodexPhase('native_read_helper', async () => {});
+      await observeLocalCodexPhase('workspace_credential_proof', async () => {});
+      throw failure;
+    }),
+  ).rejects.toBe(failure);
+  // Each child is under the per-line threshold, so only the parent line logs.
+  expect(diagnosticLog.info).not.toHaveBeenCalled();
+  expect(diagnosticLog.warn).toHaveBeenCalledOnce();
+  const entry = diagnosticLog.warn.mock.calls[0][1];
+  expect(entry).toMatchObject({ phase: 'workspace_topology_read' });
+  expect(entry.subPhases).toEqual({
+    native_read_helper: [3, expect.any(Number)],
+    workspace_credential_proof: [1, expect.any(Number)],
+  });
+});
+
 it('falls back instead of dropping the record when an error getter throws', async () => {
   diagnosticLog.warn.mockClear();
   const exotic = new Error('exotic');

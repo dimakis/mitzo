@@ -48,7 +48,8 @@ type Phase =
   | 'workspace_credential_proof'
   | 'workspace_physical_read'
   | 'workspace_reader_capture'
-  | 'workspace_topology_read';
+  | 'workspace_topology_read'
+  | 'native_read_helper';
 const log = createLogger('local-codex-dispatch');
 // This module lives at <root>/server/*.ts in source runs and <root>/dist/*.js
 // when built, so its grandparent directory is the Mitzo installation root.
@@ -146,6 +147,18 @@ function causedBy(cause: unknown, reason: unknown): boolean {
 interface PhaseFrame {
   readonly phase: Phase;
   readonly parent: PhaseFrame | undefined;
+  /** Completed child phases rolled up by name: how many and how long in total,
+   * so a slow phase names its cost even when every child is under the
+   * per-line 500 ms threshold. */
+  readonly children: Map<Phase, { count: number; ms: number }>;
+}
+/** Bounded rollup of a frame's children for one log line, e.g.
+ * `{ native_read_helper: [3, 1240] }` (count, total milliseconds). */
+function subPhaseSummary(frame: PhaseFrame): Record<string, [number, number]> | undefined {
+  if (frame.children.size === 0) return undefined;
+  const summary: Record<string, [number, number]> = {};
+  for (const [name, { count, ms }] of frame.children) summary[name] = [count, Math.round(ms)];
+  return summary;
 }
 const phaseStack = new AsyncLocalStorage<PhaseFrame>();
 /** Failures already reported, with the frame of the phase that reported them.
@@ -175,7 +188,7 @@ function reportedBy(cause: unknown, frame: PhaseFrame): Phase | undefined {
 function beginPhase(phase: Phase) {
   const observation = beginOperationObservation(`local_codex.${phase}`),
     start = performance.now();
-  const frame: PhaseFrame = { phase, parent: phaseStack.getStore() };
+  const frame: PhaseFrame = { phase, parent: phaseStack.getStore(), children: new Map() };
   return {
     run: <T>(work: () => T): T => phaseStack.run(frame, () => observation.run(work)),
     end(
@@ -194,6 +207,13 @@ function beginPhase(phase: Phase) {
         }
         observation.annotate({ 'phase.elapsed_ms': elapsedMs, 'phase.outcome': outcome });
         observation.end(outcome === 'failed');
+        if (frame.parent) {
+          const rollup = frame.parent.children.get(phase) ?? { count: 0, ms: 0 };
+          rollup.count++;
+          rollup.ms += elapsedMs;
+          frame.parent.children.set(phase, rollup);
+        }
+        const subPhases = subPhaseSummary(frame);
         // A phase interrupted because its own operation signal ended (its turn
         // closed, its admission timed out) is reported as cancelled with the
         // abort reason, so it is not mistaken for the check itself failing.
@@ -205,6 +225,7 @@ function beginPhase(phase: Phase) {
             phase,
             elapsedMs,
             outcome,
+            ...(subPhases ? { subPhases } : {}),
             ...(failure
               ? {
                   ...runtimeFailureDiagnostics(failure.cause),
@@ -232,7 +253,12 @@ function beginPhase(phase: Phase) {
           )
             reportedFailures.set(failure.cause, frame);
         } else if (elapsedMs >= 500)
-          log.info('Local Codex phase completed', { phase, elapsedMs, outcome });
+          log.info('Local Codex phase completed', {
+            phase,
+            elapsedMs,
+            outcome,
+            ...(subPhases ? { subPhases } : {}),
+          });
       } catch {
         // Diagnostics cannot replace a result (including owned scratch whose
         // disposer the caller must retain) or the original operation failure.
