@@ -2,6 +2,8 @@ import type { ManagedSession, SessionTransport } from '@mitzo/harness';
 import type { EventStore } from './event-store.js';
 import { SessionRuntimeError, findReportableRuntimeFailure } from './session-runtime-error.js';
 import { createLogger } from './logger.js';
+import { localCodexCauseSite } from './local-codex-observation.js';
+import { runtimeFailureDiagnostics } from './runtime-failure-diagnostics.js';
 
 const log = createLogger('retained-runtime-failure');
 const unclassified = new WeakMap<Error, SessionRuntimeError>();
@@ -68,14 +70,22 @@ export function reportRetainedRuntimeFailure(input: {
       seq,
       prevSessionSeq: input.store.getSessionPredecessorSeq(input.sessionId, seq),
     };
-  } catch {
+  } catch (retentionCause) {
     log.warn('Runtime failure could not be retained', {
       sessionId: input.sessionId,
+      code: 'runtime_failure_unretained',
+      retentionCauseType: runtimeFailureDiagnostics(retentionCause).causeType,
       ...failure.telemetry(),
     });
   }
+  // The public event carries only the reviewed code and reference. The log also
+  // names the failing stage of a wrapped plain failure, which is otherwise lost
+  // (Work CoS 765ab9e2: recovery_unavailable logged with no cause).
+  const causeSite = localCodexCauseSite(input.error);
   log.warn('Saved runtime work requires attention', {
     sessionId: input.sessionId,
+    ...runtimeFailureDiagnostics(input.error),
+    ...(causeSite ? { causeSite } : {}),
     ...failure.telemetry(),
   });
   if (input.deliver) {
