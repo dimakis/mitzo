@@ -498,10 +498,14 @@ it('does not report a post-turn queue check that a runtime close interrupts', as
     held = resolve;
   });
   let armed = true;
+  const status = () =>
+    store().commandStatus(sessionId, f.reservation.binding, f.request.clientMsgId);
+  const verifications: Array<string | undefined> = [];
   vi.spyOn(prototype, 'verifyCurrentBinding').mockImplementation(async function (
     this: unknown,
     ...args: unknown[]
   ) {
+    verifications.push(status());
     if (armed) {
       armed = false;
       held();
@@ -513,7 +517,22 @@ it('does not report a post-turn queue check that a runtime close interrupts', as
     threadId: 'offline-entry-thread',
     turn: { id: 'offline-entry-turn', status: 'completed' },
   });
-  await holding;
+  // Bounded: if no verification is held, name what happened instead of timing out.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    holding,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            Error(
+              `post-turn binding verification never ran; command status ${String(status())}; verifications at status ${JSON.stringify(verifications)}`,
+            ),
+          ),
+        8_000,
+      );
+    }),
+  ]).finally(() => clearTimeout(timer));
   await vi.waitFor(() =>
     expect(store().commandStatus(sessionId, f.reservation.binding, f.request.clientMsgId)).toBe(
       'completed',
@@ -524,7 +543,5 @@ it('does not report a post-turn queue check that a runtime close interrupts', as
   // Let the held check settle and any report reach the store.
   await new Promise((resolve) => setTimeout(resolve, 500));
   expect(chat.eventStore.getSessionEvents(sessionId).filter((e) => e.type === 'error')).toEqual([]);
-  expect(store().commandStatus(sessionId, f.reservation.binding, f.request.clientMsgId)).toBe(
-    'completed',
-  );
-});
+  expect(status()).toBe('completed');
+}, 20_000);
