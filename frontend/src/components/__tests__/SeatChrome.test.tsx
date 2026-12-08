@@ -895,9 +895,11 @@ describe('Chat ⋯ menu: Seat', () => {
     );
     expect(within(dialog).getByText(/This chat becomes Term 1/)).toBeTruthy();
     // Work CoS has never written a ledger: the new term is told to seed them first.
+    // It has no Telos item yet (one is created at its first handover), so none is named.
     expect(
-      within(dialog).getByText(/The ledgers are empty, so before its first check-in it is asked/),
-    ).toBeTruthy();
+      within(dialog).getByText(/The ledgers are empty, so before its first check-in it is asked/)
+        .textContent,
+    ).toMatch(/seed them from the predecessors shown here\.$/);
     await act(async () => {
       fireEvent.click(
         within(dialog).getByRole('button', { name: 'Make this chat the Work CoS term' }),

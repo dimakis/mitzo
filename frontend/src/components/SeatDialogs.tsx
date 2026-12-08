@@ -142,8 +142,10 @@ function termEffect(summary: SeatSummary, chat: string) {
 /** An empty seat hands nothing over; say what the new term will be asked to do. */
 function coldStartNote(summary: SeatSummary) {
   const empty = Object.values(summary.ledgerRevisions).every((revision) => revision === 0);
+  // A seat gets its own Telos item at its first handover; name it only if it has one.
+  const sources = summary.seat.telosItemId ? 'predecessors and Telos item' : 'predecessors';
   return empty
-    ? ' The ledgers are empty, so before its first check-in it is asked to seed them from the predecessors and Telos item shown here.'
+    ? ` The ledgers are empty, so before its first check-in it is asked to seed them from the ${sources} shown here.`
     : '';
 }
 
