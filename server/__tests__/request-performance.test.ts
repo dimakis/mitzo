@@ -6,7 +6,11 @@ const span = vi.hoisted(() => ({ setAttribute: vi.fn(), setStatus: vi.fn(), end:
 const startSpan = vi.hoisted(() => vi.fn());
 vi.mock('../tracing.js', () => ({ tracer: { startSpan } }));
 import { requestPerformance, mountObservedRouter } from '../request-performance.js';
-import { reuseWorkspaceCheck, withWorkspaceCheckScope } from '../workspace-check-scope.js';
+import {
+  invalidateWorkspaceChecks,
+  reuseWorkspaceCheck,
+  withWorkspaceCheckScope,
+} from '../workspace-check-scope.js';
 import { tallyPhysicalWorkspaceCheck } from '../workspace-check-tally.js';
 
 describe('workspace checks per request', () => {
@@ -24,11 +28,16 @@ describe('workspace checks per request', () => {
     const owner = {};
     const physical = () => tallyPhysicalWorkspaceCheck(async () => {});
     app.post('/api/telos/work/roles/ordinary/setup-reviewed', async (_req, res) => {
+      const signal = new AbortController().signal;
       await physical();
-      // A request-scoped reuse: one physical check, one reuse.
+      // Outside any request scope a reusable check is never reused.
+      await reuseWorkspaceCheck(owner, '/work', { id: 1 }, signal, physical);
       await withWorkspaceCheckScope(async () => {
-        const signal = new AbortController().signal;
+        // One physical check, then one reuse.
         await reuseWorkspaceCheck(owner, '/work', { id: 1 }, signal, physical);
+        await reuseWorkspaceCheck(owner, '/work', { id: 1 }, signal, physical);
+        // An invalidation voids reuse: the same target is checked again.
+        invalidateWorkspaceChecks();
         await reuseWorkspaceCheck(owner, '/work', { id: 1 }, signal, physical);
       });
       res.json({ ok: true });
@@ -41,12 +50,14 @@ describe('workspace checks per request', () => {
       'Slow API request',
       expect.objectContaining({
         route: '/api/telos/work/roles/ordinary/setup-reviewed',
-        workspaceChecks: 2,
+        workspaceChecks: 4,
         workspaceCheckMs: expect.any(Number),
         workspaceChecksReused: 1,
+        workspaceChecksUnscoped: 1,
+        workspaceChecksVoided: 1,
       }),
     );
-    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.workspaceChecks', 2);
+    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.workspaceChecks', 4);
   });
   it('adds no workspace-check fields when a request made no checks, and isolates requests', async () => {
     vi.clearAllMocks();
