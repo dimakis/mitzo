@@ -1,0 +1,141 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import { onPermissionWaitSettled } from '@mitzo/harness';
+
+/**
+ * Request-scoped reuse of one owner's workspace check (approved by the
+ * operator, 7 Dec 2026). A single host tool request or ordinary command
+ * request repeats the same physical workspace validation many times (about 52
+ * inside one PrepareLocalRepository call, 9 within one command's bootstrap),
+ * and each costs seconds. Within ONE request, a successful check for the same
+ * owner, working directory and workspace record is reused; nothing is ever
+ * reused across requests, and authorization, credential and synchronous
+ * fences are still checked on every call by the caller.
+ *
+ * What voids reuse:
+ * - The request settling: a scope exists only inside `withWorkspaceCheckScope`
+ *   and is closed afterwards, so callbacks registered during the request that
+ *   run later check afresh.
+ * - Any row written by a registered workspace store (`RepositoryWorkspaces`
+ *   registers its SQLite `total_changes()`), and any store registering or
+ *   unregistering.
+ * - Any human permission wait settling (approval, denial, expiry,
+ *   cancellation), through the harness `onPermissionWaitSettled` hook.
+ * - An explicit `invalidateWorkspaceChecks()`.
+ *
+ * NOT covered: filesystem or git changes to the checkout that write no
+ * workspace store row, made by this process or another (for example the
+ * model's own shell). Such a change is detected at the next request.
+ *
+ * Only successes are reused, and only if nothing above happened while the
+ * check ran. Failures are never retained. Concurrent callers share one
+ * in-flight check; a caller whose own signal aborts stops waiting without
+ * cancelling the others, and a waiter whose shared check another caller
+ * cancelled checks again itself.
+ */
+class WorkspaceCheckScope {
+  closed = false;
+  readonly owners = new WeakMap<object, Map<string, WorkspaceCheckEntry>>();
+}
+interface WorkspaceCheckEntry {
+  readonly promise: Promise<void>;
+  readonly signal: AbortSignal;
+}
+
+const storage = new AsyncLocalStorage<WorkspaceCheckScope>();
+let generation = 0;
+
+/** Run one request with its own workspace-check scope; it closes on settle. */
+export async function withWorkspaceCheckScope<T>(work: () => Promise<T>): Promise<T> {
+  const scope = new WorkspaceCheckScope();
+  try {
+    return await storage.run(scope, work);
+  } finally {
+    scope.closed = true;
+  }
+}
+
+/** Void every reusable check, in every open scope. */
+export function invalidateWorkspaceChecks(): void {
+  generation++;
+}
+
+// A human wait can last minutes: nothing checked before it is reused after it.
+onPermissionWaitSettled(invalidateWorkspaceChecks);
+
+/** Durable workspace stores register a monotonic write counter (SQLite
+ * `total_changes()`), so any row they write voids reuse without each write
+ * site having to remember. Registering and unregistering also void reuse, so
+ * the summed stamp can never return to an earlier value. Returns the
+ * unregister function for `close()`. */
+const mutationSources = new Set<() => number>();
+export function registerWorkspaceMutationSource(read: () => number): () => void {
+  mutationSources.add(read);
+  generation++;
+  return () => {
+    if (mutationSources.delete(read)) generation++;
+  };
+}
+function mutationStamp(): string {
+  let writes = 0;
+  for (const read of mutationSources) writes += read();
+  return `${generation}:${writes}`;
+}
+
+function recordDigest(record: unknown): string {
+  return createHash('sha256')
+    .update(JSON.stringify(record) ?? 'undefined')
+    .digest('hex');
+}
+
+function abandonOnAbort(promise: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  let onAbort: () => void = () => {};
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+    }),
+  ]).finally(() => signal.removeEventListener('abort', onAbort));
+}
+
+/**
+ * Run `check`, or reuse a successful check of the same owner, directory and
+ * record from earlier in the current request.
+ */
+export async function reuseWorkspaceCheck(
+  owner: object,
+  cwd: string,
+  record: unknown,
+  signal: AbortSignal,
+  check: () => Promise<void>,
+): Promise<void> {
+  const scope = storage.getStore();
+  if (!scope || scope.closed) return check();
+  const started = mutationStamp();
+  const key = `${started}\u0000${cwd}\u0000${recordDigest(record)}`;
+  let entries = scope.owners.get(owner);
+  if (!entries) scope.owners.set(owner, (entries = new Map()));
+  const existing = entries.get(key);
+  if (existing) {
+    try {
+      return await abandonOnAbort(existing.promise, signal);
+    } catch (error) {
+      // Another caller's cancellation is not this caller's result.
+      if (signal.aborted || !existing.signal.aborted) throw error;
+      return check();
+    }
+  }
+  const promise = check();
+  const owned = entries;
+  owned.set(key, { promise, signal });
+  try {
+    await promise;
+    // A mutation while the check ran, or a closed scope, voids reuse.
+    if (mutationStamp() !== started || scope.closed) owned.delete(key);
+  } catch (error) {
+    owned.delete(key);
+    throw error;
+  }
+}

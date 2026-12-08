@@ -125,6 +125,7 @@ export {
 export {
   UserQuestionsSchema,
   buildPermissionHandler,
+  onPermissionWaitSettled,
   PERMISSION_INPUT_MAX_CHARS,
   permissionDisplayInput,
   serializePermissionDisplayInput,
