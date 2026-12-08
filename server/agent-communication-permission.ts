@@ -5,6 +5,7 @@ import {
   type SessionRegistry,
 } from '@mitzo/harness';
 import type { EventStore } from './event-store.js';
+import { decideWithModeAdmission } from './mode-admission.js';
 import {
   ordinaryOperatorOwnsConversation,
   ordinaryOperatorsShareIdentity,
@@ -78,25 +79,36 @@ export function createAgentMessageApprover(options: {
           peer.session.sessionAllowList.has(replyKey),
         );
     }
-    const decision = await buildPermissionHandler(
-      owner.clientId,
-      options.registry,
-      options.permissionOptions,
-    )(options.toolName ?? 'AgentCommunication', input, {
-      signal,
-      toolUseID: randomUUID(),
-      forcePrompt: true,
-      allowSessionGrant: true,
-      sessionGrantKey: ownGrantKey,
-      isRetainedSessionGrantCurrent: replyGrantCurrent,
-      sessionGrantDescription:
-        ownGrantKey === expandedKey
-          ? 'Exchange messages between this chat and your other live chats with verified message adapters for this session, including their replies. This does not authorize their work, credentials, networking or merges.'
-          : 'Exchange messages between this chat and your other live Local Mac Codex chats for this session, including their replies. This does not authorize their work or merges.',
-      title: 'Allow agent messages?',
-      description:
-        'Allow this message once, or allow these same-operator exchanges for this session. Every message and delivery receipt appears in both chats.',
-    });
+    // Auto admits a send without a card: same-operator peers only (the tool
+    // owner enforces that), visible in both chats, conveying no authority. The
+    // shared handler records a `policy` audit row for every admitted send.
+    const { decision, admittedByMode } = await decideWithModeAdmission(
+      () =>
+        effectivePermissionMode(owner.session) === 'auto' &&
+        owner.session.ordinaryRuntimeOwner === ownerIdentity,
+      'agent-communication-mode:auto:send',
+      (hostPolicy) =>
+        buildPermissionHandler(owner.clientId, options.registry, options.permissionOptions)(
+          options.toolName ?? 'AgentCommunication',
+          input,
+          {
+            signal,
+            toolUseID: randomUUID(),
+            forcePrompt: true,
+            allowSessionGrant: true,
+            sessionGrantKey: ownGrantKey,
+            isRetainedSessionGrantCurrent: replyGrantCurrent,
+            ...(hostPolicy ? { hostPolicy } : {}),
+            sessionGrantDescription:
+              ownGrantKey === expandedKey
+                ? 'Exchange messages between this chat and your other live chats with verified message adapters for this session, including their replies. This does not authorize their work, credentials, networking or merges.'
+                : 'Exchange messages between this chat and your other live Local Mac Codex chats for this session, including their replies. This does not authorize their work or merges.',
+            title: 'Allow agent messages?',
+            description:
+              'Allow this message once, or allow these same-operator exchanges for this session. Every message and delivery receipt appears in both chats.',
+          },
+        ),
+    );
     options.assertCurrent();
     signal.throwIfAborted();
     // Freeze the authority actually used. A correlated grant must not silently
@@ -117,6 +129,8 @@ export function createAgentMessageApprover(options: {
         options.registry.isClosingOut(owner.clientId) ||
         options.registry.isUserClose(owner.clientId) ||
         effectivePermissionMode(owner.session) === 'ask' ||
+        // A send Auto admitted without a card lapses if the chat leaves Auto.
+        (admittedByMode && effectivePermissionMode(owner.session) !== 'auto') ||
         (decision.decisionClassification === 'user_permanent' && !grantCurrent?.())
       )
         throw Error('Agent messaging permission changed');

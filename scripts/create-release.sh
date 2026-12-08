@@ -111,9 +111,7 @@ rewrite_env_value OPENSHELL_WORKSPACE "$(manifest_value defaults.workspace)"
 rewrite_env_value MITZO_OPENSHELL_WEB_SEARCH "$(manifest_value defaults.webSearch)"
 rewrite_env_value MITZO_OPENSHELL_SERVICE_PROVIDERS "$(manifest_value providerPolicy.automatic)"
 rewrite_env_value MITZO_OPENSHELL_GRANTABLE_SERVICE_PROVIDERS "$(manifest_value providerPolicy.grantable)"
-if [ -d "$RUNTIME_ROOT/certs" ]; then
-  ln -s "$RUNTIME_ROOT/certs" "$RELEASE_DIR/certs"
-fi
+bash "$RELEASE_DIR/scripts/link-release-certs.sh" "$RUNTIME_ROOT" "$RELEASE_ROOT" "$RELEASE_DIR"
 
 cat > "$RELEASE_DIR/release.txt" <<EOF
 source_commit=$SOURCE_COMMIT
