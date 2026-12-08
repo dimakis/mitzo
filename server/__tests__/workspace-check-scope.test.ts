@@ -1,13 +1,91 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import {
   invalidateWorkspaceChecks,
   registerWorkspaceMutationSource,
   reuseWorkspaceCheck,
   withWorkspaceCheckScope,
 } from '../workspace-check-scope.js';
+import { RepositoryWorkspaces } from '../repository-workspaces.js';
+
+// Capture the listener the scope module registers for human permission waits.
+const permissionWait = vi.hoisted(() => ({ listener: undefined as (() => void) | undefined }));
+vi.mock('@mitzo/harness', async (original) => ({
+  ...(await original<typeof import('@mitzo/harness')>()),
+  onPermissionWaitSettled: (listener: () => void) => {
+    permissionWait.listener = listener;
+    return () => {};
+  },
+}));
 
 const record = { id: 'workspace', state: 'claimed', directory: '/task' };
 const live = () => new AbortController().signal;
+const roots: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+function storeRoot() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'workspace-check-scope-')));
+  roots.push(root);
+  return join(root, 'private');
+}
+const authorize = async () => ({ revision: 1, allowedBaseBranches: ['main'] });
+
+it('voids reuse after a human permission wait settles inside the same request', async () => {
+  const owner = {};
+  const check = vi.fn(async () => {});
+  expect(permissionWait.listener).toBeTypeOf('function');
+  await withWorkspaceCheckScope(async () => {
+    await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+    permissionWait.listener!();
+    await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+  });
+  expect(check).toHaveBeenCalledTimes(2);
+});
+
+it('voids reuse after a real RepositoryWorkspaces write and stops reading it once closed', async () => {
+  const store = new RepositoryWorkspaces(storeRoot(), { authorize } as never);
+  const owner = {};
+  const check = vi.fn(async () => {});
+  try {
+    await withWorkspaceCheckScope(async () => {
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+      expect(check).toHaveBeenCalledTimes(1);
+      // Any row this store's own connection writes changes its total_changes().
+      (store as unknown as { db: import('better-sqlite3').Database })['db']
+        .prepare('INSERT INTO repository_workspaces(id,record,conversation_id) VALUES(?,?,?)')
+        .run('probe', '{}', null);
+      await reuseWorkspaceCheck(owner, '/task', record, live(), check);
+      expect(check).toHaveBeenCalledTimes(2);
+    });
+  } finally {
+    store.close();
+  }
+  // A closed store is unregistered: checks keep working without reading it.
+  await withWorkspaceCheckScope(() => reuseWorkspaceCheck(owner, '/task', record, live(), check));
+  expect(check).toHaveBeenCalledTimes(3);
+});
+
+it('never registers a store whose construction failed', async () => {
+  const failure = new Error('custody unavailable');
+  vi.spyOn(
+    RepositoryWorkspaces.prototype as unknown as { ordinaryWorkspaceProvider(): unknown },
+    'ordinaryWorkspaceProvider',
+  ).mockImplementationOnce(() => {
+    throw failure;
+  });
+  expect(() => new RepositoryWorkspaces(storeRoot(), { authorize } as never)).toThrow(failure);
+  // A reader left on the closed connection would throw from every scoped check.
+  const check = vi.fn(async () => {});
+  await withWorkspaceCheckScope(() => reuseWorkspaceCheck({}, '/task', record, live(), check));
+  expect(check).toHaveBeenCalledOnce();
+});
 
 it('checks every time outside a request scope', async () => {
   const owner = {};

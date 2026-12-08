@@ -657,10 +657,6 @@ export class RepositoryWorkspaces {
       throw new Error('Repository preparation state requires a private canonical directory');
     const database = join(directory, 'workspaces.db');
     this.db = new Database(database);
-    const db = this.db;
-    this.unregisterWorkspaceMutations = registerWorkspaceMutationSource(
-      () => db.prepare('SELECT total_changes()').pluck().get() as number,
-    );
     chmodSync(database, 0o600);
     this.db.pragma('journal_mode = WAL');
     this.db.exec(
@@ -677,6 +673,12 @@ export class RepositoryWorkspaces {
       this.db.close();
       throw error;
     }
+    // Only a fully initialized store joins the mutation stamp: a failed
+    // construction must never leave a reader on a closed connection.
+    const db = this.db;
+    this.unregisterWorkspaceMutations = registerWorkspaceMutationSource(
+      () => db.prepare('SELECT total_changes()').pluck().get() as number,
+    );
   }
   private ordinaryWorkspaceProvider() {
     this.assertAvailable();

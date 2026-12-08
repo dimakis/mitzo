@@ -1,27 +1,37 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { onPermissionWaitSettled } from '@mitzo/harness';
 
 /**
  * Request-scoped reuse of one owner's workspace check (approved by the
  * operator, 7 Dec 2026). A single host tool request or ordinary command
  * request repeats the same physical workspace validation many times (about 52
- * inside one PrepareLocalRepository call, 10–14 per command), and each costs
- * seconds. Within ONE request, a successful check for the same owner, working
- * directory and workspace record is reused; nothing is ever reused across
- * requests, and authorization, credential and synchronous fences are still
- * checked on every call by the caller.
+ * inside one PrepareLocalRepository call, 9 within one command's bootstrap),
+ * and each costs seconds. Within ONE request, a successful check for the same
+ * owner, working directory and workspace record is reused; nothing is ever
+ * reused across requests, and authorization, credential and synchronous
+ * fences are still checked on every call by the caller.
  *
- * Safety rules:
- * - A scope exists only inside `withWorkspaceCheckScope`; once that request
- *   settles the scope is closed and every later lookup (including callbacks
- *   registered during the request that run afterwards) checks afresh.
- * - Only successes are reused, and only if no workspace mutation happened
- *   while the check ran. Failures are never retained.
- * - Any in-process workspace mutation calls `invalidateWorkspaceChecks()`,
- *   which bumps a generation that is part of every key.
- * - Concurrent callers share one in-flight check; a caller whose own signal
- *   aborts stops waiting without cancelling the others, and a waiter whose
- *   shared check was cancelled by another caller checks again itself.
+ * What voids reuse:
+ * - The request settling: a scope exists only inside `withWorkspaceCheckScope`
+ *   and is closed afterwards, so callbacks registered during the request that
+ *   run later check afresh.
+ * - Any row written by a registered workspace store (`RepositoryWorkspaces`
+ *   registers its SQLite `total_changes()`), and any store registering or
+ *   unregistering.
+ * - Any human permission wait settling (approval, denial, expiry,
+ *   cancellation), through the harness `onPermissionWaitSettled` hook.
+ * - An explicit `invalidateWorkspaceChecks()`.
+ *
+ * NOT covered: filesystem or git changes to the checkout that write no
+ * workspace store row, made by this process or another (for example the
+ * model's own shell). Such a change is detected at the next request.
+ *
+ * Only successes are reused, and only if nothing above happened while the
+ * check ran. Failures are never retained. Concurrent callers share one
+ * in-flight check; a caller whose own signal aborts stops waiting without
+ * cancelling the others, and a waiter whose shared check another caller
+ * cancelled checks again itself.
  */
 class WorkspaceCheckScope {
   closed = false;
@@ -30,7 +40,6 @@ class WorkspaceCheckScope {
 interface WorkspaceCheckEntry {
   readonly promise: Promise<void>;
   readonly signal: AbortSignal;
-  settled: boolean;
 }
 
 const storage = new AsyncLocalStorage<WorkspaceCheckScope>();
@@ -46,18 +55,26 @@ export async function withWorkspaceCheckScope<T>(work: () => Promise<T>): Promis
   }
 }
 
-/** Every in-process workspace mutation invalidates all reusable checks. */
+/** Void every reusable check, in every open scope. */
 export function invalidateWorkspaceChecks(): void {
   generation++;
 }
 
+// A human wait can last minutes: nothing checked before it is reused after it.
+onPermissionWaitSettled(invalidateWorkspaceChecks);
+
 /** Durable workspace stores register a monotonic write counter (SQLite
  * `total_changes()`), so any row they write voids reuse without each write
- * site having to remember. Returns the unregister function for `close()`. */
+ * site having to remember. Registering and unregistering also void reuse, so
+ * the summed stamp can never return to an earlier value. Returns the
+ * unregister function for `close()`. */
 const mutationSources = new Set<() => number>();
 export function registerWorkspaceMutationSource(read: () => number): () => void {
   mutationSources.add(read);
-  return () => mutationSources.delete(read);
+  generation++;
+  return () => {
+    if (mutationSources.delete(read)) generation++;
+  };
 }
 function mutationStamp(): string {
   let writes = 0;
@@ -111,12 +128,10 @@ export async function reuseWorkspaceCheck(
     }
   }
   const promise = check();
-  const entry: WorkspaceCheckEntry = { promise, signal, settled: false };
   const owned = entries;
-  owned.set(key, entry);
+  owned.set(key, { promise, signal });
   try {
     await promise;
-    entry.settled = true;
     // A mutation while the check ran, or a closed scope, voids reuse.
     if (mutationStamp() !== started || scope.closed) owned.delete(key);
   } catch (error) {
