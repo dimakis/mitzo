@@ -300,6 +300,8 @@ export {
 export type { TerminalInfo, TerminalEvent } from './terminal.js';
 
 export { isReviewableTerminalCommand } from './terminal.js';
+export { ctrlSequence, terminalKeySequence } from './terminal-keys.js';
+export type { TerminalKey, TerminalKeyModes } from './terminal-keys.js';
 
 export type {
   HomePin,
