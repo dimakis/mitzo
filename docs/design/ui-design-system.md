@@ -1088,6 +1088,12 @@ The terminal retains the shell-owned masthead and uses one compact toolbar for i
 
 Use the shared motion presence helper for terminal disclosures and options without resetting drafts, account selections or subscriptions. A token-styled **Live output** action overlays the output only while history is being browsed. Swipe and wheel gestures operate on retained shell history, with labelled alternatives and an unconditional return-to-live action in Terminal options, including after navigation. Offline checks cover the compact layout, unchanged masthead, narrow phone widths, alternate appearance preferences, keyboard behaviour, output movement and return to live output without shell input. The sr-only clipping geometry and bounded popover width are structural exceptions; spacing, type, colors and control heights use shared tokens.
 
+### Terminal key bar and copy-out
+
+A single horizontally scrollable **Terminal keys** toolbar sits directly above the phone keyboard: Ctrl (a one-shot latch shown with `aria-pressed` and the accent fill), Esc, Tab, the four arrows (shared `UiIcon` marks, never Unicode glyphs), Enter, ^C/^D/^R, Home/End, PgUp/PgDn and command history. Every key keeps a 44px square target, a labelled accessible name and visible focus; pressing one never moves focus, so the keyboard stays up. Keys send raw terminal bytes in the program's own cursor mode (xterm's application cursor encoding when the program requests DECCKM). With a drafted command, Tab hands the draft to the shell for completion and Enter runs it; otherwise they go straight to the terminal.
+
+**Copy or send output** (toolbar copy icon, or a long press on the output) opens a `HomeDialog` sheet with native, selectable monospace text drawn from the shell's retained history. Range buttons choose **Last output**, **Since last command** or **All**; a range is disabled when no command boundary can be found, and a history failure says plainly that only the visible screen is shown, with Retry. Copy copies the native selection when there is one. **Send to chat** reuses the shared search field and 44px rows to pick a chat (or a new chat) and places a fenced block in that chat's message box, after any unsent draft, for review before sending. The sheet width/height bounds are structural; spacing, type and colors use shared tokens.
+
 ## Ordinary chat Access
 
 `WorkspaceControls` accepts always-visible actions alongside its collapsed summary.

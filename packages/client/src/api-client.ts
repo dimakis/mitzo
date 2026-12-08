@@ -229,6 +229,39 @@ export class MitzoApiClient {
     return res.json();
   }
 
+  /** Chat id and title from the first sessions page (paged or legacy array shape). */
+  async listSessionChoices(signal?: AbortSignal): Promise<Array<{ id: string; summary: string }>> {
+    const res = await this.assertOk(
+      await this.fetch('/api/sessions', { credentials: 'include', signal }),
+    );
+    const body: unknown = await res.json();
+    const list = Array.isArray(body) ? body : (body as { sessions?: unknown } | null)?.sessions;
+    if (!Array.isArray(list)) throw Error('Invalid sessions response');
+    // An untitled chat (no string summary) remains selectable; callers label it.
+    return list
+      .filter((item): item is { id: string; summary?: unknown } => typeof item?.id === 'string')
+      .map(({ id, summary }) => ({ id, summary: typeof summary === 'string' ? summary : '' }));
+  }
+
+  // ── Terminals ────────────────────────────────────────────────────────────
+
+  /** Plain pane text with retained history for copying; never terminal escapes. */
+  async getTerminalText(
+    terminalId: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; truncated: boolean }> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/terminals/${encodeURIComponent(terminalId)}/text`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const body: unknown = await res.json();
+    const text = (body as { text?: unknown } | null)?.text;
+    if (typeof text !== 'string') throw Error('Invalid terminal output');
+    return { text, truncated: (body as { truncated?: unknown }).truncated === true };
+  }
+
   async getSessionMessages(
     sessionId: string,
     signal?: AbortSignal,

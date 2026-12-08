@@ -34,6 +34,11 @@ export function safeTerminalEnvironment(base: NodeJS.ProcessEnv = process.env) {
     if (base[key]) env[key] = base[key]!;
   return { ...env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
 }
+type TerminalProcessOperation = 'attach' | 'resume' | 'check' | 'end' | 'scroll' | 'capture';
+/** Joined pane text, including tmux history (bounded by its history-limit), without escapes. */
+const CAPTURE_ARGS = ['capture-pane', '-p', '-J', '-S', '-'];
+/** Upper bound for one captured pane; 2000 history lines of wide output fit comfortably. */
+const CAPTURE_MAX_BUFFER = 4 * 1024 * 1024;
 interface TerminalSshGrant {
   sandboxId: string;
   proxyUrl: string;
@@ -42,7 +47,7 @@ interface TerminalSshGrant {
 export function terminalProcessSpec(
   record: TerminalRecord,
   namespace: string,
-  operation: 'attach' | 'resume' | 'check' | 'end' | 'scroll',
+  operation: TerminalProcessOperation,
   grant?: TerminalSshGrant,
   hostEnvironment: NodeJS.ProcessEnv = process.env,
   lines: number | null = null,
@@ -80,30 +85,32 @@ export function terminalProcessSpec(
     '/dev/null',
     ...(operation === 'scroll'
       ? scroll
-      : operation === 'attach'
-        ? [
-            'new-session',
-            '-A',
-            '-s',
-            record.id,
-            '-c',
-            record.cwd,
-            ';',
-            'set-option',
-            '-t',
-            record.id,
-            'status',
-            'off',
-          ]
-        : [
-            operation === 'resume'
-              ? 'attach-session'
-              : operation === 'check'
-                ? 'has-session'
-                : 'kill-session',
-            '-t',
-            record.id,
-          ]),
+      : operation === 'capture'
+        ? [...CAPTURE_ARGS, '-t', pane]
+        : operation === 'attach'
+          ? [
+              'new-session',
+              '-A',
+              '-s',
+              record.id,
+              '-c',
+              record.cwd,
+              ';',
+              'set-option',
+              '-t',
+              record.id,
+              'status',
+              'off',
+            ]
+          : [
+              operation === 'resume'
+                ? 'attach-session'
+                : operation === 'check'
+                  ? 'has-session'
+                  : 'kill-session',
+              '-t',
+              record.id,
+            ]),
   ];
   if (record.kind === 'host')
     return { command: 'tmux', args, env: safeTerminalEnvironment(hostEnvironment) };
@@ -146,7 +153,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
   ) {}
   private async spec(
     record: TerminalRecord,
-    operation: 'attach' | 'resume' | 'check' | 'end' | 'scroll',
+    operation: TerminalProcessOperation,
     lines: number | null = null,
   ) {
     if (record.kind === 'host')
@@ -259,8 +266,29 @@ export class TmuxTerminalBackend implements TerminalBackend {
       scrollQueue = operation.catch(() => {});
       return operation;
     };
+    const capture = async (authorize: () => void, signal?: AbortSignal) => {
+      if (detached) throw Error('Terminal disconnected');
+      authorize();
+      const spec = await this.spec(record, 'capture');
+      authorize();
+      if (detached) throw Error('Terminal disconnected');
+      try {
+        const { stdout } = await execute(spec.command, spec.args, {
+          env: spec.env,
+          timeout: 15000,
+          maxBuffer: CAPTURE_MAX_BUFFER,
+          signal,
+        });
+        return stdout;
+      } catch (error) {
+        // Process errors include SSH proxy arguments and their short-lived grant token.
+        // eslint-disable-next-line preserve-caught-error -- deliberately sanitized cause
+        throw Error('Terminal output unavailable', { cause: sanitizedProcessCause(error) });
+      }
+    };
     return {
       scroll,
+      capture,
       write: (value: string) => process.write(value),
       resize: (cols: number, rows: number) => process.resize(cols, rows),
       detach: () => {
