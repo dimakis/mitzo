@@ -1,14 +1,15 @@
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { CHAT_MAX_COMMAND_BYTES } from '@mitzo/protocol';
+import { CHAT_MAX_WS_FRAME_BYTES } from '@mitzo/protocol';
 import type { Logger } from './logger.js';
 
 /**
- * A chat frame carries the same encoded command that the REST chat send
- * routes accept: up to 64 MiB of base64 images, 8 MiB of JSON-escaped text and
- * source metadata. A smaller cap would refuse sends the composer allows.
+ * Bounds what one authenticated frame can make the server buffer (ws defaults
+ * to 100 MiB). The value is the product decision recorded on
+ * `CHAT_MAX_WS_FRAME_BYTES`; ws closes a larger frame with 1009, and the client
+ * refuses such a command before sending it.
  */
-export const CHAT_WS_MAX_PAYLOAD_BYTES = CHAT_MAX_COMMAND_BYTES;
+export const CHAT_WS_MAX_PAYLOAD_BYTES = CHAT_MAX_WS_FRAME_BYTES;
 
 /** Heartbeat intervals with neither a pong nor inbound bytes before a socket is dead. */
 const SILENT_INTERVALS_LIMIT = 2;

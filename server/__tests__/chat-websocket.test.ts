@@ -5,7 +5,7 @@ import type { Duplex } from 'node:stream';
 import { randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
-import { CHAT_MAX_COMMAND_BYTES } from '@mitzo/protocol';
+import { CHAT_MAX_WS_FRAME_BYTES } from '@mitzo/protocol';
 import {
   CHAT_WS_MAX_PAYLOAD_BYTES,
   createChatWebSocketServer,
@@ -154,8 +154,9 @@ describe('chat WebSocket server', () => {
     });
   }
 
-  it('accepts the same encoded command size as the REST chat routes', () => {
-    expect(CHAT_WS_MAX_PAYLOAD_BYTES).toBe(CHAT_MAX_COMMAND_BYTES);
+  it('caps chat frames at the 10 MiB product limit the client enforces', () => {
+    expect(CHAT_WS_MAX_PAYLOAD_BYTES).toBe(CHAT_MAX_WS_FRAME_BYTES);
+    expect(CHAT_WS_MAX_PAYLOAD_BYTES).toBe(10 * 1024 * 1024);
     expect(createChatWebSocketServer().options.maxPayload).toBe(CHAT_WS_MAX_PAYLOAD_BYTES);
   });
 
