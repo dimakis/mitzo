@@ -9681,7 +9681,7 @@ it('settles a host call refused before its claim as never executed, and only a f
               item('known-read', 'Read', true),
               item('unavailable', 'NotARegisteredTool', false),
               // Refused by the lifecycle bridge before the conversation saw it.
-              item('admission-refused', 'Read', !refusedSuccess ? false : true),
+              item('admission-refused', 'Read', refusedSuccess),
             ],
           })
         : request(method, params),

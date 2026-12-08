@@ -71,21 +71,37 @@ export function reportRetainedRuntimeFailure(input: {
       prevSessionSeq: input.store.getSessionPredecessorSeq(input.sessionId, seq),
     };
   } catch (retentionCause) {
+    let retentionCauseType = 'unknown';
+    try {
+      retentionCauseType = runtimeFailureDiagnostics(retentionCause).causeType;
+    } catch {
+      /* The fixed code below still reports the unretained failure. */
+    }
     log.warn('Runtime failure could not be retained', {
       sessionId: input.sessionId,
       code: 'runtime_failure_unretained',
-      retentionCauseType: runtimeFailureDiagnostics(retentionCause).causeType,
+      retentionCauseType,
       ...failure.telemetry(),
     });
   }
   // The public event carries only the reviewed code and reference. The log also
   // names the failing stage of a wrapped plain failure, which is otherwise lost
   // (Work CoS 765ab9e2: recovery_unavailable logged with no cause).
-  const causeSite = localCodexCauseSite(input.error);
+  // An unusual cause chain (throwing stack or name getters) must never prevent
+  // the log line or the live delivery below.
+  let causeDiagnostics: Record<string, unknown>;
+  try {
+    const causeSite = localCodexCauseSite(input.error);
+    causeDiagnostics = {
+      ...runtimeFailureDiagnostics(input.error),
+      ...(causeSite ? { causeSite } : {}),
+    };
+  } catch {
+    causeDiagnostics = { causeDiagnosticsUnavailable: true };
+  }
   log.warn('Saved runtime work requires attention', {
     sessionId: input.sessionId,
-    ...runtimeFailureDiagnostics(input.error),
-    ...(causeSite ? { causeSite } : {}),
+    ...causeDiagnostics,
     ...failure.telemetry(),
   });
   if (input.deliver) {

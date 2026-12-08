@@ -3808,8 +3808,8 @@ export class CodexConversationStore {
         `recovery.host_receipt.${condition}`,
       );
     };
+    // Call ids are unique: observation refuses a duplicated item identity.
     const callIds = new Set(calls.map((call) => call.callId));
-    if (callIds.size !== calls.length) refuse('duplicate_call');
     // Every receipt must belong to an observed call of the exact turn.
     if (receipts.some((receipt) => !callIds.has(receipt.call_id))) refuse('receipt_without_call');
     for (const call of calls) {
