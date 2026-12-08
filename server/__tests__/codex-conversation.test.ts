@@ -12523,3 +12523,56 @@ it('delivers server-prepared reply context through steering without changing the
     input: [{ type: 'text', text: 'Quoted source: Original answer.\nNew reply: Correct this.' }],
   });
 });
+
+/** After a completed turn the queue pump re-verifies the binding when a runtime
+ * admission boundary is installed (native Mac execution in production). Hold
+ * that verification and fail it, optionally closing the runtime first. */
+async function failHeldPostTurnCheck(closeDuringCheck: boolean) {
+  const f = await setup();
+  await f.c.send({ id: 'completed-turn', prompt: 'Task' });
+  f.conversationOptions.beforeRuntimeAdmission = {
+    kind: 'prepared-repository-primary',
+    admit: vi.fn(async () => {}),
+  };
+  let held!: () => void;
+  const holding = new Promise<void>((resolve) => {
+    held = resolve;
+  });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.conversationOptions.verifyBinding = async () => {
+    held();
+    await released;
+    // What a retired owner lease reports once the runtime is closed.
+    throw Error('Owned local Codex chat unavailable');
+  };
+  f.callbacks.onNotification('turn/completed', {
+    threadId: 'provider-thread',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  await holding;
+  if (closeDuringCheck) f.c.close();
+  release();
+  await vi.waitFor(() =>
+    expect(f.store.commands('app', f.getBinding())).toMatchObject([
+      { id: 'completed-turn', status: 'completed' },
+    ]),
+  );
+  // Let the rejected check reach the pump's handler.
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  return f;
+}
+
+it('does not report a post-turn queue check that its own close interrupts', async () => {
+  const f = await failHeldPostTurnCheck(true);
+  expect(f.onError).not.toHaveBeenCalled();
+});
+
+it('still reports a post-turn queue check failure when the runtime was not closed', async () => {
+  const f = await failHeldPostTurnCheck(false);
+  expect(f.onError).toHaveBeenCalledWith(
+    expect.objectContaining({ message: 'Owned local Codex chat unavailable' }),
+  );
+});
