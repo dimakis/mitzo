@@ -1,27 +1,38 @@
-import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { SeatDetail, SeatLedgerView, SeatSummary } from '@mitzo/protocol';
+import type {
+  SeatDetail,
+  SeatLedgerView,
+  SeatSnapshotItem,
+  SeatSnapshotPending,
+  SeatSummary,
+} from '@mitzo/protocol';
 import { HomeDialog } from './HomeDialog';
 import { UiIcon } from './UiIcon';
 import { SeatMeter } from './SeatMeter';
 import { BindingRequestBanner } from './SeatChatRow';
 import {
-  nextCheckIn,
+  seatCheckIn,
+  seatCheckInDetail,
   seatMutation,
   useCosSeats,
   useSeatDetail,
   useSeatLedger,
+  useSeatTelosItemSearch,
   useSessionTimerList,
 } from '../hooks/useCosSeat';
 import { useSessionList } from '../hooks/useSessionList';
 import { formatClock, nextSeatTerm, shortId } from '../lib/cos-seat';
 import {
   closeSeatDialog,
+  openSeatCharter,
   openSeatEditor,
   openSeatManager,
   useSeatDialog,
 } from '../lib/seat-dialogs';
+import { charterPreview, charterSource, defaultCharter, storedCharter } from '../lib/seat-charter';
 import { SeatEditorDialog, SeatManagerDialog } from './SeatManager';
+import { SeatCharterDialog } from './SeatCharterEditor';
 import { createBrowserId } from '../lib/browser-crypto';
 import { readContextUsage } from '../lib/context-usage';
 import { recordTitle } from '../lib/record-title';
@@ -78,6 +89,14 @@ function ChatSelect({
   );
 }
 
+type TermStartResult = { term: { term: number }; snapshotPending?: SeatSnapshotPending | null };
+/** A handover whose snapshot Telos couldn't take still started the term; say so. */
+function snapshotPendingNote(result: TermStartResult) {
+  return result.snapshotPending
+    ? ' Its handover snapshot isn’t in Telos yet; Mitzo keeps it here and retries (see Seat info).'
+    : '';
+}
+
 /** One confirmable term change, with a request id kept for an exact retry. */
 function useTermBinding(summary: SeatSummary) {
   const [busy, setBusy] = useState(false);
@@ -91,7 +110,7 @@ function useTermBinding(summary: SeatSummary) {
     setError('');
     setDone('');
     try {
-      const result = await seatMutation<{ term: { term: number } }>(
+      const result = await seatMutation<TermStartResult>(
         `/${encodeURIComponent(summary.seat.id)}/terms`,
         {
           chatId,
@@ -101,7 +120,7 @@ function useTermBinding(summary: SeatSummary) {
         },
       );
       pending.current = null;
-      setDone(`Term ${result.term.term} started.`);
+      setDone(`Term ${result.term.term} started.${snapshotPendingNote(result)}`);
       return true;
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'The term change was not confirmed.');
@@ -116,47 +135,134 @@ function useTermBinding(summary: SeatSummary) {
 function termEffect(summary: SeatSummary, chat: string) {
   const current = summary.seat.currentTerm;
   return current
-    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to Telos; Term ${current.term} then becomes read-only history. Its check-in timers, queued messages and PR Watch then move to ${chat}.`
-    : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.`;
+    ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to the seat’s Telos item (if Telos is unavailable, it keeps the snapshot here and retries); Term ${current.term} then becomes read-only history. Its check-in timers, queued messages and PR Watch then move to ${chat}.`
+    : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.${coldStartNote(summary)}`;
 }
 
-function SnapshotItemForm({ detail }: { detail: SeatDetail }) {
-  const [value, setValue] = useState(detail.seat.telosItemId ?? '');
+/** An empty seat hands nothing over; say what the new term will be asked to do. */
+function coldStartNote(summary: SeatSummary) {
+  const empty = Object.values(summary.ledgerRevisions).every((revision) => revision === 0);
+  // A seat gets its own Telos item at its first handover; name it only if it has one.
+  const sources = summary.seat.telosItemId ? 'predecessors and Telos item' : 'predecessors';
+  return empty
+    ? ` The ledgers are empty, so before its first check-in it is asked to seed them from the ${sources} shown here.`
+    : '';
+}
+
+/**
+ * The seat's Telos item as a link (Mitzo creates it at the first handover),
+ * with a "Change…" picker that searches items by name within the seat's
+ * labels. No raw ids to type.
+ */
+function SnapshotItemField({ detail }: { detail: SeatDetail }) {
+  const item = detail.snapshotItem ?? null;
+  const seatPath = `/${encodeURIComponent(detail.seat.id)}`;
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const results = useSeatTelosItemSearch(detail.seat.id, query, open);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
-  async function save(event: FormEvent) {
-    event.preventDefault();
+  async function choose(choice: SeatSnapshotItem) {
     setBusy(true);
     setMessage(null);
     try {
-      await seatMutation(
-        `/${encodeURIComponent(detail.seat.id)}`,
-        { telosItemId: value.trim() },
-        'PATCH',
-      );
-      setMessage({ error: false, text: 'Saved.' });
+      await seatMutation(seatPath, { telosItemId: choice.id }, 'PATCH');
+      setOpen(false);
+      setQuery('');
+      setMessage({ error: false, text: `Snapshots now go to ${choice.summary ?? 'that item'}.` });
     } catch (failure) {
       setMessage({ error: true, text: failure instanceof Error ? failure.message : 'Not saved.' });
     } finally {
       setBusy(false);
     }
   }
+  const searchId = `seat-telos-search-${detail.seat.id}`;
+  // Its own key/value list, so the picker and status below stay outside any <dl>.
   return (
-    <form className="seat-inline-form" onSubmit={(event) => void save(event)}>
-      <label className="seat-field" htmlFor={`seat-snapshot-${detail.seat.id}`}>
-        <span>Telos item for handover snapshots</span>
-        <input
-          id={`seat-snapshot-${detail.seat.id}`}
-          value={value}
-          placeholder="Telos item id"
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => setValue(event.target.value)}
-        />
-      </label>
-      <button type="submit" className="home-secondary" disabled={busy || !value.trim()}>
-        Save
-      </button>
+    <>
+      <dl className="seat-kv seat-kv-continued">
+        <div>
+          <dt>Telos item</dt>
+          <dd>
+            {item ? (
+              <Link to={`/todos/${encodeURIComponent(item.id)}`}>
+                {item.summary ?? 'Open the seat’s Telos item'}
+              </Link>
+            ) : (
+              'Created automatically at the first handover.'
+            )}{' '}
+            · handover snapshots and compacted history{' '}
+            {!open && (
+              <button
+                type="button"
+                className="seat-link-button"
+                onClick={() => {
+                  setOpen(true);
+                  setMessage(null);
+                }}
+              >
+                {item ? 'Change…' : 'Choose…'}
+              </button>
+            )}
+          </dd>
+        </div>
+      </dl>
+      {open && (
+        <div
+          className="seat-confirm seat-item-picker"
+          role="group"
+          aria-label="Choose a Telos item"
+        >
+          <label className="seat-field" htmlFor={searchId}>
+            <span>
+              {detail.seat.seatClass === 'personal'
+                ? 'Search your personal Telos items'
+                : 'Search Telos items (personal items are not offered)'}
+            </span>
+            <input
+              id={searchId}
+              type="search"
+              value={query}
+              placeholder="Item name"
+              autoComplete="off"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          {results.error ? (
+            <p className="seat-error" role="alert">
+              {results.error}
+            </p>
+          ) : results.items === null ? (
+            <p className="workspace-muted" role="status">
+              Searching…
+            </p>
+          ) : results.items.length ? (
+            <ul className="seat-list seat-item-options" aria-label="Telos items">
+              {results.items.map((option) => (
+                <li key={option.id}>
+                  <button
+                    type="button"
+                    className="seat-item-option"
+                    disabled={busy || option.id === item?.id}
+                    aria-current={option.id === item?.id ? 'true' : undefined}
+                    onClick={() => void choose(option)}
+                  >
+                    <b>{option.summary}</b>
+                    <small>{option.id === item?.id ? 'Current item' : option.status}</small>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="workspace-muted">No open Telos items match.</p>
+          )}
+          <div className="seat-banner-actions">
+            <button type="button" className="home-secondary" onClick={() => setOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
       {message && (
         <p
           className={message.error ? 'seat-error' : 'seat-success'}
@@ -165,7 +271,29 @@ function SnapshotItemForm({ detail }: { detail: SeatDetail }) {
           {message.text}
         </p>
       )}
-    </form>
+    </>
+  );
+}
+
+/** Handover snapshots Telos couldn't take yet: kept on this Mac and retried. */
+function PendingSnapshotNotice({ detail }: { detail: SeatDetail }) {
+  const pending = detail.terms.filter((term) => term.snapshotPending);
+  if (!pending.length) return null;
+  const latest = pending[pending.length - 1]!;
+  const status = latest.snapshotPending!;
+  return (
+    <div className="seat-banner" role="status">
+      <p>
+        {pending.length === 1
+          ? `The Term ${latest.term} handover snapshot isn’t in Telos yet.`
+          : `${pending.length} handover snapshots aren’t in Telos yet.`}{' '}
+        {status.code === 'telos_item_unavailable'
+          ? 'The seat’s Telos item couldn’t be created.'
+          : 'Telos didn’t save it.'}{' '}
+        Mitzo keeps it on this Mac and retries every 10 minutes (attempt {status.attempts}, last{' '}
+        {formatClock(status.lastAttemptAt)}). Older ledger writes stay until it’s saved.
+      </p>
+    </div>
   );
 }
 
@@ -306,7 +434,9 @@ const LEDGER_TITLES: Record<string, string> = {
   incidents: 'Incidents',
 };
 const COMPACTION_REASONS: Record<string, string> = {
-  no_telos_item: 'Set the Telos item above; compaction archives old writes there first.',
+  no_telos_item: 'The seat’s Telos item is created when compaction first needs it.',
+  telos_item_unavailable:
+    'Telos couldn’t create the seat’s item; every write was kept and it retries later.',
   no_snapshot: 'Waiting for a handover snapshot in Telos before older writes can be compacted.',
   archive_unavailable: 'The Telos archive is unavailable on this host.',
   archive_failed: 'The Telos archive failed; every write was kept and it retries later.',
@@ -426,8 +556,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
   const current = detail.seat.currentTerm;
   const termChat = current ? sessions.find((session) => session.id === current.chatId) : undefined;
   const usage = readContextUsage(termChat?.contextUsage)?.percentage ?? null;
-  const checkIn = nextCheckIn(timers.value, current?.chatId);
-  const needsSnapshotItem = !!current && !detail.seat.telosItemId;
+  const checkIn = seatCheckIn(timers, current?.chatId);
   const history = [...detail.terms].sort((a, b) => b.term - a.term);
   const personal = detail.seat.seatClass === 'personal';
   const archived = detail.seat.archivedAt !== null;
@@ -466,6 +595,19 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dt>Seat id</dt>
           <dd>
             <code>{detail.seat.id}</code> · a chat asks to join with this id
+          </dd>
+        </div>
+        <div>
+          <dt>Repositories</dt>
+          <dd>
+            {detail.seat.repositories.length
+              ? detail.seat.repositories
+                  .map(
+                    (entry) =>
+                      `${entry.repo}${entry.paths?.length ? ` (${entry.paths.join(', ')})` : ''}${entry.mergeOrder ? ' · sequences landing turns' : ''}`,
+                  )
+                  .join('; ')
+              : 'None recorded. Edit seat to add the repositories it owns.'}
           </dd>
         </div>
         <div>
@@ -521,24 +663,44 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         </div>
         <div>
           <dt>Check-ins</dt>
-          <dd>
-            {checkIn?.nextRunAt
-              ? `Next ${formatClock(checkIn.nextRunAt)} · every ${checkIn.intervalMinutes} min (term chat timer)`
-              : timers.error && !timers.value
-                ? 'Timers couldn’t be read.'
-                : 'No check-in timer on the term chat.'}
-          </dd>
-        </div>
-        <div>
-          <dt>Snapshots</dt>
-          <dd>
-            {detail.seat.telosItemId
-              ? `Saved to Telos item ${detail.seat.telosItemId} at each handover.`
-              : 'No Telos item yet. A term that starts while none is current needs none; a handover does.'}
+          <dd
+            data-tone={
+              checkIn.state === 'blocked' || checkIn.state === 'paused' ? 'warning' : undefined
+            }
+          >
+            {current ? seatCheckInDetail(checkIn) : 'No term chat.'}
           </dd>
         </div>
       </dl>
-      <SnapshotItemForm key={detail.seat.telosItemId ?? ''} detail={detail} />
+      <SnapshotItemField key={detail.seat.telosItemId ?? ''} detail={detail} />
+      <PendingSnapshotNotice detail={detail} />
+
+      <section aria-labelledby={`seat-charter-${detail.seat.id}`}>
+        <h3 id={`seat-charter-${detail.seat.id}`}>Charter</h3>
+        <p className="workspace-muted">
+          Standing instructions the term and workers receive with every turn.
+        </p>
+        <dl className="seat-kv">
+          {(['term', 'worker'] as const).map((kind) => {
+            const text = storedCharter(detail.seat, kind) ?? defaultCharter(detail.seat, kind);
+            return (
+              <div key={kind}>
+                <dt>{kind === 'term' ? 'Term' : 'Workers'}</dt>
+                <dd>
+                  <b>{charterSource(detail.seat, kind)}</b> · {charterPreview(text)}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+        <button
+          type="button"
+          className="home-secondary"
+          onClick={() => openSeatCharter(detail.seat.id)}
+        >
+          <UiIcon name="edit" size={16} /> {archived ? 'Read charter' : 'Edit charter'}
+        </button>
+      </section>
 
       {!!detail.bindingRequests?.length && (
         <section aria-labelledby={`seat-requests-${detail.seat.id}`}>
@@ -570,9 +732,6 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
               setConfirming(false);
             }}
           />
-          {needsSnapshotItem && (
-            <p className="workspace-muted">Set the Telos item for snapshots above first.</p>
-          )}
           {confirming && chatId ? (
             <div className="seat-confirm" role="group" aria-label="Confirm term change">
               <p>{termEffect(detail, chatName(sessions, chatId))}</p>
@@ -605,7 +764,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
             <button
               type="button"
               className="home-secondary"
-              disabled={!chatId || needsSnapshotItem}
+              disabled={!chatId}
               onClick={() => setConfirming(true)}
             >
               Continue
@@ -660,9 +819,11 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
                   {term.endedAt ? ` – ${formatClock(term.endedAt)}` : ' · current'} · {term.reason}
                   {term.snapshot
                     ? ` · receipt: snapshot ${shortId(term.snapshot.artifactId)} r${term.snapshot.revision}`
-                    : term.endedAt
-                      ? ' · no snapshot receipt'
-                      : ''}
+                    : term.snapshotPending
+                      ? ' · snapshot waiting for Telos (retrying)'
+                      : term.endedAt
+                        ? ' · no snapshot receipt'
+                        : ''}
                 </small>
               </span>
             </li>
@@ -737,7 +898,7 @@ export function SeatBindDialog({
     setMessage(null);
     try {
       if (choice.role === 'term') {
-        const result = await seatMutation<{ term: { term: number } }>(
+        const result = await seatMutation<TermStartResult>(
           `/${encodeURIComponent(choice.seat)}/terms`,
           {
             chatId,
@@ -748,7 +909,7 @@ export function SeatBindDialog({
         );
         setMessage({
           error: false,
-          text: `This chat is now ${selected.seat.title} Term ${result.term.term}.`,
+          text: `This chat is now ${selected.seat.title} Term ${result.term.term}.${snapshotPendingNote(result)}`,
         });
       } else {
         await seatMutation(`/${encodeURIComponent(choice.seat)}/workers`, {
@@ -890,6 +1051,8 @@ export function SeatDialogHost() {
   const state = useSeatDialog();
   if (!state) return null;
   if (state.kind === 'manage') return <SeatManagerDialog onClose={closeSeatDialog} />;
+  if (state.kind === 'charter')
+    return <SeatCharterDialog key={state.seatId} seatId={state.seatId} onClose={closeSeatDialog} />;
   if (state.kind === 'edit')
     return (
       <SeatEditorDialog

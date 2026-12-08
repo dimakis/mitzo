@@ -212,6 +212,7 @@ import {
 import { seatRouter } from './seat-routes.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
+import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
@@ -6191,12 +6192,15 @@ const seatSnapshotSink: SeatSnapshotSink = (input) => {
     artifacts.close();
   }
 };
+// Each seat's own Telos item, created the first time a handover or compaction needs it.
+const seatTelosItemPort = telosSeatItems(telosDatabasePath);
 // Ledger retention: lifecycle closes and write-log compaction (seat-retention.ts).
 // Runs shortly after start, every 6 hours, and soon after a chat is archived or
 // deleted. Merged rows of this repository close at the release that contains them.
 seatRetentionRef.current = createSeatRetention({
   seats: seatStore,
   sink: seatSnapshotSink,
+  items: seatTelosItemPort,
   deployedCommit: diagnosticReleaseRevision,
   deployRepo: process.env.MITZO_DEPLOY_REPO || 'dimakis/mitzo',
   isAncestor: gitIsAncestor(join(__dirname, '..')),
@@ -6218,6 +6222,9 @@ if (!diagnosticReleaseRevision)
   });
 scheduleSeatRetention(30_000, true);
 setInterval(() => scheduleSeatRetention(0, true), SEAT_RETENTION_INTERVAL_MS).unref?.();
+// Handover snapshots Telos couldn't take at handover: retried every 10 minutes
+// (one small read when none are pending) and before every compaction.
+setInterval(() => seatRetentionRef.current?.retryPending(), 10 * 60_000).unref?.();
 installSeatLedgerRuntime({
   seats: seatStore,
   // Slice 4 ships all three: automatic rotation (per seat policy), seat:<id>
@@ -6251,6 +6258,7 @@ export function startSeatRotation(prompts: SessionPromptService) {
     registry,
     prompts,
     sink: seatSnapshotSink,
+    items: seatTelosItemPort,
     needsYou: seatNeedsYou,
     accounts: loadAccountProfiles,
     launchPort: async () => (await import('./session-launch-runtime.js')).createSessionLaunchPort(),
@@ -6275,18 +6283,7 @@ mountObservedRouter(
     sink: seatSnapshotSink,
     needsYou: seatNeedsYou,
     operatorAuth: operatorAuthMiddleware,
-    telosItemExists: (itemId) => {
-      const items = new TelosItemStore(telosDatabasePath(), { readOnly: true });
-      try {
-        items.read(itemId);
-        return true;
-      } catch (error) {
-        if (error instanceof Error && error.message === 'Telos item not found') return false;
-        throw error;
-      } finally {
-        items.close();
-      }
-    },
+    items: seatTelosItemPort,
     ledgerView: seatLedgerView,
     changed: () => {
       sseRegistry.broadcast('seats_changed', {});

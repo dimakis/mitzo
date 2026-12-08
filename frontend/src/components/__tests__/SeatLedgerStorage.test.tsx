@@ -134,7 +134,7 @@ describe('Ledger storage in Seat info', () => {
     expect(list.textContent).toContain('2/20 open rows · 3 writes kept (300 B)');
     expect(list.textContent).toContain('6 compacted through revision 6');
     expect(screen.getByText(/Compaction blocked/).textContent).toContain(
-      'Set the Telos item above',
+      'created when compaction first needs it',
     );
   });
 

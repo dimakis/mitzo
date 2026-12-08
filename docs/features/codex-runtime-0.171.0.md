@@ -113,12 +113,17 @@ declaration:
 - **Prepare** derives the old declaration from the release that selected it,
   including that release's image and lock. A changed image or lock is adopted
   only when the candidate selects its own lock file, that file equals the Git
-  blob of an accepted main commit, the lock pins the configured image and its
-  `codexVersion` equals the candidate's pin. The lock may differ from the prior
-  release's lock only in fields image staging rewrites (image and digest,
-  source commits, knowledge attestation, `codexVersion` and policy `sha256`);
-  any other stack change is still refused. The target identity and every other
-  renewal check are unchanged; the renewed declaration attests the new image.
+  blob of an accepted main commit and the lock pins the configured image. A
+  changed `runtime` entry must declare a `codexVersion` equal to the candidate's
+  pin; an unchanged one keeps the acceptance of the prior release's contract. A
+  changed `supervisor` must keep its `sourceCommit` (a full commit hash): only
+  its `image` and `digest` may move, as when a pruned supervisor is rebuilt from
+  the same commit. The lock may otherwise differ from the prior release's lock
+  only in fields image staging rewrites (image and digest, source commits,
+  knowledge attestation, `codexVersion` and policy `sha256`); any other stack
+  change (gateway, providers, base image, supervisor source, or adding or
+  removing a supervisor) is still refused. The target identity and every other
+  renewal check are unchanged; the renewed declaration attests the new lock.
 - **Preflight** (`scripts/verify-openshell-production.mjs`) runs the pinned
   image under Podman. When the lock declares `codexVersion`, it must equal the
   pin and the image must report exactly that version. A lock staged before this

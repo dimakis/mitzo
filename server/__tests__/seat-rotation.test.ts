@@ -11,6 +11,7 @@ import {
 import { EventStore } from '../event-store.js';
 import { SeatStore } from '../seat-store.js';
 import { handoverSeat, type SeatSnapshotSink } from '../seat-snapshot.js';
+import { fakeSeatTelosItems } from './seat-telos-items-fixture.js';
 import {
   buildSeatHandover,
   rotationDue,
@@ -45,9 +46,9 @@ describe('rotationDue', () => {
   const at = (offset: number, o: Partial<SeatTermObservation>) =>
     rotationDue({ observation: { ...idle, ...o }, termStartedAt: start, now: start + offset });
 
-  it('fires at 75% context at an idle check-in boundary once the term has run 2 h', () => {
-    expect(at(3 * HOUR, { context: 0.74 }).trigger).toBeNull();
-    expect(at(3 * HOUR, { context: 0.75 })).toMatchObject({ trigger: 'context', waiting: null });
+  it('fires at 65% context (the default) at an idle check-in boundary once the term has run 2 h', () => {
+    expect(at(3 * HOUR, { context: 0.64 }).trigger).toBeNull();
+    expect(at(3 * HOUR, { context: 0.65 })).toMatchObject({ trigger: 'context', waiting: null });
   });
   it('never rotates mid-turn (mid-merge or mid-deploy): it waits for the boundary', () => {
     expect(at(3 * HOUR, { context: 0.8, busy: true })).toMatchObject({
@@ -196,7 +197,7 @@ function fixture(options: { path?: string; now?: { value: number } } = {}) {
     launcher,
     observe: vi.fn(() => observation),
     authority: () => auth,
-    handover: (input) => handoverSeat({ seats, sink, ...input }),
+    handover: (input) => handoverSeat({ seats, sink, items: fakeSeatTelosItems(), ...input }),
     moveCheckIns: (from, to) =>
       prompts.retargetSession(
         from,
@@ -564,21 +565,19 @@ describe('automatic term rotation', () => {
     expect(f.seats.ledger('cos', 'incidents').entries[0]!.data.status).toBe('resolved');
   });
 
-  it('keeps the old term when the Telos snapshot cannot be saved', async () => {
+  it('rotates when Telos can’t take the snapshot; the snapshot waits on the ended term', async () => {
     const f = fixture();
     f.seat();
     f.failSink(true);
     f.clock.value += 3 * HOUR;
     f.observe({ context: 0.8 });
     await f.service.tick();
-    expect(f.seats.seat('cos').currentTerm).toMatchObject({ term: 1, chatId: 'chat-a' });
-    expect(f.seats.openRotation('cos')!.lastError).toMatchObject({ code: 'seat_snapshot_failed' });
-    expect(f.seats.ledger('cos', 'incidents').entries[0]!.data.status).toBe('open');
-
-    f.failSink(false);
-    f.clock.value += 60_000;
-    await f.service.tick();
     expect(f.seats.seat('cos').currentTerm).toMatchObject({ term: 2, chatId: 'term-chat-1' });
+    expect(f.seats.terms('cos')[0]).toMatchObject({
+      term: 1,
+      snapshot: null,
+      snapshotPending: { code: 'seat_snapshot_failed', attempts: 1 },
+    });
     expect(f.prepared.size).toBe(1);
   });
 
@@ -1144,6 +1143,7 @@ describe('a manual term change (operator bind or approved request)', () => {
     return handoverSeat({
       seats: f.seats,
       seatId: 'cos',
+      items: fakeSeatTelosItems(),
       sink: (input) => ({
         id: 'b'.repeat(32),
         revision: 1,
@@ -1287,6 +1287,7 @@ describe('former terms: routing and moves agree', () => {
       seats: f.seats,
       seatId: 'cos',
       sink: () => ({ id: 'c'.repeat(32), revision: 1, sha256: 'd'.repeat(64) }),
+      items: fakeSeatTelosItems(),
       newChatId: 'chat-b',
       expectedTerm: 1,
       reason: 'operator bind',

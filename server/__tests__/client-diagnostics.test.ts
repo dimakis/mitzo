@@ -69,6 +69,34 @@ describe('client diagnostics beacon', () => {
     expect(JSON.stringify(log.warn.mock.calls)).not.toMatch(/private chat text|secret/);
   });
 
+  it('logs a replaced chat stream with its stable reason and nothing else', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({
+        kind: 'transport_reset',
+        ...context,
+        reason: 'liveness_probe_timeout',
+        watchedSessions: 2,
+        sessionId: 'private-session',
+      })
+      .expect(204);
+    expect(log.info).toHaveBeenCalledWith('Client chat stream reset', {
+      code: 'client_transport_reset',
+      reason: 'liveness_probe_timeout',
+      watchedSessions: 2,
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: 1830,
+    });
+    expect(JSON.stringify(log.info.mock.calls)).not.toContain('private-session');
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ kind: 'transport_reset', ...context, reason: 'free text', watchedSessions: 1 })
+      .expect(400);
+  });
+
   it('rejects malformed or oversized reports without logging them', async () => {
     await request(app())
       .post('/api/telemetry/client/events')
