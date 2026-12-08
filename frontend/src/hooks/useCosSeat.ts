@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { z } from 'zod';
 import {
   SessionTimerSchema,
@@ -8,6 +8,7 @@ import {
   type SeatDetail,
   type SeatLedgerName,
   type SeatLedgerView,
+  type SeatSnapshotItem,
   type SessionTimer,
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
@@ -108,6 +109,54 @@ export function useSeatDetail(seatId: string | null): LiveRead<SeatDetail | null
 }
 
 export type SeatLedgerRead = SeatLedgerView | NeedsYouView;
+
+const TELOS_SEARCH_DELAY_MS = 250;
+/**
+ * Seat info's Telos item picker: open items by name within the seat's
+ * labels, searched as the operator types. `items` is null while a search runs.
+ */
+export function useSeatTelosItemSearch(
+  seatId: string,
+  query: string,
+  enabled: boolean,
+): { items: SeatSnapshotItem[] | null; error: string | null } {
+  const [state, setState] = useState<{
+    items: SeatSnapshotItem[] | null;
+    error: string | null;
+  }>({ items: null, error: null });
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    setState({ items: null, error: null });
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const response = await apiFetch(
+            `${COS_SEATS_PATH}/${encodeURIComponent(seatId)}/telos-items?q=${encodeURIComponent(query.trim())}`,
+            { signal: controller.signal },
+          );
+          const body: unknown = await response.json().catch(() => undefined);
+          if (!response.ok) throw new Error(seatErrorMessage(body, response.status));
+          const items = (body as { items?: unknown } | undefined)?.items;
+          if (!Array.isArray(items))
+            throw new Error('Telos returned search results this app can’t read.');
+          setState({ items: items as SeatSnapshotItem[], error: null });
+        } catch (error) {
+          if (controller.signal.aborted) return;
+          setState({
+            items: [],
+            error: error instanceof Error ? error.message : 'Telos items couldn’t be searched.',
+          });
+        }
+      })();
+    }, TELOS_SEARCH_DELAY_MS);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [seatId, query, enabled]);
+  return state;
+}
 
 /** One ledger as the store holds it (Needs you is the live Inbox view). */
 export function useSeatLedger(

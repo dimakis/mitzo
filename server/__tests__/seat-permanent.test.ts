@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { SeatError, SeatStore } from '../seat-store.js';
 import { needsYouView } from '../seat-needs-you.js';
 import { handoverSeat } from '../seat-snapshot.js';
+import { fakeSeatTelosItems } from './seat-telos-items-fixture.js';
 
 let dir: string;
 let store: SeatStore;
@@ -366,22 +367,22 @@ describe('binding and workers', () => {
     ]);
   });
 
-  it('refuses a handover before the snapshot item is set, keeping the holder', () => {
+  it('hands over a permanent seat with no item set, refusing a chat that can’t hold it first', () => {
     term('mitzo', 'term-1');
+    const items = fakeSeatTelosItems();
     const sink = () => ({ id: 'a'.repeat(32), revision: 1, sha256: 'b'.repeat(64) });
     const handover = () =>
       handoverSeat({
         seats: store,
         seatId: 'mitzo',
         sink,
+        items,
         newChatId: 'term-2',
         expectedTerm: 1,
         reason: 'rotate',
         requestId: uuid(),
       });
-    expect(refusal(handover)).toMatchObject({ code: 'seat_snapshot_target_missing' });
-    // A chat that can't hold the seat is refused before any snapshot is saved.
-    store.setSnapshotItem('mitzo', '9023449ff7a06d01');
+    // A chat that can't hold the seat is refused before any snapshot or item.
     let saved = 0;
     const counting = () => {
       saved += 1;
@@ -394,6 +395,7 @@ describe('binding and workers', () => {
           seats: store,
           seatId: 'mitzo',
           sink: counting,
+          items,
           newChatId: 'personal-holder',
           expectedTerm: 1,
           reason: 'rotate',
@@ -402,11 +404,12 @@ describe('binding and workers', () => {
       ),
     ).toMatchObject({ code: 'seat_label_conflict' });
     expect(saved).toBe(0);
+    expect(items.calls).toHaveLength(0);
     expect(store.seat('mitzo').currentTerm?.chatId).toBe('term-1');
-    store.setSnapshotItem('mitzo', '9023449ff7a06d01');
-    expect(handover()).toMatchObject({
-      term: { term: 2 },
-      snapshot: { itemId: '9023449ff7a06d01' },
-    });
+    expect(store.seat('mitzo').telosItemId).toBeNull();
+    const provisioned = handover();
+    const itemId = store.seat('mitzo').telosItemId;
+    expect(itemId).toBeTruthy();
+    expect(provisioned).toMatchObject({ term: { term: 2 }, snapshot: { itemId } });
   });
 });

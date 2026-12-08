@@ -124,7 +124,8 @@ export const DEFAULT_SEAT_ROTATION_POLICY: SeatRotationPolicy = {
 
 export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
-const telosItemIdInput = z.string().regex(/^[a-z0-9]{8,64}$/);
+// Telos ids: 16-hex feature and child ids, and UUID outcome ids.
+const telosItemIdInput = z.string().regex(/^[a-z0-9][a-z0-9-]{7,63}$/);
 const profileIdInput = z.string().regex(/^[A-Za-z0-9][\w.:-]{0,127}$/);
 /** Seat charters (seat-charter.ts): operator instructions; null restores the default. */
 export const SEAT_CHARTER_MAX_CHARS = 8000;
@@ -409,6 +410,19 @@ export interface SeatTerm {
   /** Ledger revisions at handover (set when the term ends). */
   ledgerRevisions: Record<StoredSeatLedgerName, number> | null;
   snapshot: SeatSnapshotReceipt | null;
+  /**
+   * The handover snapshot is kept on this host and not yet in Telos (Telos was
+   * unavailable at handover). Retried automatically; compaction of this term's
+   * writes waits for it. Null once saved or when no snapshot was due.
+   */
+  snapshotPending?: SeatSnapshotPending | null;
+}
+export interface SeatSnapshotPending {
+  since: number;
+  attempts: number;
+  lastAttemptAt: number;
+  /** Stable code of the last failure: telos_item_unavailable or seat_snapshot_failed. */
+  code: string;
 }
 export interface SeatSnapshotReceipt {
   artifactId: string;
@@ -438,8 +452,9 @@ export interface SeatRecord {
   /** Increments on every operator edit; PATCH may name it to refuse a stale edit. */
   revision: number;
   /**
-   * Telos item that receives handover snapshots. Null until the operator sets
-   * it; a first term needs none, a later handover is refused without it.
+   * Telos item that receives handover snapshots and compacted history. Null
+   * until first needed: Mitzo then creates the seat's own item (a work or
+   * personal item by seat class). The operator may choose another in Seat info.
    */
   telosItemId: string | null;
   /**
@@ -572,6 +587,15 @@ export interface SeatDetail extends SeatSummary {
   history?: SeatHistoryCounts;
   /** Ledger storage: open rows against caps, retained writes, last compaction. */
   storage?: SeatLedgerStorage;
+  /** The seat's Telos item for Seat info's link; null before it exists. */
+  snapshotItem?: SeatSnapshotItem | null;
+}
+/** A Telos item a seat keeps its snapshots in (Seat info link and picker). */
+export interface SeatSnapshotItem {
+  id: string;
+  /** Null when the item can't be read right now (Telos unavailable). */
+  summary: string | null;
+  status?: string;
 }
 export interface SeatHistoryCounts {
   terms: number;

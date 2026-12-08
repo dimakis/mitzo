@@ -626,6 +626,20 @@ describe('charter v2: repositories, merge order and cold start', () => {
     expect(warm.snapshot).not.toContain('Cold-start sources');
     expect(warm.key).not.toBe(cold.key);
   });
+
+  it('names no Telos item as a cold-start source before the seat has one', () => {
+    seats.addPredecessors('mitzo', [{ chatId: 'marge', name: 'Marge' }]);
+    bind('term-1', 0);
+    const cold = observeSeatContext('term-1')!;
+    expect(cold.instructions).toContain('with ReadPastSession (chats). If there are none');
+    expect(cold.instructions).not.toContain('TelosManageItem');
+    expect(cold.snapshot).not.toContain('telosItemId');
+    // With an item, it is a source to read.
+    seats.updateSeat('mitzo', { telosItemId: '9023449ff7a06d01' });
+    expect(observeSeatContext('term-1')!.instructions).toContain(
+      'with ReadPastSession (chats) and TelosManageItem (the seat’s Telos item)',
+    );
+  });
 });
 
 it('gives the Mitzo seat its seed repositories once when the column arrives', () => {

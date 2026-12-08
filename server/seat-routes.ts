@@ -9,7 +9,9 @@ import {
   SeatUpdateInput,
   type NeedsYouView,
   type SeatBindingRequest,
+  type SeatClass,
   type SeatDetail,
+  type SeatSnapshotItem,
   type SeatLedgerView,
   type SeatRotationStatus,
   type SeatSummary,
@@ -22,6 +24,7 @@ import {
   SeatSnapshotError,
   type SeatSnapshotSink,
 } from './seat-snapshot.js';
+import { seatMayUseProfile, SeatTelosItemError, type SeatTelosItems } from './seat-telos-item.js';
 import type { SeatRotationService } from './seat-rotation.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import { createLogger } from './logger.js';
@@ -61,8 +64,8 @@ export interface SeatRouteDeps {
   needsYou(seatId: string, scope: NeedsYouScope): NeedsYouView;
   /** Operator-only authority for every route (ledgers include approval content). */
   operatorAuth: RequestHandler;
-  /** The snapshot destination must exist before a seat can rely on it at handover. */
-  telosItemExists(itemId: string): boolean;
+  /** The seat's own Telos item: created on first need, described and searched for Seat info. */
+  items: SeatTelosItems;
   changed?(seatId: string): void;
   /** A stored ledger as shown to readers (Workers gain live runtime state). */
   ledgerView?(seatId: string, ledger: StoredSeatLedgerName): SeatLedgerView;
@@ -138,7 +141,8 @@ function fail(res: Parameters<RequestHandler>[1], error: unknown, stage: string,
               : 409,
       )
       .json(error.toJSON());
-  if (error instanceof SeatSnapshotError) return res.status(502).json(error.toJSON());
+  if (error instanceof SeatSnapshotError || error instanceof SeatTelosItemError)
+    return res.status(502).json(error.toJSON());
   log.error('Seat request failed', { err: error, stage, code: 'seat_store_unavailable', seatId });
   return res.status(503).json({ status: 'failed', code: 'seat_store_unavailable', stage });
 }
@@ -168,15 +172,49 @@ export function seatRouter(deps: SeatRouteDeps) {
     res.setHeader('Cache-Control', 'no-store');
     next();
   });
-  const missingTelosItem = (res: Parameters<RequestHandler>[1], itemId?: string | null) => {
-    if (!itemId || deps.telosItemExists(itemId)) return false;
-    res.status(400).json({
-      status: 'refused',
-      code: 'telos_item_not_found',
-      message: 'Handover snapshots need an existing Telos item',
-      telosItemId: itemId,
-    });
+  /** An operator-chosen item must exist and hold the seat's class of data. */
+  const refusedTelosItem = (
+    res: Parameters<RequestHandler>[1],
+    seatClass: SeatClass,
+    itemId?: string | null,
+  ) => {
+    if (!itemId) return false;
+    const profile = deps.items.profile(itemId);
+    if (profile !== null && seatMayUseProfile(seatClass, profile)) return false;
+    res.status(400).json(
+      profile === null
+        ? {
+            status: 'refused',
+            code: 'telos_item_not_found',
+            message: 'That Telos item doesn’t exist',
+            telosItemId: itemId,
+          }
+        : {
+            status: 'refused',
+            code: 'telos_item_label_mismatch',
+            message:
+              seatClass === 'personal'
+                ? 'A personal seat keeps its history in a personal Telos item'
+                : 'A work seat can’t keep its history in a personal Telos item',
+            telosItemId: itemId,
+          },
+    );
     return true;
+  };
+  const snapshotItem = (itemId: string | null): SeatSnapshotItem | null => {
+    if (!itemId) return null;
+    try {
+      return deps.items.describe(itemId) ?? { id: itemId, summary: null };
+    } catch (error) {
+      // Seat info still opens; the link shows the id without a title.
+      log.warn('Seat Telos item unreadable', {
+        err: error,
+        stage: 'seat_telos_item_read',
+        code: 'telos_item_unavailable',
+        itemId,
+      });
+      return { id: itemId, summary: null };
+    }
   };
   const invalid = (res: Parameters<RequestHandler>[1], error: z.ZodError) =>
     res.status(400).json({
@@ -201,7 +239,7 @@ export function seatRouter(deps: SeatRouteDeps) {
     const body = SeatCreateInput.safeParse(req.body);
     if (!body.success) return invalid(res, body.error);
     try {
-      if (missingTelosItem(res, body.data.telosItemId)) return;
+      if (refusedTelosItem(res, body.data.seatClass, body.data.telosItemId)) return;
       const seat = deps.seats.createSeat(body.data);
       // Creating the seat is the operator's consent to its automatic rotation.
       const login = operatorLogin(res);
@@ -263,6 +301,7 @@ export function seatRouter(deps: SeatRouteDeps) {
             seats: deps.seats,
             seatId: request.seat,
             sink: deps.sink,
+            items: deps.items,
             newChatId: request.chatId,
             expectedTerm: seat.currentTerm?.term ?? 0,
             reason: `Approved request: ${request.reason}`,
@@ -310,6 +349,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         readableLabels: base.seat.readableLabels,
         history: deps.seats.historyCounts(id),
         storage: deps.seats.storage(id),
+        snapshotItem: snapshotItem(base.seat.telosItemId),
       };
       res.json(detail);
     } catch (error) {
@@ -322,8 +362,38 @@ export function seatRouter(deps: SeatRouteDeps) {
     const body = SeatUpdateInput.safeParse(req.body);
     if (!body.success) return invalid(res, body.error);
     try {
-      if (missingTelosItem(res, body.data.telosItemId)) return;
-      const seat = deps.seats.updateSeat(id, body.data);
+      const current = deps.seats.seat(id);
+      const seatClass = body.data.seatClass ?? current.seatClass;
+      if (refusedTelosItem(res, seatClass, body.data.telosItemId)) return;
+      let update = body.data;
+      // A class change (only possible before any history) re-checks the item
+      // the seat keeps. One of the old class is let go, so the seat's own item
+      // is created under its new class when first needed.
+      if (
+        body.data.telosItemId === undefined &&
+        seatClass !== current.seatClass &&
+        current.telosItemId
+      ) {
+        let profile: string | null;
+        try {
+          profile = deps.items.profile(current.telosItemId);
+        } catch (error) {
+          log.error('Seat Telos item unreadable during a class change', {
+            err: error,
+            stage: 'seat_update',
+            code: 'telos_item_unavailable',
+            seatId: id,
+          });
+          return res.status(503).json({
+            status: 'failed',
+            code: 'telos_item_unavailable',
+            message: 'The seat’s Telos item can’t be checked right now; nothing was changed',
+          });
+        }
+        if (profile === null || !seatMayUseProfile(seatClass, profile))
+          update = { ...body.data, telosItemId: null };
+      }
+      const seat = deps.seats.updateSeat(id, update);
       deps.changed?.(id);
       res.json(seat);
     } catch (error) {
@@ -460,6 +530,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         seats: deps.seats,
         seatId: id,
         sink: deps.sink,
+        items: deps.items,
         newChatId: body.data.chatId,
         expectedTerm: body.data.expectedTerm,
         reason: body.data.reason,
@@ -475,6 +546,40 @@ export function seatRouter(deps: SeatRouteDeps) {
       res.status(result.replayed ? 200 : 201).json(result);
     } catch (error) {
       fail(res, error, 'seat_term_start', id);
+    }
+  });
+  /**
+   * Seat info's "Change…" picker: open Telos items by name that this seat's
+   * label policy allows (a personal seat sees personal items only).
+   */
+  router.get('/:id/telos-items', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const query = z
+      .string()
+      .trim()
+      .max(120)
+      .safeParse(req.query.q ?? '');
+    if (!query.success) return res.status(400).json({ status: 'refused', code: 'query_invalid' });
+    let seatClass: SeatClass;
+    try {
+      seatClass = deps.seats.seat(id).seatClass;
+    } catch (error) {
+      return fail(res, error, 'seat_telos_search', id);
+    }
+    try {
+      res.json({ items: deps.items.search(query.data, seatClass) });
+    } catch (error) {
+      log.error('Telos item search failed', {
+        err: error,
+        stage: 'seat_telos_search',
+        code: 'telos_item_unavailable',
+        seatId: id,
+      });
+      res.status(503).json({
+        status: 'failed',
+        code: 'telos_item_unavailable',
+        message: 'Telos items can’t be searched right now',
+      });
     }
   });
   /** Rotation state for the seat row, Today card, stuck banner and Seat info. */
@@ -520,6 +625,7 @@ export function seatRouter(deps: SeatRouteDeps) {
           seats: deps.seats,
           seatId: id,
           sink: deps.sink,
+          items: deps.items,
           sessionId: seat.currentTerm?.chatId ?? `seat:${id}`,
           requestId: body.data.requestId,
           reason: body.data.reason,

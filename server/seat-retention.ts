@@ -7,7 +7,8 @@ import {
   type StoredSeatLedgerName,
 } from '@mitzo/protocol';
 import { LIFECYCLE_AUTHOR, SeatError, type SeatStore } from './seat-store.js';
-import type { SeatSnapshotSink } from './seat-snapshot.js';
+import { retryPendingSnapshots, type SeatSnapshotSink } from './seat-snapshot.js';
+import { ensureSeatTelosItem, SeatTelosItemError, type SeatTelosItems } from './seat-telos-item.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('seat-retention');
@@ -42,6 +43,8 @@ export interface SeatRetentionDeps {
   seats: SeatStore;
   /** Telos artifact writer; without it compaction is blocked (archive_unavailable). */
   sink?: SeatSnapshotSink;
+  /** Creates a seat's own Telos item on first need; without it a seat with none stays blocked. */
+  items?: SeatTelosItems;
   /** The running release's source commit (release.txt); undefined when unknown. */
   deployedCommit?: string;
   /** The repository the running release is built from, as owner/name. */
@@ -224,6 +227,19 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
     } catch (error) {
       return failed(seatId, 'plan_failed', error);
     }
+    if (plan.status === 'blocked' && plan.code === 'no_telos_item' && deps.items) {
+      // The seat's own item is created on first need, never linked by hand.
+      try {
+        ensureSeatTelosItem(deps.seats, seatId, deps.items);
+        plan = deps.seats.compactionPlan(seatId);
+      } catch (error) {
+        return failed(
+          seatId,
+          error instanceof SeatTelosItemError ? 'telos_item_unavailable' : 'plan_failed',
+          error,
+        );
+      }
+    }
     if (plan.status === 'nothing_due') {
       record(seatId, 'nothing_due');
       return { status: 'nothing_due' };
@@ -331,6 +347,9 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
    * seat's failure is logged with its id and never skips the others.
    */
   function compactAll() {
+    // Handover snapshots Telos couldn't take yet go first: compaction of
+    // their terms' writes waits for them (fail closed).
+    retryPending();
     return deps.seats.seats({ includeArchived: true }).map((seat) => {
       try {
         return { seat: seat.id, ...compact(seat.id) };
@@ -346,7 +365,29 @@ export function createSeatRetention(deps: SeatRetentionDeps) {
     });
   }
 
-  return { sweep, compact, compactAll };
+  /** Retry pending handover snapshots; one failure never stops the others. */
+  function retryPending() {
+    if (!deps.sink || !deps.items) return { saved: 0, pending: 0, changed: [] as string[] };
+    try {
+      const result = retryPendingSnapshots({
+        seats: deps.seats,
+        sink: deps.sink,
+        items: deps.items,
+        now,
+      });
+      for (const seatId of result.changed) deps.changed?.(seatId, []);
+      return result;
+    } catch (error) {
+      log.error('Pending seat snapshots could not be read', {
+        stage: 'seat_snapshot_retry',
+        code: 'seat_store_unavailable',
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { saved: 0, pending: 0, changed: [] as string[] };
+    }
+  }
+
+  return { sweep, compact, compactAll, retryPending };
 }
 export type SeatRetention = ReturnType<typeof createSeatRetention>;
 

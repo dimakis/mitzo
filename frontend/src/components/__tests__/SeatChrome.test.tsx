@@ -608,7 +608,7 @@ describe('SeatChatRow', () => {
     };
     route('POST', '/api/seats/bindings/11111111-1111-4111-8111-111111111111/decision', {}, 409);
     api.routes['POST /api/seats/bindings/11111111-1111-4111-8111-111111111111/decision'].body = {
-      code: 'seat_snapshot_target_missing',
+      code: 'seat_term_conflict',
     };
     render(<SeatChatRow chatId="fcc83bb0" summaries={[requesting]} onOpenLedgers={() => {}} />);
     await settle();
@@ -622,7 +622,9 @@ describe('SeatChatRow', () => {
       );
     });
     expect(api.calls.at(-1)).toMatchObject({ method: 'POST', body: { decision: 'approve' } });
-    expect(within(banner).getByRole('alert').textContent).toMatch(/Telos item for handover/);
+    expect(within(banner).getByRole('alert').textContent).toMatch(
+      /The seat changed while you were deciding/,
+    );
   });
 });
 
@@ -745,6 +747,132 @@ describe('Seat info', () => {
     });
     expect(within(dialog).getByRole('status').textContent).toBe('Term 4 started.');
   });
+
+  it('links the seat’s Telos item and changes it by name, with no raw id field', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...detail,
+      snapshotItem: { id: '9023449ff7a06d01', summary: 'CoS seat: Mitzo — term history' },
+    });
+    route('GET', '/api/seats/mitzo/telos-items?q=', {
+      items: [{ id: '9023449ff7a06d01', summary: 'CoS seat: Mitzo — term history' }],
+    });
+    route('GET', '/api/seats/mitzo/telos-items?q=train', {
+      items: [{ id: 'f00dfeedf00dfeed', summary: 'PR train history', status: 'active' }],
+    });
+    route('PATCH', '/api/seats/mitzo', { ...detail.seat, telosItemId: 'f00dfeedf00dfeed' });
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    const link = within(dialog).getByRole('link', { name: 'CoS seat: Mitzo — term history' });
+    expect(link.getAttribute('href')).toBe('/todos/9023449ff7a06d01');
+    expect(within(dialog).queryByPlaceholderText(/Telos item id/)).toBeNull();
+    expect(within(dialog).queryByText(/9023449ff7a06d01/)).toBeNull();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Change…' }));
+    const picker = within(dialog).getByRole('group', { name: 'Choose a Telos item' });
+    // Valid markup: the picker is not key/value list content.
+    expect(picker.closest('dl')).toBeNull();
+    expect(link.closest('dl')).toBeTruthy();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    // The current item is listed but not choosable.
+    const current = within(picker).getByRole('button', { name: /CoS seat: Mitzo/ });
+    expect((current as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(within(picker).getByLabelText(/Search Telos items/), {
+      target: { value: 'train' },
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    await act(async () => {
+      fireEvent.click(within(picker).getByRole('button', { name: /PR train history/ }));
+    });
+    expect(api.calls.at(-1)).toEqual({
+      url: '/api/seats/mitzo',
+      method: 'PATCH',
+      body: { telosItemId: 'f00dfeedf00dfeed' },
+    });
+    expect(within(dialog).getByRole('status').textContent).toBe(
+      'Snapshots now go to PR train history.',
+    );
+  });
+
+  it('says the item is created at the first handover, and binding never waits for it', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...detail,
+      seat: { ...detail.seat, telosItemId: null },
+      snapshotItem: null,
+    });
+    route(
+      'POST',
+      '/api/seats/mitzo/terms',
+      {
+        term: { term: 4 },
+        snapshotPending: {
+          since: at,
+          attempts: 1,
+          lastAttemptAt: at,
+          code: 'telos_item_unavailable',
+        },
+      },
+      201,
+    );
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    expect(within(dialog).getByText(/Created automatically at the first handover/)).toBeTruthy();
+    expect(within(dialog).getByRole('button', { name: 'Choose…' })).toBeTruthy();
+    fireEvent.change(within(dialog).getByLabelText('Chat'), { target: { value: 'next' } });
+    const next = within(dialog).getByRole('button', { name: 'Continue' });
+    expect((next as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(next);
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Make it the Mitzo term' }));
+    });
+    expect(within(dialog).getByRole('status').textContent).toMatch(
+      /Term 4 started\. Its handover snapshot isn’t in Telos yet; Mitzo keeps it here and retries/,
+    );
+  });
+
+  it('warns while a handover snapshot waits for Telos, in the banner and term history', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...detail,
+      terms: [
+        {
+          ...detail.terms[0]!,
+          snapshot: null,
+          snapshotPending: {
+            since: at,
+            attempts: 3,
+            lastAttemptAt: at,
+            code: 'seat_snapshot_failed',
+          },
+        },
+        detail.terms[1]!,
+      ],
+    });
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    expect(within(dialog).getByRole('status').textContent).toMatch(
+      /The Term 2 handover snapshot isn’t in Telos yet\. Telos didn’t save it\. Mitzo keeps it on this Mac and retries every 10 minutes \(attempt 3/,
+    );
+    const terms = within(dialog).getByRole('list', { name: 'Terms' });
+    expect(terms.textContent).toMatch(/snapshot waiting for Telos \(retrying\)/);
+  });
 });
 
 describe('Chat ⋯ menu: Seat', () => {
@@ -767,9 +895,11 @@ describe('Chat ⋯ menu: Seat', () => {
     );
     expect(within(dialog).getByText(/This chat becomes Term 1/)).toBeTruthy();
     // Work CoS has never written a ledger: the new term is told to seed them first.
+    // It has no Telos item yet (one is created at its first handover), so none is named.
     expect(
-      within(dialog).getByText(/The ledgers are empty, so before its first check-in it is asked/),
-    ).toBeTruthy();
+      within(dialog).getByText(/The ledgers are empty, so before its first check-in it is asked/)
+        .textContent,
+    ).toMatch(/seed them from the predecessors shown here\.$/);
     await act(async () => {
       fireEvent.click(
         within(dialog).getByRole('button', { name: 'Make this chat the Work CoS term' }),

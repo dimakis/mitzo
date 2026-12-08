@@ -7,6 +7,7 @@ import { createOrdinaryFreshPermission } from '@mitzo/protocol';
 import { EventStore } from '../event-store.js';
 import { SeatStore } from '../seat-store.js';
 import { handoverSeat, type SeatSnapshotSink } from '../seat-snapshot.js';
+import { fakeSeatTelosItems } from './seat-telos-items-fixture.js';
 import { derivedUuid, SeatRotationService, type SeatTermLaunch } from '../seat-rotation.js';
 import { createSeatTermLauncher } from '../seat-rotation-runtime.js';
 import type { SessionLaunchPort } from '../session-launch-service.js';
@@ -263,7 +264,7 @@ describe('rotation with the real launch owner', () => {
       launcher: launcher(port),
       observe: () => ({ context: 0.8, compacted: false, busy: false, stuckSince: null }),
       authority: () => auth,
-      handover: (input) => handoverSeat({ seats, sink, ...input }),
+      handover: (input) => handoverSeat({ seats, sink, items: fakeSeatTelosItems(), ...input }),
       moveCheckIns: () => ({ timers: [], queuedMessages: 0, detached: [] }),
       movePrWatch: () => ({ moved: [], autoFixRevoked: [], skipped: [], pending: false }),
       now: () => clock.value,
