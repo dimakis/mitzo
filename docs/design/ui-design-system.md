@@ -1013,6 +1013,22 @@ Inbox reuses the shared collection rows, full-content inspector, heading, icons 
 
 Inbox keeps a reading surface of at least three shared control heights on phones. If the heading and refinements exceed the available vertical space, the collection itself can scroll while its list remains usable. Check short native viewports and large text with body scrolling locked.
 
+## Earlier messages in a paged transcript
+
+Opening a chat installs only the newest screenful of its history. While older
+history remains on the server, `EarlierMessages` is the first transcript entry:
+a full-width, unboxed divider row (the compaction-marker pattern, not a card)
+with a `UiIcon`, accent text and a `--control-height` target. Reaching it loads
+the next page automatically; its button stays available for keyboard and
+assistive use. Loading disables the button and says so. A failure stays in the
+row as an alert with an explicit retry and is never retried automatically.
+Prepending a page keeps the reader on the same content (restoring the distance
+from the bottom, since WebKit has no scroll anchoring); a reader following the
+live bottom is unaffected. Reply quotes resolve from originals the server returns
+with the page, and a compaction marker whose message is not loaded yet appears
+with that page rather than at the end as position-unknown. The row disappears
+once the history is complete.
+
 ## Chat activity disclosure
 
 Composer utilities use quiet shared icons, with their names available to assistive
@@ -1071,6 +1087,12 @@ the macOS Seatbelt sandbox, and the repository guard refused before launch.
 The terminal retains the shell-owned masthead and uses one compact toolbar for its title, current destination, adviser, controls disclosure and options. Adviser and destination details start collapsed, preserving most of the remaining mobile viewport for output. The command composer retains its 44px controls; duplicate destination/input captions and routine connected metadata do not occupy a separate row. Connected status remains available to assistive technology; errors and reconnection actions remain visible.
 
 Use the shared motion presence helper for terminal disclosures and options without resetting drafts, account selections or subscriptions. A token-styled **Live output** action overlays the output only while history is being browsed. Swipe and wheel gestures operate on retained shell history, with labelled alternatives and an unconditional return-to-live action in Terminal options, including after navigation. Offline checks cover the compact layout, unchanged masthead, narrow phone widths, alternate appearance preferences, keyboard behaviour, output movement and return to live output without shell input. The sr-only clipping geometry and bounded popover width are structural exceptions; spacing, type, colors and control heights use shared tokens.
+
+### Terminal key bar and copy-out
+
+A single horizontally scrollable **Terminal keys** toolbar sits directly above the phone keyboard: Ctrl (a one-shot latch shown with `aria-pressed` and the accent fill), Esc, Tab, the four arrows (shared `UiIcon` marks, never Unicode glyphs), Enter, ^C/^D/^R, Home/End, PgUp/PgDn and command history. Every key keeps a 44px square target, a labelled accessible name and visible focus; pressing one never moves focus, so the keyboard stays up. Keys send raw terminal bytes in the program's own cursor mode (xterm's application cursor encoding when the program requests DECCKM). With a drafted command, Tab hands the draft to the shell for completion and Enter runs it; otherwise they go straight to the terminal.
+
+**Copy or send output** (toolbar copy icon, or a long press on the output) opens a `HomeDialog` sheet with native, selectable monospace text drawn from the shell's retained history. Range buttons choose **Last output**, **Since last command** or **All**; a range is disabled when no command boundary can be found, and a history failure says plainly that only the visible screen is shown, with Retry. Copy copies the native selection when there is one. **Send to chat** reuses the shared search field and 44px rows to pick a chat (or a new chat) and places a fenced block in that chat's message box, after any unsent draft, for review before sending. The sheet width/height bounds are structural; spacing, type and colors use shared tokens.
 
 ## Ordinary chat Access
 
@@ -3239,3 +3261,143 @@ focus restoration, reduced motion, semantic tokens and mobile touch targets.
 Async results belong to their original chat/review scope. Withdrawn envelopes
 remain in a separate per-command archive, outside active outbox capacity; they
 are not accepted-delivery markers and cannot clear the composer.
+
+## Permanent seat entry points (CoS seat mockup v002, location A)
+
+Seats are user-managed: any number, in the operator's order (Mitzo, Work CoS
+and Personal CoS are only the default seeds). Today shows a **Seats** section
+heading with a text **Manage seats** action, then one compact card per active
+seat, as one full-width band above Needs you and Pinned to Today. No seats shows
+a muted status card with **Add a seat**.
+
+Layout answers the Today grid's own width (container queries), never the
+viewport, because side panels can leave a wide window with a narrow page. The
+band is an auto-fit grid of cards at least 18rem wide (three across a desktop
+page, two on a tablet; a lone card stops at 28rem) and, below 37rem, one
+swipeable scroll-snap row of 85% cards (at least 17.5rem, so full width at
+320px). Cards in a row share a height, with counts and actions on a common
+baseline. A seat title is one line with an ellipsis and its full name as the
+tooltip; the state badge sits under it. Count tiles have one-line labels
+(**Queue** for Merge queue; the full ledger name is the tile's accessible name
+and tooltip; larger text falls back to an ellipsis inside the tile). The
+term/context line clamps to three lines at its intrinsic height; the counts
+absorb the free space. From 56rem of Today width, Needs you sits beside the
+Morning briefing, with Pinned and Recent below Needs you. The offline layout
+sweep checks 0, 1, 3 and 8 seats at 320, 390, 768, 1024, 1340 and 1920px for
+mid-word breaks, horizontal overflow, tiles inside their card, title lines,
+tile widths, equal row heights and placement.
+
+Each card is a
+distinct actionable unit approved in mockup v002: state badge, a Seat info
+button, term, the term chat's name, context use (with the shared seat meter)
+and next check-in, then Needs you, Merge queue and Incidents counts and **Open
+seat** / **Ledgers**, or **Choose a chat** when no term exists. Counts link to
+the term chat with a `ledgers` parameter that the seat chat's Ledgers
+page/panel owns. Stuck-turn state appears once term rotation reports it; the
+card never invents it. One Needs you list follows the cards. Chats and the
+desktop session panel pin every active seat as their first rows, reusing the
+pinned-row geometry with the outline `seat` (briefcase) icon. No tab or rail
+item is added.
+
+Inside the term chat a seat row sits under the header like the Telos context
+row: 44px chips for **Ledgers** (needs-you count), **Term N** with the seat
+meter (a 2px tick at 75%, warning colour from 65%) and the next check-in. The
+header, Conversation status rail and composer are unchanged. Ledgers is a
+fixed page over the chat on phone (Back or Escape, focus starts on its
+heading) and the desktop right panel while the term chat is open; ledger and
+You/Agents switches are `aria-pressed` buttons, rows follow the Inbox row
+pattern and a muted provenance line names revision, last writer and time.
+Seat info and the chat ⋯ menu's **Seat…** reuse `HomeDialog`; every term or
+worker change shows its effect and needs an explicit confirm, and refusals
+stay visible as alerts. A chat's pending binding request is a warning banner
+under the header with the same confirm.
+
+**Manage seats** and the seat editor reuse `HomeDialog` (page on phone, modal on
+desktop) and the `.seat-list` row pattern, not cards. Active rows carry 44px
+icon buttons to move up or down (labelled with the seat name), Edit, Archive
+and Delete; archived rows follow under their own heading with Restore. Delete
+is a two-step confirm with destructive styling; a `seat_in_use` refusal stays
+in place as an alert and offers **Archive … instead**. The editor groups class,
+labels and rotation in fieldsets with native radios, a checkbox and selects.
+The class fieldset is disabled with an explanation once the seat has history.
+A **Repositories** fieldset lists owned repositories as `.seat-repository-row`
+groups ("Repository N"): an owner/name field (`aria-invalid` and a danger
+border when malformed; a malformed row is refused before sending), an optional
+comma-separated paths field, a **Sequences landing turns here** checkbox and a
+44px remove icon button named after the repository, then **Add a repository**
+(at most 20). Fields wrap to one column on a phone. A `seat_merge_order_conflict`
+refusal stays as an alert naming the seat that holds the order.
+A stale edit is refused, never overwritten. Seat info offers **Edit seat** and
+**Manage seats**, lists the seat's repositories (with "sequences landing turns")
+or says none are recorded, and an archived seat shows a muted read-only notice
+instead of the term chooser and worker form. Choosing the first term chat of a
+seat with empty ledgers says the new term will be asked to seed them before its
+first check-in.
+
+Seat info's **Charter** section shows, as `.seat-kv` rows, where the term and
+worker charters come from (Built-in default for this seat, Generic default,
+Default or Edited) with a one-line preview, and **Edit charter** (**Read
+charter** when archived). The charter editor reuses `HomeDialog` with Back to
+Seat info: a `.seat-pills` pair of `aria-pressed` buttons switches between Term
+and Worker charter (an unsaved charter shows an accent dot with a screen-reader
+"(unsaved)"), then one full-width labelled text field (`.seat-charter-field`,
+at least 18rem tall for long instructions) prefilled with the effective text,
+with a character count against the 8000 limit in the error colour when over it.
+**Save charters** sends only changed charters with the revision the editor
+opened from; emptied or default text saves as the default. A newer copy is
+absorbed when it doesn't clash: unrelated seat edits, a charter this editor
+didn't change (it takes the latest text) or this editor's own write arriving by
+refresh. Only another change to a charter this editor changed keeps the draft and
+offers **Use the latest** or **Keep my draft** in a `.seat-confirm` alert; Keep
+my draft still takes the latest copy of any charter it didn't change. **Restore the default** and **Done**/**Discard changes**
+follow; an archived seat's field is read-only with a muted notice. The offline
+sweep (`tests/offline/cos-seat.spec.ts`) opens it from Seat info at 320px and
+desktop, checks overflow, the field width and 44px controls, and the saved body.
+
+Needs you below the cards is the one place for every pending approval, question
+and Inbox request across chats. It uses rows, not nested cards: what is asked,
+a one-line excerpt, the chat name, type, age and expiry, soonest deadline first,
+with expiry under two minutes marked urgent. Each row has a 44px jump to its
+chat (or Inbox). Rows come from the seat store's Needs you view, whose `respond`
+descriptor decides what can be answered in place. Expanding such a row shows the
+existing Inbox `RequestDetail` with the complete request, narrowed to the
+permitted Allow once and Deny; the answer is Inbox's interactive
+`{sessionId, decision}` request to the existing notification respond route (native
+push-action fields are never sent). A repeat after an unconfirmed reply is safe:
+the route refuses an already-settled request. Questions,
+host reviews and conversation access open their chat. A refused or unconfirmed
+decision stays visible with its reason and never claims an outcome.
+
+Seat data comes only through `lib/cos-seat.ts`. A missing route, store error or
+malformed reply shows **Unavailable** with unavailable counts and Try again,
+never an empty or green card; no seat shows **No seats** with **Add a seat** and a seat without a
+term shows **No term**. A failed refresh keeps the last values with a stale
+warning. While the seat store is unavailable, Needs you reads Inbox directly
+with the same conservative answer rule, so approvals stay reachable. Offline
+captures cover phone and desktop, dark and light, ready, review and unavailable
+states (`tests/offline/cos-seat.spec.ts`).
+
+### Seat term banner (term rotation)
+
+The seat row shows `SeatTermBanner` above the term chat's chips, on phone and
+desktop, reusing the seat row's `.seat-banner` with a `data-tone`. It reads the
+rotation state carried by the seat list the row already loads; it makes no
+request, so ordinary chats and screens make no extra calls. Copy comes only from
+`lib/seat-term-banner.ts`:
+
+- **Stuck turn:** danger tone, `role="alert"`, the time the outcome became
+  unconfirmed and when the automatic new term starts ("in N min"). **Start it
+  now** is enabled; **Settle and continue** stays visibly disabled with its
+  reason until settling a stuck seat turn is supported. The stuck turn is never
+  retried.
+- **Rotation failed:** warning tone, "New term failed · retrying" with the
+  reason, next attempt time and who holds the seat; **Retry now** starts the
+  same rotation.
+- **Rotation in progress** (including a new chat still starting): info tone
+  with the handover id.
+
+A former term keeps slice 3's read-only chip and adds an **Open Term N** link to
+the current term; sending there is refused with the same link. The Today card's
+state badge shows Stuck, New term failed · retrying or Starting new term from
+the same model. Buttons reuse `.seat-primary` / `.home-secondary`; a failed
+Start it now shows its reason inline.

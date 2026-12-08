@@ -14,7 +14,6 @@ import {
   mkdirSync,
   writeFileSync,
   readFileSync,
-  rmSync,
   existsSync,
   chmodSync,
   symlinkSync,
@@ -23,14 +22,34 @@ import {
   readlinkSync,
   copyFileSync,
 } from 'node:fs';
-import { join, isAbsolute } from 'node:path';
+import { dirname, join, isAbsolute } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { Buffer } from 'node:buffer';
 import { nativeCiFailure, syntheticKernelCommandReport } from './ci-native-failure.mjs';
+import { stopNativeFixtureProcess } from './ci-native-fixture-process.mjs';
 
 assert.equal(process.platform, 'darwin', 'This fixture qualifies macOS Seatbelt only');
+// /usr/bin/git is the xcrun shim: inside Seatbelt it cannot create its xcrun
+// cache (no DARWIN_USER_TEMP_DIR, /tmp denied), so every sandboxed git spawn
+// re-ran xcodebuild discovery. That took seconds, varied run to run and
+// intermittently exceeded the 5 s command bound on a different git stage each
+// time (exitCode 124). Resolve the selected developer Git once outside the
+// sandbox, as server/read-only-git.ts does; the kernel grants under test are
+// unchanged. readableRoots ['/'] keeps the developer directory executable.
+const developerGit = (() => {
+  const found = spawnSync('/usr/bin/xcrun', ['--find', 'git'], {
+    encoding: 'utf8',
+    env: { PATH: '/usr/bin:/bin' },
+  });
+  const path = found.status === 0 ? found.stdout.trim() : '';
+  assert.ok(
+    isAbsolute(path) && path.endsWith('/git'),
+    'The selected developer Git must resolve outside the sandbox',
+  );
+  return path;
+})();
 const binary = process.argv[2];
 assert.ok(binary && isAbsolute(binary), 'Supply the pinned executable absolute path');
 const digest = createHash('sha256').update(readFileSync(binary)).digest('hex');
@@ -94,6 +113,24 @@ const hardFence = { ...base, [credentialGlob]: 'deny' };
 // Exercise the production profile compiler with the actual pinned process.
 const { codexNativeExecutionPolicy, codexNativePermissionProfiles } =
   await import('../server/codex-native-execution-policy.ts');
+// Synthetic canaries in every catalogued home credential store under the
+// fixture HOME (root). Probes compare inside the sandbox and print nothing.
+const { HOME_CREDENTIAL_STORES, CHAT_GH_CONFIG_DIRECTORY } =
+  await import('../server/home-credential-stores.ts');
+// Same fixed locations as server/host-github-credential.ts HOST_GH_EXECUTABLES
+// (not imported: that module loads the controller logger).
+const HOST_GH_EXECUTABLES = ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh'];
+const homeStores = HOME_CREDENTIAL_STORES.map(([entry, kind]) => {
+  const store = join(root, entry);
+  const file = kind === 'directory' ? join(store, 'mitzo-canary') : store;
+  mkdirSync(dirname(file), { recursive: true });
+  const token = createHash('sha256').update(`canary:${entry}:${root}`).digest('hex');
+  writeFileSync(file, token);
+  return { entry, file, token, directory: kind === 'directory' ? store : undefined };
+});
+const homeControl = join(root, 'not-a-credential-store', 'mitzo-canary');
+mkdirSync(dirname(homeControl), { recursive: true });
+writeFileSync(homeControl, 'ordinary home control');
 const productProfiles = codexNativePermissionProfiles(
   codexNativeExecutionPolicy({
     bindingRevision: 'offline-native-git',
@@ -101,7 +138,7 @@ const productProfiles = codexNativePermissionProfiles(
     cwd: workspace,
     readableRoots: ['/'],
     writableRoots: [workspace],
-    deniedRoots: [secrets],
+    deniedRoots: [secrets, ...homeStores.map(({ entry }) => join(root, entry))],
   }),
 );
 const profiles = {
@@ -178,10 +215,12 @@ const env = {
 const version = spawnSync(binary, ['--version'], { env, encoding: 'utf8' });
 assert.equal(version.status, 0);
 assert.equal(version.stdout.trim(), 'codex-cli 0.171.0');
+// Its own process group, so cleanup can retire commands it started as well.
 const child = spawn(binary, ['app-server', '--listen', 'stdio://'], {
   cwd: workspace,
   env,
   stdio: ['pipe', 'pipe', 'pipe'],
+  detached: true,
 });
 let nextId = 1;
 const pending = new Map();
@@ -227,13 +266,14 @@ const request = (method, params) =>
 let qualificationStage = 'kernel-permissions';
 let primaryFailure = false;
 let lastCommand;
-const cleanup = () => {
-  child.kill('SIGTERM');
+const cleanup = async () => {
   lines.close();
   try {
-    rmSync(root, { recursive: true, force: true });
+    await stopNativeFixtureProcess(child, root);
   } catch (error) {
     console.error(nativeCiFailure('kernel-cleanup', error).annotation);
+    // Synthetic fixture paths only: the code and remaining entries name the writer.
+    console.error(error?.message);
     if (!primaryFailure) throw error;
   }
 };
@@ -288,7 +328,10 @@ try {
   const nativeGit = await command('mitzo-native-agent', [
     '/bin/sh',
     '-c',
-    'mkdir -p "new project/src" && git -C "new project" init --template= -q -b main && git -C "new project" remote add origin https://example.invalid/team/project.git && git -C "new project" remote set-url origin https://example.invalid/team/renamed.git && git add task.txt && git commit -qm "task" && git merge --no-ff --no-edit upstream',
+    // The agent shell resolves bare `git` through PATH; put the selected
+    // developer Git first so it does not re-enter the xcrun shim per call.
+    `PATH='${dirname(developerGit).replaceAll("'", "'\\''")}':"$PATH" && export PATH && ` +
+      'mkdir -p "new project/src" && git -C "new project" init --template= -q -b main && git -C "new project" remote add origin https://example.invalid/team/project.git && git -C "new project" remote set-url origin https://example.invalid/team/renamed.git && git add task.txt && git commit -qm "task" && git merge --no-ff --no-edit upstream',
   ]);
   assert.equal(nativeGit.exitCode, 0, JSON.stringify(nativeGit));
   assert.ok(existsSync(join(workspace, 'new project', 'src')));
@@ -299,6 +342,67 @@ try {
   assert.equal(git('rev-parse', 'HEAD^2'), upstream);
   assert.equal(git('status', '--porcelain', '--', 'unselected.txt'), '?? unselected.txt');
   assert.notEqual((await command('mitzo-native-agent', ['/bin/cat', secret])).exitCode, 0);
+  // Every catalogued home credential store: contents and listing denied in
+  // each production profile, while an ordinary home directory stays usable.
+  // The same probe proves the positive control, so a probe that fails for an
+  // unrelated reason cannot make every denial assertion pass vacuously.
+  const readProbe = (profile, file, token) =>
+    command(
+      profile,
+      ['/bin/sh', '-c', 'test "$(cat "$1" 2>/dev/null)" = "$2"', 'probe', file, token],
+      'home-credential-stores',
+    );
+  // Native gh must keep working when its config store is denied: it gets the
+  // login as GH_TOKEN. A readable control config proves gh would otherwise
+  // read the file, so the default it reports means denial, not absence.
+  const gh = HOST_GH_EXECUTABLES.find((candidate) => existsSync(candidate));
+  assert.ok(gh, 'Native gh qualification requires a fixed host gh installation');
+  writeFileSync(join(root, '.config', 'gh', 'config.yml'), 'git_protocol: ssh\n');
+  const ghControl = join(root, 'gh-control-config');
+  mkdirSync(ghControl, { recursive: true });
+  writeFileSync(join(ghControl, 'config.yml'), 'git_protocol: ssh\n');
+  const ghProtocol = (profile, configDirectory) =>
+    command(
+      profile,
+      [
+        '/usr/bin/env',
+        `HOME=${root}`,
+        ...(configDirectory ? [`GH_CONFIG_DIR=${configDirectory}`] : []),
+        'GH_TOKEN=gho_syntheticQualificationToken',
+        'GH_PROMPT_DISABLED=1',
+        'GH_NO_UPDATE_NOTIFIER=1',
+        gh,
+        'config',
+        'get',
+        'git_protocol',
+      ],
+      'home-credential-stores-gh',
+    );
+  for (const profile of ['mitzo-native-ask', 'mitzo-native-agent', 'mitzo-native-auto']) {
+    const control = await readProbe(profile, homeControl, 'ordinary home control');
+    assert.equal(control.exitCode, 0, `${profile} control probe ${JSON.stringify(control)}`);
+    assert.equal(
+      (await command(profile, ['/bin/ls', dirname(homeControl)], 'home-credential-stores'))
+        .exitCode,
+      0,
+    );
+    const ghAllowed = await ghProtocol(profile, ghControl);
+    assert.equal(ghAllowed.exitCode, 0, `${profile} gh control ${JSON.stringify(ghAllowed)}`);
+    assert.equal(ghAllowed.stdout.trim(), 'ssh', `${profile} gh control must read its config`);
+    // Production environment: GH_CONFIG_DIR points away from the denied store
+    // (an unreadable existing ~/.config/gh makes gh exit), HOME still holds it.
+    const ghDenied = await ghProtocol(profile, CHAT_GH_CONFIG_DIRECTORY);
+    assert.equal(ghDenied.exitCode, 0, `${profile} gh denied config ${JSON.stringify(ghDenied)}`);
+    assert.equal(ghDenied.stdout.trim(), 'https', `${profile} gh read the denied config store`);
+    for (const store of homeStores) {
+      const read = await readProbe(profile, store.file, store.token);
+      assert.notEqual(read.exitCode, 0, `${profile} read ${store.entry}`);
+      if (store.directory) {
+        const list = await command(profile, ['/bin/ls', store.directory], 'home-credential-stores');
+        assert.notEqual(list.exitCode, 0, `${profile} listed ${store.entry}`);
+      }
+    }
+  }
   assert.notEqual(
     (await command('mitzo-native-agent', ['/usr/bin/touch', join(extra, 'git-escape')])).exitCode,
     0,
@@ -331,12 +435,12 @@ try {
     ['kernel-granted-mkdir', ['/bin/mkdir', '-p', join(grantedProject, 'src')]],
     [
       'kernel-granted-git-init',
-      ['/usr/bin/git', '-C', grantedProject, 'init', '--template=', '-q', '-b', 'main'],
+      [developerGit, '-C', grantedProject, 'init', '--template=', '-q', '-b', 'main'],
     ],
     [
       'kernel-granted-remote-add',
       [
-        '/usr/bin/git',
+        developerGit,
         '-C',
         grantedProject,
         'remote',
@@ -348,7 +452,7 @@ try {
     [
       'kernel-granted-remote-update',
       [
-        '/usr/bin/git',
+        developerGit,
         '-C',
         grantedProject,
         'remote',
@@ -595,6 +699,14 @@ try {
           outsideWrite: 'denied',
           nestedProjectSetup: 'mkdir, git init, remote add and set-url passed',
         },
+        homeCredentialStores: {
+          canaries: homeStores.length,
+          profiles: ['mitzo-native-ask', 'mitzo-native-agent', 'mitzo-native-auto'],
+          contentRead: 'denied',
+          directoryList: 'denied',
+          ordinaryHomeControl: 'allowed',
+          nativeGhWithDeniedConfigStore: 'works with GH_TOKEN and GH_CONFIG_DIR; store unread',
+        },
         workspaceWrite: 'allowed',
         runtimeScratch: {
           heredocWithoutTempAccess: 'denied',
@@ -668,5 +780,5 @@ try {
   );
   throw error;
 } finally {
-  cleanup();
+  await cleanup();
 }

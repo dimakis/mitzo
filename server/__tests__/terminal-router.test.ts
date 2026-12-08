@@ -15,6 +15,7 @@ function setup(planAdvisers?: Parameters<typeof createTerminalRouter>[0]['planAd
     get: vi.fn(() => ({ id: 'term-owned' })),
     write: vi.fn(async () => {}),
     scroll: vi.fn(async () => {}),
+    capture: vi.fn(async () => ({ text: '❯ ls\nREADME.md', truncated: false })),
     resize: vi.fn(async () => {}),
     end: vi.fn(async () => {}),
   };
@@ -124,6 +125,35 @@ describe('operator terminal API', () => {
     );
     expect(service.write).not.toHaveBeenCalled();
   });
+  it('returns copyable pane text only to the owning operator, uncached, with a sanitized failure', async () => {
+    const { app, service } = setup();
+    const path = '/api/terminals/term-owned/text';
+    await request(app).get(path).set('x-internal-token', 'agent').expect(403);
+    expect(service.capture).not.toHaveBeenCalled();
+    const response = await request(app)
+      .get(path)
+      .set('authorization', 'Bearer operator')
+      .expect(200);
+    expect(response.body).toEqual({ text: '❯ ls\nREADME.md', truncated: false });
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(service.capture).toHaveBeenLastCalledWith(
+      'login-a',
+      'term-owned',
+      expect.objectContaining({ signal: expect.any(AbortSignal), expiresAt: expect.any(Number) }),
+    );
+    service.capture.mockRejectedValueOnce(Error('ssh -o ProxyCommand=secret-grant-token'));
+    const failure = await request(app)
+      .get(path)
+      .set('authorization', 'Bearer operator')
+      .expect(409);
+    expect(failure.body).toEqual({ error: 'Terminal output unavailable' });
+    expect(diagnostics.warn).toHaveBeenCalledWith(
+      'Terminal output capture failed',
+      expect.objectContaining({ code: 'terminal_capture_failed', terminalId: 'term-owned' }),
+    );
+    expect(JSON.stringify(diagnostics.warn.mock.calls)).not.toContain('secret-grant-token');
+    expect(service.write).not.toHaveBeenCalled();
+  });
   it('rejects agent/internal credentials and never starts a process', async () => {
     const { app, service } = setup();
     await request(app).post('/api/terminals').set('x-internal-token', 'agent').send({}).expect(403);
@@ -224,6 +254,63 @@ it('binds output transport to operator logout and expiry', async () => {
   await done;
   expect(subscribed).toBe(true);
   expect(release).toHaveBeenCalled();
+});
+
+it('closes a stalled output stream once and never writes after ending it', async () => {
+  const release = vi.fn();
+  let emit: (event: unknown) => void = () => {};
+  let backlog = 0;
+  const writesAfterEnd: string[] = [];
+  let serverResponse: express.Response | undefined;
+  const app = express();
+  app.use((_req, res, next) => {
+    serverResponse = res;
+    // A client that stopped reading (a suspended phone) leaves output buffered.
+    Object.defineProperty(res, 'writableLength', { get: () => backlog });
+    const write = res.write.bind(res) as (chunk: string) => boolean;
+    res.write = ((chunk: string) => {
+      if (res.writableEnded) writesAfterEnd.push(chunk);
+      return write(chunk);
+    }) as typeof res.write;
+    next();
+  });
+  app.use(
+    '/api/terminals',
+    createTerminalRouter({
+      authorize: (_req, res, next) => {
+        res.locals.authSession = { id: 'stalled-login', expiresAt: Date.now() + 60000 };
+        next();
+      },
+      service: {
+        bindOwner: vi.fn(),
+        get: () => ({}),
+        subscribe: async (_owner: string, _id: string, listener: (event: unknown) => void) => {
+          emit = listener;
+          listener({ type: 'snapshot', data: 'first', seq: 1 });
+          return release;
+        },
+      } as never,
+      observeAuth: () => () => {},
+    }),
+  );
+  diagnostics.warn.mockClear();
+  const response = request(app).get('/api/terminals/term-stalled/events').buffer(false);
+  await new Promise<void>((resolve, reject) => {
+    response.end((error) => (error ? reject(error) : resolve()));
+    response.on('response', () => {
+      backlog = 300 * 1024;
+      emit({ type: 'output', data: 'stalled', seq: 2 });
+      emit({ type: 'output', data: 'after-end', seq: 3 });
+    });
+  });
+  // A late transport error is reported, not left to crash the process.
+  expect(serverResponse?.listenerCount('error')).toBeGreaterThan(0);
+  expect(writesAfterEnd).toEqual([]);
+  expect(release).toHaveBeenCalledTimes(1);
+  expect(diagnostics.warn).toHaveBeenCalledWith(
+    'Terminal output stream closed',
+    expect.objectContaining({ code: 'terminal_stream_backpressure', terminalId: 'term-stalled' }),
+  );
 });
 
 it('exposes only server supplied adviser accounts and explicit reviewed context', async () => {

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { CHAT_GH_CONFIG_DIRECTORY } from '../home-credential-stores.js';
 
 const mocked = vi.hoisted(() => ({ execFileSync: vi.fn(), accessSync: vi.fn(), warn: vi.fn() }));
 vi.mock('../logger.js', () => ({
@@ -141,6 +142,7 @@ it('reports each distinct unavailable reason once, without secrets, and re-arms 
 it('builds the native command environment with only the host token as a secret', () => {
   expect(hostGithubCommandEnvironment({ token: 'gho_hostLogin123', gh: HOST_GH })).toEqual({
     GH_TOKEN: 'gho_hostLogin123',
+    GH_CONFIG_DIR: CHAT_GH_CONFIG_DIRECTORY,
     GH_PROMPT_DISABLED: '1',
     GH_NO_UPDATE_NOTIFIER: '1',
     GIT_TERMINAL_PROMPT: '0',

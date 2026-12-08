@@ -7,6 +7,13 @@ import { SessionPromptError } from './session-prompt-store.js';
 import type { SessionPromptService } from './session-prompt-service.js';
 
 const id = z.string().min(1).max(200).regex(/^\S+$/);
+const ResumeBlockedSchema = z.strictObject({
+  requestId: z.uuid(),
+  timers: z
+    .array(z.strictObject({ id, expectedRevision: z.number().int().positive() }))
+    .min(1)
+    .max(200),
+});
 export function createSessionPromptRouter(service: SessionPromptService) {
   const router = Router();
   router.use((_req, res, next) => {
@@ -50,6 +57,13 @@ export function createSessionPromptRouter(service: SessionPromptService) {
       (auth) => service.create(SessionTimerCreateSchema.parse(req.body), auth, 'user', null),
       201,
     ),
+  );
+  // Needs you one-tap: resume exactly the blocked timers the operator saw.
+  router.post('/resume-blocked', requireSameOriginJson, (req, res) =>
+    act(res, (auth) => {
+      const input = ResumeBlockedSchema.parse(req.body);
+      return { results: service.resumeBlocked(auth, input.requestId, input.timers) };
+    }),
   );
   router.post('/:id', requireSameOriginJson, (req, res) =>
     act(res, (auth) =>

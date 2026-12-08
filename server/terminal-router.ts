@@ -20,6 +20,8 @@ import {
 } from './terminal-plan-adviser.js';
 
 const log = createLogger('terminal-router');
+/** Output buffered for a client that stopped reading before the stream is closed. */
+const TERMINAL_STREAM_MAX_BUFFERED_BYTES = 256 * 1024;
 
 export function createTerminalRouter(options: {
   service: TerminalService;
@@ -240,46 +242,69 @@ export function createTerminalRouter(options: {
     }
   });
   router.get('/:id/events', async (req, res) => {
+    const terminalId = String(req.params.id);
     let release: (() => void) | undefined;
+    let released = false;
     let closed = false;
     let unobserve = () => {};
-    unobserve = (options.observeAuth ?? registerAuthSession)(res.locals.authSession, () => {
+    const releaseSubscription = () => {
+      if (released || !release) return;
+      released = true;
+      release();
+    };
+    // Every exit path ends the stream once; later pty output must never write after end.
+    const closeStream = () => {
+      if (closed) return;
       closed = true;
-      release?.();
-      res.end();
+      releaseSubscription();
+      unobserve();
+      if (!res.writableEnded && !res.destroyed) res.end();
+    };
+    // An unhandled response error would terminate the whole server process.
+    res.on('error', (cause: unknown) => {
+      log.warn('Terminal output stream failed', {
+        code: 'terminal_stream_write_failed',
+        terminalId,
+        errorCode: (cause as NodeJS.ErrnoException | undefined)?.code,
+      });
+      closeStream();
     });
+    unobserve = (options.observeAuth ?? registerAuthSession)(res.locals.authSession, closeStream);
     if (closed) {
       unobserve();
       return;
     }
-    res.on('close', () => {
-      closed = true;
-      release?.();
-      unobserve();
-    });
+    res.on('close', closeStream);
     try {
-      options.service.get(res.locals.authSession.id, String(req.params.id));
+      options.service.get(res.locals.authSession.id, terminalId);
       res.set({
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-store',
         'X-Accel-Buffering': 'no',
       });
-      release = await options.service.subscribe(
-        res.locals.authSession.id,
-        String(req.params.id),
-        (event) => {
-          if (closed) return;
-          if (res.writableLength > 256 * 1024) {
-            res.end();
-            return;
-          }
-          res.write(`data: ${JSON.stringify(event)}\n\n`);
-        },
-      );
-      if (closed) release();
-    } catch {
-      if (res.headersSent) res.end();
-      else res.status(404).json({ error: 'Terminal unavailable' });
+      release = await options.service.subscribe(res.locals.authSession.id, terminalId, (event) => {
+        if (closed) return;
+        if (res.writableLength > TERMINAL_STREAM_MAX_BUFFERED_BYTES) {
+          log.warn('Terminal output stream closed', {
+            code: 'terminal_stream_backpressure',
+            terminalId,
+            bufferedBytes: res.writableLength,
+          });
+          closeStream();
+          return;
+        }
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      });
+      if (closed) releaseSubscription();
+    } catch (cause) {
+      if (res.headersSent) {
+        log.warn('Terminal output stream failed', {
+          code: 'terminal_stream_subscribe_failed',
+          terminalId,
+          errorCode: cause instanceof TerminalOperationError ? cause.code : undefined,
+        });
+        closeStream();
+      } else res.status(404).json({ error: 'Terminal unavailable' });
     }
   });
   router.post('/:id/input', requireSameOriginJson, async (req, res) => {
@@ -322,6 +347,31 @@ export function createTerminalRouter(options: {
     } catch {
       if (!controller.signal.aborted)
         res.status(409).json({ error: 'Terminal history unavailable' });
+    } finally {
+      unobserve();
+    }
+  });
+  router.get('/:id/text', async (req, res) => {
+    const terminalId = String(req.params.id);
+    const controller = new AbortController();
+    const auth = res.locals.authSession as AuthSession;
+    const unobserve = (options.observeAuth ?? registerAuthSession)(auth, () => controller.abort());
+    res.on('close', () => controller.abort());
+    res.setHeader('Cache-Control', 'private, no-store');
+    try {
+      const result = await options.service.capture(auth.id, terminalId, {
+        signal: controller.signal,
+        expiresAt: auth.expiresAt,
+      });
+      if (!controller.signal.aborted) res.json(result);
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      log.warn('Terminal output capture failed', {
+        code: 'terminal_capture_failed',
+        terminalId,
+        errorCode: cause instanceof TerminalOperationError ? cause.code : undefined,
+      });
+      res.status(409).json({ error: 'Terminal output unavailable' });
     } finally {
       unobserve();
     }

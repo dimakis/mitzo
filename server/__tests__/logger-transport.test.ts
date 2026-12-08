@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { resilientLogDestination } from '../logger-transport.js';
 import pino from 'pino';
@@ -129,5 +132,157 @@ describe('operational logging transport failure', () => {
     });
     expect(() => transport.emit('error', new Error('full'))).not.toThrow();
     expect(() => dest.write('{}\n')).not.toThrow();
+  });
+});
+
+describe('operational logging transport reopen', () => {
+  function reopenable() {
+    const created: Array<EventEmitter & { write: ReturnType<typeof vi.fn>; end: () => void }> = [];
+    const factory = vi.fn(() => {
+      const transport = Object.assign(new EventEmitter(), { write: vi.fn(), end: vi.fn() });
+      created.push(transport);
+      return transport;
+    });
+    const fallback = vi.fn((_line: string, done: () => void) => done());
+    let now = 1_000;
+    const dest = resilientLogDestination(factory, fallback, {
+      reopenDelayMs: 1_000,
+      maxReopenDelayMs: 4_000,
+      now: () => now,
+    });
+    return { created, factory, fallback, dest, advance: (ms: number) => (now += ms) };
+  }
+
+  it('reopens the transport after ENOSPC once the backoff elapses and reports recovery', () => {
+    const { created, factory, fallback, dest, advance } = reopenable();
+    expect(factory).toHaveBeenCalledOnce();
+    created[0].emit('error', Object.assign(new Error('private path'), { code: 'ENOSPC' }));
+    dest.write('{"msg":"during outage"}\n');
+    expect(factory).toHaveBeenCalledOnce();
+    advance(1_000);
+    dest.write('{"msg":"after space returned"}\n');
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(created[0].end).toHaveBeenCalled();
+    const reopened = created[1].write.mock.calls.map(([line]) => line).join('');
+    expect(reopened).toContain('after space returned');
+    const report = JSON.parse(reopened.split('\n')[0]);
+    expect(report).toMatchObject({
+      module: 'logger',
+      msg: 'Operational log transport reopened',
+      code: 'ENOSPC',
+      failedForMs: 1_000,
+      reopenAttempt: 1,
+    });
+    // The recovery is also reported on stderr so the host log shows both edges.
+    expect(fallback.mock.calls.map(([line]) => line).join('')).toContain(
+      'Operational log transport reopened',
+    );
+    expect(reopened).not.toContain('private path');
+  });
+
+  it('backs off exponentially while reopening keeps failing and never throws', () => {
+    const { created, factory, dest, advance } = reopenable();
+    created[0].emit('error', Object.assign(new Error('full'), { code: 'ENOSPC' }));
+    factory.mockImplementation(() => {
+      throw Object.assign(new Error('still full'), { code: 'ENOSPC' });
+    });
+    advance(1_000);
+    expect(() => dest.write('{"n":1}\n')).not.toThrow();
+    expect(factory).toHaveBeenCalledTimes(2);
+    advance(1_000);
+    dest.write('{"n":2}\n');
+    expect(factory).toHaveBeenCalledTimes(2);
+    advance(1_000);
+    dest.write('{"n":3}\n');
+    expect(factory).toHaveBeenCalledTimes(3);
+  });
+
+  it('replaces an actual failed Pino worker with a fresh file worker', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'mitzo-logger-reopen-'));
+    try {
+      const file = join(directory, 'server.log');
+      const workers = [
+        pino.transport({
+          target: fileURLToPath(new URL('./fixtures/failing-log-transport.cjs', import.meta.url)),
+        }),
+        pino.transport({ target: 'pino/file', options: { destination: file, mkdir: true } }),
+      ];
+      let now = 0;
+      const stderr: string[] = [];
+      const destination = resilientLogDestination(
+        () => workers.shift()!,
+        (line, done) => {
+          stderr.push(line);
+          done();
+        },
+        { reopenDelayMs: 10, now: () => now },
+      );
+      const logger = pino({}, destination);
+      logger.info('trigger isolated worker failure');
+      await vi.waitFor(() => expect(stderr.join('')).toContain('Operational log transport failed'));
+      expect(workers).toHaveLength(1);
+      now += 10;
+      logger.info('written after reopen');
+      await vi.waitFor(async () => {
+        const text = await readFile(file, 'utf8').catch(() => '');
+        expect(text).toContain('Operational log transport reopened');
+        expect(text).toContain('written after reopen');
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps backing off while each reopened worker fails asynchronously', () => {
+    const { created, factory, dest, advance } = reopenable();
+    const enospc = () => Object.assign(new Error('full'), { code: 'ENOSPC' });
+    created[0].emit('error', enospc());
+    advance(1_000);
+    dest.write('{"n":1}\n');
+    expect(factory).toHaveBeenCalledTimes(2);
+    // Like a pino worker: the factory returned, then the write failed later.
+    created[1].emit('error', enospc());
+    advance(1_000);
+    dest.write('{"n":2}\n');
+    expect(factory).toHaveBeenCalledTimes(2);
+    advance(1_000);
+    dest.write('{"n":3}\n');
+    expect(factory).toHaveBeenCalledTimes(3);
+    created[2].emit('error', enospc());
+    advance(2_000);
+    dest.write('{"n":4}\n');
+    expect(factory).toHaveBeenCalledTimes(3);
+    advance(2_000);
+    dest.write('{"n":5}\n');
+    expect(factory).toHaveBeenCalledTimes(4);
+  });
+
+  it('resets the backoff once a reopened worker stays healthy', () => {
+    const { created, factory, dest, advance } = reopenable();
+    created[0].emit('error', new Error('first'));
+    advance(1_000);
+    dest.write('{"n":1}\n');
+    advance(1_000);
+    dest.write('{"n":2}\n');
+    created[1].emit('error', new Error('later, unrelated'));
+    advance(1_000);
+    dest.write('{"n":3}\n');
+    expect(factory).toHaveBeenCalledTimes(3);
+  });
+
+  it('fails over again when a reopened transport errors and ignores stale transport errors', () => {
+    const { created, factory, fallback, dest, advance } = reopenable();
+    created[0].emit('error', new Error('first'));
+    advance(1_000);
+    dest.write('{"msg":"reopened"}\n');
+    expect(factory).toHaveBeenCalledTimes(2);
+    created[0].emit('error', new Error('late error from retired worker'));
+    dest.write('{"msg":"still on new transport"}\n');
+    expect(created[1].write.mock.calls.map(([line]) => line).join('')).toContain(
+      'still on new transport',
+    );
+    created[1].emit('error', Object.assign(new Error('again'), { code: 'EIO' }));
+    dest.write('{"msg":"fallback again"}\n');
+    expect(fallback.mock.calls.map(([line]) => line).join('')).toContain('fallback again');
   });
 });

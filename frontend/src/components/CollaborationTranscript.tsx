@@ -471,7 +471,9 @@ function CollaborationTranscriptContent({
               {name(refusal.sessionId)}:{' '}
               {refusal.code === 'capacity_refused'
                 ? 'The live reply is too large to display. Check the original request.'
-                : 'The live reply could not be verified. Check the original request.'}
+                : refusal.code === 'reply_projection_failed'
+                  ? 'A finished reply could not be added to this conversation. Open the agent’s own chat to read it.'
+                  : 'The live reply could not be verified. Check the original request.'}
             </p>
           ))}
           {view.hasEarlierMessages && !projection.historyComplete && (

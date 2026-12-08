@@ -130,6 +130,7 @@ export async function executeTelosBacklogOperation(
       name: TelosBacklogToolName,
       input: Record<string, unknown>,
       signal: AbortSignal,
+      facts?: { linkedParent?: boolean },
     ): Promise<ApprovalPermissionResult>;
   },
   name: TelosBacklogToolName,
@@ -159,8 +160,10 @@ export async function executeTelosBacklogOperation(
     };
     current();
     const actor = { kind: 'operator' as const, id: ctx.operatorId };
-    const approve = async (input: Record<string, unknown>) => {
-      const permission = await owners.approve(name, structuredClone(input), ctx.signal);
+    const approve = async (input: Record<string, unknown>, facts?: { linkedParent?: boolean }) => {
+      const permission = await (facts
+        ? owners.approve(name, structuredClone(input), ctx.signal, facts)
+        : owners.approve(name, structuredClone(input), ctx.signal));
       await ctx.assertCurrent();
       current();
       throwIfApprovalExpired(permission);
@@ -184,7 +187,18 @@ export async function executeTelosBacklogOperation(
           ? TelosCreateChildInputSchema.parse(structuredClone(raw))
           : undefined;
       const input = child ?? TelosCreateFeatureInputSchema.parse(structuredClone(raw));
-      await approve(input);
+      // Mode-policy fact observed by the canonical owner, never taken from model input.
+      await approve(
+        input,
+        child
+          ? {
+              linkedParent: owners.work.readBacklogGuarded(
+                () => owners.work.conversationLinkedToItem(child.parentId, ctx.conversationId),
+                current,
+              ),
+            }
+          : undefined,
+      );
       mutationStarted = true;
       const receipt = child
         ? owners.items.createChildGuarded(child, ctx.conversationId, current, () =>

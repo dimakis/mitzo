@@ -476,6 +476,8 @@ for (const journey of ['lead', 'refine', 'child', 'leaf', 'coordinator'] as cons
             },
           });
         if (path === '/api/accounts') return route.fulfill({ json: [account] });
+        // No Chief of Staff seat: the pinned seat row stays hidden (cos-seat.spec covers it).
+        if (path === '/api/seats') return route.fulfill({ json: { seats: [] } });
         if (path === '/api/sessions')
           return route.fulfill({
             json: {
@@ -573,6 +575,10 @@ for (const journey of ['lead', 'refine', 'child', 'leaf', 'coordinator'] as cons
         if (path === '/api/service-health')
           return route.fulfill({ json: { services: [], checkedAt: 1792144800000 } });
         if (['/api/config', '/api/version'].includes(path)) return route.fulfill({ json: {} });
+        if (/^\/api\/sessions\/[^/]+\/access-grants\/pr-monitor$/.test(path))
+          return route.fulfill({
+            json: { executionAvailable: false, executionDigest: null, subscriptions: [] },
+          });
         if (path.startsWith('/api/')) {
           unexpected.push(`${route.request().method()} ${path}`);
           return route.fulfill({ status: 404, json: { error: 'Unavailable offline' } });

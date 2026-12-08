@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 
 const mockListSessions = vi.fn().mockResolvedValue([]);
 const mockGetSessionMessages = vi.fn().mockResolvedValue([{ type: 'user' }]);
@@ -68,6 +68,12 @@ vi.mock('../repo-config.js', () => ({
 vi.mock('../mcp-config.js', () => ({
   loadMcpServers: vi.fn().mockReturnValue({}),
 }));
+
+// The first import transforms chat.ts and its dependency graph, which takes seconds
+// on a loaded machine. Pay it once here so no test's 5s budget includes it.
+beforeAll(async () => {
+  await import('../chat.js');
+}, 60_000);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -765,7 +771,29 @@ describe('syncSessionTimestamps', () => {
       listSessionsMs: expect.any(Number),
     });
     expect(fields.dirs).toBeGreaterThan(0);
+    expect(fields.dirFailures).toBe(0);
     expect(JSON.stringify(fields)).not.toMatch(/private|unverified-/i);
+  });
+
+  it('counts a failed session listing instead of dropping it silently', async () => {
+    const failure = Object.assign(new Error('/private/project/path unreadable'), {
+      code: 'EACCES',
+    });
+    mockListSessions.mockRejectedValue(failure);
+
+    const { syncSessionTimestamps } = await import('../chat.js');
+    chatLogInfo.mockClear();
+    chatLogDebug.mockClear();
+    await syncSessionTimestamps();
+
+    const [, fields] = [...chatLogInfo.mock.calls, ...chatLogDebug.mock.calls].find(
+      ([msg]) => msg === 'reconciled session timestamps',
+    )!;
+    expect(fields.dirFailures).toBe(fields.dirs);
+    expect(fields.dirFailures).toBeGreaterThan(0);
+    expect(fields.firstDirFailureCode).toBe('EACCES');
+    expect(JSON.stringify(fields)).not.toMatch(/private/i);
+    expect(mockUpsertSession).not.toHaveBeenCalled();
   });
 });
 

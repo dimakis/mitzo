@@ -1,0 +1,12 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "auth_expired",
+  "source": "synthetic",
+  "description": "Login expired; SSE stream will close.",
+  "message": {
+    "type": "auth_expired",
+    "reason": "expired"
+  }
+}

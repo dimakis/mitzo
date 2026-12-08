@@ -1,0 +1,1160 @@
+/* Chief of Staff seat entry points: Today card and pinned Chats row (mockup v002, A). */
+
+.cos-seat-card {
+  margin: var(--space-4) 0 var(--space-5);
+  padding: var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 35%, var(--color-border));
+  border-radius: var(--radius-panel);
+  background: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface));
+  color: var(--color-text);
+  min-width: 0;
+}
+/*
+ * Icon, title and Seat info on the first line; the state badge under the title.
+ * The title owns the free width and never breaks inside a word: one line with
+ * an ellipsis (the element's tooltip carries the full name).
+ */
+.cos-seat-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'icon title info'
+    '. state info';
+  align-items: center;
+  column-gap: var(--space-2);
+  row-gap: var(--space-1);
+  min-width: 0;
+}
+.cos-seat-icon {
+  grid-area: icon;
+  display: inline-flex;
+  color: var(--color-accent);
+}
+.cos-seat-head h2 {
+  grid-area: title;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--text-lg);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cos-seat-state {
+  grid-area: state;
+  justify-self: start;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--color-muted);
+  background: var(--color-panel);
+}
+.cos-seat-state[data-tone='success'] {
+  color: var(--color-success);
+  background: color-mix(in srgb, var(--color-success) 14%, transparent);
+}
+.cos-seat-state[data-tone='info'] {
+  color: var(--color-info);
+  background: color-mix(in srgb, var(--color-info) 14%, transparent);
+}
+.cos-seat-state[data-tone='warning'] {
+  color: var(--color-warning);
+  background: color-mix(in srgb, var(--color-warning) 14%, transparent);
+}
+.cos-seat-state[data-tone='danger'] {
+  color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 14%, transparent);
+}
+/* Up to three lines (a long chat title cannot stretch every card); full text in the tooltip. */
+.cos-seat-meta {
+  display: -webkit-box;
+  margin: var(--space-2) 0 0;
+  overflow: hidden;
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+  overflow-wrap: break-word;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+.cos-seat-warning {
+  margin: var(--space-2) 0 0;
+  color: var(--color-danger);
+  font-size: var(--text-sm);
+}
+.cos-seat-failure {
+  padding-block: var(--space-2);
+}
+/*
+ * Three equal tiles that always stay inside the card. The card minimums (18rem
+ * grid, 17.5rem phone row) fit one-line labels at default text size; larger
+ * text falls back to an ellipsis, with the full ledger name in the tile's
+ * accessible name and tooltip.
+ */
+.cos-seat-counts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+/* Card-scoped so `.workspace-page a` (accent link text) cannot recolor the tiles. */
+.cos-seat-card .cos-seat-count {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-bg);
+  color: var(--color-text);
+  text-align: left;
+  text-decoration: none;
+  font: inherit;
+}
+.cos-seat-card span.cos-seat-count[data-unavailable] {
+  color: var(--color-muted);
+}
+.cos-seat-count b {
+  font-size: var(--text-lg);
+  font-variant-numeric: tabular-nums;
+}
+/* One-line labels; the full ledger name is the tile's accessible name and tooltip. */
+.cos-seat-count small {
+  overflow: hidden;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  line-height: 1.25;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cos-seat-count:focus-visible,
+.cos-seat-row-select:focus-visible,
+.needs-you-toggle:focus-visible,
+.needs-you-jump:focus-visible,
+.needs-you-heading h3:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.cos-seat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+/* Card-scoped: `.workspace-page a` otherwise paints accent text on the accent fill. */
+.cos-seat-card .cos-seat-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-control);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* Needs you: every pending request across chats, as rows. */
+.needs-you {
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+}
+.needs-you-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.needs-you-heading h3 {
+  margin: 0;
+  font-size: var(--text-section-label);
+  border-radius: var(--radius-control);
+}
+.needs-you-heading a {
+  margin-left: auto;
+  font-size: var(--text-sm);
+}
+.needs-you-count {
+  min-width: calc(var(--space-4) + var(--space-1));
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--color-panel);
+  color: var(--color-text);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.needs-you-notice:empty {
+  display: none;
+}
+.needs-you-notice {
+  margin: var(--space-2) 0 0;
+  color: var(--color-success);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.needs-you-empty {
+  margin: var(--space-2) 0 0;
+  font-size: var(--text-sm);
+}
+.needs-you-list {
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.needs-you-row {
+  border-bottom: 1px solid var(--color-border);
+}
+.needs-you-row:last-child {
+  border-bottom: 0;
+}
+.needs-you-row-main {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1);
+}
+.needs-you-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: var(--space-2) 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  text-align: left;
+  font: inherit;
+}
+.needs-you-text {
+  flex: 1;
+  min-width: 0;
+}
+.needs-you-text strong {
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.needs-you-text small {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.needs-you-excerpt {
+  display: block;
+  margin-top: var(--space-1);
+  overflow: hidden;
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.needs-you-where {
+  color: var(--color-text);
+}
+.needs-you-text small.needs-you-expiry {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.needs-you-row[data-urgent] .needs-you-expiry {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+.needs-you-row[data-expired] .needs-you-expiry {
+  color: var(--color-danger);
+}
+.needs-you-chevron {
+  display: inline-flex;
+  color: var(--color-muted);
+  transition: transform var(--motion-duration-fast) var(--motion-ease);
+}
+.needs-you-toggle[aria-expanded='true'] .needs-you-chevron {
+  transform: rotate(180deg);
+}
+.needs-you-resume {
+  flex-shrink: 0;
+  align-self: center;
+  min-height: var(--control-height);
+}
+.needs-you-jump {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: var(--control-height);
+  min-height: var(--control-height);
+  border-radius: var(--radius-control);
+  color: var(--color-accent);
+}
+.needs-you-detail {
+  padding-bottom: var(--space-3);
+  min-width: 0;
+}
+.needs-you-detail .notification-detail {
+  margin: 0;
+}
+.needs-you-elsewhere {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.needs-you-elsewhere p {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--text-sm);
+}
+.needs-you-error {
+  margin: var(--space-2) 0 0;
+  color: var(--color-danger);
+  font-size: var(--text-sm);
+}
+.needs-you-more {
+  margin-top: var(--space-2);
+}
+
+/* Pinned seat row: first row in Chats and the desktop session panel. */
+.cos-seat-row {
+  display: flex;
+  align-items: center;
+  min-height: calc(var(--control-height) + var(--space-3));
+  padding: 0 var(--space-2);
+  border-bottom: 1px solid var(--color-border);
+}
+.cos-seat-row[data-selected='true'] {
+  background: var(--color-panel);
+  border-radius: var(--radius-control);
+}
+.cos-seat-row-select {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-text);
+  text-align: left;
+  font: inherit;
+}
+.cos-seat-row-icon {
+  display: inline-flex;
+  color: var(--color-accent);
+}
+.cos-seat-row-text {
+  flex: 1;
+  min-width: 0;
+}
+.cos-seat-row-text > span {
+  display: block;
+  overflow: hidden;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cos-seat-row-text > small {
+  display: block;
+  margin-top: var(--space-1);
+  overflow: hidden;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cos-seat-row-text > small[data-alert] {
+  color: var(--color-warning);
+}
+.cos-seat-row-pin {
+  display: inline-flex;
+  color: var(--color-muted);
+}
+
+/*
+ * Seat cards on Today, for any number of seats. The band answers its own width:
+ * a grid of 18rem-or-wider cards (three across a desktop page, two on a
+ * tablet), or one swipeable row of equal cards below 37rem (phone). Cards in a
+ * row share one height; counts and actions sit on a common baseline.
+ */
+.cos-seat-band {
+  container: cos-seats / inline-size;
+  margin-top: var(--space-4);
+}
+/* The card grid for any number of seats is owned by the Today layout (PR #1537). */
+.cos-seat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  gap: var(--space-3);
+}
+/* A single seat does not stretch across a wide page. */
+.cos-seat-grid > .cos-seat-card:only-child {
+  max-width: 28rem;
+}
+@container cos-seats (max-width: 36.9375rem) {
+  .cos-seat-grid {
+    display: flex;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: thin;
+    padding-bottom: var(--space-2);
+  }
+  .cos-seat-grid > .cos-seat-card {
+    /* A peek of the next card, but never narrower than the tiles need (full width at 320px). */
+    flex: 0 0 max(min(85%, 20rem), min(100%, 17.5rem));
+    scroll-snap-align: start;
+  }
+  .cos-seat-grid > .cos-seat-card:only-child {
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
+.cos-seats-heading {
+  margin-bottom: var(--space-2);
+}
+.cos-seats-heading h2 {
+  margin: 0;
+  font-size: var(--text-section-title);
+}
+.cos-seats-manage {
+  min-height: var(--control-height);
+  padding: 0 var(--space-2);
+  border: 0;
+  background: none;
+  color: var(--color-accent);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.cos-seats-manage:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-control);
+}
+.cos-seats .cos-seat-card {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: var(--space-3);
+}
+/*
+ * Equal-height cards: the clamped term line keeps its intrinsic height (a
+ * stretched -webkit-box can leak lines past the clamp); the counts take the
+ * free space above them so counts and actions share a baseline.
+ */
+.cos-seats .cos-seat-counts {
+  margin-top: auto;
+  padding-top: var(--space-3);
+}
+.cos-seats .cos-seat-head h2 {
+  font-size: var(--text-section-title);
+}
+.cos-seat-info {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  grid-area: info;
+  width: var(--control-height);
+  height: var(--control-height);
+  margin-right: calc(-1 * var(--space-2));
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-muted);
+}
+.cos-seat-needs {
+  margin: var(--space-3) 0 var(--space-5);
+  padding: 0 var(--space-3) var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel);
+}
+.cos-seat-needs .needs-you {
+  margin-top: 0;
+  border-top: 0;
+}
+
+/* Context meter with a tick at the rotation threshold (75%). */
+.seat-meter {
+  position: relative;
+  display: inline-block;
+  flex-shrink: 0;
+  width: calc(var(--space-6) + var(--space-3));
+  height: var(--space-1);
+  border-radius: var(--radius-control);
+  background: var(--color-panel);
+  vertical-align: middle;
+}
+.seat-meter[data-size='large'] {
+  display: block;
+  width: 100%;
+  height: var(--space-2);
+  margin: var(--space-1) 0 var(--space-3);
+}
+.cos-seat-card > .seat-meter {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-2);
+}
+.seat-meter i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--seat-meter-fill);
+  border-radius: inherit;
+  background: var(--color-info);
+}
+.seat-meter[data-warn] i {
+  background: var(--color-warning);
+}
+.seat-meter b {
+  position: absolute;
+  top: calc(-1 * var(--space-1) / 2);
+  bottom: calc(-1 * var(--space-1) / 2);
+  left: var(--seat-meter-tick);
+  width: 2px;
+  background: var(--color-text);
+}
+
+/* Seat row under the chat header. Like the Telos context row, it keeps its own
+   height in the chat's flex column instead of being squeezed when the
+   transcript is long. */
+.seat-chat-row-wrap {
+  display: grid;
+  flex-shrink: 0;
+  gap: var(--space-2);
+  padding: 0 var(--space-3) var(--space-2);
+}
+.seat-chat-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.seat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: var(--text-s);
+  white-space: nowrap;
+}
+.seat-chip b {
+  color: var(--color-text);
+  font-weight: 600;
+}
+.seat-chip[data-warn] {
+  border-color: color-mix(in srgb, var(--color-warning) 45%, var(--color-border));
+  color: var(--color-warning);
+}
+/* Phone: the term chat's chips stay on one line. Seat info (term, context,
+   check-in) takes the remaining width and its text truncates with an
+   ellipsis; Ledgers keeps its needs-you count whole. A former-term or worker
+   chip truncates its label the same way; Open Term N stays whole. */
+.seat-chat-row-wrap[data-compact] {
+  padding-bottom: var(--space-1);
+}
+.seat-chat-row-wrap[data-compact] .seat-chat-row {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.seat-chat-row-wrap[data-compact] .seat-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  gap: var(--space-1);
+  overflow: hidden;
+}
+.seat-chat-row-wrap[data-compact] .seat-chip-summary {
+  flex: 1 1 auto;
+}
+.seat-chat-row-wrap[data-compact] .seat-chip-ledgers,
+.seat-chat-row-wrap[data-compact] .seat-chip-successor {
+  flex: 0 0 auto;
+}
+.seat-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.seat-chip-fixed {
+  flex-shrink: 0;
+}
+.seat-chip > svg {
+  flex-shrink: 0;
+}
+.seat-chip-count {
+  flex-shrink: 0;
+  min-width: calc(var(--space-4) + var(--space-1));
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-control);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: calc(var(--space-4) + var(--space-1));
+  text-align: center;
+  color: var(--color-warning);
+  background: color-mix(in srgb, var(--color-warning) 14%, transparent);
+}
+/* The narrowest phones keep the Ledgers icon and count; its name stays accessible. */
+@media (max-width: 359px) {
+  .seat-chat-row-wrap[data-compact] .seat-chip-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+.seat-chip:focus-visible,
+.cos-seat-info:focus-visible,
+.seat-pills button:focus-visible,
+.seat-ledgers-back:focus-visible,
+.seat-ledger-row-main:focus-visible,
+.seat-merge-owner:focus-visible,
+.seat-agent-record:focus-visible,
+.seat-primary:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.seat-banner {
+  padding: var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--color-warning) 45%, var(--color-border));
+  border-radius: var(--radius-panel);
+  background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface));
+  font-size: var(--text-sm);
+}
+/* Term rotation: a stuck turn is danger, a rotation in progress is info. */
+.seat-banner[data-tone='danger'] {
+  border-color: color-mix(in srgb, var(--color-danger) 45%, var(--color-border));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--color-surface));
+}
+.seat-banner[data-tone='info'] {
+  border-color: color-mix(in srgb, var(--color-info) 45%, var(--color-border));
+  background: color-mix(in srgb, var(--color-info) 8%, var(--color-surface));
+}
+.seat-banner p {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+.seat-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.seat-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control-height);
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font: inherit;
+  font-size: var(--text-s);
+  font-weight: 600;
+}
+.seat-primary:disabled {
+  opacity: 0.5;
+}
+.seat-error {
+  margin: var(--space-2) 0 0;
+  color: var(--color-danger);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.seat-success {
+  margin: var(--space-2) 0 0;
+  color: var(--color-success);
+  font-size: var(--text-sm);
+}
+
+/* Ledgers: page on phone, right panel on desktop. */
+.seat-ledgers-page {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  overflow-y: auto;
+  padding: calc(env(safe-area-inset-top) + var(--space-3)) var(--page-gutter)
+    calc(env(safe-area-inset-bottom) + var(--space-5));
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+.seat-ledgers-page h1 {
+  margin: var(--space-2) 0 var(--space-1);
+  font-size: var(--text-page-title);
+}
+.seat-ledgers-page h1:focus {
+  outline: none;
+}
+.seat-ledgers-description {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+}
+.seat-ledgers-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-height);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+.seat-ledgers-panel {
+  padding: var(--space-3);
+  color: var(--color-text);
+}
+.seat-ledgers-panel h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-1) 0 var(--space-3);
+  color: var(--color-muted);
+  font-size: var(--text-section-label);
+  font-weight: 600;
+}
+.seat-pills {
+  display: flex;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  padding-bottom: var(--space-1);
+  overflow-x: auto;
+}
+.seat-pills button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: var(--text-s);
+  white-space: nowrap;
+}
+.seat-pills button[aria-pressed='true'] {
+  background: var(--color-panel);
+  color: var(--color-text);
+}
+.seat-pill-count {
+  min-width: var(--space-4);
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-control);
+  background: var(--color-panel);
+  color: var(--color-text);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.seat-pill-count[data-alert] {
+  background: var(--color-danger);
+  color: var(--color-on-status);
+}
+.seat-ledger-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.seat-ledger-row {
+  border-bottom: 1px solid var(--color-border);
+}
+.seat-ledger-row:last-child {
+  border-bottom: 0;
+}
+.seat-ledger-row-main {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  padding: var(--space-2) 0;
+  color: var(--color-text);
+  text-decoration: none;
+}
+.seat-ledger-row-text {
+  flex: 1;
+  min-width: 0;
+}
+.seat-ledger-row-text > span {
+  display: block;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.seat-ledger-row-text > small {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.seat-ledger-row-text code {
+  font-family: var(--font-mono);
+}
+.seat-ledger-row-go {
+  display: inline-flex;
+  color: var(--color-muted);
+}
+/* Merge queue: the owner chat link sits under the PR row (never nested in it). */
+.seat-merge-owner {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height);
+  margin-top: calc(-1 * var(--space-2));
+  color: var(--color-accent);
+  font-size: var(--text-xs);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.seat-merge-owner:hover {
+  text-decoration: underline;
+}
+.seat-ledger-empty {
+  font-size: var(--text-sm);
+}
+.seat-ledger-inbox {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--control-height);
+  font-size: var(--text-sm);
+}
+.seat-ledger-provenance {
+  margin: var(--space-2) 0 0;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.seat-agent-record {
+  max-height: 28rem;
+  margin: 0;
+  padding: var(--space-3);
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-code-bg);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Seat info and the bind dialog. */
+.seat-info section {
+  margin-top: var(--space-4);
+}
+.seat-info h3,
+.seat-dialog h3 {
+  margin: 0 0 var(--space-2);
+  color: var(--color-muted);
+  font-size: var(--text-section-label);
+  font-weight: 600;
+}
+.seat-kv {
+  margin: var(--space-2) 0 0;
+}
+.seat-kv > div {
+  display: grid;
+  grid-template-columns: minmax(6rem, 30%) 1fr;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--color-border);
+  font-size: var(--text-sm);
+}
+.seat-kv dt {
+  color: var(--color-muted);
+}
+.seat-kv dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.seat-kv dd[data-tone='warning'] {
+  color: var(--color-warning);
+}
+.seat-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.seat-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--color-border);
+  font-size: var(--text-sm);
+}
+.seat-list > li > span:first-child {
+  flex: 1;
+  min-width: 12rem;
+}
+.seat-list small {
+  display: block;
+  margin-top: var(--space-1);
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.seat-list code {
+  font-family: var(--font-mono);
+  color: var(--color-muted);
+}
+.seat-terms li[data-predecessor] b {
+  color: var(--color-muted);
+}
+.seat-bind-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.seat-guardrails {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.seat-guardrails li {
+  display: flex;
+  gap: var(--space-2);
+  padding: var(--space-1) 0;
+  font-size: var(--text-sm);
+}
+.seat-guardrails li > :first-child {
+  flex-shrink: 0;
+  color: var(--color-success);
+}
+.seat-guardrails small {
+  display: block;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+.seat-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.seat-field {
+  display: grid;
+  flex: 1;
+  gap: var(--space-1);
+  min-width: 12rem;
+  font-size: var(--text-sm);
+}
+.seat-field > span {
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+.seat-field input,
+.seat-field select {
+  min-height: var(--control-height);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--text-base);
+}
+.seat-confirm {
+  margin-top: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel);
+  font-size: var(--text-sm);
+}
+.seat-confirm p {
+  margin: 0 0 var(--space-2);
+}
+.seat-info section > .home-secondary {
+  margin-top: var(--space-2);
+}
+/* Seat info's Telos item: a link with a "Change…" picker of rows. Its row is a
+   separate <dl> (the picker can't live inside one) that reads as the same list. */
+.seat-kv-continued {
+  margin-top: 0;
+}
+.seat-link-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-height);
+  padding: 0 var(--space-1);
+  border: 0;
+  background: none;
+  color: var(--color-accent);
+  font: inherit;
+  font-weight: 600;
+}
+.seat-link-button:focus-visible,
+.seat-item-option:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.seat-item-picker {
+  display: grid;
+  gap: var(--space-2);
+}
+.seat-item-options > li {
+  padding: 0;
+}
+.seat-item-option {
+  display: grid;
+  width: 100%;
+  min-height: var(--control-height);
+  padding: var(--space-2) 0;
+  border: 0;
+  background: none;
+  color: var(--color-text);
+  font: inherit;
+  text-align: left;
+}
+.seat-item-option b {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.seat-item-option[aria-current] b {
+  color: var(--color-muted);
+}
+
+/* Manage seats and the seat editor (slice 6). Rows reuse .seat-list. */
+.seat-manage-list > li[data-archived] .seat-manage-title {
+  color: var(--color-muted);
+}
+.seat-manage-list .seat-confirm {
+  flex-basis: 100%;
+}
+.seat-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--control-height);
+  min-height: var(--control-height);
+  padding: 0;
+}
+.seat-danger {
+  color: var(--color-danger);
+}
+.seat-primary.seat-danger {
+  border-color: var(--color-danger);
+  background: var(--color-danger);
+  color: var(--color-bg);
+}
+.seat-archived {
+  margin: var(--space-2) 0 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  color: var(--color-muted);
+  font-size: var(--text-sm);
+}
+.seat-edit-form {
+  display: grid;
+  gap: var(--space-3);
+}
+.seat-field textarea {
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  font-size: var(--text-base);
+  resize: vertical;
+}
+.seat-fieldset {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  margin: 0;
+  padding: var(--space-2) 0 0;
+  border: 0;
+  border-top: 1px solid var(--color-border);
+}
+.seat-fieldset legend {
+  padding: 0;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+.seat-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-height: var(--control-height);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.seat-choice input {
+  width: 1.25rem;
+  height: 1.25rem;
+  margin: var(--space-1) 0 0;
+  accent-color: var(--color-accent);
+}
+.seat-choice small {
+  display: block;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+}
+
+/* Seat editor repositories: fields wrap to one column on a phone; remove stays a 44px icon. */
+.seat-repository-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+}
+.seat-repository-row .seat-field {
+  min-width: min(12rem, 100%);
+}
+.seat-repository-row .seat-choice {
+  flex: 1 1 12rem;
+}
+.seat-repository-row input[aria-invalid='true'] {
+  border-color: var(--color-danger);
+}
+
+/* Seat charter editor: one tall text field that keeps the dialog's width. */
+.seat-charter-field {
+  min-width: 0;
+}
+.seat-charter-field textarea {
+  width: 100%;
+  min-height: 18rem;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+.seat-charter-dot {
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: 50%;
+  background: var(--color-accent);
+}

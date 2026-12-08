@@ -2,6 +2,8 @@ import {
   hasHostKnowledgeStore,
   prepareHostKnowledge,
   hostKnowledgeReceipt,
+  observeHostKnowledgeSelection,
+  recordHostKnowledgeSelectionSkipped,
 } from './published-host-knowledge.js';
 import { closeMcpAfterFailure } from './codex-mcp-tools.js';
 import {
@@ -175,6 +177,10 @@ import { authorizeNativeLocalRepositoryRemote } from './native-local-repository-
 import { toolInputError } from './tool-input-error.js';
 import { sessionCredentialTools, SESSION_TOOL_INSTRUCTIONS } from './session-credential-tools.js';
 import {
+  OPENSHELL_REPOSITORY_CHECKOUT_REFUSAL,
+  REPOSITORY_CHECKOUT_TOOL,
+} from './repository-checkout-tool.js';
+import {
   createGithubPublishingTool,
   githubPublishingDefinition,
   GITHUB_PUBLISHING_INSTRUCTIONS,
@@ -183,6 +189,7 @@ import {
 } from './github-publishing-tool.js';
 import { KnowledgePublicationUnavailableError } from './knowledge-publication-bridge.js';
 import { prepareRetainedRuntimeMigration } from './openshell-runtime-migration-adapter.js';
+import { knowledgeFreshnessNotice } from './knowledge-last-known-good.js';
 import {
   executeTelosArtifactTool,
   isTelosArtifactTool,
@@ -261,6 +268,7 @@ import {
   ordinaryCollaborationContextHooks,
   type OrdinaryCollaborationDelivery,
 } from './collaboration-ordinary-delivery.js';
+import { seatContextCodexHooks } from './seat-context.js';
 import { taskRuntimeGuidance, meetingPrepGuidance } from './task-runtime-guidance.js';
 import {
   CodexConversationStore,
@@ -550,14 +558,16 @@ export function publicCodexRuntimeError(error: Error): string {
   return 'Codex turn failed. Inspect queued work before retrying.';
 }
 /** Ordinary Claude SDK startup shares this sanitizer; `engine` names the runtime
- * that failed so a Claude chat is never reported as a Codex failure. */
+ * that failed so a Claude chat is never reported as a Codex failure. Classified
+ * failures (for example tool_discovery_failed) carry their own reviewed message;
+ * the fallback must not guess at a cause such as account configuration. */
 export function publicCodexStartupError(
   error: Error,
   engine: 'Codex' | 'Claude' = 'Codex',
 ): string {
   const diagnostic = publicCodexRuntimeError(error);
   return diagnostic === 'Codex turn failed. Inspect queued work before retrying.'
-    ? `${engine} could not start this chat. Check runtime and account configuration before continuing.`
+    ? `${engine} could not start this chat. The conversation and saved messages are retained; retry to start it again.`
     : diagnostic;
 }
 let privateStore: CodexConversationStore | undefined;
@@ -2442,6 +2452,7 @@ async function openCodexChatBound(
         SESSION_TOOL_INSTRUCTIONS +
         WEB_ACCESS_INSTRUCTIONS +
         GITHUB_PUBLISHING_INSTRUCTIONS +
+        (connectedOpenShell ? `\n${OPENSHELL_REPOSITORY_CHECKOUT_REFUSAL}\n` : '') +
         (connectedOpenShell
           ? `\nOpenShell contains the provider loop and its built-in tools. Use those tools directly inside the supplied sandbox workspace. Current Mitzo mode: ${options.session.mode}. In Agent or Auto mode, a user request to edit that workspace is the required approval: execute it without asking again. ${options.contributorGuidance === undefined ? `${telosArtifactInstructions(!!agentContext)} Use ${TELOS_CREATE_OUTCOME_TOOL} for durable Telos capture; never use a sandbox-local todo script for persistent Telos work.` : ''}${integrationTools.length ? ` Mitzo preflights explicit requests for grantable integrations before the turn begins. If you discover that you need a grantable service which the user did not request explicitly, call ${GRANT_INTEGRATION_TOOL} before using it. A CLI being installed does not mean its provider is attached, and a tunnel error from an unattached provider is not evidence of a gateway outage.` : ''}\n`
           : HOST_TOOL_INSTRUCTIONS) +
@@ -2598,7 +2609,8 @@ async function openCodexChatBound(
             ...(launchTools
               ? sessionLaunchDefinitions.filter((tool) => tool.name === 'TelosCreateSession')
               : []),
-            ...connectionTools.definitions,
+            // The host repository mirror is not visible inside the OpenShell sandbox.
+            ...connectionTools.definitions.filter((tool) => tool.name !== REPOSITORY_CHECKOUT_TOOL),
             ...openShellHostTools,
             ...capabilityTools.definitions,
             webAccessDefinition,
@@ -2729,6 +2741,10 @@ async function openCodexChatBound(
         options.assertWorkTurnAdmission?.();
       }
     : undefined;
+  const route = options.binding?.provider === 'openai' ? 'openai-api' : 'chatgpt-subscription';
+  const knowledgeIdentity = { sessionId: options.conversationId, route } as const;
+  const hostKnowledgeEnabled =
+    !!options.ownedLocal && !options.adviserScope && hasHostKnowledgeStore();
   const runtimeOptions: CodexConversationOptions = {
     ...(selectedTelosRole && options.ownedLocal
       ? {
@@ -2746,7 +2762,7 @@ async function openCodexChatBound(
     cwd: options.session.cwd!,
     profile: options.profile,
     storedBinding: options.binding,
-    route: options.binding?.provider === 'openai' ? 'openai-api' : 'chatgpt-subscription',
+    route,
     store: privateStorage,
     deferToolSurfaceReplacement: !!runtimeManager || !!options.ownedLocal,
     enableCapacityRecovery: !options.ownedLocal && !options.ownedOpenShell,
@@ -2876,13 +2892,21 @@ async function openCodexChatBound(
     systemPrompt: persistentSystemPrompt,
     // Application context is rebuilt at every turn admission, also after compaction.
     // Never retain learning instructions as immutable provider thread instructions.
-    prepareSystemPrompt: async () =>
-      options.adviserScope
+    prepareSystemPrompt: async (_signal: AbortSignal, turn?: { commandId: string }) => {
+      // Every Local Codex turn records why published knowledge is absent; the
+      // enrolled path below replaces this callback and records its own selection.
+      if (options.ownedLocal && !hostKnowledgeEnabled)
+        recordHostKnowledgeSelectionSkipped(
+          options.adviserScope ? 'adviser_scope' : 'store_not_enrolled',
+          { ...knowledgeIdentity, commandId: turn?.commandId },
+        );
+      return options.adviserScope
         ? ''
         : sessionLearningGuidance(
             options.eventStore.getSession(options.conversationId)?.learningPolicy ??
               parseSessionLearningPolicy(),
-          ),
+          );
+    },
     startupSignal: signal,
     prepareAgentContext: ownedHost
       ? async (signal) => {
@@ -2959,18 +2983,23 @@ async function openCodexChatBound(
             await hooks.run('Stop', { stop_hook_active: false }, signal);
           }
         : undefined,
-    ...(options.ownedLocal && !options.adviserScope && hasHostKnowledgeStore()
+    ...(hostKnowledgeEnabled
       ? {
-          prepareSystemPrompt: async (signal: AbortSignal) => {
+          prepareSystemPrompt: async (signal: AbortSignal, turn?: { commandId: string }) => {
             await options.ownedLocal?.assertCurrent();
-            const selected = await prepareHostKnowledge(
-              options.session,
-              agentContext?.source === 'packs',
+            const selected = await observeHostKnowledgeSelection(
+              { ...knowledgeIdentity, commandId: turn?.commandId },
               signal,
               () =>
-                sessionLearningGuidance(
-                  options.eventStore.getSession(options.conversationId)?.learningPolicy ??
-                    parseSessionLearningPolicy(),
+                prepareHostKnowledge(
+                  options.session,
+                  agentContext?.source === 'packs',
+                  signal,
+                  () =>
+                    sessionLearningGuidance(
+                      options.eventStore.getSession(options.conversationId)?.learningPolicy ??
+                        parseSessionLearningPolicy(),
+                    ),
                 ),
             );
             await options.ownedLocal?.assertCurrent();
@@ -3037,7 +3066,7 @@ async function openCodexChatBound(
                   ? `\n\n# Agent Library context (saved recipe)\n${agentContext.context.fullMarkdown}\n`
                   : '') +
                 (selected
-                  ? `\n\n# Published MGMT knowledge\nAccepted source: ${selected.sourceCommit}\nBundle: ${selected.payloadSha256}\nRead shared project instructions from ${selected.knowledgeRoot}/AGENTS.md. Search and read accepted knowledge under ${selected.knowledgeRoot}/memory/. This published view supersedes older accepted knowledge in the task checkout${agentContext?.sandbox ? ' and saved recipe' : ''}. Keep edits and new observations in the writable task workspace; do not modify the published knowledge view. A local commit is not evidence of publication or adoption elsewhere.\n\n${agentContext?.source === 'packs' ? 'The agent profile boot context retains its separately recorded source revisions. This retrieval publication does not replace that pinned profile context.' : selected.context.fullMarkdown}`
+                  ? `\n\n# Published MGMT knowledge\nAccepted source: ${selected.sourceCommit}\nBundle: ${selected.payloadSha256}\n${knowledgeFreshnessNotice(selected.freshness)}Read shared project instructions from ${selected.knowledgeRoot}/AGENTS.md. Search and read accepted knowledge under ${selected.knowledgeRoot}/memory/. This published view supersedes older accepted knowledge in the task checkout${agentContext?.sandbox ? ' and saved recipe' : ''}. Keep edits and new observations in the writable task workspace; do not modify the published knowledge view. A local commit is not evidence of publication or adoption elsewhere.\n\n${agentContext?.source === 'packs' ? 'The agent profile boot context retains its separately recorded source revisions. This retrieval publication does not replace that pinned profile context.' : selected.context.fullMarkdown}`
                   : '') +
                 taskRuntimeGuidance(capabilities) +
                 meetingPrepGuidance +
@@ -4340,17 +4369,27 @@ async function openCodexChatBound(
                   events: options.eventStore,
                   isConversationLive: (id) =>
                     !!options.registry.findBySessionId(id)?.session.ordinaryRuntimeOwner,
-                  approve: (toolName, exact, permissionSignal) =>
-                    buildPermissionHandler(owner.clientId, options.registry, {
-                      onDemandCreate: options.onDemandCreate,
-                    })(toolName, exact, {
-                      signal: permissionSignal,
-                      toolUseID: randomUUID(),
-                      forcePrompt: true,
-                      allowSessionGrant: false,
-                      approvalScope: 'request',
-                      title: 'Apply this exact Telos backlog change?',
-                    }),
+                  // Same mode policy as the Claude SDK route; the card stays for
+                  // anything the current mode does not admit.
+                  approve: (toolName, exact, permissionSignal, facts) =>
+                    decideTelosApproval(
+                      owner.session,
+                      toolName,
+                      exact,
+                      (scope) =>
+                        buildPermissionHandler(owner.clientId, options.registry, {
+                          onDemandCreate: options.onDemandCreate,
+                        })(toolName, exact, {
+                          signal: permissionSignal,
+                          toolUseID: randomUUID(),
+                          forcePrompt: true,
+                          allowSessionGrant: false,
+                          approvalScope: 'request',
+                          title: 'Apply this exact Telos backlog change?',
+                          ...scope,
+                        }),
+                      { linkedParent: facts?.linkedParent },
+                    ),
                 },
                 name,
                 input,
@@ -4424,20 +4463,23 @@ async function openCodexChatBound(
           return toolInputError('Telos item input', telosItemSchemas[name], parsed.error);
         const owner = options.registry.findBySessionId(options.conversationId);
         if (!owner) return { content: 'Codex session unavailable', isError: true };
-        const permission = await buildPermissionHandler(owner.clientId, options.registry, {
-          onDemandCreate: options.onDemandCreate,
-        })(name, parsed.data, {
-          signal,
-          toolUseID: randomUUID(),
-          forcePrompt: name === 'TelosUpdateItem',
-          allowSessionGrant: true,
-          title:
-            name === 'TelosUpdateItem'
-              ? 'Update this item in live Telos?'
-              : 'Read Telos item progress',
-          description:
-            'Inspect or update existing Telos work with a session-attributed evidence note.',
-        });
+        const permission = await decideTelosApproval(owner.session, name, parsed.data, (scope) =>
+          buildPermissionHandler(owner.clientId, options.registry, {
+            onDemandCreate: options.onDemandCreate,
+          })(name, parsed.data, {
+            signal,
+            toolUseID: randomUUID(),
+            forcePrompt: name === 'TelosUpdateItem',
+            allowSessionGrant: true,
+            title:
+              name === 'TelosUpdateItem'
+                ? 'Update this item in live Telos?'
+                : 'Read Telos item progress',
+            description:
+              'Inspect or update existing Telos work with a session-attributed evidence note.',
+            ...scope,
+          }),
+        );
         signal.throwIfAborted();
         if (permission.behavior !== 'allow')
           return { content: permissionRefusalContent(permission), isError: true };
@@ -4514,20 +4556,23 @@ async function openCodexChatBound(
           return toolInputError('Telos artifact input', telosArtifactSchemas[name], parsed.error);
         const owner = options.registry.findBySessionId(options.conversationId);
         if (!owner) return { content: 'Codex session unavailable', isError: true };
-        const permission = await buildPermissionHandler(owner.clientId, options.registry, {
-          onDemandCreate: options.onDemandCreate,
-        })(name, parsed.data, {
-          signal,
-          toolUseID: randomUUID(),
-          forcePrompt: name === 'TelosSaveArtifact',
-          allowSessionGrant: true,
-          title:
-            name === 'TelosSaveArtifact'
-              ? 'Save this document in live Telos?'
-              : 'Read Telos documents',
-          description:
-            'Telos stores task documents on the host so future sessions can recover them.',
-        });
+        const permission = await decideTelosApproval(owner.session, name, parsed.data, (scope) =>
+          buildPermissionHandler(owner.clientId, options.registry, {
+            onDemandCreate: options.onDemandCreate,
+          })(name, parsed.data, {
+            signal,
+            toolUseID: randomUUID(),
+            forcePrompt: name === 'TelosSaveArtifact',
+            allowSessionGrant: true,
+            title:
+              name === 'TelosSaveArtifact'
+                ? 'Save this document in live Telos?'
+                : 'Read Telos documents',
+            description:
+              'Telos stores task documents on the host so future sessions can recover them.',
+            ...scope,
+          }),
+        );
         signal.throwIfAborted();
         if (permission.behavior !== 'allow')
           return { content: permissionRefusalContent(permission), isError: true };
@@ -4802,6 +4847,10 @@ async function openCodexChatBound(
       runtimeOptions,
     ),
   );
+  // Seat terms and workers receive their charter and ledger snapshot as host
+  // application context on every turn (docs/features/cos-seat.md).
+  if (!options.adviserScope)
+    Object.assign(runtimeOptions, seatContextCodexHooks(options.conversationId, runtimeOptions));
   // Install the adapter before construction: context-bearing (Telos role) owners
   // copy their options in the constructor, so a later assignment would be lost.
   // The adapter reads the runtime lazily once it exists.

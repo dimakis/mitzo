@@ -1,0 +1,21 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "message_snapshot",
+  "source": "synthetic",
+  "description": "Snapshot of an in-progress message on reattach.",
+  "message": {
+    "type": "message_snapshot",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 15,
+    "messageId": "msg-fixture-1",
+    "startedSeq": 10,
+    "blocks": [
+      {
+        "type": "text",
+        "text": "Here are the files:"
+      }
+    ]
+  }
+}

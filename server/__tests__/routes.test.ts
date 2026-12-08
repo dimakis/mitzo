@@ -2872,7 +2872,8 @@ it.each(['responses', 'claude-sdk', 'gemini', 'codex'])(
         .post('/api/sessions/s1/codex-queue/waiting/cancel')
         .set('Cookie', authCookie)
         .expect(200);
-      if (harness === 'codex')
+      // Codex and Claude SDK rows can show "queued", so a cancelled one must say so.
+      if (harness === 'codex' || harness === 'claude-sdk')
         expect(eventStore.append).toHaveBeenCalledWith('s1', 'ordinary_command_state', {
           messageId: 'waiting',
           commandState: 'cancelled',

@@ -135,7 +135,12 @@ it('logs a bounded inventory summary instead of every entry', async () => {
   const [message, fields] = log.mock.calls[0];
   expect(message).toBe('workspace lifecycle inventory');
   expect(fields).not.toHaveProperty('entries');
-  expect(fields).toMatchObject({ total: 2000, truncated: true, byRoot: { [root]: 2000 } });
+  expect(fields).toMatchObject({
+    entryCount: 2000,
+    truncated: true,
+    dispositions: { protected: 2000 },
+    claims: 0,
+  });
   expect(fields.durationMs).toEqual(expect.any(Number));
   expect(JSON.stringify(fields).length).toBeLessThan(16 * 1024);
 });

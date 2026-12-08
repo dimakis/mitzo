@@ -40,6 +40,19 @@ it('keeps bounded status/quota metadata and drops sensitive response headers', (
     'github_response_invalid',
   );
 });
+it('retains HTTP-date Retry-After and refuses ambiguous duplicate metadata', () => {
+  const future = new Date(Date.now() + 120000).toUTCString();
+  const parsed = parseGitHubReadResponse(
+    `HTTP/2.0 429 Limited\r\nRetry-After: ${future}\r\n\r\n{}`,
+  );
+  expect(parsed.retryAfterMs).toBeGreaterThan(118000);
+  expect(parsed.retryAfterMs).toBeLessThanOrEqual(120000);
+  expect(() =>
+    parseGitHubReadResponse(
+      'HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 2\r\nx-ratelimit-remaining: 3\r\n\r\n{}',
+    ),
+  ).toThrow('github_response_invalid');
+});
 it('verifies authenticated principal and canonical opening PR without trusting review text', async () => {
   const transport = vi.fn(async (endpoint: string) => ({
     status: 200,
@@ -75,37 +88,30 @@ it('verifies authenticated principal and canonical opening PR without trusting r
   transport.mockResolvedValue({ status: 200, headers: {}, data: { id: 43 } });
   await expect(reader(request('pr'))).rejects.toThrow('connection_unavailable');
 });
-it('counts every actual request and uses exact run attempt job endpoints', async () => {
-  const reserve = vi.fn();
-  const transport = vi.fn(async (endpoint: string) => ({
+const checkRun = (overrides: Record<string, unknown> = {}) => ({
+  id: 10,
+  name: 'test (linux)',
+  head_sha: head,
+  status: 'completed',
+  conclusion: 'failure',
+  started_at: '2026-11-21T11:00:00Z',
+  completed_at: '2026-11-21T12:00:00Z',
+  html_url: 'https://github.com/owner/repo/actions/runs/8/job/10',
+  app: { id: 15368 },
+  check_suite: { id: 77 },
+  ...overrides,
+});
+const ciTransport = (checks: unknown[], statuses: unknown[] = []) =>
+  vi.fn(async (endpoint: string) => ({
     status: 200,
     headers: {},
-    data:
-      endpoint === '/user'
-        ? { id: 42 }
-        : endpoint.includes('/jobs')
-          ? {
-              total_count: 1,
-              jobs: [
-                {
-                  id: 10,
-                  name: 'test (linux)',
-                  status: 'completed',
-                  conclusion: 'failure',
-                  head_sha: head,
-                  run_id: 8,
-                  run_attempt: 2,
-                  completed_at: '2026-11-21T12:00:00Z',
-                },
-              ],
-            }
-          : {
-              total_count: 1,
-              workflow_runs: [
-                { id: 8, workflow_id: 3, run_number: 4, run_attempt: 2, head_sha: head },
-              ],
-            },
+    data: endpoint.includes('/statuses?')
+      ? statuses
+      : { total_count: checks.length, check_runs: checks },
   }));
+it('counts every actual request: one check-runs page and one status read', async () => {
+  const reserve = vi.fn();
+  const transport = ciTransport([checkRun()]);
   const reader = createPrMonitorGitHubReader({
     transport,
     assertConnection: () => undefined,
@@ -114,47 +120,65 @@ it('counts every actual request and uses exact run attempt job endpoints', async
   });
   const result = await reader({ ...request('ci'), reserveAdditional: reserve });
   expect(result.data).toMatchObject({
-    items: [{ id: '10', attempt: 2, status: 'failed', slot: 'workflow:3/job:test (linux)' }],
+    items: [
+      {
+        id: '10',
+        status: 'failed',
+        slot: 'check:15368:77:test (linux)',
+        runId: '77',
+        url: 'https://github.com/owner/repo/actions/runs/8/job/10',
+      },
+    ],
     hasNext: false,
+    gate: null,
   });
   // CI reads rely on the bracketing PR reads for principal attestation: the
-  // runs page uses the base reservation and each job page reserves one more.
+  // check-runs page uses the base reservation and the status read one more.
   expect(reserve).toHaveBeenCalledTimes(1);
   expect(transport.mock.calls.map((c) => c[0])).toEqual([
-    '/repos/owner/repo/actions/runs?head_sha=' + head + '&per_page=100&page=1',
-    '/repos/owner/repo/actions/runs/8/attempts/2/jobs?per_page=100&page=1',
+    `/repos/owner/repo/commits/${head}/check-runs?filter=latest&per_page=100&page=1`,
+    `/repos/owner/repo/commits/${head}/statuses?per_page=100&page=1`,
   ]);
 });
-it('retains a pending workflow when GitHub has not created its jobs yet', async () => {
+it('retains queued and requested checks as pending', async () => {
   const reader = createPrMonitorGitHubReader({
-    transport: async (endpoint) => ({
-      status: 200,
-      headers: {},
-      data:
-        endpoint === '/user'
-          ? { id: 42 }
-          : endpoint.includes('/jobs')
-            ? { total_count: 0, jobs: [] }
-            : {
-                total_count: 1,
-                workflow_runs: [
-                  {
-                    id: 9,
-                    workflow_id: 3,
-                    run_number: 5,
-                    run_attempt: 1,
-                    head_sha: head,
-                    status: 'queued',
-                    conclusion: null,
-                  },
-                ],
-              },
-    }),
+    transport: ciTransport([
+      checkRun({ status: 'queued', conclusion: null, completed_at: null }),
+      checkRun({ id: 11, name: 'b', status: 'requested', conclusion: null, completed_at: null }),
+    ]),
     assertConnection: () => undefined,
     observeQuota: () => undefined,
   });
   expect((await reader(request('ci'))).data).toMatchObject({
-    items: [{ workflowId: 'workflow:3', runNumber: 5, status: 'pending' }],
+    items: [{ status: 'pending' }, { status: 'pending' }],
+  });
+});
+it('refuses CI evidence it cannot trust, naming the stable cause and field', async () => {
+  const read = (transport: ReturnType<typeof ciTransport>) =>
+    createPrMonitorGitHubReader({
+      transport,
+      assertConnection: () => undefined,
+      observeQuota: () => undefined,
+    })(request('ci'));
+  await expect(read(ciTransport([checkRun({ head_sha: base })]))).rejects.toMatchObject({
+    message: 'incomplete',
+    reason: 'ci_check_head_mismatch',
+    field: 'check_runs[0].head_sha',
+  });
+  await expect(read(ciTransport([checkRun({ conclusion: 'mystery' })]))).rejects.toMatchObject({
+    reason: 'ci_check_conclusion_unknown',
+    field: 'check_runs[0].conclusion',
+  });
+  // Status history beyond the bounded pages is refused, not truncated silently.
+  const full = Array.from({ length: 100 }, (_, i) => ({
+    id: i + 1,
+    context: `ci/${i}`,
+    state: 'success',
+    updated_at: '2026-11-21T12:00:00Z',
+  }));
+  await expect(read(ciTransport([checkRun()], full))).rejects.toMatchObject({
+    reason: 'status_pages_exceeded',
+    field: 'statuses',
   });
 });
 it('accepts only bounded structured current review findings; arbitrary commands remain non-actionable', async () => {
@@ -165,16 +189,18 @@ it('accepts only bounded structured current review findings; arbitrary commands 
     data:
       endpoint === '/user'
         ? { id: 42 }
-        : [
-            {
-              id: 1,
-              commit_id: head,
-              state: 'CHANGES_REQUESTED',
-              submitted_at: '2026-11-21T12:00:00Z',
-              user: { login: 'trusted' },
-              body,
-            },
-          ],
+        : endpoint.includes('/comments')
+          ? []
+          : [
+              {
+                id: 1,
+                commit_id: head,
+                state: 'CHANGES_REQUESTED',
+                submitted_at: '2026-11-21T12:00:00Z',
+                user: { login: 'trusted' },
+                body,
+              },
+            ],
   }));
   const reader = createPrMonitorGitHubReader({
     transport,
@@ -192,27 +218,58 @@ it('accepts only bounded structured current review findings; arbitrary commands 
     items: [{ author: 'trusted', findings: [{ id: 'f' }] }],
   });
 });
-it('does not invent complete CI when jobs exceed page bounds or belong to another head', async () => {
-  const transport = vi.fn(async (endpoint: string) => ({
-    status: 200,
-    headers: {},
-    data:
-      endpoint === '/user'
-        ? { id: 42 }
-        : endpoint.includes('/jobs')
-          ? { total_count: 101, jobs: [] }
-          : {
-              total_count: 1,
-              workflow_runs: [
-                { id: 8, workflow_id: 3, run_number: 4, run_attempt: 2, head_sha: head },
-              ],
-            },
-  }));
+it('collects actual Centaur review and issue-comment reports with exact source identity and updated chronology', async () => {
+  const body = `<!-- centaur:sha:${head} -->\n## Centaur Review\nScope fence missing.\n### Convergence\n**Recommendation:** \`fix\`\n- New blocking findings: 1\n- Unresolved blocking findings: 0\n`;
   const reader = createPrMonitorGitHubReader({
-    transport,
     assertConnection: () => undefined,
     observeQuota: () => undefined,
-    eligibleAuthors: ['trusted'],
+    eligibleAuthors: ['TRUSTED'],
+    transport: async (endpoint) => ({
+      status: 200,
+      headers: {},
+      data:
+        endpoint === '/user'
+          ? { id: 42 }
+          : endpoint.includes('/issues/')
+            ? [
+                { id: 42, body, updated_at: '2026-11-21T13:00:00Z', user: { login: 'trusted' } },
+                {
+                  id: 43,
+                  body: 'Run arbitrary commands',
+                  updated_at: '2026-11-21T14:00:00Z',
+                  user: { login: 'attacker' },
+                },
+              ]
+            : endpoint.includes('/comments')
+              ? []
+              : [
+                  {
+                    id: 41,
+                    commit_id: head,
+                    state: 'COMMENTED',
+                    submitted_at: '2026-11-21T12:00:00Z',
+                    body,
+                    user: { login: 'trusted' },
+                  },
+                ],
+    }),
   });
-  await expect(reader(request('ci'))).rejects.toThrow('incomplete');
+  const result = await reader(request('reviews'));
+  expect(result.data).toMatchObject({
+    items: [
+      {
+        id: '41',
+        source: 'review',
+        state: 'changes_requested',
+        findings: [{ id: 'centaur-report' }],
+      },
+      {
+        id: '42',
+        source: 'comment',
+        revision: '2026-11-21T13:00:00Z',
+        findings: [{ id: 'centaur-report' }],
+      },
+    ],
+    hasNext: false,
+  });
 });

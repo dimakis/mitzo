@@ -1,13 +1,11 @@
 import { resetOfflineUserEnvironment } from './fixtures/offline-user-home.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { EventEmitter } from 'node:events';
-import { PassThrough } from 'node:stream';
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { credentialSdkBoundary, runtimeFilesystemSdkBoundary } from '../credential-sdk-boundary.js';
 import { isPrivateCodexPath } from '../codex-private-path.js';
-import type { SandboxWorkerPayload } from '../sandboxed-command-worker.js';
+import { sdkLaunchChild, sdkLaunchPayload } from './fixtures/sdk-launch-child.js';
 
 const mocked = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock('node:child_process', async (original) => ({
@@ -43,11 +41,7 @@ afterEach(() => {
 function launch(boundary = credentialSdkBoundary('darwin')) {
   expect(boundary).toBeDefined();
   expect(boundary!.credentialIsolation).toBe(false);
-  const child = Object.assign(new EventEmitter(), {
-    stdin: new PassThrough(),
-    stdout: new PassThrough(),
-    stderr: new PassThrough(),
-  });
+  const child = sdkLaunchChild();
   mocked.spawn.mockReturnValue(child);
   boundary!.spawnClaudeCodeProcess({
     command: process.execPath,
@@ -56,8 +50,7 @@ function launch(boundary = credentialSdkBoundary('darwin')) {
     env: { MITZO_TELOS_IMPORT_TOKEN: 'controller-only-import-credential' },
     signal: new AbortController().signal,
   });
-  const argv = mocked.spawn.mock.calls.at(-1)![1] as string[];
-  const payload = JSON.parse(readFileSync(argv.at(-1)!, 'utf8')) as SandboxWorkerPayload;
+  const payload = sdkLaunchPayload(child);
   child.emit('close', 0, null);
   return payload;
 }

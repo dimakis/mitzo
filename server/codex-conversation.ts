@@ -140,6 +140,8 @@ import {
   hostGithubCommandEnvironment,
   type HostGithubCredentialResolver,
 } from './host-github-credential.js';
+import { githubReadAgentLaunch, githubReadShimAdmissible } from './github-read-agent-launch.js';
+import { tmpdir } from 'node:os';
 type ObjectValue = Record<string, unknown>;
 type NativeRequestContext = CodexServerRequestContext;
 type HostToolRefusal = (error: CodexHostToolRequestError) => void;
@@ -2366,10 +2368,25 @@ export class CodexConversation {
           : {}),
       };
       const hostGithub = this.opts.nativeExecution ? this.opts.hostGithubCredential?.() : undefined;
-      if (hostGithub)
+      if (hostGithub) {
         // Applied after Codex's inherited-variable filtering, which otherwise
         // drops *TOKEN* names; the sandbox profile and network fence still apply.
-        config['shell_environment_policy.set'] = hostGithubCommandEnvironment(hostGithub);
+        const environment = hostGithubCommandEnvironment(hostGithub);
+        // The shared read front only when this profile can read but not write it.
+        const policy = this.opts.nativeExecution!;
+        const reads = githubReadAgentLaunch();
+        if (
+          reads &&
+          githubReadShimAdmissible(reads.binDirectory, {
+            readableRoots: policy.readableRoots,
+            deniedRoots: policy.deniedRoots,
+            workspaceRoots: policy.workspaceRoots,
+            temporaryRoots: policy.temporaryAccess === 'runtime' ? [tmpdir(), '/tmp'] : [],
+          })
+        )
+          Object.assign(environment, reads.environment(process.env.PATH));
+        config['shell_environment_policy.set'] = environment;
+      }
       return {
         ...config,
         ...(this.disableWebSearch ? { web_search: 'disabled' } : {}),

@@ -336,6 +336,58 @@ it('bounds pagination and preserves explicit partial state', async () => {
   expect(f.read.mock.calls.length).toBeLessThanOrEqual(PR_MONITOR_MAX_REQUESTS);
   expect(f.view().diagnostic?.code).toBe('incomplete');
 });
+it('pauses retained collection explicitly when current-head retention is full', async () => {
+  const f = fixture();
+  await f.observe();
+  const previous = f.view().snapshot;
+  vi.spyOn(f.store.prMonitor, 'publish').mockImplementationOnce(() => {
+    throw Error('retention_limit');
+  });
+  await f.observe();
+  expect(f.view()).toMatchObject({
+    snapshot: previous,
+    refreshState: 'blocked',
+    outbox: null,
+    subscription: { lifecycle: 'paused', nextRefreshAt: null },
+    diagnostic: { code: 'retention_limit', nextRefreshAt: null },
+  });
+  expect(f.store.prMonitor.due(999999999)).toEqual([]);
+});
+it('retains the exact issue comment reference for the latest eligible Centaur report', async () => {
+  const f = fixture();
+  await f.observe();
+  f.read.mockImplementation(async (r) => ({
+    status: 200,
+    data:
+      r.resource === 'pr'
+        ? pr
+        : {
+            items:
+              r.resource === 'reviews'
+                ? [
+                    {
+                      id: '42',
+                      source: 'comment',
+                      headSha: head,
+                      author: 'TRUSTED',
+                      revision: '2026-11-21T13:00:00Z',
+                      state: 'changes_requested',
+                      findings: [
+                        { id: 'centaur-report', revision: '1', blocking: true, resolved: false },
+                      ],
+                    },
+                  ]
+                : [],
+            hasNext: false,
+          },
+  }));
+  await f.observe();
+  const v = f.view();
+  expect(v.outbox?.eventIds).toHaveLength(1);
+  expect(v.events[0].references).toEqual([
+    { kind: 'comment', id: '42', url: 'https://github.com/owner/repo/pull/1#issuecomment-42' },
+  ]);
+});
 it.each(['merged', 'closed'] as const)(
   'retains terminal %s and stops due polling',
   async (state) => {
@@ -353,40 +405,27 @@ it.each(['merged', 'closed'] as const)(
 it('completes a head with several workflow runs through the actual GitHub reader budget', async () => {
   const f = fixture();
   const runs = Array.from({ length: 6 }, (_, i) => ({
-    id: 100 + i,
-    workflow_id: 10 + i,
-    run_number: 1,
-    run_attempt: 1,
+    id: 1000 + i,
+    name: `test ${i}`,
     head_sha: head,
     status: 'completed',
+    conclusion: i === 3 ? 'failure' : 'success',
+    started_at: '2026-11-21T11:00:00Z',
+    completed_at: '2026-11-21T12:00:00Z',
+    html_url: `https://github.com/owner/repo/actions/runs/${100 + i}/job/${1000 + i}`,
+    app: { id: 15368 },
+    check_suite: { id: 100 + i },
   }));
   const endpoints: string[] = [];
   const transport = vi.fn(async (endpoint: string) => {
     endpoints.push(endpoint);
     const data = endpoint.endsWith('/user')
       ? { id: 42 }
-      : endpoint.includes('/jobs')
-        ? (() => {
-            const run = Number(/runs\/(\d+)\//.exec(endpoint)![1]);
-            return {
-              total_count: 1,
-              jobs: [
-                {
-                  id: run * 10,
-                  name: 'test',
-                  status: 'completed',
-                  conclusion: run === 103 ? 'failure' : 'success',
-                  head_sha: head,
-                  run_id: run,
-                  run_attempt: 1,
-                  completed_at: '2026-11-21T12:00:00Z',
-                },
-              ],
-            };
-          })()
-        : endpoint.includes('/actions/runs')
-          ? { total_count: runs.length, workflow_runs: runs }
-          : endpoint.includes('/reviews')
+      : endpoint.includes('/statuses?')
+        ? []
+        : endpoint.includes('/check-runs')
+          ? { total_count: runs.length, check_runs: runs }
+          : endpoint.includes('/reviews') || endpoint.includes('/comments')
             ? []
             : {
                 node_id: 'pr',
@@ -420,7 +459,8 @@ it('completes a head with several workflow runs through the actual GitHub reader
   expect(f.view().snapshot).toMatchObject({ complete: true, ci: 'failed' });
   // Principal attestation brackets the collection: opening and closing PR reads only.
   expect(endpoints.filter((e) => e.endsWith('/user'))).toHaveLength(2);
-  expect(endpoints).toHaveLength(6 + runs.length);
+  // One check-runs page and one status read, whatever the number of workflows.
+  expect(endpoints).toHaveLength(9);
   expect(endpoints.length).toBeLessThanOrEqual(PR_MONITOR_MAX_REQUESTS);
 });
 it('backs off a primary rate-limit 403 until its reset instead of stopping the Watch', async () => {

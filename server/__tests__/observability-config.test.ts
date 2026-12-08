@@ -246,6 +246,54 @@ esac
     }
   });
 
+  it('podman-machine launchd job succeeds without restarting a running VM', () => {
+    const plist = readFileSync(resolve(ROOT, 'infra/com.mitzo.podman-machine.plist'), 'utf8');
+    const command = plist.match(/<string>-c<\/string>\s*<string>([^<]+)<\/string>/)?.[1];
+    expect(command).toBeDefined();
+    const state = mkdtempSync(resolve(tmpdir(), 'mitzo-podman-machine-job-'));
+    try {
+      const calls = resolve(state, 'calls');
+      writeFileSync(
+        resolve(state, 'podman'),
+        `#!/bin/sh
+printf '%s\n' "$*" >> "$CALLS"
+case "$1 $2" in
+  'machine inspect') [ -n "$MACHINE_STATE" ] || exit 125; echo "$MACHINE_STATE";;
+  'machine start') [ "$MACHINE_STATE" != running ] || { echo already running >&2; exit 125; };;
+esac
+`,
+        { mode: 0o755 },
+      );
+      const run = (machineState: string) => {
+        writeFileSync(calls, '');
+        const result = spawnSync('/bin/bash', ['-c', command!], {
+          env: {
+            ...process.env,
+            PATH: state + ':' + process.env.PATH,
+            CALLS: calls,
+            MACHINE_STATE: machineState,
+          },
+          encoding: 'utf8',
+        });
+        return { status: result.status, stderr: result.stderr, calls: readFileSync(calls, 'utf8') };
+      };
+
+      const running = run('running');
+      expect(running.status, running.stderr).toBe(0);
+      expect(running.calls).not.toMatch(/machine (init|start)/);
+
+      const stopped = run('stopped');
+      expect(stopped.status, stopped.stderr).toBe(0);
+      expect(stopped.calls).toContain('machine start');
+
+      const missing = run('');
+      expect(missing.status, missing.stderr).toBe(0);
+      expect(missing.calls).toMatch(/machine init[\s\S]*machine start/);
+    } finally {
+      rmSync(state, { recursive: true, force: true });
+    }
+  });
+
   it('gitignore covers all compose data volumes', () => {
     const gitignore = readFileSync(resolve(ROOT, '.gitignore'), 'utf-8');
     const compose = readFileSync(resolve(ROOT, 'docker-compose.yml'), 'utf-8');
@@ -263,5 +311,44 @@ esac
     for (const port of expectedPorts) {
       expect(compose).toContain(port);
     }
+  });
+
+  it('provisions a per-bucket disk gauge and disk alerts on the Loki data source', () => {
+    const dashboard = JSON.parse(
+      readFileSync(
+        resolve(ROOT, 'infra/grafana/provisioning/dashboards/json/mitzo-observability.json'),
+        'utf8',
+      ),
+    ) as { panels: Array<{ title: string; targets?: Array<{ expr?: string }> }> };
+    const panel = (title: string) => dashboard.panels.find((item) => item.title === title);
+    expect(panel('Free disk space')?.targets?.[0].expr).toContain('unwrap freeBytes');
+    expect(panel('Disk usage by bucket')?.targets?.[0].expr).toMatch(/by \(bucket\).*unwrap bytes/);
+    expect(panel('Disk retention decisions')?.targets?.[0].expr).toContain('disk-retention');
+    const ids = new Set(dashboard.panels.map((item) => (item as { id?: number }).id));
+    expect(ids.size).toBe(dashboard.panels.length);
+
+    const alerting = yaml.load(
+      readFileSync(resolve(ROOT, 'infra/grafana/provisioning/alerting/mitzo-disk.yaml'), 'utf8'),
+    ) as {
+      groups: Array<{
+        rules: Array<{
+          uid: string;
+          noDataState: string;
+          data: Array<{ datasourceUid: string; model: { expr?: string } }>;
+        }>;
+      }>;
+    };
+    const rules = Object.fromEntries(
+      alerting.groups.flatMap((group) => group.rules).map((rule) => [rule.uid, rule]),
+    );
+    expect(Object.keys(rules).sort()).toEqual([
+      'mitzo-disk-below-floor',
+      'mitzo-disk-gauge-silent',
+      'mitzo-disk-retention-failed',
+    ]);
+    // A silent gauge means the server or its logger stopped: alert on no data.
+    expect(rules['mitzo-disk-gauge-silent'].noDataState).toBe('Alerting');
+    for (const rule of Object.values(rules))
+      expect(rule.data[0]).toMatchObject({ datasourceUid: 'P8E80F9AEF21F6940' });
   });
 });

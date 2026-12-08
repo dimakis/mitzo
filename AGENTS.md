@@ -111,7 +111,43 @@ separate explicit user action. This stand-down also applies to Symposium staging
 
 Use one local test worker and a 1 GiB Node heap for focused regressions; leave
 broad builds/tests in CI while macOS reports memory pressure. Do not delete
-historical releases or uncertainty records to satisfy disk admission.
+releases, workspaces or uncertainty records by hand to satisfy disk admission.
+Retention is owned by the product: `create-release.sh` keeps the live release
+and one rollback, and the disk retention policy reclaims caches and idle
+workspaces (see [disk retention](docs/operations/disk-retention.md)).
+
+## GitHub reads share one budget
+
+One account's 5,000 REST calls/hour serve the Mitzo server, Centaur and every
+agent chat. Do not poll PRs or CI. PR Watch is automatic: once a chat pushes a
+branch and a PR exists for it (opened with native `gh pr create`, `git push`,
+TaskExecution or `RequestGithubPublish`), Mitzo registers a read-only Watch in
+that chat and wakes it on CI failure or success for the head, a Centaur verdict
+(`merge`, `fix`, `human_decision`), a new review thread, a merge conflict, and
+merge or close. After pushing or opening a PR, end the turn and rely on those
+wakes. Do not run the Monitor tool, `sleep` loops, `gh run watch`, `gh pr checks
+--watch` or repeated `gh` reads to wait for PR status: they duplicate GitHub
+calls per chat, stop on restart and are invisible to the operator. The Watch
+shows in the chat's Links & access and in All pull requests; the operator can
+Stop it there. Registration needs exactly one read-only GitHub connection for
+the repository, so it can be absent: if no PR Watch wake arrives within about
+30 minutes of pushing, make one bounded read, then schedule a later check-in
+instead of looping. Only a push from the chat's own checkout registers a
+Watch; fetching or checking out another chat's PR does not. `gh pr view --json
+state,headRefOid,statusCheckRollup` and `gh pr checks` are single GraphQL
+queries (a separate budget); avoid the REST combination of `pulls/N`,
+`commits/SHA/check-runs` and `commits/SHA/status`, and avoid `gh run watch` /
+`gh pr checks --watch` loops. In Local Mac chats, `gh api` GET reads of
+`/user` and `/repos/...` go through Mitzo's shared quota owner (shared short
+cache, ETag revalidation that GitHub does not charge). A `mitzo-gh: ... quota
+wait` message names the wait and its expected end; do not retry before then.
+See [the quota evidence](docs/features/github-read-quota-evidence.md).
+
+To learn why a CI job failed, do not request job logs. Read the failed job's
+check run: `gh api repos/dimakis/mitzo/check-runs/ID --jq .output.summary`
+lists each failing test (`file › name`), its source line and first assertion
+lines, real failures first; `/annotations` carries the same. See [reading CI
+failures without logs](docs/operations/ci-delivery.md#reading-ci-failures-without-logs).
 
 ## Required merge gate
 
@@ -129,9 +165,9 @@ Tests that make real model calls must explicitly use a supported Luna model. Sta
 
 ## Reviewed source fingerprints
 
-`server/connections/reviewed-handler-artifacts.ts` pins registered sources by SHA-256. After changing a registered file, review the change and run `npm run fix:reviewed-handler-artifacts`; `npm run check:source-artifacts` verifies the result. The fix only rewrites existing entries, so register a new file by adding its key by hand (any placeholder value) first. Do not bump `reviewedConnectionsRuntimeImplementationRevision` per PR. Its consumers already hash the full fingerprint map, so bump it only to invalidate runtime contracts when no registered source changed.
+`server/connections/reviewed-handler-artifacts.ts` registers the sources whose SHA-256 fingerprints bind runtime contracts. Registration (`reviewedHandlerSourceFiles`) is committed and reviewed; the fingerprints are derived from the actual sources and never committed. Source runs hash the files on first use, `compile:server` writes `dist/connections/reviewed-handler-fingerprints.json` from the sources it compiled, `build:server` re-verifies it, and release tooling hashes the accepted commit's blobs. Changing a registered file needs no manifest edit.
 
-To resolve a conflict in the manifest, take main's side and regenerate: `git checkout origin/main -- server/connections/reviewed-handler-artifacts.ts`, re-apply every other manifest edit your PR made (added keys, removed registrations, comment changes and any deliberate revision bump), run `npm run fix:reviewed-handler-artifacts`, then `npm run check:source-artifacts`. The fix script only refreshes fingerprints and cannot detect a lost edit, so compare `git diff origin/main -- server/connections/reviewed-handler-artifacts.ts` with your PR's original manifest diff before committing.
+To register or unregister a source, edit the list by hand, then run `npm run fix:reviewed-handler-artifacts` (sorts it) and `npm run check:source-artifacts` (sorted, unique, inside the repository, present). Keep the list sorted so concurrent registrations rarely conflict. Do not bump `reviewedConnectionsRuntimeImplementationRevision` per PR. Its consumers already hash the full fingerprint map, so bump it only to invalidate runtime contracts when no registered source changed.
 
 ## Playwright on macOS
 

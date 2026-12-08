@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { messageIdentity } from '../src/message-identity.js';
-import { createMitzoStore } from '../src/store.js';
+import { createMitzoStore, TRANSCRIPT_PAGE_SIZE } from '../src/store.js';
 import type { MitzoStoreOptions, MitzoStoreState } from '../src/store.js';
 import type { TransportAdapter } from '../src/types.js';
 import type { WebSocketLike } from '../src/ws-connection.js';
@@ -690,8 +690,9 @@ describe('switchSession', () => {
     const store = createReadyStore(transport);
     await store.getState().switchSession('session-abc');
 
+    // Opening reads only the newest screenful.
     expect(transport.fetch).toHaveBeenCalledWith(
-      '/api/sessions/session-abc/messages?transcript=1',
+      `/api/sessions/session-abc/messages?transcript=1&limit=${TRANSCRIPT_PAGE_SIZE}`,
       expect.objectContaining({ credentials: 'include' }),
     );
     expect(store.getState().messages.messages).toHaveLength(1);
@@ -1635,8 +1636,9 @@ describe('reconnect recovery', () => {
     // Wait for the async fetch
     await new Promise((r) => setTimeout(r, 50));
 
+    // A recovery read covers at least one screenful of the loaded view.
     expect(transport.fetch).toHaveBeenCalledWith(
-      '/api/sessions/sess-1/messages?throughSeq=42',
+      `/api/sessions/sess-1/messages?throughSeq=42&limit=${TRANSCRIPT_PAGE_SIZE}`,
       expect.objectContaining({ credentials: 'include' }),
     );
   });
@@ -4404,3 +4406,197 @@ it.each(['public', 'protocol'])(
     ).toHaveLength(sent);
   },
 );
+
+describe('history pages', () => {
+  const message = (id: string, startedSeq: number) => ({
+    messageId: id,
+    role: 'assistant' as const,
+    startedSeq,
+    blocks: [{ blockId: `${id}-b`, blockType: 'text' as const, content: id }],
+  });
+  type Body = Record<string, unknown> | ((url: string) => Record<string, unknown> | Error);
+  function serve(routes: Array<[RegExp, Body]>) {
+    const transport = mockTransport();
+    (transport.fetch as ReturnType<typeof vi.fn>).mockImplementation(async (url: string) => {
+      const route = routes.find(([pattern]) => pattern.test(url));
+      const body = typeof route?.[1] === 'function' ? route[1](url) : (route?.[1] ?? []);
+      if (body instanceof Error) throw body;
+      return { ok: true, json: () => Promise.resolve(body), text: () => Promise.resolve('') };
+    });
+    return transport;
+  }
+  // Array order matters: the transcript keeps unsequenced rows at their index.
+  const ids = (store: StoreApi<MitzoStoreState>) =>
+    store.getState().messages.messages.map((m) => m.messageId);
+  const hoisted = {
+    messageId: 'initial',
+    role: 'user' as const,
+    blocks: [{ blockId: 'initial-b', blockType: 'text' as const, content: 'first prompt' }],
+  };
+
+  it('opens with the newest page and prepends older pages until the history is complete', async () => {
+    const transport = serve([
+      [/before=10/, { messages: [message('a', 2), message('b', 6)], current: null, cursor: 30 }],
+      [
+        /transcript=1&limit=40$/,
+        {
+          messages: [message('c', 10), message('d', 20)],
+          current: null,
+          cursor: 30,
+          olderBefore: 10,
+          replySources: [message('origin', 1)],
+        },
+      ],
+    ]);
+    const store = createReadyStore(transport);
+    await store.getState().switchSession('s');
+    expect(ids(store)).toEqual(['c', 'd']);
+    expect(store.getState().historyWindow).toEqual({ sessionId: 's', olderBefore: 10 });
+    expect(store.getState().historyReplyOriginals.map((m) => m.messageId)).toEqual(['origin']);
+
+    await store.getState().loadOlderMessages();
+    expect(transport.fetch).toHaveBeenLastCalledWith(
+      '/api/sessions/s/messages?transcript=1&limit=40&before=10',
+      expect.anything(),
+    );
+    expect(ids(store)).toEqual(['a', 'b', 'c', 'd']);
+    expect(store.getState().historyWindow).toEqual({ sessionId: 's', olderBefore: null });
+
+    const calls = (transport.fetch as ReturnType<typeof vi.fn>).mock.calls.length;
+    await store.getState().loadOlderMessages();
+    expect((transport.fetch as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(calls);
+  });
+
+  it('keeps the loaded range, hoisted prompt first, when a recovery page is newer', async () => {
+    let recovery: Record<string, unknown> = {};
+    const transport = serve([
+      [
+        /before=10/,
+        { messages: [hoisted, message('a', 2), message('b', 6)], current: null, cursor: 30 },
+      ],
+      [/throughSeq=40/, () => recovery],
+      [
+        /transcript=1&limit=40$/,
+        {
+          messages: [message('c', 10), message('d', 20)],
+          current: null,
+          cursor: 30,
+          olderBefore: 10,
+        },
+      ],
+    ]);
+    const store = createReadyStore(transport);
+    await store.getState().switchSession('s');
+    await store.getState().loadOlderMessages();
+    // The recovery page starts inside the range this view already applied (through 30).
+    recovery = {
+      messages: [message('d', 20), message('e', 35)],
+      current: null,
+      cursor: 40,
+      olderBefore: 20,
+    };
+    lastWs.simulateMessage({
+      type: 'session_reconnect_snapshot',
+      sessionId: 's',
+      cursor: 40,
+      cursorValid: true,
+      state: 'idle',
+    });
+    await vi.waitFor(() => expect(ids(store)).toContain('e'));
+    expect(transport.fetch).toHaveBeenCalledWith(
+      '/api/sessions/s/messages?throughSeq=40&limit=40',
+      expect.anything(),
+    );
+    expect(ids(store)).toEqual(['initial', 'a', 'b', 'c', 'd', 'e']);
+    expect(store.getState().historyWindow).toEqual({ sessionId: 's', olderBefore: null });
+  });
+
+  it.each([
+    ['an authoritative replacement', false],
+    ['a page starting after the applied cursor', true],
+  ])('drops older rows before %s and records its boundary', async (_case, cursorValid) => {
+    const transport = serve([
+      [
+        /throughSeq=40/,
+        { messages: [message('e', 35)], current: null, cursor: 40, olderBefore: 35 },
+      ],
+      [/before=10/, { messages: [hoisted, message('a', 2)], current: null, cursor: 30 }],
+      [
+        /transcript=1&limit=40$/,
+        {
+          messages: [message('c', 10), message('d', 20)],
+          current: null,
+          cursor: 30,
+          olderBefore: 10,
+        },
+      ],
+    ]);
+    const store = createReadyStore(transport);
+    await store.getState().switchSession('s');
+    await store.getState().loadOlderMessages();
+    expect(ids(store)).toEqual(['initial', 'a', 'c', 'd']);
+    lastWs.simulateMessage({
+      type: 'session_reconnect_snapshot',
+      sessionId: 's',
+      cursor: 40,
+      cursorValid,
+      state: 'idle',
+    });
+    await vi.waitFor(() => expect(ids(store)).toEqual(['e']));
+    expect(store.getState().historyWindow).toEqual({ sessionId: 's', olderBefore: 35 });
+  });
+
+  it('reports a failed older page, keeps the view and retries', async () => {
+    let fail = true;
+    const transport = serve([
+      [
+        /before=10/,
+        () =>
+          fail ? new Error('offline') : { messages: [message('a', 2)], current: null, cursor: 30 },
+      ],
+      [
+        /transcript=1&limit=40$/,
+        { messages: [message('c', 10)], current: null, cursor: 30, olderBefore: 10 },
+      ],
+    ]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const store = createReadyStore(transport);
+    await store.getState().switchSession('s');
+    await store.getState().loadOlderMessages();
+    expect(store.getState().olderHistoryError).toMatch(/earlier messages/);
+    expect(store.getState().olderHistoryLoading).toBe(false);
+    expect(ids(store)).toEqual(['c']);
+    expect(warn).toHaveBeenCalledWith(
+      '[mitzo] earlier messages failed to load',
+      expect.objectContaining({ code: 'older_history_load_failed' }),
+    );
+    fail = false;
+    await store.getState().loadOlderMessages();
+    expect(store.getState().olderHistoryError).toBeNull();
+    expect(ids(store)).toEqual(['a', 'c']);
+    warn.mockRestore();
+  });
+
+  it('discards an older page that resolves after switching chats', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const transport = mockTransport();
+    (transport.fetch as ReturnType<typeof vi.fn>).mockImplementation(async (url: string) => {
+      if (url.includes('before=10')) await gate;
+      const body = url.includes('/s/')
+        ? url.includes('before=')
+          ? { messages: [message('old', 2)], current: null, cursor: 30 }
+          : { messages: [message('c', 10)], current: null, cursor: 30, olderBefore: 10 }
+        : { messages: [message('other', 5)], current: null, cursor: 5 };
+      return { ok: true, json: () => Promise.resolve(body), text: () => Promise.resolve('') };
+    });
+    const store = createReadyStore(transport);
+    await store.getState().switchSession('s');
+    const older = store.getState().loadOlderMessages();
+    await store.getState().switchSession('t');
+    release();
+    await older;
+    expect(ids(store)).toEqual(['other']);
+    expect(store.getState().historyWindow).toEqual({ sessionId: 't', olderBefore: null });
+  });
+});

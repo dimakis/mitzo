@@ -7,6 +7,17 @@ import {
 import { ExplicitLocalInventorySchema } from '../../../../frontend/src/lib/explicit-local-chat';
 import { expect } from 'vitest';
 
+/** Bound for loading the development app's modules, inside each journey's own
+ * whole-case envelope. Only a stuck module graph should reach it. */
+const APP_MODULES_TIMEOUT_MS = 60_000;
+
+/** Source and dependency modules served on demand by the joined Vite server. */
+function isDevelopmentModule(request: Request) {
+  return /^\/(?:src|@vite|@id|@fs|@react-refresh|node_modules)\//.test(
+    new URL(request.url()).pathname,
+  );
+}
+
 /** Capture requests before the real action without treating a departing
  * document's late response as the new draft's readiness. */
 function observeFreshResponse(
@@ -36,6 +47,13 @@ function observeFreshResponse(
       dropped++;
     }
   };
+  // Same-origin requests issued after arming that have not answered yet,
+  // including on-demand Vite modules behind a lazy route. A missed deadline
+  // names each with its age, so a slow read or module transform is
+  // distinguishable from a request the page never issued.
+  const inFlight = new Map<Request, number>();
+  let lastModuleActivity = Date.now();
+  let settled = false;
   let resolve!: () => void;
   let reject!: (error: unknown) => void;
   const ready = new Promise<void>((yes, no) => {
@@ -47,8 +65,38 @@ function observeFreshResponse(
     const current = new URL(page.url());
     requestPages.set(request, current.pathname + current.search);
     if (acceptsRequest(request)) fresh.add(request);
+    if (new URL(request.url()).origin === current.origin) inFlight.set(request, Date.now());
+    if (isDevelopmentModule(request)) lastModuleActivity = Date.now();
+  };
+  const modulesInFlight = () => [...inFlight.keys()].filter(isDevelopmentModule).length;
+  const finished = (request: Request) => {
+    if (isDevelopmentModule(request)) lastModuleActivity = Date.now();
+  };
+  const describeInFlight = () =>
+    [...inFlight]
+      .slice(-10)
+      .map(([request, started]) => {
+        const page = requestPages.get(request);
+        return (
+          `${request.method()} ${new URL(request.url()).pathname} ${Date.now() - started}ms` +
+          (page === undefined ? '' : ` (page ${page})`)
+        );
+      })
+      .join('; ') || 'none';
+  const onRequestFailed = (request: Request) => {
+    if (!inFlight.delete(request)) return;
+    finished(request);
+    const url = new URL(request.url());
+    ignored.push(
+      `${request.method()} ${url.pathname} failed ${request.failure()?.errorText ?? 'unknown'}`,
+    );
+    if (ignored.length > 20) {
+      ignored.shift();
+      dropped++;
+    }
   };
   const onResponse = (response: Response) => {
+    if (inFlight.delete(response.request())) finished(response.request());
     if (!fresh.has(response.request())) {
       note(response, requestPages.has(response.request()) ? 'not-destination' : 'before-arming');
       return;
@@ -59,8 +107,41 @@ function observeFreshResponse(
     }, reject);
   };
   page.on('request', onRequest);
+  page.on('requestfailed', onRequestFailed);
   page.on('response', onResponse);
   return {
+    /** Development module loading is not the readiness under test. On hosted
+     * macOS the dev app's module waterfall alone took more than ten seconds
+     * (#1495 job 143073996822: at the deadline only /src modules were in
+     * flight). Wait, under its own bound, until no module request has been in
+     * flight for a quiet period, or readiness was already proven. */
+    async modulesSettled({ quietMs = 1000, timeoutMs = APP_MODULES_TIMEOUT_MS } = {}) {
+      const started = Date.now();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          ready,
+          new Promise<void>((yes, no) => {
+            const check = () => {
+              if (settled) return yes();
+              if (modulesInFlight() === 0 && Date.now() - lastModuleActivity >= quietMs)
+                return yes();
+              if (Date.now() - started >= timeoutMs)
+                return no(
+                  Error(
+                    `Development app modules did not settle within ${timeoutMs} ms; in-flight requests: ` +
+                      describeInFlight(),
+                  ),
+                );
+              timer = setTimeout(check, 100);
+            };
+            check();
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    },
     async wait() {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -73,7 +154,9 @@ function observeFreshResponse(
                   Error(
                     'Browser readiness response deadline; observed API responses: ' +
                       (dropped ? `(${dropped} earlier omitted) ` : '') +
-                      (ignored.length ? ignored.join('; ') : 'none'),
+                      (ignored.length ? ignored.join('; ') : 'none') +
+                      '; in-flight requests: ' +
+                      describeInFlight(),
                   ),
                 ),
               10_000,
@@ -85,7 +168,9 @@ function observeFreshResponse(
       }
     },
     close() {
+      settled = true;
       page.off('request', onRequest);
+      page.off('requestfailed', onRequestFailed);
       page.off('response', onResponse);
     },
   };
@@ -228,8 +313,16 @@ export async function actToReviewedRoleSetup(
   action: () => Promise<unknown>,
   includeActionInDeadline = false,
 ) {
+  const observer = reviewedRoleSetupObserver(page, target);
+  await performObservedAction(observer, action, includeActionInDeadline);
+}
+
+function reviewedRoleSetupObserver(
+  page: Page,
+  target: { origin: string; itemId: string; role: string },
+) {
   const origin = new URL(target.origin).origin;
-  const observer = observeFreshResponse(page, async (response) => {
+  return observeFreshResponse(page, async (response) => {
     const url = new URL(response.url());
     const request = response.request();
     if (
@@ -247,21 +340,28 @@ export async function actToReviewedRoleSetup(
     expect(review.selection.role).toBe(target.role);
     return true;
   });
-  await performObservedAction(observer, action, includeActionInDeadline);
 }
 
-export async function navigateToReviewedRoleSetup(page: Page, destination: string) {
+/** Navigate to a seeded role-setup draft and await its fresh exact review.
+ * Armed before goto, so an early review is still captured. Loading the dev
+ * app's modules gets its own bound; the review keeps its ten seconds after. */
+export async function awaitReviewedRoleSetupNavigation(page: Page, destination: string) {
   const url = new URL(destination);
   const itemId = url.searchParams.get('telosRoleItem');
   const role = url.searchParams.get('telosRole');
   if (!itemId || !role) throw Error('Role setup navigation requires an exact item and role');
-  // Existing seeded-settings navigation retains its original deadline including goto.
-  await actToReviewedRoleSetup(
-    page,
-    { origin: url.origin, itemId, role },
-    () => page.goto(destination),
-    true,
-  );
+  const observer = reviewedRoleSetupObserver(page, { origin: url.origin, itemId, role });
+  try {
+    await page.goto(destination);
+    await observer.modulesSettled();
+    await observer.wait();
+  } finally {
+    observer.close();
+  }
+}
+
+export async function navigateToReviewedRoleSetup(page: Page, destination: string) {
+  await awaitReviewedRoleSetupNavigation(page, destination);
   await browserExpect(
     page.getByRole('region', { name: 'Work conversation setup', exact: true }),
   ).toBeVisible();

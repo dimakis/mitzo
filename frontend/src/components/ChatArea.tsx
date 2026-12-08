@@ -40,6 +40,7 @@ import type { ProgressBlock } from '@mitzo/protocol';
 import type { SymposiumProvenance } from '@mitzo/protocol';
 import { progressToolLookupKey } from '@mitzo/client';
 import type { UseVoiceReturn } from '../hooks/useVoice';
+import { EarlierMessages, type EarlierMessagesState } from './EarlierMessages';
 
 export type ChatAreaVoice = Pick<
   UseVoiceReturn,
@@ -81,6 +82,10 @@ export interface ChatAreaProps {
   /** Source-bound previews for shared messages; ordinary callers use sessionId. */
   messageSessionId?(messageId: string): string | undefined;
   messageAliases?: Readonly<Record<string, string>>;
+  /** Present while older history exists on the server only. */
+  earlierMessages?: EarlierMessagesState;
+  /** Reply originals outside the loaded range, used only to resolve quotes. */
+  replyOriginals?: readonly FinishedMessage[];
   /** Additional transcript cards inside the same scroll area. */
   beforeMessages?: ReactNode;
   /** Suppress the empty prompt while history is loading or has failed. */
@@ -220,6 +225,8 @@ export function ChatArea({
   preserveMessageOrder = false,
   messageOrder,
   contextItems = [],
+  earlierMessages,
+  replyOriginals,
   beforeMessages,
   hideEmptyState = false,
   afterMessages,
@@ -288,7 +295,8 @@ export function ChatArea({
   const replySources = useMemo(
     () =>
       new Map(
-        messages
+        // Loaded rows come last so they supersede an out-of-range original.
+        [...(replyOriginals ?? []), ...messages]
           .filter((message) => !message.symposiumProvenance)
           .flatMap((message) => [
             [message.messageId, message] as const,
@@ -300,7 +308,7 @@ export function ChatArea({
               : []),
           ]),
       ),
-    [messages, messageAliases],
+    [messages, messageAliases, replyOriginals],
   );
   const requests = useMemo(
     () =>
@@ -613,6 +621,38 @@ export function ChatArea({
     let nextSequenced = 0;
     return turns.map((turn) => (turn.startedSeq === undefined ? turn : sequenced[nextSequenced++]));
   }, [messages, current, currentByMessage, contextItems, preserveMessageOrder, messageOrder]);
+
+  // An older page is inserted above the reader. WebKit has no scroll
+  // anchoring, so keep the same content in view by restoring the reader's
+  // distance from the bottom whenever rows appear before the previous first row.
+  const prependAnchor = useRef<{ first?: string; fromBottom: number }>({ fromBottom: 0 });
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const record = () => {
+      prependAnchor.current.fromBottom = el.scrollHeight - el.scrollTop;
+    };
+    el.addEventListener('scroll', record, { passive: true });
+    return () => el.removeEventListener('scroll', record);
+  }, [scrollRef]);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const keys = orderedTurns.map((turn) =>
+      turn.kind === 'context'
+        ? `context:${turn.value.deliveryId}:${turn.value.attemptId}`
+        : turnKey(turn.value.messageId, turn.value.symposiumProvenance),
+    );
+    const previous = prependAnchor.current;
+    if (
+      previous.first !== undefined &&
+      keys[0] !== previous.first &&
+      keys.indexOf(previous.first) > 0 &&
+      !shouldFollowStreamRef.current
+    )
+      el.scrollTop = el.scrollHeight - previous.fromBottom;
+    prependAnchor.current = { first: keys[0], fromBottom: el.scrollHeight - el.scrollTop };
+  }, [orderedTurns, scrollRef]);
 
   const touchStart = useRef<{ x: number; y: number } | null>(null);
 
@@ -932,6 +972,9 @@ export function ChatArea({
         if (key === record.afterMessageId || key.includes(`:${record.afterMessageId}:`))
           position = index;
       }
+    // Its message is probably in a page not loaded yet: show it with that page
+    // rather than misplacing it at the end as position-unknown.
+    if (record.afterMessageId && position < 0 && earlierMessages) continue;
     const marker = {
       key: `compaction:${record.id}`,
       scope: 'compaction',
@@ -948,6 +991,7 @@ export function ChatArea({
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
       >
+        {earlierMessages && <EarlierMessages {...earlierMessages} scrollRoot={scrollRef} />}
         {beforeMessages}
         {!hideEmptyState &&
           messages.length === 0 &&

@@ -44,10 +44,13 @@ export function observeTranscriptSync<T>(
     }
   });
 }
-export function observeTranscriptAsync<T>(phase: Phase, work: () => Promise<T>): Promise<T> {
-  return observeOperationAsync(`transcript.${phase}`, async () => {
+export function observeTranscriptAsync<T>(
+  phase: Phase,
+  work: (observation: ReturnType<typeof beginTranscriptObservation>) => Promise<T>,
+): Promise<T> {
+  return observeOperationAsync(`transcript.${phase}`, async (observation) => {
     try {
-      return await work();
+      return await work(observation);
     } catch (cause) {
       throw annotateAuthorityFailure(cause, `transcript.${phase}`);
     }

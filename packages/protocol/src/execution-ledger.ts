@@ -622,16 +622,33 @@ export class ExecutionLedger<Row extends ExecutionSessionRow> {
         executionId: row.execution_id,
         generation: row.execution_generation,
       };
-      const activeProviderAttempts = this.owner
-        .getProviderAttempts(token)
-        .filter((attempt) => attempt.phase === 'RUNNING');
-      for (const attempt of activeProviderAttempts) {
-        this.owner.transitionProviderAttempt(attempt.token, 'TERMINAL', 'ambiguous');
-      }
-      const result = this.owner.transitionExecution(token, 'TERMINAL', 'server_restart');
-      if (result.applied) recovered.push(token);
+      if (this.interruptExecution(token, 'server_restart')) recovered.push(token);
     }
     return recovered;
+  }
+
+  /** End one execution whose owner stopped without its terminal outcome. Any
+   * provider attempt still running becomes ambiguous; the execution becomes
+   * TERMINAL with the interruption reason. Returns false when this exact
+   * execution generation was already terminal or is no longer current. */
+  interruptExecution(
+    token: ExecutionToken,
+    reason: Extract<ExecutionTerminalReason, 'server_restart' | 'interrupted' | 'abandoned'>,
+  ): boolean {
+    const current = this.stmts.getSession.get(token.sessionId) as Row | undefined;
+    if (
+      current?.execution_id !== token.executionId ||
+      current.execution_generation !== token.generation ||
+      !current.execution_phase ||
+      current.execution_phase === 'TERMINAL'
+    )
+      return false;
+    // Each settled attempt is durable on its own: a later write failure keeps
+    // that progress and a retry settles only what remains.
+    for (const attempt of this.owner.getProviderAttempts(token))
+      if (attempt.phase === 'RUNNING')
+        this.owner.transitionProviderAttempt(attempt.token, 'TERMINAL', 'ambiguous');
+    return this.owner.transitionExecution(token, 'TERMINAL', reason).applied;
   }
 
   private validateExecutionTransition(

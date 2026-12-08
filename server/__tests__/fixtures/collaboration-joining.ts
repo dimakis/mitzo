@@ -2,6 +2,7 @@ import { vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CollaborationSettings } from '@mitzo/protocol';
@@ -14,6 +15,32 @@ const cleanups: (() => Promise<void>)[] = [];
 export async function cleanupJoiningFixtures() {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 }
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync(
+    'git',
+    ['-C', cwd, '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args],
+    { encoding: 'utf8' },
+  ).trim();
+// Building the identical one-commit source repository took seven git
+// processes per fixture: 130-200 ms of a ~220 ms fixture locally and most of
+// each test's 1-2 s on loaded CI runners, where its 5 s default timeout was
+// exceeded. Build it once per worker; every fixture still receives its own
+// filesystem copy, so tests never share a repository.
+let sourceTemplate: Promise<{ directory: string; oid: string }> | undefined;
+function joiningSourceTemplate() {
+  sourceTemplate ??= (async () => {
+    const template = await realpath(await mkdtemp(join(tmpdir(), 'joining-source-')));
+    process.once('exit', () => rmSync(template, { recursive: true, force: true }));
+    execFileSync('git', ['init', '-q', '-b', 'main', template]);
+    git(template, 'config', 'user.name', 'Offline');
+    git(template, 'config', 'user.email', 'offline@example.invalid');
+    await writeFile(join(template, 'task.txt'), 'source');
+    git(template, 'add', '.');
+    git(template, 'commit', '-qm', 'fixture');
+    return { directory: template, oid: git(template, 'rev-parse', 'HEAD') };
+  })();
+  return sourceTemplate;
+}
 // Real Git/SQLite/workspace owners; external account/source authority is offline.
 // Synthetic retained capacity is fixture evidence, never a runtime qualification.
 export async function createJoiningFixture(ready = true) {
@@ -21,18 +48,8 @@ export async function createJoiningFixture(ready = true) {
   const source = join(root, 'source');
   const tasks = join(root, 'tasks');
   await mkdir(tasks);
-  const git = (cwd: string, ...args: string[]) =>
-    execFileSync(
-      'git',
-      ['-C', cwd, '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args],
-      { encoding: 'utf8' },
-    ).trim();
-  execFileSync('git', ['init', '-q', '-b', 'main', source]);
-  git(source, 'config', 'user.name', 'Offline');
-  git(source, 'config', 'user.email', 'offline@example.invalid');
-  await writeFile(join(source, 'task.txt'), 'source');
-  git(source, 'add', '.');
-  git(source, 'commit', '-qm', 'fixture');
+  const template = await joiningSourceTemplate();
+  await cp(template.directory, source, { recursive: true });
   const binding = {
     accountId: 'offline',
     accountLabel: 'Offline',
@@ -49,7 +66,7 @@ export async function createJoiningFixture(ready = true) {
   const sourceInfo = {
     repository: 'example/repo',
     baseBranch: 'main',
-    baseOid: git(source, 'rev-parse', 'HEAD'),
+    baseOid: template.oid,
   };
   const openWorkspaces = () =>
     new RepositoryWorkspaces(join(root, 'private'), {

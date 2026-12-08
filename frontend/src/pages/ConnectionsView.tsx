@@ -855,12 +855,19 @@ export function ConnectionsView({ mode = 'add', connectionId }: ConnectionsViewP
           {data && mode === 'legacy' && (
             <section className="access-section">
               <h2>Managed by your operator</h2>
-              <p>
-                {data.legacy
-                  .filter((item) => !connectionId || item.id === connectionId)
-                  .map((item) => item.label)
-                  .join(', ') || 'No provider reported.'}
-              </p>
+              {data.legacyUnavailable ? (
+                <p className="connections-notice" role="alert">
+                  Operator-managed services are unavailable right now.{' '}
+                  <button onClick={() => void refresh()}>Retry</button>
+                </p>
+              ) : (
+                <p>
+                  {data.legacy
+                    .filter((item) => !connectionId || item.id === connectionId)
+                    .map((item) => item.label)
+                    .join(', ') || 'No provider reported.'}
+                </p>
+              )}
               <p className="workspace-muted">
                 Ask your Mitzo operator to change this service’s configuration.
               </p>

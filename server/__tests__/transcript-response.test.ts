@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
-import { afterAll, beforeEach, expect, it, vi } from 'vitest';
-import type { Request, Response } from 'express';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import express, { type Request, type Response } from 'express';
+import request from 'supertest';
 import {
   InMemorySpanExporter,
   NodeTracerProvider,
@@ -112,4 +113,47 @@ it('observes independent writes for coalesced reads and records an aborted respo
     .filter((span) => span.name === 'transcript.response_write');
   expect(writes).toHaveLength(2);
   expect(writes.filter((span) => span.status.code === 2)).toHaveLength(1);
+});
+
+describe('over HTTP', () => {
+  const large = { messages: [{ messageId: 'm', blocks: [{ content: 'x'.repeat(64 * 1024) }] }] };
+  function app(read: Partial<Parameters<typeof createSessionMessagesHandler>[0]> = {}) {
+    const getSessionTranscript = vi.fn(async () => large);
+    const server = express();
+    server.get(
+      '/api/sessions/:id/messages',
+      createSessionMessagesHandler({
+        getMessages: async () => [],
+        getSessionTranscript,
+        getReconnectTranscript: () => large,
+        ...read,
+      }),
+    );
+    return { server, getSessionTranscript };
+  }
+
+  it('gzips a large transcript asynchronously for clients that accept it', async () => {
+    const { server } = app();
+    const zipped = await request(server)
+      .get('/api/sessions/s/messages?transcript=1')
+      .set('Accept-Encoding', 'gzip');
+    expect(zipped.headers['content-encoding']).toBe('gzip');
+    expect(zipped.headers.vary).toMatch(/Accept-Encoding/);
+    expect(Number(zipped.headers['content-length'])).toBeLessThan(4096);
+    expect(zipped.body).toEqual(large);
+    const plain = await request(server)
+      .get('/api/sessions/s/messages?transcript=1')
+      .set('Accept-Encoding', 'gzip;q=0, identity');
+    expect(plain.headers['content-encoding']).toBeUndefined();
+    expect(plain.body).toEqual(large);
+  });
+
+  it('passes a validated page to the transcript reader and rejects invalid pages', async () => {
+    const { server, getSessionTranscript } = app();
+    await request(server).get('/api/sessions/s/messages?transcript=1&limit=40&before=9');
+    expect(getSessionTranscript).toHaveBeenCalledWith('s', { limit: 40, before: 9 });
+    for (const query of ['transcript=1&limit=0', 'transcript=1&before=4', 'limit=5'])
+      expect((await request(server).get(`/api/sessions/s/messages?${query}`)).status).toBe(400);
+    expect(getSessionTranscript).toHaveBeenCalledTimes(1);
+  });
 });

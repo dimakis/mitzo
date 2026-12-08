@@ -93,8 +93,21 @@ export function createTelosSourceApprovalData() {
       },
     };
   };
-  const createOutcome = async (body: TelosOutcomeCreation) => {
+  let failCanonicalBeforeWrite = false;
+  let beforeCanonicalWrite: (() => void) | null = null;
+  const createOutcome = async (body: TelosOutcomeCreation, assertCurrentSync?: () => void) => {
     canonicalCalls++;
+    const interleaved = beforeCanonicalWrite;
+    beforeCanonicalWrite = null;
+    if (interleaved) {
+      // Mirrors the real creator: authority is re-checked inside its write.
+      interleaved();
+      assertCurrentSync?.();
+    }
+    if (failCanonicalBeforeWrite) {
+      failCanonicalBeforeWrite = false;
+      throw Error('Offline fixture canonical creation failed before writing');
+    }
     const prior = db
       .prepare('SELECT id,summary FROM items WHERE idempotency_key=?')
       .get(body.idempotencyKey) as { id: string; summary: string } | undefined;
@@ -234,6 +247,12 @@ export function createTelosSourceApprovalData() {
     },
     loseNextCanonicalResponse() {
       loseCanonicalResponse = true;
+    },
+    failNextCanonicalBeforeWrite() {
+      failCanonicalBeforeWrite = true;
+    },
+    beforeNextCanonicalWrite(interleave: () => void) {
+      beforeCanonicalWrite = interleave;
     },
     retainMaterialHistory(count = 205) {
       const rows = Array.from({ length: count }, (_, i) =>

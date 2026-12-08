@@ -42,7 +42,11 @@ const command = (id: string, model = 'first') => ({
     thinking: model === 'first' ? null : 'enabled',
   },
 });
-function setup(turnLifecycle?: OrdinaryTurnLifecycle, recordEvidence = false) {
+function setup(
+  turnLifecycle?: OrdinaryTurnLifecycle,
+  recordEvidence = false,
+  publish?: (event: Record<string, unknown>) => void,
+) {
   const store = new EventStore(':memory:');
   stores.push(store);
   store.admitOrdinaryLocalVertexCommand(meta, binding, command('first'));
@@ -80,6 +84,7 @@ function setup(turnLifecycle?: OrdinaryTurnLifecycle, recordEvidence = false) {
     turnEvidence: recordEvidence
       ? new OrdinarySdkTurnEvidence(store, 'session', 'sdk-thread')
       : undefined,
+    publish,
     ownsClaim: (id: string) =>
       store.getOrdinaryLocalVertexCommandAdmission(id)?.state === 'consumed',
     query,
@@ -827,4 +832,176 @@ it('escalates a turn still STOPPING by closing its query and settling it stopped
   // The closed owner refuses late native results and further escalation.
   expect(f.owner.escalateStop()).toBeUndefined();
   await expect(f.owner.resultObserved('input')).rejects.toThrow();
+});
+
+it('reports a running turn only once its execution began, never during dispatch preparation', async () => {
+  const f = setup();
+  // A preparing command has no execution: a runtime failure now keeps the
+  // visible startup failure path instead of waiting for a turn settlement.
+  let proceed!: () => void;
+  f.assertCurrent
+    .mockImplementationOnce(() => {}) // admission fence
+    .mockImplementationOnce(() => new Promise<void>((resolve) => (proceed = resolve)));
+  const dispatching = f.owner.enqueue('first');
+  await vi.waitFor(() => expect(proceed).toBeTypeOf('function'));
+  expect(f.owner.turnRunning()).toBe(false);
+  proceed();
+  await dispatching;
+  expect(f.owner.turnRunning()).toBe(true);
+});
+it('never claims or begins a dispatch that resumes after its runtime ended', async () => {
+  const f = setup();
+  // Dispatch is suspended in its authority fence when the runtime ends.
+  let proceed!: () => void;
+  f.assertCurrent
+    .mockImplementationOnce(() => {}) // admission fence
+    .mockImplementationOnce(() => new Promise<void>((resolve) => (proceed = resolve)));
+  const dispatching = f.owner.enqueue('first');
+  await vi.waitFor(() => expect(proceed).toBeTypeOf('function'));
+  expect(f.owner.runtimeEnded()).toEqual({
+    sessionId: 'session',
+    commandId: 'first',
+    inputYielded: false,
+  });
+  proceed();
+  await expect(dispatching).rejects.toThrow('Original SDK owner unavailable');
+  // Nothing that cleanup settlement already ran past was created.
+  expect(f.store.getOrdinaryLocalVertexCommandAdmission('first')?.state).toBe('reserved');
+  expect(f.store.getExecutionAdmission('session', 'first')).toBeUndefined();
+  expect(f.query.push).not.toHaveBeenCalled();
+});
+const commandStates = (store: EventStore) =>
+  store
+    .getSessionEvents('session')
+    .filter((event) => event.type === 'ordinary_command_state')
+    .map((event) => {
+      const payload = event.payload as { messageId: string; commandState: string };
+      return `${payload.messageId}:${payload.commandState}`;
+    });
+it('shows a prompt sent mid-turn as queued, then running when the turn ends and it starts', async () => {
+  const f = setup(undefined, true);
+  await f.owner.enqueue('first');
+  // Started at once on an idle query: never shown as waiting.
+  expect(commandStates(f.store)).toEqual([]);
+  f.owner.inputObserved('first-input');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  await f.owner.enqueue('second');
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first']);
+  expect(commandStates(f.store)).toEqual(['second:queued']);
+  // A repeated enqueue of the same durable command is not shown twice.
+  await f.owner.enqueue('second');
+  expect(commandStates(f.store)).toEqual(['second:queued']);
+  await f.owner.resultObserved('first-input');
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running']);
+  const replayed = () =>
+    replayEventsToMessages([
+      {
+        seq: 0,
+        type: 'user_message',
+        payload: { v: 2, type: 'user_message', messageId: 'second', text: 'second', ts: 0 },
+      } as never,
+      ...f.store.getSessionEvents('session'),
+    ]).find((row) => row.messageId === 'second')?.commandState;
+  // A reload rebuilds the same state: the started prompt no longer reads "queued".
+  expect(replayed()).toBe('running');
+  // Its turn ends with a durable final state, so no view keeps it "answering".
+  f.owner.inputObserved('second-input');
+  await f.owner.resultObserved('second-input');
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running', 'second:completed']);
+  expect(replayed()).toBe('completed');
+});
+it('shows a waiting command restored by a new owner after a restart as running, then final', async () => {
+  const f = setup();
+  await f.owner.enqueue('first');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  await f.owner.enqueue('second');
+  expect(commandStates(f.store)).toEqual(['second:queued']);
+  // The first turn ends, then the server restarts before the second starts.
+  await f.owner.complete('first', false, undefined, { dispatchSuccessor: false });
+  const recovered = f.restart();
+  await recovered.enqueue('second');
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
+  // The new owner continues the durable "queued" state rather than leaving it.
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running']);
+  await recovered.complete('second', true);
+  expect(commandStates(f.store)).toEqual(['second:queued', 'second:running', 'second:failed']);
+});
+it('delivers each display state live, in sequence, as it is stored; a turn that never waited adds none', async () => {
+  // Stored-only events reached watchers only on the 5 s re-delivery, after later
+  // events (parity reconnect scenario saw seq 127 before 126).
+  const published: Record<string, unknown>[] = [];
+  const f = setup(undefined, true, (event) => published.push(event));
+  await f.owner.enqueue('first');
+  f.owner.inputObserved('first-input');
+  await f.owner.resultObserved('first-input');
+  expect(commandStates(f.store)).toEqual([]);
+  expect(published).toEqual([]);
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  await f.owner.enqueue('second');
+  expect(commandStates(f.store)).toEqual([]);
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('third'));
+  await f.owner.enqueue('third');
+  expect(published).toHaveLength(1);
+  f.owner.inputObserved('second-input');
+  await f.owner.resultObserved('second-input');
+  f.owner.inputObserved('third-input');
+  await f.owner.resultObserved('third-input');
+  const stored = f.store
+    .getSessionEvents('session')
+    .filter((event) => event.type === 'ordinary_command_state');
+  expect(published.map((event) => `${event.messageId}:${event.commandState}`)).toEqual([
+    'third:queued',
+    'third:running',
+    'third:completed',
+  ]);
+  expect(published.map((event) => event.seq)).toEqual(stored.map((event) => event.seq));
+  for (const event of published)
+    expect(event).toMatchObject({
+      v: 2,
+      type: 'ordinary_command_state',
+      sessionId: 'session',
+      prevSessionSeq: expect.any(Number),
+    });
+});
+it('reads a command display state through an index on every dispatch, never a history scan', () => {
+  // #dispatch consults this for each command, so it must not walk the chat's events.
+  const f = setup();
+  const db = (f.store as unknown as { db: import('better-sqlite3').Database }).db;
+  const prepare = vi.spyOn(db, 'prepare');
+  expect(f.store.getLatestCommandDisplayState('session', 'first')).toBeUndefined();
+  const [sql] = prepare.mock.calls.at(-1)!;
+  prepare.mockRestore();
+  const plan = (
+    db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('session', 'first') as {
+      detail: string;
+    }[]
+  ).map((row) => row.detail);
+  expect(plan.join('; ')).toMatch(/SEARCH events USING INDEX idx_events_user_msg_dedup/);
+  expect(plan.join('; ')).not.toMatch(/SCAN events/);
+  f.store.append('session', 'ordinary_command_state', {
+    messageId: 'first',
+    commandState: 'queued',
+  });
+  f.store.append('session', 'ordinary_command_state', {
+    messageId: 'first',
+    commandState: 'running',
+  });
+  expect(f.store.getLatestCommandDisplayState('session', 'first')).toBe('running');
+});
+it('keeps admission and dispatch when the queued display state cannot be saved', async () => {
+  const f = setup(undefined, true);
+  await f.owner.enqueue('first');
+  f.owner.inputObserved('first-input');
+  f.store.admitOrdinaryLocalVertexContinuation(meta, binding, command('second'));
+  const original = f.store.append.bind(f.store);
+  const append = vi.spyOn(f.store, 'append').mockImplementation((id, type, payload) => {
+    if (type === 'ordinary_command_state') throw Error('disk full');
+    return original(id, type, payload);
+  });
+  await f.owner.enqueue('second');
+  await f.owner.resultObserved('first-input');
+  append.mockRestore();
+  expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
+  expect(commandStates(f.store)).toEqual([]);
 });

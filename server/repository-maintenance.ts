@@ -114,7 +114,7 @@ export async function reportWorkspaceLifecycleInventory(input: {
   });
   if (input.sessionsTruncated) result.truncated = true;
   input.log('workspace lifecycle inventory', {
-    ...summarizeWorkspaceLifecycleInventory(result, { roots: input.roots }),
+    ...summarizeWorkspaceLifecycleInventory(result),
     claims: input.claims.length,
     durationMs: Math.round(performance.now() - started),
     ...(input.correlationMs !== undefined

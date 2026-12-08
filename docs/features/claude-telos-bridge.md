@@ -29,6 +29,33 @@ checks remain in force.
 | Reviewed session creation                                                          | Existing `mitzo-connections` SDK registration and `sessionLaunchTools` / session launch host                             |
 | Slice start and work control                                                       | Existing shared transports, mounted work routes, role/delegation and command-admission owners                            |
 
+## Approval by session mode
+
+The ordinary Claude SDK route takes the same mode policy as every Codex route
+(5 December 2026). Each Telos call passes through `decideTelosApproval`, which
+classifies it with `server/telos-operation-policy.ts`:
+
+| Operation                                                                                                                                          | Ask       | Agent   | Auto    |
+| -------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ------- | ------- |
+| Reads (item, list/search, artifacts, team, control inbox)                                                                                          | proceed\* | proceed | proceed |
+| Progress note (`TelosUpdateItem`, `TelosManageItem update`)                                                                                        | deny      | proceed | proceed |
+| Progress status (`active`/`acknowledged`/`completed`)                                                                                              | deny      | card    | proceed |
+| `TelosSaveArtifact`                                                                                                                                | deny      | card    | proceed |
+| `TelosCreateChild` under a linked parent                                                                                                           | deny      | card    | proceed |
+| `TelosCreateChild` elsewhere, `TelosCreateFeature`                                                                                                 | deny      | card    | card    |
+| Edit, archive/unarchive/restore, team mutations, session creation/`replaceOwner`, slice start, control requests, outcome creation, source adoption | deny      | card    | card    |
+
+\* Since 7 December 2026 Ask reads Telos without a card (Ask permits read-only
+work); see `approval-modes-reusable-access.md`.
+
+"Proceed" still runs the shared handler's Ask, skill, workspace and authority
+checks, and records a `policy` audit event (`telos-mode:<mode>:<class>`) in the
+session's history. Canonical revision, descendant, role and mutation guards are
+unchanged. Full rules and rationale: [approval modes](approval-modes-reusable-access.md#telos-operations-by-session-mode).
+The stdio Telos MCP server used by task-board sessions receives the same policy
+in `chat.ts`; without a canonical linked-parent fact there, child creation keeps
+its card.
+
 Saving work, preserving sources, creating a conversation, assigning a role,
 admitting a command, provider acknowledgement and completion remain distinct.
 Backlog maintenance needs no lead assignment. `TelosGetItem`/`TelosUpdateItem`

@@ -46,13 +46,20 @@ import {
   ConversationPromptContextButton,
 } from './ConversationPromptContext';
 import { ConversationAgents } from './ConversationAgents';
-import type { SharedConversationIdentity } from '../lib/shared-conversation-identity';
+import {
+  SLOW_REFRESH_MS,
+  sharedIdentityState,
+  type SharedConversationIdentity,
+} from '../lib/shared-conversation-identity';
+import { useSlowFlag } from '../hooks/useSlowFlag';
 import { CollaborationTranscript } from './CollaborationTranscript';
 import { SeatColorProvider } from './SeatColorProvider';
 import { ChatInput } from './ChatInput';
 import { ChatStatusMessage } from './ChatStatusMessage';
 import { ChatArea, type ChatAreaProps } from './ChatArea';
 import { useConversationAgentRoster } from '../hooks/useConversationAgentRoster';
+import { useSeatApprovals, type ApprovalFetch } from '../hooks/useSeatApprovals';
+import { SeatApprovals } from './SeatApprovals';
 import { ConversationAgentsPanelContext } from '../lib/conversation-agents-panel';
 import {
   SharedConversationComposerContext,
@@ -61,7 +68,7 @@ import {
 
 const applicationApi = new MitzoApiClient(apiFetch);
 const EMPTY_CONTEXT: string[] = [];
-type Host = ReturnType<typeof useSharedConversation>;
+type Host = ReturnType<typeof useSharedConversation> & { approvalFetch?: ApprovalFetch };
 const Context = createContext<Host | null>(null);
 /**
  * A new chat is selected before its durable session row exists, so source setup
@@ -122,9 +129,14 @@ export function OrdinarySharedConversationHost({
 }
 export function SharedConversationHost({
   children,
+  approvalFetch,
   ...options
-}: Parameters<typeof useSharedConversation>[0] & { children: ReactNode }) {
-  const value = useSharedConversation(options);
+}: Parameters<typeof useSharedConversation>[0] & {
+  children: ReactNode;
+  /** Inbox reads/responses for seat approvals; defaults to the authenticated API. */
+  approvalFetch?: ApprovalFetch;
+}) {
+  const value: Host = { ...useSharedConversation(options), approvalFetch };
   const owner = useMemo(
     () => ({ source: options.sourceConversationId, auth: options.authScope, api: options.api }),
     [options.sourceConversationId, options.authScope, options.api],
@@ -353,6 +365,10 @@ function useSharedConversation({
   });
   const view = presentation.projection?.view;
   const refresh = presentation.refresh;
+  // Header status: routine refreshes stay invisible; only user-initiated or
+  // slow ones (>SLOW_REFRESH_MS) report that membership is refreshing.
+  const [userRefreshing, setUserRefreshing] = useState(false);
+  const slowRefresh = useSlowFlag(presentation.loading, SLOW_REFRESH_MS);
   const joiningOwner = useMemo(() => {
     if (
       association.historySource ||
@@ -459,6 +475,7 @@ function useSharedConversation({
     authScope,
     getVerifiedAuthScope,
     refresh: presentation.refresh,
+    observe: presentation.observeTranscript,
     snapshot: promptContext.snapshot,
     contextDisabledReason: promptContext.disabledReason,
     onAccepted: promptContext.consume,
@@ -526,12 +543,17 @@ function useSharedConversation({
         ? ({
             collaborationId: association.group,
             agentCount: view?.participantSessionIds.length ?? association.agentCount ?? 1,
-            state:
-              association.error || presentation.error || presentation.projection?.needsRefresh
-                ? 'stale'
-                : !view || presentation.loading
-                  ? 'loading'
-                  : 'current',
+            state: sharedIdentityState({
+              stale: !!(
+                association.error ||
+                presentation.error ||
+                presentation.projection?.needsRefresh
+              ),
+              hasView: !!view,
+              refreshing: presentation.loading,
+              slow: slowRefresh,
+              userInitiated: userRefreshing,
+            }),
           } satisfies SharedConversationIdentity)
         : undefined,
     historySource: association.historySource,
@@ -555,7 +577,10 @@ function useSharedConversation({
       if (association.error) {
         startupRetries.current = { owner, count: 0 };
         setAttempt((n) => n + 1);
-      } else void refresh();
+      } else {
+        setUserRefreshing(true);
+        void refresh().finally(() => setUserRefreshing(false));
+      }
     },
   };
 }
@@ -718,6 +743,17 @@ function SharedConversationBodyContent({
     memberIds: view?.participantSessionIds ?? [],
     targets: selectedIds.flatMap((id) => (stopTargets.get(id) ? [stopTargets.get(id)!] : [])),
   });
+  // Seats are separate sessions this device is not watching, so their live
+  // approval events never reach this view. Their Inbox records do.
+  const ownsDiscussion =
+    !!host?.active && !host.historySource && host.sourceConversationId === sourceConversationId;
+  const seatApprovals = useSeatApprovals({
+    seatIds: ownsDiscussion
+      ? (view?.participantSessionIds ?? []).filter((id) => id !== sourceConversationId)
+      : [],
+    names: host?.names ?? {},
+    fetcher: host?.approvalFetch,
+  });
   if (!host || host.sourceConversationId !== sourceConversationId) return children;
   const { presentation, sending, progress, promptContext, forwarding, names } = host;
   const { draft, projection, composerResponders } = presentation;
@@ -846,11 +882,10 @@ function SharedConversationBodyContent({
     sendDisabledAction: {
       label: sending.pending ? 'Check original request' : 'Refresh conversation',
       onClick: () => {
-        if (sending.pending) void sending.check();
-        else {
-          void presentation.refresh();
-          void sending.check();
-        }
+        // Always a visible refresh: check() returns early while a background
+        // poll is already checking, so it alone could drop this click silently.
+        void presentation.refresh();
+        void sending.check(true);
       },
     },
     onSend: submitSharedPrompt,
@@ -944,9 +979,14 @@ function SharedConversationBodyContent({
                   currentByMessage: {},
                   // Deferred history is a loading state, not a transcript of cards only.
                   launchRequests: [],
+                  // A failed read stays deferred (its ordinary messages are unverified)
+                  // but must not claim to still be checking; the rail names the cause.
                   beforeMessages: (
                     <p className="conversation-replay-status">
-                      Checking retained discussion history…
+                      {(presentation.error && !presentation.loading) ||
+                      (host.error && !host.confirmed)
+                        ? 'Couldn’t load the discussion history. Refresh to try again.'
+                        : 'Checking retained discussion history…'}
                     </p>
                   ),
                 }
@@ -963,6 +1003,9 @@ function SharedConversationBodyContent({
         children
       )}
       {ordinaryTools}
+      {ownsDiscussion && (
+        <SeatApprovals state={seatApprovals} sourceApprovalOpen={!!originalHistory.permission} />
+      )}
       {!host.active && (
         <ChatStatusMessage
           error={
