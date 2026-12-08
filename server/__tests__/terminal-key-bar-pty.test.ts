@@ -42,7 +42,7 @@ describe('key bar sequences reach a real arrow-key menu through a PTY', () => {
       });
       menu.onData((data) => (output += data));
       try {
-        await vi.waitFor(() => expect(output).toContain('MENU_READY'), { timeout: 5000 });
+        await vi.waitFor(() => expect(output).toContain('MENU_READY'), { timeout: 8000 });
         expect(applicationCursor(output)).toBe(true);
         // Only output after this key press counts: earlier rows repeat the same states,
         // and the menu restores the cursor mode after its final line.
@@ -56,7 +56,8 @@ describe('key bar sequences reach a real arrow-key menu through a PTY', () => {
             () => {
               const after = output.slice(before);
               expect(after).toContain(`RAW:${hex(sequence)}`);
-              expect(after).toContain(`${expected}\r\n`);
+              // The TTY's output processing may turn the menu's CR LF into CR CR LF.
+              expect(after).toMatch(new RegExp(`(^|\\n)${expected}\\r*\\n`));
             },
             { timeout: 8000 },
           );
@@ -126,10 +127,25 @@ describe('key bar sequences reach a real arrow-key menu through a PTY', () => {
             .split('\n')
             .map((line) => line.trimEnd())
             .filter(Boolean);
-        live.write(`${JSON.stringify(process.execPath)} ${JSON.stringify(MENU)}\r`);
-        await vi.waitFor(async () => expect(await text()).toContain('MENU_READY'), {
+        const pane = async () => (await text()).join('\n');
+        // Type only once the shell has drawn its prompt: while the tmux client is still
+        // starting, it reads its terminal for capability replies and can consume input.
+        await vi.waitFor(async () => expect((await text()).length).toBeGreaterThan(0), {
           timeout: 8000,
         });
+        // A short command avoids line wrapping in the 80-column pane.
+        writeFileSync(
+          join(home, 'menu.sh'),
+          `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(MENU)}\n`,
+        );
+        live.write('sh menu.sh\r');
+        await vi.waitFor(
+          async () => {
+            const lines = await text();
+            expect(lines, `pane:\n${lines.join('\n')}`).toContain('MENU_READY');
+          },
+          { timeout: 8000 },
+        );
         // tmux translates either cursor encoding from its client into the pane's own mode.
         for (const [key, appMode, expected] of [
           ['down', true, 'CURSOR:beta'],
@@ -140,12 +156,16 @@ describe('key bar sequences reach a real arrow-key menu through a PTY', () => {
           // The shell prompt follows the final line, so look among rows added by this press.
           const before = (await text()).length;
           live.write(terminalKeySequence(key, { applicationCursor: appMode }));
-          await vi.waitFor(async () => expect((await text()).slice(before)).toContain(expected), {
-            timeout: 8000,
-          });
+          await vi.waitFor(
+            async () => {
+              const lines = await text();
+              expect(lines.slice(before), `pane:\n${lines.join('\n')}`).toContain(expected);
+            },
+            { timeout: 8000 },
+          );
         }
         // The pane itself requested DECCKM, so tmux delivered SS3 cursor keys to the menu.
-        expect(await text()).toContain(`RAW:${hex('\u001bOB')}`);
+        expect(await text(), `pane:\n${await pane()}`).toContain(`RAW:${hex('\u001bOB')}`);
       } finally {
         live.detach();
         // Cleanup must not hide the test's own failure; report it instead.

@@ -1,4 +1,5 @@
 import { disabledLocalCapabilities } from '../support/disabled-local-capabilities';
+import { readChatStorage } from '../support/persisted-chat-storage';
 import { expectMotionSettled, expectTapTargetHeight } from '../support/motion-settled';
 import { expect, test } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
@@ -861,16 +862,19 @@ test('copies terminal output ranges and sends the selected range to a chat draft
   await page.waitForURL((url) => url.pathname === '/chat/chat-a');
   // The output goes to that chat's message-box draft, never into the URL or history.
   expect(new URL(page.url()).search).toBe('');
-  expect(await page.evaluate(() => localStorage.getItem('mitzo-draft-chat-a'))).toBe(
-    [
-      'Terminal output (since last command) from Your Mac:',
-      '',
-      '```text',
-      '❯ git status --short',
-      ' M frontend/src/pages/TerminalView.tsx',
-      '```',
-    ].join('\n'),
-  );
+  // Browsers keep drafts in the durable chat store (IndexedDB), not plain Web Storage.
+  await expect
+    .poll(() => readChatStorage(page, (storage) => storage.getItem('mitzo-draft-chat-a')))
+    .toBe(
+      [
+        'Terminal output (since last command) from Your Mac:',
+        '',
+        '```text',
+        '❯ git status --short',
+        ' M frontend/src/pages/TerminalView.tsx',
+        '```',
+      ].join('\n'),
+    );
   expect(inputs()).toEqual([]);
 });
 
