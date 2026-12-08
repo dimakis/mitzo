@@ -68,3 +68,29 @@ Login source for `authSessionId`:
 
 Operator-initiated publication (`requestOperatorGithubPublication`) does not
 auto-start Watch; v008 scopes auto-start to the chat's agent.
+
+## Branch discovery (native pushes and repository-task worktrees)
+
+`server/pr-monitor-branch-discovery.ts` scans each live chat's checkouts (its
+working directory and `.repository-tasks/*`) every 30 seconds, without
+network access, and looks up open PRs for pushed branches through the shared
+quota owner (`discoverBranch`, at most 3 lookups per scan).
+
+- **Attribution.** A branch counts only when this checkout pushed it: its
+  remote-tracking ref's reflog says `update by push`. Fetching or checking out
+  another chat's PR never makes this chat its owner.
+- **Repository-task worktrees.** A Mitzo repository-task worktree is
+  `repo-<workspace id>` and its feature branch `mitzo/repo-<workspace id>`.
+  That branch is unique to the workspace, so it is attributed without a
+  reflog. Pushes from a linked worktree (its shared Git storage is
+  write-protected) or through the managed publisher leave no remote-tracking
+  ref, so when the ref is missing the checked-out local head is used
+  (`localOnly`). The lookup then registers only an open PR whose head is
+  exactly that commit. A head still equal to a remote branch (the base) is not
+  looked up. Local-only lookups retry at most every 10 minutes until the PR
+  appears, for up to 3 days after the commit.
+- **Not watchable.** With no single active read-only GitHub connection whose
+  allowed repositories include the repository, the lookup refuses
+  (`connection_unavailable` or `connection_ambiguous`). Discovery logs one
+  warning per repository and retries every 30 minutes, so adding the
+  repository to the connection takes effect without a new push.

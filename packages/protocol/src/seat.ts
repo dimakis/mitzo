@@ -57,24 +57,29 @@ export const DEFAULT_SEAT_SEEDS = [
     title: 'Mitzo',
     scope: 'Project owner: all Mitzo work and the merge queue',
     seatClass: 'work',
+    // Today the Mitzo seat sequences landing turns in dimakis/mitzo (7 Dec 2026).
+    repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true }],
   },
   {
     id: 'work-cos',
     title: 'Work CoS',
     scope: 'Work: Telos, sessions, pull requests and the work calendar',
     seatClass: 'work',
+    repositories: [],
   },
   {
     id: 'personal-cos',
     title: 'Personal CoS',
     scope: 'Personal life. Never reads work data',
     seatClass: 'personal',
+    repositories: [],
   },
 ] as const satisfies ReadonlyArray<{
   id: string;
   title: string;
   scope: string;
   seatClass: SeatClass;
+  repositories: ReadonlyArray<{ repo: string; mergeOrder?: boolean }>;
 }>;
 /** New term at this share of the context window (accepted spec, slice 4 automates it). */
 export const SEAT_ROTATION_CONTEXT_PERCENT = 75;
@@ -122,6 +127,28 @@ export const SeatCharterText = z.string().trim().min(1).max(SEAT_CHARTER_MAX_CHA
 export const SEAT_TITLE_MAX = 80;
 export const SEAT_SCOPE_MAX = 500;
 
+/**
+ * A repository a seat owns, optionally narrowed to paths. `mergeOrder`: this
+ * seat sequences landing turns in the repository; at most one active seat
+ * holds it per repository (refused with `seat_merge_order_conflict`). The
+ * seat context tells every seat that works in a shared repository which seat
+ * calls its landing order.
+ */
+export const SeatRepository = z.strictObject({
+  repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  paths: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
+  mergeOrder: z.boolean().optional(),
+});
+export type SeatRepository = z.infer<typeof SeatRepository>;
+export const SEAT_REPOSITORIES_MAX = 20;
+export const SeatRepositories = z
+  .array(SeatRepository)
+  .max(SEAT_REPOSITORIES_MAX)
+  .refine(
+    (list) => new Set(list.map((entry) => entry.repo.toLowerCase())).size === list.length,
+    'Each repository appears once',
+  );
+
 /** `POST /api/seats`: an operator-created seat. The id derives from the title when omitted. */
 export const SeatCreateInput = z.strictObject({
   id: seatIdInput.optional(),
@@ -134,6 +161,7 @@ export const SeatCreateInput = z.strictObject({
   telosItemId: telosItemIdInput.nullable().optional(),
   charter: SeatCharterText.nullable().optional(),
   workerCharter: SeatCharterText.nullable().optional(),
+  repositories: SeatRepositories.optional(),
 });
 export type SeatCreateInput = z.infer<typeof SeatCreateInput>;
 /**
@@ -154,6 +182,8 @@ export const SeatUpdateInput = z.strictObject({
   charter: SeatCharterText.nullable().optional(),
   /** Worker charter; null restores the built-in default. */
   workerCharter: SeatCharterText.nullable().optional(),
+  /** Owned repositories and merge-order ownership; replaces the list. */
+  repositories: SeatRepositories.optional(),
 });
 export type SeatUpdateInput = z.infer<typeof SeatUpdateInput>;
 /** `POST /api/seats/order`: every active seat id, in the new order. */
@@ -361,6 +391,8 @@ export interface SeatRecord {
   charter: string | null;
   /** Operator-edited charter for registered workers; null uses the default. */
   workerCharter: string | null;
+  /** Repositories this seat owns, and where it sequences landing turns. */
+  repositories: SeatRepository[];
   createdAt: number;
   currentTerm: SeatTerm | null;
 }

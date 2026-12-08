@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import {
   DEFAULT_SEAT_ROTATION_POLICY,
+  SEAT_REPOSITORIES_MAX,
   SEAT_SCOPE_MAX,
   SEAT_TITLE_MAX,
   type SeatClass,
@@ -333,6 +334,35 @@ interface Draft {
   rotation: SeatRotationPolicy;
   symposiumProfileId: string;
   telosItemId: string;
+  /** Paths are edited as comma-separated text. */
+  repositories: RepositoryDraft[];
+}
+interface RepositoryDraft {
+  repo: string;
+  paths: string;
+  mergeOrder: boolean;
+}
+const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+
+/**
+ * The `repositories` field the server accepts; null when a row is not
+ * owner/name. Only a wholly empty row is dropped: a row with paths or merge
+ * order but no repository is refused, never silently discarded.
+ */
+function repositoriesFor(rows: RepositoryDraft[]) {
+  const filled = rows.filter((row) => row.repo.trim() || row.paths.trim() || row.mergeOrder);
+  if (filled.some((row) => !REPO_PATTERN.test(row.repo.trim()))) return null;
+  return filled.map((row) => {
+    const paths = row.paths
+      .split(',')
+      .map((path) => path.trim())
+      .filter(Boolean);
+    return {
+      repo: row.repo.trim(),
+      ...(paths.length ? { paths } : {}),
+      ...(row.mergeOrder ? { mergeOrder: true } : {}),
+    };
+  });
 }
 
 function draftFrom(seat: SeatRecord | null): Draft {
@@ -344,6 +374,11 @@ function draftFrom(seat: SeatRecord | null): Draft {
     rotation: seat?.rotation ?? { ...DEFAULT_SEAT_ROTATION_POLICY },
     symposiumProfileId: seat?.symposiumProfileId ?? '',
     telosItemId: seat?.telosItemId ?? '',
+    repositories: (seat?.repositories ?? []).map((entry) => ({
+      repo: entry.repo,
+      paths: entry.paths?.join(', ') ?? '',
+      mergeOrder: !!entry.mergeOrder,
+    })),
   };
 }
 
@@ -404,7 +439,14 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
     event.preventDefault();
     setBusy(true);
     setMessage(null);
+    const repositories = repositoriesFor(draft.repositories);
+    if (!repositories) {
+      setBusy(false);
+      setMessage({ error: true, text: 'Write each repository as owner/name.' });
+      return;
+    }
     const body = {
+      repositories,
       title: draft.title.trim(),
       scope: draft.scope.trim(),
       readableLabels: labelsFor(draft),
@@ -546,6 +588,105 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
             </select>
           </label>
         </div>
+      </fieldset>
+      <fieldset className="seat-fieldset">
+        <legend>Repositories</legend>
+        <p className="workspace-muted">
+          What this seat owns. In a repository several seats work in, one seat sequences landing
+          turns; the others ask it for theirs.
+        </p>
+        {draft.repositories.map((row, index) => (
+          <div
+            key={index}
+            className="seat-repository-row"
+            role="group"
+            aria-label={`Repository ${index + 1}`}
+          >
+            <label className="seat-field" htmlFor={`seat-edit-repo-${index}`}>
+              <span>Repository (owner/name)</span>
+              <input
+                id={`seat-edit-repo-${index}`}
+                value={row.repo}
+                placeholder="dimakis/mitzo"
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-invalid={!!row.repo.trim() && !REPO_PATTERN.test(row.repo.trim())}
+                onChange={(event) =>
+                  update(
+                    'repositories',
+                    draft.repositories.map((entry, at) =>
+                      at === index ? { ...entry, repo: event.target.value } : entry,
+                    ),
+                  )
+                }
+              />
+            </label>
+            <label className="seat-field" htmlFor={`seat-edit-paths-${index}`}>
+              <span>Paths (optional, comma-separated)</span>
+              <input
+                id={`seat-edit-paths-${index}`}
+                value={row.paths}
+                placeholder="server/seat-*, docs/features/cos-seat.md"
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                onChange={(event) =>
+                  update(
+                    'repositories',
+                    draft.repositories.map((entry, at) =>
+                      at === index ? { ...entry, paths: event.target.value } : entry,
+                    ),
+                  )
+                }
+              />
+            </label>
+            <label className="seat-choice">
+              <input
+                type="checkbox"
+                checked={row.mergeOrder}
+                onChange={(event) =>
+                  update(
+                    'repositories',
+                    draft.repositories.map((entry, at) =>
+                      at === index ? { ...entry, mergeOrder: event.target.checked } : entry,
+                    ),
+                  )
+                }
+              />
+              <span>
+                <b>Sequences landing turns here</b>
+                <small>One seat per repository calls the merge order.</small>
+              </span>
+            </label>
+            <button
+              type="button"
+              className="home-secondary seat-icon-button"
+              aria-label={`Remove ${row.repo.trim() || `repository ${index + 1}`}`}
+              onClick={() =>
+                update(
+                  'repositories',
+                  draft.repositories.filter((_, at) => at !== index),
+                )
+              }
+            >
+              <UiIcon name="close" size={16} />
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          className="home-secondary"
+          disabled={draft.repositories.length >= SEAT_REPOSITORIES_MAX}
+          onClick={() =>
+            update('repositories', [
+              ...draft.repositories,
+              { repo: '', paths: '', mergeOrder: false },
+            ])
+          }
+        >
+          Add a repository
+        </button>
       </fieldset>
       <ProfileField
         value={draft.symposiumProfileId}
