@@ -5,17 +5,23 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   PR_DISCOVERY_FIRST_DELAY_MS,
+  PR_DISCOVERY_LOCAL_RETRY_CAP_MS,
   PR_DISCOVERY_LOOKUPS_PER_SCAN,
   PR_DISCOVERY_MAX_AGE_MS,
+  PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS,
   PR_DISCOVERY_RETRY_MS,
   PR_DISCOVERY_SCAN_MS,
   createPrBranchDiscovery,
   githubRepositoryFromRemote,
   pushedBranchesFromRefs,
   readPushedBranches,
+  repositoryTaskBranch,
   type PrBranchDiscoveryPorts,
   type PushedBranch,
 } from '../pr-monitor-branch-discovery.js';
+
+const logs = vi.hoisted(() => ({ warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() }));
+vi.mock('../logger.js', () => ({ createLogger: () => logs }));
 
 const sha = (c: string) => c.repeat(40);
 const directories: string[] = [];
@@ -145,19 +151,106 @@ it('retries a busy chat soon and reports other lookup failures with a stable cod
   // A failed lookup backs off like "not found".
   await f.tick(PR_DISCOVERY_SCAN_MS);
   expect(f.ports.discover).toHaveBeenCalledTimes(2);
-  // No single read-only connection for the repository: stop until the next push.
+  // No single read-only connection for the repository: retried slowly (a
+  // connection change takes effect without a new push), and a new push still
+  // looks up at once.
   f.ports.discover.mockRejectedValueOnce(Error('connection_unavailable'));
   await f.tick(PR_DISCOVERY_RETRY_MS[0]);
   expect(f.ports.discover).toHaveBeenCalledTimes(3);
-  for (let i = 0; i < 3; i++) await f.tick(PR_DISCOVERY_RETRY_MS.at(-1)!);
+  await f.tick(PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS - PR_DISCOVERY_SCAN_MS);
   expect(f.ports.discover).toHaveBeenCalledTimes(3);
+  await f.tick(PR_DISCOVERY_SCAN_MS);
+  expect(f.ports.discover).toHaveBeenCalledTimes(4);
   f.push(sha('f'));
   await f.tick(PR_DISCOVERY_SCAN_MS);
   await f.tick(PR_DISCOVERY_SCAN_MS);
-  expect(f.ports.discover).toHaveBeenCalledTimes(4);
+  expect(f.ports.discover).toHaveBeenCalledTimes(5);
   // An unreadable checkout is reported and does not stop other chats.
   f.ports.pushedBranches.mockRejectedValueOnce(Error('spawn git ENOENT'));
   await expect(f.tick(PR_DISCOVERY_SCAN_MS)).resolves.toBeUndefined();
+});
+
+it('warns once per repository that no single read-only connection covers it', async () => {
+  const f = fixture();
+  logs.warn.mockClear();
+  f.ports.liveChats.mockReturnValue([
+    { conversationId: 'a', cwd: '/w/a' },
+    { conversationId: 'b', cwd: '/w/b' },
+  ]);
+  f.push(sha('1'), '/w/a');
+  f.push(sha('2'), '/w/b');
+  f.ports.discover.mockRejectedValue(Error('connection_unavailable'));
+  await f.tick(0);
+  await f.tick(PR_DISCOVERY_SCAN_MS);
+  await f.tick(PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS);
+  expect(f.ports.discover).toHaveBeenCalledTimes(4);
+  const warned = logs.warn.mock.calls.filter(([, d]) => d?.code === 'connection_unavailable');
+  expect(warned).toHaveLength(1);
+  expect(warned[0]![1]).toMatchObject({ repository: 'owner/repo', stage: 'discover' });
+});
+
+it('looks up a local-only task branch by its exact head, retrying at most every 10 minutes', async () => {
+  const f = fixture();
+  const branch = 'mitzo/repo-f1d5e93b-e95d-8ba7-9d82-ede8a894ad49';
+  f.ports.pushedBranches.mockResolvedValue([
+    {
+      directory: '/work/chat',
+      repository: 'owner/repo',
+      branch,
+      headSha: sha('a'),
+      committedAt: 10 * 86_400_000,
+      ownTask: true,
+      localOnly: true,
+    },
+  ]);
+  await f.tick(0);
+  await f.tick(PR_DISCOVERY_SCAN_MS);
+  expect(f.ports.discover).toHaveBeenLastCalledWith({
+    conversationId: 'chat',
+    repository: 'owner/repo',
+    branch,
+    headSha: sha('a'),
+  });
+  // Not found yet: the retry schedule is capped at 10 minutes for local-only heads.
+  for (const delay of PR_DISCOVERY_RETRY_MS) {
+    const calls = f.ports.discover.mock.calls.length;
+    await f.tick(Math.min(delay, PR_DISCOVERY_LOCAL_RETRY_CAP_MS));
+    expect(f.ports.discover).toHaveBeenCalledTimes(calls + 1);
+  }
+  expect(PR_DISCOVERY_RETRY_MS.at(-1)!).toBeGreaterThan(PR_DISCOVERY_LOCAL_RETRY_CAP_MS);
+});
+
+it("attributes only the worktree's own task branch without a remote-tracking ref", () => {
+  const own = 'mitzo/repo-f1d5e93b-e95d-8ba7-9d82-ede8a894ad49';
+  expect(
+    repositoryTaskBranch('/m/.claude/repository-tasks/repo-f1d5e93b-e95d-8ba7-9d82-ede8a894ad49'),
+  ).toBe(own);
+  expect(repositoryTaskBranch('/m/.repository-tasks/mitzo')).toBeNull();
+  expect(repositoryTaskBranch('/m/repo-not-a-workspace-id')).toBeNull();
+  const refs = (headBranch: string, headSha: string) =>
+    [
+      `*\trefs/heads/${headBranch}\t${headSha}\t1700000000\t`,
+      ` \trefs/remotes/origin/main\t${sha('m')}\t1690000000\t`,
+    ].join('\n');
+  // Pushed from a linked worktree or the managed publisher: no remote ref.
+  expect(pushedBranchesFromRefs('/d', 'o/r', refs(own, sha('a')), own)).toEqual([
+    {
+      directory: '/d',
+      repository: 'o/r',
+      branch: own,
+      headSha: sha('a'),
+      committedAt: 1700000000000,
+      ownTask: true,
+      localOnly: true,
+    },
+  ]);
+  // Still at the base commit: nothing to look up.
+  expect(pushedBranchesFromRefs('/d', 'o/r', refs(own, sha('m')), own)).toEqual([]);
+  // Another chat's task branch checked out here is never attributed.
+  const other = 'mitzo/repo-00000000-0000-4000-8000-000000000000';
+  expect(pushedBranchesFromRefs('/d', 'o/r', refs(other, sha('a')), own)).toEqual([]);
+  // Not a task worktree: the remote-tracking rule applies unchanged.
+  expect(pushedBranchesFromRefs('/d', 'o/r', refs(own, sha('a')))).toEqual([]);
 });
 
 it('parses GitHub remotes and picks the pushed branch of the current head', () => {
@@ -245,4 +338,71 @@ it('reads pushed branches from a real checkout and its attached repositories', a
     },
   ]);
   expect(found[0]!.committedAt).toBeGreaterThan(Date.now() - 600_000);
+});
+
+it('finds the own branch of a linked repository-task worktree whose push left no remote-tracking ref', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pr-discovery-worktree-'));
+  directories.push(root);
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', ['-C', cwd, ...args], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 't',
+        GIT_AUTHOR_EMAIL: 't@example.invalid',
+        GIT_COMMITTER_NAME: 't',
+        GIT_COMMITTER_EMAIL: 't@example.invalid',
+      },
+    })
+      .toString()
+      .trim();
+  // The shared repository (like ~/redhat/mgmt) with a fetched origin/main.
+  const source = join(root, 'source');
+  mkdirSync(source);
+  git(source, 'init', '-q', '--template=', '-b', 'main');
+  git(source, 'remote', 'add', 'origin', 'https://github.com/dimakis/mgmt.git');
+  git(source, 'commit', '-q', '--allow-empty', '-m', 'base');
+  git(source, 'update-ref', '-m', 'fetch: fast-forward', 'refs/remotes/origin/main', 'HEAD');
+  const id = 'f1d5e93b-e95d-8ba7-9d82-ede8a894ad49';
+  const tasks = join(root, 'repository-tasks');
+  // This chat's task worktree: committed and pushed by a route that recorded
+  // no remote-tracking ref.
+  const own = join(tasks, `repo-${id}`);
+  git(source, 'worktree', 'add', '-q', '-b', `mitzo/repo-${id}`, own, 'main');
+  expect(await readPushedBranches(own)).toEqual([]); // still the base commit
+  git(own, 'commit', '-q', '--allow-empty', '-m', 'work');
+  const head = git(own, 'rev-parse', 'HEAD');
+  const found = await readPushedBranches(own);
+  expect(found.map(({ committedAt: _c, ...b }) => b)).toEqual([
+    {
+      directory: own,
+      repository: 'dimakis/mgmt',
+      branch: `mitzo/repo-${id}`,
+      headSha: head,
+      ownTask: true,
+      localOnly: true,
+    },
+  ]);
+  // Another chat's task branch, fetched and checked out in a second worktree,
+  // never makes that worktree's chat its owner.
+  const otherId = '00000000-0000-4000-8000-000000000000';
+  git(
+    source,
+    'update-ref',
+    '-m',
+    'fetch: storing head',
+    `refs/remotes/origin/mitzo/repo-${otherId}`,
+    head,
+  );
+  const reviewer = join(tasks, 'repo-11111111-1111-4111-8111-111111111111');
+  git(
+    source,
+    'worktree',
+    'add',
+    '-q',
+    '-b',
+    `mitzo/repo-${otherId}`,
+    reviewer,
+    `origin/mitzo/repo-${otherId}`,
+  );
+  expect(await readPushedBranches(reviewer)).toEqual([]);
 });

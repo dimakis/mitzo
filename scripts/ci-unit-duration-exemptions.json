@@ -1,12 +1,66 @@
 {
   "reasons": {
-    "actual-collaboration-app-journey": "Renders the real collaboration application against the Symposium journey fixture (real Git repositories, application server and runtime protocol) through add, edit, refreeze, silent join and an attributed fan-out reply; the end-to-end UI journey is the behavior under test. Observed 26.9-34.3 s of a 60 s timeout on Linux CI, about 20 s locally."
+    "actual-collaboration-app-journey": "Renders the real collaboration application against the Symposium journey fixture (real Git repositories, application server and runtime protocol) through add, edit, refreeze, silent join and an attributed fan-out reply; the end-to-end UI journey is the behavior under test. Observed 26.9-34.3 s of a 60 s timeout on Linux CI, about 20 s locally.",
+    "vertex-sdk-repository-transfer": "Drives the real Claude Agent SDK owner through first, queued future and cold commands, each with real MCP tool calls and real Git worktree preparation and repository transfer; that subprocess and Git work is the behavior under test. Observed 23.3-41.3 s (39-69% of 60 s) on Linux CI across main cb3ec7a3, 872e3bd9 and PR #1558; about 25 s locally.",
+    "vertex-sdk-owner-commands": "Drives the real Claude Agent SDK owner through first, queued future and cold commands on the managed and Anthropic API credential paths; the real owner lifecycle across all three commands is the behavior under test. Observed 19.0-24.4 s (32-41% of 60 s) on Linux CI at main cb3ec7a3 and 872e3bd9.",
+    "vertex-qualified-preparation-launch": "Runs a real qualified repository preparation and model launch on its original checkout, then proves an exact retry cannot launch again; the real preparation and launch are the behavior under test. Observed 6.2-10.5 s (31-52% of 20 s) on Linux CI at main 872e3bd9, cb3ec7a3 and PR #1558.",
+    "vertex-cold-retry": "Retries a failed public turn across a cold restart of the real SDK owner while preserving source intent and FIFO order; the cold restart is the behavior under test. Observed 8.3-13.4 s (28-45% of 30 s) on Linux CI at main 872e3bd9 and PR #1558."
   },
   "exemptions": [
     {
       "file": "server/__tests__/collaboration-application-fresh-agent-ui.test.tsx",
       "test": "adds an agent, edits and refreezes its brief, silently joins and sends an attributed reply",
       "reason": "actual-collaboration-app-journey"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "routes first, queued future and cold commands through the actual SDK owner with original thread; personal=false managed=false refuseStartup=false stdinRevocation=false idleSuccess=false anthropicApi=false credentialFailure='none' startupProbe=false probeMode='agent' eagerProbe=false authorityFailure='none' refusalExit='original' startupWorkspaceFailure=false repositoryTransfer=true repositoryProfile='explicit'",
+      "reason": "vertex-sdk-repository-transfer"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "routes first, queued future and cold commands through the actual SDK owner with original thread; personal=true managed=false refuseStartup=false stdinRevocation=false idleSuccess=false anthropicApi=false credentialFailure='none' startupProbe=false probeMode='agent' eagerProbe=false authorityFailure='none' refusalExit='original' startupWorkspaceFailure=false repositoryTransfer=true repositoryProfile='explicit'",
+      "reason": "vertex-sdk-repository-transfer"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "routes first, queued future and cold commands through the actual SDK owner with original thread; personal=false managed=false refuseStartup=false stdinRevocation=false idleSuccess=false anthropicApi=false credentialFailure='none' startupProbe=false probeMode='agent' eagerProbe=false authorityFailure='none' refusalExit='original' startupWorkspaceFailure=false repositoryTransfer=true repositoryProfile='default'",
+      "reason": "vertex-sdk-repository-transfer"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "routes first, queued future and cold commands through the actual SDK owner with original thread; personal=true managed=false refuseStartup=false stdinRevocation=false idleSuccess=false anthropicApi=false credentialFailure='none' startupProbe=false probeMode='agent' eagerProbe=false authorityFailure='none' refusalExit='original' startupWorkspaceFailure=false repositoryTransfer=true repositoryProfile='default'",
+      "reason": "vertex-sdk-repository-transfer"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "routes first, queued future and cold commands through the actual SDK owner with original thread; personal=false managed=false refuseStartup=false stdinRevocation=false idleSuccess=false anthropicApi=false credentialFailure='none' startupProbe=false probeMode='agent' eagerProbe=false authorityFailure='none' refusalExit='original' startupWorkspaceFailure=false repositoryTransfer=true repositoryProfile='excluded'",
+      "reason": "vertex-sdk-repository-transfer"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "routes first, queued future and cold commands through the actual SDK owner with original thread; personal=true managed=false refuseStartup=false stdinRevocation=false idleSuccess=false anthropicApi=false credentialFailure='none' startupProbe=false probeMode='agent' eagerProbe=false authorityFailure='none' refusalExit='original' startupWorkspaceFailure=false repositoryTransfer=true repositoryProfile='excluded'",
+      "reason": "vertex-sdk-repository-transfer"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "routes first, queued future and cold commands through the actual SDK owner with original thread; personal=true managed=true refuseStartup=false stdinRevocation=false idleSuccess=false anthropicApi=false credentialFailure='none' startupProbe=false probeMode='agent' eagerProbe=false authorityFailure='none' refusalExit='original' startupWorkspaceFailure=false repositoryTransfer=false repositoryProfile='default'",
+      "reason": "vertex-sdk-owner-commands"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "routes first, queued future and cold commands through the actual SDK owner with original thread; personal=false managed=false refuseStartup=false stdinRevocation=false idleSuccess=false anthropicApi=true credentialFailure='none' startupProbe=false probeMode='agent' eagerProbe=false authorityFailure='none' refusalExit='original' startupWorkspaceFailure=false repositoryTransfer=false repositoryProfile='default'",
+      "reason": "vertex-sdk-owner-commands"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "a qualified preparation A starts model B on its original checkout and exact retry cannot launch again",
+      "reason": "vertex-qualified-preparation-launch"
+    },
+    {
+      "file": "tests/integration/ordinary-local-vertex-chat.test.ts",
+      "test": "public failed-turn Retry preserves source intent and FIFO (personal=true cold=true uncertain=false)",
+      "reason": "vertex-cold-retry"
     }
   ]
 }

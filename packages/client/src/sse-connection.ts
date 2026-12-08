@@ -18,6 +18,7 @@ import { SendOutbox } from './send-outbox.js';
 import type { ConnectionListener, SessionInterestOwner } from './connection.js';
 import type { ChatConnection } from './chat-connection.js';
 import { AppliedDelivery } from './applied-delivery.js';
+import type { TransportResetReason } from '@mitzo/protocol';
 
 export interface SseConnectionConfig {
   sessionInterest?: SessionInterestOwner;
@@ -34,7 +35,15 @@ export interface SseConnectionConfig {
   suspendUrl?: string;
   outboxStorage?: Pick<Storage, 'getItem' | 'setItem'>;
   requireDurableBriefings?: boolean;
+  /**
+   * Observes every teardown of an existing stream before it is replaced. The
+   * server detaches each watched session on that close, so an unexplained
+   * reset is user-visible; report its stable reason (never session content).
+   */
+  onTransportReset?: (event: { reason: TransportResetReason; watchedSessions: number }) => void;
 }
+
+export type { TransportResetReason };
 
 const MAX_PENDING_SENDS = 100;
 const MAX_RETIRED_SESSION_MARKERS = 256;
@@ -90,7 +99,7 @@ export class SseConnection implements ChatConnection {
         },
       );
     },
-    resync: () => this.checkAndReconnect(true),
+    resync: () => this.checkAndReconnect(true, 'event_ack_resync'),
   });
   private appliedDelivery = new AppliedDelivery({
     getCursor: (sessionId) => this.getLastSeq(sessionId),
@@ -123,7 +132,7 @@ export class SseConnection implements ChatConnection {
       }),
     resync: (sessionId) => {
       if (!this.config.sessionInterest || this.config.sessionInterest.has(sessionId))
-        this.checkAndReconnect(true);
+        this.checkAndReconnect(true, 'delivery_resync');
     },
   });
   private controlChain: Promise<unknown> = Promise.resolve();
@@ -136,9 +145,15 @@ export class SseConnection implements ChatConnection {
   private boundOnPageShow: ((e: PageTransitionEvent) => void) | null = null;
   private boundOnPageHide: (() => void) | null = null;
   private config: Required<
-    Omit<SseConnectionConfig, 'outboxStorage' | 'requireDurableBriefings' | 'sessionInterest'>
+    Omit<
+      SseConnectionConfig,
+      'outboxStorage' | 'requireDurableBriefings' | 'sessionInterest' | 'onTransportReset'
+    >
   > &
-    Pick<SseConnectionConfig, 'outboxStorage' | 'requireDurableBriefings' | 'sessionInterest'>;
+    Pick<
+      SseConnectionConfig,
+      'outboxStorage' | 'requireDurableBriefings' | 'sessionInterest' | 'onTransportReset'
+    >;
 
   constructor(config: SseConnectionConfig) {
     this.config = {
@@ -224,7 +239,7 @@ export class SseConnection implements ChatConnection {
   restoreAuthentication(): void {
     this.authBlocked = false;
     this.startLivenessChecks();
-    this.checkAndReconnect(true);
+    this.checkAndReconnect(true, 'authentication_restored');
   }
 
   /**
@@ -373,7 +388,7 @@ export class SseConnection implements ChatConnection {
     }).catch(() => {
       // A failed/dropped retirement is never confirmation. Replacing the
       // connection authoritatively discards its watches; replay uses live intent.
-      if (current()) this.checkAndReconnect(true);
+      if (current()) this.checkAndReconnect(true, 'watch_retirement_failed');
     });
   }
 
@@ -402,7 +417,7 @@ export class SseConnection implements ChatConnection {
       .catch(() => {
         // A failed ACK leaves the server cursor behind. Reconnect advertises
         // the locally applied cursor and releases any later queued ACKs.
-        if (current()) this.checkAndReconnect(true);
+        if (current()) this.checkAndReconnect(true, 'applied_ack_failed');
       });
   }
 
@@ -526,13 +541,14 @@ export class SseConnection implements ChatConnection {
    * Unlike WS, EventSource reconnects automatically, but force=true
    * tears down and rebuilds for iOS Capacitor lifecycle hooks.
    */
-  checkAndReconnect(force = false): void {
+  checkAndReconnect(force = false, reason: TransportResetReason = 'external'): void {
     if (this.authBlocked) return;
     if (!force && this._connected) return;
     if (force) this.outbox.start();
     this.foregroundProbe?.cancel();
     if (this.reconnectTimer) return;
     if (this.es) {
+      this.reportTransportReset(reason);
       this.es.close();
       this.es = null;
     }
@@ -666,9 +682,9 @@ export class SseConnection implements ChatConnection {
           this._connectionId,
         );
         try {
-          if (this.listener?.(msg) === false) this.checkAndReconnect(true);
+          if (this.listener?.(msg) === false) this.checkAndReconnect(true, 'snapshot_refused');
         } catch {
-          this.checkAndReconnect(true);
+          this.checkAndReconnect(true, 'snapshot_refused');
         }
         return;
       }
@@ -728,11 +744,11 @@ export class SseConnection implements ChatConnection {
       if (duplicate) return;
       try {
         if (this.listener?.(msg) === false) {
-          this.checkAndReconnect(true);
+          this.checkAndReconnect(true, 'event_refused');
           return;
         }
       } catch {
-        this.checkAndReconnect(true);
+        this.checkAndReconnect(true, 'event_refused');
         return;
       }
 
@@ -889,12 +905,12 @@ export class SseConnection implements ChatConnection {
         this.listener?.({ type: '_open' });
       } else {
         console.warn('[SseConnection] reconnect POST returned', res.status);
-        this.scheduleReconnect();
+        this.scheduleReconnect('reconnect_post_failed');
       }
     } catch (err) {
       if (!this.es || this.es !== welcomeEs || this._connectionId !== welcomeConnectionId) return;
       console.warn('[SseConnection] reconnect POST failed', err);
-      this.scheduleReconnect();
+      this.scheduleReconnect('reconnect_post_failed');
     } finally {
       if (timeout) clearTimeout(timeout);
       if (this.replayRequest === request) {
@@ -911,13 +927,14 @@ export class SseConnection implements ChatConnection {
   }
 
   /** Tear down and reconnect after a delay to avoid tight retry loops. */
-  private scheduleReconnect(): void {
+  private scheduleReconnect(reason: TransportResetReason): void {
     if (this.reconnectTimer) return;
     if (this._connected) {
       this._connected = false;
       this.listener?.({ type: '_close' });
     }
     if (this.es) {
+      this.reportTransportReset(reason);
       this.es.close();
       this.es = null;
     }
@@ -934,6 +951,22 @@ export class SseConnection implements ChatConnection {
       this.reconnectTimer = null;
       if (globalThis.document?.visibilityState !== 'hidden') this.doConnect();
     }, this.config.reconnectDelayMs);
+  }
+
+  private reportTransportReset(reason: TransportResetReason): void {
+    try {
+      // Count what reconnect advertises (current interest), not retained cursors.
+      this.config.onTransportReset?.({
+        reason,
+        watchedSessions: this.getTrackedSessions().length,
+      });
+    } catch {
+      // Diagnostics never change transport recovery; keep the failure visible.
+      console.warn('[SseConnection] Transport reset diagnostic failed', {
+        code: 'sse_transport_reset_report_failed',
+        reason,
+      });
+    }
   }
 
   private queueControl<T>(work: () => Promise<T>): Promise<T> {
@@ -1032,7 +1065,7 @@ export class SseConnection implements ChatConnection {
           this.handleAuthLoss();
           return;
         }
-        if (expired && current()) this.scheduleReconnect();
+        if (expired && current()) this.scheduleReconnect('connection_expired');
         if (expired && !control && endpoint !== 'permission') return;
         if (control && scope.sessionId) {
           let error = `Could not ${endpoint} (${res.status}). Please retry.`;
@@ -1092,7 +1125,7 @@ export class SseConnection implements ChatConnection {
       // A late beacon or retry could suspend the resumed foreground owner.
       if (endpoint === 'suspend') return;
       if (!control && !visible()) return;
-      if (current()) this.scheduleReconnect();
+      if (current()) this.scheduleReconnect('request_failed');
       if (endpoint === 'switch') return;
       if (controlFailure(`Could not ${endpoint}. Please retry.`)) return;
       if (endpoint === 'permission' && typeof body.permId === 'string')
@@ -1210,7 +1243,7 @@ export class SseConnection implements ChatConnection {
       return;
     }
     if (!this._connected || !this.es || !this._connectionId) {
-      this.checkAndReconnect();
+      this.checkAndReconnect(false, 'not_connected');
       return;
     }
     if (this.foregroundProbe) {
@@ -1229,7 +1262,8 @@ export class SseConnection implements ChatConnection {
     const fail = () => {
       if (this.foregroundProbe?.nonce !== nonce) return;
       cancel();
-      if (this.es === es && this._connectionId === connectionId) this.checkAndReconnect(true);
+      if (this.es === es && this._connectionId === connectionId)
+        this.checkAndReconnect(true, 'liveness_probe_timeout');
     };
     const timer = setTimeout(fail, 1000);
     this.foregroundProbe = { nonce, resumeSessions, cancel };
@@ -1259,7 +1293,7 @@ export class SseConnection implements ChatConnection {
     };
 
     this.boundOnPageShow = (e: PageTransitionEvent) => {
-      if (e.persisted) this.checkAndReconnect(true);
+      if (e.persisted) this.checkAndReconnect(true, 'page_restored');
     };
 
     this.boundOnPageHide = () => {

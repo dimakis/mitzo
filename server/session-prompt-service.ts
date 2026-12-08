@@ -46,7 +46,13 @@ class PrWakeCancelled extends Error {
 /** Why a due prompt is waiting. `uncertain_command` needs the recipient's own
  * receipt reconciliation; nothing here resends or settles it. */
 export type SessionPromptDeferral =
-  'recipient_busy' | 'recipient_executing' | 'uncertain_command' | 'maintenance' | 'seat_rotation';
+  | 'recipient_busy'
+  | 'recipient_executing'
+  /** The operator's own queued prompt runs first; this prompt waits behind it. */
+  | 'recipient_user_queued'
+  | 'uncertain_command'
+  | 'maintenance'
+  | 'seat_rotation';
 /** Stable per-timer request ID derived from one operator request (UUID form). */
 function derivedRequestId(requestId: string, timerId: string) {
   const hex = createHash('sha256').update(`${requestId}:${timerId}`).digest('hex');
@@ -447,7 +453,18 @@ export class SessionPromptService {
   }
   private noteDeferral(delivery: SessionPromptDelivery, reason: SessionPromptDeferral | null) {
     if (!reason) {
+      const waited = this.deferrals.get(delivery.id);
       this.deferrals.delete(delivery.id);
+      // Records when a waiting prompt actually proceeds, so its order against
+      // the operator's own prompts can be proved from the log.
+      if (waited)
+        log.info('Session prompt proceeding after waiting', {
+          stage: 'eligibility',
+          code: 'session_prompt_wait_ended',
+          waitedFor: waited,
+          ...deliveryFields(delivery),
+          waitingMs: Math.max(0, Date.now() - delivery.createdAt),
+        });
       return;
     }
     if (this.deferrals.get(delivery.id) === reason) return;
