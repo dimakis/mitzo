@@ -88,7 +88,7 @@ move.
 | Mitzo canonical-source check                 | `server/symposium-canonical-source.ts` requires `origin` to equal one of two exact `dimakis/mitzo` URLs; updating the remote fails the check                                                           | Follow-up M1 must land and deploy **before** any remote is changed                                                                                      |
 | Centaur status App 5169606                   | Private user-owned App; no installation on the org; token minting fails, so `Centaur final LGTM` is never written (fail-closed)                                                                        | New org-owned App; rebind required check (section 7, phase 3)                                                                                           |
 | Reviewer identity                            | `centaur-gate.yml`, `pr_merge_gate`, `pr_shepherd`, Centaur's `github_client.py` and Mitzo's signal processor all fall back to the **repo owner** when `CENTAUR_REVIEWER_LOGIN` is unset               | Set `CENTAUR_REVIEWER_LOGIN=dimakis` as a repo variable and on every host service before transfer; follow-ups make it mandatory                         |
-| Centaur webhook (ngrok)                      | Hook stays attached; payload `repository.full_name` becomes `ORG/mitzo`; Centaur answers "repo not configured" and silently ignores it                                                                 | Add `ORG/mitzo` to Centaur `config.yaml` at transfer time (C1)                                                                                          |
+| Centaur webhook (ngrok)                      | Hook stays attached; payload `repository.full_name` becomes `ORG/mitzo`; Centaur answers "repo not configured" and silently ignores it                                                                 | C1 adds `ORG/mitzo` as an alias in a Centaur release before transfer                                                                                    |
 | Centaur GitHub token                         | Classic PAT (`ghp_`) keeps working. A fine-grained PAT (`github_pat_`) is bound to resource owner `dimakis` and cannot write reviews on org repos                                                      | Check the token type without printing it; if fine-grained, mint one with resource owner `ORG`                                                           |
 | `gh` CLI / Mitzo's GitHub login              | New orgs enable OAuth app access restrictions by default. Unapproved OAuth apps (including GitHub CLI) lose privileged create, update and delete on public org resources ([OAuth restrictions][oauth]) | Approve GitHub CLI (and any other OAuth app Mitzo's connection uses) for the org, as owner, before transfer                                             |
 | PR Watch / Mitzo read-only connection        | Reads redirect, but responses carry `ORG/mitzo`; stored watches, seat seed repositories and ledger keys use `dimakis/mitzo#N`                                                                          | Reassign the connection's repository scope to `ORG/mitzo`; follow-up M2 migrates keys                                                                   |
@@ -129,16 +129,20 @@ host a merge queue ([Managing a merge queue][mq]).
 | Merge method                               | `SQUASH`                                                                                                                          | Matches today's squash landing and required linear history                                                                                                                   |
 | Grouping strategy                          | `ALLGREEN`                                                                                                                        | Every PR in a merged group must have passed; `HEADGREEN` would let a red group ride on a later green one                                                                     |
 | Build concurrency (`max_entries_to_build`) | `2`                                                                                                                               | One full run uses five macOS jobs and the plan allows five concurrent macOS jobs. More than two concurrent groups only queue behind macOS and waste rebuilds after a failure |
-| Merge limits                               | min `1`, max `5`, wait `5` min                                                                                                    | Never hold a lone PR for long; allow a burst to land together once its builds pass                                                                                           |
+| Merge limits                               | min `1`, max `2`, wait `5` min                                                                                                    | Never hold a lone PR for long. The maximum equals build concurrency, because only built entries can merge                                                                    |
 | Status check timeout                       | `180` minutes                                                                                                                     | Observed full runs take 47 to 92 minutes plus macOS queueing; a premature timeout ejects a good PR                                                                           |
 | Required checks                            | `ci`, `Connections browser regression`, `Native Swift tests and builds` (integration 15368) and `Centaur final LGTM` (new App ID) | Unchanged contexts; the Centaur check is rebound to the new App                                                                                                              |
 | `strict_required_status_checks_policy`     | `false`                                                                                                                           | The queue provides the combined-result guarantee                                                                                                                             |
 | Pull request rule                          | 0 approvals, `required_review_thread_resolution: true`                                                                            | Moves the gate's unresolved-thread check into GitHub                                                                                                                         |
 | Bypass actors                              | none                                                                                                                              | Equivalent to today's enforce-admins                                                                                                                                         |
 
-Build concurrency and merge limits are independent: every queued PR gets its
-own `merge_group` build (base, plus every PR ahead of it, plus itself); merge
-limits only decide how many already-green entries land in one fast-forward.
+Every queued PR gets its own `merge_group` build (base, plus every PR ahead of
+it, plus itself). Merge limits do not combine builds; they only decide how many
+already-green entries land in one fast-forward ([Managing a merge
+queue][mq]). With at most two entries built at a time, at most two can be green
+together, so a merge maximum above the build concurrency would have no effect.
+The sandbox rehearsal (phase 1) confirms this; raise both values together if
+macOS capacity grows.
 
 ### 4.2 Centaur final LGTM on `merge_group`
 
@@ -153,14 +157,19 @@ ref. The `centaur-status-writer` environment admits only `main`, so the App key
 is (correctly) unavailable there. The existing pattern for review events already
 solves this.
 
-1. **New `centaur-merge-group-signal.yml`**: `on: merge_group: types:
-[checks_requested]`, `permissions: {}`, one `run: 'true'` step. No checkout,
-   secrets or artifacts.
-2. **`centaur-gate.yml`** adds `Centaur merge group signal` to its
-   `workflow_run.workflows` list and admits `workflow_run.event ==
-'merge_group'`. The workflow runs from `main`, so the environment admits it.
-   Request `permission-contents: read` on the App token in addition to today's
-   permissions (merge queue GraphQL reads). The signal payload is never trusted.
+1. **New `centaur-merge-group-signal.yml`** (follow-up M3a): triggers on
+   `merge_group` (`checks_requested`), has `permissions: {}` and a single
+   `run: 'true'` step. No checkout, secrets or artifacts.
+2. **`centaur-gate.yml`** (follow-up M3b) adds `Centaur merge group signal` to
+   its `workflow_run.workflows` list and admits runs whose triggering event is
+   `merge_group`. The workflow runs from `main`, so the environment admits it.
+   It requests `permission-contents: read` on the App token in addition to
+   today's permissions, for the merge queue GraphQL read. The signal payload is
+   never trusted. Because `actions/create-github-app-token` fails when it asks
+   for a permission the installation lacks, M3b lands only **after** phase 3
+   binds the new App, which is created with Contents: read. Landing it earlier
+   would stop every `Centaur final LGTM` write on App 5169606, which has no
+   Contents permission and is shared with `dimakis/mgmt`.
 3. On **every** run (targeted, scheduled, any wake), after reconciling open PRs,
    the writer reconciles the queue:
 
@@ -193,14 +202,24 @@ solves this.
    For each entry `E` with a `headCommit`:
    - the covered PRs are `E` and every entry with a lower `position` (the group
      commit contains all of them);
-   - for each covered PR: it is open, its live head equals the entry's
-     `headRefOid`, and `centaur_approves(head)` passes using the **same** parser
-     and reviewer login as the PR-head path;
+   - for each covered PR: it is open and `centaur_approves(head)` passes for its
+     live head, using the **same** parser and reviewer login as the PR-head
+     path;
    - all approved: write `success` on `E.headCommit.oid`; any covered PR with a
      current but non-approving report: `failure`; anything unreadable, racing or
      missing: write nothing (pending), so the queue times out rather than merges.
    - Skip the write when the newest status from this App already has that state,
      and re-read the queue entry before writing, mirroring the head-advance fence.
+
+   What binds the approval to the commit inside the group: `MergeQueueEntry`
+   exposes no field for the PR head SHA the group was built from, and squash
+   groups do not contain PR commits as ancestors, so it cannot be derived from
+   the group's parents. The binding rests on two properties. First, GitHub
+   removes an entry from the queue when its PR head changes, so a live entry's
+   group was built from the PR's current head. Second, immediately before
+   writing, the writer re-reads the entry (same `headCommit`, still queued) and
+   each covered PR's head, and writes nothing if either changed. The sandbox
+   rehearsal must show that pushing to a queued PR ejects it.
 
 4. The five-minute schedule stays as the fallback; GitHub can delay it, which is
    why the explicit signal exists.
@@ -275,7 +294,7 @@ about 150 Linux minutes at $0.006).
 
 The binding constraint is **five concurrent macOS jobs** on every plan except
 Enterprise ([Actions limits][limits]). Throughput is roughly two PRs per
-full-run duration with build concurrency 2, more when entries land together.
+full-run duration with build concurrency 2.
 The levers, in order: diff-based selection for merge groups (follow-up M4 below),
 the self-hosted macOS runner for merge groups once fork handling is settled, and
 only then a paid plan.
@@ -292,10 +311,18 @@ Larger runners are billed even for public repositories; avoid them. Self-hosted
 runners are free. The org starts with $12/month of included compute that applies
 only to private repositories; public Mitzo does not draw on it.
 
-## 6. Pre-requisite follow-up PRs (land before the transfer)
+## 6. Follow-up PRs
 
-These are safe on `dimakis/mitzo` today: `merge_group` never fires until a queue
-exists, and alias handling is inert until the name changes.
+Each item states when it lands. "Before transfer" items are inert on
+`dimakis/mitzo`: `merge_group` never fires until a queue exists, and alias
+handling does nothing until the name changes. M3b is the exception noted in
+section 4.2 and must wait for the new App.
+
+| PR              | Lands                                                       |
+| --------------- | ----------------------------------------------------------- |
+| M1, M3a, G1, C1 | Before transfer (phase 0)                                   |
+| M3b, M6         | After phase 3 binds the new App, before the queue (phase 5) |
+| M2, M4, M5, G2  | During the soak (phase 6)                                   |
 
 **Mitzo**
 
@@ -304,22 +331,34 @@ exists, and alias handling is inert until the name changes.
   configuration; `MITZO_DEPLOY_REPO` default; `infra/knowledge-adapter-release.json`
   builder URL (switch after transfer); seat seed repositories; make
   `CENTAUR_REVIEWER_LOGIN` mandatory in `signal-processor.ts` and PR Watch
-  (remove the owner fallback).
+  (remove the owner fallback, log the effective reviewer login at startup and
+  refuse to start without it).
 - **M2 Repository rename handling**: PR Watch, seat ledger `merge_queue` keys,
   stored watches and the host mirror treat a transferred repository (same
   repository ID) as one identity; migrate `dimakis/mitzo#N` rows to `ORG/mitzo#N`.
-- **M3 Merge queue workflows**: `centaur-merge-group-signal.yml`; queue
-  reconciliation in `centaur-gate.yml` (section 4.2); `merge_group` trigger in
-  `ci.yml`; `ci-recovery` cancel and skip rules; restore-only caches; tests for
-  the writer's group logic. Retire `pr-landing-request.yml` and
+- **M3a Merge queue CI wiring** (before transfer):
+  `centaur-merge-group-signal.yml`, the `merge_group` trigger in `ci.yml`,
+  `ci-recovery` cancel and skip rules, and restore-only caches. Does not touch
+  `centaur-gate.yml`.
+- **M3b Centaur queue reconciliation** (after phase 3): queue reconciliation in
+  `centaur-gate.yml` (section 4.2) with `permission-contents: read`, plus tests
+  for the writer's group logic. Retire `pr-landing-request.yml` and
   `pr-landing-reconcile.yml`, which depend on strict protection and are already
-  inert.
+  inert. Land this together with M6, so the policy that references the landing
+  controller changes in the same step.
 - **M4 Merge-group job selection** (after the queue is live): compute the group
   diff with the compare API and reuse `selectCiJobs`; any doubt selects all.
 - **M5 PR Watch queue state**: show queued, position, ejected-with-reason and
   merged-by-queue; make the seat ledger order advisory, since GitHub now owns it.
-- **M6 Docs**: update `ci-delivery.md`, `.cursor/rules/ci-discipline.mdc`
-  (strict-protection paragraph) and the Centaur gate docs.
+- **M6 Policy and docs** (with M3b, before the first enqueue): Mitzo's
+  `AGENTS.md` "Required merge gate" section, which today says strict protection
+  is off because the repository has no merge queue and depends on the landing
+  App controller; `skills/land-pr/SKILL.md`, the canonical landing policy,
+  which should describe queue mode (enqueue with `expectedHeadOid` rather than
+  `gh pr merge --squash --match-head-commit`); `ci-delivery.md`;
+  `.cursor/rules/ci-discipline.mdc` (strict-protection paragraph); and the
+  Centaur gate docs. Dropping the post-merge full suite (phase 6) is part of
+  this policy and must not happen before M6 is accepted.
 
 **mgmt**
 
@@ -333,8 +372,10 @@ exists, and alias handling is inert until the name changes.
 
 **Centaur**
 
-- **C1** Repository aliases in `config.yaml` (accept old and new `full_name`
-  during transition), mandatory `CENTAUR_REVIEWER_LOGIN`, and migration of
+- **C1** Repository aliases in `config.yaml`: `dimakis/mitzo` and `ORG/mitzo`
+  are accepted as one repository during the transition, so the org name must be
+  chosen before C1 lands. Also mandatory `CENTAUR_REVIEWER_LOGIN` (logged at startup,
+  refuse to start without it), and migration of
   stored review state keyed by `dimakis/mitzo` so convergence history survives.
 
 ## 7. Migration steps (Dimitri runs these)
@@ -348,7 +389,8 @@ mkdir -p ~/mitzo-transfer && cd ~/mitzo-transfer
 
 ### Phase 0: preconditions
 
-- M1, M3, G1 and C1 merged under the current gate; Mitzo and Centaur deployed.
+- M1, M3a, G1 and C1 merged under the current gate; Mitzo and Centaur deployed.
+  M3b and M6 are **not** landed yet (section 6).
 - Decide on the one-way name trade-off (section 8).
 
 ### Phase 1: create and prepare the org (no change to Mitzo)
@@ -368,11 +410,18 @@ mkdir -p ~/mitzo-transfer && cd ~/mitzo-transfer
    read, Contents: read**. Generate a private key and record the numeric App ID.
    Install it on the org with "Only select repositories" (none yet).
 4. Sandbox rehearsal (strongly recommended, about one hour): create public
-   `ORG/mq-sandbox`, copy the M3 workflows with a trivial `ci` job, add the sandbox
-   to Centaur `config.yaml` and a webhook, apply the ruleset from step 5.3 with
-   the sandbox checks, then queue two PRs. Confirm: the group status is written
-   by the new App; an ejected PR leaves the queue; the `main` tip equals the
-   tested group SHA. Delete the sandbox afterwards.
+   `ORG/mq-sandbox`, copy the M3a and M3b workflows (M3b from its open branch)
+   with a trivial `ci` job, install the new App on the sandbox, add the sandbox
+   to Centaur `config.yaml` (a reviewed Centaur PR, then `create-release.sh`)
+   and a webhook, apply the
+   phase 5 ruleset with the sandbox checks, then queue three PRs. Confirm:
+   - the group status is written by the new App;
+   - at most two entries build and merge together with the chosen limits;
+   - pushing to a queued PR ejects it;
+   - a failed group ejects its PR;
+   - the `main` tip equals the tested group SHA.
+
+   Delete the sandbox afterwards.
 
 ### Phase 2: freeze, set the reviewer login, snapshot, transfer
 
@@ -381,15 +430,26 @@ mkdir -p ~/mitzo-transfer && cd ~/mitzo-transfer
 
 # Reviewer identity must not depend on the owner (section 3.3).
 gh variable set CENTAUR_REVIEWER_LOGIN --repo dimakis/mitzo --body dimakis
-# Host services: add CENTAUR_REVIEWER_LOGIN=dimakis to the Centaur and Mitzo
-# launchd environments, then restart both:
-/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:CENTAUR_REVIEWER_LOGIN string dimakis" \
-  ~/Library/LaunchAgents/com.centaur.server.plist
-/usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:CENTAUR_REVIEWER_LOGIN string dimakis" \
-  ~/Library/LaunchAgents/com.mitzo.server.plist
-launchctl kickstart -k gui/$(id -u)/com.centaur.server
-launchctl kickstart -k gui/$(id -u)/com.mitzo.server
-# Add the same export to the shell profile used for mgmt's gate and shepherd.
+# Host services read this from their persisted .env files, not from the
+# launchd plists. Mitzo's deploy regenerates its plist from the repository
+# template, and `launchctl kickstart` does not re-read an edited plist, so do
+# not hand-edit plists. Set or replace the key in each persisted .env file:
+#   ~/tools/mitzo/.env       (documented in .env.example)
+#   ~/projects/centaur/.env  (the Centaur source root; releases pin its hash)
+# with exactly one line: CENTAUR_REVIEWER_LOGIN=dimakis
+# Then apply them through each service's own deploy path, which reloads the
+# launchd job with bootout and bootstrap:
+(cd ~/tools/mitzo && scripts/deploy.sh)
+(cd ~/projects/centaur && scripts/create-release.sh)
+# Verify before transferring:
+grep -cx 'CENTAUR_REVIEWER_LOGIN=dimakis' ~/tools/mitzo/.env   # expect 1
+centaur_root=$(dirname "$(dirname "$(plutil -extract ProgramArguments.0 raw \
+  ~/Library/LaunchAgents/com.centaur.server.plist)")")
+grep -cx 'CENTAUR_REVIEWER_LOGIN=dimakis' "$centaur_root/.env"  # expect 1
+# The startup log line added by M1 and C1 must name `dimakis` as the effective
+# reviewer login for both running services.
+# mgmt: export CENTAUR_REVIEWER_LOGIN=dimakis in the shell profile used for
+# the gate, and in the environment of wherever pr_shepherd runs.
 
 # Check Centaur's token type without printing it (classic tokens start ghp_).
 
@@ -423,13 +483,18 @@ gh api $R/hooks --jq '.[] | {id, active, events}'
 gh api $R/environments --jq '.environments[] | {name, dbp: .deployment_branch_policy}'
 gh api $R/actions/runners --jq '.runners[] | {name, status}'
 
-# 2. Centaur: change dimakis/mitzo to $ORG/mitzo in ~/projects/centaur/config.yaml, then
-launchctl kickstart -k gui/$(id -u)/com.centaur.server
+# 2. Centaur: config.yaml is tracked in the Centaur repository and releases are
+#    built from accepted main, so the $ORG/mitzo alias must already be in the
+#    deployed release (C1, phase 0). No edit happens here. Confirm delivery:
 gh api -X POST $R/hooks/<centaur-hook-id>/pings
+gh api $R/hooks/<centaur-hook-id>/deliveries --jq '.[0] | {event, status_code}'
 
 # 3. New status App: add $ORG/mitzo to its installation (UI), then
-gh variable set CENTAUR_STATUS_APP_ID    --repo $ORG/mitzo --body <NEW_APP_ID>
-gh variable set CENTAUR_STATUS_APP_LOGIN --repo $ORG/mitzo --body '<new-app-slug>[bot]'
+gh variable set CENTAUR_STATUS_APP_ID --repo $ORG/mitzo --body <NEW_APP_ID>
+# CENTAUR_STATUS_APP_LOGIN is informational only: centaur-gate.yml derives the
+# writer identity from the minted token's app-slug, and branch protection binds
+# the App's numeric ID. Update or delete the stale variable to avoid confusion:
+gh variable delete CENTAUR_STATUS_APP_LOGIN --repo $ORG/mitzo
 gh secret set CENTAUR_STATUS_APP_PRIVATE_KEY --repo $ORG/mitzo \
   --env centaur-status-writer < <path-to-new-app-key>.pem
 gh workflow run "Centaur merge gate" --repo $ORG/mitzo -f pr_number=<an open PR>
@@ -453,7 +518,8 @@ for d in ~/tools/* ~/projects/* ~/redhat/*; do
   u=$(git -C "$d" remote get-url origin 2>/dev/null) && case "$u" in *dimakis/mitzo*) echo "$d $u";; esac
 done
 
-# 6. Host config: MITZO_DEPLOY_REPO=$ORG/mitzo on the Mitzo service.
+# 6. Host config: set MITZO_DEPLOY_REPO=$ORG/mitzo in ~/tools/mitzo/.env, then
+(cd ~/tools/mitzo && scripts/deploy.sh)
 ```
 
 Then, in Mitzo: assign `ORG/mitzo` to the read-only GitHub connection's
@@ -471,7 +537,9 @@ Then lift the freeze. Phases 2 to 4 should fit in about two hours.
 
 ### Phase 5: enable the merge queue
 
-Land M3 first if it was not already landed. Save the ruleset as
+Land M3b and M6 now (the new App, with Contents: read, is bound since phase 3),
+then dispatch the gate once and confirm it still writes PR statuses. Save the
+ruleset as
 `docs/operations/main-ruleset.json` in a PR, then apply it:
 
 ```json
@@ -514,7 +582,7 @@ Land M3 first if it was not already landed. Save the ruleset as
         "grouping_strategy": "ALLGREEN",
         "max_entries_to_build": 2,
         "min_entries_to_merge": 1,
-        "max_entries_to_merge": 5,
+        "max_entries_to_merge": 2,
         "min_entries_to_merge_wait_minutes": 5,
         "check_response_timeout_minutes": 180
       }
@@ -544,29 +612,44 @@ gh api graphql -f query='mutation($id:ID!,$sha:GitObjectID!){
 
 Acceptance for the first queued merge:
 
-- the merge-group commit carries all four required checks, with `Centaur final
-LGTM` created by the new App;
+- the merge-group commit carries all four required checks, with the
+  `Centaur final LGTM` status created by the new App;
 - the `main` tip after merge equals that merge-group SHA;
 - PR Watch reports the PR as merged.
 
 ### Phase 6: soak and clean up (two weeks)
 
-- Drop the full suite on `push` to `main` if the SHA identity held for every merge.
+- Drop the full suite on `push` to `main` only if the SHA identity held for
+  every merge **and** M6's policy change is accepted, since Mitzo's `AGENTS.md`
+  currently justifies strict-off by that post-merge suite.
 - Delete classic branch protection only after the ruleset has enforced
   everything for the soak:
   `gh api -X DELETE repos/$ORG/mitzo/branches/main/protection`.
-- Land M2, M4 to M6 and G2.
+  From then on, use the post-classic rollback in section 8.
+- Land M2, M4, M5 and G2.
 - Optional: allow the self-hosted macOS runner for `merge_group` after deciding
   fork handling.
 
 ## 8. Rollback
 
-| Failure                                                        | Rollback                                                                                                                                                                                                                                                                                 |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Queue misbehaves (stuck groups, wrong statuses, CI starvation) | Remove queued PRs in the UI, then `gh api -X PUT repos/$ORG/mitzo/rulesets/<id> -f enforcement=disabled`. The classic protection kept until phase 6 still enforces checks, and the gate falls back to the fresh-base rule automatically                                                  |
-| New status App broken                                          | Fix the App or key. Merges stay blocked (fail-closed) meanwhile. Do not rebind to App 5169606: it cannot be installed on the org without becoming public                                                                                                                                 |
-| Centaur not reviewing in the org                               | Restore the C1 alias config; `centaur:rereview` the affected PRs                                                                                                                                                                                                                         |
-| Organisation itself unacceptable                               | Transferring back as `dimakis/mitzo` will likely be refused because the name is retired. The only route back is `gh api -X POST repos/$ORG/mitzo/transfer -f new_owner=dimakis -f new_name=<new-name>`, which renames everything again. Treat the transfer as the **point of no return** |
+| Failure                                                    | Rollback                                                                                                                                                                                                                                                                                 |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Queue misbehaves, **before** classic protection is deleted | Remove queued PRs in the UI, then `gh api -X PUT repos/$ORG/mitzo/rulesets/<id> -f enforcement=disabled`. The classic protection kept until phase 6 still enforces checks, and the gate falls back to the fresh-base rule automatically                                                  |
+| Queue misbehaves, **after** classic protection is deleted  | Never disable the ruleset: it is then main's only protection. Remove queued PRs in the UI, then drop only the `merge_queue` rule (command below). Required checks, linear history, thread resolution and no-bypass stay enforced, and the gate falls back to the fresh-base rule         |
+| New status App broken                                      | Fix the App or key. Merges stay blocked (fail-closed) meanwhile. Do not rebind to App 5169606: it cannot be installed on the org without becoming public                                                                                                                                 |
+| Centaur not reviewing in the org                           | Restore the C1 alias config; `centaur:rereview` the affected PRs                                                                                                                                                                                                                         |
+| Organisation itself unacceptable                           | Transferring back as `dimakis/mitzo` will likely be refused because the name is retired. The only route back is `gh api -X POST repos/$ORG/mitzo/transfer -f new_owner=dimakis -f new_name=<new-name>`, which renames everything again. Treat the transfer as the **point of no return** |
+
+Post-classic rollback (remove only the queue rule):
+
+```bash
+id=<ruleset-id>
+gh api repos/$ORG/mitzo/rulesets/$id > ruleset-before-rollback.json
+jq '{name, target, enforcement, conditions, bypass_actors,
+     rules: [.rules[] | select(.type != "merge_queue")]}' ruleset-before-rollback.json |
+  gh api -X PUT repos/$ORG/mitzo/rulesets/$id --input -
+gh api repos/$ORG/mitzo/rules/branches/main --jq '[.[].type]'   # no merge_queue
+```
 
 ## 9. Open questions for Dimitri
 
