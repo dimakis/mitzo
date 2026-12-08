@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CodexLifecycleTransport } from '../codex-app-server-client.js';
 import type { FrozenHostCodexBootstrapLease } from '../frozen-host-codex-bootstrap.js';
 import { OwnedCodexLifecycleBridge } from '../owned-codex-lifecycle-bridge.js';
+import { HostToolAdmissionDeadline } from '../host-tool-admission-deadline.js';
 import { createCodexNativeApprovalHandler } from '../codex-native-approvals.js';
 import { SessionRegistry } from '../session-registry.js';
 import { resolvePending } from '../permissions.js';
@@ -443,7 +444,7 @@ describe('owned Codex lifecycle bridge', () => {
     expect(f.lease.assertCurrent).not.toHaveBeenCalled();
     expect(f.owner.onRequest).toHaveBeenCalledOnce();
   });
-  it('bounds stalled admission and cannot dispatch after its deadline', async () => {
+  it('refuses only the tool call whose admission exceeds its bound and keeps the turn alive', async () => {
     vi.useFakeTimers();
     const f = fixture();
     let release!: () => void;
@@ -455,27 +456,51 @@ describe('owned Codex lifecycle bridge', () => {
     );
     const bridge = new OwnedCodexLifecycleBridge(() => f.lease, { admissionTimeoutMs: 100 });
     bridge.attach(f.owner);
-    const pending = expect(
-      bridge.lifecycle.onRequest('item/tool/call', {}, new AbortController().signal),
-    ).rejects.toThrow('Owned Codex lifecycle unavailable');
+    const refused = bridge.lifecycle
+      .onRequest('item/tool/call', {}, new AbortController().signal)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
     try {
       await vi.advanceTimersByTimeAsync(100);
-      await pending;
-      expect(f.lease.assertToolCurrent).toHaveBeenCalledWith(expect.any(AbortSignal));
-      expect(vi.mocked(f.lease.assertToolCurrent!).mock.calls[0][0].aborted).toBe(true);
-      expect(f.owner.onClose).toHaveBeenCalledWith(
-        expect.objectContaining({
-          category: 'timeout',
-          diagnostic: { reason: 'host_tool_admission_timeout' },
-        }),
-      );
+      const error = await refused;
+      // Retryable, agent-visible refusal with a server-generated reference.
+      expect(error).toBeInstanceOf(CodexHostToolRequestError);
+      expect(error).toMatchObject({
+        category: 'tool_admission_timeout',
+        diagnosticId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      });
+      // The in-flight admission work was cancelled with the deadline reason.
+      const admissionSignal = vi.mocked(f.lease.assertToolCurrent!).mock.calls[0][0] as AbortSignal;
+      expect(admissionSignal.aborted).toBe(true);
+      expect(admissionSignal.reason).toBeInstanceOf(HostToolAdmissionDeadline);
+      // Neither the transport nor the lease was closed.
+      expect(f.owner.onClose).not.toHaveBeenCalled();
+      expect(f.lease.close).not.toHaveBeenCalled();
       release();
       await Promise.resolve();
       expect(f.owner.onRequest).not.toHaveBeenCalled();
-      expect(f.lease.close).toHaveBeenCalledOnce();
+      // The same turn's next tool call is admitted and dispatched normally.
+      vi.mocked(f.lease.assertToolCurrent!).mockImplementation(async () => {});
+      await bridge.lifecycle.onRequest('item/tool/call', {}, new AbortController().signal);
+      expect(f.owner.onRequest).toHaveBeenCalledOnce();
+      expect(f.owner.onClose).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
+  });
+  it('keeps closing the transport when the admission fails for any other reason', async () => {
+    const f = fixture();
+    f.lease.assertToolCurrent = vi.fn(async () => {
+      throw Error('topology changed');
+    });
+    f.bridge.attach(f.owner);
+    await expect(
+      f.bridge.lifecycle.onRequest('item/tool/call', {}, new AbortController().signal),
+    ).rejects.toThrow('Owned Codex lifecycle unavailable');
+    expect(f.lease.close).toHaveBeenCalledOnce();
+    expect(f.owner.onRequest).not.toHaveBeenCalled();
   });
   it('hands the existing preflight client to exactly one owner without initializing or launching it', () => {
     const f = fixture();

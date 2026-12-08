@@ -1,16 +1,18 @@
 import {
   CodexServerRequestResolvedError,
   CodexTurnCompletedError,
-  CodexTransportError,
   CodexHostToolRequestError,
   type CodexLifecycleTransport,
 } from './codex-app-server-client.js';
 import type { FrozenHostCodexBootstrapLease } from './frozen-host-codex-bootstrap.js';
+import { HostToolAdmissionDeadline } from './host-tool-admission-deadline.js';
+import { createLogger } from './logger.js';
 import { observeLocalCodexPhase } from './local-codex-observation.js';
 import { findSessionRuntimeError } from './session-runtime-error.js';
 import { codexLifecycleFailure } from './codex-lifecycle-failure.js';
 import { withWorkspaceCheckScope } from './workspace-check-scope.js';
 
+const log = createLogger('owned-codex-lifecycle-bridge');
 const unavailable = () => new Error('Owned Codex lifecycle unavailable');
 
 /** Installs native lifecycle restrictions before bootstrap, then hands that exact
@@ -178,6 +180,19 @@ export class OwnedCodexLifecycleBridge {
             this.assertCurrentSync();
             return result;
           } catch (error) {
+            // An admission over its bound refuses this call only, provided the
+            // request, transport and original lease are all still current.
+            if (stage === 'host_tool_admission' && error instanceof HostToolAdmissionDeadline) {
+              let current = false;
+              try {
+                signal.throwIfAborted();
+                current = !this.#closed && this.assertCurrentSync() === originalLease;
+              } catch {
+                /* A changed owner keeps the existing retirement below. */
+              }
+              if (current)
+                throw new CodexHostToolRequestError('tool_admission_timeout', error.diagnosticId);
+            }
             let safelyRefused = false;
             if (preExecutionRefusal !== undefined && error === preExecutionRefusal) {
               try {
@@ -233,15 +248,20 @@ export class OwnedCodexLifecycleBridge {
   private async admit(lease: FrozenHostCodexBootstrapLease, signal: AbortSignal): Promise<void> {
     const controller = new AbortController();
     const current = AbortSignal.any([signal, this.#abort.signal, controller.signal]);
+    const boundMs = this.options.admissionTimeoutMs ?? 15_000;
     const timer = setTimeout(() => {
-      const error = new CodexTransportError('timeout', {
-        reason: 'host_tool_admission_timeout',
+      // Over its bound, an admission refuses only this tool call: the
+      // in-flight check is cancelled with a deadline reason that owners treat
+      // as benign (no lease retirement), the transport and turn stay alive,
+      // and the next call re-validates in full (operator decision, 8 Dec).
+      const deadline = new HostToolAdmissionDeadline(boundMs);
+      log.warn('Host tool admission exceeded its bound; refusing this call only', {
+        code: deadline.code,
+        diagnosticId: deadline.diagnosticId,
+        boundMs,
       });
-      // Retain the cause before cancellation makes the physical reader retire
-      // its lease and synchronously reenter with a generic transport closure.
-      this.close(error);
-      controller.abort(error);
-    }, this.options.admissionTimeoutMs ?? 15_000);
+      controller.abort(deadline);
+    }, boundMs);
     let abort: () => void = () => {};
     try {
       await Promise.race([

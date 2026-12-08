@@ -37,6 +37,7 @@ import {
 } from './host-codex-custody.js';
 import { join } from 'node:path';
 import { codexPrivateDirectory } from './codex-private-path.js';
+import { abortedByAdmissionDeadline } from './host-tool-admission-deadline.js';
 const Runtime = z.strictObject({
   hostId: z.string().min(1).max(200),
   runtimeContractRevision: z.string().min(1).max(200),
@@ -659,6 +660,9 @@ export class FrozenHostCodexBootstrapAuthority implements OrdinaryLocalCodexBoot
           );
           current();
         } catch (error) {
+          // An admission deadline cancels this check without retiring the
+          // lease: no tool runs, and the next admission re-validates in full.
+          if (abortedByAdmissionDeadline(signal)) throw signal.reason;
           throw retireValidation(error, stage, signal.aborted);
         }
       };
@@ -840,6 +844,9 @@ export class FrozenHostCodexBootstrapAuthority implements OrdinaryLocalCodexBoot
           await revalidate();
           current();
         } catch (error) {
+          // A read cancelled by an admission deadline stops (the finally below
+          // retires its lifetime, helper and scratch) without retiring the lease.
+          if (abortedByAdmissionDeadline(operationSignal)) throw operationSignal.reason;
           closeLease();
           throw unavailable(error);
         } finally {

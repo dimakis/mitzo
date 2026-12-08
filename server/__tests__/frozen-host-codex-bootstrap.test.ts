@@ -32,6 +32,7 @@ import {
   runtimeFailureMessage,
 } from '@mitzo/protocol';
 import * as topologyTransport from '../sandboxed-command.js';
+import { HostToolAdmissionDeadline } from '../host-tool-admission-deadline.js';
 const roots: string[] = [];
 const deployment = vi.hoisted(() => ({ controller: false }));
 const apiKeys = vi.hoisted(() => ({
@@ -1651,6 +1652,72 @@ it('forwards the tool admission cancellation signal to workspace validation', as
       const admission = new AbortController();
       await lease.assertToolCurrent!(admission.signal);
       expect(workspace).toHaveBeenLastCalledWith(f.expected, admission.signal);
+    });
+  } finally {
+    f.authority.currentLease()?.close();
+    f.store.close();
+  }
+});
+
+it('stops a workspace check cancelled by an admission deadline without retiring the lease', async () => {
+  const f = fixture();
+  const onClose = vi.fn();
+  // Bootstrap qualification runs one check too; only the admission under test is slow.
+  let slow = false;
+  Object.assign(f.options, {
+    lifecycle: { onNotification: vi.fn(), onRequest: vi.fn(), onClose },
+    // The 7 Dec shape: the workspace check is still running when admission's bound ends.
+    assertToolSelectionCurrent: (_expected: unknown, signal: AbortSignal) =>
+      slow
+        ? new Promise<void>((_, reject) => {
+            if (signal.aborted) reject(signal.reason);
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+          })
+        : Promise.resolve(),
+  });
+  try {
+    await f.authority.withBootstrap(f.expected, f.claim, async (lease) => {
+      const admission = new AbortController();
+      slow = true;
+      const checking = lease.assertToolCurrent!(admission.signal);
+      const deadline = new HostToolAdmissionDeadline(15_000);
+      admission.abort(deadline);
+      await expect(checking).rejects.toBe(deadline);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(f.rpc.close).not.toHaveBeenCalled();
+      // The next admission on the same lease re-validates and succeeds.
+      slow = false;
+      await expect(lease.assertToolCurrent!(new AbortController().signal)).resolves.toBeUndefined();
+      expect(f.rpc.close).not.toHaveBeenCalled();
+    });
+  } finally {
+    f.authority.currentLease()?.close();
+    f.store.close();
+  }
+});
+
+it('ends a physical workspace read cancelled by an admission deadline without closing the lease', async () => {
+  const f = fixture();
+  try {
+    await f.authority.withBootstrap(f.expected, f.claim, async (lease) => {
+      const admission = new AbortController();
+      let readSignal: AbortSignal | undefined;
+      const reading = lease.withQualifiedWorkspaceReadOwner!(admission.signal, (owner) => {
+        readSignal = owner.signal;
+        return new Promise<void>((_, reject) =>
+          owner.signal.addEventListener('abort', () => reject(owner.signal.reason), {
+            once: true,
+          }),
+        );
+      });
+      await vi.waitFor(() => expect(readSignal).toBeDefined());
+      const deadline = new HostToolAdmissionDeadline(15_000);
+      admission.abort(deadline);
+      await expect(reading).rejects.toBe(deadline);
+      // The read's own lifetime ended; the lease and its physical client did not.
+      expect(readSignal!.aborted).toBe(true);
+      expect(f.rpc.close).not.toHaveBeenCalled();
+      await expect(lease.assertToolCurrent!(new AbortController().signal)).resolves.toBeUndefined();
     });
   } finally {
     f.authority.currentLease()?.close();
