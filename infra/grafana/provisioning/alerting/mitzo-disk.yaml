@@ -1,0 +1,95 @@
+# Disk alerts for the free-space floor, the gauge itself and the retention policy.
+# Data comes from the structured logs the server sends to Loki (module disk-guard
+# and disk-retention). Alerts show in Grafana > Alerting; add a contact point
+# there to route them to a phone.
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: mitzo-disk
+    folder: Mitzo
+    interval: 1m
+    rules:
+      - uid: mitzo-disk-below-floor
+        title: Mitzo disk below free-space floor
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 900, to: 0 }
+            datasourceUid: P8E80F9AEF21F6940
+            model:
+              refId: A
+              queryType: instant
+              expr: 'sum(count_over_time({app="mitzo", module="disk-guard"} |= "disk usage sample" | json | belowFloor="true" [15m]))'
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions: [{ evaluator: { type: gt, params: [0] } }]
+        noDataState: OK
+        execErrState: Error
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: Free disk space is below the floor; new workspaces and sub-agents are refused.
+          description: Check GET /api/disk for bucket sizes and the latest retention decisions.
+      - uid: mitzo-disk-gauge-silent
+        title: Mitzo disk gauge silent
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 1800, to: 0 }
+            datasourceUid: P8E80F9AEF21F6940
+            model:
+              refId: A
+              queryType: instant
+              expr: 'sum(count_over_time({app="mitzo", module="disk-guard"} |= "disk usage sample" [30m]))'
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions: [{ evaluator: { type: lt, params: [1] } }]
+        # No samples means the server or its log transport has stopped.
+        noDataState: Alerting
+        execErrState: Error
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: No disk samples for 30 minutes; the server or its logger may have stopped.
+      - uid: mitzo-disk-retention-failed
+        title: Mitzo disk retention decisions failing
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 21600, to: 0 }
+            datasourceUid: P8E80F9AEF21F6940
+            model:
+              refId: A
+              queryType: instant
+              expr: 'sum(count_over_time({app="mitzo", module="disk-retention"} |= "disk retention decision failed" [6h]))'
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions: [{ evaluator: { type: gt, params: [0] } }]
+        noDataState: OK
+        execErrState: Error
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: Some retention decisions failed; the affected workspaces were kept.
+          description: See the Disk retention decisions panel for the failing stage and code.

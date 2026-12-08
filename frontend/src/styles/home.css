@@ -259,14 +259,45 @@
 .today-heading .workspace-heading-actions {
   flex-shrink: 0;
 }
-@media (min-width: 1100px) {
-  .today-home-grid {
-    display: grid;
+/*
+ * Today layout. The grid answers its own width, not the viewport: a wide window
+ * with side panels open can still leave a narrow page. One column (seats, Needs
+ * you, Pinned, Recent, briefing); from 56rem the seats band spans the page and
+ * Needs you sits beside the briefing with Pinned and Recent below it.
+ */
+.today-home-grid {
+  container: today-home / inline-size;
+}
+.today-home-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.today-home-layout > .cos-seats {
+  display: contents;
+}
+@container today-home (min-width: 56rem) {
+  .today-home-layout {
     grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
-    gap: var(--space-6);
+    grid-template-rows: auto auto 1fr;
+    grid-template-areas:
+      'seats seats'
+      'needs brief'
+      'main brief';
+    column-gap: var(--space-6);
   }
-  .home-brief {
-    margin-top: 0;
+  .today-home-layout .cos-seat-band {
+    grid-area: seats;
+  }
+  .today-home-layout .cos-seat-needs {
+    grid-area: needs;
+  }
+  .today-home-layout .today-home-main {
+    grid-area: main;
+  }
+  .today-home-layout .home-brief {
+    grid-area: brief;
+    /* Top edge level with Needs you. */
+    margin-top: var(--space-3);
   }
 }
 @media (max-width: 380px) {

@@ -75,6 +75,20 @@ export async function observePodmanRuntimeImage(
     throw new Error('Runtime source immutable image digest unavailable');
   return digest as string;
 }
+/** Reviewed runtime images a retained sandbox may migrate from. Add an image
+ * only once a later lock replaces it, so its sandboxes can reach the new one.
+ * - b89016…: the Codex 0.160.0 unified base runtime (pre-knowledge).
+ * - 333934…: localhost/mitzo-mgmt-runtime:knowledge-5fad397b-0af5cff8-20261030,
+ *   the production stack lock's runtime digest from 30 October 2026 through
+ *   Deploy 3. Admitted ahead of the Codex 0.171.0 image rebuild (Dimitri,
+ *   30 November 2026) so its sandboxes and migrations committed to it stay
+ *   resumable; see docs/features/codex-runtime-0.171.0.md.
+ */
+export const reviewedRetainedMigrationSourceImages: readonly string[] = Object.freeze([
+  'sha256:b89016abe4c17850ee31e2c4613697f6a4871356953952b0edcdb4fdfb8db624',
+  'sha256:333934e31cff714365b917973c33a9ce97503f4ebf5dae96f5f46cd9f8ea3af7',
+]);
+
 /** Invoked under the startup/resume lifecycle reservation, before any app-server starts.
  * Capture's strict process scan supplies the actual source-writer barrier. */
 async function prepareRetainedRuntimeMigrationFenced(
@@ -98,7 +112,7 @@ async function prepareRetainedRuntimeMigrationFenced(
   if (!/^sha256:[a-f0-9]{64}$/.test(targetImage))
     throw new Error('Retained migration target digest is invalid');
   const targetPolicy = policyHash(verifiedOpenShellPolicy(config));
-  const supported = ['sha256:b89016abe4c17850ee31e2c4613697f6a4871356953952b0edcdb4fdfb8db624'];
+  const supported = reviewedRetainedMigrationSourceImages;
   const root = join(
     input.privateDirectory,
     'runtime-migrations',

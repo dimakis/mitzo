@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -16,7 +17,7 @@ import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
-import type { Readable } from 'node:stream';
+import type { Readable, Writable } from 'node:stream';
 import { createLogger } from './logger.js';
 import {
   HOST_GITHUB_TOKEN_TRANSFER,
@@ -62,6 +63,10 @@ import { getCredentialConnectionsRuntime } from './credential-connections-runtim
 import type { SandboxWorkerPayload } from './sandboxed-command-worker.js';
 import { telosPrivateStorageRoots } from './telos-private-paths.js';
 import {
+  operatorCredentialStoreRoots,
+  withinHomeCredentialStore,
+} from './home-credential-stores.js';
+import {
   workspaceRuntimeAuthorityPaths,
   workspaceRuntimePrivateFiles,
   workspaceRuntimeSelectorEntries,
@@ -82,6 +87,38 @@ function selectorWritePattern(entry: string): string {
   while (index >= 0 && !/[a-zA-Z0-9]/.test(name[index]!)) index--;
   if (index < 0) throw new Error('SDK runtime selector requires a literal filename');
   return join(parent, name.slice(0, index) + '[' + name[index] + ']' + name.slice(index + 1));
+}
+
+/** The worker reads its launch payload from this inherited descriptor, never
+ * from a file. Mirrors sandboxed-command-worker.ts; a test pins the two. */
+export const SDK_LAUNCH_PAYLOAD_DESCRIPTOR = '--launch-payload-fd=3';
+
+/** Every SDK launch keeps its private launch files and its scratch below one
+ * owner-only parent. Each launch profile denies reads of the whole parent and
+ * re-allows only its own scratch, so no session can list or read another's
+ * directories, without enumerating which sessions exist at launch time. */
+const SDK_SESSIONS_DIRECTORY = 'mitzo-sdk-sessions';
+/** Earlier releases created launch and scratch directories directly in the
+ * shared temporary root. Deny them too, including any left by a crash. */
+const LEGACY_SDK_SESSION_PATTERNS = ['mitzo-sdk-sandbox-*', 'mitzo-sdk-scratch-*'];
+
+function sdkSessionsRoot(): { root: string; legacyPatterns: string[] } {
+  const temporaryRoot = canonical(tmpdir());
+  validatePath(temporaryRoot);
+  const root = join(temporaryRoot, SDK_SESSIONS_DIRECTORY);
+  try {
+    mkdirSync(root, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  const status = lstatSync(root);
+  if (!status.isDirectory() || status.uid !== process.getuid?.())
+    throw new Error('SDK session directory must be a directory owned by the controller');
+  if ((status.mode & 0o077) !== 0) chmodSync(root, 0o700);
+  return {
+    root,
+    legacyPatterns: LEGACY_SDK_SESSION_PATTERNS.map((name) => join(temporaryRoot, name)),
+  };
 }
 
 /** Canonical private paths are physical; a missing path keeps file protection. */
@@ -222,6 +259,12 @@ function createSdkBoundary(
   const privateEnvironmentPatterns = ['.env.before-runtime-*', '.env.runtime-*'].map((name) =>
     join(environmentRoot, name),
   );
+  // Operator credential stores are read- and list-denied for every launch,
+  // independent of Keychain enrollment. Writes are already default-denied.
+  const homeCredentialRoots = Object.freeze([
+    ...new Set(operatorCredentialStoreRoots(homedir()).map(canonical)),
+  ]);
+  homeCredentialRoots.forEach(validatePath);
   let readProjection: Readonly<SdkRepositoryReadProjection> | undefined;
   return {
     credentialIsolation,
@@ -262,10 +305,11 @@ function createSdkBoundary(
       runtime.writeRoots.forEach((root) => authority.capture(root));
       selectedWriteRoots.forEach((root) => authority.capture(root));
       runtime.selectors.forEach((entry) => authority.capture(dirname(entry)));
-      const temporary = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-sdk-sandbox-')));
-      // Keep provider/command scratch separate from the unreadable policy and
-      // other sessions' temporary files. Children inherit this exact directory.
-      const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'mitzo-sdk-scratch-')));
+      const sessions = sdkSessionsRoot();
+      const temporary = realpathSync(mkdtempSync(join(sessions.root, 'launch-')));
+      // Keep provider/command scratch separate from the unreadable launch files.
+      // Children inherit this exact directory; other sessions cannot read it.
+      const scratch = realpathSync(mkdtempSync(join(sessions.root, 'scratch-')));
       // Vertex retains the SDK's default history directory when no explicit
       // account directory was selected. Do not grant its entire home directory.
       const accountDirectory = canonical(
@@ -278,6 +322,34 @@ function createSdkBoundary(
       for (const root of writableRoots)
         if (root !== '/' && (root !== accountDirectory || existsSync(root)))
           authority.capture(root);
+      // Deny-by-default home credential stores. Only this provider's own
+      // workspace, account directory, global config file (when no account
+      // directory was selected) and Vertex credential file are re-allowed;
+      // sibling accounts and every other store stay unreadable and unlistable.
+      const providerPaths = runtimeOnly
+        ? []
+        : [
+            ...writableRoots,
+            ...(options.env?.CLAUDE_CONFIG_DIR
+              ? []
+              : [join(options.env?.HOME ?? homedir(), '.claude.json')]),
+            ...(options.env?.GOOGLE_APPLICATION_CREDENTIALS
+              ? [options.env.GOOGLE_APPLICATION_CREDENTIALS]
+              : []),
+          ]
+            .filter((path) => isAbsolute(path))
+            .map(canonical);
+      const homeReadDenials = runtimeOnly ? [] : homeCredentialRoots;
+      const homeReadAllowances = providerPaths.filter((path) =>
+        withinHomeCredentialStore(path, homeReadDenials),
+      );
+      homeReadAllowances.forEach(validatePath);
+      // Writes are already outside allowWrite; also refuse them explicitly
+      // unless the store holds this launch's own writable account directory.
+      const homeWriteDenials = homeReadDenials.filter(
+        (root) =>
+          !writableRoots.some((path) => path !== '/' && withinHomeCredentialStore(path, [root])),
+      );
       const cleanup = () => {
         for (const path of [temporary, scratch]) {
           try {
@@ -295,7 +367,6 @@ function createSdkBoundary(
       // init/clone, so give setup an empty, immutable template instead.
       const gitTemplate = join(temporary, 'git-template');
       mkdirSync(gitTemplate, { mode: 0o500 });
-      const policy = join(temporary, 'policy.json');
       const bootstrapConfig = join(temporary, 'tsconfig.json');
       writeFileSync(bootstrapConfig, '{}', { mode: 0o600 });
       const worker = fileURLToPath(
@@ -367,7 +438,7 @@ function createSdkBoundary(
           readableRoots: ['/'],
           deniedRoots: launchDeniedRoots,
           workspaceRoots: writableRoots,
-          temporaryRoots: [temporary],
+          temporaryRoots: [sessions.root],
         })
           ? githubReads
           : undefined;
@@ -383,14 +454,22 @@ function createSdkBoundary(
         env: targetEnv,
         config: {
           filesystem: {
-            denyRead: [...launchDeniedRoots, ...privateEnvironmentPatterns, temporary],
-            allowRead: [gitTemplate],
+            denyRead: [
+              ...launchDeniedRoots,
+              ...homeReadDenials,
+              ...privateEnvironmentPatterns,
+              ...sessions.legacyPatterns,
+              sessions.root,
+              temporary,
+            ],
+            allowRead: [gitTemplate, scratch, ...homeReadAllowances],
             allowWrite: writableRoots,
             // The worker adds an immutable OS fence around Git metadata:
             // only repositories inside this launch's workspace may change.
             allowGitConfig: true,
             denyWrite: [
               ...launchDeniedRoots,
+              ...homeWriteDenials,
               ...privateEnvironmentPatterns,
               ...runtime.writeRoots,
               ...selectedWriteRoots,
@@ -446,11 +525,12 @@ function createSdkBoundary(
           allowPty: nativeLogin,
         },
       };
-      writeFileSync(policy, JSON.stringify(payload), { mode: 0o600 });
       let child;
       try {
         authority.verify();
-        child = spawn(process.execPath, [...workerArgs, policy], {
+        // The payload holds the target environment. It crosses to the worker on
+        // an inherited pipe and is never written to disk, argv or environment.
+        child = spawn(process.execPath, [...workerArgs, SDK_LAUNCH_PAYLOAD_DESCRIPTOR], {
           cwd: gitWorkRoot,
           env: {
             PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
@@ -461,10 +541,33 @@ function createSdkBoundary(
             ...(hostGithub ? { [HOST_GITHUB_TOKEN_TRANSFER]: hostGithub.token } : {}),
           },
           detached: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
+          stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
         });
-        const literalDenials = Object.freeze([...launchDeniedRoots, temporary]);
-        const patternDenials = Object.freeze([...privateEnvironmentPatterns]);
+        const transfer = child.stdio[3] as Writable | null;
+        if (!transfer) throw new Error('SDK launch payload descriptor unavailable');
+        const workerPid = child.pid;
+        transfer.on('error', (cause: Error) => {
+          // The worker fails closed on an incomplete payload; keep the cause visible.
+          log.warn('SDK launch payload transfer failed', {
+            stage: 'sdk_launch_transfer',
+            code: 'sdk_launch_payload_transfer_failed',
+            pid: workerPid,
+            err: cause,
+          });
+        });
+        transfer.end(JSON.stringify(payload));
+        // The read projection omits this provider's own account re-allowance;
+        // repository helpers never need a model account or credential store.
+        const literalDenials = Object.freeze([
+          ...launchDeniedRoots,
+          ...homeReadDenials,
+          sessions.root,
+          temporary,
+        ]);
+        const patternDenials = Object.freeze([
+          ...privateEnvironmentPatterns,
+          ...sessions.legacyPatterns,
+        ]);
         const originalRuntime = JSON.stringify(runtime);
         const snapshot = Object.freeze({
           kind: 'sdk-default-read-deny-only-v1' as const,

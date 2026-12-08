@@ -50,11 +50,16 @@ export function RequestDetail({
   item,
   onRespond,
   busy,
+  decisions,
 }: {
   item: MitzoNotification;
   onRespond: (decision: 'once' | 'always' | 'deny', answers?: QuestionAnswers) => void;
   busy: boolean;
+  /** Narrows the offered decisions (for example Today's Needs you); never widens them. */
+  decisions?: ReadonlyArray<'once' | 'always' | 'deny'>;
 }) {
+  const offers = (decision: 'once' | 'always' | 'deny') =>
+    !decisions || decisions.includes(decision);
   const [selections, setSelections] = useState<QuestionAnswers>({});
   const [written, setWritten] = useState<Record<string, string>>({});
   const request = item.request;
@@ -173,7 +178,7 @@ export function RequestDetail({
               {item.expiresAt ? `Expires ${timestamp(item.expiresAt)}` : 'Waiting for a decision'}
             </p>
             <div className="notification-actions">
-              {request?.approvalScope !== 'conversation' && (
+              {request?.approvalScope !== 'conversation' && offers('once') && (
                 <button
                   className="notification-button"
                   disabled={busy || (!!request?.questions && !complete)}
@@ -182,22 +187,27 @@ export function RequestDetail({
                   {request?.questions ? 'Send answer' : 'Allow once'}
                 </button>
               )}
-              {request && !request.questions && request.allowSessionGrant !== false && (
+              {request &&
+                !request.questions &&
+                request.allowSessionGrant !== false &&
+                offers('always') && (
+                  <button
+                    className="notification-button"
+                    disabled={busy}
+                    onClick={() => onRespond('always')}
+                  >
+                    {sessionSearch ? 'Allow searches for this session' : 'Allow for session'}
+                  </button>
+                )}
+              {offers('deny') && (
                 <button
                   className="notification-button"
                   disabled={busy}
-                  onClick={() => onRespond('always')}
+                  onClick={() => onRespond('deny')}
                 >
-                  {sessionSearch ? 'Allow searches for this session' : 'Allow for session'}
+                  {request?.questions ? 'Cancel' : 'Deny'}
                 </button>
               )}
-              <button
-                className="notification-button"
-                disabled={busy}
-                onClick={() => onRespond('deny')}
-              >
-                {request?.questions ? 'Cancel' : 'Deny'}
-              </button>
             </div>
           </>
         ) : (

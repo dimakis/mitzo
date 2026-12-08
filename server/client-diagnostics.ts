@@ -1,5 +1,6 @@
 import express, { type ErrorRequestHandler, type RequestHandler } from 'express';
 import { z } from 'zod';
+import { TRANSPORT_RESET_REASONS } from '@mitzo/protocol';
 import { createLogger } from './logger.js';
 
 const log = createLogger('client-diagnostics');
@@ -28,9 +29,10 @@ export function clientBuildHeader(build: () => string | null): RequestHandler {
   };
 }
 
-// Boot, error and unreadable-response beacons from the web/iOS client. They
-// carry the bundle build, stack frames and response structure only: never
-// error messages, response values, chat content or credentials.
+// Boot, error, unreadable-response and chat-stream reset beacons from the
+// web/iOS client. They carry the bundle build, stack frames, response
+// structure and stable reason codes only: never error messages, response
+// values, session identifiers, chat content or credentials.
 const ClientContext = {
   build: z.object({
     sha: z.string().regex(/^(?:[a-f0-9]{7,40}|unknown)$/),
@@ -53,6 +55,13 @@ const ClientEvent = z.discriminatedUnion('kind', [
     source: z.enum(['window_error', 'unhandled_rejection', 'error_boundary', 'boot']),
     errorName: z.string().regex(/^[\w$.]{1,64}$/),
     frames: z.array(z.string().max(300)).max(10).default([]),
+  }),
+  // A replaced chat stream detaches the sessions it watched; name the reason.
+  z.object({
+    kind: z.literal('transport_reset'),
+    ...ClientContext,
+    reason: z.enum(TRANSPORT_RESET_REASONS),
+    watchedSessions: z.number().int().nonnegative().max(1000),
   }),
   // A successful server response this client's schemas rejected: usually release skew.
   z.strictObject({
@@ -119,6 +128,13 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
       uptimeMs: event.uptimeMs,
     };
     if (event.kind === 'boot') log.info('Client booted', { code: 'client_boot', ...context });
+    else if (event.kind === 'transport_reset')
+      log.info('Client chat stream reset', {
+        code: 'client_transport_reset',
+        reason: event.reason,
+        watchedSessions: event.watchedSessions,
+        ...context,
+      });
     else if (event.kind === 'response_invalid')
       log.warn('Client could not read a server response', {
         code: 'client_response_invalid',

@@ -378,6 +378,50 @@ it('keeps an admitted message saved and reports a bounded reconnect failure', as
   );
 });
 
+it('carries a reply quote through an interrupt into the sent Codex prompt', async () => {
+  vi.restoreAllMocks();
+  const sessionId = 'codex-interrupt-reply';
+  chat.eventStore.upsertSession({ sessionId, cwd: root });
+  chat.eventStore.append(sessionId, 'user_message', {
+    v: 2,
+    type: 'user_message',
+    messageId: 'reply-source',
+    text: 'The earlier message being quoted',
+  });
+  vi.spyOn(chat.registry, 'get').mockReturnValue({
+    inputQueue: {},
+    queryInstance: { interrupt: vi.fn() },
+    sessionId,
+    cwd: root,
+    transport: { send: vi.fn(), isOpen: () => true },
+    observers: new Set(),
+  } as unknown as ManagedSession);
+  await expect(
+    chat.interruptChat(
+      'c',
+      'Change of plan',
+      undefined,
+      undefined,
+      'reply-interrupt',
+      undefined,
+      undefined,
+      undefined,
+      'reply-source',
+    ),
+  ).resolves.toBe(true);
+  expect(runtime.interrupt).toHaveBeenCalledOnce();
+  expect(runtime.admitExplicitSend).toHaveBeenCalledOnce();
+  const sent = runtime.admitExplicitSend.mock.calls[0][0] as { id: string; prompt: string };
+  expect(sent.id).toBe('reply-interrupt');
+  expect(sent.prompt).toContain('<mitzo_message_reply>');
+  expect(sent.prompt).toContain('The earlier message being quoted');
+  expect(sent.prompt).toContain('New user message:\nChange of plan');
+  expect(chat.eventStore.getMessageReplyContext(sessionId, 'reply-interrupt')).toMatchObject({
+    messageId: 'reply-source',
+    text: 'The earlier message being quoted',
+  });
+});
+
 it.each(['rejected', 'cancelled'] as const)(
   'keeps a retained but %s native send idle without needing a provider result',
   async (outcome) => {

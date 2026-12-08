@@ -215,6 +215,23 @@ export interface PermissionHandlerOptions {
   assertCurrentSync?(): void;
 }
 
+const permissionWaitSettledListeners = new Set<() => void>();
+/**
+ * Observe every human permission wait settling, whatever its outcome
+ * (approved, denied, expired or cancelled). Hosts use it to void state that
+ * must not survive a wait of unbounded length, such as a request-scoped
+ * workspace check. Listeners must be synchronous and must not throw: a
+ * throwing listener fails that decision visibly rather than being ignored.
+ * Returns the unsubscribe function.
+ */
+export function onPermissionWaitSettled(listener: () => void): () => void {
+  permissionWaitSettledListeners.add(listener);
+  return () => permissionWaitSettledListeners.delete(listener);
+}
+function notifyPermissionWaitSettled(): void {
+  for (const listener of [...permissionWaitSettledListeners]) listener();
+}
+
 export function buildPermissionHandler(
   clientId: string,
   registry: SessionRegistry,
@@ -234,6 +251,22 @@ export function buildPermissionHandler(
       forcePrompt?: boolean;
       /** Allow a forced prompt to honor an explicit session-wide grant. */
       allowSessionGrant?: boolean;
+      /**
+       * Host-owned mode policy admission (never from tool input or a permission
+       * response). Applies only after mode, skill, workspace and authority checks
+       * pass, is re-observed synchronously at admission, and records a `policy`
+       * audit event carrying `scope` (unless `audit` is false, for reads that
+       * keep only their `evaluated` event). A lapsed policy refuses without a
+       * card so the caller can re-evaluate once. `readOnly` declares that the
+       * host classified this exact call as a read; only then may it cross Ask's
+       * read-only ceiling, and only through this no-card admission.
+       */
+      hostPolicy?: {
+        readonly scope: string;
+        readonly audit?: boolean;
+        readonly readOnly?: boolean;
+        isCurrent(): boolean;
+      };
       /** Server-owned operation/service identity; never taken from a permission response. */
       sessionGrantKey?: string;
       /** Trusted host-owned correlated grant; shared mode, skill and workspace
@@ -539,13 +572,25 @@ export function buildPermissionHandler(
       questions = parsed.data.map((question) => ({ id: question.question, ...question }));
     }
 
+    // A host-classified read (for example TelosManageItem operation read) can
+    // only resolve through the no-card host policy below, never a card or grant.
+    // Limited to Telos tools, its only classifier, so a future misuse elsewhere
+    // cannot widen Ask.
+    const hostReadOnly =
+      opts.hostPolicy?.readOnly === true &&
+      /^(mcp__telos__)?Telos[A-Z]/.test(toolName) &&
+      !questions &&
+      !nativeApproval &&
+      !telosReview &&
+      !onDecision;
     // Ask is a harness-enforced ceiling, including cached grants and providers
     // without a native read-only mode. Check before any on-demand worktree write.
     const askDenial = (): PermissionResult | undefined =>
       !nativeApproval &&
       !questions &&
       effectivePermissionMode(session) === 'ask' &&
-      !isReadOnlyTool(toolName)
+      !isReadOnlyTool(toolName) &&
+      !hostReadOnly
         ? {
             behavior: 'deny',
             message:
@@ -589,6 +634,33 @@ export function buildPermissionHandler(
       shouldAutoAllow(toolName, effectivePermissionMode(session))
     ) {
       return { behavior: 'allow', updatedInput: _toolInput };
+    }
+
+    const hostPolicy = opts.hostPolicy;
+    if (hostPolicy && !questions && !nativeApproval && !telosReview && !onDecision) {
+      if (
+        typeof hostPolicy.scope === 'string' &&
+        hostPolicy.scope.trim() &&
+        hostPolicy.isCurrent() === true
+      ) {
+        if (hostPolicy.audit !== false)
+          recordPermissionAudit({
+            phase: 'policy',
+            time: Date.now(),
+            sessionId: session.sessionId,
+            toolName,
+            toolUseID: opts.toolUseID,
+            approvalScope: hostPolicy.scope,
+            outcome: 'allowed',
+          });
+        return { behavior: 'allow', updatedInput: _toolInput };
+      }
+      // A lapsed policy never becomes a card here: the caller re-evaluates
+      // through its ordinary path, so one call cannot show two cards.
+      return {
+        behavior: 'deny',
+        message: 'Session mode changed during approval; re-evaluating this request.',
+      };
     }
 
     // A user session grant satisfies a forced ask prompt, while mode, skill and
@@ -929,7 +1001,7 @@ export function buildPermissionHandler(
       for (const transport of registry.getPermissionTransports(session))
         transportSend(transport, event);
     });
-    return withToolGuardPhase('approval', () => pending);
+    return withToolGuardPhase('approval', () => pending.finally(notifyPermissionWaitSettled));
   };
   return async (...args: Parameters<typeof decide>): Promise<ApprovalPermissionResult> => {
     const sessionId = registry.get(clientId)?.sessionId;

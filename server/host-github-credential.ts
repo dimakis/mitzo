@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { createLogger } from './logger.js';
+import { CHAT_GH_CONFIG_DIRECTORY } from './home-credential-stores.js';
 
 const log = createLogger('host-github-credential');
 
@@ -28,11 +29,13 @@ export type HostGithubCredentialResolver = () => HostGithubCredential | undefine
  * Composes with (never clobbers) an existing GIT_CONFIG_COUNT sequence. The
  * GitHub helper list is reset first so no ambient keychain helper is consulted.
  * Signing is disabled because the owner does not require signed commits and the
- * signing agent is unreachable inside the sandbox. */
+ * signing agent is unreachable inside the sandbox. gh is pointed away from the
+ * denied ~/.config/gh store: an unreadable existing config makes gh exit. */
 export function hostGithubEnvironment(gh: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const parsed = Number.parseInt(env.GIT_CONFIG_COUNT ?? '', 10);
   let index = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
   const out: NodeJS.ProcessEnv = {
+    GH_CONFIG_DIR: CHAT_GH_CONFIG_DIRECTORY,
     GH_PROMPT_DISABLED: '1',
     GH_NO_UPDATE_NOTIFIER: '1',
     GIT_TERMINAL_PROMPT: '0',

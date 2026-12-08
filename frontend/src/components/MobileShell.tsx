@@ -19,12 +19,14 @@ const COLLECTION_ROUTES = new Set([
   '/more',
   '/mockups',
   '/sandboxes',
+  '/pull-requests',
   '/terminal',
   '/connections-access',
   '/connections',
   '/settings',
   '/settings/updates',
   '/settings/backups',
+  '/disk',
   '/settings/notifications',
   '/calendar',
   '/notifications',
@@ -55,6 +57,7 @@ function MobileShellLayout({ children }: { children: React.ReactNode }) {
   const collection =
     COLLECTION_ROUTES.has(location.pathname) ||
     location.pathname.startsWith('/todos/') ||
+    location.pathname.startsWith('/pull-requests/') ||
     location.pathname.startsWith('/briefings/') ||
     location.pathname.startsWith('/quotes/');
   if (!isDesktop && collection) {

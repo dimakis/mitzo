@@ -3,6 +3,7 @@ import {
   SessionMessageSendSchema,
   type PrMonitorDeliveryReason,
 } from '@mitzo/protocol';
+import { createHash } from 'node:crypto';
 import { createLogger } from './logger.js';
 import type { AuthSession } from './auth.js';
 import type { PrWakeSource } from './pr-monitor-delivery.js';
@@ -17,7 +18,10 @@ export interface SessionPromptPort {
   maintenanceHeld?(): boolean;
   sessions?(auth: AuthSession): Promise<Array<{ sessionId: string; title: string }>>;
   authorized(auth: AuthSession): boolean;
-  inspect(sessionId: string, auth: AuthSession): Promise<{ busy: boolean }>;
+  inspect(
+    sessionId: string,
+    auth: AuthSession,
+  ): Promise<{ busy: boolean; reason?: SessionPromptDeferral }>;
   deliver(
     delivery: SessionPromptDelivery,
     signal: AbortSignal,
@@ -39,6 +43,35 @@ class PrWakeCancelled extends Error {
     super(reason);
   }
 }
+/** Why a due prompt is waiting. `uncertain_command` needs the recipient's own
+ * receipt reconciliation; nothing here resends or settles it. */
+export type SessionPromptDeferral =
+  | 'recipient_busy'
+  | 'recipient_executing'
+  /** The operator's own queued prompt runs first; this prompt waits behind it. */
+  | 'recipient_user_queued'
+  | 'uncertain_command'
+  | 'maintenance'
+  | 'seat_rotation';
+/** Stable per-timer request ID derived from one operator request (UUID form). */
+function derivedRequestId(requestId: string, timerId: string) {
+  const hex = createHash('sha256').update(`${requestId}:${timerId}`).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+function deliveryFields(delivery: SessionPromptDelivery) {
+  return {
+    deliveryId: delivery.id,
+    commandId: delivery.commandId,
+    kind: delivery.kind,
+    timerId: delivery.timerId,
+    sessionId: delivery.recipientSessionId,
+    senderSessionId: delivery.senderSessionId,
+  };
+}
+/** Error class and message only: no stack, payload or credential material. */
+function diagnosticCause(error: unknown) {
+  return error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 300) : typeof error;
+}
 export function sessionPromptReceipt(delivery: SessionPromptDelivery) {
   return {
     id: delivery.id,
@@ -51,9 +84,24 @@ export function sessionPromptReceipt(delivery: SessionPromptDelivery) {
   };
 }
 
+/**
+ * Chief of Staff seat integration. `route` resolves a seat address
+ * (`seat:<id>`) or a former term's chat to the seat's current term, so peers
+ * keep reaching the seat across rotations. `checkIn` decides whether a due
+ * timer for a seat term would see anything new; an unchanged check-in ends
+ * without a model turn.
+ */
+export interface SessionPromptSeatHooks {
+  route(address: string): { chatId: string; forwardedFrom: string; seat: string } | null;
+  checkIn(delivery: SessionPromptDelivery): 'deliver' | 'skip';
+  /** The PR subscription now lives in this chat (moved with the seat). */
+  prFollows?(subscriptionId: string, chatId: string): boolean;
+}
+
 /** One durable scheduler, shared by human and agent entry points. Timers never
  * keep a model alive; the ordinary command owner admits each eventual prompt. */
 export class SessionPromptService {
+  private seatHooks?: SessionPromptSeatHooks;
   private ticking?: Promise<void>;
   private clock?: ReturnType<typeof setInterval>;
   private closed = false;
@@ -61,6 +109,8 @@ export class SessionPromptService {
   private passiveRun?: Promise<void>;
   private readonly controllers = new Map<string, AbortController>();
   private readonly inFlight = new Map<string, Promise<void>>();
+  /** Last logged wait reason per delivery, so a long wait logs once per change. */
+  private readonly deferrals = new Map<string, SessionPromptDeferral>();
   constructor(
     readonly store: SessionPromptStore,
     private readonly port: SessionPromptPort,
@@ -72,6 +122,112 @@ export class SessionPromptService {
         'Timer authorization expired or was revoked. Sign in and resume the timer.',
         403,
       );
+  }
+  setSeatHooks(hooks: SessionPromptSeatHooks | undefined) {
+    this.seatHooks = hooks;
+  }
+  private seatRouteWarned = false;
+  /**
+   * Resolve a seat address or former term. Only a positive identification
+   * changes delivery: an unreadable seat store delivers unchanged (logged once
+   * until it recovers). A seat that no chat holds is refused.
+   */
+  private seatRoute(address: string): ReturnType<SessionPromptSeatHooks['route']> {
+    if (!this.seatHooks) return null;
+    try {
+      const routed = this.seatHooks.route(address);
+      this.seatRouteWarned = false;
+      return routed;
+    } catch (error) {
+      if ((error as { code?: string }).code === 'seat_term_missing')
+        throw new SessionPromptError('No chat holds this seat yet.', 422);
+      if (!this.seatRouteWarned)
+        log.warn('Seat routing unavailable; delivering unchanged', {
+          stage: 'route',
+          code: 'seat_route_unavailable',
+          sessionId: address,
+          cause: diagnosticCause(error),
+        });
+      this.seatRouteWarned = true;
+      return null;
+    }
+  }
+  /** Seat addresses and former terms resolve to the current term. */
+  private route<T extends { sessionId: string }>(input: T) {
+    const routed = this.seatRoute(input.sessionId);
+    if (!routed) return { input, forwardedFrom: null as string | null };
+    log.info('Session prompt routed to the current seat term', {
+      stage: 'route',
+      code: 'seat_recipient_forwarded',
+      seat: routed.seat,
+      from: routed.forwardedFrom,
+      sessionId: routed.chatId,
+    });
+    return { input: { ...input, sessionId: routed.chatId }, forwardedFrom: routed.forwardedFrom };
+  }
+  /**
+   * A queued prompt still addressed to a former seat term never runs there. An
+   * agent message, or a PR wake whose subscription already moved, follows the
+   * seat to its current term under its original identity. Otherwise the route
+   * is returned: the prompt waits for the rotation to move it (a check-in
+   * timer, or a PR wake whose subscription has not moved yet).
+   */
+  private forwardForSeat(delivery: SessionPromptDelivery) {
+    let routed: ReturnType<SessionPromptSeatHooks['route']>;
+    try {
+      routed = this.seatRoute(delivery.recipientSessionId);
+    } catch {
+      routed = null; // A former term always has a successor; nothing to hold.
+    }
+    if (!routed) return { forwarded: false, routed: null };
+    const follows =
+      delivery.kind === 'agent' ||
+      (delivery.kind === 'pr-monitor' &&
+        !!delivery.pr &&
+        !!this.seatHooks?.prFollows?.(delivery.pr.subscriptionId, routed.chatId));
+    if (follows && this.store.retargetDelivery(delivery.id, routed.chatId)) {
+      log.info('Queued prompt forwarded to the current seat term', {
+        stage: 'route',
+        code: 'seat_recipient_forwarded',
+        ...deliveryFields(delivery),
+        seat: routed.seat,
+        to: routed.chatId,
+      });
+      return { forwarded: true, routed };
+    }
+    return { forwarded: false, routed };
+  }
+  /** True when this due seat check-in was ended without a model turn. */
+  private checkInUnchanged(delivery: SessionPromptDelivery): boolean {
+    if (delivery.kind !== 'timer' || delivery.manual || !this.seatHooks || !delivery.timerId)
+      return false;
+    // Only timers that opted in as seat check-ins; other reminders always run.
+    if (!this.store.get(delivery.timerId).seatCheckIn) return false;
+    let verdict: 'deliver' | 'skip';
+    try {
+      verdict = this.seatHooks.checkIn(delivery);
+    } catch (error) {
+      // Unknown seat state never suppresses a check-in.
+      log.warn('Seat check-in comparison unavailable; delivering', {
+        stage: 'seat_checkin',
+        code: 'seat_checkin_compare_failed',
+        ...deliveryFields(delivery),
+        cause: diagnosticCause(error),
+      });
+      return false;
+    }
+    if (verdict !== 'skip') return false;
+    const skipped = this.store.skipTimerDelivery(
+      delivery.id,
+      'Skipped: the seat ledgers are unchanged since the last check-in. No model turn was used.',
+    );
+    if (skipped)
+      log.info('Seat check-in skipped without a model turn', {
+        stage: 'seat_checkin',
+        code: 'seat_checkin_skipped',
+        ...deliveryFields(delivery),
+      });
+    return skipped;
   }
   list(sessionId?: string) {
     return this.store.list(sessionId);
@@ -89,7 +245,7 @@ export class SessionPromptService {
     sourceSessionId: string | null,
     assertCurrent?: () => void,
   ) {
-    const input = SessionTimerCreateSchema.parse(raw);
+    const { input } = this.route(SessionTimerCreateSchema.parse(raw));
     this.authorize(auth);
     await this.port.inspect(input.sessionId, auth);
     assertCurrent?.();
@@ -110,14 +266,17 @@ export class SessionPromptService {
     return timer;
   }
   async send(raw: unknown, auth: AuthSession, sourceSessionId: string, assertCurrent?: () => void) {
-    const input = SessionMessageSendSchema.parse(raw);
+    const { input, forwardedFrom } = this.route(SessionMessageSendSchema.parse(raw));
     this.authorize(auth);
     await this.port.inspect(sourceSessionId, auth);
     await this.port.inspect(input.sessionId, auth);
     assertCurrent?.();
     this.authorize(auth);
     const original = this.store.message(input, auth, sourceSessionId);
-    return sessionPromptReceipt(this.store.delivery(original.id));
+    return {
+      ...sessionPromptReceipt(this.store.delivery(original.id)),
+      ...(forwardedFrom ? { forwardedFrom } : {}),
+    };
   }
   start() {
     if (this.clock || this.closed) return;
@@ -216,14 +375,32 @@ export class SessionPromptService {
   }
   private async runPrompts() {
     // Reconcile retained uncertain delivery even after a timer has been paused.
+    // A claim interrupted mid-dispatch (for example by a restart) stays
+    // uncertain until its receipt appears: it is never resent automatically.
     for (const delivery of this.store.deliveries(['dispatching', 'uncertain'])) {
       if (this.receipt(delivery) === 'accepted') this.store.finish(delivery.id, 'accepted', null);
-      else if (delivery.state === 'dispatching')
+      else if (delivery.state === 'dispatching') {
         this.store.finish(
           delivery.id,
           'uncertain',
           'An earlier check was interrupted. Its original delivery must be verified.',
         );
+        log.warn('Interrupted session prompt needs receipt reconciliation', {
+          stage: 'reconcile',
+          code: 'session_prompt_uncertain',
+          ...deliveryFields(delivery),
+        });
+      }
+    }
+    // Deliveries cancelled while waiting never reach dispatch again.
+    for (const id of this.deferrals.keys()) {
+      let pending: boolean;
+      try {
+        pending = this.store.delivery(id).state === 'pending';
+      } catch {
+        pending = false; // Removed: nothing left to wait for.
+      }
+      if (!pending) this.deferrals.delete(id);
     }
     const groups = new Map<string, SessionPromptDelivery[]>();
     for (const delivery of this.store.due()) {
@@ -274,6 +451,76 @@ export class SessionPromptService {
         'Delivery acceptance is uncertain. Reconcile its original receipt before removal.',
       );
   }
+  private noteDeferral(delivery: SessionPromptDelivery, reason: SessionPromptDeferral | null) {
+    if (!reason) {
+      const waited = this.deferrals.get(delivery.id);
+      this.deferrals.delete(delivery.id);
+      // Records when a waiting prompt actually proceeds, so its order against
+      // the operator's own prompts can be proved from the log.
+      if (waited)
+        log.info('Session prompt proceeding after waiting', {
+          stage: 'eligibility',
+          code: 'session_prompt_wait_ended',
+          waitedFor: waited,
+          ...deliveryFields(delivery),
+          waitingMs: Math.max(0, Date.now() - delivery.createdAt),
+        });
+      return;
+    }
+    if (this.deferrals.get(delivery.id) === reason) return;
+    this.deferrals.set(delivery.id, reason);
+    log.info('Session prompt waiting for its recipient', {
+      stage: 'eligibility',
+      code: `session_prompt_waiting_${reason}`,
+      ...deliveryFields(delivery),
+      waitingMs: Math.max(0, Date.now() - delivery.createdAt),
+    });
+  }
+  /** Blocked timers the operator can resume in one action. */
+  resumableTimers() {
+    return this.store.resumableBlockedTimers();
+  }
+  /** Operator one-tap resume of exactly the reviewed blocked timers. Each is
+   * the ordinary timer resume (fresh revision, current login, its own derived
+   * request ID), so a repeat of the same request is idempotent per timer. A
+   * timer with an uncertain delivery is refused by that resume and reported;
+   * nothing is resent and no permission is added. */
+  resumeBlocked(
+    auth: AuthSession,
+    requestId: string,
+    timers: Array<{ id: string; expectedRevision: number }>,
+  ) {
+    this.authorize(auth);
+    return timers.map(({ id, expectedRevision }) => {
+      try {
+        const timer = this.change(
+          id,
+          { action: 'resume', expectedRevision, requestId: derivedRequestId(requestId, id) },
+          auth,
+        );
+        log.info('Blocked timer resumed by operator', {
+          stage: 'operator_resume',
+          code: 'session_timer_resumed',
+          timerId: id,
+          sessionId: timer.sessionId,
+        });
+        return { id, outcome: 'resumed' as const, timer };
+      } catch (error) {
+        const message =
+          error instanceof SessionPromptError
+            ? error.message
+            : 'Timers are temporarily unavailable.';
+        log.warn('Blocked timer resume refused', {
+          stage: 'operator_resume',
+          code: 'session_timer_resume_refused',
+          timerId: id,
+          error: message,
+          ...(error instanceof SessionPromptError ? {} : { cause: diagnosticCause(error) }),
+        });
+        return { id, outcome: 'refused' as const, error: message };
+      }
+    });
+  }
   private process(delivery: SessionPromptDelivery): Promise<void> {
     const completion = this.dispatch(delivery).finally(() => this.inFlight.delete(delivery.id));
     this.inFlight.set(delivery.id, completion);
@@ -285,10 +532,23 @@ export class SessionPromptService {
     const controller = new AbortController();
     this.controllers.set(delivery.id, controller);
     let claimed = false;
+    let deferred = false;
     try {
+      const seat = this.forwardForSeat(delivery);
+      if (seat.forwarded) {
+        deferred = true;
+        return;
+      }
+      // A PR wake's own fence runs first: one left behind by a rotation ends
+      // with its fence reason instead of waiting for a move that never comes.
       const pr = this.prVerdict(delivery);
       if (pr === 'defer') return;
       if (pr !== 'ready') throw new PrWakeCancelled(pr.cancel);
+      if (seat.routed) {
+        this.noteDeferral(delivery, 'seat_rotation');
+        deferred = true;
+        return;
+      }
       const current = () => {
         controller.signal.throwIfAborted();
         // Re-fence PR authority, head and binding across every await. Once
@@ -299,10 +559,20 @@ export class SessionPromptService {
         this.store.assertDeliveryCurrent(delivery.id);
       };
       current();
-      const { busy } = await this.port.inspect(delivery.recipientSessionId, delivery.auth);
+      const { busy, reason } = await this.port.inspect(delivery.recipientSessionId, delivery.auth);
       current();
-      if (busy || this.port.maintenanceHeld?.()) return;
-      claimed = this.store.claim(delivery.id);
+      const deferral = busy
+        ? (reason ?? 'recipient_busy')
+        : this.port.maintenanceHeld?.()
+          ? 'maintenance'
+          : null;
+      this.noteDeferral(delivery, deferral);
+      if (deferral) {
+        deferred = true;
+        return;
+      }
+      if (this.checkInUnchanged(delivery)) return;
+      claimed = this.store.claim(delivery.id, delivery.recipientSessionId);
       if (!claimed) return;
       current();
       await this.port.deliver(delivery, controller.signal, current);
@@ -332,6 +602,18 @@ export class SessionPromptService {
         return;
       }
       const receipt = claimed ? this.receipt(delivery) : 'absent';
+      // Deploy/restart: shutdown aborted an attempt that admitted nothing. It
+      // is not a verdict on the recipient, so the same request stays queued
+      // for the next process (and its timer stays active).
+      if (this.closed && receipt === 'absent' && delivery.kind !== 'pr-monitor') {
+        if (claimed) this.store.requeue(delivery.id);
+        log.info('Session prompt left queued across shutdown', {
+          stage: 'dispatch',
+          code: 'session_prompt_shutdown_deferred',
+          ...deliveryFields(delivery),
+        });
+        return;
+      }
       const message =
         error instanceof SessionPromptError
           ? error.message
@@ -340,8 +622,48 @@ export class SessionPromptService {
             : controller.signal.aborted
               ? 'Check cancelled before confirmed acceptance.'
               : 'The session could not accept this prompt. Open the session and check its status before resuming.';
+      // A refusal that admitted nothing (no command receipt) because the
+      // recipient was not ready is retried later under the same identity.
+      // Revoked authority, stopped or removed chats, changed timers and
+      // cancellations are final; uncertain admission is never retried.
+      const retryable =
+        receipt === 'absent' &&
+        !this.closed &&
+        !controller.signal.aborted &&
+        !(error instanceof PrWakeCancelled) &&
+        (error instanceof SessionPromptError ? error.retryable : true);
+      const retryAt = retryable ? this.store.retry(delivery.id, message) : null;
+      if (retryAt !== null) {
+        log.info('Session prompt deferred until the recipient is ready', {
+          stage: 'dispatch',
+          code: 'session_prompt_retry_scheduled',
+          ...deliveryFields(delivery),
+          attempt: (delivery.refusals ?? 0) + 1,
+          retryAt,
+          error: message,
+          ...(error instanceof SessionPromptError ? {} : { cause: diagnosticCause(error) }),
+        });
+        return;
+      }
       const state =
         receipt === 'accepted' ? 'accepted' : receipt === 'uncertain' ? 'uncertain' : 'failed';
+      if (delivery.kind !== 'pr-monitor' && state !== 'accepted')
+        log.warn('Session prompt not delivered', {
+          stage: claimed ? 'admission' : 'eligibility',
+          code:
+            state === 'uncertain'
+              ? 'session_prompt_uncertain'
+              : !retryable
+                ? 'session_prompt_refused'
+                : this.store.retriesExhausted(delivery.id)
+                  ? 'session_prompt_retries_exhausted'
+                  : // Retryable, but the timer changed or the chat closed meanwhile.
+                    'session_prompt_stale',
+          ...deliveryFields(delivery),
+          receipt,
+          error: message,
+          ...(error instanceof SessionPromptError ? {} : { cause: diagnosticCause(error) }),
+        });
       this.store.finish(
         delivery.id,
         state,
@@ -352,6 +674,7 @@ export class SessionPromptService {
             ? error.reason
             : 'admission_refused'
           : null,
+        retryable,
       );
       if (delivery.kind === 'pr-monitor' && state !== 'accepted')
         log.warn('PR Watch wake not confirmed', {
@@ -364,6 +687,9 @@ export class SessionPromptService {
         });
     } finally {
       this.controllers.delete(delivery.id);
+      // Keep the wait reason only while the delivery is still waiting on its
+      // recipient; any other end (claim, retry, refusal, cancel) clears it.
+      if (!deferred) this.deferrals.delete(delivery.id);
     }
   }
   close() {

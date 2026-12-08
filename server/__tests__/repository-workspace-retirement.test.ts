@@ -17,6 +17,10 @@ import { join } from 'node:path';
 import type { AccountBinding } from '@mitzo/protocol';
 import { RepositoryWorkspaces } from '../repository-workspaces.js';
 import { restoreWorkspaceArchive } from '../workspace-preservation.js';
+import { restoreGitWorkspaceSnapshot } from '../git-workspace-retirement.js';
+
+/** Each test spawns tens of git subprocesses; their time scales with host load. */
+vi.setConfig({ testTimeout: 20_000 });
 
 let root: string | undefined;
 const services: RepositoryWorkspaces[] = [];
@@ -142,6 +146,8 @@ it('explicitly retires and restores a previously used independent task with appe
   await writeFile(join(path, 'work.txt'), 'later task edits');
   await writeFile(join(path, '.gitignore'), 'ignored.bin\n');
   await writeFile(join(path, 'ignored.bin'), 'meaningful ignored data');
+  await mkdir(join(path, 'node_modules', 'dep'), { recursive: true });
+  await writeFile(join(path, 'node_modules', 'dep', 'index.js'), 'regenerable cache');
   const originalTask = structuredClone(claimed.taskIdentity);
   const authority = { assertCurrent: async () => {}, assertTaskStopped: () => {} };
   await f.service.retireTask(f.id, binding, authority);
@@ -149,15 +155,27 @@ it('explicitly retires and restores a previously used independent task with appe
   expect(archived.conversationId).toBe('conversation');
   expect(archived.retirement?.receipt.state).toBe('retired');
   await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+  // Bundle plus patch, never a byte copy of the tree or its caches.
+  const snapshot = archived.retirement!.receipt.snapshot!;
+  expect(archived.retirement!.receipt.archive).toBeUndefined();
+  expect((await readdir(snapshot.directory)).sort()).toEqual(
+    ['ignored.tar', 'manifest.json', 'uncommitted.patch', 'unpushed.bundle'].sort(),
+  );
+  expect(
+    execFileSync('tar', ['-tf', join(snapshot.directory, 'ignored.tar')], { encoding: 'utf8' }),
+  ).not.toContain('node_modules');
   await f.service.restoreTask(f.id, binding, authority);
   const restored = f.service.get(f.id);
   expect(restored.conversationId).toBe('conversation');
   expect(restored.restorations).toHaveLength(1);
   expect(restored.restorations![0].previousTaskIdentity).toEqual(originalTask);
-  expect(restored.taskIdentity!.root).not.toEqual(originalTask!.root);
+  // Retirement deletes the checkout, so the filesystem may reuse its inode for the
+  // restored root. Continuity is the appended restoration chain, not a new inode.
   expect(restored.restorations![0].taskIdentity).toEqual(restored.taskIdentity);
+  expect(restored.restorations![0].retirement).toEqual(archived.retirement!.receipt);
   expect(await readFile(join(path, 'work.txt'), 'utf8')).toBe('later task edits');
   expect(await readFile(join(path, 'ignored.bin'), 'utf8')).toBe('meaningful ignored data');
+  await expect(lstat(join(path, 'node_modules'))).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(f.service.validateHostTask('conversation', path)).resolves.toBeDefined();
 });
 it('protects used tasks unless the current owner proves execution stopped and references can transfer', async () => {
@@ -178,8 +196,8 @@ it('does not adopt an existing directory during a fresh restore without its rest
   const claimed = await f.service.claim(f.id, binding, 'conversation', tasks, false);
   const authority = { assertCurrent: async () => {}, assertTaskStopped: () => {} };
   await f.service.retireTask(f.id, binding, authority);
-  await restoreWorkspaceArchive(
-    f.service.get(f.id).retirement!.receipt.archive!,
+  await restoreGitWorkspaceSnapshot(
+    f.service.get(f.id).retirement!.receipt.snapshot!.directory,
     claimed.directory!,
   );
   await expect(f.service.restoreTask(f.id, binding, authority)).rejects.toThrow(
@@ -263,6 +281,27 @@ it('resumes an archiving task after restart without reusing or discarding the in
     'interrupted archive attempt',
   );
   await expect(lstat(claimed.directory!)).rejects.toMatchObject({ code: 'ENOENT' });
+  // Once settled, the interrupted attempt is a prunable leftover; the kept snapshot is not.
+  const candidates = await restarted.archivePruneCandidates();
+  expect(candidates).toContainEqual({ directory: partial, reason: 'interrupted-attempt' });
+  expect(candidates.map((candidate) => candidate.directory)).not.toContain(
+    restarted.get(f.id).retirement!.receipt.snapshot!.directory,
+  );
+});
+it('names a snapshot superseded by restoration as prunable, and nothing while retired', async () => {
+  const f = await fixture();
+  const tasks = join(root!, 'tasks');
+  await mkdir(tasks, { mode: 0o700 });
+  await f.service.claim(f.id, binding, 'conversation', tasks, false);
+  const authority = { assertCurrent: async () => {}, assertTaskStopped: () => {} };
+  await f.service.retireTask(f.id, binding, authority);
+  const snapshot = f.service.get(f.id).retirement!.receipt.snapshot!;
+  expect(await f.service.archivePruneCandidates()).toEqual([]);
+  await f.service.restoreTask(f.id, binding, authority);
+  expect(await f.service.archivePruneCandidates()).toContainEqual({
+    directory: snapshot.directory,
+    reason: 'superseded-by-restoration',
+  });
 });
 it.each(['partial-copy', 'verified-copy', 'published'] as const)(
   'resumes a journalled restoration after %s interruption and lease expiry',
@@ -273,7 +312,7 @@ it.each(['partial-copy', 'verified-copy', 'published'] as const)(
     const claimed = await f.service.claim(f.id, binding, 'conversation', tasks, false);
     const authority = { assertCurrent: async () => {}, assertTaskStopped: () => {} };
     await f.service.retireTask(f.id, binding, authority);
-    const archive = f.service.get(f.id).retirement!.receipt.archive!;
+    const archive = f.service.get(f.id).retirement!.receipt.snapshot!;
     let interruptedScratch: string | undefined;
     let stopped = false;
     await expect(
@@ -330,7 +369,7 @@ it('refuses a byte-identical replacement root after publication and preserves bo
   const claimed = await f.service.claim(f.id, binding, 'conversation', tasks, false);
   const authority = { assertCurrent: async () => {}, assertTaskStopped: () => {} };
   await f.service.retireTask(f.id, binding, authority);
-  const archive = f.service.get(f.id).retirement!.receipt.archive!;
+  const archive = f.service.get(f.id).retirement!.receipt.snapshot!;
   const preserved = join(root!, 'published-preserved');
   let replaced = false;
   await expect(
@@ -345,7 +384,7 @@ it('refuses a byte-identical replacement root after publication and preserves bo
           return;
         replaced = true;
         await rename(claimed.directory!, preserved);
-        await restoreWorkspaceArchive(archive, claimed.directory!);
+        await restoreGitWorkspaceSnapshot(archive.directory, claimed.directory!);
       },
     }),
   ).rejects.toThrow(/publication identity changed/i);

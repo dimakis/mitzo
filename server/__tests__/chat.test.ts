@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach, onTestFinished } from 'vitest';
 import type { ManagedSession } from '@mitzo/harness';
 
 // This unit fixture needs no host MCP configuration or executable integrations.
@@ -27,6 +27,12 @@ vi.mock('../repo-config.js', async (importOriginal) => {
 });
 
 describe('chat module exports', () => {
+  // The first import transforms the whole chat module graph; keep that one-off
+  // cost out of the first test's duration budget.
+  beforeAll(async () => {
+    await import('../chat.js');
+  }, 30_000);
+
   it('exports expected functions', async () => {
     const chat = await import('../chat.js');
     expect(typeof chat.startChat).toBe('function');
@@ -43,6 +49,25 @@ describe('chat module exports', () => {
   it('isActive returns false for unknown client', async () => {
     const { isActive } = await import('../chat.js');
     expect(isActive('nonexistent-client')).toBe(false);
+  });
+
+  it('marks a user interrupt, and clears the mark when the interrupt fails', async () => {
+    const { interruptByUser } = await import('../chat.js');
+    const session = {} as ManagedSession;
+    await interruptByUser(session, { interrupt: async () => {} });
+    expect(session.userInterruptRequested).toBe(true);
+
+    const failure = new Error('interrupt failed');
+    session.userInterruptRequested = undefined;
+    await expect(
+      interruptByUser(session, {
+        interrupt: async () => {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    // The turn may still end in a genuine failure, which must be shown.
+    expect(session.userInterruptRequested).toBe(false);
   });
 
   it('stopChat is safe to call for unknown client', async () => {
@@ -287,6 +312,7 @@ describe('createSessionWorktrees — lazy secondary creation', () => {
       isolation: true,
       resolvedVenvPaths: [],
       toolTierOverrides: {},
+      runtimeSymlinks: [],
     });
 
     realNow = Date.now;
@@ -300,26 +326,22 @@ describe('createSessionWorktrees — lazy secondary creation', () => {
 
   it('creates only primary worktree (no secondary repos)', async () => {
     const { createSessionWorktrees } = await import('../chat.js');
-    // createSessionWorktrees checks isIsolationEnabled() and BASE_REPO internally.
-    // When isolation is disabled or BASE_REPO is empty, it returns early without
-    // calling createWorktree — which is correct behavior. This test verifies
-    // that when it DOES create worktrees, only the primary is created.
-    //
-    // We call with isolation: true and pass a real-looking baseCwd. The function
-    // checks `!BASE_REPO` (from env), so if REPO_PATH isn't set the early return
-    // fires and createWorktree is never called — that's the "disabled" path.
+    // Vitest always sets REPO_PATH (BASE_REPO) to a per-run directory and the
+    // repo config enables isolation, so the primary worktree is created. Give
+    // it a real (fake) directory for its session marker; secondaries are lazy.
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const primary = mkdtempSync(join(tmpdir(), 'chat-primary-worktree-'));
+    onTestFinished(() => rmSync(primary, { recursive: true, force: true }));
+    createWorktreeMock.mockResolvedValue(primary);
     const mockTransport = { send: vi.fn(), isOpen: () => true };
     const result = await createSessionWorktrees(mockTransport as never, '/repo', 'test-id', {});
 
-    if (createWorktreeMock.mock.calls.length === 0) {
-      // Isolation disabled (no REPO_PATH) — verify we got the passthrough result
-      expect(result.repoWorktrees.size).toBe(0);
-      expect(result.cwd).toBe('/repo');
-    } else {
-      // Isolation enabled — verify ONLY primary worktree was created, not secondaries
-      expect(createWorktreeMock).toHaveBeenCalledTimes(1);
-      expect(createWorktreeMock.mock.calls[0][0]).toBe('test-id');
-    }
+    expect(createWorktreeMock).toHaveBeenCalledTimes(1);
+    expect(createWorktreeMock.mock.calls[0][0]).toBe('test-id');
+    expect([...result.repoWorktrees.keys()]).toEqual(['primary']);
+    expect(result.cwd).toBe(primary);
   });
 });
 
@@ -427,8 +449,9 @@ describe('resume resolves SDK session ID', () => {
     const queryIdx = chatSource.indexOf('createSdkTurnQuery({');
     expect(resolveIdx).toBeGreaterThan(-1);
     expect(queryIdx).toBeGreaterThan(resolveIdx);
+    // A fresh start for a missing agent conversation keeps the same SDK identity.
     expect(chatSource.slice(queryIdx)).toContain(
-      'sdkSessionId: resolvedResume ?? newSdkSessionId!',
+      'sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!',
     );
   });
 

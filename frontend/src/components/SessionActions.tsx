@@ -5,6 +5,7 @@ import { copyToClipboard } from '../lib/clipboard';
 import { HomePinButton } from './HomePinButton';
 import { UiIcon } from './UiIcon';
 import { recordTitle } from '../lib/record-title';
+import { openSeatBind } from '../lib/seat-dialogs';
 export interface SessionActionsProps {
   session: Session;
   onOpen: () => void;
@@ -13,6 +14,8 @@ export interface SessionActionsProps {
   onClose?: () => void;
   menu?: boolean;
   onDetails?: () => void;
+  /** Called after "Seat…" opens the seat dialog (defaults to onClose). */
+  onSeat?: () => void;
 }
 export function SessionActions({
   session,
@@ -22,6 +25,7 @@ export function SessionActions({
   onClose,
   menu = false,
   onDetails,
+  onSeat,
 }: SessionActionsProps) {
   const pins = useConversationPins();
   const [copyStatus, setCopyStatus] = useState('');
@@ -74,6 +78,18 @@ export function SessionActions({
           Session details
         </button>
       )}
+      <button
+        type="button"
+        role={role}
+        onClick={() => {
+          openSeatBind(session.id, recordTitle(session.summary || 'Untitled conversation'));
+          // The seat dialog replaces the menu or preview that offered it.
+          (onSeat ?? onClose)?.();
+        }}
+      >
+        <UiIcon name="seat" />
+        Seat…
+      </button>
       {copyStatus && <p role="status">{copyStatus}</p>}
       {pins.error && <p role="alert">{pins.error}</p>}
       <button type="button" role={role} className="session-preview-delete" onClick={onDelete}>

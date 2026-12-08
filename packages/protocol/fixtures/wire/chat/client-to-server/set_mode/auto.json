@@ -1,0 +1,13 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "client-to-server",
+  "type": "set_mode",
+  "source": "synthetic",
+  "description": "Change the permission mode.",
+  "message": {
+    "type": "set_mode",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "mode": "auto"
+  }
+}

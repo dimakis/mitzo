@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import type { SessionRuntimeBindingV1 } from '@mitzo/protocol';
 import {
   getDefaultAccountModel,
@@ -389,7 +390,7 @@ function SessionAccountModelPicker({
         : scope === 'symposium'
           ? '/api/symposium/accounts'
           : sessionId
-            ? `/api/sessions/${encodeURIComponent(sessionId)}/meta`
+            ? sessionRoutes.meta(sessionId)
             : legacy
               ? '/api/models'
               : '/api/accounts';

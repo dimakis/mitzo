@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { McpSdkServerConfigWithInstance, Options } from '@anthropic-ai/claude-agent-sdk';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { agentLibrarySource } from '../../server/__tests__/fixtures/agent-library-source.js';
 import { sdkInputReplay } from '../../server/__tests__/fixtures/sdk-query-peer.js';
 import type { Attributes, Span, SpanStatus } from '@opentelemetry/api';
@@ -253,6 +253,18 @@ type GuardedChat = Pick<
 >;
 let guardedCleanupFixture: Awaited<ReturnType<typeof prepareGuardedCleanupFixture>>;
 let delayedCleanupOutcome: Awaited<ReturnType<typeof exerciseDelayedGuardInitialization>>;
+// The first import of the server/chat.js graph pays its one-time cold transform
+// (5.4-8.7 s on CI; the next case re-imports it after resetModules in 0.3 s).
+// Pay it once for the file through the same guarded fixture and its own
+// retirement, so it is not charged to whichever case happens to import first.
+beforeAll(async () => {
+  await resetSdkFixtureEnvironment();
+  try {
+    await prepareGuardedCleanupFixture(new AbortController().signal);
+  } finally {
+    await resetSdkFixture();
+  }
+}, 60_000);
 beforeEach(async ({ task, signal }) => {
   if (task.name === guardedCleanupCase)
     guardedCleanupFixture = await prepareGuardedCleanupFixture(signal);
@@ -806,14 +818,11 @@ it.each(
           requestId: toolUseID,
         });
         let settled = false;
-        void result.then(
-          () => {
-            settled = true;
-          },
-          () => {
-            settled = true;
-          },
-        );
+        const settle = () => {
+          settled = true;
+          noteFixtureProgress(commandId, toolUseID);
+        };
+        void result.then(settle, settle);
         await vi.waitFor(
           () => {
             const pending = getPendingRequestsBySession(f.reservation.conversationId);
@@ -1111,6 +1120,7 @@ it.each(
               }),
             ).toMatchObject({ behavior: 'allow' });
             const result = await client.callTool({ name, arguments: input });
+            noteFixtureProgress(commandId, name);
             expect(result.isError, JSON.stringify(result)).not.toBe(true);
             if (name === 'ReadPastSession')
               expect(JSON.stringify(result.content)).toContain('Public information fixture');
@@ -1166,11 +1176,19 @@ it.each(
     type FixturePhase = 'information' | 'repository';
     type FixtureOutcome = { ok: true } | { ok: false; cause: unknown };
     const fixtureOutcomes = new Map<string, FixtureOutcome>();
+    // Last fixture step started or settled per command. A phase runs many
+    // serial tool and Git operations (the queued repository phase is ten),
+    // so its bound is a stall bound per step, not one budget for all of them.
+    const fixtureProgress = new Map<string, { step: string; at: number }>();
+    function noteFixtureProgress(commandId: string, step: string) {
+      fixtureProgress.set(commandId, { step, at: Date.now() });
+    }
     const runFixturePhase = async (
       commandId: string,
       phase: FixturePhase,
       work: () => Promise<void>,
     ) => {
+      noteFixtureProgress(commandId, `${phase} started`);
       try {
         await work();
         fixtureOutcomes.set(`${commandId}:${phase}`, { ok: true });
@@ -1181,9 +1199,18 @@ it.each(
     };
     const waitForFixturePhase = async (commandId: string, phase: FixturePhase) => {
       const key = `${commandId}:${phase}`;
-      await vi.waitFor(() => expect(fixtureOutcomes.has(key), key).toBe(true), {
-        timeout: 10_000,
-      });
+      const waiting = Date.now();
+      // Fail when the phase has not started, or no step in it has settled,
+      // within 10 seconds. performance.now is frozen by this scenario.
+      while (!fixtureOutcomes.has(key)) {
+        const progress = fixtureProgress.get(commandId);
+        const since = Math.max(waiting, progress?.at ?? 0);
+        if (Date.now() - since > 10_000)
+          throw new Error(
+            `${key}: no fixture progress for 10 s; last step ${progress?.step ?? 'none'}`,
+          );
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
       const outcome = fixtureOutcomes.get(key)!;
       if (!outcome.ok) throw outcome.cause;
     };

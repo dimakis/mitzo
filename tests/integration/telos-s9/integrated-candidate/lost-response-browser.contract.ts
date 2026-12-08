@@ -492,7 +492,10 @@ it('CT18 actual browser: consumed first-command response loss, document reload a
       predicate: (request) =>
         request.method() === 'POST' &&
         new URL(request.url()).pathname === '/api/ordinary/workspaces/commands/first',
-      timeout: 10000,
+      // The route fetches the real admission before aborting it. On hosted
+      // macOS that server call took 3.2-9.8 s within one job (142680921632);
+      // the 9.8 s one missed the old 10 s bound. The case keeps its outer bound.
+      timeout: 30_000,
     }),
     page.getByRole('button', { name: 'Send message', exact: true }).click(),
   ]);

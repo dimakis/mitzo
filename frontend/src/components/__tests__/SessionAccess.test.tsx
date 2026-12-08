@@ -16,6 +16,20 @@ vi.mock('../../lib/api-fetch', () => ({
   AUTH_RESTORED_EVENT: 'mitzo:auth-restored',
 }));
 vi.mock('../../lib/connections-access-api', () => ({ getConnectionsAccess }));
+// PR Watch has its own unit and browser coverage; keep these Access fetch
+// sequences exact and the component free of a Router requirement here.
+vi.mock('../PrWatch', () => ({ PrWatchBadge: () => null, PrWatchSection: () => null }));
+vi.mock('../../lib/pr-watch-store', () => ({ usePrWatchRefresh: () => undefined }));
+vi.mock('../../lib/pr-watch-presentation', () => ({
+  prBadgeLabel: () => '',
+  useSessionPrStatuses: () => ({
+    inventory: undefined,
+    projections: [],
+    watched: 0,
+    needsYou: 0,
+    urgency: null,
+  }),
+}));
 beforeAll(() => {
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute('open', '');

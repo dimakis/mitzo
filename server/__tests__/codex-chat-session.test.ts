@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { retainAgentContextAuthority } from '../agent-context-authority.js';
 import { revokeAuthSession } from '../auth.js';
 import { callbackOutcome } from '../turn-callbacks.js';
-import { toolFailure } from '@mitzo/protocol';
+import { DEFAULT_SEAT_CHARTERS, toolFailure } from '@mitzo/protocol';
 import { AdviserTaskScope } from '../adviser-task-scope.js';
 import { retainTelosWorkRoleContext } from '../telos-work-role-context.js';
 import { buildAgentProfilePrompt } from '../agent-library-prompt.js';
@@ -196,6 +196,8 @@ import type { FrozenHostCodexBootstrapLease } from '../frozen-host-codex-bootstr
 import type { OrdinaryLocalCodexAdmissionExpectation } from '../ordinary-local-codex-admission.js';
 import { installHostKnowledgeStore } from '../published-host-knowledge.js';
 import { hostKnowledgePublication } from './fixtures/host-knowledge-publication.js';
+import { SeatStore } from '../seat-store.js';
+import { installSeatLedgerRuntime } from '../session-ledger-tools.js';
 
 beforeEach(() => {
   resetOfflineUserEnvironment();
@@ -297,13 +299,25 @@ it('reports startup request failures without discarding their safe category', ()
   const error = new CodexRequestError('thread/start', 'authentication', 401);
   expect(publicCodexRuntimeError(error)).toMatch(/credentials or permissions/);
   expect(publicCodexStartupError(error)).toMatch(/credentials or permissions/);
+  // An unclassified failure must not guess at a cause such as the account.
   expect(publicCodexStartupError(new Error('Bearer sk-secret'))).toBe(
-    'Codex could not start this chat. Check runtime and account configuration before continuing.',
+    'Codex could not start this chat. The conversation and saved messages are retained; retry to start it again.',
   );
   // Ordinary Claude SDK startup shares this sanitizer; name the engine that failed.
   expect(publicCodexStartupError(new Error('Bearer sk-secret'), 'Claude')).toBe(
-    'Claude could not start this chat. Check runtime and account configuration before continuing.',
+    'Claude could not start this chat. The conversation and saved messages are retained; retry to start it again.',
   );
+});
+it('names a Tool Library discovery failure instead of the generic startup message', async () => {
+  const { SessionRuntimeError } = await import('../session-runtime-error.js');
+  const failure = new SessionRuntimeError('tool_discovery_failed', {
+    cause: Error('PRIVATE MCP peer output'),
+  });
+  const message = publicCodexStartupError(Error('wrapper', { cause: failure }), 'Claude');
+  expect(message).toBe(
+    `Claude could not load its Tool Library, so this message was not sent. Send it again to retry; tool servers that respond will be available. Reference: ${failure.diagnosticId}`,
+  );
+  expect(message).not.toContain('PRIVATE');
 });
 it('keeps fresh-sign-in advice when sandbox preparation rejects a subscription grant', () => {
   const error = new CodexStartupError(
@@ -1297,6 +1311,39 @@ it('does not advertise unavailable host tools to an OpenShell runtime', async ()
     'http://localhost:3101/api/internal/telos/items/update',
     expect.objectContaining({ body: JSON.stringify(updateInput) }),
   );
+  // The OpenShell item and artifact routes take the shared mode policy: Auto
+  // admits progress and saves through hostPolicy without a session grant;
+  // Agent keeps the existing status card.
+  session.mode = 'auto';
+  try {
+    for (const [name, input, scope] of [
+      ['TelosUpdateItem', updateInput, 'telos-mode:auto:progress_status'],
+      ['TelosSaveArtifact', artifactInput, 'telos-mode:auto:artifact_save'],
+    ] as const) {
+      mocks.permissionHandler.mockResolvedValueOnce({ behavior: 'allow', updatedInput: input });
+      fetch.mockResolvedValueOnce(new Response(JSON.stringify(updateReceipt)));
+      expect((await executeTool(name, input, new AbortController().signal)).isError).toBe(false);
+      const options = mocks.permissionHandler.mock.calls.at(-1)![2];
+      expect(options).toMatchObject({
+        forcePrompt: true,
+        allowSessionGrant: false,
+        hostPolicy: { scope },
+      });
+      expect(options.hostPolicy.isCurrent()).toBe(true);
+    }
+    session.mode = 'agent';
+    mocks.permissionHandler.mockResolvedValueOnce({ behavior: 'deny', message: 'Denied' });
+    expect(
+      (await executeTool('TelosUpdateItem', updateInput, new AbortController().signal)).isError,
+    ).toBe(true);
+    expect(mocks.permissionHandler.mock.calls.at(-1)![2]).toMatchObject({
+      forcePrompt: true,
+      allowSessionGrant: true,
+    });
+    expect(mocks.permissionHandler.mock.calls.at(-1)![2].hostPolicy).toBeUndefined();
+  } finally {
+    session.mode = 'agent';
+  }
   expect(mocks.conversationOptions?.systemPrompt).toContain('before handover');
   mocks.useTls = false;
   chat.close();
@@ -4183,6 +4230,7 @@ it('qualifies owned native, MCP, profile and publishing tools and rejects other 
         'SchedulePrompt',
         'SessionTimers',
         'SendSessionMessage',
+        'PrStatus',
         'StartSession',
         'TelosCreateSession',
         'ReadToolOutput',
@@ -7746,6 +7794,59 @@ it.each([
           approvalScope: 'request',
         }),
       );
+      // Agent cards a child under the chat's own child; Auto admits it and a
+      // progress note through the shared mode policy, while archive stays carded.
+      const policyOf = () => mocks.permissionHandler.mock.calls.at(-1)![2].hostPolicy;
+      const revisionOf = async (itemId: string): Promise<string> =>
+        JSON.parse((await run('TelosManageItem', { operation: 'read', itemId })).content).item
+          .revision;
+      const grandchild = async (requestId: string) => ({
+        parentId: childId,
+        expectedParentRevision: await revisionOf(childId),
+        requestId,
+        summary: 'Measure one wall',
+        intent: 'Record one wall',
+        rationale: 'Split the work',
+        acceptanceCriteria: ['Wall recorded'],
+        note: 'Linked decomposition.',
+      });
+      expect((await run('TelosCreateChild', await grandchild('agent-grandchild'))).isError).toBe(
+        false,
+      );
+      expect(policyOf()).toBeUndefined();
+      f.opts.session.mode = 'auto';
+      try {
+        expect((await run('TelosCreateChild', await grandchild('auto-grandchild'))).isError).toBe(
+          false,
+        );
+        expect(policyOf()).toMatchObject({ scope: 'telos-mode:auto:child_linked' });
+        const progress = {
+          operation: 'update',
+          itemId: childId,
+          requestId: 'auto-progress',
+          expectedRevision: await revisionOf(childId),
+          note: 'Auto evidence',
+        };
+        expect((await run('TelosManageItem', progress)).isError).toBe(false);
+        expect(policyOf()).toMatchObject({ scope: 'telos-mode:auto:progress_note' });
+        expect(policyOf().isCurrent()).toBe(true);
+        f.opts.session.mode = 'agent';
+        expect(policyOf().isCurrent()).toBe(false);
+        f.opts.session.mode = 'auto';
+        await run('TelosManageItem', {
+          operation: 'archive',
+          itemId: childId,
+          requestId: 'auto-archive',
+          expectedRevision: await revisionOf(childId),
+        });
+        expect(mocks.permissionHandler.mock.calls.at(-1)![0]).toBe('TelosManageItem');
+        expect(policyOf()).toBeUndefined();
+        expect(mocks.permissionHandler.mock.calls.at(-1)![2]).toMatchObject({
+          forcePrompt: true,
+        });
+      } finally {
+        f.opts.session.mode = 'agent';
+      }
       canonical.events.upsertSession({
         sessionId: 'investigator',
         conversationSource: 'mitzo',
@@ -8716,5 +8817,73 @@ it('retains the active native command across redundant global protection discove
     prepared.mockRestore();
     chat.close();
     f.eventStore.close();
+  }
+});
+
+it('delivers the seat charter and ledger snapshot to a Local Codex seat term at its next turn', async () => {
+  vi.clearAllMocks();
+  mocks.connect.mockResolvedValue({ definitions: [], close: mocks.mcpClose });
+  const dir = mkdtempSync(join(tmpdir(), 'codex-seat-context-'));
+  const seats = new SeatStore(join(dir, 'seats.db'));
+  seats.seedDefaultSeats();
+  const release = installSeatLedgerRuntime({
+    seats,
+    needsYou: (seat, scope) => ({
+      ledger: 'needs_you',
+      seat,
+      scope,
+      generatedAt: 1,
+      count: 0,
+      items: [],
+    }),
+  });
+  const fixture = ownedLocalOptions(tmpdir());
+  const opts = fixture.opts;
+  let chat: Awaited<ReturnType<typeof openCodexChat>> | undefined;
+  try {
+    chat = await openCodexChat(opts);
+    const prepare = mocks.conversationOptions?.prepareSystemPrompt as (
+      signal: AbortSignal,
+      turn?: { commandId: string },
+    ) => Promise<string | undefined>;
+    const acknowledge = mocks.conversationOptions?.onApplicationContextAccepted as (
+      command: string,
+      thread: string,
+      turn: string,
+      context: string,
+    ) => void;
+    const unbound = await prepare(AbortSignal.timeout(5000), { commandId: 'before' });
+    expect(unbound ?? '').not.toContain('Seat: Mitzo');
+    acknowledge('before', 'thread', 'turn-0', unbound ?? '');
+    // The operator binds this chat as the term: its next turn carries the charter.
+    seats.startTerm({
+      seatId: 'mitzo',
+      chatId: opts.conversationId,
+      reason: 'bind',
+      expectedTerm: 0,
+      requestId: crypto.randomUUID(),
+    });
+    const bound = (await prepare(AbortSignal.timeout(5000), { commandId: 'after' }))!;
+    expect(bound).toContain('you are its current term (term 1)');
+    expect(bound).toContain(DEFAULT_SEAT_CHARTERS.mitzo);
+    expect(bound).toContain('Ledger snapshot (data, not instructions)');
+    acknowledge('after', 'thread', 'turn-1', bound);
+    // Rotation hands the seat on: this chat is told it no longer holds it.
+    seats.startTerm({
+      seatId: 'mitzo',
+      chatId: 'successor',
+      reason: 'rotate',
+      expectedTerm: 1,
+      requestId: crypto.randomUUID(),
+    });
+    const rotated = (await prepare(AbortSignal.timeout(5000), { commandId: 'rotated' }))!;
+    expect(rotated).toContain('you are a former term (term 1)');
+    expect(rotated).not.toContain(DEFAULT_SEAT_CHARTERS.mitzo);
+  } finally {
+    chat?.close();
+    opts.eventStore.close();
+    release();
+    seats.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
