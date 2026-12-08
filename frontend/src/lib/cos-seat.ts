@@ -82,6 +82,9 @@ export function withSeatDefaults<T extends SeatSummary>(summary: T): T {
       order: seat.order ?? 0,
       archivedAt: seat.archivedAt ?? null,
       revision: seat.revision ?? 0,
+      charter: seat.charter ?? null,
+      repositories: seat.repositories ?? [],
+      workerCharter: seat.workerCharter ?? null,
     },
   };
 }

@@ -53,6 +53,25 @@ it('keeps one pending check while busy and sends it once after the existing turn
   expect(f.port.deliver).toHaveBeenCalledTimes(1);
   expect(f.store.get(timer.id)).toMatchObject({ runCount: 1, status: 'active' });
 });
+it('keeps a timer that fires while a user prompt is queued behind that prompt', async () => {
+  // 5 Dec incident: the timer came due mid-turn, then ran before the operator's
+  // queued prompt. It must wait for the running turn and then for the prompt.
+  const f = fixture();
+  await f.service.create(f.input, f.auth, 'user', null);
+  f.port.inspect.mockResolvedValue({ busy: true, reason: 'recipient_executing' });
+  await f.service.tick();
+  // Turn ended; the operator's queued prompt is next in the recipient's queue.
+  f.port.inspect.mockResolvedValue({ busy: true, reason: 'recipient_user_queued' });
+  await f.service.tick();
+  await f.service.tick();
+  expect(f.port.deliver).not.toHaveBeenCalled();
+  expect(f.store.deliveries()).toHaveLength(1);
+  expect(f.store.deliveries()[0]).toMatchObject({ state: 'pending' });
+  // The operator's prompt started and finished; only now does the timer run.
+  f.port.inspect.mockResolvedValue({ busy: false });
+  await f.service.tick();
+  expect(f.port.deliver).toHaveBeenCalledTimes(1);
+});
 it('runs passive observation through the same tick and drain without allocating a prompt', async () => {
   const f = fixture();
   const passive = {

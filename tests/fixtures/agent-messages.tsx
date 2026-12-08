@@ -89,6 +89,53 @@ function Fixture() {
         permission={null}
         onPermissionRespond={() => {}}
       />
+      <h2>Long transcript</h2>
+      {/* A short fixed-height transcript column (the phone chat's scroller):
+          items keep their height and the list scrolls. A squeezed agent message
+          let its body overdraw its delivery footer (Deploy 5). */}
+      <div className="fixture-squeeze">
+        <ChatArea
+          sessionId="squeeze-fixture"
+          messages={[
+            ...Array.from({ length: 4 }, (_, index) => ({
+              messageId: `earlier-${index}`,
+              role: index % 2 ? ('assistant' as const) : ('user' as const),
+              timestamp: 1793925000000 + index * 60_000,
+              blocks: [
+                {
+                  blockId: `earlier-${index}-text`,
+                  blockType: 'text' as const,
+                  content: `Earlier turn ${index + 1}, enough to fill the column above the agent message.`,
+                },
+              ],
+            })),
+            {
+              messageId: 'squeeze-agent',
+              role: 'user',
+              timestamp: 1793925600000,
+              blocks: [],
+              agentMessage: {
+                ...incoming,
+                message: {
+                  ...incoming.message,
+                  messageId: '0f3b8f8e-5a43-4d36-9a7c-2b1e4d6c8a90',
+                  commandId: 'agent-message:long',
+                  status: 'delivered',
+                  text: Array.from(
+                    { length: 6 },
+                    (_, index) =>
+                      `Line ${index + 1}: hold the landing turn until CI and the review finish on the exact head.`,
+                  ).join('\n'),
+                },
+              },
+            },
+          ]}
+          current={null}
+          running={false}
+          permission={null}
+          onPermissionRespond={() => {}}
+        />
+      </div>
       <div className="fixture-composer">
         <ReplyQuote
           sessionId="reply-fixture"

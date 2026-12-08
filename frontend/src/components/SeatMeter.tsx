@@ -2,7 +2,7 @@ import { SEAT_ROTATION_PERCENT } from '../lib/cos-seat';
 
 /**
  * Context use of a seat's term, with a tick at the seat's rotation threshold
- * (its rotation policy, 75% by default). Unknown use renders an empty track,
+ * (its rotation policy, 65% by default). Unknown use renders an empty track,
  * never a guessed value.
  */
 export function SeatMeter({

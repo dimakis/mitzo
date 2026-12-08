@@ -17,7 +17,13 @@ import {
 
 import { createStore } from 'zustand/vanilla';
 import type { StoreApi } from 'zustand/vanilla';
-import type { FinishedMessage, MitzoMode, ImageAttachment, SourceSnapshot } from '@mitzo/protocol';
+import type {
+  FinishedMessage,
+  MitzoMode,
+  ImageAttachment,
+  SourceSnapshot,
+  TransportResetReason,
+} from '@mitzo/protocol';
 import {
   splitContextPrompt,
   RuntimeFailureSchema,
@@ -389,7 +395,8 @@ export interface MitzoStoreState {
   // Actions — lifecycle
   invalidateAuthentication(): void;
   restoreAuthentication(): void;
-  forceReconnect(): void;
+  /** Replace the event stream; `reason` names the caller in the reset report. */
+  forceReconnect(reason?: TransportResetReason): void;
   sendSuspend(): void;
 }
 
@@ -1480,7 +1487,8 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           store.setState({ historyError: 'Could not restore this conversation. Please retry.' });
           // A receipt may select the chat after its background snapshot ACK was
           // sent. Recover an authoritative prefix if that receipt's history fails.
-          if (onApplied && throughSeq === undefined) connection.checkAndReconnect(true);
+          if (onApplied && throughSeq === undefined)
+            connection.checkAndReconnect(true, 'history_recovery_failed');
         }
       })
       .finally(() => {
@@ -2458,8 +2466,8 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       connection.restoreAuthentication();
     },
 
-    forceReconnect() {
-      connection.checkAndReconnect(true);
+    forceReconnect(reason = 'external') {
+      connection.checkAndReconnect(true, reason);
     },
 
     sendSuspend() {
@@ -3123,7 +3131,7 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
           }
         })
         .catch(() => {
-          if (isCurrent()) connection.checkAndReconnect(true);
+          if (isCurrent()) connection.checkAndReconnect(true, 'snapshot_read_failed');
         })
         .finally(() => {
           if (backgroundSnapshotReads.get(eventSessionId) === read)

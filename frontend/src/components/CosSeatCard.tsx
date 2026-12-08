@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import type { SeatSummary, SessionTimer } from '@mitzo/protocol';
+import type { SeatSummary } from '@mitzo/protocol';
 import { UiIcon } from './UiIcon';
 import { NeedsYouList } from './NeedsYouList';
 import { SeatMeter } from './SeatMeter';
 import {
-  nextCheckIn,
+  seatCheckIn,
+  type SeatCheckIn,
   useCosSeats,
   useInboxNeeds,
   useSeatNeedsYou,
@@ -53,7 +54,7 @@ function seatStatus(
 function seatMeta(
   summary: SeatSummary,
   termChat: Session | undefined,
-  checkIn: SessionTimer | null,
+  checkIn: SeatCheckIn,
 ): string {
   const term = summary.seat.currentTerm;
   if (!term)
@@ -65,7 +66,10 @@ function seatMeta(
     `Term ${term.term}`,
     recordTitle(termChat?.summary || '') || 'Untitled chat',
     percentage == null ? 'context not reported' : `context ${percentage}%`,
-    ...(checkIn?.nextRunAt ? [`check-in ${formatClock(checkIn.nextRunAt)}`] : []),
+    ...(checkIn.state === 'scheduled' ? [`check-in ${formatClock(checkIn.nextRunAt)}`] : []),
+    ...(checkIn.state === 'blocked' || checkIn.state === 'paused'
+      ? [`check-in ${checkIn.state}`]
+      : []),
   ].join(' · ');
 }
 
@@ -134,7 +138,7 @@ export function CosSeatCard({
 }: {
   summary: SeatSummary;
   termChat: Session | undefined;
-  checkIn: SessionTimer | null;
+  checkIn: SeatCheckIn;
   onShowNeeds: () => void;
 }) {
   const status = seatStatus(summary, termChat);
@@ -338,7 +342,7 @@ export function CosSeatsSection({ sessions }: { sessions: readonly Session[] }) 
                     termChat={
                       termId ? sessions.find((session) => session.id === termId) : undefined
                     }
-                    checkIn={nextCheckIn(timers.value, termId)}
+                    checkIn={seatCheckIn(timers, termId)}
                     onShowNeeds={() => needsHeading.current?.focus()}
                   />
                 );

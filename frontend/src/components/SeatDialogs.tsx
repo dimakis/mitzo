@@ -12,7 +12,8 @@ import { UiIcon } from './UiIcon';
 import { SeatMeter } from './SeatMeter';
 import { BindingRequestBanner } from './SeatChatRow';
 import {
-  nextCheckIn,
+  seatCheckIn,
+  seatCheckInDetail,
   seatMutation,
   useCosSeats,
   useSeatDetail,
@@ -24,11 +25,14 @@ import { useSessionList } from '../hooks/useSessionList';
 import { formatClock, nextSeatTerm, shortId } from '../lib/cos-seat';
 import {
   closeSeatDialog,
+  openSeatCharter,
   openSeatEditor,
   openSeatManager,
   useSeatDialog,
 } from '../lib/seat-dialogs';
+import { charterPreview, charterSource, defaultCharter, storedCharter } from '../lib/seat-charter';
 import { SeatEditorDialog, SeatManagerDialog } from './SeatManager';
+import { SeatCharterDialog } from './SeatCharterEditor';
 import { createBrowserId } from '../lib/browser-crypto';
 import { readContextUsage } from '../lib/context-usage';
 import { recordTitle } from '../lib/record-title';
@@ -132,7 +136,15 @@ function termEffect(summary: SeatSummary, chat: string) {
   const current = summary.seat.currentTerm;
   return current
     ? `${chat} becomes Term ${current.term + 1}. Mitzo first snapshots the ledgers to the seat’s Telos item (if Telos is unavailable, it keeps the snapshot here and retries); Term ${current.term} then becomes read-only history. Its check-in timers, queued messages and PR Watch then move to ${chat}.`
-    : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.`;
+    : `${chat} becomes Term ${nextSeatTerm(summary)}. It can read and write all five ledgers.${coldStartNote(summary)}`;
+}
+
+/** An empty seat hands nothing over; say what the new term will be asked to do. */
+function coldStartNote(summary: SeatSummary) {
+  const empty = Object.values(summary.ledgerRevisions).every((revision) => revision === 0);
+  return empty
+    ? ' The ledgers are empty, so before its first check-in it is asked to seed them from the predecessors and Telos item shown here.'
+    : '';
 }
 
 /**
@@ -542,7 +554,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
   const current = detail.seat.currentTerm;
   const termChat = current ? sessions.find((session) => session.id === current.chatId) : undefined;
   const usage = readContextUsage(termChat?.contextUsage)?.percentage ?? null;
-  const checkIn = nextCheckIn(timers.value, current?.chatId);
+  const checkIn = seatCheckIn(timers, current?.chatId);
   const history = [...detail.terms].sort((a, b) => b.term - a.term);
   const personal = detail.seat.seatClass === 'personal';
   const archived = detail.seat.archivedAt !== null;
@@ -581,6 +593,19 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dt>Seat id</dt>
           <dd>
             <code>{detail.seat.id}</code> · a chat asks to join with this id
+          </dd>
+        </div>
+        <div>
+          <dt>Repositories</dt>
+          <dd>
+            {detail.seat.repositories.length
+              ? detail.seat.repositories
+                  .map(
+                    (entry) =>
+                      `${entry.repo}${entry.paths?.length ? ` (${entry.paths.join(', ')})` : ''}${entry.mergeOrder ? ' · sequences landing turns' : ''}`,
+                  )
+                  .join('; ')
+              : 'None recorded. Edit seat to add the repositories it owns.'}
           </dd>
         </div>
         <div>
@@ -636,17 +661,44 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         </div>
         <div>
           <dt>Check-ins</dt>
-          <dd>
-            {checkIn?.nextRunAt
-              ? `Next ${formatClock(checkIn.nextRunAt)} · every ${checkIn.intervalMinutes} min (term chat timer)`
-              : timers.error && !timers.value
-                ? 'Timers couldn’t be read.'
-                : 'No check-in timer on the term chat.'}
+          <dd
+            data-tone={
+              checkIn.state === 'blocked' || checkIn.state === 'paused' ? 'warning' : undefined
+            }
+          >
+            {current ? seatCheckInDetail(checkIn) : 'No term chat.'}
           </dd>
         </div>
       </dl>
       <SnapshotItemField key={detail.seat.telosItemId ?? ''} detail={detail} />
       <PendingSnapshotNotice detail={detail} />
+
+      <section aria-labelledby={`seat-charter-${detail.seat.id}`}>
+        <h3 id={`seat-charter-${detail.seat.id}`}>Charter</h3>
+        <p className="workspace-muted">
+          Standing instructions the term and workers receive with every turn.
+        </p>
+        <dl className="seat-kv">
+          {(['term', 'worker'] as const).map((kind) => {
+            const text = storedCharter(detail.seat, kind) ?? defaultCharter(detail.seat, kind);
+            return (
+              <div key={kind}>
+                <dt>{kind === 'term' ? 'Term' : 'Workers'}</dt>
+                <dd>
+                  <b>{charterSource(detail.seat, kind)}</b> · {charterPreview(text)}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+        <button
+          type="button"
+          className="home-secondary"
+          onClick={() => openSeatCharter(detail.seat.id)}
+        >
+          <UiIcon name="edit" size={16} /> {archived ? 'Read charter' : 'Edit charter'}
+        </button>
+      </section>
 
       {!!detail.bindingRequests?.length && (
         <section aria-labelledby={`seat-requests-${detail.seat.id}`}>
@@ -997,6 +1049,8 @@ export function SeatDialogHost() {
   const state = useSeatDialog();
   if (!state) return null;
   if (state.kind === 'manage') return <SeatManagerDialog onClose={closeSeatDialog} />;
+  if (state.kind === 'charter')
+    return <SeatCharterDialog key={state.seatId} seatId={state.seatId} onClose={closeSeatDialog} />;
   if (state.kind === 'edit')
     return (
       <SeatEditorDialog

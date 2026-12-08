@@ -46,9 +46,9 @@ describe('rotationDue', () => {
   const at = (offset: number, o: Partial<SeatTermObservation>) =>
     rotationDue({ observation: { ...idle, ...o }, termStartedAt: start, now: start + offset });
 
-  it('fires at 75% context at an idle check-in boundary once the term has run 2 h', () => {
-    expect(at(3 * HOUR, { context: 0.74 }).trigger).toBeNull();
-    expect(at(3 * HOUR, { context: 0.75 })).toMatchObject({ trigger: 'context', waiting: null });
+  it('fires at 65% context (the default) at an idle check-in boundary once the term has run 2 h', () => {
+    expect(at(3 * HOUR, { context: 0.64 }).trigger).toBeNull();
+    expect(at(3 * HOUR, { context: 0.65 })).toMatchObject({ trigger: 'context', waiting: null });
   });
   it('never rotates mid-turn (mid-merge or mid-deploy): it waits for the boundary', () => {
     expect(at(3 * HOUR, { context: 0.8, busy: true })).toMatchObject({

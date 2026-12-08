@@ -11,6 +11,8 @@ export type SeatDialogState =
   | { kind: 'manage' }
   /** Create (seatId null) or edit one seat; `back` returns to the dialog that opened it. */
   | { kind: 'edit'; seatId: string | null; back?: 'manage' | 'info' }
+  /** Edit the seat's term and worker charters; Back returns to Seat info. */
+  | { kind: 'charter'; seatId: string }
   | null;
 
 let state: SeatDialogState = null;
@@ -26,6 +28,7 @@ export const openSeatBind = (chatId: string, chatTitle: string) =>
 export const openSeatManager = () => set({ kind: 'manage' });
 export const openSeatEditor = (seatId: string | null, back?: 'manage' | 'info') =>
   set({ kind: 'edit', seatId, back });
+export const openSeatCharter = (seatId: string) => set({ kind: 'charter', seatId });
 export const closeSeatDialog = () => set(null);
 
 export function useSeatDialog(): SeatDialogState {
