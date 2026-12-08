@@ -27,3 +27,10 @@ export const restagedLockFields = Object.freeze({
   ]),
   policy: Object.freeze(['sha256']),
 });
+
+/** Supervisor fields a rebuild of the pinned source commit rewrites. Deployment
+ * adopts them only while sourceCommit and every other lock field stay put; the
+ * production preflight then proves the rebuilt image's digest and revision
+ * label before activation. A pruned supervisor can be rebuilt but never
+ * reproduced byte-for-byte, so its digest must be allowed to move. */
+export const rebuiltSupervisorFields = Object.freeze(['image', 'digest']);
