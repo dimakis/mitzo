@@ -13,7 +13,9 @@ import {
   OrdinaryCodexRetainedCommandObservationSchema,
   OrdinaryRuntimeEntryFailureSchema,
   OrdinaryCommandWithdrawalReceiptSchema,
+  OrdinarySdkSettledCommandSchema,
   RuntimeFailureSchema,
+  type OrdinarySdkSettledCommand,
   type RuntimeFailure,
 } from '@mitzo/protocol';
 import {
@@ -527,6 +529,56 @@ export class SendOutbox {
     }
   }
 
+  /** The server settled this command terminally (failed startup, ended runtime
+   * or restart): its ID can never execute. Retire the retained copy exactly
+   * like a confirmed withdrawal; nothing is resent and the composer draft stays. */
+  private async retireSettled(
+    entry: Entry,
+    settled: OrdinarySdkSettledCommand,
+    attempt: DeliveryAttempt,
+  ): Promise<void> {
+    const generation = this.generation;
+    const current = () =>
+      generation === this.generation && this.active && this.entries.includes(entry);
+    attempt.stage = 'storage';
+    this.config.storage?.archiveWithdrawn?.(JSON.stringify(entry));
+    if (this.config.storage?.flush) await this.flushLocal(attempt);
+    if (!current()) return;
+    // Every concurrent queue writer must respect this retirement.
+    this.retiringWithdrawals.add(entry);
+    try {
+      if (!this.persist())
+        throw Error('Settled command retirement could not be retained', {
+          cause: this.persistenceCause,
+        });
+      if (this.config.storage?.flush) await this.flushLocal(attempt);
+      if (!current()) return;
+      this.entries.splice(this.entries.indexOf(entry), 1);
+      this.localStates.delete(entry);
+    } finally {
+      this.retiringWithdrawals.delete(entry);
+    }
+    this.config.notify({
+      type: '_local_command_settled',
+      clientMsgId: settled.clientMsgId,
+      sessionId: settled.sessionId,
+      settlement: settled.settlement,
+      error: settled.error,
+      request: structuredClone(entry.body),
+    });
+  }
+
+  /** The exact settled outcome for this entry, or undefined. */
+  private settledFor(entry: Entry, status: number, raw: unknown) {
+    const settled = OrdinarySdkSettledCommandSchema.safeParse(raw);
+    return status === 409 &&
+      settled.success &&
+      settled.data.clientMsgId === entry.body.clientMsgId &&
+      settled.data.sessionId === this.localSession(entry)
+      ? settled.data
+      : undefined;
+  }
+
   stop(): void {
     this.storageRecovery = undefined;
     this.unsubscribeStorage?.();
@@ -838,6 +890,12 @@ export class SendOutbox {
       timer = undefined;
       if (generation !== this.generation || !this.active || !this.entries.includes(entry)) return;
       if (this.withdrawalOwns(entry)) return;
+      const settled = this.settledFor(entry, response.status, raw);
+      if (settled) {
+        this.clearPreparingRecheck(entry);
+        await this.retireSettled(entry, settled, attempt);
+        return;
+      }
       const receipt = LocalCodexFirstCommandReceiptSchema.safeParse(raw);
       const failedStart = OrdinaryRuntimeEntryFailureSchema.safeParse(raw);
       if (
@@ -1128,6 +1186,12 @@ export class SendOutbox {
       if (timeout) clearTimeout(timeout);
       timeout = undefined;
       if (generation !== this.generation || !this.entries.includes(entry)) return;
+      const settled = this.settledFor(entry, response.status, raw);
+      if (settled) {
+        this.deliveryFailure(entry, attempt, 'runtime_failed');
+        await this.retireSettled(entry, settled, attempt);
+        return;
+      }
       const success = LocalCodexFirstCommandReceiptSchema.safeParse(raw);
       const observation = OrdinaryCodexRetainedCommandObservationSchema.safeParse(raw);
       const matching =

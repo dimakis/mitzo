@@ -175,14 +175,25 @@ function attributeCommands(
     if (
       event.type === 'ordinary_command_state' &&
       typeof p.messageId === 'string' &&
-      ['queued', 'steering', 'steered', 'failed', 'uncertain', 'cancelled'].includes(
-        String(p.commandState),
-      )
-    )
+      [
+        'queued',
+        'running',
+        'completed',
+        'interrupted',
+        'steering',
+        'steered',
+        'failed',
+        'uncertain',
+        'cancelled',
+      ].includes(String(p.commandState))
+    ) {
       states.set(p.messageId, {
         state: p.commandState as import('@mitzo/protocol').CommandState,
         seq: event.seq,
       });
+      // A started command owns the turn until its final state or session end.
+      if (p.commandState === 'running') active = p.messageId;
+    }
     if (event.type === 'ordinary_provider_dispatch_started' && typeof p.messageId === 'string') {
       active = p.messageId;
       states.set(active, { state: 'running', seq: event.seq });
@@ -194,7 +205,9 @@ function attributeCommands(
       typeof p.commandId === 'string'
     ) {
       replies.set(p.messageId, p.commandId);
-      if (!states.has(p.commandId)) {
+      // A reply to a queued command proves it started, even without a stored
+      // "running" state (for example after an owner restart).
+      if (!states.has(p.commandId) || states.get(p.commandId)?.state === 'queued') {
         active = p.commandId;
         states.set(active, { state: 'running', seq: event.seq });
       }

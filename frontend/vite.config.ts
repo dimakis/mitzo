@@ -1,10 +1,32 @@
+import { execFileSync } from 'node:child_process';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { pdfAssetsPlugin } from './pdf-assets-plugin.js';
 
 import { productionBundleEvidence } from './production-bundle-evidence.js';
 
+/** Commit of the source being bundled, reported by the client on boot. */
+function buildSha(): string {
+  const candidate =
+    process.env.MITZO_BUILD_SHA ??
+    (() => {
+      try {
+        return execFileSync('git', ['rev-parse', 'HEAD'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      } catch {
+        return 'unknown';
+      }
+    })();
+  return /^[a-f0-9]{7,40}$/.test(candidate) ? candidate : 'unknown';
+}
+
 export default defineConfig({
+  define: {
+    __MITZO_BUILD_SHA__: JSON.stringify(buildSha()),
+    __MITZO_BUILD_TIME__: JSON.stringify(new Date().toISOString()),
+  },
   plugins: [react(), ...productionBundleEvidence(), pdfAssetsPlugin()],
   server: {
     port: 5173,

@@ -147,7 +147,7 @@ export function createTelosSourceRouter(options: {
         try {
           log.warn('Reviewed source operation failed', {
             phase,
-            ...(uncertain ? { saveStatus: 'unconfirmed' } : {}),
+            ...(uncertain ? { saveStatus: 'unconfirmed', saveStage: error.stage } : {}),
             ...describeTelosOperationFailure(error),
           });
         } catch (diagnosticCause) {
@@ -163,6 +163,7 @@ export function createTelosSourceRouter(options: {
         .json({
           code: known ? error.code : uncertain ? 'save_uncertain' : 'unavailable',
           error: known || uncertain ? error.message : 'Reviewed source service unavailable',
+          ...(uncertain ? { stage: error.stage } : {}),
         });
     } finally {
       artifacts?.close();
@@ -197,6 +198,25 @@ export function createTelosSourceRouter(options: {
           input.data.afterSequence,
           input.data.beforeSequence,
         ),
+      );
+    },
+  );
+  /** Content-free reconciled status of one started save, by its original permId. */
+  router.get(
+    '/api/telos/work/source/permissions/:permId/status',
+    options.operatorAuth,
+    async (req, res) => {
+      const actor = authority(res);
+      if (!actor) return;
+      const input = z
+        .strictObject({ permId: TelosWorkIdSchema, sessionId: TelosWorkIdSchema })
+        .safeParse({ permId: req.params.permId, ...req.query });
+      if (!input.success) {
+        res.status(400).json({ code: 'invalid', error: 'Invalid source permission' });
+        return;
+      }
+      await run(res, actor, (_capture, approval) =>
+        approval.saveStatus(input.data.permId, input.data.sessionId, actor),
       );
     },
   );

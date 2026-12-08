@@ -89,6 +89,33 @@ launchctl bootstrap "gui/$(id -u)" "$DEPENDENCY_STORE_PLIST_DEST"
 echo "Ensuring observability stack is running..."
 ./scripts/ensure-observability.sh
 
+# Runtime defaults: MITZO_DISK_RETENTION=apply unless the operator set any value
+# (report, off, ...). The first sweep after start is a dry run either way.
+echo "Applying runtime defaults..."
+if ! node scripts/runtime-env-defaults.mjs --runtime-env .env; then
+  echo "Warning: runtime defaults not applied; disk retention keeps its configured mode (report when unset)" >&2
+fi
+
+# Move the knowledge builder out of release directories, enable its self-restoring
+# source and repin the MGMT adapter (infra/knowledge-adapter-release.json). It runs
+# just before the restart, so the old server never sees a half-applied enrollment.
+# A failure keeps the working configuration and only warns: the current adapter
+# keeps serving and Mitzo falls back to the last verified bundle. Exit 2 means a
+# started swap could not be restored, so the deploy stops for the operator.
+echo "Migrating knowledge adapter enrollment..."
+set +e
+node scripts/migrate-knowledge-adapter.mjs --release "$MITZO_HOME"
+knowledge_migration_status=$?
+set -e
+case "$knowledge_migration_status" in
+  0) ;;
+  1) echo "Warning: knowledge adapter migration failed; configuration unchanged (see logs/deploy-checks.jsonl); deploy continues" >&2 ;;
+  *)
+    echo "ERROR: knowledge adapter migration could not restore its previous configuration; restore adapter.json and knowledge-store.json from their newest .bak-* copies (see logs/deploy-checks.jsonl)" >&2
+    exit 1
+    ;;
+esac
+
 echo "Restarting service..."
 launchctl bootout "gui/$(id -u)/com.mitzo.server" 2>/dev/null || true
 for _ in {1..50}; do
@@ -96,5 +123,12 @@ for _ in {1..50}; do
   sleep 0.1
 done
 launchctl bootstrap "gui/$(id -u)" "$PLIST_DEST"
+
+# The job seeds this release at load. Pass: loaded and seeded or seeding.
+# A failure is reported here and in logs/deploy-checks.jsonl; it never rolls back.
+echo "Checking dependency store..."
+if ! node scripts/check-dependency-store.mjs --release "$MITZO_HOME"; then
+  echo "Warning: dependency store check failed (see logs/deploy-checks.jsonl); deploy continues" >&2
+fi
 
 echo "Deployed and restarted."

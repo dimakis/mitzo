@@ -10,6 +10,7 @@ import {
   reviewedHandlerSourceArtifacts,
 } from './connections/reviewed-handler-artifacts.js';
 import { SUPPORTED_CODEX_CLI_VERSION } from './codex-app-server-client.js';
+import { reviewedOpenShellCodexPriorVersions } from './openshell-codex-version.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -69,6 +70,16 @@ export function ordinaryOpenShellCodexContractRevision(
     )
     .digest('hex');
 }
+/** Deployment renewal across a reviewed OpenShell Codex pin upgrade. The table
+ * and its decision record live in openshell-codex-version.ts. The prior
+ * contract must still derive from accepted Git and the measured binary.
+ */
+export function isReviewedOpenShellCodexCliUpgrade(from: string, to: string): boolean {
+  return (
+    to === SUPPORTED_CODEX_CLI_VERSION && reviewedOpenShellCodexPriorVersions(to).includes(from)
+  );
+}
+
 /** Operator-owned target declaration supplements the existing OpenShell config.
  * Neither clients nor agent files can choose a CLI, gateway or credential route.
  */

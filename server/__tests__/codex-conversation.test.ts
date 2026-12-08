@@ -8,6 +8,7 @@ import { assembleSourceSnapshots } from '../source-snapshot-context.js';
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventStore } from '../event-store.js';
+import { runtimeFailureDiagnostics } from '../runtime-failure-diagnostics.js';
 import express from 'express';
 import request from 'supertest';
 import { SessionRegistry } from '../session-registry.js';
@@ -59,6 +60,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { OwnedCodexLifecycleBridge } from '../owned-codex-lifecycle-bridge.js';
 import { OwnedLocalCodexChatAdmission } from '../owned-local-codex-chat-admission.js';
 import type { FrozenHostCodexBootstrapLease } from '../frozen-host-codex-bootstrap.js';
+import { CHAT_GH_CONFIG_DIRECTORY } from '../home-credential-stores.js';
 const cleanup: (() => void)[] = [];
 const binding = {
   accountId: 'personal',
@@ -1687,6 +1689,7 @@ describe('host GitHub login for native commands', () => {
     expect(resolve).toHaveBeenCalledOnce();
     expect(config['shell_environment_policy.set']).toEqual({
       GH_TOKEN: 'gho_fixtureLogin',
+      GH_CONFIG_DIR: CHAT_GH_CONFIG_DIRECTORY,
       GH_PROMPT_DISABLED: '1',
       GH_NO_UPDATE_NOTIFIER: '1',
       GIT_TERMINAL_PROMPT: '0',
@@ -9625,6 +9628,82 @@ it('records only fresh original settlement facts and invalidates them when recei
   ).run();
   expect(f.store.deploymentRecoveryPending()).toBe(true);
   expect(f.execute).toHaveBeenCalledOnce();
+});
+it('settles a host call refused before its claim as never executed, and only a failed one', async () => {
+  // Work CoS 765ab9e2 (7-8 Dec 2026): a host tool admission timeout closed the
+  // transport before the conversation claimed the call. Codex recorded it as a
+  // failed dynamic tool call with no codex_tools row, and every recovery refused.
+  const db = async () => {
+    const f = await setup();
+    await f.c.send({ id: 'refused-before-claim', prompt: 'Original task' });
+    const target = f.c.captureInterruptTarget()!;
+    const call = (callId: string, tool: string) =>
+      f.callbacks.onRequest(
+        'item/tool/call',
+        { threadId: target.threadId, turnId: target.turnId, callId, tool, arguments: {} },
+        new AbortController().signal,
+      );
+    await call('known-read', 'Read');
+    // A conversation-level refusal before the claim leaves no row either.
+    await expect(call('unavailable', 'NotARegisteredTool')).rejects.toMatchObject({
+      category: 'tool_unavailable',
+    });
+    const store = (f.store as unknown as { db: Database.Database }).db;
+    expect(store.prepare('SELECT call_id FROM codex_tools ORDER BY call_id').all()).toEqual([
+      { call_id: 'known-read' },
+    ]);
+    f.callbacks.onNotification('turn/completed', {
+      threadId: target.threadId,
+      turn: { id: target.turnId, status: 'interrupted' },
+    });
+    await vi.waitFor(() => expect(f.c.deploymentTurnSettled(target)).toBe(true));
+    return { f, target };
+  };
+  const observe = async (refusedSuccess: boolean) => {
+    const { f, target } = await db();
+    const request = f.rpc.request.getMockImplementation()!;
+    const item = (id: string, tool: string, success: boolean) => ({
+      type: 'dynamicToolCall',
+      id,
+      tool,
+      arguments: {},
+      status: success ? 'completed' : 'failed',
+      success,
+    });
+    f.rpc.request.mockImplementation(async (method, params) =>
+      method === 'thread/turns/list' || method === 'thread/items/list'
+        ? recoveryPage(method, params, {
+            id: target.turnId,
+            status: 'interrupted',
+            error: null,
+            itemsView: 'full',
+            items: [
+              item('known-read', 'Read', true),
+              item('unavailable', 'NotARegisteredTool', false),
+              // Refused by the lifecycle bridge before the conversation saw it.
+              item('admission-refused', 'Read', refusedSuccess),
+            ],
+          })
+        : request(method, params),
+    );
+    return { f, settled: f.c.observeDeploymentSettlement(target, () => {}) };
+  };
+  const refused = await observe(false);
+  expect(await refused.settled).toBe(true);
+  expect(refused.f.execute).toHaveBeenCalledOnce();
+  // An unclaimed call that Codex reports as successful contradicts the ledger.
+  const contradicted = await observe(true);
+  const error = await contradicted.settled.then(
+    () => undefined,
+    (cause: unknown) => cause,
+  );
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).toBe(
+    'Native terminal host effects lack matching settled receipts',
+  );
+  expect(runtimeFailureDiagnostics(error)).toMatchObject({
+    failedCheck: 'recovery.host_receipt.unclaimed_success',
+  });
 });
 it('refuses a retired target before pausing or cancelling the successor', async () => {
   const f = await setup();

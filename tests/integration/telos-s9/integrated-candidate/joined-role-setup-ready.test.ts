@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import type { Page, Request, Response } from '@playwright/test';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  awaitReviewedRoleSetupNavigation,
   actToItemChatChooser,
   actToReviewedRoleSetup,
   actToRoleSetupDraft,
@@ -298,6 +299,187 @@ it.each(['status', 'finished', 'schema', 'item', 'conversation', 'destination', 
     expect(f.events.listenerCount('response')).toBe(0);
   },
 );
+it('names ignored responses and the page that issued them when chooser readiness misses its deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const url = origin + '/api/telos/work/items/studio';
+    const work = actToItemChatChooser(f.page, chooserTarget, async () => {
+      Object.assign(f.page, { url: () => origin + '/chat/worker-chat?tab=1' });
+      const departing = f.request(undefined, url, 'GET');
+      f.start(departing);
+      f.respond(departing, { body: linkedWork() });
+    });
+    const refused = expect(work).rejects.toThrow(
+      'Browser readiness response deadline; observed API responses: ' +
+        'GET /api/telos/work/items/studio 200 not-destination (page /chat/worker-chat?tab=1)',
+    );
+    await vi.advanceTimersByTimeAsync(10000);
+    await refused;
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it('names API requests still in flight, with their age, when readiness misses its deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const work = actToReviewedRoleSetup(
+      f.page,
+      target,
+      async () => {
+        const answered = f.request(undefined, origin + '/api/auth/check', 'GET');
+        f.start(answered);
+        f.respond(answered, { body: {} });
+        setTimeout(
+          () => f.start(f.request(undefined, origin + '/api/chat/runtime/capabilities', 'GET')),
+          1500,
+        );
+      },
+      true,
+    );
+    const refused = expect(work).rejects.toThrow(
+      'GET /api/auth/check 200 not-matching (page /todos/studio?view=Chat&chooseChat=1); ' +
+        'in-flight requests: GET /api/chat/runtime/capabilities 8500ms ' +
+        '(page /todos/studio?view=Chat&chooseChat=1)',
+    );
+    await vi.advanceTimersByTimeAsync(10000);
+    await refused;
+    expect(f.events.listenerCount('requestfailed')).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+describe('role-setup navigation', () => {
+  const destination =
+    origin + '/chat?draft=d&telosRoleItem=studio&telosRole=lead&telosRoleMode=additional';
+  const navigate = (f: ReturnType<typeof fixture>, load: () => void) => {
+    Object.assign(f.page, {
+      goto: async () => {
+        Object.assign(f.page, { url: () => destination });
+        load();
+      },
+    });
+    return awaitReviewedRoleSetupNavigation(f.page, destination);
+  };
+
+  it('starts the ten-second review deadline only after the dev app modules settle', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      let completed = false;
+      const work = navigate(f, () => {
+        // The hosted dev-module waterfall alone outlasted the old ten seconds.
+        const module = f.request(undefined, origin + '/src/components/Slow.tsx', 'GET');
+        f.start(module);
+        setTimeout(() => f.respond(module, { body: {} }), 12_000);
+        setTimeout(() => {
+          const review = f.request();
+          f.start(review);
+          f.respond(review);
+        }, 13_500);
+      }).then(() => {
+        completed = true;
+      });
+      await vi.advanceTimersByTimeAsync(11_000);
+      expect(completed).toBe(false);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await work;
+      expect(completed).toBe(true);
+      expect(f.events.listenerCount('request')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('names the stuck module when the dev app never settles', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      const work = navigate(f, () =>
+        f.start(f.request(undefined, origin + '/src/components/Never.tsx', 'GET')),
+      );
+      const refused = expect(work).rejects.toThrow(
+        /Development app modules did not settle within 60000 ms; in-flight requests: GET \/src\/components\/Never\.tsx \d+ms/,
+      );
+      await vi.advanceTimersByTimeAsync(60_100);
+      await refused;
+      expect(f.events.listenerCount('response')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('accepts a review that lands while modules are still loading', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      const work = navigate(f, () => {
+        f.start(f.request(undefined, origin + '/src/components/Late.tsx', 'GET'));
+        const review = f.request();
+        f.start(review);
+        f.respond(review);
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      await work;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+it('labels pre-arming and non-matching responses and keeps the latest ones when many arrive', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fixture();
+    const url = origin + '/api/telos/work/items/studio';
+    const old = f.request(undefined, url, 'GET');
+    f.start(old);
+    const work = actToItemChatChooser(f.page, chooserTarget, async () => {
+      f.respond(old, { body: linkedWork() });
+      Object.assign(f.page, { url: () => origin + '/chat/worker-chat' });
+      for (let i = 0; i < 25; i++) {
+        const background = f.request(undefined, origin + `/api/poll/${i}`, 'GET');
+        f.start(background);
+        f.respond(background);
+      }
+      Object.assign(f.page, { url: () => origin + '/todos/studio?view=Chat&chooseChat=1' });
+      const other = f.request(undefined, origin + '/api/telos/work/items/other', 'GET');
+      f.start(other);
+      f.respond(other, { body: linkedWork() });
+    });
+    const refused = work.then(
+      () => {
+        throw Error('Expected the readiness deadline');
+      },
+      (error: Error) => error.message,
+    );
+    await vi.advanceTimersByTimeAsync(10000);
+    const message = await refused;
+    // 27 observations: the pre-arming read, 25 background polls and the late
+    // non-matching destination read. The oldest seven are summarized.
+    expect(message).toContain('observed API responses: (7 earlier omitted) ');
+    expect(message).not.toContain('before-arming');
+    expect(message).not.toContain('/api/poll/5 ');
+    expect(message).toContain('GET /api/poll/24 200 not-destination (page /chat/worker-chat)');
+    expect(message).toMatch(
+      /GET \/api\/telos\/work\/items\/other 200 not-matching \(page \/todos\/studio\?view=Chat&chooseChat=1\); in-flight requests: none$/,
+    );
+    const early = fixture();
+    const before = early.request(undefined, url, 'GET');
+    early.start(before);
+    const first = actToItemChatChooser(early.page, chooserTarget, async () => {
+      early.respond(before, { body: linkedWork() });
+    }).then(
+      () => '',
+      (error: Error) => error.message,
+    );
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(await first).toContain('GET /api/telos/work/items/studio 200 before-arming');
+  } finally {
+    vi.useRealTimers();
+  }
+});
 it('ignores old requests, foreign origin/item/role and non-POST responses before the fresh clicked review', async () => {
   const f = fixture();
   const old = f.request();

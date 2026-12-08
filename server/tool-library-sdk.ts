@@ -17,7 +17,11 @@ import { getApiToolCatalog } from './api-tool-runtime.js';
 import type { ApiToolCatalog } from './api-tool-catalog.js';
 import { getCredentialConnectionsRuntime } from './credential-connections-runtime.js';
 import { loadMcpServers, type McpServerConfig } from './mcp-config.js';
-import { connectCodexMcpTools } from './codex-mcp-tools.js';
+import { connectCodexMcpTools, type UnavailableMcpSource } from './codex-mcp-tools.js';
+import { createLogger } from './logger.js';
+import { catalogPolicyFailure, runtimeFailureDiagnostics } from './runtime-failure-diagnostics.js';
+
+const log = createLogger('tool-library');
 import { agentToolAllowed, bindConfiguredAgentTools } from './agent-tool-selection.js';
 import { copyCallbackOutcome, type TurnCallbackRunner } from './turn-callbacks.js';
 import { reportToolFailure } from './tool-failure-reporting.js';
@@ -63,7 +67,10 @@ export async function createSdkToolLibrary(
     if (apiRefs.length && (!service || service !== getCredentialConnectionsRuntime()))
       throw Error('Original API connection runtime unavailable');
   };
-  const admit = async (boundary: Boundary) => {
+  const admit = async (
+    boundary: Boundary,
+    sources: Record<string, McpServerConfig> = defaultSources,
+  ) => {
     current(boundary);
     const assertCurrent = () => current(boundary);
     const assertRuntimeCurrent = async () => {
@@ -105,26 +112,33 @@ export async function createSdkToolLibrary(
         })
       : undefined;
     const mcp = mcpRefs.length
-      ? await admitConfiguredTools(
-          options.configured?.catalog ?? getConfiguredToolCatalog(),
-          mcpRefs,
-          {
-            cwd: options.cwd,
-            env: options.env,
-            signal,
-            readSources: options.configured?.readSources ?? loadMcpServers,
-            connect: options.configured?.connect,
-            assertRuntimeCurrent: assertCurrent,
-          },
-        )
-      : Object.keys(defaultSources).length
+      ? {
+          ...(await admitConfiguredTools(
+            options.configured?.catalog ?? getConfiguredToolCatalog(),
+            mcpRefs,
+            {
+              cwd: options.cwd,
+              env: options.env,
+              signal,
+              readSources: options.configured?.readSources ?? loadMcpServers,
+              connect: options.configured?.connect,
+              assertRuntimeCurrent: assertCurrent,
+            },
+          )),
+          // Pinned profile definitions publish without launching a source.
+          unavailable: [] as UnavailableMcpSource[],
+        }
+      : Object.keys(sources).length
         ? {
-            ...(await connectCodexMcpTools(defaultSources, {
+            // One slow or failing default source must not abort the whole chat:
+            // it is omitted and reported, and the remaining tools stay usable.
+            ...(await connectCodexMcpTools(sources, {
               cwd: options.cwd,
               env: options.env,
               signal,
               connect: options.configured?.connect,
               assertRuntimeCurrent: assertCurrent,
+              isolateSourceFailures: true,
             })),
             admitted: [],
           }
@@ -148,13 +162,80 @@ export async function createSdkToolLibrary(
       initial.admitted.flatMap((entry) => [entry, { ...entry, wireName: prefix + entry.wireName }]),
     );
   const names = new Set(definitions.map((tool) => tool.name));
+  let unavailable: UnavailableMcpSource[] = initial.mcp?.unavailable ?? [];
+  // Default-source catalog actually published, for the combined host limits.
+  const published: Array<{ definition: { name: string } }> =
+    initial.mcp && 'discovered' in initial.mcp ? [...initial.mcp.discovered] : [];
+  const instances = new Set<McpServer>();
+  let retrying: Promise<UnavailableMcpSource[]> | undefined;
   return {
     allowedTools: definitions.map((tool) => prefix + tool.name),
     handles: (wire: string) => wire.startsWith(prefix) && names.has(wire.slice(prefix.length)),
+    /** Default sources discovery omitted, in configured order. */
+    unavailable: (): readonly UnavailableMcpSource[] => unavailable,
+    /** Discover only the omitted sources again. Recovered tools join the same
+     * published catalog and every live SDK server is told its list changed;
+     * nothing already published is replaced. Single-flight per chat. */
+    retryUnavailable(): Promise<UnavailableMcpSource[]> {
+      if (!unavailable.length) return Promise.resolve([]);
+      retrying ??= (async () => {
+        const retry = Object.fromEntries(
+          unavailable
+            .filter(({ server }) => defaultSources[server])
+            .map(({ server }) => [server, defaultSources[server]!]),
+        );
+        const result = await admit(options, retry);
+        // Discovery peers are retired either way. A cleanup failure is reported
+        // and must not replace the retry outcome or desynchronize its status.
+        try {
+          await result.mcp?.close();
+        } catch (cause) {
+          log.warn('Tool Library retry cleanup failed', {
+            code: 'mcp_cleanup_failed',
+            stage: 'tool_library_retry',
+            sessionId: options.sessionId,
+            ...runtimeFailureDiagnostics(cause),
+          });
+        }
+        const recovered = (
+          result.mcp && 'discovered' in result.mcp ? result.mcp.discovered : []
+        ).filter(({ definition }) => !names.has(definition.name));
+        // The merged catalog keeps the same host limits initial discovery enforces.
+        const merged = [...published, ...recovered];
+        if (merged.length > 1000) throw catalogPolicyFailure('MCP tool catalog too large');
+        if (Buffer.byteLength(JSON.stringify(merged)) > 1048576)
+          throw catalogPolicyFailure('MCP definitions too large');
+        for (const entry of recovered) {
+          published.push(entry);
+          definitions.push(entry.definition);
+          names.add(entry.definition.name);
+        }
+        unavailable = result.mcp?.unavailable ?? [];
+        for (const instance of instances) {
+          if (!instance.isConnected()) continue;
+          try {
+            await instance.sendToolListChanged();
+          } catch (cause) {
+            // The catalog is already published; the next tools/list reads it.
+            log.warn('Tool Library change notification failed', {
+              code: 'tool_list_changed_failed',
+              stage: 'tool_library_retry',
+              sessionId: options.sessionId,
+              ...runtimeFailureDiagnostics(cause),
+            });
+          }
+        }
+        return unavailable;
+      })().finally(() => {
+        retrying = undefined;
+      });
+      return retrying;
+    },
     createServer(boundary: Boundary): McpSdkServerConfigWithInstance {
       const instance = new McpServer({ name: 'mitzo-tool-library', version: '1.0.0' });
+      instances.add(instance);
       // Keep the exact published JSON schemas; do not convert them into a second schema language.
-      instance.server.registerCapabilities({ tools: {} });
+      instance.server.registerCapabilities({ tools: { listChanged: true } });
       // Existing lazy admissions retain the exact named callback authority;
       // one tool's cached owner cannot lend its ceiling to another wire name.
       const admitted = new Map<string, ReturnType<typeof admit>>();
@@ -245,6 +326,7 @@ export async function createSdkToolLibrary(
         });
       });
       instance.server.onclose = () => {
+        instances.delete(instance);
         for (const pending of admitted.values())
           void pending.then(
             async (result) => {

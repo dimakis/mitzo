@@ -161,6 +161,46 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
+/** Provisioning (cold Vite transforms, the private canonical CLI, Chromium and
+ * the first workspace preparation) took 29-45 s on saturated hosted macOS
+ * runners. Inside one whole-test timeout it consumed a third of the journey's
+ * budget, and journeys timed out while still progressing. Provisioning is
+ * therefore bounded on its own (about 2x the worst observed) and the journey
+ * keeps its own unchanged deadline. Both stay inside the test, so the shared
+ * afterEach still captures failure evidence and retires the application. */
+export const joinedProvisioningMs = 90_000;
+/** Whole-test timeout for {@link runProvisionedJourney}: each stage rejects at
+ * its own deadline first. */
+export const provisionedJourneyTimeout = (journeyMs: number) =>
+  joinedProvisioningMs + journeyMs + 5_000;
+async function withinStage<T>(stage: string, ms: number, work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error(`${stage} did not finish within ${ms} ms`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** Run a journey with separate provisioning and journey deadlines. As with a
+ * Vitest timeout, abandoned work is retired by the shared afterEach teardown. */
+export async function runProvisionedJourney<T>(
+  provision: () => Promise<T>,
+  journey: (application: T) => Promise<void>,
+  journeyMs: number,
+) {
+  const application = await withinStage(
+    'Joined application provisioning',
+    joinedProvisioningMs,
+    provision(),
+  );
+  await withinStage('Joined application journey', journeyMs, journey(application));
+}
+
 /** Shared S9 bootstrap for further actual application cases. Earlier frozen
  * journey/recovery files remain unchanged so their source-pinned receipts stay
  * independently reproducible. One private app/browser owner per test.
@@ -422,7 +462,11 @@ export async function createJoinedOrdinaryApplication(
     streamMessages,
     browserNetwork,
     waitForPreparedConversation: (sessionId: string) =>
-      waitForPreparedConversation(page, browserNetwork, sessionId),
+      // Native custody reads share this fixture's process with browser event
+      // handling. Retain exact completed reads within its finite CI budget.
+      waitForPreparedConversation(page, browserNetwork, sessionId, {
+        timeout: process.env.CI ? 20_000 : 10_000,
+      }),
     pageErrors,
     cleanup,
   };

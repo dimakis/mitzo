@@ -169,84 +169,111 @@ it('read-only validation catches later damage instead of rewriting its authority
   expect(() => checkRuntimeDeclarations(f.env(), runtime)).toThrow();
   expect(readPrivateEnvironment(join(f.next, '.env'))).toBe(source);
 });
-it.each(['runtime-declarations', 'production-preflight', 'success'])(
-  'runs the direct deployment shell with isolated command ports: %s',
-  (stage) => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'deploy-runtime-order-')));
-    roots.push(root);
-    mkdirSync(join(root, 'scripts'));
-    mkdirSync(join(root, 'bin'));
-    mkdirSync(join(root, 'Library/LaunchAgents'), { recursive: true });
-    writeFileSync(join(root, 'scripts/deploy.sh'), readFileSync('scripts/deploy.sh'));
-    writeFileSync(join(root, 'scripts/assert-deployable.sh'), '#!/bin/sh\nexit 0\n', {
-      mode: 0o755,
-    });
-    const calls = join(root, 'calls');
+it.each([
+  'runtime-declarations',
+  'production-preflight',
+  'success',
+  'knowledge-migration-warning',
+  'knowledge-migration-fatal',
+])('runs the direct deployment shell with isolated command ports: %s', (stage) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'deploy-runtime-order-')));
+  roots.push(root);
+  mkdirSync(join(root, 'scripts'));
+  mkdirSync(join(root, 'bin'));
+  mkdirSync(join(root, 'Library/LaunchAgents'), { recursive: true });
+  writeFileSync(join(root, 'scripts/deploy.sh'), readFileSync('scripts/deploy.sh'));
+  writeFileSync(join(root, 'scripts/assert-deployable.sh'), '#!/bin/sh\nexit 0\n', {
+    mode: 0o755,
+  });
+  const calls = join(root, 'calls');
+  writeFileSync(
+    join(root, 'scripts/ensure-observability.sh'),
+    `#!/bin/sh\necho ensure-observability >> '${calls}'\n`,
+    { mode: 0o755 },
+  );
+  for (const name of ['node', 'npm', 'launchctl', 'podman', 'docker', 'sed', 'shlock'])
     writeFileSync(
-      join(root, 'scripts/ensure-observability.sh'),
-      `#!/bin/sh\necho ensure-observability >> '${calls}'\n`,
-      { mode: 0o755 },
-    );
-    for (const name of ['node', 'npm', 'launchctl', 'podman', 'docker', 'sed', 'shlock'])
-      writeFileSync(
-        join(root, 'bin', name),
-        `#!/bin/sh
+      join(root, 'bin', name),
+      `#!/bin/sh
 echo '${name}' "$@" >> '${calls}'
 if [ '${name}' = node ]; then
   case "$*" in
     *deployment-sessions.mjs*) exit 91;;
     *release-runtime-declarations.mjs*) [ '${stage}' != runtime-declarations ] || exit 77;;
     *verify-openshell-production.mjs*) [ '${stage}' != production-preflight ] || exit 78;;
+    *migrate-knowledge-adapter.mjs*)
+      [ '${stage}' != knowledge-migration-warning ] || exit 1
+      [ '${stage}' != knowledge-migration-fatal ] || exit 2;;
   esac
 fi
 if [ '${name}' = launchctl ] && [ "$1" = print ]; then exit 1; fi
 exit 0
 `,
-        { mode: 0o755 },
-      );
-    // Keep the new deployment lock in this fixture's namespace. shlock is an
-    // offline command port; the preflight must fail before any service control.
-    writeFileSync(join(root, 'bin', 'id'), `#!/bin/sh\necho fixture-${root.split('/').at(-1)}\n`, {
-      mode: 0o755,
-    });
-    const result = spawnSync('bash', [join(root, 'scripts/deploy.sh')], {
-      encoding: 'utf8',
-      env: { PATH: join(root, 'bin') + ':' + process.env.PATH, HOME: root },
-    });
-    expect(result.status).toBe(
-      stage === 'runtime-declarations' ? 77 : stage === 'production-preflight' ? 78 : 0,
+      { mode: 0o755 },
     );
-    const observed = readFileSync(calls, 'utf8');
-    expect(observed).toContain('shlock -f /tmp/com.mitzo.server.fixture-');
-    expect(observed).toContain('npm run build:server');
-    expect(observed).toContain('node scripts/release-runtime-declarations.mjs --prepare');
-    expect(observed).not.toContain('deployment-sessions.mjs');
-    if (stage === 'runtime-declarations')
-      expect(observed).not.toMatch(/launchctl|podman|docker|sed|ensure-observability/);
-    else {
-      expect(observed).toContain('npm run build');
-      expect(observed).toContain('node scripts/verify-openshell-production.mjs');
-      if (stage === 'production-preflight')
-        expect(observed).not.toMatch(/launchctl|docker|sed|ensure-observability/);
-      else {
-        expect(observed).toContain('launchctl bootout gui/');
-        expect(observed).toContain('launchctl bootstrap gui/');
-        expect(observed).toContain('ensure-observability');
-        expect(observed).not.toContain('docker compose');
-        expect(observed.indexOf('launchctl')).toBeGreaterThan(
-          observed.indexOf('node scripts/verify-openshell-production.mjs'),
-        );
-        expect(result.stdout).toContain('Deployed and restarted.');
-      }
+  // Keep the new deployment lock in this fixture's namespace. shlock is an
+  // offline command port; the preflight must fail before any service control.
+  writeFileSync(join(root, 'bin', 'id'), `#!/bin/sh\necho fixture-${root.split('/').at(-1)}\n`, {
+    mode: 0o755,
+  });
+  const result = spawnSync('bash', [join(root, 'scripts/deploy.sh')], {
+    encoding: 'utf8',
+    env: { PATH: join(root, 'bin') + ':' + process.env.PATH, HOME: root },
+  });
+  expect(result.status).toBe(
+    stage === 'runtime-declarations'
+      ? 77
+      : stage === 'production-preflight'
+        ? 78
+        : stage === 'knowledge-migration-fatal'
+          ? 1
+          : 0,
+  );
+  const observed = readFileSync(calls, 'utf8');
+  expect(observed).toContain('shlock -f /tmp/com.mitzo.server.fixture-');
+  expect(observed).toContain('npm run build:server');
+  expect(observed).toContain('node scripts/release-runtime-declarations.mjs --prepare');
+  expect(observed).not.toContain('deployment-sessions.mjs');
+  if (stage === 'runtime-declarations')
+    expect(observed).not.toMatch(/launchctl|podman|docker|sed|ensure-observability/);
+  else {
+    expect(observed).toContain('npm run build');
+    expect(observed).toContain('node scripts/verify-openshell-production.mjs');
+    const migration = observed.indexOf('node scripts/migrate-knowledge-adapter.mjs --release');
+    const restart = observed.indexOf('/com.mitzo.server\n');
+    if (stage === 'production-preflight')
+      expect(observed).not.toMatch(/launchctl|docker|sed|ensure-observability/);
+    else if (stage === 'knowledge-migration-fatal') {
+      // A swap that could not be restored stops before the server restarts.
+      expect(migration).toBeGreaterThan(observed.indexOf('ensure-observability'));
+      expect(restart).toBe(-1);
+      expect(result.stderr).toContain('could not restore its previous configuration');
+      expect(result.stdout).not.toContain('Deployed and restarted.');
+    } else {
+      // The migration swaps configuration immediately before the restart, and
+      // an ordinary failure only warns: the working configuration is kept.
+      expect(migration).toBeGreaterThan(observed.indexOf('ensure-observability'));
+      expect(restart).toBeGreaterThan(migration);
+      if (stage === 'knowledge-migration-warning')
+        expect(result.stderr).toContain('configuration unchanged');
+      else expect(result.stderr).not.toContain('knowledge adapter migration');
+      expect(observed).toContain('launchctl bootout gui/');
+      expect(observed).toContain('launchctl bootstrap gui/');
+      expect(observed).toContain('ensure-observability');
+      expect(observed).not.toContain('docker compose');
+      expect(observed.indexOf('launchctl')).toBeGreaterThan(
+        observed.indexOf('node scripts/verify-openshell-production.mjs'),
+      );
+      expect(result.stdout).toContain('Deployed and restarted.');
     }
-    const start = readFileSync('scripts/start.sh', 'utf8');
-    const check = start.indexOf('release-runtime-declarations.mjs --check');
-    const launch = start.indexOf('exec node dist/index.js');
-    expect(check).toBeGreaterThanOrEqual(0);
-    expect(launch).toBeGreaterThanOrEqual(0);
-    expect(check).toBeLessThan(launch);
-  },
-);
+  }
+  const start = readFileSync('scripts/start.sh', 'utf8');
+  const check = start.indexOf('release-runtime-declarations.mjs --check');
+  const launch = start.indexOf('exec node dist/index.js');
+  expect(check).toBeGreaterThanOrEqual(0);
+  expect(launch).toBeGreaterThanOrEqual(0);
+  expect(check).toBeLessThan(launch);
+});
 
 it.each(['disabled', 'plist-selector', 'shell-selector', 'dotenv-override', 'private-env'])(
   'checks the actual CLI environment and redacts diagnostics: %s',
@@ -258,6 +285,8 @@ it.each(['disabled', 'plist-selector', 'shell-selector', 'dotenv-override', 'pri
       'release-runtime-declarations.mjs',
       'lib/release-runtime-declarations.mjs',
       'lib/release-openshell-source.mjs',
+      'lib/openshell-stack-lock-fields.mjs',
+      'lib/reviewed-handler-registration.mjs',
     ])
       writeFileSync(join(f.next, 'scripts', file), readFileSync(join('scripts', file)));
     symlinkSync(realpathSync('node_modules'), join(f.next, 'node_modules'));

@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { useState, useEffect, useRef } from 'react';
 import { LocalCodexFirstCommandSchema, OrdinaryWorkspaceFirstCommandSchema } from '@mitzo/protocol';
 import type { SetURLSearchParams } from 'react-router-dom';
@@ -157,7 +158,7 @@ export function useFileNavigation(
       if (telos) return 'unknown';
       if (!sessionId) return 'repository';
       try {
-        const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/meta`);
+        const response = await apiFetch(sessionRoutes.meta(sessionId));
         if (!response.ok) return 'unknown';
         const body = await response.json();
         if (

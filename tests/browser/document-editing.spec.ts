@@ -1050,7 +1050,9 @@ test('Knowledge reload lands on the Library and resumes the recovered copy only 
   await page.routeWebSocket('**/*', (socket) => socket.close());
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
-    if (route.request().method() !== 'GET') authoringRequests.push(url.pathname);
+    // Client diagnostics beacons are not authoring; this checks knowledge writes only.
+    if (route.request().method() !== 'GET' && !url.pathname.startsWith('/api/telemetry/'))
+      authoringRequests.push(url.pathname);
     if (url.pathname === '/api/knowledge')
       return route.fulfill({
         json: {

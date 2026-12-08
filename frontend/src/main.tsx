@@ -21,16 +21,25 @@ import './pages/TerminalView.css';
 import './styles/motion.css';
 
 import { initializeChatStorage } from './lib/large-chat-storage';
+import { bootApp } from './boot';
+import {
+  installClientErrorReporting,
+  reportClientBoot,
+  reportClientError,
+} from './lib/client-diagnostics';
+import { recordClientBuild } from './lib/build-identity';
 
+// The entry chunk's hashed URL identifies this client's release.
+recordClientBuild(import.meta.url);
 initTheme();
 
-// Missing payloads retain the existing fail-closed draft/outbox recovery behavior.
-void initializeChatStorage()
-  .catch((cause: unknown) => {
-    console.warn('[mitzo] Chat storage startup unavailable', {
-      stage: 'hydrate',
-      code: 'chat_storage_unavailable',
-      exceptionType: cause instanceof DOMException ? cause.name : 'Error',
-    });
-  })
-  .then(() => import('./render-app'));
+void bootApp({
+  container: document.getElementById('root')!,
+  hydrate: initializeChatStorage,
+  loadApp: () => import('./render-app'),
+  diagnostics: {
+    install: installClientErrorReporting,
+    boot: reportClientBoot,
+    error: reportClientError,
+  },
+});

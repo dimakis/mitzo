@@ -187,7 +187,10 @@ import type {
 import { AccountBindingSchema } from './account-binding.js';
 import type { SessionRuntimeBinding } from './session-runtime-binding.js';
 import {
-  RESTARTED_SDK_COMMAND_ERRORS,
+  INTERRUPTED_SDK_COMMAND_ERRORS,
+  ORDINARY_SDK_INTERRUPTION_TERMINAL_REASONS,
+  sdkInterruptionCauseForNotice,
+  type OrdinarySdkInterruptionCause,
   type RestartedOrdinarySdkCommand,
 } from './restart-settlement.js';
 import { SymposiumConfigSchema, SymposiumProvenanceSchema } from './symposium.js';
@@ -260,6 +263,14 @@ export interface UnsettledToolCall {
   toolUseId: string;
   toolName: string;
   input?: string;
+}
+
+/** The identity of a started built-in sub-agent, as its subagent_start recorded it. */
+export interface OpenSubagent {
+  parentToolId: string;
+  parentBlockId: string;
+  subagentMessageId: string;
+  messageId?: string;
 }
 
 export interface SymposiumSeatSandboxRecord {
@@ -445,6 +456,16 @@ const SCHEMA = `
 
   CREATE INDEX IF NOT EXISTS idx_provider_attempts_active
     ON provider_attempts (session_id, execution_id, generation, phase);
+
+  -- Claude Code reported that a chat's saved agent conversation is missing
+  -- (for example, the server stopped before the CLI first saved it). Until a
+  -- fresh agent conversation starts, resuming can only fail the same way.
+  CREATE TABLE IF NOT EXISTS agent_conversation_resets (
+    session_id TEXT PRIMARY KEY,
+    detected_at INTEGER NOT NULL,
+    notice_seq INTEGER,
+    restarted_at INTEGER
+  );
 
   CREATE TABLE IF NOT EXISTS events (
     seq         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2924,11 +2945,7 @@ export class EventStore {
   /** Claude SDK commands an earlier process claimed but never confirmed as
    * delivered. Each has a named outcome from durable evidence only, and is
    * settled so it no longer refuses every later message. Nothing is replayed.
-   * - delivered: the CLI echoed the input before the restart.
-   * - not_delivered: no execution began. The SDK owner starts an execution
-   *   before writing input, so the CLI never received it.
-   * - unknown: an execution began without an echo; the input may have reached
-   *   the CLI. The user decides whether to send it again. */
+   * See settleUncertainOrdinarySdkCommand for the outcomes. */
   settleRestartedOrdinarySdkCommands(options: { excludeSymposium?: boolean } = {}): {
     settled: RestartedOrdinarySdkCommand[];
     unsettled: Array<{ sessionId: string; commandId: string; cause: unknown }>;
@@ -2944,27 +2961,11 @@ export class EventStore {
     const unsettled: Array<{ sessionId: string; commandId: string; cause: unknown }> = [];
     for (const row of rows) {
       try {
-        const outcome = this.db!.transaction(() => {
-          const admission = this.getOrdinaryLocalVertexCommandAdmission(row.client_msg_id);
-          if (admission?.state !== 'uncertain') return;
-          const outcome: RestartedOrdinarySdkCommand['outcome'] = this.getOrdinarySdkTurnEvents(
-            row.session_id,
-            row.client_msg_id,
-          ).some((event) => event.type === 'ordinary_sdk_turn_accepted')
-            ? 'delivered'
-            : this.getExecutionAdmission(row.session_id, row.client_msg_id)
-              ? 'unknown'
-              : 'not_delivered';
-          this.db!.prepare(
-            'UPDATE send_commands SET ordinary_admission=? WHERE client_msg_id=?',
-          ).run(JSON.stringify({ ...admission, state: 'consumed' }), row.client_msg_id);
-          const error = RESTARTED_SDK_COMMAND_ERRORS[outcome];
-          if (error) {
-            this.failSendCommand(row.client_msg_id, error);
-            this.appendRestartedSdkCommandNotice(row.session_id, row.client_msg_id, outcome, error);
-          }
-          return outcome;
-        }).immediate();
+        const outcome = this.settleUncertainOrdinarySdkCommand(
+          row.session_id,
+          row.client_msg_id,
+          'server_restart',
+        );
         if (outcome)
           settled.push({ sessionId: row.session_id, commandId: row.client_msg_id, outcome });
       } catch (cause) {
@@ -2976,12 +2977,54 @@ export class EventStore {
     return { settled, unsettled };
   }
 
-  /** Durable restart notice for one command. `restartCommandId` and
-   * `restartSettlement` are the settlement evidence. A command whose user echo
+  /** Settle one claimed Claude SDK command whose delivery its interrupted
+   * runtime never confirmed. The outcome comes from durable evidence only:
+   * - delivered: the CLI echoed the input.
+   * - not_delivered: no execution began. The SDK owner starts an execution
+   *   before writing input, so the CLI never received it.
+   * - unknown: an execution began without an echo; the input may have reached
+   *   the CLI. The user decides whether to send it again.
+   * Returns undefined when the claim is no longer uncertain (already settled). */
+  settleUncertainOrdinarySdkCommand(
+    sessionId: string,
+    commandId: string,
+    cause: OrdinarySdkInterruptionCause,
+  ): RestartedOrdinarySdkCommand['outcome'] | undefined {
+    return this.db!.transaction(() => {
+      const admission = this.getOrdinaryLocalVertexCommandAdmission(commandId);
+      if (
+        admission?.state !== 'uncertain' ||
+        this.getSendCommand(commandId)?.sessionId !== sessionId
+      )
+        return;
+      const outcome: RestartedOrdinarySdkCommand['outcome'] = this.getOrdinarySdkTurnEvents(
+        sessionId,
+        commandId,
+      ).some((event) => event.type === 'ordinary_sdk_turn_accepted')
+        ? 'delivered'
+        : this.getExecutionAdmission(sessionId, commandId)
+          ? 'unknown'
+          : 'not_delivered';
+      this.db!.prepare('UPDATE send_commands SET ordinary_admission=? WHERE client_msg_id=?').run(
+        JSON.stringify({ ...admission, state: 'consumed' }),
+        commandId,
+      );
+      const error = INTERRUPTED_SDK_COMMAND_ERRORS[cause][outcome];
+      if (error) {
+        this.failSendCommand(commandId, error);
+        this.appendInterruptedSdkCommandNotice(sessionId, commandId, outcome, error);
+      }
+      return outcome;
+    }).immediate();
+  }
+
+  /** Durable settlement notice for one command. `restartCommandId` and
+   * `restartSettlement` are the settlement evidence for every interruption
+   * cause; the sanctioned text names the cause. A command whose user echo
    * is retained uses the sanctioned retained-command failure shape so restored
    * history shows it beside that message; otherwise it is a session-level
    * runtime notice, which replay never attributes to an unechoed command. */
-  private appendRestartedSdkCommandNotice(
+  private appendInterruptedSdkCommandNotice(
     sessionId: string,
     commandId: string,
     outcome: RestartedOrdinarySdkCommand['outcome'],
@@ -3000,10 +3043,14 @@ export class EventStore {
   }
 
   /** A Claude SDK command whose execution began and whose input was pushed
-   * (receipt consumed) but whose CLI echo never arrived before a restart. Its
-   * delivery is unknown: settle it with the same notice as an unconfirmed
-   * claim. Returns false when other evidence already settled it. */
-  settleUnacknowledgedOrdinarySdkCommand(sessionId: string, commandId: string): boolean {
+   * (receipt consumed) but whose CLI echo never arrived before its runtime was
+   * interrupted. Its delivery is unknown: settle it with the same notice as an
+   * unconfirmed claim. Returns false when other evidence already settled it. */
+  settleUnacknowledgedOrdinarySdkCommand(
+    sessionId: string,
+    commandId: string,
+    cause: OrdinarySdkInterruptionCause = 'server_restart',
+  ): boolean {
     return this.db!.transaction(() => {
       const command = this.getSendCommand(commandId);
       if (
@@ -3016,21 +3063,70 @@ export class EventStore {
         )
       )
         return false;
-      const error = RESTARTED_SDK_COMMAND_ERRORS.unknown!;
+      const error = INTERRUPTED_SDK_COMMAND_ERRORS[cause].unknown!;
       this.failSendCommand(commandId, error);
-      this.appendRestartedSdkCommandNotice(sessionId, commandId, 'unknown', error);
+      this.appendInterruptedSdkCommandNotice(sessionId, commandId, 'unknown', error);
       return true;
     }).immediate();
   }
 
-  /** Positive evidence that restart settlement proved this SDK input never
-   * reached the CLI: no execution began, the receipt was consumed by that
+  /** Run one live interrupted-turn settlement as a single immediate
+   * transaction. A failed write rolls every step back, leaving the execution
+   * and claim exactly as startup settlement expects to find them. */
+  settleOrdinarySdkInterruption<T>(settle: () => T): T {
+    return this.db!.transaction(settle).immediate();
+  }
+
+  /** A Claude SDK command whose execution began but whose input its owner
+   * proved was never yielded to the CLI before the runtime ended (for example,
+   * an input refused before release). It is cancelled positively, as a
+   * pre-input Stop is: the execution becomes TERMINAL/abandoned, the receipt
+   * is consumed and the send is marked cancelled before dispatch, so Retry
+   * and the next message are admitted. A not_delivered notice is written
+   * unless a retained failure already reported this command. Returns false
+   * when this exact execution was already terminal. */
+  cancelUndispatchedOrdinarySdkCommand(
+    token: ExecutionToken,
+    commandId: string,
+    cause: OrdinarySdkInterruptionCause,
+  ): boolean {
+    return this.db!.transaction(() => {
+      const command = this.getSendCommand(commandId);
+      if (
+        command?.sessionId !== token.sessionId ||
+        this.getExecutionCommandId(token) !== commandId ||
+        this.getOrdinarySdkTurnEvents(token.sessionId, commandId).length !== 0 ||
+        !this.interruptExecution(token, 'abandoned')
+      )
+        return false;
+      if (this.getOrdinaryLocalVertexCommandAdmission(commandId)?.state !== 'consumed')
+        this.completeOrdinaryLocalVertexCommand(commandId);
+      if (!command.error) this.failSendCommand(commandId, 'Cancelled before SDK dispatch');
+      if (
+        !this.db!.prepare(
+          `SELECT 1 FROM events WHERE session_id=? AND type='error'
+           AND json_extract(payload,'$.clientMsgId')=?
+           AND json_extract(payload,'$.retainedCommandFailure')=1 LIMIT 1`,
+        ).get(token.sessionId, commandId)
+      )
+        this.appendInterruptedSdkCommandNotice(
+          token.sessionId,
+          commandId,
+          'not_delivered',
+          INTERRUPTED_SDK_COMMAND_ERRORS[cause].not_delivered!,
+        );
+      return true;
+    }).immediate();
+  }
+
+  /** Positive evidence that interruption settlement proved this SDK input
+   * never reached the CLI: no execution began, the receipt was consumed by that
    * settlement, and its durable not_delivered notice is retained. */
   getOrdinarySdkInputRestartUndelivered(sessionId: string, commandId: string): boolean {
     const command = this.getSendCommand(commandId);
     return (
       command?.sessionId === sessionId &&
-      command.error === RESTARTED_SDK_COMMAND_ERRORS.not_delivered &&
+      !!sdkInterruptionCauseForNotice('not_delivered', command.error) &&
       !this.getExecutionAdmission(sessionId, commandId) &&
       this.getOrdinaryLocalVertexCommandAdmission(commandId)?.state === 'consumed' &&
       this.getOrdinarySdkTurnEvents(sessionId, commandId).length === 0 &&
@@ -3038,24 +3134,83 @@ export class EventStore {
     );
   }
 
-  /** Positive evidence that a restart cut this SDK input before the CLI
-   * acknowledged it: its execution was terminalized by the restart, the
-   * receipt is consumed, no SDK turn event exists, and the durable
-   * delivery-unknown notice was retained. This alone never asserts that no
-   * native history exists; the caller still reads history and resumes it
-   * when present. */
+  /** Positive evidence that an interruption (a restart, or a runtime that
+   * ended while the server ran) cut this SDK input before the CLI acknowledged
+   * it: its execution was terminalized for that same cause, the receipt is
+   * consumed, no SDK turn event exists, and the durable delivery-unknown
+   * notice was retained. This alone never asserts that no native history
+   * exists; the caller still reads history and resumes it when present. */
   getOrdinarySdkInputRestartUnacknowledged(sessionId: string, commandId: string): boolean {
     const command = this.getSendCommand(commandId);
     const execution = this.getExecutionAdmission(sessionId, commandId);
+    const cause = sdkInterruptionCauseForNotice('unknown', command?.error);
     return (
       command?.sessionId === sessionId &&
-      command.error === RESTARTED_SDK_COMMAND_ERRORS.unknown &&
+      !!cause &&
       !!execution &&
-      this.getExecutionTerminalReason(execution.token) === 'server_restart' &&
+      this.getExecutionTerminalReason(execution.token) ===
+        ORDINARY_SDK_INTERRUPTION_TERMINAL_REASONS[cause] &&
       this.getOrdinaryLocalVertexCommandAdmission(commandId)?.state === 'consumed' &&
       this.getOrdinarySdkTurnEvents(sessionId, commandId).length === 0 &&
       this.hasRestartSettlementNotice(sessionId, commandId, 'unknown')
     );
+  }
+
+  /** Record that Claude Code could not find this chat's saved agent conversation.
+   * The next start begins a fresh agent conversation instead of resuming. A new
+   * detection after a completed reset opens a new reset. */
+  recordMissingAgentConversation(sessionId: string, noticeSeq?: number): void {
+    this.db!.prepare(
+      `INSERT INTO agent_conversation_resets (session_id, detected_at, notice_seq, restarted_at)
+       VALUES (?, ?, ?, NULL)
+       ON CONFLICT(session_id) DO UPDATE SET
+         detected_at=excluded.detected_at, notice_seq=excluded.notice_seq, restarted_at=NULL`,
+    ).run(sessionId, Date.now(), noticeSeq ?? null);
+  }
+
+  /** True while a missing agent conversation awaits its fresh start. */
+  hasPendingAgentConversationReset(sessionId: string): boolean {
+    return !!this.db!.prepare(
+      'SELECT 1 FROM agent_conversation_resets WHERE session_id=? AND restarted_at IS NULL',
+    ).get(sessionId);
+  }
+
+  /** A fresh agent conversation started; later starts resume it normally. */
+  completeAgentConversationReset(sessionId: string): void {
+    this.db!.prepare(
+      'UPDATE agent_conversation_resets SET restarted_at=? WHERE session_id=? AND restarted_at IS NULL',
+    ).run(Date.now(), sessionId);
+  }
+
+  /** The durable terminal outcome of a Claude SDK command that settlement
+   * failed (restart, ended runtime or failed startup): its claim is consumed,
+   * its send failed, and its sanctioned notice names the outcome. Such a command
+   * can never run, so a device may retire its retained copy. Undefined for any
+   * other state, including accepted, pending and still-uncertain commands. */
+  getSettledOrdinarySdkCommand(
+    sessionId: string,
+    commandId: string,
+  ): { outcome: 'not_delivered' | 'unknown'; notice: string } | undefined {
+    const send = this.getSendCommand(commandId);
+    if (
+      send?.sessionId !== sessionId ||
+      !send.error ||
+      this.getOrdinaryLocalVertexCommandAdmission(commandId)?.state !== 'consumed'
+    )
+      return;
+    const row = this.db!.prepare(
+      `SELECT json_extract(payload,'$.restartSettlement') AS outcome,
+              json_extract(payload,'$.error') AS error
+       FROM events WHERE session_id=? AND type='error'
+       AND json_extract(payload,'$.restartCommandId')=?
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(sessionId, commandId) as { outcome: unknown; error: unknown } | undefined;
+    if (row?.outcome !== 'not_delivered' && row?.outcome !== 'unknown') return;
+    const notice =
+      typeof row.error === 'string' ? row.error.replace(/^Message saved\. /, '') : undefined;
+    // Only the exact sanctioned text is ever projected back to a device.
+    if (!notice || !sdkInterruptionCauseForNotice(row.outcome, notice)) return;
+    return { outcome: row.outcome, notice };
   }
 
   private hasRestartSettlementNotice(
@@ -3080,20 +3235,51 @@ export class EventStore {
     )?.client_msg_id;
   }
 
-  /** Top-level tool calls of one execution with no recorded result, in call
-   * order. Undefined when the execution's start event is not retained. */
-  getUnsettledToolCalls(token: ExecutionToken): UnsettledToolCall[] | undefined {
+  /** Built-in sub-agents this execution started with no recorded end (of any
+   * status). Undefined when the execution's start event is not retained. */
+  getOpenSubagents(token: ExecutionToken): OpenSubagent[] | undefined {
+    const start = this.executionStartSeq(token);
+    if (start === undefined) return;
+    const open = new Map<string, OpenSubagent>();
+    const rows = this.db!.prepare(
+      `SELECT type, payload FROM events WHERE session_id=? AND seq>?
+       AND type IN ('subagent_start','subagent_end','subagent_cancelled') ORDER BY seq`,
+    ).all(token.sessionId, start) as Array<{ type: string; payload: string }>;
+    for (const row of rows) {
+      const event = JSON.parse(row.payload) as Record<string, unknown>;
+      const { parentToolId, parentBlockId, subagentMessageId, messageId } = event;
+      if (typeof parentToolId !== 'string') continue;
+      if (row.type !== 'subagent_start') open.delete(parentToolId);
+      else if (typeof parentBlockId === 'string' && typeof subagentMessageId === 'string')
+        open.set(parentToolId, {
+          parentToolId,
+          parentBlockId,
+          subagentMessageId,
+          ...(typeof messageId === 'string' ? { messageId } : {}),
+        });
+    }
+    return [...open.values()];
+  }
+
+  private executionStartSeq(token: ExecutionToken): number | undefined {
     const start = this.db!.prepare(
       `SELECT seq FROM events WHERE session_id=? AND type='execution_state_changed'
        AND json_extract(payload,'$.executionId')=? AND json_extract(payload,'$.generation')=?
        AND json_extract(payload,'$.phase')='RUNNING' ORDER BY seq LIMIT 1`,
     ).get(token.sessionId, token.executionId, token.generation) as { seq: number } | undefined;
-    if (!start) return;
+    return start?.seq;
+  }
+
+  /** Top-level tool calls of one execution with no recorded result, in call
+   * order. Undefined when the execution's start event is not retained. */
+  getUnsettledToolCalls(token: ExecutionToken): UnsettledToolCall[] | undefined {
+    const start = this.executionStartSeq(token);
+    if (start === undefined) return;
     const calls = new Map<string, UnsettledToolCall>();
     const rows = this.db!.prepare(
       `SELECT type, payload FROM events WHERE session_id=? AND seq>?
        AND type IN ('block_end','tool_result') ORDER BY seq`,
-    ).all(token.sessionId, start.seq) as Array<{ type: string; payload: string }>;
+    ).all(token.sessionId, start) as Array<{ type: string; payload: string }>;
     for (const row of rows) {
       const event = JSON.parse(row.payload) as Record<string, unknown>;
       const toolUseId = typeof event.toolId === 'string' ? event.toolId : undefined;
@@ -4418,6 +4604,15 @@ export class EventStore {
     return this.executionLedger.recoverOrphanedExecutionTokens(options);
   }
 
+  /** End one execution whose owner stopped without its terminal outcome; see
+   * ExecutionLedger.interruptExecution. */
+  interruptExecution(
+    token: ExecutionToken,
+    reason: 'server_restart' | 'interrupted' | 'abandoned',
+  ): boolean {
+    return this.executionLedger.interruptExecution(token, reason);
+  }
+
   /** Persist a seat-attributed event only when its provenance matches the active config. */
   appendSymposium(
     sessionId: string,
@@ -4613,6 +4808,19 @@ export class EventStore {
       'SELECT COALESCE(MAX(seq),0) AS seq FROM events WHERE session_id=?',
     ).get(sessionId) as { seq: number };
     return row.seq;
+  }
+
+  /** Latest recorded display state of one ordinary command. The equality terms
+   * match idx_events_user_msg_dedup (session_id, type, $.messageId), so this is
+   * an index search, not a scan of the chat's events (pinned by a plan test). */
+  getLatestCommandDisplayState(sessionId: string, messageId: string): string | undefined {
+    const row = this.db!.prepare(
+      `SELECT json_extract(payload, '$.commandState') AS state FROM events
+       WHERE session_id = ? AND type = 'ordinary_command_state'
+         AND json_extract(payload, '$.messageId') = ?
+       ORDER BY seq DESC LIMIT 1`,
+    ).get(sessionId, messageId) as { state: unknown } | undefined;
+    return typeof row?.state === 'string' ? row.state : undefined;
   }
 
   getLatestEvent(sessionId: string, type: string): StoredEvent | null {
@@ -5212,6 +5420,16 @@ export class EventStore {
           : content,
       provenance: start.symposiumProvenance ?? null,
     };
+  }
+
+  /** One bounded chunk of (afterSeq, throughSeq], for incremental transcript reads. */
+  getSessionEventsInRange(
+    sessionId: string,
+    afterSeq: number,
+    throughSeq: number,
+    limit: number,
+  ): StoredEvent[] {
+    return this.conversationReplay.getSessionEventsInRange(sessionId, afterSeq, throughSeq, limit);
   }
 
   /** Read the immutable transcript prefix belonging to a reconnect boundary. */

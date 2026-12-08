@@ -1,0 +1,23 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "subagent_end",
+  "source": "synthetic",
+  "description": "Subagent finished.",
+  "message": {
+    "type": "subagent_end",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 34,
+    "parentBlockId": "block-fixture-2",
+    "messageId": "msg-fixture-1",
+    "status": "completed",
+    "summary": "Found 2 files",
+    "usage": {
+      "inputTokens": 10,
+      "outputTokens": 5,
+      "cacheReadTokens": 0,
+      "cacheCreationTokens": 0
+    }
+  }
+}

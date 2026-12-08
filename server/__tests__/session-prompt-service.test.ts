@@ -53,6 +53,82 @@ it('keeps one pending check while busy and sends it once after the existing turn
   expect(f.port.deliver).toHaveBeenCalledTimes(1);
   expect(f.store.get(timer.id)).toMatchObject({ runCount: 1, status: 'active' });
 });
+it('keeps a timer that fires while a user prompt is queued behind that prompt', async () => {
+  // 5 Dec incident: the timer came due mid-turn, then ran before the operator's
+  // queued prompt. It must wait for the running turn and then for the prompt.
+  const f = fixture();
+  await f.service.create(f.input, f.auth, 'user', null);
+  f.port.inspect.mockResolvedValue({ busy: true, reason: 'recipient_executing' });
+  await f.service.tick();
+  // Turn ended; the operator's queued prompt is next in the recipient's queue.
+  f.port.inspect.mockResolvedValue({ busy: true, reason: 'recipient_user_queued' });
+  await f.service.tick();
+  await f.service.tick();
+  expect(f.port.deliver).not.toHaveBeenCalled();
+  expect(f.store.deliveries()).toHaveLength(1);
+  expect(f.store.deliveries()[0]).toMatchObject({ state: 'pending' });
+  // The operator's prompt started and finished; only now does the timer run.
+  f.port.inspect.mockResolvedValue({ busy: false });
+  await f.service.tick();
+  expect(f.port.deliver).toHaveBeenCalledTimes(1);
+});
+it('runs passive observation through the same tick and drain without allocating a prompt', async () => {
+  const f = fixture();
+  const passive = {
+    reconcileDue: vi.fn(async () => undefined),
+    close: vi.fn(async () => undefined),
+    stopConversation: vi.fn(),
+  };
+  const service = new SessionPromptService(f.store, f.port, passive);
+  await Promise.all([service.tick(), service.tick()]);
+  expect(passive.reconcileDue).toHaveBeenCalledTimes(1);
+  expect(f.store.deliveries()).toEqual([]);
+  expect(f.port.deliver).not.toHaveBeenCalled();
+  await service.cancelSession('worker');
+  // Removal preparation may still be kept; release makes subscriptions terminal.
+  expect(passive.stopConversation).toHaveBeenCalledWith('worker', 'stopped');
+  await service.drain();
+  expect(passive.close).toHaveBeenCalledTimes(1);
+  await service.tick();
+  expect(passive.reconcileDue).toHaveBeenCalledTimes(1);
+});
+it('does not hold prompt ticks behind a stalled passive read, and drain joins it', async () => {
+  const f = fixture();
+  let finish = () => {};
+  const passive = {
+    reconcileDue: vi.fn(() => new Promise<void>((resolve) => (finish = resolve))),
+    close: vi.fn(async () => undefined),
+    stopConversation: vi.fn(),
+  };
+  const service = new SessionPromptService(f.store, f.port, passive);
+  await service.tick();
+  await service.tick();
+  // The stalled read is coalesced, not restarted, and did not block either tick.
+  expect(passive.reconcileDue).toHaveBeenCalledTimes(1);
+  let drained = false;
+  const drain = service.drain().then(() => (drained = true));
+  await Promise.resolve();
+  expect(drained).toBe(false);
+  finish();
+  await drain;
+  expect(drained).toBe(true);
+});
+it('isolates passive reconciliation failures from authorized timer delivery', async () => {
+  const f = fixture();
+  await f.service.create(f.input, f.auth, 'user', null);
+  const reconcileDue = vi.fn(async () => {
+    throw Error('private upstream body');
+  });
+  const service = new SessionPromptService(f.store, f.port, {
+    reconcileDue,
+    close: async () => undefined,
+    stopConversation: () => undefined,
+  });
+  await service.tick();
+  expect(reconcileDue).toHaveBeenCalledTimes(1);
+  expect(f.port.deliver).toHaveBeenCalledTimes(1);
+  await service.drain();
+});
 it('cancels timers and undelivered incoming prompts when their recipient is removed', async () => {
   const f = fixture();
   const timer = await f.service.create(f.input, f.auth, 'user', null);

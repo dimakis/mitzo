@@ -33,11 +33,11 @@ Select `$ARGUMENTS` (PR URL, repo/number or current branch). Read repo rules; re
 
 1. Refresh the remote PR branch before editing; preserve other worktrees and uncommitted work. Resolve clear conflicts; investigate active findings and failing CI logs.
 2. Integrate the base when required by a dependency, an actual conflict, a known upstream fix, or when this PR reaches its final landing turn and strict protection requires it. Do not rebase every waiting PR whenever main moves. Prefer a merge of the base that preserves remote history; never force-push as a routine shepherd action.
-3. Investigate every active finding against the code. Fix and verify valid in-scope blockers. Reject invalid/resolved findings with concrete evidence. Record explicitly non-blocking follow-ups without adding a blocking round; never silently downgrade a blocker.
+3. Investigate every active finding against the code. Fix and verify valid in-scope blockers. Reject invalid/resolved findings with concrete evidence. Fix valid non-blocking follow-ups too; any unfixed one blocks the final gate. Never silently downgrade a blocker.
 4. Ask only when a genuine unresolved product/security/data decision prevents a correct fix. Routine implementation fixes already within the user's task do not need another approval. Reply to and resolve review threads only where authorized by the task or invoked workflow; never pretend a reviewer approved a fix.
 5. Run focused offline checks within repository resource limits; use local review below where available, then push and await required CI. Never remove coverage, weaken checks or mark failures green. CI optimizations must retain coverage.
 
-Batch known fixes before pushing. Run `npm run check:source-artifacts`; retain and regenerate source pins for changed/extracted files. See [CI delivery](../../docs/operations/ci-delivery.md) for complete preflight, retry and timing rules.
+Batch known fixes before pushing. Run `npm run check:source-artifacts`; keep extracted/moved files registered. See [CI delivery](../../docs/operations/ci-delivery.md) for complete preflight, retry and timing rules.
 
 Preserve deployment/live-test restrictions; landing does not authorize deployment. Real model-backed tests follow the user's test model/account rules; ordinary review is separate.
 
@@ -68,7 +68,7 @@ Use native `gh` and Git with the host's existing GitHub CLI login. Network acces
 
 ## Final gate and merge
 
-For Centaur-governed repositories, require the trusted publisher's non-dismissed **final LGTM**, recommendation **`merge`**, and **zero new and unresolved blocking findings** for the exact live head. That report may combine the retained thorough review with verified follow-ups or explicit trusted continuity evidence; a fresh full pass on every SHA is not required. `fix`, `human_decision`, missing or stale evidence blocks merge. Verify the repository's required `Centaur final LGTM` status and its configured App identity, not only text in a comment. Use a repository-provided gate helper where available, after checking it implements the current contract.
+For Centaur-governed repositories, require the trusted publisher's non-dismissed `LGTM — no issues found.`, **`merge`**, and zero blocking, follow-up and deferred counts for the exact live head (Dimitri, 5 Dec 2026). That report may combine the retained thorough review with verified follow-ups or explicit trusted continuity evidence; a fresh full pass on every SHA is not required. `fix`, `human_decision`, missing or stale evidence blocks merge. Verify the repository's required `Centaur final LGTM` status and its configured App identity, not only text in a comment. Use a repository-provided gate helper where available, after checking it implements the current contract.
 
 For a valid current-head review with pending status, inspect the writer and use its documented PR-scoped reconciliation trigger. Never substitute another review or write approval yourself. Reconciliation has no guaranteed deadline.
 

@@ -236,7 +236,9 @@ export function SessionChatLinks({
           <p>No matching chats.</p>
         )}
       </details>
-      <p className="workspace-muted">Links connect conversations. Access is granted separately.</p>
+      <p className="workspace-muted">
+        Links connect conversations and pull requests. Access is granted separately.
+      </p>
       {data && (
         <button
           type="button"

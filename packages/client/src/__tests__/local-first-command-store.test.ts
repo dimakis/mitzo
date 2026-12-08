@@ -1141,7 +1141,7 @@ it.each([0, 60_000, 119_000])(
               complete = resolve;
             })
           : Promise.resolve(
-              path === '/api/sessions/owned-session/messages?transcript=1'
+              String(path).startsWith('/api/sessions/owned-session/messages?transcript=1&')
                 ? new Response(JSON.stringify({ messages: [output], current: null, cursor: 5 }))
                 : new Response('[]'),
             ),
@@ -1242,7 +1242,7 @@ it('recovers the reply and submitted input in the open chat after losing the HTT
         }),
         { status: 202 },
       );
-    if (path === '/api/sessions/owned-session/messages?transcript=1')
+    if (String(path).startsWith('/api/sessions/owned-session/messages?transcript=1&'))
       return new Response(JSON.stringify({ messages: [output], current: null, cursor: 8 }));
     return new Response('[]');
   });
@@ -1291,7 +1291,7 @@ it('does not import late receipt-driven history into a newer conversation draft'
   channel.id = 'live-sse';
   let restore!: (response: Response) => void;
   fetch.mockImplementation((path) =>
-    path === '/api/sessions/owned-session/messages?transcript=1'
+    String(path).startsWith('/api/sessions/owned-session/messages?transcript=1&')
       ? new Promise<Response>((resolve) => {
           restore = resolve;
         })
@@ -1403,7 +1403,7 @@ it.each(['session_id', 'user_message'])(
             complete = resolve;
           })
         : Promise.resolve(
-            path === '/api/sessions/actual-local/messages?transcript=1'
+            String(path).startsWith('/api/sessions/actual-local/messages?transcript=1&')
               ? new Response(JSON.stringify({ messages: [output], current: null, cursor: 7 }))
               : new Response('[]'),
           ),
@@ -1523,7 +1523,7 @@ it.each(['session_id', 'user_message'])(
             complete = resolve;
           })
         : Promise.resolve(
-            path === '/api/sessions/retained-local/messages?transcript=1'
+            String(path).startsWith('/api/sessions/retained-local/messages?transcript=1&')
               ? new Response(JSON.stringify({ messages: [], current: null, cursor: 0 }))
               : new Response('[]'),
           ),
@@ -1705,6 +1705,55 @@ it('admits same-session continuation through its frozen outbox without assigning
   expect(JSON.parse(call[1].body)).toEqual(continuation);
   expect(channel.send.mock.calls.some(([body]) => body.type === 'send')).toBe(false);
 });
+
+it.each([
+  ['not_delivered', 'failed', 'failed'],
+  ['unknown', 'uncertain', 'uncertain'],
+] as const)(
+  'releases the composer when the server settles a sent command as %s, without resending it',
+  async (settlement, delivery, commandState) => {
+    const { store, fetch, readStorage } = setup();
+    channel.id = 'live-sse';
+    expect(store.getState().sendLocalFirstCommand(request)).toBe(true);
+    await vi.waitFor(() => expect(store.getState().localCommand?.state).toBe('consumed'));
+    const continuation = {
+      ...structuredClone(request),
+      clientMsgId: 'failed-start',
+      sessionId: 'owned-session',
+    };
+    const notice =
+      settlement === 'not_delivered'
+        ? 'Claude could not start, so this message never reached the agent. Nothing was sent; send it again when you are ready.'
+        : 'Claude stopped while starting, so the agent may not have received this message. Check its reply before sending it again.';
+    fetch.mockImplementation(async (path) =>
+      path === '/local/continue'
+        ? new Response(
+            JSON.stringify({
+              ok: false,
+              code: 'command_settled',
+              settlement,
+              error: notice,
+              clientMsgId: continuation.clientMsgId,
+              sessionId: continuation.sessionId,
+            }),
+            { status: 409 },
+          )
+        : new Response('[]'),
+    );
+    const delivered = vi.fn();
+    expect(store.getState().sendLocalFirstCommand(continuation, { onDelivery: delivered })).toBe(
+      true,
+    );
+    await vi.waitFor(() => expect(store.getState().sendStatus).toBe(notice));
+    // The composer is released and the outcome is reported honestly.
+    expect(store.getState().localCommand).toBeNull();
+    expect(delivered).toHaveBeenCalledWith(delivery);
+    expect(store.getState().messages.commandStates?.[continuation.clientMsgId]).toBe(commandState);
+    expect(readStorage()).toEqual([]);
+    // Submitted once; the settled command is never sent again.
+    expect(fetch.mock.calls.filter(([url]) => url === '/local/continue')).toHaveLength(1);
+  },
+);
 
 it('shows preparation after durable ordinary acceptance and clears it only for the selected response', () => {
   const { store } = setup();
@@ -2255,8 +2304,8 @@ it.each(['older', 'current'] as const)(
       expect(channel.acknowledgeSnapshot).toHaveBeenCalledWith(sessionId, seq, 'stable-replay'),
     );
     expect(
-      fetch.mock.calls.some(
-        ([url]) => url === `/api/sessions/${sessionId}/messages?throughSeq=${seq}`,
+      fetch.mock.calls.some(([url]) =>
+        String(url).startsWith(`/api/sessions/${sessionId}/messages?throughSeq=${seq}&`),
       ),
     ).toBe(true);
     const transcript = store.getState().messages.messages;

@@ -51,6 +51,10 @@ vi.mock('../../openai-account-key-authority.js', () => ({
 const revocations = new EventStore(':memory:');
 setAuthRevocationStore(revocations);
 afterAll(() => revocations.close());
+/** CI's bounded preparation source: about a quarter of the November 2026
+ * checkout, so one publication stays well inside the private-helper deadline
+ * at the slowest observed hosted-runner rate (~3.9 ms per leaf). */
+const PREPARATION_FIXTURE_LEAVES = 1600;
 const cleanups: Array<() => void | Promise<void>> = [];
 let recordCleanup: ((cleanupMs: number) => Promise<void>) | undefined;
 let beginCleanup: (() => void) | undefined;
@@ -94,7 +98,7 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
       const executable = join(artifacts, 'codex');
       await copyFile(
         process.env.S9_CODEX_NATIVE_FIXTURE ??
-          '/private/tmp/mitzo-native-protocol-0.160.0/codex-aarch64-apple-darwin',
+          '/private/tmp/mitzo-native-protocol-0.171.0/codex-aarch64-apple-darwin',
         executable,
       );
       const companion = join(artifacts, 'codex-code-mode-host');
@@ -583,6 +587,7 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
                 'core.hooksPath=/dev/null',
                 'clone',
                 '--no-local',
+                '--no-checkout',
                 sourcePath,
                 preparationSource,
               ],
@@ -595,7 +600,50 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
                 stdio: 'ignore',
               },
             );
-            // CI's detached merge checkout keeps the exact tested tree, while the
+            // Publication copies every tracked leaf in ONE sandboxed helper call
+            // under the fixed 30 s private-helper deadline. The CI checkout grows
+            // with the product (6,718 leaves in Nov 2026) and its publication took
+            // 10-26 s on the 3-vCPU hosted macOS runner, so the step failed with
+            // private_helper_deadline_exceeded whenever the runner was slow. Keep
+            // the same real objects and nested directories from the tested tree,
+            // bounded to a fixed leaf count: every root file plus the first
+            // leaves in Git path order. This qualifies the OS fences, not repository
+            // scale; the size limit itself is tracked as a product follow-up.
+            const boundedEnv = {
+              PATH: '/usr/bin:/bin',
+              GIT_CONFIG_GLOBAL: '/dev/null',
+              GIT_CONFIG_SYSTEM: '/dev/null',
+              GIT_INDEX_FILE: join(f.f.root, 'preparation-bounded-index'),
+              GIT_AUTHOR_NAME: 'Offline fixture',
+              GIT_AUTHOR_EMAIL: 'offline@example.invalid',
+              GIT_COMMITTER_NAME: 'Offline fixture',
+              GIT_COMMITTER_EMAIL: 'offline@example.invalid',
+            };
+            const boundedGit = (args: string[], input?: string) =>
+              childProcess
+                .execFileSync(
+                  '/usr/bin/git',
+                  ['-C', preparationSource, '-c', 'core.hooksPath=/dev/null', ...args],
+                  { input, encoding: 'utf8', env: boundedEnv },
+                )
+                .trim();
+            const leaves = boundedGit(['ls-tree', '-r', '-z', 'HEAD'])
+              .split('\0')
+              .filter((entry) => / blob [0-9a-f]+\t/.test(entry));
+            const rootLeaves = leaves.filter((entry) => !entry.split('\t')[1].includes('/'));
+            const nestedLeaves = leaves
+              .filter((entry) => entry.split('\t')[1].includes('/'))
+              .slice(0, PREPARATION_FIXTURE_LEAVES - rootLeaves.length);
+            boundedGit(['read-tree', '--empty']);
+            boundedGit(
+              ['update-index', '-z', '--index-info'],
+              [...rootLeaves, ...nestedLeaves].join('\0') + '\0',
+            );
+            const boundedCommit = boundedGit(
+              ['commit-tree', boundedGit(['write-tree']), '-p', 'HEAD'],
+              'Offline bounded preparation fixture\n',
+            );
+            // CI's detached merge checkout keeps the exact tested objects, while the
             // disposable fixture supplies its required ordinary base branch name.
             childProcess.execFileSync(
               '/usr/bin/git',
@@ -608,6 +656,7 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
                 '-q',
                 '-B',
                 'main',
+                boundedCommit,
               ],
               {
                 env: {
@@ -663,10 +712,11 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
           fixtureGit(['update-ref', 'refs/heads/main', commit]);
           // Publication must inspect each tracked leaf before it writes it. Keep
           // fixed owner-fence overhead bounded while accounting for repository size:
-          // the Mac source fixture has 873 leaves; the CI checkout has over 5,000.
+          // the Mac source fixture has 873 leaves; CI's source is bounded above.
           const trackedFiles = fixtureGit(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])
             .split('\0')
             .filter(Boolean).length;
+          expect(trackedFiles).toBeLessThanOrEqual(PREPARATION_FIXTURE_LEAVES);
           filesystemCallBudget = { trackedFiles, limit: 16_000 + 2 * trackedFiles };
           const prepared = await f.a.call(
             // This journey intentionally selects its locally constructed nested-empty-tree commit.

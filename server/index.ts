@@ -1,15 +1,19 @@
 // Fail before application imports can create stores, routes or recovery owners.
 import './deployment-maintenance-entry.js';
 import { bindTelosWorkUpdateBroadcast } from './telos-work-updates.js';
+import { bindToolLibraryStatusBroadcast } from './tool-library-status.js';
+import { bindStartupContextStatusBroadcast } from './startup-context-status.js';
 import { installHostKnowledgeStore } from './published-host-knowledge.js';
-import {
-  knowledgeAdapterDiagnostic,
-  knowledgeStoreFromEnvironment,
-} from './knowledge-store-config.js';
+import { knowledgePrewarmDiagnostic, localKnowledgeStore } from './knowledge-store-config.js';
 import { createDeploymentRuntime } from './deployment-runtime.js';
 import { createDeploymentRouter } from './deployment-routes.js';
 import { getLocalCommit } from './git-version.js';
-import { assertQueueOperator } from './app.js';
+import {
+  assertQueueOperator,
+  prMonitorController,
+  startSeatRotation,
+  stopSeatRotation,
+} from './app.js';
 import { setSessionActivityObserver } from './session-activity-events.js';
 import { closeTelosMainPublicationRuntime } from './telos-main-publication-runtime.js';
 import { startKnowledgePrewarming } from './knowledge-prewarming.js';
@@ -20,7 +24,11 @@ import {
   legacyChatOwnsAttachment,
 } from './owned-local-codex-control.js';
 import { SessionControlRejected } from './ordinary-contributor-execution.js';
-import { deliverLegacyChatMessage, routeLegacyChatSend } from './legacy-chat-delivery.js';
+import {
+  deliverLegacyChatMessage,
+  routeLegacyChatSend,
+  startLegacyChat,
+} from './legacy-chat-delivery.js';
 import {
   createTerminalPlanAdviserHost,
   setTerminalPlanAdviserHost,
@@ -50,7 +58,9 @@ import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { createServer } from 'http';
 import { createServer as createHttpsServer } from 'https';
 import type { Socket } from 'net';
-import { join } from 'path';
+import { basename, isAbsolute, join, relative } from 'path';
+import { homedir } from 'node:os';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'url';
 import { localHttpBaseUrl, localServerUsesTls } from './local-server-url.js';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -87,8 +97,19 @@ import {
 } from './repository-workspace-runtime.js';
 import {
   inventoryWorkspaceLifecycle,
+  summarizeWorkspaceLifecycleInventory,
   type WorkspaceLifecycleClaim,
 } from './workspace-lifecycle.js';
+import { setDiskStatusProviders, startDiskUsageMonitor } from './disk-guard.js';
+import { resolveRetentionPolicy, startDiskRetention } from './disk-retention.js';
+import {
+  assertRetentionOwnerIdle,
+  collectRetentionTargets,
+  type RetentionOwnerFacts,
+  type RetentionRoot,
+} from './disk-retention-targets.js';
+import { assertRepositoryTaskRetirement } from './repository-task-retirement.js';
+import { getCodexConversationStore } from './codex-chat-session.js';
 import { ordinaryWorkspaceTaskRoot } from './ordinary-workspace-runtime.js';
 import { getWorktreeGuardStats, resetWorktreeGuardStats } from '@mitzo/harness';
 import { storedEventToClientMessage } from '@mitzo/protocol';
@@ -184,8 +205,10 @@ import { persistPermissionAudit } from './permission-audit.js';
 import { createSessionPromptRouter } from './session-prompt-router.js';
 import { initializeSymposiumNativeHost } from './symposium-native-host.js';
 import { singleFlightReconciliation } from './single-flight-reconciliation.js';
+import { installFatalErrorDiagnostics } from './process-failure-diagnostics.js';
 
 const log = createLogger('server');
+installFatalErrorDiagnostics(process, log);
 ensureTelosRuntimeStorage(BASE_REPO);
 
 // Host-only state. No remote recovery runs at boot: unsettled claims remain
@@ -306,20 +329,18 @@ setConnectionRegistry(connRegistry);
 // Lifecycle construction happens only after the authoritative session, event,
 // task and queue readers exist. It is still inert unless OpenShell is enabled.
 const configuredOpenShellRuntime = openShellRuntimeConfig(process.env);
-if (process.env.MITZO_LOCAL_KNOWLEDGE_ENABLED === '1') {
-  const store =
-    configuredOpenShellRuntime?.knowledgeStore ?? knowledgeStoreFromEnvironment(process.env);
-  if (!store) throw Error('Local knowledge refresh requires an enrolled knowledge store');
-  installHostKnowledgeStore(store);
-}
-const knowledgePrewarming = startKnowledgePrewarming(configuredOpenShellRuntime?.knowledgeStore, {
-  // A persistent cause (such as a deleted builder) must be distinguishable from a
-  // transient one; only bounded adapter fields are logged.
+const localKnowledge = localKnowledgeStore(process.env, configuredOpenShellRuntime?.knowledgeStore);
+if (localKnowledge) installHostKnowledgeStore(localKnowledge);
+const prewarmedKnowledge = configuredOpenShellRuntime?.knowledgeStore ?? localKnowledge;
+const knowledgePrewarming = startKnowledgePrewarming(prewarmedKnowledge, {
+  // A persistent cause (a failing publisher stage or a deleted builder) must be
+  // distinguishable from a transient one; only bounded, allowlisted fields are logged.
   onError: (error) =>
-    log.warn('Knowledge conversion prewarming unavailable; commands retain fresh admission', {
+    log.warn('Knowledge conversion prewarming unavailable; commands use the last verified bundle', {
       stage: 'knowledge_prewarm',
-      code: 'knowledge_publication_unavailable',
-      ...knowledgeAdapterDiagnostic(error),
+      code: 'knowledge_prewarm_failed',
+      ...knowledgePrewarmDiagnostic(error),
+      freshness: prewarmedKnowledge?.freshness?.(),
     }),
 });
 const warmPoolHost = startWarmPoolHost(configuredOpenShellRuntime, {
@@ -477,6 +498,8 @@ setWorkloadBroadcast((event) => {
   sseRegistry.broadcast('todo_update', { action: 'refresh' });
 });
 const releaseTelosWorkUpdates = bindTelosWorkUpdateBroadcast(sseRegistry);
+const releaseToolLibraryStatus = bindToolLibraryStatusBroadcast(sseRegistry);
+const releaseStartupContextStatus = bindStartupContextStatusBroadcast(sseRegistry);
 
 // --- Workflow layer ---
 const wfTemplateStore = new WorkflowTemplateStore(taskStore.getDatabase());
@@ -719,7 +742,14 @@ const v2Ctx: V2HandlerContext = {
 // Runs alongside WS during migration. Feature-flagged on the client side.
 
 mountApplicationChatTransport(app, chatSseRegistry, v2Ctx);
-const sessionPrompts = initializeSessionPrompts(join(BASE_REPO, '.mitzo', 'events.db'), v2Ctx);
+const sessionPrompts = initializeSessionPrompts(
+  join(BASE_REPO, '.mitzo', 'events.db'),
+  // Codex queue reads let timers and peer prompts wait behind operator prompts.
+  { ...v2Ctx, ordinaryCommands: getCodexConversationStore },
+  prMonitorController,
+);
+// After the prompt queue: rotation moves check-ins and routes seat messages in it.
+startSeatRotation(sessionPrompts);
 const deploymentCommit = getLocalCommit();
 const deploymentRuntime = createDeploymentRuntime(v2Ctx, {
   commit: () => {
@@ -927,6 +957,21 @@ function sendToActiveChat(
   ).then((accepted) => {
     if (accepted === false) log.warn('active legacy send was not accepted', { clientId });
   });
+}
+
+/** v1 startup: a rejected startChat is logged and reported to the client, never left unhandled. */
+function startLegacyChatReported(
+  transport: WsTransport,
+  clientId: string,
+  prompt: string,
+  options: Parameters<typeof startChat>[3],
+): void {
+  void startLegacyChat(
+    transport,
+    () => startChat(transport, clientId, prompt, options),
+    { clientId, clientMsgId: options.clientMsgId },
+    log,
+  );
 }
 
 /**
@@ -1214,7 +1259,12 @@ function handleChatWs(
                       clientMsgId: msg.clientMsgId,
                     },
                   },
-                  { isActive, sendToActiveChat, tryRouteToActiveSession, startChat },
+                  {
+                    isActive,
+                    sendToActiveChat,
+                    tryRouteToActiveSession,
+                    startChat: startLegacyChatReported,
+                  },
                 );
               } else {
                 clearSkillPolicy(registry, clientId);
@@ -1239,7 +1289,7 @@ function handleChatWs(
                     msg.prompt,
                   )
                 ) {
-                  startChat(transport, clientId, msg.prompt, {
+                  startLegacyChatReported(transport, clientId, msg.prompt, {
                     resume: msg.resume,
                     cwd: validatedCwd,
                     model: msg.model,
@@ -1400,6 +1450,7 @@ async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   closeTelosMainPublicationRuntime();
+  stopSeatRotation();
   await closeSessionPrompts();
   deploymentRuntime.close();
   closeTaskExecution();
@@ -1440,6 +1491,8 @@ async function shutdown(signal: string) {
         healthMonitor.destroy();
         overviewEmitter.destroy();
         releaseTelosWorkUpdates();
+        releaseToolLibraryStatus();
+        releaseStartupContextStatus();
         sseRegistry.destroy();
         chatSseRegistry.destroy();
         connRegistry.dispose(); // Stop periodic sync + clear state
@@ -1545,6 +1598,48 @@ checkPort(PORT).then(async (inUse) => {
 
     const cleanupPolicy = resolveWorktreeCleanupPolicy();
     log.info('worktree cleanup policy', { policy: cleanupPolicy });
+    const repositoryState = join(codexPrivateDirectory(), 'repository-sources');
+    const repositoryStoreAvailable = () => existsSync(join(repositoryState, 'workspaces.db'));
+    /** Owner claims for every known allocation, shared by the inventory log and
+     * the disk retention sweep. */
+    const collectLifecycleClaims = (sessionLimit: number) => {
+      const claims: WorkspaceLifecycleClaim[] = repositoryStoreAvailable()
+        ? getRepositoryWorkspaces(true).lifecycleClaims()
+        : [];
+      const byPath = new Map(claims.map((claim) => [claim.directory, claim]));
+      const sessions = eventStore.listSessions(sessionLimit + 1);
+      for (const session of sessions.slice(0, sessionLimit)) {
+        const paths = new Set(
+          [
+            session.cwd,
+            ...repoEntries.map(([label]) =>
+              eventStore.getLatestWorktreePath(session.sessionId, label),
+            ),
+          ].filter((path): path is string => !!path),
+        );
+        for (const directory of paths) {
+          const known = byPath.get(directory);
+          if (known) {
+            known.resumeReferences = [...new Set([...known.resumeReferences, session.sessionId])];
+            known.activeCommands = Math.max(known.activeCommands, session.isActive ? 1 : 0);
+          } else {
+            const claim: WorkspaceLifecycleClaim = {
+              id: session.sessionId,
+              directory,
+              ownership: session.conversationSource === 'external_import' ? 'external' : 'unknown',
+              state: session.isActive ? 'active' : 'resumable',
+              activeCommands: session.isActive ? 1 : 0,
+              queuedCommands: 0,
+              resumeReferences: [session.sessionId],
+              leaseState: 'unknown',
+            };
+            claims.push(claim);
+            byPath.set(directory, claim);
+          }
+        }
+      }
+      return { claims, truncated: sessions.length > sessionLimit };
+    };
     const runWorktreeCleanup = runWorktreeCleanupForRepos({
       repoEntries,
       inboxDir,
@@ -1552,43 +1647,7 @@ checkPort(PORT).then(async (inUse) => {
       collectActiveWtIds,
       cleanup: cleanupStaleWorktrees,
       inventory: async () => {
-        const repositoryState = join(codexPrivateDirectory(), 'repository-sources');
-        const claims: WorkspaceLifecycleClaim[] = existsSync(join(repositoryState, 'workspaces.db'))
-          ? getRepositoryWorkspaces(true).lifecycleClaims()
-          : [];
-        const byPath = new Map(claims.map((claim) => [claim.directory, claim]));
-        const sessions = eventStore.listSessions(2001);
-        for (const session of sessions.slice(0, 2000)) {
-          const paths = new Set(
-            [
-              session.cwd,
-              ...repoEntries.map(([label]) =>
-                eventStore.getLatestWorktreePath(session.sessionId, label),
-              ),
-            ].filter((path): path is string => !!path),
-          );
-          for (const directory of paths) {
-            const known = byPath.get(directory);
-            if (known) {
-              known.resumeReferences = [...new Set([...known.resumeReferences, session.sessionId])];
-              known.activeCommands = Math.max(known.activeCommands, session.isActive ? 1 : 0);
-            } else {
-              const claim: WorkspaceLifecycleClaim = {
-                id: session.sessionId,
-                directory,
-                ownership:
-                  session.conversationSource === 'external_import' ? 'external' : 'unknown',
-                state: session.isActive ? 'active' : 'resumable',
-                activeCommands: session.isActive ? 1 : 0,
-                queuedCommands: 0,
-                resumeReferences: [session.sessionId],
-                leaseState: 'unknown',
-              };
-              claims.push(claim);
-              byPath.set(directory, claim);
-            }
-          }
-        }
+        const { claims, truncated } = collectLifecycleClaims(2000);
         const result = await inventoryWorkspaceLifecycle({
           roots: [
             ...repoEntries.flatMap(([, path]) =>
@@ -1602,8 +1661,8 @@ checkPort(PORT).then(async (inUse) => {
           ],
           claims,
         });
-        if (sessions.length > 2000) result.truncated = true;
-        log.info('workspace lifecycle inventory', { ...result });
+        if (truncated) result.truncated = true;
+        log.info('workspace lifecycle inventory', summarizeWorkspaceLifecycleInventory(result));
       },
       onError: (label, phase, err) => {
         log.warn(`${phase} worktree cleanup failed for ${label}`, {
@@ -1617,6 +1676,131 @@ checkPort(PORT).then(async (inUse) => {
     } else {
       log.warn('repository reconciliation and worktree cleanup disabled for development isolation');
     }
+
+    // --- Disk gauge, free-space floor and retention ---
+    const retentionRoots: RetentionRoot[] = [
+      ...repoEntries.flatMap(([label, path]): RetentionRoot[] => [
+        {
+          path: join(path, '.claude', 'worktrees'),
+          bucket: `${label}-worktrees`,
+          retirement: 'direct',
+        },
+        {
+          path: join(path, '.cursor', 'worktrees'),
+          bucket: `${label}-cursor-worktrees`,
+          retirement: 'direct',
+        },
+        {
+          path: join(path, '.claude', 'repository-tasks'),
+          bucket: `${label}-repository-tasks`,
+          retirement: 'direct',
+        },
+      ]),
+      { path: ordinaryWorkspaceTaskRoot(), bucket: 'ordinary-tasks', retirement: 'none' },
+    ];
+    const releaseRoot =
+      process.env.MITZO_RELEASE_ROOT || join(homedir(), 'tools', 'mitzo-releases');
+    const diskUsage = startDiskUsageMonitor({
+      path: BASE_REPO || process.cwd(),
+      buckets: () => [
+        ...retentionRoots.map((root) => ({ name: root.bucket, path: root.path })),
+        { name: 'repository-sources', path: repositoryState },
+        {
+          name: 'releases',
+          path: releaseRoot,
+        },
+        { name: 'logs', path: join(process.cwd(), 'logs') },
+      ],
+    });
+    const retentionFacts: RetentionOwnerFacts = {
+      isRunning: (sessionId) => !!registry.findBySessionId(sessionId),
+      session: (sessionId) => eventStore.getSession(sessionId),
+      hasUncertainCommand: (sessionId) => eventStore.hasUncertainOrdinaryCommand(sessionId),
+      liveDirectories: () => {
+        const paths = new Set<string>();
+        for (const [, session] of registry.entries()) {
+          if (session.cwd) paths.add(session.cwd);
+          for (const { path } of session.worktreePaths.values()) paths.add(path);
+        }
+        return paths;
+      },
+    };
+    /** Owned tasks retire through their store with the same stopped-owner
+     * authority as explicit chat removal. */
+    const ownedTaskRetirement = (id: string) => {
+      if (!repositoryStoreAvailable()) return undefined;
+      const store = getRepositoryWorkspaces(true);
+      const record = store.retirableTask(id);
+      if (!record) return undefined;
+      return () =>
+        store.retireTask(record.id, record.binding, {
+          reason: 'disk-retention',
+          assertCurrent: async (current) => {
+            if (!isDeepStrictEqual(current.binding, record.binding))
+              throw Error('Workspace account binding changed');
+          },
+          assertTaskStopped: (current) =>
+            assertRepositoryTaskRetirement(current, {
+              events: eventStore,
+              registry,
+              assertNativeStopped: (workspace) =>
+                getCodexConversationStore().assertRepositoryTaskStopped(workspace),
+              protectedDirectories: [process.cwd()],
+            }),
+        });
+    };
+    const isWithin = (path: string, directory: string) => {
+      const suffix = relative(directory, path);
+      return suffix === '' || (!suffix.startsWith('..') && !isAbsolute(suffix));
+    };
+    const retentionSnapshots = join(repositoryState, 'retention-snapshots');
+    const retentionPolicy = repositoryMaintenance
+      ? resolveRetentionPolicy()
+      : { ...resolveRetentionPolicy(), mode: 'off' as const };
+    const retention = startDiskRetention({
+      policy: retentionPolicy,
+      snapshotRoot: retentionSnapshots,
+      collectTargets: async () => {
+        mkdirSync(retentionSnapshots, { recursive: true, mode: 0o700 });
+        const { claims, truncated } = collectLifecycleClaims(20000);
+        const targets = await collectRetentionTargets({
+          roots: retentionRoots,
+          claims,
+          claimsTruncated: truncated,
+          // Session worktrees are named after their session.
+          fallbackClaim: (directory) => {
+            const meta = eventStore.getSession(basename(directory));
+            return meta
+              ? {
+                  id: meta.sessionId,
+                  directory,
+                  ownership: meta.conversationSource === 'external_import' ? 'external' : 'unknown',
+                  state: meta.isActive ? 'active' : 'resumable',
+                  activeCommands: meta.isActive ? 1 : 0,
+                  queuedCommands: 0,
+                  resumeReferences: [meta.sessionId],
+                  leaseState: 'unknown',
+                }
+              : undefined;
+          },
+          facts: retentionFacts,
+          ownedRetirement: (claim) => ownedTaskRetirement(claim.id),
+        });
+        // Never sweep a tree that contains the running server.
+        return targets.filter((target) => !isWithin(process.cwd(), target.directory));
+      },
+      archivePrunes: async () =>
+        repositoryStoreAvailable() ? getRepositoryWorkspaces(true).archivePruneCandidates() : [],
+      assertStillEligible: async (target) => assertRetentionOwnerIdle(target, retentionFacts),
+    });
+    setDiskStatusProviders({
+      usage: diskUsage.report,
+      retention: retention.report,
+      retentionPreview: retention.preview,
+      releaseJournal: join(releaseRoot, '.release-retention.jsonl'),
+      spacePath: BASE_REPO || process.cwd(),
+      retentionMode: retentionPolicy.mode,
+    });
 
     const UPDATE_CHECK_INTERVAL_MS = 2 * 60 * 1000;
     setInterval(runUpdateCheck, UPDATE_CHECK_INTERVAL_MS);

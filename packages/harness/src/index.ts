@@ -94,7 +94,11 @@ export {
   getWorktreeGuardStats,
   resetWorktreeGuardStats,
 } from './worktree-guard.js';
-export type { OnDemandCreateFn, CheckWorktreePolicyOptions } from './worktree-guard.js';
+export type {
+  OnDemandCreateFn,
+  CheckWorktreePolicyOptions,
+  PathCreationProbe,
+} from './worktree-guard.js';
 
 // Notifications
 export {
@@ -121,6 +125,7 @@ export {
 export {
   UserQuestionsSchema,
   buildPermissionHandler,
+  onPermissionWaitSettled,
   PERMISSION_INPUT_MAX_CHARS,
   permissionDisplayInput,
   serializePermissionDisplayInput,

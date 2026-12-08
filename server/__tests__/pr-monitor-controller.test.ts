@@ -1,0 +1,747 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { EventStore } from '../../packages/protocol/src/event-store.js';
+import { createPrMonitorController } from '../pr-monitor-controller.js';
+import { createInteractiveAuth } from '../interactive-auth-core.js';
+import type { PrMonitorSubscription } from '@mitzo/protocol';
+import express from 'express';
+import request from 'supertest';
+import { capabilityFixture } from './fixtures/session-capabilities.js';
+import { SessionCapabilityGrants } from '../session-capability-grants.js';
+import { createSessionCapabilityRouter } from '../session-capability-router.js';
+import { SessionPromptStore } from '../session-prompt-store.js';
+import { SessionPromptService } from '../session-prompt-service.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const connectionId = '9c6bb0d4-081f-4f55-86f8-60c703452053';
+const head = 'a'.repeat(40),
+  base = 'b'.repeat(40);
+const stores: EventStore[] = [];
+const directories: string[] = [];
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  stores.splice(0).forEach((store) => store.close());
+  directories.splice(0).forEach((path) => rmSync(path, { recursive: true, force: true }));
+});
+async function fixture(
+  path = ':memory:',
+  extra: Partial<Parameters<typeof createPrMonitorController>[0]> = {},
+) {
+  let store = new EventStore(path);
+  stores.push(store);
+  store.upsertSession({ sessionId: 'chat' });
+  const newAuth = () =>
+    createInteractiveAuth({
+      passphrase: 'offline-passphrase',
+      secret: 'offline-secret-longer-than-thirty-two-characters',
+      maxAgeHours: 1,
+      cookieName: 'offline',
+    });
+  let auth = newAuth();
+  auth.setRevocationStore(store);
+  const login = (await auth.authenticateToken((await auth.login('offline-passphrase'))!))!;
+  const execution: PrMonitorSubscription['execution'] = {
+    binding: {
+      version: 2,
+      account: { accountId: 'a', provider: 'openai-codex', profileRevision: '1' },
+      harness: { implementation: 'codex' },
+      execution: { location: 'local', targetId: 'mac', targetRevision: '1' },
+    },
+    workspaceId: 'workspace',
+    selectionRevision: 'selection',
+    profileRevision: 'profile',
+  };
+  let connection: NonNullable<
+    ReturnType<Parameters<typeof createPrMonitorController>[0]['connection']>
+  > = {
+    id: connectionId,
+    ownerId: 'operator',
+    templateId: 'github-readonly',
+    status: 'active',
+    revision: 1,
+    identity: 'owner',
+    verifiedAt: 1,
+    archivedAt: null,
+    desiredAccountIds: ['a'],
+    publicConfig: { allowedRepositories: ['owner/repo'] },
+  };
+  let currentHead = head;
+  const resetAt = Math.floor(Date.now() / 1000) + 3600;
+  const read = vi.fn(async (endpoint: string, _signal: AbortSignal, current: () => void) => {
+    current();
+    return {
+      status: 200,
+      headers: {
+        'x-ratelimit-resource': 'core',
+        'x-ratelimit-limit': '5000',
+        'x-ratelimit-remaining': '4999',
+        'x-ratelimit-reset': String(resetAt),
+      },
+      data:
+        endpoint === '/user'
+          ? { id: 42, login: 'owner' }
+          : endpoint.includes('/reviews') || endpoint.includes('/comments')
+            ? []
+            : endpoint.includes('/check-runs')
+              ? { total_count: 0, check_runs: [] }
+              : endpoint.includes('/statuses?')
+                ? []
+                : {
+                    node_id: 'pr-node',
+                    number: 7,
+                    title: 'PR',
+                    state: 'open',
+                    merged: false,
+                    head: { sha: currentHead },
+                    base: {
+                      sha: base,
+                      repo: { node_id: 'repo-node', name: 'repo', owner: { login: 'owner' } },
+                    },
+                  },
+    };
+  });
+  let executionAvailable = true;
+  const makeController = () =>
+    createPrMonitorController({
+      eventStore: store,
+      execution: () => {
+        if (!executionAvailable) throw Error('conversation_unavailable');
+        return execution;
+      },
+      // The registered connection, plus a second identical one under its own ID
+      // so auto-start can see an ambiguous repository match.
+      connection: (id) =>
+        id === secondConnectionId ? { ...connection, id: secondConnectionId } : connection,
+      auth: {
+        hasPersistentRevocationAuthority: auth.hasPersistentRevocationAuthority,
+        isInteractive: auth.isAuthenticatedOperatorSessionId,
+        isLoginCurrent: (a) => a.expiresAt > Date.now() && !auth.isSessionRevoked(a),
+      },
+      read,
+      eligibleAuthors: ['owner'],
+      ownerLogin: (conversationId) => (conversationId === 'chat' && ownerKnown ? login : undefined),
+      connectionIds: () => connectionIds,
+      ...extra,
+    });
+  const secondConnectionId = randomUUID();
+  let ownerKnown = true;
+  let connectionIds = [connectionId];
+  let controller = makeController();
+  const input = {
+    requestId: 'register',
+    connectionId,
+    connectionRevision: 1,
+    owner: 'owner',
+    name: 'repo',
+    pr: 7,
+    expectedExecutionDigest: controller.context(login, 'chat').executionDigest,
+  };
+  return {
+    get store() {
+      return store;
+    },
+    get controller() {
+      return controller;
+    },
+    get auth() {
+      return auth;
+    },
+    login,
+    execution,
+    read,
+    input,
+    missedPush: () => {
+      currentHead = 'c'.repeat(40);
+    },
+    restart: async () => {
+      await controller.close();
+      store.close();
+      stores.splice(stores.indexOf(store), 1);
+      store = new EventStore(path);
+      stores.push(store);
+      auth = newAuth();
+      auth.setRevocationStore(store);
+      controller = makeController();
+    },
+    loseExecution: () => {
+      executionAvailable = false;
+    },
+    loseConnection: () => {
+      connection = { ...connection, revision: 2 };
+    },
+    forgetOwner: () => {
+      ownerKnown = false;
+    },
+    setConnectionIds: (ids: string[]) => {
+      connectionIds = ids;
+    },
+    secondConnectionId,
+  };
+}
+it('reconciles a missed push after a cold SQLite/auth restart and keeps standing observation through logout without a browser or model turn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-monitor-runtime-'));
+  directories.push(dir);
+  const f = await fixture(join(dir, 'events.db'));
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const id = registered.projection.subscription.id;
+  await f.controller.reconcileDue();
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  f.missedPush();
+  await f.restart();
+  expect(f.auth.isAuthenticatedOperatorSessionId(f.login.id)).toBe(false);
+  now += 120000;
+  f.read.mockClear();
+  await f.controller.reconcileDue();
+  const recovered = f.store.prMonitor.read('ordinary:user', 'chat', id);
+  expect(recovered.refreshState).toBe('current');
+  expect(recovered.subscription.head).toMatchObject({ sha: 'c'.repeat(40), generation: 2 });
+  expect(recovered.counters).toMatchObject({ observations: 2, modelTurns: 0 });
+  // Principal attestation only on the opening and closing PR reads; one commit
+  // status read carries the Centaur gate.
+  expect(f.read).toHaveBeenCalledTimes(9);
+  // Reading PR status needs no approval (v008): a standing Watch keeps
+  // observing after its owner logs out. Wakes are the delivery owner's concern.
+  f.store.revokeAuthSession(f.login);
+  await f.restart();
+  now += 120000;
+  f.read.mockClear();
+  await f.controller.reconcileDue();
+  expect(f.read).toHaveBeenCalled();
+  expect(f.store.prMonitor.read('ordinary:user', 'chat', id)).toMatchObject({
+    refreshState: 'current',
+    counters: { modelTurns: 0 },
+  });
+  await f.controller.close();
+});
+it('registers a canonical PR and starts standing read-only Watch at once without a model turn', async () => {
+  const f = await fixture();
+  await f.controller.reconcileDue();
+  expect(f.read).not.toHaveBeenCalled();
+  await expect(
+    f.controller.register({ ...f.login, id: 'agent' }, 'chat', f.input),
+  ).rejects.toThrow();
+  expect(f.read).not.toHaveBeenCalled();
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  expect(f.store.githubReadQuota.inspect('github:42').charged).toBe(3);
+  expect(registered.projection.subscription).toMatchObject({
+    lifecycle: 'watching',
+    github: { repositoryId: 'repo-node', prNodeId: 'pr-node', principalId: 'github:42' },
+    watch: { revision: 1, expiresAt: null },
+  });
+  const id = registered.projection.subscription.id;
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toMatchObject({
+    expiresAt: null,
+    issuer: { realm: 'standing', grantedBy: 'operator', authSessionId: f.login.id },
+  });
+  // A retried registration returns the same Watch rather than starting another.
+  f.read.mockClear();
+  expect(await f.controller.register(f.login, 'chat', f.input)).toEqual(registered);
+  expect(f.read).not.toHaveBeenCalled();
+  await f.controller.reconcileDue();
+  const view = f.controller.list(f.login, 'chat')[0];
+  expect(view.refreshState).toBe('current');
+  expect(view.counters.modelTurns).toBe(0);
+  await f.controller.close();
+});
+it('does not restart a stopped Watch when the same registration is retried', async () => {
+  const f = await fixture();
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const s = registered.projection.subscription;
+  f.controller.consent.revoke(f.login, {
+    requestId: 'stop',
+    conversationId: 'chat',
+    subscriptionId: s.id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: 1,
+  });
+  const retried = await f.controller.register(f.login, 'chat', f.input);
+  expect(retried.projection.subscription).toMatchObject({
+    lifecycle: 'paused',
+    watch: { revision: 2 },
+  });
+  await f.controller.close();
+});
+it('auto-watches a PR the chat agent published under its owner login, once across pushes', async () => {
+  const f = await fixture();
+  const first = await f.controller.autoRegister({
+    conversationId: 'chat',
+    repository: 'owner/repo',
+    pr: 7,
+  });
+  expect(first.started).toBe(true);
+  const s = f.store.prMonitor.read('ordinary:user', 'chat', first.subscriptionId).subscription;
+  expect(s).toMatchObject({
+    lifecycle: 'watching',
+    github: { owner: 'owner', name: 'repo', pr: 7 },
+  });
+  expect(f.store.prMonitor.authority(s.id, 'pr-watch')).toMatchObject({
+    expiresAt: null,
+    issuer: { realm: 'standing', grantedBy: 'agent-publish', authSessionId: f.login.id },
+  });
+  // A later push reuses the same subscription without new GitHub reads.
+  f.read.mockClear();
+  expect(
+    await f.controller.autoRegister({ conversationId: 'chat', repository: 'Owner/Repo', pr: 7 }),
+  ).toEqual({ subscriptionId: s.id, started: false });
+  expect(f.read).not.toHaveBeenCalled();
+  // A Watch the operator stopped stays stopped on the next push.
+  f.controller.consent.revoke(f.login, {
+    requestId: 'stop',
+    conversationId: 'chat',
+    subscriptionId: s.id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: 1,
+  });
+  await f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 });
+  expect(f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription.lifecycle).toBe(
+    'paused',
+  );
+  await f.controller.close();
+});
+it('auto-watches the open PR of a natively pushed branch through one shared-quota lookup', async () => {
+  const f = await fixture();
+  const original = f.read.getMockImplementation()!;
+  const pull = (number: number, state: 'open' | 'closed', ref: string) => ({
+    number,
+    state,
+    head: { ref, sha: head },
+    base: { repo: { name: 'repo', owner: { login: 'owner' } } },
+  });
+  let listed = [pull(7, 'open', 'feat/x'), pull(6, 'closed', 'feat/x'), pull(9, 'open', 'other')];
+  const lookup =
+    '/repos/owner/repo/pulls?state=all&head=owner%3Afeat%2Fx&sort=created&direction=desc&per_page=5';
+  f.read.mockImplementation(async (endpoint, signal, current) => {
+    const response = await original(endpoint, signal, current);
+    return endpoint === lookup ? { ...response, data: listed as never } : response;
+  });
+  const discover = () =>
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/repo',
+      branch: 'feat/x',
+    });
+  const first = await discover();
+  expect(first).toMatchObject({ found: true, registered: [{ pr: 7, started: true }] });
+  expect(f.read.mock.calls.filter(([e]) => e === lookup)).toHaveLength(1);
+  // Every call, including the background lookup, is charged to the shared quota owner.
+  expect(f.store.githubReadQuota.inspect('github:42').charged).toBe(f.read.mock.calls.length);
+  const [watched] = f.controller.watchedRepository('chat', 'Owner/Repo');
+  expect(watched).toMatchObject({ lifecycle: 'watching' });
+  expect(f.store.prMonitor.authority(watched!.subscriptionId, 'pr-watch')).toMatchObject({
+    expiresAt: null,
+    issuer: { realm: 'standing', grantedBy: 'agent-publish' },
+  });
+  // A later push: one lookup (principal attestation is cached), no re-registration.
+  f.read.mockClear();
+  expect((await discover()).registered).toEqual([
+    { pr: 7, subscriptionId: watched!.subscriptionId, started: false },
+  ]);
+  expect(f.read.mock.calls.map(([e]) => e)).toEqual([lookup]);
+  // A branch whose PR does not exist yet: nothing registered, retried later.
+  listed = [];
+  expect(await discover()).toEqual({ found: false, registered: [] });
+  // Observed: the next refresh is in the future; a push brings it forward once.
+  await f.controller.reconcileDue();
+  const next = () =>
+    f.store.prMonitor.read('ordinary:user', 'chat', watched!.subscriptionId).subscription
+      .nextRefreshAt!;
+  expect(next()).toBeGreaterThan(Date.now());
+  expect(f.controller.refreshSoon('chat', watched!.subscriptionId)).toBe(true);
+  expect(next()).toBeLessThanOrEqual(Date.now());
+  expect(f.controller.refreshSoon('chat', watched!.subscriptionId)).toBe(false);
+  await expect(
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/repo',
+      branch: '../x',
+    }),
+  ).rejects.toThrow('invalid_pull_request');
+  await f.controller.close();
+});
+it('registers a local-only task branch only for the PR whose head is exactly its local commit', async () => {
+  const f = await fixture();
+  const original = f.read.getMockImplementation()!;
+  const branch = 'mitzo/repo-f1d5e93b-e95d-8ba7-9d82-ede8a894ad49';
+  let prHead = 'b'.repeat(40);
+  const lookup = `/repos/owner/repo/pulls?state=all&head=${encodeURIComponent(`owner:${branch}`)}&sort=created&direction=desc&per_page=5`;
+  f.read.mockImplementation(async (endpoint, signal, current) => {
+    const response = await original(endpoint, signal, current);
+    return endpoint === lookup
+      ? {
+          ...response,
+          data: [
+            {
+              number: 7,
+              state: 'open',
+              head: { ref: branch, sha: prHead },
+              base: { repo: { name: 'repo', owner: { login: 'owner' } } },
+            },
+          ] as never,
+        }
+      : response;
+  });
+  const discover = () =>
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/repo',
+      branch,
+      headSha: head,
+    });
+  // The PR's head is not this checkout's commit (an unpushed local commit, or
+  // another head): nothing is attributed and the lookup keeps trying.
+  expect(await discover()).toEqual({ found: false, registered: [] });
+  expect(f.controller.watchedRepository('chat', 'owner/repo')).toEqual([]);
+  // Pushed: the PR head is exactly the local commit, so it is watched here.
+  prHead = head;
+  expect(await discover()).toMatchObject({ found: true, registered: [{ pr: 7, started: true }] });
+  expect(f.controller.watchedRepository('chat', 'owner/repo')).toHaveLength(1);
+  await expect(
+    f.controller.discoverBranch({
+      conversationId: 'chat',
+      repository: 'owner/repo',
+      branch,
+      headSha: 'not-a-sha',
+    }),
+  ).rejects.toThrow('invalid_pull_request');
+  await f.controller.close();
+});
+it('finishes an auto-Watch start that failed after the PR was registered', async () => {
+  const f = await fixture();
+  // A registration whose standing start failed (e.g. connection_busy) is left
+  // paused with no Watch. The next push must finish it, not skip it.
+  const stranded = randomUUID();
+  f.store.prMonitor.create('stranded', {
+    version: 1,
+    id: stranded,
+    revision: 1,
+    operatorId: 'ordinary:user',
+    conversationId: 'chat',
+    github: {
+      connectionId,
+      identityRevision: '1',
+      principalId: 'github:42',
+      repositoryId: 'repo-node',
+      prNodeId: 'pr-node',
+      owner: 'owner',
+      name: 'repo',
+      pr: 7,
+    },
+    execution: f.execution,
+    head: null,
+    watch: null,
+    autoFix: null,
+    merge: null,
+    lifecycle: 'paused',
+    lastAttemptAt: null,
+    lastSuccessfulRefreshAt: null,
+    nextRefreshAt: null,
+    snapshotRevision: 0,
+    eligibilityRevision: 0,
+    eligibilityDigest: 'a'.repeat(64),
+  });
+  f.read.mockClear();
+  expect(
+    await f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 }),
+  ).toEqual({ subscriptionId: stranded, started: true });
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.store.prMonitor.read('ordinary:user', 'chat', stranded).subscription).toMatchObject({
+    lifecycle: 'watching',
+    watch: { revision: 1, expiresAt: null },
+  });
+  expect(f.store.prMonitor.authority(stranded, 'pr-watch')).toMatchObject({
+    issuer: { realm: 'standing', grantedBy: 'agent-publish' },
+  });
+  await f.controller.close();
+});
+it('does not auto-watch without the owner login or exactly one matching read-only connection', async () => {
+  const f = await fixture();
+  const publish = () =>
+    f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 });
+  f.setConnectionIds([]);
+  await expect(publish()).rejects.toThrow('connection_unavailable');
+  // An unknown ID never matches.
+  f.setConnectionIds([randomUUID()]);
+  await expect(publish()).rejects.toThrow('connection_unavailable');
+  // Two read-only connections allow the repository: refuse rather than guess.
+  f.setConnectionIds([connectionId, f.secondConnectionId]);
+  await expect(publish()).rejects.toThrow('connection_ambiguous');
+  f.forgetOwner();
+  await expect(publish()).rejects.toThrow('owner_login_unavailable');
+  await expect(
+    f.controller.autoRegister({ conversationId: 'chat', repository: 'not-a-repo', pr: 7 }),
+  ).rejects.toThrow();
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.store.prMonitor.list('ordinary:user', 'chat')).toEqual([]);
+  await f.controller.close();
+});
+it('coalesces identical concurrent registrations and charges only the three real foreground reads', async () => {
+  const f = await fixture();
+  const results = await Promise.all(
+    Array.from({ length: 8 }, () => f.controller.register(f.login, 'chat', f.input)),
+  );
+  expect(
+    results.every((r) => r.projection.subscription.id === results[0].projection.subscription.id),
+  ).toBe(true);
+  expect(f.read).toHaveBeenCalledTimes(3);
+  expect(f.store.githubReadQuota.inspect('github:42').charged).toBe(3);
+  // Registration starts standing Watch once, however many retries coalesce.
+  expect(results[0].projection.subscription.watch).toMatchObject({
+    revision: 1,
+    expiresAt: null,
+  });
+  await f.controller.close();
+});
+it('rejects a conflicting concurrent registration retry before another authenticated read', async () => {
+  const f = await fixture();
+  const original = f.read.getMockImplementation()!;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  f.read.mockImplementationOnce(async (...args) => {
+    await gate;
+    return original(...args);
+  });
+  const first = f.controller.register(f.login, 'chat', f.input);
+  await expect(f.controller.register(f.login, 'chat', { ...f.input, pr: 8 })).rejects.toThrow(
+    'request_conflict',
+  );
+  expect(f.read).toHaveBeenCalledTimes(1);
+  release();
+  await first;
+  expect(f.store.githubReadQuota.inspect('github:42').charged).toBe(3);
+  await f.controller.close();
+});
+it('fences mutable connection/execution state and durable logout before background reads', async () => {
+  const f = await fixture();
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const id = registered.projection.subscription.id;
+  f.loseConnection();
+  f.read.mockClear();
+  await f.controller.reconcileDue();
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.store.prMonitor.read('ordinary:user', 'chat', id).diagnostic?.code).toBe(
+    'connection_unavailable',
+  );
+  f.store.revokeAuthSession(f.login);
+  expect(() => f.controller.list(f.login, 'chat')).toThrow('authority_unavailable');
+  await f.controller.close();
+});
+it('rejects caller execution replacement and host identity mismatch without creating a subscription', async () => {
+  const f = await fixture();
+  await expect(
+    f.controller.register(f.login, 'chat', { ...f.input, expectedExecutionDigest: '0'.repeat(64) }),
+  ).rejects.toThrow('execution_changed');
+  expect(f.read).not.toHaveBeenCalled();
+  f.read.mockResolvedValue({ status: 200, headers: {}, data: { id: 43, login: 'other' } } as never);
+  await expect(f.controller.register(f.login, 'chat', f.input)).rejects.toThrow(
+    'connection_unavailable',
+  );
+  expect(f.store.prMonitor.list('ordinary:user', 'chat')).toEqual([]);
+  await f.controller.close();
+});
+it('freezes the reviewed execution while registration reads are in flight', async () => {
+  const f = await fixture();
+  f.read.mockImplementationOnce(async () => {
+    f.execution.selectionRevision = 'changed-during-read';
+    return { status: 200, headers: {}, data: { id: 42, login: 'owner' } } as never;
+  });
+  await expect(f.controller.register(f.login, 'chat', f.input)).rejects.toThrow(
+    'execution_changed',
+  );
+  expect(f.store.prMonitor.list('ordinary:user', 'chat')).toEqual([]);
+  await f.controller.close();
+});
+it('drains cancelled registration even when transport ignores abort', async () => {
+  const f = await fixture();
+  vi.useFakeTimers();
+  f.read.mockImplementation(() => new Promise(() => undefined));
+  let error = '';
+  const pending = f.controller.register(f.login, 'chat', f.input).catch((e) => {
+    error = e.message;
+  });
+  await vi.advanceTimersByTimeAsync(20001);
+  // AbortSignal.timeout uses the native clock; close must also actively abort.
+  const closing = f.controller.close();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(error).toBe('read_aborted');
+  await pending;
+  await closing;
+  expect(f.store.prMonitor.list('ordinary:user', 'chat')).toEqual([]);
+});
+it('connects the real Access registration/consent routes to the existing scheduler without model delivery', async () => {
+  const f = await fixture();
+  const { registry, session } = capabilityFixture();
+  session.sessionId = 'chat';
+  session.ownedLocalAuthSessionId = f.login.id;
+  const grants = new SessionCapabilityGrants(registry, undefined, f.controller.consent);
+  const app = express();
+  app.use(express.json());
+  app.use((_req, res, next) => {
+    res.locals.authSession = f.login;
+    next();
+  });
+  app.use(
+    '/api/sessions/:id/access-grants',
+    createSessionCapabilityRouter({
+      grants,
+      monitor: f.controller,
+      hasSession: (id) => id === 'chat',
+    }),
+  );
+  const path = '/api/sessions/chat/access-grants';
+  expect((await request(app).get(`${path}/pr-monitor`)).status).toBe(200);
+  const post = (route: string, body: unknown) =>
+    request(app)
+      .post(`${path}${route}`)
+      .set('Host', '127.0.0.1')
+      .set('Origin', 'http://127.0.0.1')
+      .set('X-Mitzo-Access-Intent', 'manage-grants')
+      .send(body as object);
+  // The manage intent is still required; a passphrase capability is not.
+  expect(
+    (
+      await request(app)
+        .post(`${path}/pr-monitor`)
+        .set('Host', '127.0.0.1')
+        .set('Origin', 'http://127.0.0.1')
+        .send(f.input)
+    ).status,
+  ).toBe(403);
+  expect(f.read).not.toHaveBeenCalled();
+  // v008: registering starts standing read-only Watch with no reauthorisation.
+  const created = await post('/pr-monitor', f.input);
+  expect(created.status).toBe(201);
+  const s = created.body.projection.subscription;
+  expect(s).toMatchObject({ lifecycle: 'watching', watch: { revision: 1, expiresAt: null } });
+  // Stop, then resume, each in one request with the same body shape.
+  const stopped = await post(`/pr-watch/${s.id}/revoke`, {
+    requestId: 'stop-http',
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: 1,
+  });
+  expect(stopped.status).toBe(200);
+  expect(stopped.body.revokedAt).not.toBeNull();
+  const paused = f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription;
+  expect(paused.lifecycle).toBe('paused');
+  const watch = await post(`/pr-watch/${s.id}`, {
+    requestId: 'watch-http',
+    expectedRevision: paused.revision,
+    expectedAuthorityRevision: 2,
+  });
+  expect(watch.status).toBe(201);
+  expect(watch.body).toMatchObject({
+    kind: 'pr-watch',
+    revision: 3,
+    revokedAt: null,
+    expiresAt: null,
+    issuer: { realm: 'standing', grantedBy: 'operator' },
+  });
+  // Retired request shapes are rejected rather than silently accepted.
+  expect(
+    (
+      await post(`/pr-watch/${s.id}`, {
+        requestId: 'old-shape',
+        expectedRevision: paused.revision,
+        expectedAuthorityRevision: 3,
+        durationMinutes: 30,
+      })
+    ).status,
+  ).toBe(400);
+  const prompts = new SessionPromptStore(':memory:');
+  const deliver = vi.fn();
+  const service = new SessionPromptService(
+    prompts,
+    {
+      authorized: () => true,
+      inspect: async () => ({ busy: false }),
+      deliver,
+      receipt: () => 'absent',
+      close: () => undefined,
+    },
+    f.controller,
+  );
+  try {
+    await service.tick();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(prompts.deliveries()).toEqual([]);
+    const projection = await request(app).get(`${path}/pr-monitor`);
+    expect(projection.body.subscriptions[0].refreshState).toBe('current');
+    expect(projection.body.subscriptions[0].counters.modelTurns).toBe(0);
+    f.loseExecution();
+    vi.spyOn(grants, 'list').mockImplementation(() => {
+      throw Error('live context unavailable');
+    });
+    const retained = await request(app).get(`${path}/pr-monitor`);
+    expect(retained.status).toBe(200);
+    expect(retained.body.executionDigest).toBeNull();
+    expect(retained.body.executionAvailable).toBe(false);
+    expect(retained.body.subscriptions[0].subscription.id).toBe(s.id);
+    const revoked = await request(app)
+      .post(`${path}/pr-watch/${s.id}/revoke`)
+      .set('Host', '127.0.0.1')
+      .set('Origin', 'http://127.0.0.1')
+      .set('X-Mitzo-Access-Intent', 'manage-grants')
+      .send({
+        requestId: 'revoke-offline',
+        expectedRevision: f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription
+          .revision,
+        expectedAuthorityRevision: 3,
+      });
+    expect(revoked.status).toBe(200);
+    expect(f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription.lifecycle).toBe(
+      'paused',
+    );
+    // Removal preparation only pauses (the removal can still be kept); the
+    // removal's release makes the subscription terminal.
+    await service.cancelSession('chat');
+    expect(f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription.lifecycle).toBe(
+      'paused',
+    );
+    await f.controller.stopConversation('chat', 'deleted');
+    expect(f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription.lifecycle).toBe(
+      'removed',
+    );
+  } finally {
+    await service.drain();
+    prompts.close();
+  }
+});
+it('attaches the queue-owned wake receipt to list and registration projections, and omits it when the queue is absent', async () => {
+  const receipt = {
+    id: 'delivery',
+    commandId: 'session-prompt:delivery',
+    eventIds: ['e'.repeat(64)],
+    headSha: head,
+    generation: 1,
+    state: 'delivered' as const,
+    reason: null,
+    createdAt: 1,
+    updatedAt: 2,
+  };
+  let available = true;
+  const deliveryReceipt = vi.fn(() => (available ? { delivery: receipt, wakes: 3 } : undefined));
+  const f = await fixture(':memory:', { deliveryReceipt });
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const id = registered.projection.subscription.id;
+  expect(registered.projection).toMatchObject({ delivery: receipt, counters: { wakes: 3 } });
+  expect(f.controller.list(f.login, 'chat')[0]).toMatchObject({
+    delivery: receipt,
+    counters: { wakes: 3, modelTurns: 0 },
+  });
+  expect(deliveryReceipt).toHaveBeenCalledWith(id);
+  // All pull requests reads the same view as the per-chat list.
+  expect(f.controller.overview(f.login, () => true).items[0]!.projection).toMatchObject({
+    delivery: receipt,
+    counters: { wakes: 3 },
+  });
+  available = false;
+  const absent = f.controller.list(f.login, 'chat')[0]!;
+  expect(absent).not.toHaveProperty('delivery');
+  expect(absent.counters).not.toHaveProperty('wakes');
+  await f.controller.close();
+});

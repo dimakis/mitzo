@@ -1,3 +1,4 @@
+import { sessionRoutes } from '@mitzo/client';
 import { useEffect, useState } from 'react';
 import { z } from 'zod';
 import { SessionRuntimeBindingSchema, type TelosWorkView } from '@mitzo/protocol';
@@ -34,10 +35,9 @@ export function useTelosChatDetails(work: TelosWorkView | undefined) {
       while (cursor < queue.length && !controller.signal.aborted) {
         const row = queue[cursor++];
         try {
-          const response = await apiFetch(
-            `/api/sessions/${encodeURIComponent(row.conversation.conversationId)}/meta`,
-            { signal: controller.signal },
-          );
+          const response = await apiFetch(sessionRoutes.meta(row.conversation.conversationId), {
+            signal: controller.signal,
+          });
           if (!response.ok) throw Error('Metadata unavailable');
           const meta = Metadata.parse(await response.json());
           if (meta.sessionId !== row.conversation.conversationId)

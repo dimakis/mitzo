@@ -9,6 +9,20 @@ import { RevisionConflictError } from '../connections-store.js';
 import { ConnectionCreationFailed } from '../connections-service.js';
 import { createConnectionsRouter } from '../connections-router.js';
 vi.mock('../auth.js', () => ({ verifyPassphrase: (value: string) => value === 'correct' }));
+const routerLog = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}));
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) =>
+      module === 'connections-router' ? routerLog : actual.createLogger(module),
+  };
+});
 describe('connections router', () => {
   it('requires an operator browser session and fresh reauthorization for advanced custom create and rotate', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'connections-router-'));
@@ -479,6 +493,58 @@ describe('connections router', () => {
       .set('x-expired', 'yes')
       .send({ passphrase: 'correct' });
     expect(expired.status).toBe(401);
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('reports an operator-managed provider read failure as unavailable instead of an empty list', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'connections-router-'));
+    const store = new ConnectionStore(join(dir, 'db'));
+    let legacyRead: () => Promise<Array<{ name: string; type: string }>> = async () => [
+      { name: 'github', type: 'github' },
+    ];
+    const app = express();
+    app.use((_req, res, next) => {
+      res.locals.authSession = { id: 'session', expiresAt: Date.now() + 60_000 };
+      next();
+    });
+    app.use(
+      '/api/connections',
+      createConnectionsRouter({
+        store,
+        service: { supportsTemplate: vi.fn() } as never,
+        eligibleAccounts: () => ['work'],
+        gateway: 'openshell',
+        workspace: 'default',
+        legacyProviders: () => legacyRead(),
+      }),
+    );
+    routerLog.warn.mockClear();
+
+    const available = await request(app).get('/api/connections');
+    expect(available.status).toBe(200);
+    expect(available.body.legacy).toEqual([
+      { id: 'github', label: 'github', type: 'github', management: 'operator-managed' },
+    ]);
+    expect(available.body).not.toHaveProperty('legacyUnavailable');
+    expect(routerLog.warn).not.toHaveBeenCalled();
+
+    legacyRead = async () => {
+      throw new Error('gateway refused SENTINEL_GATEWAY_DETAIL');
+    };
+    const failed = await request(app).get('/api/connections');
+    expect(failed.status).toBe(200);
+    expect(failed.body.legacy).toEqual([]);
+    expect(failed.body.legacyUnavailable).toBe(true);
+    expect(failed.body.connections).toEqual([]);
+    expect(routerLog.warn).toHaveBeenCalledTimes(1);
+    expect(routerLog.warn).toHaveBeenCalledWith('Operator-managed providers unavailable', {
+      stage: 'legacy_providers',
+      code: 'LEGACY_PROVIDERS_UNAVAILABLE',
+      errorType: 'Error',
+    });
+    expect(JSON.stringify(routerLog.warn.mock.calls)).not.toContain('SENTINEL_GATEWAY_DETAIL');
+    expect(JSON.stringify(failed.body)).not.toContain('SENTINEL_GATEWAY_DETAIL');
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });

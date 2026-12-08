@@ -6,6 +6,7 @@ import { TranscriptReadFailure } from './transcript-read-failure.js';
 import { createLogger } from './logger.js';
 import { retainRuntimeFailure } from './runtime-failure-diagnostics.js';
 import { collaborationSourceDiagnostic } from './collaboration-source-diagnostic.js';
+import { parseTranscriptPage, type TranscriptPageBounds } from './transcript-page.js';
 
 const log = createLogger('session-transcript');
 
@@ -13,8 +14,12 @@ const log = createLogger('session-transcript');
  * rejected async handlers, so contain all transcript variants at this boundary. */
 export function createSessionMessagesHandler(read: {
   getMessages(sessionId: string): Promise<unknown>;
-  getSessionTranscript(sessionId: string): Promise<unknown>;
-  getReconnectTranscript(sessionId: string, throughSeq: number): unknown;
+  getSessionTranscript(sessionId: string, page?: TranscriptPageBounds): Promise<unknown>;
+  getReconnectTranscript(
+    sessionId: string,
+    throughSeq: number,
+    page?: TranscriptPageBounds,
+  ): unknown;
   getDurableSessionTranscript?(sessionId: string): unknown;
   getRevision?(sessionId: string): number;
 }): RequestHandler {
@@ -42,13 +47,27 @@ export function createSessionMessagesHandler(read: {
         const sessionId = req.params.id as string;
         const revision = read.getRevision?.(sessionId);
         const transcript = req.query.transcript;
+        const page = parseTranscriptPage(req.query);
+        if (
+          page === 'invalid' ||
+          (page && transcript !== '1' && req.query.throughSeq === undefined)
+        ) {
+          res.status(400).json({ error: 'Invalid transcript page' });
+          observation.end();
+          return;
+        }
         const respond = async (selectedVariant: string, work: () => unknown, cursor?: number) => {
           variant = selectedVariant;
           observation.annotate({
             'transcript.variant': variant,
             ...(cursor === undefined ? {} : { 'transcript.reconnect_cursor': cursor }),
+            ...(page ? { 'transcript.page_limit': page.limit } : {}),
+            ...(page?.before === undefined ? {} : { 'transcript.page_before': page.before }),
           });
-          const shared = coalesce(JSON.stringify([sessionId, revision, variant, cursor]), work);
+          const shared = coalesce(
+            JSON.stringify([sessionId, revision, variant, cursor, page?.limit, page?.before]),
+            work,
+          );
           observation.annotate({ 'transcript.coalesced': shared.joined });
           const value = await shared.result;
           const messages = Array.isArray(value)
@@ -60,7 +79,7 @@ export function createSessionMessagesHandler(read: {
               ? value.messages
               : undefined;
           if (messages) observation.annotate({ 'transcript.messages_count': messages.length });
-          sendTranscriptResponse(res, value, observation);
+          await sendTranscriptResponse(res, value, observation);
         };
         if (
           transcript === 'durable' ||
@@ -76,7 +95,11 @@ export function createSessionMessagesHandler(read: {
           return;
         }
         if (req.query.transcript === '1') {
-          await respond('transcript', () => read.getSessionTranscript(sessionId));
+          await respond('transcript', () =>
+            page
+              ? read.getSessionTranscript(sessionId, page)
+              : read.getSessionTranscript(sessionId),
+          );
           return;
         }
         const rawCursor = req.query.throughSeq;
@@ -92,7 +115,14 @@ export function createSessionMessagesHandler(read: {
             observation.end();
             return;
           }
-          await respond('reconnect', () => read.getReconnectTranscript(sessionId, cursor), cursor);
+          await respond(
+            'reconnect',
+            () =>
+              page
+                ? read.getReconnectTranscript(sessionId, cursor, page)
+                : read.getReconnectTranscript(sessionId, cursor),
+            cursor,
+          );
           return;
         }
         await respond('messages', () => read.getMessages(sessionId));

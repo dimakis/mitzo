@@ -354,7 +354,7 @@ describe('SseConnection', () => {
       es._emit('message', { type: 'session_resumed', sessionId: 's1' });
       expect(resync).not.toHaveBeenCalled();
       vi.advanceTimersByTime(30_001);
-      expect(resync).toHaveBeenCalledWith(true);
+      expect(resync).toHaveBeenCalledWith(true, 'delivery_resync');
       expect(conn.getLastSeq('s1')).toBe(0);
     } finally {
       conn.disconnect();
@@ -867,19 +867,57 @@ describe('SseConnection', () => {
     vi.stubGlobal('document', doc);
     vi.stubGlobal('addEventListener', vi.fn());
     vi.stubGlobal('removeEventListener', vi.fn());
-    const conn = new SseConnection(createConfig());
+    const onTransportReset = vi.fn();
+    const conn = new SseConnection(createConfig({ onTransportReset }));
     try {
       conn.connect();
       const old = lastES();
       old._emit('welcome', { connectionId: 'old' });
+      conn.trackSeq('watched-session', 4);
       doc.dispatchEvent(new Event('visibilitychange'));
       await vi.advanceTimersByTimeAsync(1000);
       expect(old.readyState).toBe(2);
       expect(MockEventSource.instances).toHaveLength(2);
       expect(conn.isConnected()).toBe(false);
+      // The server detaches every watched session on this close: name why.
+      expect(onTransportReset).toHaveBeenCalledExactlyOnceWith({
+        reason: 'liveness_probe_timeout',
+        watchedSessions: 1,
+      });
     } finally {
       conn.disconnect();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('counts the sessions reconnect advertises, not retained cursors, in a reset report', () => {
+    const interests = new Set(['watched-with-cursor', 'watched-without-cursor', 'also-without']);
+    const onTransportReset = vi.fn();
+    const conn = new SseConnection(
+      createConfig({
+        onTransportReset,
+        sessionInterest: {
+          has: (id) => interests.has(id),
+          sessions: () => [...interests],
+          generation: () => '1',
+          accepts: () => true,
+        },
+      }),
+    );
+    try {
+      conn.connect();
+      lastES()._emit('welcome', { connectionId: 'interest-count' });
+      conn.trackSeq('watched-with-cursor', 3);
+      // A retained cursor for a session no longer of interest is not watched.
+      conn.trackSeq('no-longer-watched', 7);
+      conn.checkAndReconnect(true, 'external');
+      expect(onTransportReset).toHaveBeenCalledExactlyOnceWith({
+        reason: 'external',
+        // Three advertised interests; the two retained cursors would say 2.
+        watchedSessions: 3,
+      });
+    } finally {
+      conn.disconnect();
     }
   });
 
@@ -890,7 +928,8 @@ describe('SseConnection', () => {
     vi.stubGlobal('addEventListener', vi.fn());
     vi.stubGlobal('removeEventListener', vi.fn());
     const fetch = vi.fn().mockResolvedValue({ ok: true });
-    const conn = new SseConnection(createConfig({ fetch }));
+    const onTransportReset = vi.fn();
+    const conn = new SseConnection(createConfig({ fetch, onTransportReset }));
     try {
       conn.connect();
       const es = lastES();
@@ -902,6 +941,7 @@ describe('SseConnection', () => {
       es._emit('message', { type: '_probe', nonce: JSON.parse(String(call![1].body)).nonce });
       await vi.advanceTimersByTimeAsync(1000);
       expect(MockEventSource.instances).toHaveLength(1);
+      expect(onTransportReset).not.toHaveBeenCalled();
       expect(fetch.mock.calls.some(([url]) => url.endsWith('/reconnect'))).toBe(true);
       expect(conn.isConnected()).toBe(true);
     } finally {
@@ -921,7 +961,12 @@ describe('SseConnection', () => {
       conn.connect();
       const old = lastES();
       old._emit('welcome', { connectionId: 'stalled' });
-      await vi.advanceTimersByTimeAsync(11_000);
+      // The idle probe fires at 10 s and its POST is accepted, so its echo gets
+      // one liveness interval: a stalled stream with a working POST path is
+      // replaced within about 20 s, not 11 s (the accepted trade-off).
+      await vi.advanceTimersByTimeAsync(19_900);
+      expect(old.readyState).not.toBe(2);
+      await vi.advanceTimersByTimeAsync(200);
       expect(old.readyState).toBe(2);
       expect(MockEventSource.instances).toHaveLength(2);
     } finally {
@@ -971,6 +1016,103 @@ describe('SseConnection', () => {
       conn.disconnect();
       vi.unstubAllGlobals();
     }
+  });
+
+  describe('idle liveness probe echo window', () => {
+    function idleProbe(probeResponse: () => Promise<{ ok: boolean }>) {
+      const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+      vi.stubGlobal('document', doc);
+      vi.stubGlobal('addEventListener', vi.fn());
+      vi.stubGlobal('removeEventListener', vi.fn());
+      const fetch = vi.fn(
+        async (url: string, _init?: RequestInit) =>
+          (url.endsWith('/probe') ? await probeResponse() : { ok: true }) as Response,
+      );
+      const conn = new SseConnection(createConfig({ fetch }));
+      conn.connect();
+      const es = lastES();
+      es._emit('welcome', { connectionId: 'idle' });
+      conn.trackSeq('background-chat', 3);
+      const nonce = () =>
+        JSON.parse(String(fetch.mock.calls.find(([url]) => url.endsWith('/probe'))![1]!.body))
+          .nonce as string;
+      const replaced = () => es.readyState === 2;
+      return { doc, fetch, conn, es, nonce, replaced };
+    }
+
+    it('keeps a healthy stream whose accepted idle probe echoes after one second', async () => {
+      const p = idleProbe(async () => ({ ok: true }));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        // The server accepted the probe; the echo is late on a busy host.
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(MockEventSource.instances).toHaveLength(1);
+        p.es._emit('message', { type: '_probe', nonce: p.nonce() });
+        await vi.advanceTimersByTimeAsync(10_000);
+        // No replacement, so no watched session is detached.
+        expect(p.replaced()).toBe(false);
+        expect(MockEventSource.instances).toHaveLength(1);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('replaces an accepted idle probe whose echo never arrives after one interval', async () => {
+      const p = idleProbe(async () => ({ ok: true }));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(9_900);
+        expect(p.replaced()).toBe(false);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it.each([
+      ['refused', async () => ({ ok: false })],
+      ['failed', async () => Promise.reject(new Error('offline'))],
+    ] as const)('still replaces fast when the idle probe POST is %s', async (_kind, response) => {
+      const p = idleProbe(response);
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('keeps the fast deadline for an idle probe whose POST has not settled', async () => {
+      const p = idleProbe(() => new Promise(() => {}));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('restores the fast deadline when a foreground transition joins an accepted idle probe', async () => {
+      const p = idleProbe(async () => ({ ok: true }));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(p.replaced()).toBe(false);
+        p.doc.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
   });
 
   it('submits the first prompt while SSE and reconnect are unavailable', async () => {

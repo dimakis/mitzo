@@ -10,6 +10,7 @@ export async function waitForPreparedConversation(
   page: Page,
   capturedReads: readonly unknown[],
   sessionId: string,
+  options = { timeout: 10_000 },
 ) {
   const read = (suffix: string) =>
     capturedReads.flatMap((value) => {
@@ -25,22 +26,43 @@ export async function waitForPreparedConversation(
         return [];
       return [JSON.parse(response.body)];
     });
-  await vi.waitFor(
-    () => {
-      expect(read('meta')).toContainEqual(
-        expect.objectContaining({ sessionId, runtimeCommandScope: 'prepared-first-command' }),
-      );
-      expect(read('messages').some((body) => Array.isArray(body.messages))).toBe(true);
-    },
-    { timeout: 10_000 },
-  );
+  await vi.waitFor(() => {
+    const observations = capturedReads
+      .flatMap((value) => {
+        const response = value as { path?: string; status?: number; body?: string | null };
+        if (response.path !== `/api/sessions/${sessionId}/meta`) return [];
+        return [
+          {
+            status: response.status,
+            bodyRead:
+              response.body === null || response.body === '<stream>'
+                ? 'cancelled'
+                : typeof response.body === 'string'
+                  ? 'complete'
+                  : 'pending',
+          },
+        ];
+      })
+      .slice(-10);
+    expect(
+      read('meta'),
+      `prepared conversation reads: ${JSON.stringify(observations)}`,
+    ).toContainEqual(
+      expect.objectContaining({ sessionId, runtimeCommandScope: 'prepared-first-command' }),
+    );
+    expect(read('messages').some((body) => Array.isArray(body.messages))).toBe(true);
+  }, options);
   // This actual session-selection effect follows the composer's layout commit.
   await browserExpect
     .poll(() => page.evaluate((key) => localStorage.getItem(key), LAST_SESSION_KEY))
     .toBe(sessionId);
+  // The label clears once the conversation's metadata read lands. On hosted
+  // macOS those reads took 0.8-3.5 s each, completing in bursts (job
+  // 142741394458), which missed Playwright's implicit 5 s default. Use this
+  // helper's own readiness bound instead.
   await browserExpect(
     page.getByText('Loading conversation settings…', { exact: true }).filter({ visible: true }),
-  ).toHaveCount(0);
+  ).toHaveCount(0, { timeout: options.timeout });
 }
 
 /** Install before a process-hosted journey navigates to its first conversation. */

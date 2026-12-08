@@ -141,7 +141,9 @@ function failure(phase, cause, message, effectStatus = 'not_started', root) {
   return result;
 }
 function failureReason(detail, cause) {
-  return /\b(?:EPERM|EACCES)\b/.test(detail)
+  // cp(1) and similar tools report a sandbox refusal only as strerror text
+  // ("clonefile failed: Operation not permitted"), without an errno code.
+  return /\b(?:EPERM|EACCES)\b|Operation not permitted/.test(detail)
     ? 'filesystem_denied'
     : /\bENOSPC\b/.test(detail)
       ? 'insufficient_space'

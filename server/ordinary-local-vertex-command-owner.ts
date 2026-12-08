@@ -47,6 +47,10 @@ export class OrdinaryLocalVertexCommandOwner {
   #resultDeliveryPending = false;
   #deferredStop?: { requestId: string; resolve(): void; reject(error: unknown): void };
   #interruptTargets = new WeakMap<object, { active: ActiveSdkCommand; native: object }>();
+  /** Commands shown as waiting behind another turn; each later shows running. */
+  #shownQueued = new Set<string>();
+  /** Waited commands shown as running; each must end in a durable final state. */
+  #shownRunning = new Set<string>();
   constructor(
     private readonly owners: {
       store: EventStore;
@@ -57,6 +61,8 @@ export class OrdinaryLocalVertexCommandOwner {
       turnEvidence?: OrdinarySdkTurnEvidence;
       ownsClaim?(commandId: string): boolean;
       onTerminal?(commandId: string): void;
+      /** Live delivery of a display-state event just appended with its seq. */
+      publish?(event: Record<string, unknown>): void;
       query: Partial<OrdinarySdkQueryControl> & {
         applySettings?(selection: OrdinaryLocalCommandAdmission['selection']): Promise<void>;
         setModel(model: string): Promise<void>;
@@ -77,6 +83,84 @@ export class OrdinaryLocalVertexCommandOwner {
   ) {}
   activeCommandId(): string | undefined {
     return this.#active?.commandId ?? this.#dispatchingCommandId;
+  }
+  /** Whether this owner will run its queued commands without an explicit
+   * Continue. A paused (Stop/failure) or retired owner will not. */
+  drainingQueue(): boolean {
+    return !this.#paused && !this.#failed;
+  }
+  /** Durable display state, so a new owner after a restart continues it. */
+  #displayedState(commandId: string): string | undefined {
+    try {
+      return this.owners.store.getLatestCommandDisplayState?.(this.owners.sessionId, commandId);
+    } catch (error) {
+      log.warn('SDK command display state could not be read', {
+        stage: 'command_state',
+        code: 'sdk_command_state_unreadable',
+        sessionId: this.owners.sessionId,
+        commandId,
+        cause: error instanceof Error ? error.name : typeof error,
+      });
+      return undefined;
+    }
+  }
+  /** A command shown as running ends with a final state so no view keeps it
+   * "answering" after its turn (Codex records the same through its own events). */
+  #showFinal(
+    commandId: string,
+    commandState: 'completed' | 'interrupted' | 'failed' | 'cancelled',
+  ) {
+    this.#shownQueued.delete(commandId);
+    if (this.#shownRunning.delete(commandId)) this.#showCommandState(commandId, commandState);
+  }
+  /** Display state only. A failed write never changes admission or dispatch.
+   * The durable append and its live delivery happen in one synchronous step, so
+   * watchers receive it in sequence rather than only from a later re-delivery. */
+  #showCommandState(
+    commandId: string,
+    commandState: 'queued' | 'running' | 'completed' | 'interrupted' | 'failed' | 'cancelled',
+  ) {
+    const { sessionId } = this.owners;
+    let seq: number;
+    try {
+      seq = this.owners.store.append(sessionId, 'ordinary_command_state', {
+        messageId: commandId,
+        commandState,
+      });
+    } catch (error) {
+      log.warn('SDK command display state could not be saved', {
+        stage: 'command_state',
+        code: 'sdk_command_state_unsaved',
+        sessionId: this.owners.sessionId,
+        commandId,
+        commandState,
+        cause: error instanceof Error ? error.name : typeof error,
+      });
+      return;
+    }
+    if (!this.owners.publish) return;
+    try {
+      this.owners.publish({
+        v: 2,
+        type: 'ordinary_command_state',
+        sessionId,
+        messageId: commandId,
+        commandState,
+        seq,
+        prevSessionSeq: this.owners.store.getSessionPredecessorSeq(sessionId, seq),
+      });
+    } catch (error) {
+      // Durable already: a later re-delivery or reload still shows it.
+      log.warn('SDK command display state could not be delivered live', {
+        stage: 'command_state',
+        code: 'sdk_command_state_undelivered',
+        sessionId,
+        commandId,
+        commandState,
+        seq,
+        cause: error instanceof Error ? error.name : typeof error,
+      });
+    }
   }
   #turnLifecycle(commandId: string): OrdinaryTurnLifecycle | undefined {
     const lifecycle = this.owners.turnLifecycle?.(commandId);
@@ -134,6 +218,18 @@ export class OrdinaryLocalVertexCommandOwner {
   }
   /** A shared Stop can address an admitted input before a native echo exists.
    * Yielded/foreign inputs keep the native target's existing uncertainty rules. */
+  /** A command's execution has begun: if the runtime ends now, runtimeEnded()
+   * settles that turn with its own notice. A command still in preparation has
+   * no execution and keeps the visible startup failure path. */
+  turnRunning(): boolean {
+    return !!this.#active;
+  }
+  /** A user Stop is in progress for the exact active turn. The CLI then
+   * cancels its in-flight hook and permission callbacks; that cancellation is
+   * the requested interrupt, not lost authority. */
+  stopRequested(): boolean {
+    return !this.#failed && this.#stoppingActive();
+  }
   /** True only while the exact active execution is STOPPING. */
   #stoppingActive(): boolean {
     const session = this.owners.store.getSession(this.owners.sessionId);
@@ -169,10 +265,11 @@ export class OrdinaryLocalVertexCommandOwner {
     );
     if (!transition.applied) throw Error('Original SDK stop escalation execution unavailable');
     const inputAcknowledged = !!this.#inputUuid;
+    const neverYielded = !this.#inputYielded && !inputAcknowledged;
     // Escalation can arrive while dispatch still awaits settings preparation.
     // An input proven never yielded is cancelled positively, as a pre-input
     // Stop would be; leaving its claim uncertain would block the chat.
-    if (!this.#inputYielded && !inputAcknowledged) {
+    if (neverYielded) {
       this.owners.store.completeOrdinaryLocalVertexCommand(active.commandId);
       this.owners.store.failSendCommand(active.commandId, 'Cancelled before SDK dispatch');
     }
@@ -183,12 +280,51 @@ export class OrdinaryLocalVertexCommandOwner {
     this.#inputDispatched = undefined;
     this.#inputYielded = false;
     this.#pending = this.#pending.filter((id) => id !== active.commandId);
+    this.#showFinal(active.commandId, neverYielded ? 'cancelled' : 'interrupted');
     const deferred = this.#deferredStop;
     this.#deferredStop = undefined;
     deferred?.resolve();
     this.owners.onTerminal?.(active.commandId);
     this.owners.query.abort();
     return { commandId: active.commandId, inputAcknowledged };
+  }
+  /** The SDK query ended without settling its active turn: the CLI exited or
+   * crashed, this owner aborted after an identity, authority or store failure,
+   * or the query loop stopped early. Retire this owner (it never dispatches
+   * again) and return the exact command, its execution if one began and
+   * whether its input was released to the CLI, so the caller settles it.
+   * Undefined when no command was in flight: a matched result, Stop or
+   * escalation already settled it. */
+  runtimeEnded():
+    | { sessionId: string; commandId: string; execution?: ExecutionToken; inputYielded: boolean }
+    | undefined {
+    const active = this.#active;
+    const commandId = active?.commandId ?? this.#dispatchingCommandId;
+    // The final input fence runs before the prompt is yielded to the CLI, so
+    // an input that never passed it is proven undelivered.
+    const inputYielded = !!active && (this.#inputYielded || !!this.#inputUuid);
+    this.#failed = true;
+    this.#paused = true;
+    this.#active = undefined;
+    this.#dispatchingCommandId = undefined;
+    this.#inputUuid = undefined;
+    this.#inputDispatched = undefined;
+    this.#inputYielded = false;
+    // A Stop awaiting this turn's echo is honoured: the turn has ended.
+    const deferred = this.#deferredStop;
+    this.#deferredStop = undefined;
+    deferred?.resolve();
+    if (!commandId) return;
+    this.#pending = this.#pending.filter((id) => id !== commandId);
+    // The caller settles the provider outcome; for display the turn has ended.
+    this.#showFinal(commandId, inputYielded ? 'interrupted' : 'cancelled');
+    if (active) this.owners.onTerminal?.(commandId);
+    return {
+      sessionId: this.owners.sessionId,
+      commandId,
+      inputYielded,
+      ...(active ? { execution: active.execution } : {}),
+    };
   }
   async stopBeforeInput(commandId: string, requestId: string): Promise<boolean> {
     if (
@@ -216,6 +352,7 @@ export class OrdinaryLocalVertexCommandOwner {
     this.#active = undefined;
     this.#inputDispatched = undefined;
     this.#pending = this.#pending.filter((id) => id !== commandId);
+    this.#showFinal(commandId, 'cancelled');
     this.owners.onTerminal?.(commandId);
     return true;
   }
@@ -381,6 +518,18 @@ export class OrdinaryLocalVertexCommandOwner {
           this.#pending = [commandId, ...this.#pending.filter((id) => id !== commandId)];
         if (!this.#active) this.#paused = false;
         await this.#dispatch(preparationSignal, commandId);
+        // Durably admitted but waiting behind the current turn: say so, so
+        // the operator sees "queued" rather than an unconfirmed send.
+        if (
+          this.#active?.commandId !== commandId &&
+          this.#dispatchingCommandId !== commandId &&
+          this.#pending.includes(commandId) &&
+          !this.#shownQueued.has(commandId)
+        ) {
+          this.#shownQueued.add(commandId);
+          if (this.#displayedState(commandId) !== 'queued')
+            this.#showCommandState(commandId, 'queued');
+        }
       },
       preparationSignal,
       commandId,
@@ -419,6 +568,7 @@ export class OrdinaryLocalVertexCommandOwner {
           .turnLifecycle?.(commandId)
           ?.terminal(commandId, inputUuid, failed ? 'failed' : 'completed');
       }
+      this.#showFinal(commandId, stopping ? 'interrupted' : failed ? 'failed' : 'completed');
       this.#paused = stopping || failed;
       this.#active = undefined;
       this.#inputDispatched = undefined;
@@ -598,9 +748,14 @@ export class OrdinaryLocalVertexCommandOwner {
     ) {
       this.#pending = this.#pending.filter((id) => id !== commandId);
       this.#dispatchingCommandId = undefined;
+      // The queue-control route already recorded "cancelled" for this row.
+      this.#shownQueued.delete(commandId);
       this.owners.onTerminal?.(commandId);
       return this.#dispatch(preparationSignal, admittingCommandId);
     }
+    // The runtime can end while authority I/O above is awaited; its cleanup
+    // settlement has then run. A retired owner never claims or begins work.
+    if (this.#failed) throw Error('Original SDK owner unavailable');
     if (
       admission.state === 'reserved'
         ? !this.owners.store.claimOrdinaryLocalVertexCommandDispatch(commandId)
@@ -615,6 +770,13 @@ export class OrdinaryLocalVertexCommandOwner {
     ).token;
     this.#active = { commandId, execution, skillContext, inputReleased: false };
     this.#dispatchingCommandId = undefined;
+    // Only a command shown as queued (here, or durably by a previous owner
+    // before a restart) moves to running and later a final state. A turn that
+    // never waited records nothing extra.
+    if (this.#shownQueued.delete(commandId) || this.#displayedState(commandId) === 'queued') {
+      this.#shownRunning.add(commandId);
+      this.#showCommandState(commandId, 'running');
+    }
     // No running turn exists here. SDK control calls are acknowledged before
     // yielding the next frozen user input; tool-result continuations bypass this.
     if (this.owners.query.applySettings) {

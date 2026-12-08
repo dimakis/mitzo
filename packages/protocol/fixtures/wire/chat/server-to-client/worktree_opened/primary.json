@@ -1,0 +1,15 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "worktree_opened",
+  "source": "synthetic",
+  "description": "A worktree was opened for a configured repository.",
+  "message": {
+    "type": "worktree_opened",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 3,
+    "repoName": "workspace",
+    "path": "/tmp/mitzo-fixture/workspace"
+  }
+}

@@ -89,7 +89,7 @@ it.each([false, true])(
           }),
           { status: 202 },
         );
-      if (path === '/api/sessions/same-chat/messages?transcript=1')
+      if (String(path).startsWith('/api/sessions/same-chat/messages?transcript=1&'))
         return new Response(JSON.stringify({ messages: [reply], current: null, cursor: 8 }));
       return new Response('[]');
     });

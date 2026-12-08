@@ -1,5 +1,12 @@
 import { retainCallbackOutcome } from './turn-callbacks.js';
-import { parseGitHubReadResponse } from './github-read-response.js';
+import {
+  parseGitHubReadResponse,
+  parseGitHubReadEnvelope,
+  type GitHubReadResponse,
+} from './github-read-response.js';
+import { GitHubReadAdmission } from './github-read-admission.js';
+import { GitHubReadBroker, isGitHubEtag } from './github-read-broker.js';
+import type { EventStore } from './event-store.js';
 import { githubReadProjection, githubReadSummary } from './github-read-summary.js';
 import {
   GITHUB_LOG_SOURCE_LIMIT,
@@ -93,7 +100,8 @@ async function run(
             typeof error.code === 'number' &&
             error.code > 0 &&
             error.code < 128 &&
-            /^HTTP\/\d(?:\.\d)? [45]\d\d(?: |\r?\n)/.test(stdout)
+            // gh exits non-zero for 304 Not Modified, the answer to a conditional read.
+            /^HTTP\/\d(?:\.\d)? (?:304|[45]\d\d)(?: |\r?\n)/.test(stdout)
           ) {
             resolveRun(stdout);
             return;
@@ -163,28 +171,44 @@ export async function executeTrustedGitHubRead(
   view: 'summary' | 'full' = 'summary',
   assertCurrent?: () => void,
   logOptions?: GithubLogRead,
+  observeResponse?: (response: GitHubReadResponse) => void,
 ): Promise<string> {
   const log = logOptions === undefined ? undefined : validateGithubLogRead(endpoint, logOptions);
   const home = process.env.HOME;
   if (!home) throw new Error('Trusted GitHub credentials are unavailable');
   const request = trustedGitHubReadRequest(endpoint, view);
+  const sourceLimit = log ? GITHUB_LOG_SOURCE_LIMIT : maxOutputBytes;
   // The CLI rejects ANSI-bearing plain logs by default. Capture them into the
   // bounded pipe only: githubLogPage strips terminal controls before delivery.
   // Ordinary JSON reads retain the CLI's default refusal.
-  const body = await run(
+  let body = await run(
     request.file,
-    [...request.args, ...(log ? ['--allow-escape-sequences'] : [])],
+    [
+      ...request.args,
+      ...(log ? ['--allow-escape-sequences'] : []),
+      ...(observeResponse ? ['--include'] : []),
+    ],
     {
       signal,
       timeoutMs,
-      maxOutputBytes: log ? GITHUB_LOG_SOURCE_LIMIT : maxOutputBytes,
+      maxOutputBytes: sourceLimit + (observeResponse ? 16384 : 0),
       env: { HOME: home, GH_HOST: 'github.com' },
       readOnly: true,
       boundedReadDiagnostics: log !== undefined,
-      preserveWhitespace: log !== undefined,
+      preserveWhitespace: log !== undefined || observeResponse !== undefined,
+      acceptHttpErrorResponse: observeResponse !== undefined,
       assertRuntimeCurrent: assertCurrent,
     },
   );
+  if (observeResponse) {
+    const { body: payload, ...response } = parseGitHubReadEnvelope(body, sourceLimit + 16384);
+    if (Buffer.byteLength(payload) > sourceLimit) throw Error('github_response_invalid');
+    observeResponse({ ...response, data: null });
+    body = log ? payload : payload.trim();
+    // The admitted owner receives HTTP failures with quota headers, before it
+    // decides whether any body may be delivered to a caller.
+    if (response.status >= 400) return body;
+  }
   signal.throwIfAborted();
   assertCurrent?.();
   if (log) {
@@ -198,6 +222,109 @@ export async function executeTrustedGitHubRead(
     return page;
   }
   return view === 'full' ? body : githubReadSummary(body, `https://api.github.com${endpoint}`);
+}
+
+let trustedGitHubAdmission: GitHubReadAdmission | undefined;
+let trustedGitHubBroker: GitHubReadBroker | undefined;
+/** Application composition supplies the existing EventStore lifetime once.
+ * Missing composition fails closed; there is no fallback quota database. */
+export function installTrustedGitHubReadQuota(quota: EventStore['githubReadQuota']) {
+  trustedGitHubAdmission = new GitHubReadAdmission(quota);
+  // Agents' reads get their own connection, so a burst of chat polling cannot
+  // take both of GitHubRead/TaskExecution's per-connection in-flight slots.
+  trustedGitHubBroker = new GitHubReadBroker(
+    trustedGitHubAdmission,
+    quota,
+    executeTrustedGitHubConditionalRead,
+    'trusted-native-github-agents',
+  );
+}
+
+/** The shared agent read broker, when application composition installed it. */
+export function trustedGitHubReadBroker() {
+  return trustedGitHubBroker;
+}
+
+/** Raw authenticated REST read through the fixed trusted reader. With an ETag it
+ * is conditional; gh's non-zero exit for 304 is accepted as a response. */
+export async function executeTrustedGitHubConditionalRead(
+  endpoint: string,
+  etag: string | undefined,
+  signal: AbortSignal,
+  assertCurrent?: () => void,
+  maxBodyBytes = 2 * 1024 * 1024,
+) {
+  const home = process.env.HOME;
+  if (!home) throw Error('connection_unavailable');
+  if (etag !== undefined && !isGitHubEtag(etag)) throw Error('github_response_invalid');
+  const request = trustedGitHubReadRequest(endpoint, 'full');
+  const raw = await run(
+    request.file,
+    [...request.args, '--include', ...(etag ? ['--header', `If-None-Match: ${etag}`] : [])],
+    {
+      signal,
+      timeoutMs: 20000,
+      maxOutputBytes: maxBodyBytes + 16384,
+      env: { HOME: home, GH_HOST: 'github.com' },
+      readOnly: true,
+      preserveWhitespace: true,
+      acceptHttpErrorResponse: true,
+      assertRuntimeCurrent: assertCurrent,
+    },
+  );
+  signal.throwIfAborted();
+  return parseGitHubReadEnvelope(raw, maxBodyBytes + 16384);
+}
+
+/** All ordinary authenticated GitHubRead/TaskExecution reads enter here after
+ * their existing consent fence. Public reads retain their separate transport. */
+export async function executeAdmittedGitHubRead(
+  endpoint: string,
+  signal: AbortSignal,
+  timeoutMs = 30000,
+  maxOutputBytes = 64 * 1024,
+  view: 'summary' | 'full' = 'summary',
+  assertCurrent: () => void = () => undefined,
+  logOptions?: GithubLogRead,
+) {
+  if (logOptions) validateGithubLogRead(endpoint, logOptions);
+  if (!isTrustedGitHubEndpoint(endpoint)) throw Error('Invalid trusted GitHub endpoint');
+  const admission = trustedGitHubAdmission;
+  const broker = trustedGitHubBroker;
+  if (!admission || !broker) throw Error('quota_unavailable');
+  const scope = { connectionId: 'trusted-native-github', background: false, signal, assertCurrent };
+  // Still one trusted /user round trip per read, now conditional: an unchanged
+  // identity answers 304, which GitHub and the quota owner do not charge.
+  const identity = await broker.attest(signal, assertCurrent, scope.connectionId);
+  const principalId = identity.principalId;
+  if (endpoint === '/user') {
+    const body = JSON.stringify(JSON.parse(identity.body));
+    if (Buffer.byteLength(body) > maxOutputBytes)
+      throw Error('GitHub response exceeds the source byte limit; request a narrower read');
+    return body;
+  }
+  const response = await admission.read(endpoint, { ...scope, principalId }, async () => {
+    const received: { response?: GitHubReadResponse } = {};
+    const body = await executeTrustedGitHubRead(
+      endpoint,
+      signal,
+      timeoutMs,
+      maxOutputBytes,
+      view,
+      assertCurrent,
+      logOptions,
+      (r) => {
+        received.response = r;
+      },
+    );
+    const metadata = received.response;
+    if (!metadata) throw Error('github_response_invalid');
+    return { ...metadata, data: body };
+  });
+  signal.throwIfAborted();
+  assertCurrent();
+  if (response.status !== 200) throw Error(`github_read_failed:${response.status}`);
+  return response.data;
 }
 
 /** Same fixed authenticated read owner, retaining only bounded response metadata.

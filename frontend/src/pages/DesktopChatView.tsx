@@ -30,6 +30,9 @@ import { readTelosRoleIntent } from '../hooks/useTelosRoleSetup';
 import { AgentLibraryChatLink } from '../components/AgentLibraryChatSource';
 import { markAgentBuilderAssigned } from '../lib/agent-builder-chat';
 import { TelosSourceWorkLink } from '../components/TelosSourceWorkLink';
+import { SeatChatRow } from '../components/SeatChatRow';
+import { useChatSeats, useSeatLedgerParam } from '../hooks/useSeatChat';
+import { SeatLedgersPanelHost } from '../components/SeatChatLedgers';
 import { SharedConversationAgents as ConversationAgents } from '../components/SharedConversation';
 import { conversationRepositoryLabel } from '../lib/conversation-repository-label';
 import { useCompactionHistory } from '../hooks/useCompactionHistory';
@@ -94,6 +97,8 @@ import { WorkspaceControls } from '../components/WorkspaceControls';
 import type { WorkspaceSummary } from '../types/workspace';
 import { AccountModelPicker, type AccountSelection } from '../components/AccountModelPicker';
 import { CodexQueueStatus } from '../components/CodexQueueStatus';
+import { ToolLibraryStatus } from '../components/ToolLibraryStatus';
+import { StartupContextStatus } from '../components/StartupContextStatus';
 import { WebSearchConsent } from '../components/WebSearchConsent';
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
@@ -107,6 +112,7 @@ import { ScrollFab } from '../components/ScrollFab';
 import { StatusBar } from '../components/StatusBar';
 import { VoiceSettings } from '../components/VoiceSettings';
 import { useMessages, useConnection, useTokens, useMitzoStore } from '@mitzo/client/hooks';
+import { useHistoryPages } from '../hooks/useHistoryPages';
 import { LAST_SESSION_KEY } from '../lib/constants';
 import { getPreferredModel, setPreferredModel } from '../lib/model-preference';
 import { useVoice } from '../hooks/useVoice';
@@ -145,6 +151,10 @@ function DesktopChatViewContent() {
   const connection = useConnection();
   const tokens = useTokens();
   const activeSessionId = useMitzoStore((s) => s.sessions.active);
+  // The seat chat shows its ledgers in the right panel (mockup v002).
+  const { summaries: chatSeats, seat: chatSeat } = useChatSeats(activeSessionId);
+  const seatLedgerParam = useSeatLedgerParam();
+  const historyPages = useHistoryPages(activeSessionId);
   const sessionMetadataRevision = useMitzoStore((s) => s.sessionMetadataRevision);
   const isSessionMetadataCurrent = useMitzoStore((s) => s.isSessionMetadataCurrent);
   const telosRoute = useTelosChatRoute(activeSessionId);
@@ -297,7 +307,12 @@ function DesktopChatViewContent() {
     .filter((message) => message.role === 'user' && message.commandState === 'running')
     .at(-1)?.messageId;
   const supportsSteering = localBound && supportsUserTurnSteering(localRuntime.binding);
-  const turnSteering = useTurnSteering(activeSessionId, steerTarget, !!supportsSteering);
+  const turnSteering = useTurnSteering(
+    activeSessionId,
+    steerTarget,
+    !!supportsSteering,
+    messages.commandStates,
+  );
 
   const defaultWorkspaceAvailable =
     localRuntime.intent.execution.location === 'local'
@@ -1156,7 +1171,10 @@ function DesktopChatViewContent() {
       );
       return;
     }
-    if (repositoryHandoff.present) return;
+    if (repositoryHandoff.present) {
+      onDelivery?.('failed');
+      return;
+    }
     voice.stopSpeaking();
     storeInterruptMessage(text, {
       images,
@@ -1859,6 +1877,13 @@ function DesktopChatViewContent() {
               conversationId={activeSessionId ?? undefined}
               hideItemLink={!!telosRoute.data}
             />
+            {!isSymposium && (
+              <SeatChatRow
+                chatId={activeSessionId}
+                summaries={chatSeats}
+                onOpenLedgers={() => seatLedgerParam.open(seatLedgerParam.ledger ?? 'needs_you')}
+              />
+            )}
             <AgentLibraryChatLink sources={builderSources} />
             {builderLinkError && <p role="alert">{builderLinkError}</p>}
             {isSymposium && (
@@ -1938,6 +1963,7 @@ function DesktopChatViewContent() {
                     ? (message) => setReplySelection({ session: activeSessionId, message })
                     : undefined,
                 hideEmptyState: historyLoading || !!historyError,
+                ...historyPages,
                 beforeMessages: !isSymposium ? (
                   <SessionLaunchOrigin origin={sessionLaunch.origin} />
                 ) : undefined,
@@ -2043,6 +2069,14 @@ function DesktopChatViewContent() {
                           }
                         : undefined
                     }
+                  />
+                  <ToolLibraryStatus
+                    sessionId={conversationScopeBlocked ? null : activeSessionId}
+                    initial={localRuntime.toolLibrary}
+                  />
+                  <StartupContextStatus
+                    sessionId={conversationScopeBlocked ? null : activeSessionId}
+                    initial={localRuntime.startupContext}
                   />
                   <CodexQueueStatus
                     sessionId={conversationScopeBlocked ? null : activeSessionId}
@@ -2222,6 +2256,7 @@ function DesktopChatViewContent() {
                           extraToolsReason ??
                           defaultContextReason ??
                           builderSourceReason ??
+                          briefingLaunchReason ??
                           localRuntime.reason ??
                           defaultWorkspaceReason ??
                           (controlsBlocked ? 'Loading conversation settings…' : undefined) ??
@@ -2340,7 +2375,10 @@ function DesktopChatViewContent() {
           </TelosChatRouteLayout>
         </div>
       }
-      right={<CommandCenter />}
+      right={
+        chatSeat && !isSymposium ? <SeatLedgersPanelHost summary={chatSeat} /> : <CommandCenter />
+      }
+      rightOpenRequest={chatSeat ? seatLedgerParam.ledger : null}
       statusBar={
         <StatusBar
           connected={connected}

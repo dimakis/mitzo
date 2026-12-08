@@ -50,7 +50,7 @@ export const config: GithubMainPublicationConfiguration = {
   centaurAppId: 731,
   requiredChecks: ['CI', 'Centaur final LGTM'],
 };
-export const approved = `<!-- centaur:sha:${head} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n`;
+export const approved = `<!-- centaur:sha:${head} -->\n## Centaur Review\nLGTM — no issues found.\n\n### Convergence\n**Recommendation:** \`merge\`\n- New blocking findings: 0\n- Unresolved blocking findings: 0\n- Non-blocking follow-ups: 0\n- Repeated/deferred findings: 0\n`;
 /** Only the external GitHub command boundary is fake. No owned approval,
  * publication receipt, router, native registration or runtime is fabricated. */
 export function fixture(selected: MainPublicationPins = pins) {

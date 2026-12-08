@@ -179,6 +179,8 @@ for (const [theme, accent, font] of [
               '/api/chat/reconnect-snapshot-applied',
               '/api/telos/work/links',
               '/api/telemetry/v1/traces',
+              // Diagnostics, not dispatch: unmodelled reads below answer [] and are reported.
+              '/api/telemetry/client/events',
             ].includes(url.pathname)
           )
             forbidden.push(url.pathname);

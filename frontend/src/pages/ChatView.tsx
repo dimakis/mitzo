@@ -30,6 +30,7 @@ import { readTelosRoleIntent } from '../hooks/useTelosRoleSetup';
 import { AgentLibraryChatLink } from '../components/AgentLibraryChatSource';
 import { markAgentBuilderAssigned } from '../lib/agent-builder-chat';
 import { TelosSourceWorkLink } from '../components/TelosSourceWorkLink';
+import { SeatChatChrome } from '../components/SeatChatLedgers';
 import { SharedConversationAgents as ConversationAgents } from '../components/SharedConversation';
 import { conversationRepositoryLabel } from '../lib/conversation-repository-label';
 import { useCompactionHistory } from '../hooks/useCompactionHistory';
@@ -94,6 +95,8 @@ import { SessionAccess } from '../components/SessionAccess';
 import { WorkspaceControls } from '../components/WorkspaceControls';
 import type { WorkspaceSummary } from '../types/workspace';
 import { CodexQueueStatus } from '../components/CodexQueueStatus';
+import { ToolLibraryStatus } from '../components/ToolLibraryStatus';
+import { StartupContextStatus } from '../components/StartupContextStatus';
 import { WebSearchConsent } from '../components/WebSearchConsent';
 import { AccountModelPicker, type AccountSelection } from '../components/AccountModelPicker';
 import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
@@ -103,6 +106,7 @@ import { SymposiumDirectorPanel } from '../components/SymposiumDirectorPanel';
 import { ChatInput, type ChatInputDraftControl } from '../components/ChatInput';
 import { VoiceSettings } from '../components/VoiceSettings';
 import { useMessages, useConnection, useTokens, useMitzoStore } from '@mitzo/client/hooks';
+import { useHistoryPages } from '../hooks/useHistoryPages';
 import { LAST_SESSION_KEY } from '../lib/constants';
 import { getPreferredModel, setPreferredModel } from '../lib/model-preference';
 import { useVoice } from '../hooks/useVoice';
@@ -146,6 +150,7 @@ function ChatViewContent() {
   const sendError = useMitzoStore((s) => s.sendError);
   const sendStatus = useMitzoStore((s) => s.sendStatus);
   const activeSessionId = useMitzoStore((s) => s.sessions.active);
+  const historyPages = useHistoryPages(activeSessionId);
   const sessionMetadataRevision = useMitzoStore((s) => s.sessionMetadataRevision);
   const isSessionMetadataCurrent = useMitzoStore((s) => s.isSessionMetadataCurrent);
   const telosRoute = useTelosChatRoute(activeSessionId);
@@ -298,7 +303,12 @@ function ChatViewContent() {
     .filter((message) => message.role === 'user' && message.commandState === 'running')
     .at(-1)?.messageId;
   const supportsSteering = localBound && supportsUserTurnSteering(localRuntime.binding);
-  const turnSteering = useTurnSteering(activeSessionId, steerTarget, !!supportsSteering);
+  const turnSteering = useTurnSteering(
+    activeSessionId,
+    steerTarget,
+    !!supportsSteering,
+    messages.commandStates,
+  );
 
   const defaultWorkspaceAvailable =
     localRuntime.intent.execution.location === 'local'
@@ -1873,6 +1883,7 @@ function ChatViewContent() {
           conversationId={activeSessionId ?? undefined}
           hideItemLink={!!telosRoute.data}
         />
+        {!isSymposium && <SeatChatChrome chatId={activeSessionId} keyboardOpen={keyboardOpen} />}
         <AgentLibraryChatLink sources={builderSources} />
         {builderLinkError && <p role="alert">{builderLinkError}</p>}
         {isSymposium && (
@@ -1974,6 +1985,7 @@ function ChatViewContent() {
                 ? (message) => setReplySelection({ session: activeSessionId, message })
                 : undefined,
             hideEmptyState: historyLoading || !!historyError,
+            ...historyPages,
             beforeMessages: !isSymposium ? (
               <SessionLaunchOrigin origin={sessionLaunch.origin} />
             ) : undefined,
@@ -2075,6 +2087,14 @@ function ChatViewContent() {
                       }
                     : undefined
                 }
+              />
+              <ToolLibraryStatus
+                sessionId={conversationScopeBlocked ? null : activeSessionId}
+                initial={localRuntime.toolLibrary}
+              />
+              <StartupContextStatus
+                sessionId={conversationScopeBlocked ? null : activeSessionId}
+                initial={localRuntime.startupContext}
               />
               <CodexQueueStatus
                 sessionId={conversationScopeBlocked ? null : activeSessionId}

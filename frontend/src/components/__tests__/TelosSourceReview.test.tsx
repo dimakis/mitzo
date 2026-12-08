@@ -11,6 +11,7 @@ import {
 import { MemoryRouter } from 'react-router-dom';
 import type { ReactElement } from 'react';
 import { PermissionBanner } from '../PermissionBanner';
+import { TELOS_DISMISSED_SAVE_CONFLICT } from '@mitzo/protocol';
 import { subscribeTelosSourceSaves } from '../../lib/telos-source-updates';
 
 const render = (ui: ReactElement) => baseRender(ui, { wrapper: MemoryRouter });
@@ -1235,6 +1236,82 @@ describe('ordinary Telos source approval', () => {
     expect(api.previewSourcePermission).toHaveBeenCalledTimes(1);
     expect(api.getSourcePermission).toHaveBeenCalledTimes(1);
     expect(props.onRespond).not.toHaveBeenCalled();
+  });
+
+  it('keeps the operation and the sanitized failure stage visible after an uncertain save', async () => {
+    const stageMessage =
+      'Source save uncertain: the outcome was created, but attaching its reviewed source is unconfirmed. Retry the exact original reviewed request to finish it.';
+    api.approveSourcePermission.mockRejectedValueOnce(
+      Object.assign(new Error(stageMessage), { status: 503, code: 'save_uncertain' }),
+    );
+    render(<PermissionBanner {...props} />);
+    await selectAndPreview();
+    fireEvent.click(screen.getByRole('button', { name: 'Allow Once' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(stageMessage));
+    expect(screen.getByText(/New outcome ·/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Allow Once' }).hasAttribute('disabled')).toBe(false);
+    expect(props.onRespond).not.toHaveBeenCalled();
+  });
+
+  it('blocks retry on a stale card whose save was dismissed instead of inviting another retry', async () => {
+    api.approveSourcePermission
+      .mockRejectedValueOnce({ status: 503, code: 'save_uncertain' })
+      .mockRejectedValueOnce(
+        Object.assign(new Error(TELOS_DISMISSED_SAVE_CONFLICT), { status: 409, code: 'conflict' }),
+      );
+    render(<PermissionBanner {...props} />);
+    await selectAndPreview();
+    const allow = screen.getByRole('button', { name: 'Allow Once' });
+    fireEvent.click(allow);
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toMatch(/Save is unconfirmed/),
+    );
+    fireEvent.click(allow);
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toContain('This save was dismissed'),
+    );
+    expect(screen.getByRole('alert').textContent).not.toMatch(/Retry the same save/);
+    expect(allow.hasAttribute('disabled')).toBe(true);
+    expect(api.approveSourcePermission).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows the reconciled outcome identity on a recovery card whose source attachment did not finish', async () => {
+    const input = {
+      sessionId: review.sessionId,
+      requestId: '12345678-1234-4234-8234-123456789abc',
+      proposalSha256,
+      selection: {
+        mode: 'selected',
+        boundary: review.source.boundary,
+        messageIds: ['assistant-1'],
+        artifacts: [],
+      },
+    };
+    const originalPreview = await api.previewSourcePermission.getMockImplementation()!(
+      review.permId,
+      input,
+    );
+    api.getSourcePermission.mockResolvedValueOnce({
+      ...review,
+      messages: [],
+      artifacts: [],
+      recovery: {
+        ...input,
+        previewSha256,
+        preview: originalPreview.preview,
+        receipt: null,
+        reconciliation: { saveStatus: 'outcome_created', itemId: 'created-item' },
+        dismissed: false,
+      },
+    });
+    render(<PermissionBanner {...props} recoveryOnly expiresAt={Date.now() - 1} />);
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Outcome created-item was created');
+    expect(alert.textContent).toContain('Dismiss to keep the outcome');
+    expect(screen.getByRole('button', { name: 'Retry same save' }).hasAttribute('disabled')).toBe(
+      false,
+    );
+    expect(screen.queryByRole('link', { name: 'Open saved item' })).toBeNull();
   });
 
   it.each([

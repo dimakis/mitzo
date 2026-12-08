@@ -114,7 +114,16 @@ project and region. Cancellation uses the canonical shared signed-custody guard,
 including cold controls. Final async and sync checks reach SDK profile effects
 after approval waits, and retired native query callbacks refuse completion without
 aborting successors. Completed-turn Stop/cold paths and active Stop's retained
-unconfirmed outcome are covered by fake SDK regressions. Active nonterminal work
+unconfirmed outcome are covered by fake SDK regressions. A turn whose runtime
+ends without a result while the server runs (CLI exit or crash, an owner abort on
+an identity or store failure, or an early query-loop end) is settled at once with
+the restart settlement: TERMINAL/interrupted, the command settled from durable
+evidence, unconfirmed tool calls listed and nothing resent. A failed settlement
+(for example a full disk) is reported live; the exact ended turn is retried on
+a bounded backoff and whenever the chat's continuation is checked, so it settles
+once the store accepts writes, and startup settlement remains the fallback. A
+runtime failure after dispatch is logged as `ordinary_sdk_runtime_failed`, not
+reported as a startup or configuration failure. Active nonterminal work
 cannot cold replay; no live credential renewal, native sandbox or provider
 qualification is claimed. Claude context recipes/packs and Vertex OpenShell
 remain unavailable. Gemini uses its separately gated NativeResponses adapter with
