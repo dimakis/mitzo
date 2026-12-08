@@ -1,60 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { PrWatchCoverageRequest } from '@mitzo/protocol';
+import {
+  PrWatchCoverageApiClient,
+  type PrWatchCoverageCard,
+  type PrWatchCoverageDecision,
+} from '@mitzo/client';
 import { apiFetch } from './api-fetch';
 
-/** A PR Watch approval card: PR Watch asks to read one pushed repository
- * through the read-only GitHub connection. */
-export type PrWatchCoverageCard = PrWatchCoverageRequest & { conversationTitle: string | null };
+export type { PrWatchCoverageCard, PrWatchCoverageDecision };
 
 const TIMEOUT_MS = 20_000;
-async function timed(path: string, init: RequestInit = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    return await apiFetch(path, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
+const api = new PrWatchCoverageApiClient(apiFetch);
+const timeout = () => AbortSignal.timeout(TIMEOUT_MS);
 
-export async function listPrWatchCoverage(): Promise<PrWatchCoverageCard[]> {
-  const response = await timed('/api/pr-monitor/coverage');
-  // A server without PR Watch (or before this route) has no cards to show.
-  if (response.status === 503 || response.status === 404) return [];
-  if (!response.ok) throw Error('PR Watch approvals could not be loaded. Refresh to retry.');
-  return ((await response.json()) as { requests: PrWatchCoverageCard[] }).requests;
-}
-
-export type PrWatchCoverageDecision = 'approve' | 'decline';
-/** Send one decision. Resolves with the server's refusal message, if any:
- * a refusal is shown on the card, never dropped. */
-export async function decidePrWatchCoverage(
-  id: string,
-  decision: PrWatchCoverageDecision,
-): Promise<{ ok: true } | { ok: false; message: string }> {
-  let response: Response;
-  try {
-    response = await timed(`/api/pr-monitor/coverage/${encodeURIComponent(id)}/${decision}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Mitzo-Access-Intent': 'manage-grants' },
-      body: '{}',
-    });
-  } catch {
-    return {
-      ok: false,
-      message: 'No reply from the server. The decision may have applied. Refreshing.',
-    };
-  }
-  if (response.ok) return { ok: true };
-  let message = 'The decision was not recorded. Refresh and try again.';
-  try {
-    const body = (await response.json()) as { error?: unknown };
-    if (typeof body.error === 'string' && body.error) message = body.error;
-  } catch {
-    // Keep the generic refusal: the status alone is enough to show it failed.
-  }
-  return { ok: false, message };
-}
+export const listPrWatchCoverage = () => api.list(timeout());
+export const decidePrWatchCoverage = (id: string, decision: PrWatchCoverageDecision) =>
+  api.decide(id, decision, timeout());
 
 /** Approval cards (optionally for one chat): pending first, then outcomes that
  * still need the operator to know (declined, expired, failed). */
@@ -68,7 +28,12 @@ export function usePrWatchCoverage(sessionId?: string) {
       setCards(await listPrWatchCoverage());
       setError('');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'PR Watch approvals could not be loaded.');
+      console.warn('PR Watch approvals could not be loaded', {
+        code: 'pr_watch_coverage_load_failed',
+        stage: 'read',
+        cause: cause instanceof Error ? cause.name : 'UnknownError',
+      });
+      setError('PR Watch approvals could not be loaded. Refresh to retry.');
     }
   }, []);
   useEffect(() => {
