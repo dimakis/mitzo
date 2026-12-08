@@ -14,6 +14,7 @@ import {
   type OrdinaryWorkspaceSettings,
 } from '@mitzo/protocol';
 import { contextDigest } from './agent-context-compiler.js';
+import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import { nativeStartupSessionId } from './ordinary-repository-startup.js';
 import {
   OrdinaryRepositoryPreparationSchema,
@@ -619,6 +620,8 @@ export class OrdinaryWorkspaceCustody {
         .transaction(() => this.save(original, { ...original, state: 'claimed' }))
         .immediate();
     }
+    // Refuse below the free-space floor before the uncertainty journal moves.
+    assertDiskSpaceForAllocation('workspace', original.directory);
     const claiming = this.db
       .transaction(() => this.save(original, { ...original, state: 'claiming' }))
       .immediate();

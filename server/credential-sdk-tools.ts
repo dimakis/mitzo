@@ -193,7 +193,7 @@ export function credentialSdkPermission(
       short === 'PrepareRepositoryChat' ||
       short === REPOSITORY_CHECKOUT_TOOL ||
       (short === 'CaptureMemoryCandidate' && input.action === 'capture') ||
-      (short === 'Ledger' && input.action === 'append') ||
+      (short === 'Ledger' && input.action !== 'read') ||
       short === 'SaveKnowledgeDraft')
   )
     return { behavior: 'deny' as const, message: 'Ask mode only permits connection reads' };

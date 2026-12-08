@@ -1,0 +1,13 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "session_resumed",
+  "source": "synthetic",
+  "description": "Session replay finished (older servers).",
+  "message": {
+    "type": "session_resumed",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "replayed": 3
+  }
+}

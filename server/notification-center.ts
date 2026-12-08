@@ -15,6 +15,18 @@ const log = createLogger('notifications');
 // Allow an overnight quiet-hours delay, but never replay old completion banners.
 const COMPLETION_PUSH_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const TEST_PUSH_MAX_AGE_MS = 5 * 60 * 1000;
+const INBOX_SWEEP_MS = 30 * 1000;
+/** Every 20th sweep (10 minutes) rescans all sources regardless of stamps. */
+const INBOX_FULL_SWEEP_EVERY = 20;
+/** Filesystem messages embed absolute (possibly private) paths: log only the
+ * error class and errno code. */
+export function errorDiagnostic(error: unknown): { errorName: string; errorCode: string } {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return {
+    errorName: error instanceof Error ? error.name : typeof error,
+    errorCode: typeof code === 'string' ? code : 'unknown',
+  };
+}
 export interface NotificationPush {
   title: string;
   body: string;
@@ -82,15 +94,34 @@ export class NotificationCenter {
   private badgeRetryAt?: number;
   private inboxReconciler?: () => boolean;
   private asyncInboxReconciler?: () => Promise<boolean>;
-  setAsyncInboxReconciler(reconcile: () => Promise<boolean>): void {
+  private inboxRefresher?: () => Promise<boolean>;
+  private inboxSweep?: ReturnType<typeof setInterval>;
+  private inboxSweeps = 0;
+  /** `reconcile` always rescans sources (mutations); `refresh` rescans only
+   * when they changed since the last reconciliation (reads). */
+  setAsyncInboxReconciler(
+    reconcile: () => Promise<boolean>,
+    refresh: () => Promise<boolean> = reconcile,
+  ): void {
     this.assertAvailable();
     this.asyncInboxReconciler = reconcile;
+    this.inboxRefresher = refresh;
+    // Registered after start(): build the projection now rather than at the
+    // next full sweep.
+    if (this.inboxSweep) this.sweepInbox(true);
+  }
+  /** Read path: bring the Inbox projection current without a full rescan. */
+  refreshInbox(): Promise<void> {
+    return this.runInboxReconciler(this.inboxRefresher);
   }
   async reconcileAsync(): Promise<void> {
+    return this.runInboxReconciler(this.asyncInboxReconciler);
+  }
+  private async runInboxReconciler(run?: () => Promise<boolean>): Promise<void> {
     this.assertAvailable();
     this.sourceScans++;
     try {
-      const changed = await this.asyncInboxReconciler?.();
+      const changed = await run?.();
       this.assertAvailable();
       if (changed) this.changed();
     } finally {
@@ -184,10 +215,34 @@ export class NotificationCenter {
       );
     }, 1000);
     this.timer.unref();
+    // Keep the Inbox projection warm off the request path: build it at startup,
+    // pick up changed sources between reads, and periodically rescan everything
+    // (archived in-place edits, privacy relaxations). Reads never wait on it
+    // while their sources are unchanged.
+    if (!this.inboxSweep) {
+      this.sweepInbox(true);
+      this.inboxSweep = setInterval(
+        () => this.sweepInbox(++this.inboxSweeps % INBOX_FULL_SWEEP_EVERY === 0),
+        INBOX_SWEEP_MS,
+      );
+      this.inboxSweep.unref();
+    }
     this.changed();
+  }
+  private sweepInbox(full: boolean): void {
+    if (!this.asyncInboxReconciler || this.released) return;
+    void (full ? this.reconcileAsync() : this.refreshInbox()).catch((error: unknown) =>
+      log.warn('Inbox background reconciliation failed', {
+        stage: 'inbox_background_reconcile',
+        code: 'inbox_background_reconcile_failed',
+        full,
+        ...errorDiagnostic(error),
+      }),
+    );
   }
   close(): void {
     clearInterval(this.timer);
+    clearInterval(this.inboxSweep);
     clearImmediate(this.resolutionRefresh);
     this.resolutionRefresh = undefined;
     this.unsubscribe();
@@ -240,6 +295,33 @@ export class NotificationCenter {
       sessionId,
       expiresAt,
     });
+  }
+  /** A chat asks to become a CoS seat's term or worker (Ledger request_binding). */
+  seatBindingRequest(input: {
+    requestId: string;
+    sessionId: string;
+    seatTitle: string;
+    role: 'term' | 'worker';
+  }): void {
+    this.publish({
+      id: `seat-binding:${input.requestId}`,
+      kind: 'approval',
+      title:
+        input.role === 'term'
+          ? `Make this chat the ${input.seatTitle} term?`
+          : `Register this chat as a ${input.seatTitle} worker?`,
+      body: 'Open the chat to approve or decline. Nothing changes until you decide.',
+      sessionId: input.sessionId,
+    });
+  }
+  resolveSeatBindingRequest(
+    sessionId: string,
+    requestId: string,
+    resolution: 'allowed' | 'denied',
+  ): void {
+    this.assertAvailable();
+    if (this.store.resolveSessionNotice(`seat-binding:${requestId}`, sessionId, resolution))
+      this.changed();
   }
   resolveSeatAccessRequest(
     sessionId: string,

@@ -1,0 +1,17 @@
+{
+  "fixtureVersion": 1,
+  "channel": "chat",
+  "direction": "server-to-client",
+  "type": "tool_result",
+  "source": "synthetic",
+  "description": "Tool result.",
+  "message": {
+    "type": "tool_result",
+    "sessionId": "00000000-0000-4000-8000-00000000a001",
+    "seq": 14,
+    "messageId": "msg-fixture-1",
+    "toolId": "toolu_fixture_1",
+    "result": "README.md\nsrc",
+    "isError": false
+  }
+}

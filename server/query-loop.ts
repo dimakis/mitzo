@@ -50,6 +50,12 @@ import { uncertainOperationsNotice } from './uncertain-operations-notice.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
 import { ClaudeMessageRetractions } from './claude-message-retractions.js';
 import { retainRuntimeFailure } from './runtime-failure-diagnostics.js';
+import {
+  cleanupMissingAgentConversationRuntime,
+  isMissingAgentConversation,
+  missingAgentConversationNotice,
+  recordMissingAgentConversation,
+} from './agent-conversation-missing.js';
 const log = createLogger('query-loop');
 
 /** Truncate text for trace/log payloads, returning a truncated flag when clipped. */
@@ -117,11 +123,21 @@ function send(transport: SessionTransport, data: Record<string, unknown>) {
   }
 }
 
+/**
+ * Shown when a turn ends in an error result the provider did not classify. The
+ * turn may already have replied or run tools, so it claims neither and asks
+ * for a check before a resend that could repeat their effects.
+ */
+export const UNCLASSIFIED_TURN_FAILURE =
+  'The turn ended with a model error before it finished. Your message was kept. Check any reply or tool results above before sending it again.';
+
 /** Shape of the SDK result event — fields we extract for usage tracking. */
 interface SdkResultEvent {
   modelUsage?: Record<string, { contextWindow?: unknown; maxOutputTokens?: unknown }>;
   is_error?: boolean;
   provider_failure?: ProviderFailure;
+  /** Error results carry the CLI's own failure messages. */
+  errors?: unknown;
   usage?: {
     input_tokens?: number;
     output_tokens?: number;
@@ -276,6 +292,8 @@ export interface QueryLoopOptions {
   onResultDelivered?: () => Promise<void>;
   /** Historical completed use; a model is included only when observed from the provider. */
   onSuccessfulAccountUse?: (binding: AccountUseBinding) => void;
+  /** The provider's first event arrived; `failed` when it was an error result. */
+  onFirstSdkEvent?: (failed: boolean) => void;
 }
 
 type FinalizationFailure = { cause: unknown };
@@ -917,6 +935,15 @@ async function _runQueryLoopInner(
         if (!firstEventReceived) {
           firstEventReceived = true;
           clearTimeout(firstEventTimer);
+          try {
+            options?.onFirstSdkEvent?.(msg.type === 'result' && msg.is_error === true);
+          } catch (cause) {
+            log.warn('First SDK event observer failed', {
+              code: 'first_sdk_event_observer_failed',
+              clientId,
+              errorName: cause instanceof Error ? cause.name : typeof cause,
+            });
+          }
           reportFirstEventOutcome(
             msg.type === 'result' && msg.is_error === true
               ? new Error('Provider returned an error result as its first event')
@@ -1143,6 +1170,11 @@ async function _runQueryLoopInner(
             }
           }
           const isError = result.is_error === true;
+          // A user Stop or steer ends the running turn with an error result.
+          // Consume the marker here so it never applies to a later turn.
+          const userInterrupted =
+            !msg.parent_tool_use_id && currentSession.userInterruptRequested === true;
+          if (!msg.parent_tool_use_id) currentSession.userInterruptRequested = false;
           if (
             !isError &&
             !result.provider_failure &&
@@ -1162,7 +1194,8 @@ async function _runQueryLoopInner(
           primaryModels.clear();
           turnAccountBinding = undefined;
           const providerFailure = isError ? result.provider_failure : undefined;
-          if (msg.tool_failure_notice === true && !providerFailure) {
+          const toolFailureNotice = msg.tool_failure_notice === true && !providerFailure;
+          if (toolFailureNotice) {
             const failure = ToolFailureSchema.safeParse(msg.tool_failure);
             // Name the uncertain operation and its original request ID when known.
             const operations = uncertainOperationsNotice(
@@ -1178,6 +1211,33 @@ async function _runQueryLoopInner(
                     : 'The last tool did not finish successfully and the agent ended the turn without a follow-up. You can send a message to continue. Check the tool result before retrying.'),
               }),
             );
+          }
+          // Claude Code could not resume this chat's saved conversation: the CLI
+          // exited before running anything. Without a named notice the turn
+          // ended silently, and every later resume failed the same way.
+          const missingSessionId =
+            (typeof msg.session_id === 'string' && msg.session_id) || resolvedSessionId;
+          const missingConversation =
+            isError &&
+            !providerFailure &&
+            Boolean(missingSessionId) &&
+            isMissingAgentConversation(result.errors);
+          if (missingConversation && missingSessionId) {
+            const noticeSeq = emit(
+              missingAgentConversationNotice(missingSessionId),
+              missingSessionId,
+            );
+            recordMissingAgentConversation(store, missingSessionId, noticeSeq, 'provider_result');
+            // The CLI has already exited. End the session before announcing the
+            // turn's end, so a message sent at once takes the fresh-start path
+            // instead of joining an input queue that nothing will read again.
+            cleanupMissingAgentConversationRuntime(() => {
+              currentSession.inputQueue?.close();
+              store?.setSessionState(missingSessionId, 'ENDED', {
+                clientId,
+                reason: 'agent_conversation_missing',
+              });
+            }, missingSessionId);
           }
           caughtError ||= isError;
           if (isError) {
@@ -1205,6 +1265,35 @@ async function _runQueryLoopInner(
               v2('error', {
                 error: providerFailure.message,
                 providerFailure,
+              }),
+            );
+          } else if (
+            isError &&
+            !toolFailureNotice &&
+            !missingConversation &&
+            !msg.parent_tool_use_id &&
+            !userInterrupted &&
+            msg.account_use_cancelled !== true &&
+            !abortController.signal.aborted
+          ) {
+            // An error result the provider did not classify still ends the
+            // turn. Without this typed, durable error the session_end's
+            // terminalReason "failed" is the only trace and every client
+            // shows just the user's prompt. Raw provider text stays in logs.
+            const correlationId = randomUUID();
+            log.warn('provider turn ended in an unclassified error result', {
+              code: 'provider_turn_failed',
+              stage: 'provider_result',
+              clientId,
+              sessionId: msg.session_id,
+              correlationId,
+            });
+            emit(
+              v2('error', {
+                code: 'provider_turn_failed',
+                stage: 'provider_result',
+                correlationId,
+                error: UNCLASSIFIED_TURN_FAILURE,
               }),
             );
           }
@@ -2479,6 +2568,9 @@ async function _runQueryLoopInner(
           closeUnconfirmedCompaction(finalSession.sessionId ?? resolvedSessionId),
         );
         finalSession.currentSnapshot = null;
+        // An interrupted turn that produced no result must not hide a later
+        // runtime's failure.
+        finalSession.userInterruptRequested = false;
         messageState.clear();
         if (!doneSent) {
           // Use sendOrBuffer to persist to EventStore (not just send) so that

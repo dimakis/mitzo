@@ -214,6 +214,7 @@ export function createConnectionsRouter(options: {
   });
   router.get('/', async (_req, res) => {
     let legacy: Array<{ id: string; label: string; type: string; management: string }> = [];
+    let legacyUnavailable = false;
     try {
       legacy = (await options.legacyProviders()).map((provider) => ({
         id: provider.name,
@@ -221,12 +222,20 @@ export function createConnectionsRouter(options: {
         type: provider.type,
         management: 'operator-managed',
       }));
-    } catch {
-      // A gateway read failure must not expose stale or invented legacy state.
+    } catch (cause) {
+      // A gateway read failure must not expose stale or invented legacy state,
+      // nor look like "no providers". Gateway messages can carry host detail.
+      legacyUnavailable = true;
+      log.warn('Operator-managed providers unavailable', {
+        stage: 'legacy_providers',
+        code: 'LEGACY_PROVIDERS_UNAVAILABLE',
+        errorType: cause instanceof Error ? cause.name : 'unknown',
+      });
     }
     return res.json({
       connections: options.store.list(OWNER).map(publicConnection),
       legacy,
+      ...(legacyUnavailable ? { legacyUnavailable: true } : {}),
       eligibleAccounts: options.eligibleAccounts(),
       eligibleAccountsByTemplate: Object.fromEntries(
         connectionTemplateRegistry

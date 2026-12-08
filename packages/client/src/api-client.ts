@@ -109,6 +109,78 @@ export interface CalendarData {
 
 // ─── Client ──────────────────────────────────────────────────────────────────
 
+/** A configured tool server a running chat started without. `server` is the
+ * operator's own configured source name; no peer error text is carried. */
+export interface ToolLibraryMissingSource {
+  server: string;
+  stage: 'connect' | 'list_tools';
+  reason: 'timeout' | 'failed';
+}
+export interface ToolLibraryStatus {
+  live: boolean;
+  retrying: boolean;
+  unavailable: ToolLibraryMissingSource[];
+}
+/** What the running chat's latest command started without, or with only an
+ * older verified knowledge revision. Healthy chats carry no degradation. */
+export interface StartupContextStatus {
+  live: boolean;
+  knowledge?:
+    | { state: 'stale'; reason: string; sourceCommit: string; verifiedAt: number }
+    | { state: 'omitted'; reason: string };
+  project?: { state: 'omitted'; reason: string };
+}
+const startupReason = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-z][a-z_]{0,47}$/.test(value);
+/** Lenient projection of the server's status (also carried by session metadata). */
+export function parseStartupContextStatus(body: unknown): StartupContextStatus | null {
+  if (!body || typeof body !== 'object') return null;
+  const value = body as Record<string, unknown>;
+  if (typeof value.live !== 'boolean') return null;
+  const status: StartupContextStatus = { live: value.live };
+  const knowledge = value.knowledge as Record<string, unknown> | undefined;
+  if (knowledge && startupReason(knowledge.reason)) {
+    if (
+      knowledge.state === 'stale' &&
+      typeof knowledge.sourceCommit === 'string' &&
+      /^[a-f0-9]{7,40}$/.test(knowledge.sourceCommit) &&
+      typeof knowledge.verifiedAt === 'number' &&
+      Number.isFinite(knowledge.verifiedAt)
+    )
+      status.knowledge = {
+        state: 'stale',
+        reason: knowledge.reason,
+        sourceCommit: knowledge.sourceCommit,
+        verifiedAt: knowledge.verifiedAt,
+      };
+    else if (knowledge.state === 'omitted')
+      status.knowledge = { state: 'omitted', reason: knowledge.reason };
+  }
+  const project = value.project as Record<string, unknown> | undefined;
+  if (project?.state === 'omitted' && startupReason(project.reason))
+    status.project = { state: 'omitted', reason: project.reason };
+  return status;
+}
+/** Lenient projection of the server's status (also carried by session metadata). */
+export function parseToolLibraryStatus(body: unknown): ToolLibraryStatus | null {
+  if (!body || typeof body !== 'object') return null;
+  const value = body as Partial<ToolLibraryStatus>;
+  if (typeof value.live !== 'boolean' || !Array.isArray(value.unavailable)) return null;
+  return {
+    live: value.live,
+    retrying: value.retrying === true,
+    unavailable: value.unavailable.filter(
+      (source): source is ToolLibraryMissingSource =>
+        !!source &&
+        typeof source.server === 'string' &&
+        source.server.length > 0 &&
+        source.server.length <= 200 &&
+        (source.stage === 'connect' || source.stage === 'list_tools') &&
+        (source.reason === 'timeout' || source.reason === 'failed'),
+    ),
+  };
+}
+
 export class MitzoApiClient {
   readonly collaborations: CollaborationApiClient;
   constructor(private fetch: ApiFetch) {
@@ -155,6 +227,39 @@ export class MitzoApiClient {
     const url = offset ? `/api/sessions?offset=${offset}` : '/api/sessions';
     const res = await this.assertOk(await this.fetch(url, { credentials: 'include' }));
     return res.json();
+  }
+
+  /** Chat id and title from the first sessions page (paged or legacy array shape). */
+  async listSessionChoices(signal?: AbortSignal): Promise<Array<{ id: string; summary: string }>> {
+    const res = await this.assertOk(
+      await this.fetch('/api/sessions', { credentials: 'include', signal }),
+    );
+    const body: unknown = await res.json();
+    const list = Array.isArray(body) ? body : (body as { sessions?: unknown } | null)?.sessions;
+    if (!Array.isArray(list)) throw Error('Invalid sessions response');
+    // An untitled chat (no string summary) remains selectable; callers label it.
+    return list
+      .filter((item): item is { id: string; summary?: unknown } => typeof item?.id === 'string')
+      .map(({ id, summary }) => ({ id, summary: typeof summary === 'string' ? summary : '' }));
+  }
+
+  // ── Terminals ────────────────────────────────────────────────────────────
+
+  /** Plain pane text with retained history for copying; never terminal escapes. */
+  async getTerminalText(
+    terminalId: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; truncated: boolean }> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/terminals/${encodeURIComponent(terminalId)}/text`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const body: unknown = await res.json();
+    const text = (body as { text?: unknown } | null)?.text;
+    if (typeof text !== 'string') throw Error('Invalid terminal output');
+    return { text, truncated: (body as { truncated?: unknown }).truncated === true };
   }
 
   async getSessionMessages(
@@ -368,6 +473,62 @@ export class MitzoApiClient {
     const res = await this.fetch(`/api/sessions/${sessionId}/meta`, { credentials: 'include' });
     if (!res.ok) return null;
     return res.json();
+  }
+
+  /** The running chat's Tool Library sources that discovery omitted. */
+  async getToolLibraryStatus(sessionId: string, signal?: AbortSignal): Promise<ToolLibraryStatus> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tool-library`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const status = parseToolLibraryStatus(await res.json());
+    if (!status) throw Error('Invalid Tool Library status');
+    return status;
+  }
+
+  /** What the running chat's latest command started without, if anything. */
+  async getStartupContextStatus(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<StartupContextStatus> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/sessions/${encodeURIComponent(sessionId)}/startup-context`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const status = parseStartupContextStatus(await res.json());
+    if (!status) throw Error('Invalid startup context status');
+    return status;
+  }
+
+  /** Rediscover only the omitted sources. A refusal keeps its explanation and
+   * the server's current status, so the missing tools stay visible. */
+  async retryToolLibrary(
+    sessionId: string,
+  ): Promise<{ ok: boolean; status: ToolLibraryStatus | null; error?: string }> {
+    const res = await this.fetch(
+      `/api/sessions/${encodeURIComponent(sessionId)}/tool-library/retry`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: '{}',
+      },
+    );
+    const body = (await res.json().catch(() => null)) as {
+      error?: unknown;
+      status?: unknown;
+    } | null;
+    return res.ok
+      ? { ok: true, status: parseToolLibraryStatus(body) }
+      : {
+          ok: false,
+          status: parseToolLibraryStatus(body?.status),
+          ...(typeof body?.error === 'string' ? { error: body.error } : {}),
+        };
   }
 
   async deleteSession(sessionId: string): Promise<void> {
