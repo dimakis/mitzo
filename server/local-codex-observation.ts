@@ -91,29 +91,73 @@ export function localCodexCauseSite(cause: unknown): string | undefined {
  * failure was an abort, a system error or a refused check. Messages, paths and
  * data are never recorded. */
 export function localCodexCauseChain(cause: unknown): string[] {
-  const chain: string[] = [];
-  const seen = new Set<unknown>();
-  for (let error = cause; error !== undefined && chain.length < 8;) {
-    if (seen.has(error)) break;
-    seen.add(error);
-    if (!(error instanceof Error) && !(error instanceof DOMException)) {
-      chain.push(error === null ? 'null' : typeof error);
-      break;
+  // Error objects are untrusted: a throwing getter (Proxy, exotic error) must
+  // not drop the diagnostic record this chain is part of.
+  try {
+    const chain: string[] = [];
+    const seen = new Set<unknown>();
+    for (let error = cause; error !== undefined && chain.length < 8;) {
+      if (seen.has(error)) break;
+      seen.add(error);
+      if (!(error instanceof Error) && !(error instanceof DOMException)) {
+        chain.push(error === null ? 'null' : typeof error);
+        break;
+      }
+      const constructorName: unknown = error.constructor?.name;
+      const type =
+        typeof constructorName === 'string' && /^[A-Za-z][\w$]{0,40}$/.test(constructorName)
+          ? constructorName
+          : 'Error';
+      const name = error instanceof DOMException && /^\w{1,40}$/.test(error.name) ? error.name : '';
+      // DOMException codes are legacy numbers implied by its name.
+      const code = name ? undefined : (error as { code?: unknown }).code;
+      const codeText =
+        (typeof code === 'string' && /^[\w.-]{1,40}$/.test(code)) || Number.isSafeInteger(code)
+          ? String(code)
+          : '';
+      chain.push(type + (name ? `:${name}` : '') + (codeText ? `(${codeText})` : ''));
+      error = (error as { cause?: unknown }).cause;
     }
-    const type = /^[A-Za-z][\w$]{0,40}$/.test(error.constructor?.name ?? '')
-      ? error.constructor.name
-      : 'Error';
-    const name = error instanceof DOMException && /^\w{1,40}$/.test(error.name) ? error.name : '';
-    // DOMException codes are legacy numbers implied by its name.
-    const code = name ? undefined : (error as { code?: unknown }).code;
-    const codeText =
-      (typeof code === 'string' && /^[\w.-]{1,40}$/.test(code)) || Number.isSafeInteger(code)
-        ? String(code)
-        : '';
-    chain.push(type + (name ? `:${name}` : '') + (codeText ? `(${codeText})` : ''));
-    error = (error as { cause?: unknown }).cause;
+    return chain;
+  } catch {
+    return ['diagnostics_unavailable'];
   }
-  return chain;
+}
+
+/** Whether `cause` is, or wraps, `reason` (the phase signal's abort reason):
+ * only then did the cancellation cause the failure rather than follow it. */
+function causedBy(cause: unknown, reason: unknown): boolean {
+  try {
+    const seen = new Set<unknown>();
+    for (let error = cause; error !== undefined && seen.size < 16;) {
+      if (error === reason) return true;
+      if (seen.has(error) || (typeof error !== 'object' && typeof error !== 'function')) break;
+      seen.add(error);
+      error = (error as { cause?: unknown } | null)?.cause;
+    }
+  } catch {
+    /* An unreadable chain cannot prove cancellation. */
+  }
+  return false;
+}
+
+/** Failures already reported by an inner phase, so an outer phase that only
+ * propagates the same error names that phase instead of repeating its chain. */
+const reportedFailures = new WeakMap<object, Phase>();
+function reportedBy(cause: unknown): Phase | undefined {
+  try {
+    const seen = new Set<unknown>();
+    for (let error = cause; error !== undefined && seen.size < 16;) {
+      if (typeof error !== 'object' || error === null || seen.has(error)) break;
+      const phase = reportedFailures.get(error);
+      if (phase) return phase;
+      seen.add(error);
+      error = (error as { cause?: unknown }).cause;
+    }
+  } catch {
+    /* Treat an unreadable chain as unreported. */
+  }
+  return undefined;
 }
 function beginPhase(phase: Phase) {
   const observation = beginOperationObservation(`local_codex.${phase}`),
@@ -139,7 +183,10 @@ function beginPhase(phase: Phase) {
         // A phase interrupted because its own operation signal ended (its turn
         // closed, its admission timed out) is reported as cancelled with the
         // abort reason, so it is not mistaken for the check itself failing.
-        if (outcome !== 'success')
+        // The innermost failing phase carries the bounded chains; an outer
+        // phase propagating the same error names it instead of repeating them.
+        if (outcome !== 'success') {
+          const propagatedFrom = failure ? reportedBy(failure.cause) : undefined;
           log.warn('Local Codex phase completed', {
             phase,
             elapsedMs,
@@ -152,14 +199,25 @@ function beginPhase(phase: Phase) {
                     const causeSite = localCodexCauseSite(failure.cause);
                     return causeSite ? { causeSite } : {};
                   })(),
-                  causeChain: localCodexCauseChain(failure.cause),
-                  ...(outcome === 'cancelled'
-                    ? { abortReasonChain: localCodexCauseChain(failure.abortReason) }
-                    : {}),
+                  ...(propagatedFrom
+                    ? { propagatedFrom }
+                    : {
+                        causeChain: localCodexCauseChain(failure.cause),
+                        ...(outcome === 'cancelled'
+                          ? { abortReasonChain: localCodexCauseChain(failure.abortReason) }
+                          : {}),
+                      }),
                 }
               : {}),
           });
-        else if (elapsedMs >= 500)
+          if (
+            failure &&
+            !propagatedFrom &&
+            typeof failure.cause === 'object' &&
+            failure.cause !== null
+          )
+            reportedFailures.set(failure.cause, phase);
+        } else if (elapsedMs >= 500)
           log.info('Local Codex phase completed', { phase, elapsedMs, outcome });
       } catch {
         // Diagnostics cannot replace a result (including owned scratch whose
@@ -169,8 +227,8 @@ function beginPhase(phase: Phase) {
   };
 }
 /** Bounded phase names only: no prompts, paths, credential material or provider errors.
- * `signal` is the phase's own operation signal: a failure after it aborted is
- * reported as `cancelled`. */
+ * `signal` is the phase's own operation signal: a failure that is (or wraps)
+ * its abort reason is reported as `cancelled`. */
 export async function observeLocalCodexPhase<T>(
   phase: Phase,
   work: () => Promise<T>,
@@ -194,9 +252,12 @@ export async function observeLocalCodexPhase<T>(
     }
     return result;
   } catch (error) {
-    const aborted = signal?.aborted === true;
-    outcome = aborted ? 'cancelled' : 'failed';
-    failure = aborted ? { cause: error, abortReason: signal!.reason } : { cause: error };
+    // Cancelled only when the failure IS the signal's abort reason (or wraps
+    // it). A real failure may abort the same signal during its own cleanup
+    // before reaching here; that remains a failure.
+    const cancelled = signal?.aborted === true && causedBy(error, signal.reason);
+    outcome = cancelled ? 'cancelled' : 'failed';
+    failure = cancelled ? { cause: error, abortReason: signal!.reason } : { cause: error };
     throw error;
   } finally {
     observation.end(outcome, failure);
