@@ -296,6 +296,31 @@ export class NotificationCenter {
       expiresAt,
     });
   }
+  /** A chat stopped mid-turn: it needs the operator to continue (Needs you, pushed). */
+  stoppedChat(input: {
+    id: string;
+    sessionId: string;
+    relatedSessionId?: string;
+    title: string;
+    body: string;
+  }): void {
+    this.publish({
+      ...input,
+      kind: 'session',
+      inbox: {
+        agent: 'mitzo',
+        tags: ['stopped-chat'],
+        category: 'alert',
+        severity: 'warning',
+        needsAttention: true,
+        status: 'open',
+      },
+    });
+  }
+  resolveStoppedChat(sessionId: string): void {
+    this.assertAvailable();
+    if (this.store.resolveStoppedChat(sessionId)) this.changed();
+  }
   /** A chat asks to become a CoS seat's term or worker (Ledger request_binding). */
   seatBindingRequest(input: {
     requestId: string;
@@ -606,6 +631,17 @@ export function recordTurnFailureNotification(
   } catch (err) {
     log.warn('could not record failure notification', { error: String(err) });
   }
+}
+
+/** Throws when notifications are unavailable, so the caller reports it. */
+export function recordStoppedChatNotification(
+  input: Parameters<NotificationCenter['stoppedChat']>[0],
+): void {
+  if (!current) throw Error('Notifications unavailable');
+  current.stoppedChat(input);
+}
+export function resolveStoppedChatNotification(sessionId: string): void {
+  current?.resolveStoppedChat(sessionId);
 }
 
 export function recordSeatAccessNotification(

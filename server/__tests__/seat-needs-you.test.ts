@@ -297,3 +297,39 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
       false,
     );
 });
+
+// 9 Dec 2026: three chats a seat started stopped at 00:39 and nobody knew.
+it('shows a stopped chat in its requesting seat, and resolves it when the chat resumes', () => {
+  const stopped = (id: string, sessionId: string, relatedSessionId?: string) =>
+    notifications.record(
+      {
+        id: `stopped:${sessionId}:${id}`,
+        kind: 'session',
+        title: 'r17 author stopped',
+        body: 'It stopped mid-turn because the Mitzo sign-in that started it expired.',
+        sessionId,
+        ...(relatedSessionId ? { relatedSessionId } : {}),
+        inbox: {
+          agent: 'mitzo',
+          tags: ['stopped-chat'],
+          category: 'alert',
+          severity: 'warning',
+          needsAttention: true,
+          status: 'open',
+        },
+      },
+      NOW - 1_000,
+    );
+  // Started by the seat term but never registered as a worker.
+  stopped('cmd-1', 'unregistered-child', 'term-1');
+  // Started by a chat with no seat at all.
+  stopped('cmd-2', 'stranger-child', 'stranger');
+  expect(view('seat').items.map((item) => [item.id, item.relation, item.kind])).toEqual([
+    ['stopped:unregistered-child:cmd-1', 'worker', 'inbox'],
+  ]);
+  expect(view('all').items.map((item) => item.id)).toContain('stopped:stranger-child:cmd-2');
+  // Only this chat's stopped rows resolve when it starts its next turn.
+  expect(notifications.resolveStoppedChat('unregistered-child')).toBe(1);
+  expect(notifications.resolveStoppedChat('unregistered-child')).toBe(0);
+  expect(view('all').items.map((item) => item.id)).toEqual(['stopped:stranger-child:cmd-2']);
+});

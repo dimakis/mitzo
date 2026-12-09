@@ -286,6 +286,39 @@ it.each([
   },
 );
 
+// 9 Dec 2026: stopped chats told nobody but themselves for 13 hours.
+it('tells the follow-up observer about a stopped turn once, and again when the chat resumes', async () => {
+  const x = await ownedClaudeChat();
+  const observer = { stopped: vi.fn(), resumed: vi.fn() };
+  x.chat.setTurnInterruptionObserver(observer);
+  cleanups.push(() => x.chat.setTurnInterruptionObserver(undefined));
+  const peer = await x.firstTurn();
+  x.acknowledge(peer);
+  x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
+  peer.crash();
+
+  await x.settled();
+  await vi.waitFor(() => expect(observer.stopped).toHaveBeenCalledOnce());
+  expect(observer.stopped).toHaveBeenCalledWith({
+    sessionId: x.sessionId,
+    commandId: x.f.request.clientMsgId,
+    cause: 'runtime_ended',
+    uncertainOperations: 1,
+    authSessionId: x.f.auth.id,
+  });
+  // Every turn start resolves; count only those after the stop.
+  const resumedBefore = observer.resumed.mock.calls.length;
+  // A failing observer never blocks the next message.
+  observer.stopped.mockImplementation(() => {
+    throw Error('observer failed');
+  });
+  await x.nextMessageDispatches();
+  await vi.waitFor(() =>
+    expect(observer.resumed.mock.calls.slice(resumedBefore)).toContainEqual([x.sessionId]),
+  );
+  expect(observer.stopped).toHaveBeenCalledOnce();
+});
+
 it('settles a turn interrupted while built-in Agent sub-agents are running', async () => {
   const x = await ownedClaudeChat();
   const peer = await x.firstTurn();

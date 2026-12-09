@@ -389,6 +389,14 @@ export class NotificationStore {
       )
       .run(now, resolution, id, sessionId).changes;
   }
+  /** Resolve every open stopped-chat row for this chat (it started a new turn). */
+  resolveStoppedChat(sessionId: string, now = Date.now()): number {
+    return this.db
+      .prepare(
+        "UPDATE notifications SET resolved_at=?, resolution='allowed', delivery_status='cancelled' WHERE substr(id, 1, ?)=? AND json_extract(data, '$.sessionId')=? AND resolved_at IS NULL",
+      )
+      .run(now, `stopped:${sessionId}:`.length, `stopped:${sessionId}:`, sessionId).changes;
+  }
   markRead(id: string, now = Date.now()): boolean {
     this.refreshInboxPolicy();
     return (

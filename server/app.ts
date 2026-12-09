@@ -198,6 +198,11 @@ import { createBackupRouter } from './backup/router.js';
 import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
+import {
+  recordStoppedChatNotification,
+  resolveStoppedChatNotification,
+} from './notification-center.js';
+import { createStoppedChatFollowUp } from './stopped-chat-follow-up.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
 import { needsYouView } from './seat-needs-you.js';
@@ -510,7 +515,7 @@ import {
   handleTaskBlock,
   handleTaskArtifact,
 } from './task-tools.js';
-import { setTaskStore } from './chat.js';
+import { setTaskStore, setTurnInterruptionObserver } from './chat.js';
 import {
   LoginBody,
   FileWriteBody,
@@ -1455,6 +1460,26 @@ const sessionLaunchController = initializeSessionLaunches(
       },
       prepareSettings: prepareTelosSessionSettings,
     }),
+);
+// A live turn that stops reaches Needs you and, while a login is current, the
+// chat whose StartSession proposal started it (9 Dec 2026, 00:39 incident).
+setTurnInterruptionObserver(
+  createStoppedChatFollowUp({
+    sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
+    notify: recordStoppedChatNotification,
+    resolve: resolveStoppedChatNotification,
+    requester: (id) => {
+      const source = sessionLaunchController.launches.store
+        .forSession(id, 'user')
+        .find((record) => record.childSessionId === id)?.sourceSessionId;
+      // Seat rotation names its launch source, not a chat that can be woken.
+      return source && !source.startsWith('seat-rotation:') ? source : undefined;
+    },
+    currentLogin: (id) => authenticatedOperatorSession(id),
+    wake: (raw, auth, sender) => {
+      getSessionPrompts().store.message(raw, auth, sender);
+    },
+  }),
 );
 app.use(
   createTelosSessionProposalRouter({

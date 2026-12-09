@@ -209,13 +209,18 @@ export function needsYouView(input: {
     )
     .map((item): NeedsYouItem => {
       const sessionId = item.sessionId;
+      const related = item.relatedSessionId;
+      // A chat the seat started but never registered belongs to the seat
+      // through its requester (a stopped StartSession child, for example).
       const relation = !sessionId
         ? 'unlinked'
         : termChats.has(sessionId)
           ? 'seat'
           : workerChats.has(sessionId)
             ? 'worker'
-            : 'unlinked';
+            : related && (termChats.has(related) || workerChats.has(related))
+              ? 'worker'
+              : 'unlinked';
       return {
         id: item.id,
         kind: item.kind === 'approval' || item.kind === 'question' ? item.kind : 'inbox',
