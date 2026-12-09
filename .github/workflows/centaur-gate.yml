@@ -40,10 +40,14 @@ jobs:
     # Job-level, after `if`: a filtered event must never take a pending slot.
     concurrency:
       group: >-
-        centaur-status-writer-${{ github.event_name == 'schedule' && 'all' ||
-        github.event.issue.number || github.event.inputs.pr_number ||
-        github.event.workflow_run.pull_requests[0].number ||
-        github.event.workflow_run.head_branch || 'all' }}
+        centaur-status-writer-${{ github.event_name == 'schedule' && 'schedule' ||
+        (github.event.issue.number || github.event.inputs.pr_number ||
+        github.event.workflow_run.pull_requests[0].number) &&
+        format('pr-{0}', github.event.issue.number || github.event.inputs.pr_number ||
+        github.event.workflow_run.pull_requests[0].number) ||
+        github.event.workflow_run.head_branch && format('fork-{0}-{1}',
+        github.event.workflow_run.head_repository.full_name,
+        github.event.workflow_run.head_branch) || 'unresolved' }}
       cancel-in-progress: false
     # This environment MUST allow deployment only from the default branch.
     # Its dedicated App key must never be a repository-level secret.
@@ -115,7 +119,11 @@ jobs:
             for (const number of new Set(numbers)) {
             try { await (async () => {
             if (!Number.isSafeInteger(number) || number <= 0) throw new Error('Invalid PR');
-            const {data: pr} = await github.rest.pulls.get({...repo, pull_number: number});
+            const {data: pr, headers: readHeaders} =
+              await github.rest.pulls.get({...repo, pull_number: number});
+            // When this reading started, on GitHub's clock (shared by every runner):
+            // it orders this run's status against overlapping runs (see below).
+            const readAt = Date.parse(readHeaders?.date ?? '') || Date.now();
             if (pr.state !== 'open') return;
             const head = pr.head.sha;
             const reviews = await github.paginate(github.rest.pulls.listReviews,
@@ -174,13 +182,13 @@ jobs:
             // branch protection is bound to our dedicated App, not their statuses.
             const previous = statuses.find(s => s.context === 'Centaur final LGTM' &&
               s.creator?.login?.toLowerCase() === appLogin.toLowerCase());
-            // Each status records the revision (newest timestamp, ms) of the report it
-            // was computed from. The scheduled run and an event run may overlap on one
-            // PR: a status from a newer report is never overwritten by an older
-            // reading, and for the same report the stricter verdict wins (a dismissal
-            // keeps the report's timestamps). Legacy statuses carry no revision.
-            const latestTime = latest ? timestamp(latest) : 0;
-            const rev = !latest ? 0 : Number.isFinite(latestTime) ? latestTime : Date.now();
+            // Each status records when its reading started (GitHub's Date header, ms).
+            // The scheduled run and an event run may overlap on one PR: a status
+            // from a later reading is never overwritten by an earlier one, so a
+            // deleted or edited report, which makes no report timestamp newer, is
+            // still picked up. In the same second the stricter verdict wins.
+            // Legacy statuses carry no revision.
+            const rev = readAt;
             const strictness = {success: 0, pending: 1, failure: 2};
             const previousRev = Number(
               /#centaur-rev=(\d+)$/.exec(previous?.target_url ?? '')?.[1] ?? -1);

@@ -21,6 +21,8 @@ const review = {
 
 // PR numbers the writer fetched, in order, during the latest execute().
 const reconciled: number[] = [];
+// When the harness's GitHub says each PR was read (whole seconds, as in Date).
+const readAt = Date.parse('2026-10-09T12:00:00Z');
 // 1-based index of a status write that fails (0: none), reset by each test.
 let failingWrite = 0;
 // Status writes attempted during the latest execute(), including a failed one.
@@ -60,7 +62,11 @@ async function execute(
       pulls: {
         get: async ({ pull_number }: { pull_number: number }) => {
           reconciled.push(pull_number);
-          return { data: { state: 'open', head: { sha: reads++ ? next : current } } };
+          // GitHub's Date header marks when the PR was read (readAt).
+          return {
+            headers: { date: new Date(readAt).toUTCString() },
+            data: { state: 'open', head: { sha: reads++ ? next : current } },
+          };
         },
         listReviews: 'reviews',
         list: 'pulls',
@@ -415,26 +421,31 @@ const prior = (state: string, login = 'centaur-status[bot]', rev?: number) => ({
     : { target_url: `https://github.com/dimakis/mitzo/pull/704#centaur-rev=${rev}` }),
 });
 
-// The review fixture's newest timestamp, in ms: its report revision.
-const rev = Date.parse(review.updated_at);
+// When the run read the PR: GitHub's Date header in the harness, in ms.
+const rev = readAt;
 
 it.each([
-  // A status from a newer report is never overwritten by an older reading
-  // (the scheduled run and an event run may overlap on one PR).
-  [prior('failure', undefined, rev + 1), 'success', false],
-  [prior('success', undefined, rev + 1), 'failure', false],
-  // A status from an older report is replaced.
-  [prior('failure', undefined, rev - 1), 'success', true],
-  // Same report: the stricter verdict wins (a dismissal keeps timestamps).
+  // A status from a later reading is never overwritten by an earlier one (the
+  // scheduled run and an event run may overlap on one PR).
+  [prior('failure', undefined, rev + 1000), 'success', false],
+  [prior('success', undefined, rev + 1000), 'failure', false],
+  // A status from an earlier reading is replaced, whatever it said: this covers
+  // a deleted LGTM comment and a review edited to a clean LGTM, neither of
+  // which makes a report timestamp newer.
+  [prior('failure', undefined, rev - 1000), 'success', true],
+  [prior('success', undefined, rev - 1000), 'pending', true],
+  // Same second (the Date header has second resolution): stricter wins.
   [prior('success', undefined, rev), 'failure', true],
   [prior('failure', undefined, rev), 'success', false],
   // Legacy statuses without a revision are replaced when they differ.
   [prior('failure'), 'success', true],
   [prior('success'), 'success', false],
-] as const)('never regresses a status to an older report %#', async (existing, mine, writes) => {
-  const record =
-    mine === 'failure' ? { ...review, body: body.replace('`merge`', '`fix`') } : review;
-  const statuses = await execute([record], head, head, '', {}, [existing]);
+] as const)('orders status writes by reading time %#', async (existing, mine, writes) => {
+  const records =
+    mine === 'pending'
+      ? []
+      : [mine === 'failure' ? { ...review, body: body.replace('`merge`', '`fix`') } : review];
+  const statuses = await execute(records, head, head, '', {}, [existing]);
   expect(statuses.length > 0).toBe(writes);
   if (writes) {
     expect(statuses.at(-1)?.state).toBe(mine);
@@ -444,16 +455,40 @@ it.each([
   }
 });
 
+it('withdraws success when the LGTM report is deleted', async () => {
+  // No approving report remains on record, so the earlier success must not
+  // survive (branch protection would allow a UI merge).
+  const statuses = await execute([], head, head, '', {}, [
+    prior('success', undefined, rev - 60_000),
+  ]);
+  expect(statuses.at(-1)?.state).toBe('pending');
+});
+
+const forkSignal = (branch: string) => ({
+  workflow_run: {
+    pull_requests: [],
+    head_repository: { full_name: 'fork/mitzo' },
+    head_branch: branch,
+  },
+});
+
 it.each([
-  ['schedule', {}, 'centaur-status-writer-all'],
-  ['issue_comment', { issue: { number: 7 } }, 'centaur-status-writer-7'],
-  ['workflow_dispatch', { inputs: { pr_number: '7' } }, 'centaur-status-writer-7'],
-  ['workflow_run', { workflow_run: { pull_requests: [{ number: 7 }] } }, 'centaur-status-writer-7'],
+  ['schedule', {}, 'centaur-status-writer-schedule'],
+  ['issue_comment', { issue: { number: 7 } }, 'centaur-status-writer-pr-7'],
+  ['workflow_dispatch', { inputs: { pr_number: '7' } }, 'centaur-status-writer-pr-7'],
   [
     'workflow_run',
-    { workflow_run: { pull_requests: [], head_branch: 'topic' } },
-    'centaur-status-writer-topic',
+    { workflow_run: { pull_requests: [{ number: 7 }] } },
+    'centaur-status-writer-pr-7',
   ],
+  // Fork signals carry no PR number: their own namespace keeps a branch named
+  // "schedule", "pr-7" or "7" from cancelling the fallback or a PR's wake,
+  // and the head repository separates forks sharing a branch name.
+  ['workflow_run', forkSignal('topic'), 'centaur-status-writer-fork-fork/mitzo-topic'],
+  ['workflow_run', forkSignal('schedule'), 'centaur-status-writer-fork-fork/mitzo-schedule'],
+  ['workflow_run', forkSignal('pr-7'), 'centaur-status-writer-fork-fork/mitzo-pr-7'],
+  ['workflow_run', forkSignal('7'), 'centaur-status-writer-fork-fork/mitzo-7'],
+  ['workflow_run', { workflow_run: { pull_requests: [] } }, 'centaur-status-writer-unresolved'],
 ])(
   'keeps wakes for different PRs and the fallback in separate groups (%s)',
   (name, event, group) => {
@@ -472,6 +507,9 @@ it.each([
       .replace('github?.event_name', 'github.event_name');
     const value = new Script(`String(${js})`).runInNewContext({
       github: { event_name: name, event },
+      // GitHub's format(): positional {N} placeholders.
+      format: (text: string, ...args: unknown[]) =>
+        text.replace(/\{(\d+)\}/g, (_: string, i: string) => String(args[Number(i)])),
     });
     expect(prefix + value).toBe(group);
   },

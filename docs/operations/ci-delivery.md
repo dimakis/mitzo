@@ -525,13 +525,16 @@ signal's head, result or artifacts. Only the scheduled fallback, every 30
 minutes, reconciles every open PR. Re-reading every open PR on every event
 exhausted the rate limit of the single App installation shared by every gated
 repository on 9 December 2026 (about 434 reads per run here). Status reads take
-one page. Concurrency groups are per PR (`centaur-status-writer-<PR>`; the
-schedule uses `-all`), so a newer wake replaces only an older wake for the same
-PR and no PR event can cancel the scheduled run. Because the schedule and an
-event run can overlap on one PR, each status records the revision (newest
-timestamp) of the Centaur report it came from in its target URL: a newer report's
-status is never overwritten by an older reading, and for the same report the
-stricter verdict wins. The scheduled run is best-effort; GitHub can delay it.
+one page. Concurrency groups are namespaced: `centaur-status-writer-pr-<number>`,
+`-fork-<head repository>-<branch>`, `-schedule` and `-unresolved`. A newer wake
+replaces only an older wake for the same PR, and no branch name can reach
+another namespace, so no PR event can cancel another PR's wake or the scheduled
+run. Because the schedule and an event run can overlap on one PR, each status
+records in its target URL when its reading started (GitHub's `Date` header on the
+PR read, one clock for every runner). A later reading's status is never
+overwritten by an earlier one, so a deleted or edited report is still picked up;
+within the same second the stricter verdict wins. The scheduled run is
+best-effort; GitHub can delay it.
 
 The writer does not use `pull_request_target`: GitHub's default Actions policy,
 enforced on 2 December 2026, blocks that event in public repositories, and every
