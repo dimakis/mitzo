@@ -60,6 +60,10 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
       parent,
     );
     const checks = newWorkspaceCheckTally();
+    // Process-wide event-loop busy time while this request was open: a slow
+    // request whose loop was saturated waited on other (possibly synchronous)
+    // work rather than on its own handler. Built-in and timer-free.
+    const loopStart = performance.eventLoopUtilization();
     let ended = false;
     const finish = () => {
       if (ended) return;
@@ -77,7 +81,12 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
       // Workspace validation done while serving this request (diagnosis of
       // slow requests; counts only, no paths or identities).
       const workspaceChecks = workspaceCheckTallyFields(checks);
-      for (const [key, value] of Object.entries(workspaceChecks))
+      const loop = performance.eventLoopUtilization(loopStart);
+      const eventLoop = {
+        eventLoopActiveMs: Math.round(loop.active),
+        eventLoopUtilization: Math.round(loop.utilization * 100) / 100,
+      };
+      for (const [key, value] of Object.entries({ ...workspaceChecks, ...eventLoop }))
         span.setAttribute(`mitzo.${key}`, value);
       if (failed) span.setStatus({ code: SpanStatusCode.ERROR });
       span.end();
@@ -89,6 +98,7 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
           status: res.statusCode,
           durationMs,
           aborted: !res.writableFinished,
+          ...eventLoop,
           ...workspaceChecks,
         });
     };

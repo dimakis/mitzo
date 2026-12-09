@@ -60,6 +60,28 @@ describe('workspace checks per request', () => {
     );
     expect(span.setAttribute).toHaveBeenCalledWith('mitzo.workspaceChecks', 4);
   });
+  it('logs how busy the event loop was while a slow request was served', async () => {
+    vi.clearAllMocks();
+    startSpan.mockReturnValue(span);
+    const warn = vi.fn();
+    const app = express();
+    app.use(requestPerformance(warn, slowClock()));
+    app.get('/api/blocking', (_req, res) => {
+      // Synchronous work (like whole-file hashing) blocks every other request.
+      const until = performance.now() + 60;
+      while (performance.now() < until);
+      res.sendStatus(200);
+    });
+    await request(app).get('/api/blocking').expect(200);
+    const fields = warn.mock.calls[0][1] as Record<string, number>;
+    expect(fields.eventLoopActiveMs).toBeGreaterThanOrEqual(50);
+    expect(fields.eventLoopUtilization).toBeGreaterThan(0);
+    expect(fields.eventLoopUtilization).toBeLessThanOrEqual(1);
+    expect(span.setAttribute).toHaveBeenCalledWith(
+      'mitzo.eventLoopActiveMs',
+      fields.eventLoopActiveMs,
+    );
+  });
   it('adds no workspace-check fields when a request made no checks, and isolates requests', async () => {
     vi.clearAllMocks();
     startSpan.mockReturnValue(span);
