@@ -19,14 +19,22 @@ import {
 const DNS_NAME =
   /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const isLocalhostName = (name: string) => name === 'localhost' || name.endsWith('.localhost');
+/**
+ * getaddrinfo/inet_aton turn numeric non-literals into IPv4 (`127.1`,
+ * `2130706433`, `0x7f.1`), so a name whose final label is decimal or `0x` hex is
+ * an address in disguise. Real TLDs are never numeric (RFC 3696 §2).
+ */
+const isNumericName = (name: string) => /^(\d+|0x[0-9a-f]*)$/.test(name.split('.').at(-1) ?? '');
 
 const SshHostAddressSchema = z
   .string()
   .trim()
   .toLowerCase()
-  .refine((value) => (isIP(value) ? true : DNS_NAME.test(value) && !isLocalhostName(value)), {
-    message: 'Enter an IP address or DNS name; localhost is not allowed',
-  });
+  .refine(
+    (value) =>
+      isIP(value) ? true : DNS_NAME.test(value) && !isLocalhostName(value) && !isNumericName(value),
+    { message: 'Enter an IP address or DNS name; localhost and numeric names are not allowed' },
+  );
 
 const CommandEntrySchema = z
   .object({

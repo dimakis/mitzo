@@ -140,12 +140,26 @@ describe('SSH host connection input', () => {
     });
   });
 
+  it.each(['host-1.tail1234.ts.net', 'lenovo', '1host.example', 'fd7a:115c:a1e0::1'])(
+    'accepts the address %s',
+    (address) => {
+      expect(SshHostInputSchema.safeParse({ ...input, address }).success).toBe(true);
+    },
+  );
+
   it.each([
     { username: 'root; rm' },
     { username: '-oProxyCommand' },
     { address: 'localhost' },
     { address: 'ha.localhost' },
     { address: 'bad host' },
+    // Numeric forms the resolver (inet_aton) turns into IPv4, e.g. 127.1 → 127.0.0.1.
+    { address: '127.1' },
+    { address: '2130706433' },
+    { address: '0177.0.0.1' },
+    { address: '10.1' },
+    { address: '0x7f000001' },
+    { address: '0x7f.1' },
     { port: 0 },
     { fromRestriction: ['ha.example'] },
     { commandPolicy: { defaultTimeoutSeconds: 200, maxTimeoutSeconds: 120 } },
