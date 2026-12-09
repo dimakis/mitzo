@@ -75,7 +75,9 @@ describe('stopped chat follow-up', () => {
   it('says when Mitzo could not tell which tool calls were running', () => {
     const { deps, followUp } = fixture();
     followUp.stopped({ ...turn, uncertainOperations: undefined });
-    expect(deps.notify.mock.calls[0]![0].body).toMatch(/could not tell which tool calls/);
+    expect(vi.mocked(deps.notify).mock.calls[0]![0].body).toMatch(
+      /could not tell which tool calls/,
+    );
   });
 
   it('keeps each step independent: a failing notice, lookup or wake never throws', () => {
