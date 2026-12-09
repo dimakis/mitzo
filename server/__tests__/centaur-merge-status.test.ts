@@ -32,6 +32,8 @@ const warnings: string[] = [];
 const notices: string[] = [];
 // API cost of the latest execute(): open-PR list calls and status-page reads.
 const calls = { lists: 0, statusReads: 0 };
+// Parameters of each open-PR list call during the latest execute().
+const listParams: Record<string, unknown>[] = [];
 beforeEach(() => {
   failingWrite = 0;
   attemptedWrites = 0;
@@ -81,8 +83,11 @@ async function execute(
         },
       },
     },
-    paginate: async (endpoint: string) => {
-      if (endpoint === 'pulls') calls.lists++;
+    paginate: async (endpoint: string, params?: Record<string, unknown>) => {
+      if (endpoint === 'pulls') {
+        calls.lists++;
+        listParams.push(params ?? {});
+      }
       if (endpoint === 'pulls' && failingList) throw new Error('Server Error');
       return endpoint === 'reviews' ? records : endpoint === 'pulls' ? openPulls : [];
     },
@@ -91,6 +96,7 @@ async function execute(
   notices.length = 0;
   calls.lists = 0;
   calls.statusReads = 0;
+  listParams.length = 0;
   await new Script(`(async () => {${script}})()`).runInNewContext({
     github,
     core: {
@@ -170,7 +176,7 @@ it('isolates the status identity and serializes every trigger', () => {
   expect(gate).toContain('environment: centaur-status-writer');
   expect(gate).toContain('actions/create-github-app-token@v2');
   expect(gate).toContain('github-token: ${{ steps.status-token.outputs.token }}');
-  expect(gate).toContain('group: centaur-status-writer');
+  expect(gate).toContain('centaur-status-writer-${{');
   expect(gate).toContain('cancel-in-progress: false');
 });
 
@@ -181,7 +187,7 @@ it('places the writer concurrency group on the admitted job, not the workflow', 
   const gate = readFileSync('.github/workflows/centaur-gate.yml', 'utf8');
   expect(gate).not.toMatch(/^concurrency:/m);
   expect(gate).toMatch(
-    /\n {2}centaur:\n[\s\S]*?\n {4}concurrency:\n {6}group: centaur-status-writer\n {6}cancel-in-progress: false\n/,
+    /\n {2}centaur:\n[\s\S]*?\n {4}concurrency:\n {6}group: >-\n {8}centaur-status-writer-\$\{\{[\s\S]*?\}\}\n {6}cancel-in-progress: false\n/,
   );
 });
 
@@ -229,6 +235,8 @@ it('resolves a fork signal to its PR with one filtered list call', async () => {
   expect([...new Set(reconciled)]).toEqual([704]);
   expect(statuses).toHaveLength(1);
   expect(calls.lists).toBe(1);
+  // The head filter must reach GitHub, or the lookup pages every open PR again.
+  expect(listParams[0]).toMatchObject({ state: 'open', head: 'fork:topic' });
 });
 
 it('does nothing, visibly, for a signal it cannot resolve to a PR', async () => {
@@ -398,11 +406,76 @@ it('still rejects findings with blockers, critical findings or a non-merge verdi
   }
 });
 
-const prior = (state: string, login = 'centaur-status[bot]') => ({
+const prior = (state: string, login = 'centaur-status[bot]', rev?: number) => ({
   state,
   context: 'Centaur final LGTM',
   creator: { login },
+  ...(rev === undefined
+    ? {}
+    : { target_url: `https://github.com/dimakis/mitzo/pull/704#centaur-rev=${rev}` }),
 });
+
+// The review fixture's newest timestamp, in ms: its report revision.
+const rev = Date.parse(review.updated_at);
+
+it.each([
+  // A status from a newer report is never overwritten by an older reading
+  // (the scheduled run and an event run may overlap on one PR).
+  [prior('failure', undefined, rev + 1), 'success', false],
+  [prior('success', undefined, rev + 1), 'failure', false],
+  // A status from an older report is replaced.
+  [prior('failure', undefined, rev - 1), 'success', true],
+  // Same report: the stricter verdict wins (a dismissal keeps timestamps).
+  [prior('success', undefined, rev), 'failure', true],
+  [prior('failure', undefined, rev), 'success', false],
+  // Legacy statuses without a revision are replaced when they differ.
+  [prior('failure'), 'success', true],
+  [prior('success'), 'success', false],
+] as const)('never regresses a status to an older report %#', async (existing, mine, writes) => {
+  const record =
+    mine === 'failure' ? { ...review, body: body.replace('`merge`', '`fix`') } : review;
+  const statuses = await execute([record], head, head, '', {}, [existing]);
+  expect(statuses.length > 0).toBe(writes);
+  if (writes) {
+    expect(statuses.at(-1)?.state).toBe(mine);
+    expect((statuses.at(-1) as { target_url?: string }).target_url).toMatch(
+      new RegExp(`#centaur-rev=${rev}$`),
+    );
+  }
+});
+
+it.each([
+  ['schedule', {}, 'centaur-status-writer-all'],
+  ['issue_comment', { issue: { number: 7 } }, 'centaur-status-writer-7'],
+  ['workflow_dispatch', { inputs: { pr_number: '7' } }, 'centaur-status-writer-7'],
+  ['workflow_run', { workflow_run: { pull_requests: [{ number: 7 }] } }, 'centaur-status-writer-7'],
+  [
+    'workflow_run',
+    { workflow_run: { pull_requests: [], head_branch: 'topic' } },
+    'centaur-status-writer-topic',
+  ],
+])(
+  'keeps wakes for different PRs and the fallback in separate groups (%s)',
+  (name, event, group) => {
+    // GitHub keeps one pending job per group and a newer one cancels it. With
+    // one shared group a later PR event could cancel the pending scheduled
+    // fallback or another PR's wake; per-PR groups confine replacement to a
+    // newer wake for the same PR.
+    const gate = readFileSync('.github/workflows/centaur-gate.yml', 'utf8');
+    const expression = gate.match(/ {6}group: >-\n([\s\S]+?)\n {6}cancel-in-progress/)![1];
+    const [prefix, rest] = expression.trim().replace(/\s+/g, ' ').split('${{');
+    // GitHub yields null for missing properties; optional chaining matches it.
+    const js = rest!
+      .slice(0, rest!.lastIndexOf('}}'))
+      .replace(/\./g, '?.')
+      .replace(/\[0\]/g, '?.[0]')
+      .replace('github?.event_name', 'github.event_name');
+    const value = new Script(`String(${js})`).runInNewContext({
+      github: { event_name: name, event },
+    });
+    expect(prefix + value).toBe(group);
+  },
+);
 it('does not consume status quota for unchanged periodic verdicts', async () => {
   expect(await execute([review], head, head, '', {}, [prior('success')])).toEqual([]);
   expect(await execute([], head, head, '', {}, [prior('pending')])).toEqual([]);

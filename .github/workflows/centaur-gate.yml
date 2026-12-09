@@ -32,13 +32,18 @@ jobs:
         github.event.workflow_run.event == 'pull_request') &&
       (github.event_name != 'issue_comment' || github.event.issue.pull_request)
     runs-on: ubuntu-latest
-    # One group serializes every verdict write, so an older reading can never
-    # overwrite a newer one. GitHub keeps only one pending run per group and a
-    # newer one replaces it: a replaced PR wake waits for that PR's next event or
-    # the 30-minute scheduled reconciliation (event runs cost only their own PR).
-    # Job-level, after `if`: a filtered event must never take the pending slot.
+    # GitHub keeps one pending job per group and a newer one cancels it. Groups
+    # are per PR, so a newer wake replaces only an older wake for the same PR (it
+    # re-reads the same PR anyway), and the scheduled fallback has its own group
+    # that no PR event can cancel. Overlapping writers on one PR are ordered by
+    # the report revision each status records (see the script).
+    # Job-level, after `if`: a filtered event must never take a pending slot.
     concurrency:
-      group: centaur-status-writer
+      group: >-
+        centaur-status-writer-${{ github.event_name == 'schedule' && 'all' ||
+        github.event.issue.number || github.event.inputs.pr_number ||
+        github.event.workflow_run.pull_requests[0].number ||
+        github.event.workflow_run.head_branch || 'all' }}
       cancel-in-progress: false
     # This environment MUST allow deployment only from the default branch.
     # Its dedicated App key must never be a repository-level secret.
@@ -169,12 +174,26 @@ jobs:
             // branch protection is bound to our dedicated App, not their statuses.
             const previous = statuses.find(s => s.context === 'Centaur final LGTM' &&
               s.creator?.login?.toLowerCase() === appLogin.toLowerCase());
-            if (previous?.state === state) return;
+            // Each status records the revision (newest timestamp, ms) of the report it
+            // was computed from. The scheduled run and an event run may overlap on one
+            // PR: a status from a newer report is never overwritten by an older
+            // reading, and for the same report the stricter verdict wins (a dismissal
+            // keeps the report's timestamps). Legacy statuses carry no revision.
+            const latestTime = latest ? timestamp(latest) : 0;
+            const rev = !latest ? 0 : Number.isFinite(latestTime) ? latestTime : Date.now();
+            const strictness = {success: 0, pending: 1, failure: 2};
+            const previousRev = Number(
+              /#centaur-rev=(\d+)$/.exec(previous?.target_url ?? '')?.[1] ?? -1);
+            if (previous && (previousRev > rev ||
+              (previousRev === rev && strictness[previous.state] >= strictness[state]) ||
+              (previousRev < 0 && previous.state === state))) return;
             // A head advance must never receive a verdict computed for the old head.
             const {data: refreshed} = await github.rest.pulls.get({...repo, pull_number: number});
             if (refreshed.state !== 'open' || refreshed.head.sha !== head) return;
             await github.rest.repos.createCommitStatus({...repo, sha: head,
               context: 'Centaur final LGTM', state,
+              target_url: `https://github.com/${repo.owner}/${repo.repo}/pull/${number}` +
+                `#centaur-rev=${rev}`,
               description: approved ? 'Final Centaur LGTM for this commit' :
                 current ? 'Centaur findings or invalid approval block merge' :
                 'Waiting for final Centaur review of this commit'});
