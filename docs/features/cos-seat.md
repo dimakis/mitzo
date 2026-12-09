@@ -620,8 +620,20 @@ Workers still append their own row with the Ledger tool, now with optional
 `task`, `telosItemId` and `prs`. Reads of the Workers ledger (HTTP and Ledger
 tool) add `runtime[chatId]`, derived at read time and never stored: `state`
 (`busy` while a turn runs or waits on you, `idle` with a live session and no
-turn, `offline` with no live session), `lastActivityAt`, `title`, the chat's
-Telos item and the PRs it owns in the Merge queue.
+turn, `offline` with no live session), `lastActivityAt`, `title`, `context`,
+the chat's Telos item and the PRs it owns in the Merge queue.
+
+`context` (`ChatContextReading`) is the worker's context use and completed
+compactions: `percent` and `fraction` from the same reading the meters and the
+term's rotation trigger use, `compactions` and `lastCompactedAt` from at most
+512 `context_compaction` events (`compactionsTruncated` past that). Only the
+Claude SDK records compactions; for other runtimes `compactions` is null (not
+reported), never 0. `server/chat-context-reading.ts` owns the reading, which
+`observeSeatTerm`, `GET /api/sessions/:id/context` (now with `compactions`,
+`compactionsTruncated`, `lastCompactedAt`) and AgentCommunication `list` share.
+It changes every turn, so it is not in the term's per-turn snapshot; the term
+reads it with the Ledger tool. A failed reading is logged
+(`chat_context_unavailable`) and leaves `context` null.
 
 ### Needs you: owners away from ready PRs
 

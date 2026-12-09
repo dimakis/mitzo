@@ -10,6 +10,7 @@ import {
   type SeatLedgerEntryData,
   type SeatLedgerView,
   type SeatWorkerRuntime,
+  type ChatContextReading,
   type SessionActivity,
   type StoredSeatLedgerName,
 } from '@mitzo/protocol';
@@ -356,6 +357,8 @@ export interface SeatChatRuntimeSource {
     chatId: string,
   ):
     { title: string | null; telosItemId: string | null; lastActivityAt: number | null } | undefined;
+  /** Context use and compactions (readChatContext); null when unknown. */
+  context(chatId: string): ChatContextReading | null;
 }
 export function chatRuntimeState(
   source: SeatChatRuntimeSource,
@@ -390,6 +393,7 @@ export function withWorkerRuntime<L extends StoredSeatLedgerName>(
     runtime[chatId] = {
       chatId,
       ...chatRuntimeState(source, chatId),
+      context: source.context(chatId),
       telosItemId: entry.data.telosItemId ?? source.session(chatId)?.telosItemId ?? null,
       prs: [...new Set([...owned, ...(entry.data.prs ?? [])])],
     };
