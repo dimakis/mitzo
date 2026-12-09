@@ -6,6 +6,7 @@ import {
   type ExplicitLocalInventory,
 } from '../lib/explicit-local-chat';
 import { apiFetch } from '../lib/api-fetch';
+import { chatRuntimeRoutes } from '@mitzo/client';
 import { RepositoryChatPicker } from './RepositoryChatPicker';
 
 /** Existing ordinary preview/preparation controls, scoped to this fresh participant. */
@@ -22,9 +23,7 @@ export function ConversationRepositoryPicker({
   useEffect(() => {
     const controller = new AbortController();
     setError(undefined);
-    void apiFetch('/api/chat/runtime/capabilities?workspaceDefaults=1', {
-      signal: controller.signal,
-    })
+    void apiFetch(chatRuntimeRoutes.capabilities(), { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw Error('Execution choices are unavailable.');
         return ExplicitLocalInventorySchema.parse(await response.json());

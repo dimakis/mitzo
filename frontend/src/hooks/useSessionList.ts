@@ -5,6 +5,7 @@ import type { SessionRemovalOptions } from '../types/sandboxes';
 import { renameSession as renameSessionApi } from '../lib/rename-session';
 import { apiFetch } from '../lib/api-fetch';
 import { eventBus } from '../lib/event-bus-singleton';
+import { sessionRoutes } from '@mitzo/client';
 import type { SessionActivity } from './useSessionOverview';
 import { isSessionActivityActive } from '../lib/session-attention';
 import { ListCache, SupersededListRequest } from '../lib/list-cache';
@@ -169,7 +170,7 @@ export function useSessionList(): UseSessionListReturn {
   const loadMore = useCallback(() => {
     if (loadingMore || !hasMore) return;
     setLoadingMore(true);
-    apiFetch(`/api/sessions?offset=${nextOffset.current}`)
+    apiFetch(sessionRoutes.list({ offset: nextOffset.current }))
       .then((response) => {
         if (!response.ok) throw new Error(`Sessions request failed (${response.status})`);
         return response.json();
@@ -186,17 +187,14 @@ export function useSessionList(): UseSessionListReturn {
   }, [loadingMore, hasMore]);
 
   const dismissSession = useCallback((id: string, options: SessionRemovalOptions = {}) => {
-    return apiFetch(
-      `/api/sessions/${encodeURIComponent(id)}${options.archive ? '?archive=1' : ''}`,
-      {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          cleanupToken: options.cleanupToken,
-          removalOperationId: options.removalOperationId,
-        }),
-      },
-    )
+    return apiFetch(sessionRoutes.remove(id, { archive: options.archive }), {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cleanupToken: options.cleanupToken,
+        removalOperationId: options.removalOperationId,
+      }),
+    })
       .then((response) => {
         if (response.ok) {
           removeConversationPins(id);
@@ -213,7 +211,7 @@ export function useSessionList(): UseSessionListReturn {
   }, []);
 
   const clearAll = useCallback(() => {
-    return apiFetch('/api/sessions', { method: 'DELETE' })
+    return apiFetch(sessionsUrl, { method: 'DELETE' })
       .then((response) => {
         if (!response.ok) return false;
         removeConversationPins();

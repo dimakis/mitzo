@@ -7,6 +7,7 @@ import {
   type SessionLaunchRecord,
 } from '@mitzo/protocol';
 import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
+import { sessionLaunchRoutes } from '@mitzo/client';
 import { HomeDialog } from './HomeDialog';
 import { UiIcon } from './UiIcon';
 import { ShareButton } from './ShareButton';
@@ -211,8 +212,8 @@ export function LaunchReview({
       const edits = frozen.current ?? { title, prompt, configuration, saveAsDefault };
       const response = await apiFetch(
         create
-          ? '/api/session-launch/requests/start'
-          : `/api/session-launch/requests/${encodeURIComponent(request.proposalId)}/${action}`,
+          ? sessionLaunchRoutes.start()
+          : sessionLaunchRoutes.decide(request.proposalId, action),
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -454,14 +455,11 @@ export function SessionLaunchCards({
     setResuming(request.proposalId);
     setResumeError(null);
     try {
-      const response = await apiFetch(
-        `/api/session-launch/requests/${encodeURIComponent(request.proposalId)}/${operation}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ expectedRevision: request.revision }),
-        },
-      );
+      const response = await apiFetch(sessionLaunchRoutes.decide(request.proposalId, operation), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedRevision: request.revision }),
+      });
       const result = await response.json();
       if (!response.ok)
         throw Error(
