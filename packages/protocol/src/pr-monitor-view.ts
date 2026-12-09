@@ -410,11 +410,13 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   // never presented as current unless the last refresh is complete and recent.
   // Watch-owned states come first, so a pending Stop, an expired Watch or a
   // paused chat never renders as a failing "Blocked" dependency.
-  // A Watch expired only for wakes (its owner login lapsed) is still observed:
-  // consent keeps reading GitHub, so its evidence keeps its own freshness.
-  const refExpired = s.watch?.expiresAt != null && s.watch.expiresAt <= now;
+  // Only a standing Watch (reference without an expiry) is still observed
+  // after its owner login lapses: consent keeps reading GitHub, so its
+  // evidence keeps its own freshness. A legacy bounded Watch stops being
+  // observed when its login is revoked, so it falls back to retained evidence.
   const observing =
-    watch.state === 'on' || (watch.state === 'expired' && ownerLapsed && !refExpired);
+    watch.state === 'on' ||
+    (watch.state === 'expired' && ownerLapsed && s.watch?.expiresAt === null);
   let freshness: PrFreshness;
   if (!observing)
     freshness =

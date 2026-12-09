@@ -131,6 +131,19 @@ describe('describePrMonitor', () => {
     // A bounded Watch reference that itself expired is not observed any more.
     const ended = describePrMonitor(prProjectionFixture({ now, watch: 'expired' }), now);
     expect(ended.freshness.state).toBe('stale');
+    // A legacy bounded Watch (reference with an expiry) whose login was revoked
+    // before that expiry is no longer observed either: its retained evidence
+    // and authority_unavailable diagnostic never read as Current or Blocked.
+    const bounded = prProjectionFixture({ now });
+    bounded.subscription.watch = { ...bounded.subscription.watch!, expiresAt: now + 3_600_000 };
+    bounded.watchOwnerCurrent = false;
+    bounded.refreshState = 'blocked';
+    bounded.diagnostic = { code: 'authority_unavailable', stage: 'read', nextRefreshAt: null };
+    const legacy = describePrMonitor(bounded, now);
+    expect(legacy.watch.state).toBe('expired');
+    expect(legacy.watchAction.kind).toBe('renew');
+    expect(legacy.freshness.state).toBe('stale');
+    expect(legacy.attention).not.toBe('failing');
   });
 
   it('names the Watch action, never the state, for every control state', () => {
