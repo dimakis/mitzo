@@ -41,3 +41,8 @@ analytics:
 
 limits_config:
   retention_period: 720h
+  # Loki runs in the podman VM, whose clock lags the Mac after sleep until NTP
+  # steps it. With the default 10m grace every Mitzo log line in that window
+  # was rejected as "timestamp too new" (931 errors on 9 Dec 2026). One host
+  # writes here, so accept entries up to 2h ahead of the VM clock.
+  creation_grace_period: 2h

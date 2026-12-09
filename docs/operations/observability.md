@@ -40,6 +40,13 @@ external volumes. An infrastructure-config change rolls the fingerprinted stack;
 application-only redeployments reuse its existing containers. Do not prune the Podman machine or its volumes as deployment
 cleanup. Named volumes survive container replacement; they do not replace backups.
 
+Loki runs in the Podman VM, whose clock can lag the Mac after sleep until NTP
+steps it. Loki's `creation_grace_period` is 2h rather than the default 10m so
+Mitzo log lines written in that window are kept, not rejected as "timestamp too
+new" (seen 931 times on 9 Dec 2026 in `server-stderr.log`). The local JSON log
+files are always complete. To check skew, compare Loki's HTTP `Date` header
+(`curl -sI http://127.0.0.1:3200/ready`) with the host clock.
+
 The checker has an eight-second total request deadline. It queries actual Loki
 logs and Jaeger v3 traces directly and through Grafana's data-source proxy, and
 queries MLflow experiments/runs. A retained diagnostic run tagged
