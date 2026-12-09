@@ -55,7 +55,7 @@ services:
   # Uses SQLite backend (single-writer, adequate for local dev).
   mlflow:
     container_name: mitzo-mlflow-persistent
-    image: ghcr.io/mlflow/mlflow:v2.22.0
+    image: ghcr.io/mlflow/mlflow:v3.18.0
     restart: always
     ports:
       - '5050:5000' # 5050 externally — 5000 conflicts with macOS AirPlay
