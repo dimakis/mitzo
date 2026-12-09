@@ -1,7 +1,7 @@
 # SSH host connections (spec)
 
-Status: **proposed spec, not implemented.** Telos feature `09e16e7c0f561379`.
-Implementation starts only after the open decisions at the end are answered.
+Status: **decisions recorded 9 December 2026; implementation in slices S1 to S5.**
+Telos feature `09e16e7c0f561379`. See [Decisions](#decisions).
 
 ## Why
 
@@ -370,15 +370,21 @@ an in-process SSH server fixture. One real OpenSSH `sshd` journey on an ephemera
 port proves interoperability; its availability on CI runners is checked in S2. No
 slice touches a real host before S5.
 
-## Open decisions for Dimitri
+## Decisions
 
-| #   | Decision                                         | Recommendation                                                                                                                                                                                                                                                                                |
-| --- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Which host account and sudo policy?              | **Decided 9 Dec:** dedicated `mitzo` user with a locked password, exact-named `virsh` and service sudo rules, no blanket sudo. VM configuration edits are openly root-equivalent; the controls are per-command cards, the audit record and D5 (see Sudo strategy).                            |
-| D2  | May Auto run read-only commands without a card?  | **Yes, but only operator-declared `readOnly` allowlist entries**, matched by exact argv prefix, with a `policy` audit row. Ask and Agent still card them. This follows your 7 Dec direction against Auto card noise. Nothing else skips a card.                                               |
-| D3  | Command mode for the first host?                 | `shell` mode with a card per command, plus read-only entries such as `virsh list --all`, `virsh dumpxml haos`, `journalctl -u … -n 200` and `lsusb`. Ad-hoc troubleshooting needs free-form commands. Offer `forced-command` for hosts that need a host-enforced allowlist.                   |
-| D4  | How do you get the install script onto the host? | The short enrollment URL opened in the host's browser (what worked on 9 Dec), plus copy-to-clipboard. Add the `curl … \| bash` command over Tailscale only if you want it. No password bootstrap.                                                                                             |
-| D5  | Restrict the key to Mitzo's address (`from=`)?   | Yes, the controller Mac's Tailscale address, and connect over Tailscale rather than the LAN address. A stolen key is then useless elsewhere. The cost is that it stops working if the Mac's tailnet address changes, until re-installed.                                                      |
-| D6  | Store command output in the audit?               | No: metadata only (command, exit, duration, byte counts, session), kept 180 days. Output stays in the chat transcript. Storing output would copy host secrets into another store.                                                                                                             |
-| D7  | Which SSH client implementation?                 | The `ssh2` npm library in-process: in-memory key, host-key callback, no PTY, and no influence from `~/.ssh`, agent or config. The alternative is `/usr/bin/ssh` with a per-call private agent socket, which adds a process boundary and a key-in-agent window. Lead's call unless you object. |
-| D8  | Maximum command timeout?                         | Default 30 s and maximum 120 s per connection, raisable by you to 600 s for operations such as upgrades. Longer work should be a host-side systemd unit that the agent starts and then polls.                                                                                                 |
+Dimitri decided D1 directly on 9 December 2026 in the feature lead chat, with the
+wording recorded under Sudo strategy. He decided D2 to D8 as recommended ("all as
+recommended on ssh spec", about 13:57Z on 9 December, relayed by the Mitzo seat term).
+The D5 `from=` lock is included. In D4, the typed `curl … | bash` route is not
+built unless he asks for it.
+
+| #   | Decision                                         | Decided                                                                                                                                                                                                                                                                                        |
+| --- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Which host account and sudo policy?              | **Decided 9 Dec:** dedicated `mitzo` user with a locked password, exact-named `virsh` and service sudo rules, no blanket sudo. VM configuration edits are openly root-equivalent; the controls are per-command cards, the audit record and D5 (see Sudo strategy).                             |
+| D2  | May Auto run read-only commands without a card?  | **Decided 9 Dec:** **Yes, but only operator-declared `readOnly` allowlist entries**, matched by exact argv prefix, with a `policy` audit row. Ask and Agent still card them. This follows Dimitri's 7 Dec direction against Auto card noise. Nothing else skips a card.                        |
+| D3  | Command mode for the first host?                 | **Decided 9 Dec:** `shell` mode with a card per command, plus read-only entries such as `virsh list --all`, `virsh dumpxml haos`, `journalctl -u … -n 200` and `lsusb`. Ad-hoc troubleshooting needs free-form commands. Offer `forced-command` for hosts that need a host-enforced allowlist. |
+| D4  | How do you get the install script onto the host? | **Decided 9 Dec:** The short enrollment URL opened in the host's browser (what worked on 9 Dec), plus copy-to-clipboard. Add the `curl … \| bash` command over Tailscale only if you want it. No password bootstrap.                                                                           |
+| D5  | Restrict the key to Mitzo's address (`from=`)?   | **Decided 9 Dec:** Yes, the controller Mac's Tailscale address, and connect over Tailscale rather than the LAN address. A stolen key is then useless elsewhere. The cost is that it stops working if the Mac's tailnet address changes, until re-installed.                                    |
+| D6  | Store command output in the audit?               | **Decided 9 Dec:** No: metadata only (command, exit, duration, byte counts, session), kept 180 days. Output stays in the chat transcript. Storing output would copy host secrets into another store.                                                                                           |
+| D7  | Which SSH client implementation?                 | **Decided 9 Dec:** The `ssh2` npm library in-process: in-memory key, host-key callback, no PTY, and no influence from `~/.ssh`, agent or config. The alternative is `/usr/bin/ssh` with a per-call private agent socket, which adds a process boundary and a key-in-agent window.              |
+| D8  | Maximum command timeout?                         | **Decided 9 Dec:** Default 30 s and maximum 120 s per connection, raisable by the operator to 600 s for operations such as upgrades. Longer work should be a host-side systemd unit that the agent starts and then polls.                                                                      |
