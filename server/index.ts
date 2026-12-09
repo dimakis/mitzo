@@ -86,6 +86,7 @@ import {
   setConnectionRegistry,
   setSessionChangeCallback,
   setSessionsChangedCallback,
+  setTurnInterruptionObserver,
   reconcileSessionsBackground,
 } from './chat.js';
 setAuthRevocationStore(eventStore);
@@ -152,6 +153,7 @@ import {
   terminalService,
   taskStore,
   workloadStore,
+  stoppedChatFollowUp,
 } from './app.js';
 import { createConnectionsRuntime } from './connections-runtime.js';
 import { readCodexLifecycleQueue } from './codex-chat-session.js';
@@ -646,6 +648,8 @@ healthMonitor.start();
 setSessionChangeCallback((clientId, event, sessionId) => {
   overviewEmitter.sessionChanged(clientId, event, sessionId);
 });
+
+setTurnInterruptionObserver(stoppedChatFollowUp);
 
 setSessionsChangedCallback(() => {
   sseRegistry.broadcast('sessions_changed', {});
