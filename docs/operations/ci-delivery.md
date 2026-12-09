@@ -515,10 +515,14 @@ notifications before the repair and verifies they no longer escape teardown.
 
 ## Review events and durable landing
 
-Review submissions, edits and dismissals run the credential-free
-`Centaur review event` signal. Its completion wakes the default-branch Centaur
-status writer, which reads canonical PRs and reports rather than trusting the
-signal's head, result or artifacts. Scheduled reconciliation is only a fallback;
+Review submissions, edits and dismissals, and PR opens, pushes and reopens
+targeting `main`, run the credential-free `Centaur review event` signal
+(`pull_request_review` and `pull_request`). Its completion wakes the
+default-branch Centaur status writer, which reconciles every open PR from
+canonical PRs and reports rather than trusting the signal's head, result or
+artifacts. The writer does not use `pull_request_target`: GitHub's default
+Actions policy, enforced on 2 December 2026, blocks that event in public
+repositories, and every such run ended in `startup_failure` with no jobs. Scheduled reconciliation is only a fallback;
 GitHub does not guarantee its requested interval. Both workflows must be accepted
 on the default branch before the bridge operates.
 

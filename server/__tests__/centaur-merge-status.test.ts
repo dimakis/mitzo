@@ -153,6 +153,10 @@ it('resolves fork review signals through canonical PR metadata', async () => {
 it('isolates the status identity and serializes every trigger', () => {
   const gate = readFileSync('.github/workflows/centaur-gate.yml', 'utf8');
   expect(gate).not.toContain('  pull_request_review:');
+  // GitHub's default Actions policy (enforced 2 Dec 2026) blocks
+  // pull_request_target in public repositories: every such run ended in
+  // startup_failure. PR events reach the writer through the signal instead.
+  expect(gate).not.toMatch(/^\s*pull_request_target:/m);
   expect(gate).toContain('  workflow_run:');
   expect(gate).toContain('environment: centaur-status-writer');
   expect(gate).toContain('actions/create-github-app-token@v2');
@@ -398,16 +402,12 @@ it('stacked non-default-base triggers cannot hold the trusted writer environment
   expect(condition).toBeTruthy();
   const allowed = (eventName: string, event: Record<string, unknown>) =>
     new Script(condition!).runInNewContext({ github: { event_name: eventName, event } });
-  const repository = { default_branch: 'main' };
-  expect(
-    allowed('pull_request_target', { repository, pull_request: { base: { ref: 'main' } } }),
-  ).toBe(true);
-  expect(
-    allowed('pull_request_target', {
-      repository,
-      pull_request: { base: { ref: 'unaccepted-stack' } },
-    }),
-  ).toBe(false);
+  // Stacked PRs (base other than main) never fire the PR-event signal, so
+  // their pushes cannot wake the writer or hold its queue.
+  const bridge = readFileSync('.github/workflows/centaur-review-event.yml', 'utf8');
+  expect(bridge).toMatch(
+    /\n {2}pull_request:\n {4}types: \[opened, synchronize, reopened\]\n {4}branches: \[main\]\n/,
+  );
   expect(allowed('issue_comment', { issue: {} })).toBeFalsy();
   expect(allowed('issue_comment', { issue: { pull_request: {} } })).toBeTruthy();
   expect(allowed('schedule', {})).toBe(true);
@@ -422,6 +422,10 @@ it('bridges submitted, edited and dismissed reviews without privileged PR execut
   expect(bridge).toContain('name: Centaur review event');
   expect(bridge).toContain('pull_request_review:');
   expect(bridge).toContain('types: [submitted, edited, dismissed]');
+  // pull_request, not pull_request_target: no secrets or write token, and not
+  // blocked by GitHub's default policy for public repositories.
+  expect(bridge).toMatch(/\n {2}pull_request:\n/);
+  expect(bridge).not.toMatch(/^\s*pull_request_target:/m);
   expect(bridge).toContain('permissions: {}');
   expect(bridge.replace(/^#.*$/gm, '')).not.toMatch(/secrets|checkout|uses:|environment:/);
   expect(gate).toContain('workflows: [Centaur review event]');
@@ -435,6 +439,8 @@ it('admits only review-event workflow completions to the privileged bridge', () 
   const allowed = (event: Record<string, unknown>) =>
     new Script(condition!).runInNewContext({ github: { event_name: 'workflow_run', event } });
   expect(allowed({ workflow_run: { event: 'pull_request_review' } })).toBe(true);
+  expect(allowed({ workflow_run: { event: 'pull_request' } })).toBe(true);
+  expect(allowed({ workflow_run: { event: 'pull_request_target' } })).toBe(false);
   expect(allowed({ workflow_run: { event: 'push' } })).toBe(false);
   expect(allowed({ workflow_run: { event: 'workflow_dispatch' } })).toBe(false);
 });

@@ -376,6 +376,51 @@ it('does not let a superseded failure mark a newer verified selection stale', as
   expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
 });
 
+it('lets a fresh reconciliation outrank a newer prewarm failure that finished first', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+  const first = f.store.reconcile(f.signal);
+  f.settle[0](a);
+  await first;
+  const turn = f.store.reconcile(f.signal);
+  const warm = f.store.prewarm!(f.signal);
+  f.settle[2](new KnowledgeAdapterError('builder_unavailable'));
+  await expect(warm).rejects.toThrow();
+  expect(f.store.freshness()).toMatchObject({ status: 'stale' });
+  // The turn passed the publisher's freshness barrier after the prewarm observation.
+  f.settle[1](b);
+  expect(await turn).toMatchObject({
+    sourceCommit: b.sourceCommit,
+    freshness: { status: 'current', sourceCommit: b.sourceCommit },
+  });
+  expect(f.store.freshness()).toMatchObject({ status: 'current', sourceCommit: b.sourceCommit });
+  expect(f.recorded()).toBe(b.sourceCommit);
+  // A later failure falls back to the bundle that reconciliation verified.
+  const failing = f.store.reconcile(f.signal);
+  f.settle[3](new KnowledgeAdapterError('conversion_failed'));
+  expect(await failing).toMatchObject({
+    sourceCommit: b.sourceCommit,
+    freshness: { status: 'stale', reason: 'conversion_failed' },
+  });
+});
+
+it('lets a prewarm failure that started after the last reconciliation mark it stale', async () => {
+  const f = racingFixture();
+  const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+  const first = f.store.reconcile(f.signal);
+  f.settle[0](a);
+  await first;
+  const warm = f.store.prewarm!(f.signal);
+  f.settle[1](new KnowledgeAdapterError('builder_unavailable'));
+  await expect(warm).rejects.toThrow();
+  expect(f.store.freshness()).toMatchObject({
+    status: 'stale',
+    sourceCommit: a.sourceCommit,
+    reason: 'builder_unavailable',
+  });
+});
+
 it('does not let a superseded prewarm failure regress a newer failure age', async () => {
   const f = racingFixture();
   const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
