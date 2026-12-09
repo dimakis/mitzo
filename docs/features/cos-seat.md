@@ -626,14 +626,18 @@ the chat's Telos item and the PRs it owns in the Merge queue.
 `context` (`ChatContextReading`) is the worker's context use and completed
 compactions: `percent` and `fraction` from the same reading the meters and the
 term's rotation trigger use, `compactions` and `lastCompactedAt` from at most
-512 `context_compaction` events (`compactionsTruncated` past that). Only the
-Claude SDK records compactions; for other runtimes `compactions` is null (not
-reported), never 0. `server/chat-context-reading.ts` owns the reading, which
+512 `context_compaction` events (`compactionsTruncated` past that), counted by
+the compaction history's own rule (`compactionLifecycle`: a string id and a
+known phase), so the count and the history never disagree. Only the Claude SDK
+records compactions; for other runtimes `compactions` is null (not reported),
+never 0. `server/chat-context-reading.ts` owns the reading, which
 `observeSeatTerm`, `GET /api/sessions/:id/context` (now with `compactions`,
 `compactionsTruncated`, `lastCompactedAt`) and AgentCommunication `list` share.
 It changes every turn, so it is not in the term's per-turn snapshot; the term
 reads it with the Ledger tool. A failed reading is logged
-(`chat_context_unavailable`) and leaves `context` null.
+(`chat_context_unavailable`) and leaves `context` null. The context route never
+loses its meter to it: a failed compaction read still returns `contextUsage`,
+with `compactions: null` and `compactionsError: 'chat_context_unavailable'`.
 
 ### Needs you: owners away from ready PRs
 

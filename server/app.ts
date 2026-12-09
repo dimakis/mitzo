@@ -215,7 +215,7 @@ import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-r
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
-import { readChatContext } from './chat-context-reading.js';
+import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
@@ -3847,18 +3847,17 @@ app.get('/api/sessions/:id/context', (req, res) => {
     res.status(404).json({ error: 'Session not found' });
     return;
   }
-  const { contextUsage } = sessionListMetadata(
-    meta,
-    eventStore.getLatestEvent(meta.sessionId, 'token_update'),
+  res.json(
+    sessionContextResponse(eventStore, meta, (error) =>
+      // The meter is still served; only the compaction fields are unavailable.
+      log.warn('Session compaction count unavailable', {
+        stage: 'session_context',
+        code: 'chat_context_unavailable',
+        sessionId: meta.sessionId,
+        err: error,
+      }),
+    ),
   );
-  const reading = readChatContext(eventStore, meta.sessionId);
-  res.json({
-    sessionId: meta.sessionId,
-    contextUsage: contextUsage ?? null,
-    compactions: reading?.compactions ?? null,
-    compactionsTruncated: reading?.compactionsTruncated ?? false,
-    lastCompactedAt: reading?.lastCompactedAt ?? null,
-  });
 });
 
 app.get(
