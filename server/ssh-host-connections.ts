@@ -31,7 +31,13 @@ const SshHostAddressSchema = z
 const CommandEntrySchema = z
   .object({
     label: z.string().trim().min(1).max(120),
-    argvPrefix: z.array(z.string().min(1).max(256)).min(1).max(16),
+    /**
+     * Allowlist mode admits a structured argv starting with this list (still
+     * carded). A `readOnly` entry skips the card only in Auto, and only for an
+     * argv element-for-element equal to it: appended arguments can make a
+     * read command destructive.
+     */
+    argv: z.array(z.string().min(1).max(256)).min(1).max(16),
     /** Operator-declared read-only; never inferred from command text. */
     readOnly: z.boolean(),
   })
@@ -82,6 +88,8 @@ export interface SshHostConnection extends ParsedSshHostInput {
   revision: number;
   status: 'pending_install' | 'active' | 'disabled' | 'host_key_changed' | 'deleted';
   publicKey: string;
+  /** 1 for the first key; each rotation increments it and changes the tag. */
+  keyGeneration: number;
   commentTag: string;
   hostKey: PinnedHostKey | null;
   credentialRef: VaultReference;
@@ -210,7 +218,8 @@ export class SshHostConnections {
       throw new SshHostConnectionError('destination_blocked');
 
     const id = randomUUID();
-    const commentTag = sshHostCommentTag(this.options.namespace, id);
+    const keyGeneration = 1;
+    const commentTag = sshHostCommentTag(this.options.namespace, id, keyGeneration);
     const keypair = this.generateKeypair(commentTag);
     let credentialRef: VaultReference;
     try {
@@ -237,6 +246,7 @@ export class SshHostConnections {
       revision: 1,
       status: 'pending_install',
       publicKey: keypair.publicKey,
+      keyGeneration,
       commentTag,
       hostKey: null,
       credentialRef,

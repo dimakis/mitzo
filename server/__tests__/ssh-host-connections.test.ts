@@ -64,8 +64,11 @@ describe('SSH host keys', () => {
 
   it('renders a restricted authorized_keys line pinned to the controller address', () => {
     const { publicKey } = generateSshHostKeypair('t');
-    const tag = sshHostCommentTag('default', '5f0c3c1e-0d6a-4f0e-9d4b-2a1b3c4d5e6f');
-    expect(tag).toBe('mitzo-default-5f0c3c1e-0d6a-4f0e-9d4b-2a1b3c4d5e6f');
+    const id = '5f0c3c1e-0d6a-4f0e-9d4b-2a1b3c4d5e6f';
+    const tag = sshHostCommentTag('default', id, 1);
+    expect(tag).toBe(`mitzo-default-${id}-k1`);
+    // A rotated key gets its own tag, so its line never collides with the old one.
+    expect(sshHostCommentTag('default', id, 2)).toBe(`mitzo-default-${id}-k2`);
     expect(renderAuthorizedKeysLine({ publicKey, tag, from: ['100.100.9.9', 'fd7a::1'] })).toBe(
       `restrict,from="100.100.9.9,fd7a::1" ${publicKey} ${tag}`,
     );
@@ -76,12 +79,16 @@ describe('SSH host keys', () => {
 
   it('refuses option injection through the from list, tag or key', () => {
     const { publicKey } = generateSshHostKeypair('t');
-    const tag = sshHostCommentTag('default', 'abc');
+    const tag = sshHostCommentTag('default', 'abc', 1);
     for (const from of [['1.2.3.4",command="/bin/sh'], ['host.example'], ['10.0.0.1 x']])
       expect(() => renderAuthorizedKeysLine({ publicKey, tag, from })).toThrow();
     expect(() => renderAuthorizedKeysLine({ publicKey, tag: 'mitzo x', from: [] })).toThrow();
     expect(() => renderAuthorizedKeysLine({ publicKey: 'ssh-rsa AAAA', tag, from: [] })).toThrow();
-    expect(() => sshHostCommentTag('Bad Namespace', 'abc')).toThrow();
+    expect(() => sshHostCommentTag('Bad Namespace', 'abc', 1)).toThrow();
+    expect(() => sshHostCommentTag('default', 'abc', 0)).toThrow();
+    expect(() =>
+      renderAuthorizedKeysLine({ publicKey, tag: 'mitzo-default-abc', from: [] }),
+    ).toThrow();
   });
 });
 
@@ -143,7 +150,8 @@ describe('SSH host connection input', () => {
     { fromRestriction: ['ha.example'] },
     { commandPolicy: { defaultTimeoutSeconds: 200, maxTimeoutSeconds: 120 } },
     { commandPolicy: { maxTimeoutSeconds: 601 } },
-    { commandPolicy: { entries: [{ label: 'x', argvPrefix: [], readOnly: true }] } },
+    { commandPolicy: { entries: [{ label: 'x', argv: [], readOnly: true }] } },
+    { commandPolicy: { entries: [{ label: 'x', argvPrefix: ['lsusb'], readOnly: true }] } },
   ])('rejects %o', (override) => {
     expect(SshHostInputSchema.safeParse({ ...input, ...override }).success).toBe(false);
   });
@@ -163,10 +171,11 @@ describe('SSH host connections', () => {
       revision: 1,
       hostKey: null,
       address: '100.100.1.2',
-      commentTag: `mitzo-default-${created.id}`,
+      keyGeneration: 1,
+      commentTag: `mitzo-default-${created.id}-k1`,
     });
     expect(created.authorizedKeysLine).toBe(
-      `restrict,from="100.100.9.9" ${created.publicKey} mitzo-default-${created.id}`,
+      `restrict,from="100.100.9.9" ${created.publicKey} mitzo-default-${created.id}-k1`,
     );
     expect(created).not.toHaveProperty('credentialRef');
     expect(service.get(created.id)).toEqual(created);
