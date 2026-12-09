@@ -164,8 +164,31 @@ read. Measured in the PR, not assumed.
 default). `SeatWorkerRotationPolicy` is a **separate** strict schema,
 `{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90}`. `SeatRotationPolicy`
 (terms) stays `auto | manual`, so no term can be switched off by accident. The
-default is `{auto, 65}` (decisions 1 and 2). Edited in Seat info → Edit seat,
-beside the term rotation rule.
+default is `{auto, 65}` (decisions 1 and 2).
+
+**Operator-configurable threshold (decision 9).** The operator sets the worker
+threshold in the UI: Seat info → Edit seat → **Worker rotation**, beside the
+term rotation rule. It takes the mode and any whole percentage (60, 70, 85, …).
+The default is 65.
+
+- **Schema:** `contextPercent` is `z.number().int().min(50).max(90)`. The
+  server refuses anything else (49, 91, 65.5, a string) with `seat_invalid`,
+  naming the field and the bounds, and the editor's numeric input carries the
+  same `min`/`max`/`step` so the operator cannot submit it. It is saved like
+  any seat edit (`PATCH /api/seats/:id`, `expectedRevision`), and the stored
+  null still means the default, so a seat that never chose keeps following it.
+- **Warning above 80%.** The editor shows an inline warning, not a block:
+  "Above 80%, the flush turn itself uses context, so a worker may compact before
+  it finishes handing over." The flush adds a row write and pushes, typically a
+  few points, and one CI log can add 10–15.
+- **Takes effect** at the next 30 s tick for every worker of the seat; a
+  rotation already open keeps the threshold it was planned under.
+- **Tests:** protocol schema bounds (49, 50, 65, 90, 91, a non-integer); the
+  seat route refusing out-of-range values and round-tripping null as the
+  default; `rotationDue` honouring 60, 70 and 85; and a component test of the
+  editor (bounds attributes, the warning shown at 81 and hidden at 80, a refused
+  save kept as a draft). The bounds and warning test run at unit and component
+  level, so no browser journey.
 
 `rotationDue` keeps its signature and only ever sees `auto` or `manual`: the
 worker subject never evaluates a worker of an `off` seat (no observation, no
@@ -507,9 +530,11 @@ ids, and is visible as an Incident or rotation status; none is swallowed.
    `succeedWorker`, moves, receipts, failure tests above.
 4. **Retirement:** routing through lineage, read-only guard, `seatRetired` list
    filter (retired workers and former terms), runtime close.
-5. **UI and activation:** Workers meters, Seat info lineage and policy editor,
-   the manual Rotate action and Needs you items (manual rotation, Telos
-   reassignment); switch the default to `auto` at 65%.
+5. **UI and activation:** Workers meters, Seat info lineage and the Worker
+   rotation editor (mode and threshold, with the bounds and the warning above
+   80%), the manual Rotate action and Needs you items (manual rotation, Telos
+   reassignment); switch the default to `auto` at 65%. The schema bounds and
+   their tests land with the policy in PR 2.
 
 ## Decisions
 
@@ -520,10 +545,17 @@ The term relayed it to this worker (message `53bcbca9`); the source message was
 read back from the CoS chat on 9 Dec. His approval covers the eight answers
 below. Later revisions for Centaur review findings are implementation detail
 within those answers (index migration, hold, separate worker policy schema),
-with two extensions that this PR's review covers: decision 4 now also sends
-local-only commits to the handover branch, not just uncommitted work, so a
-rotation never moves a PR head; and the merge-queue feed fallback for hand
-takeovers follows the CoS's 13:03Z evidence.
+with two extensions: decision 4 now also sends local-only commits to the
+handover branch, not just uncommitted work, so a rotation never moves a PR
+head; and the merge-queue row re-own and feed fallback for hand takeovers
+follow the CoS's 13:03Z evidence.
+
+Dimitri accepted both extensions and added decision 9 later on 9 Dec, in his
+own message in the same chat (event seq 9188576): "yea, I like a and b but I
+want it to be configurable. so at 60 or 70 or 85, whatever I choose". The
+50–90 bounds and the warning above 80% were proposed by the CoS term with that
+relay; they are not his words. If he wants a wider range, only the schema
+bound changes.
 
 Decisions:
 
@@ -532,7 +564,7 @@ Decisions:
 3. **Former terms are hidden too:** the default chat list leaves out former terms
    and retired workers alike, behind one "Show retired" filter.
 4. **Uncommitted work at flush:** a WIP commit pushed to `handover/<id>`, never
-   to a PR branch, so it starts no CI or Centaur cycle. (Extended in review:
+   to a PR branch, so it starts no CI or Centaur cycle. (Extended, and accepted by Dimitri:
    local-only commits go there too; see the provenance note above.)
 5. **Repository workspace:** successors start in a fresh workspace and attach the
    pushed branches. Workspace transfer is not planned.
@@ -542,3 +574,7 @@ Decisions:
    stuck worker may be mid-push or mid-merge.
 8. **Landing authority:** a called landing turn carries over to the successor
    through `landing`.
+9. **Operator-configurable threshold:** the operator picks the worker rotation
+   threshold in Seat settings, any whole percentage (default 65; bounds 50–90
+   with a warning above 80%, as proposed by the CoS). See
+   [Seat setting](#seat-setting).
