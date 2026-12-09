@@ -55,12 +55,14 @@ logged.
    bound login expires, the runtime stops as `operator_login_expired`. The
    requesting chat or seat is woken and a Needs-you item is raised (separate
    change, decision (a)).
-6. **Observable.** Structured `auth` logs: `operator_login_created`,
-   `operator_login_renewed` (a login presented while another current login was
-   valid), `operator_login_expired` and `operator_login_revoked`, plus
+6. **Observable.** Structured `auth` logs: `operator_login_created` (with
+   `otherCurrentLogins`; more than zero means a renewal, because Face ID logins
+   omit the old credential), `operator_login_expired` and
+   `operator_login_revoked` (with `bound`, the transports and runtimes that
+   relied on the login; warn when nonzero), plus
    `owned_runtime_authority_rebound` with a runtime count. Logs carry a one-way
-   login reference (a SHA-256 prefix of the login ID), `expiresAt`, `method` and
-   counts. No token, passphrase or raw login ID.
+   login reference (a salted SHA-256 prefix of the login ID), `expiresAt` and
+   counts. No token, passphrase or raw login ID. Delivered in #1612.
 
 ## Invariants
 
