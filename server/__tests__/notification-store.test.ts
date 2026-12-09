@@ -188,6 +188,80 @@ describe('notification archive', () => {
   });
 });
 
+describe('unanswered questions', () => {
+  const question = {
+    ...approval,
+    id: 'permission:q1',
+    kind: 'question' as const,
+    title: 'A session has a question',
+    permId: 'q1',
+  };
+  const needsQuery = InboxQuery.parse({ view: 'needs', limit: 50 });
+
+  it('keeps an expired question in Needs you until it is dismissed', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      store.record(question, 1000);
+      store.record(approval, 1000);
+      store.expire(2001);
+      // The live card is gone and grants nothing, but the question still waits.
+      expect(store.get(question.id)).toMatchObject({ resolution: 'expired', unanswered: true });
+      expect(store.get(approval.id)?.unanswered).toBeUndefined();
+      expect(store.feed('needs', 2001).items.map((i) => i.id)).toEqual([question.id]);
+      expect(store.needsAttentionCount(2001)).toBe(1);
+      expect(store.inboxFeed(needsQuery, 2001).items.map((i) => i.id)).toEqual([question.id]);
+      // Bulk clean-up keeps it; an explicit dismissal (archive) removes it.
+      expect(store.archiveResolved(2100)).toBe(1);
+      expect(store.needsAttentionCount(2100)).toBe(1);
+      expect(store.archive(question.id, 2200)).toBe(true);
+      expect(store.needsAttentionCount(2200)).toBe(0);
+      expect(store.restore(question.id)).toBe(true);
+      expect(store.needsAttentionCount(2300)).toBe(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('keeps a question lost at restart, but not a cancelled or answered one', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      for (const id of ['q1', 'q2', 'q3'])
+        store.record({ ...question, id: `permission:${id}`, permId: id, expiresAt: 9000 }, 1000);
+      store.resolvePermission('q2', 'cancelled', 1100);
+      store.resolvePermission('q3', 'allowed', 1100);
+      store.reconcilePermissions(() => false, 1200);
+      expect(store.feed('needs', 1200).items.map((i) => i.id)).toEqual(['permission:q1']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('does not resurrect questions that expired before the upgrade', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'notification-unanswered-'));
+    const path = join(dir, 'state.db');
+    const legacy = new Database(path);
+    legacy.exec(`CREATE TABLE notifications (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, perm_id TEXT, created_at INTEGER NOT NULL,
+      expires_at INTEGER, data TEXT NOT NULL, read_at INTEGER, resolved_at INTEGER, resolution TEXT,
+      delivery_at INTEGER, delivery_status TEXT, delivery_attempts INTEGER NOT NULL DEFAULT 0
+    )`);
+    legacy
+      .prepare(
+        "INSERT INTO notifications (id, kind, perm_id, created_at, expires_at, data, resolved_at, resolution) VALUES (?, 'question', 'old', 1000, 2000, ?, 2000, 'expired')",
+      )
+      .run('permission:old', JSON.stringify({ ...question, id: 'permission:old', permId: 'old' }));
+    legacy.close();
+    const store = new NotificationStore(path);
+    try {
+      expect(store.needsAttentionCount(3000)).toBe(0);
+      expect(store.get('permission:old')?.unanswered).toBeUndefined();
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true });
+    }
+  });
+});
+
 describe('derived feed columns', () => {
   const query = (patch: Partial<InboxQuery>) =>
     InboxQuery.parse({ view: 'all', limit: 50, ...patch });

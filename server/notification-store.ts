@@ -10,7 +10,11 @@ import type {
 // Feed predicates read columns derived from `data` by SQLite triggers, so list,
 // count and source queries never parse every record's JSON (inbox Markdown
 // included). The triggers own consistency: every write of `data` re-derives them.
-const needs = "resolved_at IS NULL AND (kind IN ('approval','question') OR needs_attention=1)";
+/** Live requests: pending decisions and Inbox records that still need attention. */
+const live = "resolved_at IS NULL AND (kind IN ('approval','question') OR needs_attention=1)";
+/** Needs you: live requests plus questions whose card expired unanswered. Those
+ * grant nothing; they stay until the operator dismisses (archives) them. */
+const needs = `((${live}) OR unanswered=1)`;
 
 /** inbox_ref: 0 = no inbox source (visible), 1 = named source (current policy
  * decides), anything else (malformed record or filename, NULL) = never visible.
@@ -39,6 +43,7 @@ interface Row {
   resolved_at: number | null;
   resolution: NotificationResolution | null;
   archived_at: number | null;
+  unanswered: number;
 }
 function item(row: Row): MitzoNotification {
   return {
@@ -47,6 +52,7 @@ function item(row: Row): MitzoNotification {
     resolvedAt: row.resolved_at,
     resolution: row.resolution,
     archivedAt: row.archived_at,
+    ...(row.unanswered === 1 ? { unanswered: true } : {}),
   };
 }
 /** Local-authoritative shared state; read receipts never grant or resolve permissions. */
@@ -105,6 +111,10 @@ export class NotificationStore {
       this.db.exec('ALTER TABLE notifications ADD COLUMN inbox_source_path TEXT');
     if (!columns.some((column) => column.name === 'alerted_at'))
       this.db.exec('ALTER TABLE notifications ADD COLUMN alerted_at INTEGER');
+    // Existing rows start answered (0): questions that expired before this
+    // column existed are history, not new Needs you items.
+    if (!columns.some((column) => column.name === 'unanswered'))
+      this.db.exec('ALTER TABLE notifications ADD COLUMN unanswered INTEGER NOT NULL DEFAULT 0');
     this.db.transaction(() => {
       const missing = (
         [
@@ -136,8 +146,9 @@ export class NotificationStore {
         WHERE resolved_at IS NULL AND expires_at IS NOT NULL;
       CREATE INDEX IF NOT EXISTS notifications_live_permissions ON notifications(perm_id)
         WHERE perm_id IS NOT NULL AND resolved_at IS NULL;
-      CREATE INDEX IF NOT EXISTS notifications_needs_attention_v2 ON notifications(created_at DESC, id)
-        WHERE archived_at IS NULL AND (${needs});
+      DROP INDEX IF EXISTS notifications_needs_attention_v2;
+      CREATE INDEX IF NOT EXISTS notifications_needs_attention_v3 ON notifications(created_at DESC, id)
+        WHERE archived_at IS NULL AND ${needs};
       CREATE INDEX IF NOT EXISTS notifications_inbox_agent ON notifications(inbox_agent)
         WHERE inbox_agent IS NOT NULL;
     `);
@@ -355,7 +366,7 @@ export class NotificationStore {
   expire(now = Date.now()): number {
     return this.db
       .prepare(
-        "UPDATE notifications SET resolved_at=?, resolution='expired', delivery_status='cancelled' WHERE (perm_id IS NOT NULL OR id LIKE 'seat-access:%') AND resolved_at IS NULL AND expires_at <= ?",
+        "UPDATE notifications SET resolved_at=?, resolution='expired', delivery_status='cancelled', unanswered=CASE WHEN kind='question' THEN 1 ELSE unanswered END WHERE (perm_id IS NOT NULL OR id LIKE 'seat-access:%') AND resolved_at IS NULL AND expires_at <= ?",
       )
       .run(now, now).changes;
   }
@@ -373,9 +384,11 @@ export class NotificationStore {
   resolvePermission(permId: string, resolution: NotificationResolution, now = Date.now()): number {
     return this.db
       .prepare(
-        "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled' WHERE perm_id=? AND resolved_at IS NULL",
+        // Expiry (including a card lost at restart) leaves a question
+        // unanswered; cancellation and answers do not.
+        "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled', unanswered=CASE WHEN kind='question' AND ?='expired' THEN 1 ELSE unanswered END WHERE perm_id=? AND resolved_at IS NULL",
       )
-      .run(now, resolution, permId).changes;
+      .run(now, resolution, resolution, permId).changes;
   }
   resolveSessionNotice(
     id: string,
@@ -411,7 +424,7 @@ export class NotificationStore {
         .prepare(
           `UPDATE notifications SET archived_at=COALESCE(archived_at, ?),
       delivery_status='cancelled' WHERE id=? AND
-      NOT (${needs})`,
+      NOT (${live})`,
         )
         .run(now, id).changes > 0
     );
