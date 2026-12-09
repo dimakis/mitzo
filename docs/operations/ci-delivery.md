@@ -533,8 +533,11 @@ run. Because the schedule and an event run can overlap on one PR, each status
 records in its target URL when its reading started (GitHub's `Date` header on the
 PR read, one clock for every runner). A later reading's status is never
 overwritten by an earlier one, so a deleted or edited report is still picked up;
-within the same second the stricter verdict wins. The scheduled run is
-best-effort; GitHub can delay it.
+within the same second the stricter verdict wins. An unchanged verdict is never
+rewritten (rewrites would spend the shared quota and approach GitHub's
+1000-statuses-per-commit cap), so before publishing `success` the writer re-reads
+the reports and publishes only if the approving report is still the latest and
+unchanged. The scheduled run is best-effort; GitHub can delay it.
 
 The writer does not use `pull_request_target`: GitHub's default Actions policy,
 enforced on 2 December 2026, blocks that event in public repositories, and every

@@ -29,6 +29,9 @@ let failingWrite = 0;
 let attemptedWrites = 0;
 // When true, listing open PRs fails (transient error or rate limit).
 let failingList = false;
+// Reviews returned from the second review read onward (null: unchanged), to
+// model a review changing while a run is in flight.
+let laterReviews: Partial<typeof review>[] | null = null;
 // Run warnings (core.warning) and notices (core.notice) from the latest execute().
 const warnings: string[] = [];
 const notices: string[] = [];
@@ -40,6 +43,7 @@ beforeEach(() => {
   failingWrite = 0;
   attemptedWrites = 0;
   failingList = false;
+  laterReviews = null;
 });
 
 async function execute(
@@ -56,6 +60,7 @@ async function execute(
   const statuses: { state: string; sha: string; context: string }[] = [];
   reconciled.length = 0;
   let reads = 0;
+  let reviewReads = 0;
   let writes = 0;
   const github = {
     rest: {
@@ -95,7 +100,8 @@ async function execute(
         listParams.push(params ?? {});
       }
       if (endpoint === 'pulls' && failingList) throw new Error('Server Error');
-      return endpoint === 'reviews' ? records : endpoint === 'pulls' ? openPulls : [];
+      if (endpoint === 'reviews') return reviewReads++ && laterReviews ? laterReviews : records;
+      return endpoint === 'pulls' ? openPulls : [];
     },
   };
   warnings.length = 0;
@@ -440,6 +446,12 @@ it.each([
   // Legacy statuses without a revision are replaced when they differ.
   [prior('failure'), 'success', true],
   [prior('success'), 'success', false],
+  // An unchanged verdict is never rewritten, whatever its revision: rewriting
+  // it every run would spend the shared quota and pile up statuses towards
+  // GitHub's 1000-per-commit cap.
+  [prior('success', undefined, rev - 1000), 'success', false],
+  [prior('failure', undefined, rev - 1000), 'failure', false],
+  [prior('pending', undefined, rev - 1000), 'pending', false],
 ] as const)('orders status writes by reading time %#', async (existing, mine, writes) => {
   const records =
     mine === 'pending'
@@ -453,6 +465,25 @@ it.each([
       new RegExp(`#centaur-rev=${rev}$`),
     );
   }
+});
+
+it('never publishes success once the approving report has changed mid-run', async () => {
+  // Unchanged verdicts are not rewritten, so a newer run that agrees with the
+  // existing failure leaves no newer revision behind. An overlapping older
+  // reading that saw the LGTM before it was dismissed must therefore re-check
+  // the report before it may publish success.
+  laterReviews = [{ ...review, state: 'DISMISSED' }];
+  const statuses = await execute([review], head, head, '', {}, [
+    prior('failure', undefined, rev - 1000),
+  ]);
+  expect(statuses).toEqual([]);
+});
+
+it('publishes success when the approving report is unchanged on re-check', async () => {
+  const statuses = await execute([review], head, head, '', {}, [
+    prior('failure', undefined, rev - 1000),
+  ]);
+  expect(statuses.map((s) => s.state)).toEqual(['success']);
 });
 
 it('withdraws success when the LGTM report is deleted', async () => {

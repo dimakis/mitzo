@@ -131,8 +131,6 @@ jobs:
             const comments = await github.paginate(github.rest.issues.listComments,
               {...repo, issue_number: number, per_page: 100});
             const reviewer = (process.env.CENTAUR_REVIEWER_LOGIN?.trim() || context.repo.owner).toLowerCase();
-            const reports = [...reviews, ...comments].filter(r =>
-              r.user?.login?.toLowerCase() === reviewer && r.body?.includes('## Centaur Review'));
             const timestamp = r => {
               const times = [r.submitted_at, r.created_at, r.updated_at]
                 .filter(value => value !== undefined && value !== null)
@@ -140,8 +138,13 @@ jobs:
               return !times.length || times.some(value => !Number.isFinite(value)) ?
                 NaN : Math.max(...times);
             };
+            // Trusted Centaur reports, oldest first.
+            const reportsIn = (reviewList, commentList) => [...reviewList, ...commentList]
+              .filter(r => r.user?.login?.toLowerCase() === reviewer &&
+                r.body?.includes('## Centaur Review'))
+              .sort((a, b) => timestamp(a) - timestamp(b));
+            const reports = reportsIn(reviews, comments);
             const chronologyKnown = reports.every(r => Number.isFinite(timestamp(r)));
-            reports.sort((a, b) => timestamp(a) - timestamp(b));
             const latest = reports.at(-1);
             const unambiguous = chronologyKnown && latest &&
               (reports.length === 1 || timestamp(latest) !== timestamp(reports.at(-2)));
@@ -187,17 +190,33 @@ jobs:
             // from a later reading is never overwritten by an earlier one, so a
             // deleted or edited report, which makes no report timestamp newer, is
             // still picked up. In the same second the stricter verdict wins.
-            // Legacy statuses carry no revision.
+            // Legacy statuses carry no revision. An unchanged verdict is never
+            // rewritten: a rewrite per run would spend the shared quota and pile
+            // statuses up towards GitHub's 1000-per-commit cap.
             const rev = readAt;
             const strictness = {success: 0, pending: 1, failure: 2};
             const previousRev = Number(
               /#centaur-rev=(\d+)$/.exec(previous?.target_url ?? '')?.[1] ?? -1);
-            if (previous && (previousRev > rev ||
-              (previousRev === rev && strictness[previous.state] >= strictness[state]) ||
-              (previousRev < 0 && previous.state === state))) return;
+            if (previous && (previous.state === state || previousRev > rev ||
+              (previousRev === rev && strictness[previous.state] >= strictness[state]))) return;
             // A head advance must never receive a verdict computed for the old head.
             const {data: refreshed} = await github.rest.pulls.get({...repo, pull_number: number});
             if (refreshed.state !== 'open' || refreshed.head.sha !== head) return;
+            // Because unchanged verdicts leave no newer revision behind, a newer run
+            // that agreed with the existing status cannot fence an overlapping older
+            // reading. Success is the only verdict that unblocks a merge, so it is
+            // published only if the approving report is still the latest, unchanged
+            // (same record, state, timestamps and body). Two reads, about once per
+            // approval.
+            if (state === 'success') {
+              const again = reportsIn(
+                await github.paginate(github.rest.pulls.listReviews,
+                  {...repo, pull_number: number, per_page: 100}),
+                await github.paginate(github.rest.issues.listComments,
+                  {...repo, issue_number: number, per_page: 100})).at(-1);
+              const identity = r => r && [r.id, r.state, timestamp(r), r.body].join('\u0000');
+              if (identity(again) !== identity(latest)) return;
+            }
             await github.rest.repos.createCommitStatus({...repo, sha: head,
               context: 'Centaur final LGTM', state,
               target_url: `https://github.com/${repo.owner}/${repo.repo}/pull/${number}` +
