@@ -381,14 +381,20 @@ export class NotificationStore {
       if (!isLive(row.perm_id)) count += this.resolvePermission(row.perm_id, 'expired', now);
     return count;
   }
-  resolvePermission(permId: string, resolution: NotificationResolution, now = Date.now()): number {
+  resolvePermission(
+    permId: string,
+    resolution: NotificationResolution,
+    now = Date.now(),
+    options: { cancelled?: boolean } = {},
+  ): number {
+    // Expiry (including a card lost at restart) leaves a question unanswered.
+    // Cancellation is recorded as expired but, like an answer, leaves nothing.
+    const unanswered = resolution === 'expired' && !options.cancelled ? 1 : 0;
     return this.db
       .prepare(
-        // Expiry (including a card lost at restart) leaves a question
-        // unanswered; cancellation and answers do not.
-        "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled', unanswered=CASE WHEN kind='question' AND ?='expired' THEN 1 ELSE unanswered END WHERE perm_id=? AND resolved_at IS NULL",
+        "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled', unanswered=CASE WHEN kind='question' AND ?=1 THEN 1 ELSE unanswered END WHERE perm_id=? AND resolved_at IS NULL",
       )
-      .run(now, resolution, resolution, permId).changes;
+      .run(now, resolution, unanswered, permId).changes;
   }
   resolveSessionNotice(
     id: string,

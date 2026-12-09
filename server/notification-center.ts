@@ -144,13 +144,16 @@ export class NotificationCenter {
       if (this.released) return;
       if (event.type === 'requested') this.permission(event.request);
       else {
-        store.resolvePermission(event.permId, event.resolution);
+        store.resolvePermission(event.permId, event.resolution, Date.now(), {
+          cancelled: event.cancelled === true,
+        });
         log.info('Approval notification resolved', {
           stage: 'notification_resolution',
           code: 'approval_notification_resolved',
           notificationId: `permission:${event.permId}`,
           permId: event.permId,
           resolution: event.resolution,
+          ...(event.cancelled ? { cancelled: true } : {}),
         });
         // Persist authority immediately, but keep feed scans and notification
         // delivery off the approval response stack. Concurrent resolutions need

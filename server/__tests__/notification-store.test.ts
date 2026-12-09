@@ -227,7 +227,8 @@ describe('unanswered questions', () => {
     try {
       for (const id of ['q1', 'q2', 'q3'])
         store.record({ ...question, id: `permission:${id}`, permId: id, expiresAt: 9000 }, 1000);
-      store.resolvePermission('q2', 'cancelled', 1100);
+      // The harness reports cancellation (stop, takeover) as expired + cancelled.
+      store.resolvePermission('q2', 'expired', 1100, { cancelled: true });
       store.resolvePermission('q3', 'allowed', 1100);
       store.reconcilePermissions(() => false, 1200);
       expect(store.feed('needs', 1200).items.map((i) => i.id)).toEqual(['permission:q1']);
