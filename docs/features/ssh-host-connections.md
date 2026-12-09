@@ -363,7 +363,9 @@ Passwords are never relayed through chat, setup cards or the agent.
 
 **Decided (D1, Dimitri, 9 December 2026):** use a dedicated `mitzo` account with
 a locked password, and sudo rules that name exact `virsh` and service commands.
-There is no blanket sudo.
+There is no blanket sudo. "Locked password" is implemented as **no usable
+password** (`usermod -p '*'`), not `passwd -l`. A `passwd -l` lock blocks key login
+on hosts running sshd with `UsePAM no`.
 
 The account is still **effectively root** on the first host, and this spec says
 so openly. The 9 December fix required editing the VM's libvirt configuration.
@@ -485,7 +487,7 @@ built unless he asks for it.
 
 | #   | Decision                                         | Decided                                                                                                                                                                                                                                                                                                   |
 | --- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Which host account and sudo policy?              | **Decided 9 Dec:** dedicated `mitzo` user with a locked password, exact-named `virsh` and service sudo rules, no blanket sudo. VM configuration edits are openly root-equivalent; the controls are per-command cards, the audit record and D5 (see Sudo strategy).                                        |
+| D1  | Which host account and sudo policy?              | **Decided 9 Dec:** dedicated `mitzo` user with no usable password (`usermod -p '*'`, not `passwd -l`), exact-named `virsh` and service sudo rules, no blanket sudo. VM configuration edits are openly root-equivalent; the controls are per-command cards, the audit record and D5 (see Sudo strategy).   |
 | D2  | May Auto run read-only commands without a card?  | **Decided 9 Dec:** **Yes, but only operator-declared `readOnly` allowlist entries**, matched as an exact, complete `argv` (see Approvals and modes), with a `policy` audit row. Ask and Agent still card them. This follows Dimitri's 7 Dec direction against Auto card noise. Nothing else skips a card. |
 | D3  | Command mode for the first host?                 | **Decided 9 Dec:** `shell` mode with a card per command, plus read-only entries such as `virsh list --all`, `virsh dumpxml haos`, `journalctl -u … -n 200` and `lsusb`. Ad-hoc troubleshooting needs free-form commands. Offer `forced-command` for hosts that need a host-enforced allowlist.            |
 | D4  | How do you get the install script onto the host? | **Decided 9 Dec:** The short enrollment URL opened in the host's browser (what worked on 9 Dec), plus copy-to-clipboard. Add the `curl … \| bash` command over Tailscale only if you want it. No password bootstrap.                                                                                      |
