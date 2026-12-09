@@ -291,11 +291,27 @@ is injected through the store's constructor and is unreachable from configuratio
 
 Passwords are never relayed through chat, setup cards or the agent.
 
-- Connect as a **dedicated `mitzo` account** with a locked password, not the
-  operator's own account (D1). Its `authorized_keys` holds only Mitzo's line.
-- Prefer **group membership** over `sudo` for routine reads, for example
-  `systemd-journal` for `journalctl`. Note that `libvirt` is root-equivalent
-  (threat model).
+**Decided (D1, Dimitri, 9 December 2026):** use a dedicated `mitzo` account with
+a locked password, and sudo rules that name exact `virsh` and service commands.
+There is no blanket sudo.
+
+The account is still **effectively root** on the first host, and this spec says
+so openly. The 9 December fix required editing the VM's libvirt configuration.
+Any route that allows that edit is root-equivalent: a `virsh define` rule, `virsh
+edit` or `libvirt` group membership. A domain definition can attach host devices
+and filesystems. Tight sudo rules narrow mistakes. They do not contain a hostile
+or prompt-injected command sequence. The real controls are:
+
+- a card for every command that is not an operator-declared read-only entry;
+- the `ssh_exec_audit` record;
+- the key restricted to the controller's address (D5).
+
+- Connect as the **dedicated `mitzo` account**, not the operator's own account.
+  Its password is locked (`passwd -l`) and its `authorized_keys` holds only Mitzo's line.
+- Use **group membership** only for routine reads, for example `systemd-journal`
+  for `journalctl`. Do not add `mitzo` to `libvirt`. VM access goes through the
+  named sudo rules below, so each privileged command appears explicitly in sudoers
+  and on the card.
 - Privileged actions use a **sudoers drop-in with exact commands**, `NOPASSWD`,
   validated with `visudo -cf`, for example `/etc/sudoers.d/mitzo`:
 
@@ -304,13 +320,17 @@ Passwords are never relayed through chat, setup cards or the agent.
   mitzo ALL=(root) NOPASSWD: /usr/bin/virsh list --all
   mitzo ALL=(root) NOPASSWD: /usr/bin/virsh dumpxml haos
   mitzo ALL=(root) NOPASSWD: /usr/bin/virsh start haos, /usr/bin/virsh shutdown haos
+  # VM configuration edits: root-equivalent by design (see above). The agent writes
+  # the reviewed XML to a mitzo-owned staging path, then defines it.
+  mitzo ALL=(root) NOPASSWD: /usr/bin/virsh define /var/lib/mitzo/staged/haos.xml
   mitzo ALL=(root) NOPASSWD: /usr/bin/systemctl restart ha-mqtt-forward.service
   ```
 
 - Commands use `sudo -n`, which fails rather than prompting. With stdin closed,
   a missing rule returns a clear non-zero exit instead of hanging.
-- Broad `ALL` sudo is possible but means every approved free-form command can be
-  root. The setup UI shows this as a warning, and the access card displays it.
+- The setup UI and the session access card state that this connection is
+  root-equivalent whenever a configuration-editing rule such as `virsh define` is
+  installed. A blanket `ALL` rule is not offered by the install script.
 
 ## Revocation
 
@@ -354,7 +374,7 @@ slice touches a real host before S5.
 
 | #   | Decision                                         | Recommendation                                                                                                                                                                                                                                                                                |
 | --- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Which host account and sudo policy?              | Dedicated `mitzo` user, locked password, `systemd-journal` group, plus exact-command `NOPASSWD` rules for virsh and the named services. Avoid broad `ALL` sudo initially. Accept that `libvirt` group equals root if you want ad-hoc `virsh` edits.                                           |
+| D1  | Which host account and sudo policy?              | **Decided 9 Dec:** dedicated `mitzo` user with a locked password, exact-named `virsh` and service sudo rules, no blanket sudo. VM configuration edits are openly root-equivalent; the controls are per-command cards, the audit record and D5 (see Sudo strategy).                            |
 | D2  | May Auto run read-only commands without a card?  | **Yes, but only operator-declared `readOnly` allowlist entries**, matched by exact argv prefix, with a `policy` audit row. Ask and Agent still card them. This follows your 7 Dec direction against Auto card noise. Nothing else skips a card.                                               |
 | D3  | Command mode for the first host?                 | `shell` mode with a card per command, plus read-only entries such as `virsh list --all`, `virsh dumpxml haos`, `journalctl -u … -n 200` and `lsusb`. Ad-hoc troubleshooting needs free-form commands. Offer `forced-command` for hosts that need a host-enforced allowlist.                   |
 | D4  | How do you get the install script onto the host? | The short enrollment URL opened in the host's browser (what worked on 9 Dec), plus copy-to-clipboard. Add the `curl … \| bash` command over Tailscale only if you want it. No password bootstrap.                                                                                             |
