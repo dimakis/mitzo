@@ -11,6 +11,7 @@ import {
   PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS,
   PR_DISCOVERY_RETRY_MS,
   PR_DISCOVERY_SCAN_MS,
+  PR_DISCOVERY_STALL_MS,
   createPrBranchDiscovery,
   githubRepositoryFromRemote,
   pushedBranchesFromRefs,
@@ -168,6 +169,27 @@ it('retries a busy chat soon and reports other lookup failures with a stable cod
   // An unreadable checkout is reported and does not stop other chats.
   f.ports.pushedBranches.mockRejectedValueOnce(Error('spawn git ENOENT'));
   await expect(f.tick(PR_DISCOVERY_SCAN_MS)).resolves.toBeUndefined();
+});
+
+it('reports a transient refusal that never clears once, instead of retrying silently forever', async () => {
+  const f = fixture();
+  f.push(sha('9'));
+  f.ports.discover.mockRejectedValue(Error('connection_busy'));
+  logs.warn.mockClear();
+  await f.tick(0);
+  await f.tick(PR_DISCOVERY_SCAN_MS);
+  const stalled = () =>
+    logs.warn.mock.calls.filter(([, d]) => d?.code === 'pr_watch_lookup_stalled');
+  // First refusal at this scan; one just short of the stall bound is quiet.
+  expect(f.ports.discover).toHaveBeenCalledTimes(1);
+  await f.tick(PR_DISCOVERY_STALL_MS - 1);
+  expect(f.ports.discover).toHaveBeenCalledTimes(2);
+  expect(stalled()).toHaveLength(0);
+  await f.tick(PR_DISCOVERY_SCAN_MS);
+  expect(stalled()).toHaveLength(1);
+  expect(stalled()[0]![1]).toMatchObject({ cause: 'connection_busy', repository: 'owner/repo' });
+  await f.tick(PR_DISCOVERY_STALL_MS);
+  expect(stalled()).toHaveLength(1);
 });
 
 it('warns once per repository that no single read-only connection covers it', async () => {

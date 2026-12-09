@@ -11,6 +11,8 @@ export const PR_WATCH_NOT_WATCHED_REASONS = [
   'connection_ambiguous',
   /** Covered, but no branch pushed from a chat has an open PR watched yet. */
   'no_watched_pull_request',
+  /** The calling chat has no retained AI account, so coverage is not known. */
+  'coverage_unknown',
 ] as const;
 export type PrWatchNotWatchedReason = (typeof PR_WATCH_NOT_WATCHED_REASONS)[number];
 
@@ -37,8 +39,12 @@ export const PrWatchCoverageRequestSchema = z.strictObject({
   /** Pushed head that raised it; a later request after expiry needs a new head. */
   headSha: z.string().regex(/^[a-f0-9]{40}$/),
   connectionId: z.string().min(1).max(200),
+  /** Revision observed when the card was raised (evidence only: any later
+   * scope addition advances it, so approval does not require it unchanged). */
   connectionRevision: z.number().int().positive(),
+  /** What the operator reviews. Approval refuses if either changed. */
   connectionLabel: z.string().max(200),
+  connectionIdentity: z.string().max(200),
   state: z.enum(PR_WATCH_COVERAGE_STATES),
   /** Stable failure code when state is failed. */
   failure: z
@@ -71,5 +77,14 @@ export function prWatchNotWatchedRemedy(
       return 'More than one read-only GitHub connection qualifies for this repository and account. Ask the operator to leave exactly one assigned in Connections.';
     case 'no_watched_pull_request':
       return 'The repository is covered. PR Watch starts automatically for an open PR on a branch a chat pushes; the operator can also Watch it from Links & access.';
+    case 'coverage_unknown':
+      return 'PR Watch cannot tell whether this repository is covered: this chat has no retained AI account binding. Check from a chat with an account, or ask the operator to check the read-only GitHub connection in Connections.';
   }
+}
+
+/** Every effect of approving a coverage card, for the card and its notice:
+ * the read-only connection's repository scope is shared by PR Watch and by
+ * repository acquisition, while publication keeps its own approval. */
+export function prWatchCoverageEffects(repository: string, connectionLabel: string): string {
+  return `Adds ${repository} to the read-only GitHub connection “${connectionLabel}”. PR Watch can then read its pull requests, CI and reviews, and chats on that connection's accounts can check the repository out. Publishing to it still needs its own approval.`;
 }

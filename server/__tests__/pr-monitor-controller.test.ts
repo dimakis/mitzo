@@ -487,6 +487,7 @@ it('names why a newly created repository is not watchable and which connection o
     connectionId,
     connectionRevision: 1,
     connectionLabel: 'GitHub read-only',
+    connectionIdentity: 'owner',
   });
   expect(f.controller.repositoryCoverage('chat', 'owner/repo')).toEqual({
     state: 'covered',
@@ -510,6 +511,49 @@ it('names why a newly created repository is not watchable and which connection o
   expect(f.controller.repositoryCoverage('chat', 'owner/new-repo')).toMatchObject({
     state: 'covered',
   });
+  await f.controller.close();
+});
+it('ignores a busy connection that could not cover the repository, and waits for one that could', async () => {
+  const busyId = randomUUID();
+  let unfenced: Record<string, unknown> = { templateId: 'jira-readonly' };
+  const readonly = {
+    id: connectionId,
+    ownerId: 'operator',
+    templateId: 'github-readonly',
+    status: 'active',
+    revision: 1,
+    identity: 'owner',
+    verifiedAt: 1,
+    archivedAt: null,
+    desiredAccountIds: ['a'],
+    publicConfig: { allowedRepositories: ['owner/repo'] },
+    label: 'GitHub read-only',
+  } as const;
+  const f = await fixture(':memory:', {
+    conversationAccountId: () => 'a',
+    connection: (id) => {
+      if (id === busyId) throw Error('connection_busy');
+      return { ...readonly, id } as never;
+    },
+    connectionUnfenced: (id) =>
+      id === busyId ? ({ ...readonly, id, ...unfenced } as never) : undefined,
+  });
+  f.setConnectionIds([connectionId, busyId]);
+  // An unrelated template, an archived row or another account's connection
+  // being changed never stalls PR Watch for every repository.
+  for (const other of [
+    { templateId: 'jira-readonly' },
+    { archivedAt: 5 },
+    { desiredAccountIds: ['someone-else'] },
+  ]) {
+    unfenced = other;
+    expect(f.controller.repositoryCoverage('chat', 'owner/repo')).toMatchObject({
+      state: 'covered',
+    });
+  }
+  // A read-only connection this account could use is mid-change: transient.
+  unfenced = {};
+  expect(() => f.controller.repositoryCoverage('chat', 'owner/repo')).toThrow('connection_busy');
   await f.controller.close();
 });
 it('watches a PR opened from a chat in a newly created repository after one operator approval', async () => {

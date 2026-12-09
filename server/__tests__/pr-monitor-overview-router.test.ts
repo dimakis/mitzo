@@ -3,6 +3,22 @@ import request from 'supertest';
 import { expect, it, vi } from 'vitest';
 import { createPrMonitorOverviewRouter } from '../pr-monitor-overview-router.js';
 
+/** The Connections recent-reauthorization capability, as the route sees it. */
+const reauth = vi.hoisted(() => ({ csrf: 'fresh-csrf', valid: true }));
+vi.mock('../connections-router.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../connections-router.js')>()),
+  requireRecentConnectionAuthorization: (
+    res: { status(code: number): { json(body: unknown): void } },
+    csrf: string,
+  ) => {
+    if (reauth.valid && csrf === reauth.csrf) return true;
+    res.status(403).json({ error: 'Recent reauthorization required' });
+    return false;
+  },
+  recentAuthorizationExpiry: (_res: unknown, csrf: string) =>
+    reauth.valid && csrf === reauth.csrf ? Date.now() + 60_000 : undefined,
+}));
+
 function fixture(options: { auth?: boolean; overview?: () => unknown; monitor?: boolean } = {}) {
   const app = express();
   app.use((_req, res, next) => {
@@ -87,11 +103,11 @@ function coverageFixture(options: { operator?: boolean; loginCurrent?: boolean }
       isLoginCurrent: () => options.loginCurrent !== false,
     }),
   );
-  const decide = (decision: string, id = cardId, intent = true) => {
+  const decide = (decision: string, id = cardId, intent = true, csrf = reauth.csrf) => {
     const call = request(app)
       .post(`/api/pr-monitor/coverage/${id}/${decision}`)
       .set('Content-Type', 'application/json');
-    return (intent ? call.set('X-Mitzo-Access-Intent', 'manage-grants') : call).send({});
+    return (intent ? call.set('X-Mitzo-Access-Intent', 'manage-grants') : call).send({ csrf });
   };
   return { app, coverage, assertOperator, decide };
 }
@@ -130,6 +146,8 @@ it('reports refusals visibly with a stable code', async () => {
     ['coverage_request_expired', 410],
     ['coverage_request_not_pending', 409],
     ['coverage_extend_failed', 409],
+    ['coverage_request_busy', 409],
+    ['conversation_unavailable', 409],
   ] as const) {
     f.coverage.approve.mockRejectedValueOnce(new PrWatchCoverageError(code));
     const response = await f.decide('approve');
@@ -143,4 +161,31 @@ it('reports refusals visibly with a stable code', async () => {
   const notOperator = coverageFixture({ operator: false });
   expect((await request(notOperator.app).get('/api/pr-monitor/coverage')).status).toBe(409);
   expect((await notOperator.decide('decline')).status).toBe(401);
+});
+
+it('requires the Connections recent-reauthorization step-up to approve, but not to decline', async () => {
+  const f = coverageFixture();
+  // No or a stale capability: refused before the owner runs.
+  const missing = await f.decide('approve', cardId, true, 'stale');
+  expect(missing.status).toBe(403);
+  expect(f.coverage.approve).not.toHaveBeenCalled();
+  // The capability is re-checked inside the mutation, not only at the door.
+  f.coverage.approve.mockImplementationOnce(async (input: { assertAuthorized(): void }) => {
+    reauth.valid = false;
+    input.assertAuthorized();
+    return { id: cardId, conversationId: 'visible', repository: 'x/y', state: 'approved' };
+  });
+  const lapsed = await f.decide('approve');
+  reauth.valid = true;
+  expect(lapsed.status).toBe(403);
+  expect(lapsed.body.code).toBe('reauthorization_required');
+  // Declining widens nothing and needs no step-up.
+  expect((await f.decide('decline', cardId, true, 'stale')).status).toBe(200);
+  // A malformed body is refused.
+  const bad = await request(f.app)
+    .post(`/api/pr-monitor/coverage/${cardId}/approve`)
+    .set('Content-Type', 'application/json')
+    .set('X-Mitzo-Access-Intent', 'manage-grants')
+    .send({ csrf: 5 });
+  expect(bad.status).toBe(400);
 });

@@ -100,16 +100,29 @@ quota owner (`discoverBranch`, at most 3 lookups per scan).
   chat), discovery asks `server/pr-watch-coverage.ts` for one operator
   approval card per repository (retained in `pr_watch_coverage`, a Needs you
   notice, and listed in All pull requests and the chat's Links & access).
-  Approving adds exactly that repository to the connection recorded on the
-  card through the audited additive Connections operation
-  (`addGithubRepository`; no credential, identity, network policy or
+  Approving requires the same recent-reauthorization step-up (passphrase
+  capability, re-checked inside the mutation) as Connections' own scope
+  change; declining needs none. It adds exactly that repository to the
+  connection recorded on the card through the audited additive Connections
+  operation (`addGithubRepository`; no credential, identity, network policy or
   base-branch change) and retries the repository's branches on the next scan.
-  The card does not grant publication: `github.publish-pr` keeps its own
-  per-repository approval. A declined card is not raised again (the remedy is
-  Connections). An unanswered card expires after 24 hours and a new push asks
-  again. A connection that changed since the card was raised fails the card
-  rather than extending a different connection. Every outcome is retained,
-  logged with a stable code, and shown by PrStatus (`notWatched.reason`,
-  `remedy`, `approval`). No or several connections are not fixable by one
-  approval and raise no card; PrStatus names them (`connection_unavailable`,
-  `connection_ambiguous`).
+  The card names every effect: PR Watch reads the repository, and chats on the
+  connection's accounts can acquire (check out) it, because the connection's
+  repository scope is shared by both. It does not grant publication:
+  `github.publish-pr` keeps its own per-repository approval. A declined card is
+  not raised again (the remedy is Connections). An unanswered card expires
+  after 24 hours and a new push asks again. A connection whose id, verified
+  identity or name changed since the card was raised fails the card rather
+  than extending it; a later scope addition alone (revision advanced) does
+  not. Decline and expiry are refused while an approval is being applied.
+  A momentarily unknown chat account or connection keeps the card pending with
+  an explicit refusal. Settled outcomes are retired once the repository is
+  covered (for example after adding it in Connections) and are listed for at
+  most 7 days. Every outcome is logged with a stable code and shown by PrStatus
+  (`notWatched.reason`, `remedy`, `approval`). No or several connections are
+  not fixable by one approval and raise no card; PrStatus names them
+  (`connection_unavailable`, `connection_ambiguous`), and reports
+  `coverage_unknown` when the calling chat has no retained account. Only a
+  busy read-only GitHub connection that could serve the chat's account delays
+  lookups; a lookup refused as transient for over 10 minutes is logged once
+  (`pr_watch_lookup_stalled`).

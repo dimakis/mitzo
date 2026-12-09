@@ -57,4 +57,13 @@ export class PrWatchCoverageStore {
       return true;
     })();
   }
+  /** Remove a settled request only while it is still `expected`. */
+  retire(expected: { id: string; state: string }): boolean {
+    return this.db.transaction(() => {
+      const current = this.find(expected.id);
+      if (!current || current.state !== expected.state) return false;
+      this.db.prepare('DELETE FROM pr_watch_coverage WHERE id=?').run(expected.id);
+      return true;
+    })();
+  }
 }

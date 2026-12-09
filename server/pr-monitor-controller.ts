@@ -47,6 +47,8 @@ export type PrWatchRepositoryCoverage =
       connectionId: string;
       connectionRevision: number;
       connectionLabel: string;
+      /** GitHub login of the connection's verified identity. */
+      connectionIdentity: string;
     }
   | { state: 'connection_unavailable' | 'connection_ambiguous' };
 type Options = {
@@ -76,6 +78,9 @@ type Options = {
   ownerLogin?(conversationId: string): AuthSession | undefined;
   /** Agent-publish auto-start: candidate operator connection IDs. */
   connectionIds?(): string[];
+  /** The stored connection without the change-in-progress fence, used only to
+   * decide whether a busy connection is relevant (never to read through it). */
+  connectionUnfenced?(id: string): ManagedConnection | undefined;
   /** The chat's retained AI account (coverage reasons; never an authority). */
   conversationAccountId?(conversationId: string): string | undefined;
 };
@@ -437,15 +442,9 @@ export function createPrMonitorController(options: Options) {
    * whatever their repository scope. A connection change in progress is
    * transient (connection_busy) rather than an absent connection. */
   function accountConnections(accountId: string) {
-    return (options.connectionIds?.() ?? []).flatMap((id) => {
-      let c: ManagedConnection | undefined;
-      try {
-        c = options.connection(id);
-      } catch (error) {
-        if (error instanceof Error && error.message === 'connection_busy') throw error;
-        return [];
-      }
-      return c &&
+    const qualifies = (c: ManagedConnection | undefined, id: string): c is ManagedConnection =>
+      Boolean(
+        c &&
         c.id === id &&
         c.ownerId === 'operator' &&
         c.templateId === 'github-readonly' &&
@@ -454,9 +453,25 @@ export function createPrMonitorController(options: Options) {
         c.verifiedAt &&
         c.archivedAt === null &&
         c.desiredAccountIds.includes(accountId) &&
-        Array.isArray(c.publicConfig.allowedRepositories)
-        ? [c]
-        : [];
+        Array.isArray(c.publicConfig.allowedRepositories),
+      );
+    return (options.connectionIds?.() ?? []).flatMap((id) => {
+      let c: ManagedConnection | undefined;
+      try {
+        c = options.connection(id);
+      } catch (error) {
+        // Busy matters only for a connection that would otherwise qualify: an
+        // unrelated connection's change (another template, account or an
+        // archived row) must never stall PR Watch for every repository.
+        if (
+          error instanceof Error &&
+          error.message === 'connection_busy' &&
+          qualifies(options.connectionUnfenced?.(id), id)
+        )
+          throw error;
+        return [];
+      }
+      return qualifies(c, id) ? [c] : [];
     });
   }
   const covers = (c: ManagedConnection, repository: string) =>
@@ -479,6 +494,7 @@ export function createPrMonitorController(options: Options) {
       connectionId: c.id,
       connectionRevision: c.revision,
       connectionLabel: c.label,
+      connectionIdentity: c.identity!,
     };
   }
   /** The single configured read-only operator connection that covers this

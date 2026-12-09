@@ -11,6 +11,7 @@ const card = {
   connectionId: 'conn',
   connectionRevision: 2,
   connectionLabel: 'GitHub read-only',
+  connectionIdentity: 'dimakis',
   state: 'pending',
   failure: null,
   requestedAt: 1,
@@ -39,19 +40,29 @@ it('lists validated cards and treats a server without PR Watch as having none', 
   await expect(api.list()).rejects.toThrow();
 });
 
-it('sends one decision with the manage intent and returns refusals as data', async () => {
+it('sends one decision with the manage intent and the step-up, and returns refusals as data', async () => {
   const fetch = vi.fn(async () => json({ request: { ...card, state: 'approved' } }));
   const api = new PrWatchCoverageApiClient(fetch);
-  expect(await api.decide(card.id, 'approve')).toEqual({ ok: true });
+  expect(await api.decide(card.id, 'approve', undefined, 'fresh')).toEqual({ ok: true });
   expect(fetch).toHaveBeenCalledWith(
     `/api/pr-monitor/coverage/${card.id}/approve`,
     expect.objectContaining({
       method: 'POST',
       headers: expect.objectContaining({ 'X-Mitzo-Access-Intent': 'manage-grants' }),
+      body: JSON.stringify({ csrf: 'fresh' }),
     }),
   );
+  // A missing or lapsed step-up asks the caller to confirm identity.
+  fetch.mockResolvedValueOnce(json({ error: 'Recent reauthorization required' }, 403));
+  expect(await api.decide(card.id, 'approve')).toMatchObject({ ok: false, reauthorize: true });
+  fetch.mockResolvedValueOnce(json({ code: 'reauthorization_required', error: 'Again.' }, 403));
+  expect(await api.decide(card.id, 'approve')).toMatchObject({ ok: false, reauthorize: true });
   fetch.mockResolvedValueOnce(json({ code: 'coverage_request_expired', error: 'Expired.' }, 410));
-  expect(await api.decide(card.id, 'decline')).toEqual({ ok: false, message: 'Expired.' });
+  expect(await api.decide(card.id, 'decline')).toEqual({
+    ok: false,
+    message: 'Expired.',
+    reauthorize: false,
+  });
   fetch.mockResolvedValueOnce(new Response('oops', { status: 500 }));
   expect(await api.decide(card.id, 'approve')).toMatchObject({
     ok: false,
@@ -62,5 +73,5 @@ it('sends one decision with the manage intent and returns refusals as data', asy
     ok: false,
     message: expect.stringContaining('may have applied'),
   });
-  expect(fetch).toHaveBeenCalledTimes(4);
+  expect(fetch).toHaveBeenCalledTimes(6);
 });

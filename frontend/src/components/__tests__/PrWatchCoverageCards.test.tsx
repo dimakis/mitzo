@@ -1,15 +1,21 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { PrWatchCoverageCards } from '../PrWatchCoverageCards';
 import { apiFetch } from '../../lib/api-fetch';
 
 vi.mock('../../lib/api-fetch', () => ({ apiFetch: vi.fn() }));
+const reauthorizeMock = vi.hoisted(() => vi.fn());
+vi.mock('../../lib/connections-api', () => ({ reauthorize: reauthorizeMock }));
 const fetchMock = vi.mocked(apiFetch);
+beforeEach(() => {
+  reauthorizeMock.mockResolvedValue({ csrf: 'fresh-csrf', expiresAt: Date.now() + 60_000 });
+});
 afterEach(() => {
   cleanup();
   fetchMock.mockReset();
+  reauthorizeMock.mockReset();
 });
 
 const card = (state: string, extra: Record<string, unknown> = {}) => ({
@@ -22,6 +28,7 @@ const card = (state: string, extra: Record<string, unknown> = {}) => ({
   connectionId: 'conn',
   connectionRevision: 2,
   connectionLabel: 'GitHub read-only',
+  connectionIdentity: 'dimakis',
   state,
   failure: null,
   requestedAt: Date.now() - 60_000,
@@ -32,7 +39,7 @@ const card = (state: string, extra: Record<string, unknown> = {}) => ({
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
-it('asks once to watch an uncovered repository and approves it with the manage intent', async () => {
+it('names every effect, confirms identity, then approves with the manage intent and step-up', async () => {
   let current = [card('pending')];
   fetchMock.mockImplementation(async (path, init) => {
     if (init?.method === 'POST') {
@@ -47,15 +54,42 @@ it('asks once to watch an uncovered repository and approves it with the manage i
     </MemoryRouter>,
   );
   expect(await screen.findByRole('heading', { name: 'Watch dimakis/mitzo-core?' })).toBeTruthy();
-  expect(screen.getByText(/read-only GitHub connection “GitHub read-only”/)).toBeTruthy();
+  const consent = screen.getByText(/read-only GitHub connection “GitHub read-only”/).textContent;
+  expect(consent).toContain('PR Watch can then read its pull requests');
+  expect(consent).toContain('check the repository out');
+  expect(consent).toContain('Publishing to it still needs its own approval');
   expect(screen.getByText(/From Core slice/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Watch repository' }));
+  // Nothing is sent before identity is confirmed.
+  const form = await screen.findByRole('form', {
+    name: 'Confirm identity to add dimakis/mitzo-core',
+  });
+  expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
+  fireEvent.change(screen.getByLabelText('Passphrase'), { target: { value: 'secret' } });
+  fireEvent.submit(form);
   await waitFor(() =>
     expect(screen.queryByRole('heading', { name: 'Watch dimakis/mitzo-core?' })).toBeNull(),
   );
+  expect(reauthorizeMock).toHaveBeenCalledWith('secret');
   const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')!;
   expect(post[0]).toBe('/api/pr-monitor/coverage/0b6f2a1e-4c3d-4e5f-8a9b-1c2d3e4f5a6b/approve');
   expect(post[1]?.headers).toMatchObject({ 'X-Mitzo-Access-Intent': 'manage-grants' });
+  expect(post[1]?.body).toBe(JSON.stringify({ csrf: 'fresh-csrf' }));
+});
+
+it('reports a wrong passphrase on the card and sends no approval', async () => {
+  reauthorizeMock.mockRejectedValueOnce(Error('Reauthorization failed'));
+  fetchMock.mockResolvedValue(json({ requests: [card('pending')] }));
+  render(
+    <MemoryRouter>
+      <PrWatchCoverageCards sessionId="chat" />
+    </MemoryRouter>,
+  );
+  fireEvent.click(await screen.findByRole('button', { name: 'Watch repository' }));
+  fireEvent.change(screen.getByLabelText('Passphrase'), { target: { value: 'wrong' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm and add' }));
+  expect((await screen.findByRole('alert')).textContent).toMatch(/Identity was not confirmed/);
+  expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
 });
 
 it('shows a refused decision on the card instead of dropping it', async () => {

@@ -9,7 +9,8 @@ export const PrWatchCoverageCardSchema = PrWatchCoverageRequestSchema.extend({
 });
 export type PrWatchCoverageCard = z.infer<typeof PrWatchCoverageCardSchema>;
 export type PrWatchCoverageDecision = 'approve' | 'decline';
-export type PrWatchCoverageOutcome = { ok: true } | { ok: false; message: string };
+export type PrWatchCoverageOutcome =
+  { ok: true } | { ok: false; message: string; reauthorize?: boolean };
 
 const ListSchema = z.object({ requests: z.array(PrWatchCoverageCardSchema) });
 
@@ -35,6 +36,8 @@ export class PrWatchCoverageApiClient {
     id: string,
     decision: PrWatchCoverageDecision,
     signal?: AbortSignal,
+    /** Recent-reauthorization capability; required to approve. */
+    csrf?: string,
   ): Promise<PrWatchCoverageOutcome> {
     let response: Response;
     try {
@@ -47,7 +50,7 @@ export class PrWatchCoverageApiClient {
             'Content-Type': 'application/json',
             'X-Mitzo-Access-Intent': 'manage-grants',
           },
-          body: '{}',
+          body: JSON.stringify(csrf ? { csrf } : {}),
           signal,
         },
       );
@@ -55,6 +58,7 @@ export class PrWatchCoverageApiClient {
       return {
         ok: false,
         message: 'No reply from the server. The decision may have applied. Refreshing.',
+        reauthorize: false,
       };
     }
     if (response.ok) return { ok: true };
@@ -62,6 +66,11 @@ export class PrWatchCoverageApiClient {
     const error = (body as { error?: unknown } | null)?.error;
     return {
       ok: false,
+      // The step-up lapsed or was never given: the caller asks for identity.
+      reauthorize:
+        response.status === 403 &&
+        (error === 'Recent reauthorization required' ||
+          (body as { code?: unknown } | null)?.code === 'reauthorization_required'),
       message:
         typeof error === 'string' && error
           ? error

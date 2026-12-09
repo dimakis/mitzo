@@ -90,6 +90,7 @@ async function serve(page: Page, theme: string) {
         connectionId: 'connection-1',
         connectionRevision: 3,
         connectionLabel: 'GitHub read-only',
+        connectionIdentity: 'dimakis',
         state: 'pending',
         failure: null,
         requestedAt: now - 60_000,
@@ -262,9 +263,14 @@ for (const theme of ['dark', 'light'])
     });
     await expect(approvals).toContainText('From PR monitoring chat');
     await shot('all-pull-requests');
-    // One approval: the card leaves once the server confirms it.
+    // One approval, with the same identity step-up as Connections: the card
+    // leaves once the server confirms it.
     await approvals.getByRole('button', { name: 'Watch repository' }).click();
+    await approvals.getByLabel('Passphrase').fill('offline-passphrase');
+    await shot('watch-approval-identity');
+    await approvals.getByRole('button', { name: 'Confirm and add' }).click();
     await expect(approvals).toHaveCount(0);
+    expect(state.posts.at(-1)?.path).toBe('/api/connections/reauthorize');
     expect(state.coveragePosts).toEqual([
       '/api/pr-monitor/coverage/0b6f2a1e-4c3d-4e5f-8a9b-1c2d3e4f5a6b/approve',
     ]);

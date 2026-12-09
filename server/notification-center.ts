@@ -324,8 +324,8 @@ export class NotificationCenter {
     this.publish({
       id: `pr-watch-coverage:${input.requestId}`,
       kind: 'approval',
-      title: `Watch ${input.repository} with the read-only GitHub connection?`,
-      body: 'Approve in All pull requests or this chat’s Links & access. Nothing changes until you decide.',
+      title: `Add ${input.repository} to the read-only GitHub connection?`,
+      body: 'PR Watch could then read its pull requests, and chats on that connection could check it out. Decide in All pull requests or this chat’s Links & access; nothing changes until you do.',
       sessionId: input.sessionId,
       expiresAt: input.expiresAt,
     });

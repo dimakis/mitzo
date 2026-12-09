@@ -65,6 +65,8 @@ const NUDGE_SPACING_MS = 60_000;
 /** Transient refusals (turn in flight, connection change) retry soon without
  * consuming an attempt. */
 const TRANSIENT = new Set(['conversation_busy', 'connection_busy', 'quota_delayed']);
+/** Transient refusals lasting longer than this are reported once per entry. */
+export const PR_DISCOVERY_STALL_MS = 600_000;
 const NOT_WATCHABLE = new Set([
   'connection_unavailable',
   'connection_ambiguous',
@@ -89,6 +91,10 @@ type Entry = {
   committedAt: number;
   /** This head already asked the operator for repository coverage. */
   coverageRequested?: boolean;
+  /** First transient refusal of the current run of them, and whether a stall
+   * longer than PR_DISCOVERY_STALL_MS was reported. */
+  transientSince?: number;
+  stallReported?: boolean;
 };
 const repositoryOf = (key: string) => (JSON.parse(key) as string[])[1];
 
@@ -195,6 +201,7 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
             ...(b.localOnly ? { headSha: b.headSha } : {}),
           });
           notWatchable.delete(b.repository.toLowerCase());
+          entry.transientSince = undefined;
           try {
             ports.covered?.(b.repository);
           } catch (error) {
@@ -225,8 +232,23 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
               : 'discovery_failed';
           if (TRANSIENT.has(code)) {
             entry.nextLookupAt = at + PR_DISCOVERY_SCAN_MS;
+            // Retried quietly, but a refusal that never clears (for example a
+            // stuck connection change) is reported once, not hidden.
+            entry.transientSince ??= at;
+            if (!entry.stallReported && at - entry.transientSince >= PR_DISCOVERY_STALL_MS) {
+              entry.stallReported = true;
+              log.warn('PR Watch lookup has been refused as transient for too long', {
+                stage: 'discover',
+                code: 'pr_watch_lookup_stalled',
+                cause: code,
+                conversationId: chat.conversationId,
+                repository: b.repository,
+                sinceMs: at - entry.transientSince,
+              });
+            }
             continue;
           }
+          entry.transientSince = undefined;
           // No single read-only connection covers this repository. PRs there stay
           // unwatched until the operator adds it, so say so once per repository
           // (a warning: this silently left mgmt PRs unwatched) and retry slowly

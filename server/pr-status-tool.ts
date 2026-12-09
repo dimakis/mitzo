@@ -53,7 +53,7 @@ export function describeNotWatched(
   const reason: PrWatchNotWatchedReason =
     coverage === 'covered'
       ? 'no_watched_pull_request'
-      : (coverage ?? (request ? 'repository_not_in_connection_scope' : 'connection_unavailable'));
+      : (coverage ?? (request ? 'repository_not_in_connection_scope' : 'coverage_unknown'));
   const card = reason === 'repository_not_in_connection_scope' ? request : undefined;
   return {
     repository,

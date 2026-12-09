@@ -13,6 +13,7 @@ const request = (state: PrWatchCoverageRequest['state']): PrWatchCoverageRequest
   connectionId: 'conn',
   connectionRevision: 2,
   connectionLabel: 'GitHub read-only',
+  connectionIdentity: 'dimakis',
   state,
   failure: state === 'failed' ? 'connection_changed' : null,
   requestedAt: 100,
@@ -74,6 +75,16 @@ it('distinguishes a missing or ambiguous connection and a covered repository wit
     connection_unavailable: 'connection_unavailable',
     connection_ambiguous: 'connection_ambiguous',
     covered: 'no_watched_pull_request',
+  });
+  // No retained account binding and no card: unknown, never "no connection".
+  setPrStatusSource({
+    rows: () => [],
+    coverage: () => ({ coverage: undefined, request: undefined }),
+  });
+  expect(readPrStatus({ repository: 'owner/repo' }, 'chat').notWatched).toMatchObject({
+    reason: 'coverage_unknown',
+    remedy: expect.stringContaining('no retained AI account'),
+    approval: null,
   });
   // A stale approval row never masks a covered repository's real state.
   setPrStatusSource({

@@ -114,11 +114,14 @@ export function createApplicationPrMonitor(options: {
       const id = session?.ordinaryRuntimeOwner?.authSessionId ?? session?.ownedLocalAuthSessionId;
       return id ? options.operatorSession?.(id) : undefined;
     },
+    // Only read-only GitHub connections are PR Watch candidates.
     connectionIds: () =>
       options
         .connections()
         ?.store.list('operator')
+        .filter((c) => c.templateId === 'github-readonly' && c.archivedAt === null)
         .map((c) => c.id) ?? [],
+    connectionUnfenced: (id) => options.connections()?.store.get(id) ?? undefined,
     conversationAccountId: (id) =>
       options.eventStore.getSessionRuntimeBinding(id)?.account.accountId,
     execution,

@@ -1,6 +1,12 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import rateLimit from 'express-rate-limit';
-import { recentAuthorizationSession, requireSameOriginJson } from './connections-router.js';
+import { z } from 'zod';
+import {
+  recentAuthorizationExpiry,
+  recentAuthorizationSession,
+  requireRecentConnectionAuthorization,
+  requireSameOriginJson,
+} from './connections-router.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import { createLogger } from './logger.js';
 import type { PrMonitorController } from './pr-monitor-controller.js';
@@ -37,7 +43,21 @@ const COVERAGE_REFUSALS: Record<string, { status: number; error: string }> = {
     error:
       'Several read-only GitHub connections qualify. Leave exactly one assigned in Connections.',
   },
+  coverage_request_busy: {
+    status: 409,
+    error: 'This approval is being applied. Refresh in a moment to see its outcome.',
+  },
+  conversation_unavailable: {
+    status: 409,
+    error:
+      'The chat that pushed this repository has no available account right now. The card stays pending; reopen that chat and try again.',
+  },
+  reauthorization_required: {
+    status: 403,
+    error: 'Confirm your identity again, then approve.',
+  },
 };
+const DecisionBody = z.strictObject({ csrf: z.string().min(1).max(200).optional() });
 
 /** Read-only All pull requests view across the operator's visible chats, plus
  * the PR Watch repository approval cards. Watch, Auto-fix and merge controls
@@ -118,6 +138,7 @@ export function createPrMonitorOverviewRouter(options: {
     '/coverage/:id/:decision',
     decide,
     requireSameOriginJson,
+    express.json({ limit: '2kb' }),
     async (req, res) => {
       res.set('Cache-Control', 'no-store');
       const auth = recentAuthorizationSession(res);
@@ -130,10 +151,21 @@ export function createPrMonitorOverviewRouter(options: {
       const assertOperator = options.monitor?.assertOperator;
       if (!options.coverage || !assertOperator)
         return res.status(503).json({ code: 'pr_watch_unavailable' });
+      // Approving widens the read-only connection's repository scope: the same
+      // recent reauthorization step-up as Connections' own scope change, checked
+      // again inside the mutation. Declining changes nothing and needs none.
+      const body = DecisionBody.safeParse(req.body ?? {});
+      if (!body.success) return res.status(400).json({ code: 'invalid_decision' });
+      const csrf = body.data.csrf ?? '';
+      if (decision === 'approve' && !requireRecentConnectionAuthorization(res, csrf)) return;
       const assertAuthorized = () => {
         assertOperator(auth);
         if (options.isLoginCurrent && !options.isLoginCurrent(auth))
           throw Error('authority_unavailable');
+        if (decision === 'approve') {
+          const expiry = recentAuthorizationExpiry(res, csrf);
+          if (!expiry || expiry <= Date.now()) throw Error('reauthorization_required');
+        }
       };
       const controller = new AbortController();
       const abort = () => controller.abort();
@@ -153,8 +185,9 @@ export function createPrMonitorOverviewRouter(options: {
         const code =
           error instanceof PrWatchCoverageError
             ? error.code
-            : error instanceof Error && error.message === 'authority_unavailable'
-              ? 'authority_unavailable'
+            : error instanceof Error &&
+                ['authority_unavailable', 'reauthorization_required'].includes(error.message)
+              ? error.message
               : 'pr_watch_coverage_failed';
         const refusal = COVERAGE_REFUSALS[code] ?? {
           status: code === 'authority_unavailable' ? 401 : 500,

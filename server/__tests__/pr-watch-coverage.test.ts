@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { EventStore } from '../../packages/protocol/src/event-store.js';
 import type { PrWatchRepositoryCoverage } from '../pr-monitor-controller.js';
 import {
+  PR_WATCH_COVERAGE_RETENTION_MS,
   PR_WATCH_COVERAGE_TTL_MS,
   createPrWatchCoverage,
   type PrWatchCoveragePorts,
@@ -26,6 +27,7 @@ function fixture() {
     connectionId: 'conn',
     connectionRevision: 3,
     connectionLabel: 'GitHub read-only',
+    connectionIdentity: 'dimakis',
   };
   const notify = { requested: vi.fn(), resolved: vi.fn() };
   const extend = vi.fn<PrWatchCoveragePorts['extend']>(async () => {
@@ -68,6 +70,7 @@ it('raises one approval card per uncovered repository, whichever chat or head as
     connectionId: 'conn',
     connectionRevision: 3,
     connectionLabel: 'GitHub read-only',
+    connectionIdentity: 'dimakis',
     state: 'pending',
     expiresAt: 1_000_000 + PR_WATCH_COVERAGE_TTL_MS,
   });
@@ -192,6 +195,7 @@ it('keeps the card pending when the connection cannot be extended now, and fails
     connectionId: 'replacement',
     connectionRevision: 1,
     connectionLabel: 'Other',
+    connectionIdentity: 'dimakis',
   });
   await expect(f.approve(id)).rejects.toThrow('connection_changed');
   expect(f.owner.forRepository('dimakis/mitzo-core')).toMatchObject({
@@ -215,10 +219,124 @@ it('settles a pending card without a change when the repository was added elsewh
     connectionId: 'conn',
     connectionRevision: 4,
     connectionLabel: 'GitHub read-only',
+    connectionIdentity: 'dimakis',
   });
   const other = f.request(sha('a'), 'chat', 'dimakis/other')!;
   f.owner.satisfied('Dimakis/Other');
   expect(f.owner.forRepository('dimakis/other')).toMatchObject({ id: other.id, state: 'approved' });
+});
+
+it('fails the card when the reviewed connection identity or name changed, never extending it', async () => {
+  for (const change of [{ connectionIdentity: 'someone-else' }, { connectionLabel: 'Renamed' }]) {
+    const f = fixture();
+    const { id } = f.request()!;
+    f.setCoverage({
+      state: 'repository_not_in_connection_scope',
+      connectionId: 'conn',
+      connectionRevision: 9,
+      connectionLabel: 'GitHub read-only',
+      connectionIdentity: 'dimakis',
+      ...change,
+    });
+    await expect(f.approve(id)).rejects.toThrow('connection_changed');
+    expect(f.extend).not.toHaveBeenCalled();
+    expect(f.owner.forRepository('dimakis/mitzo-core')?.state).toBe('failed');
+  }
+  // A later scope addition alone (revision advanced) still approves.
+  const f = fixture();
+  const { id } = f.request()!;
+  f.setCoverage({
+    state: 'repository_not_in_connection_scope',
+    connectionId: 'conn',
+    connectionRevision: 9,
+    connectionLabel: 'GitHub read-only',
+    connectionIdentity: 'dimakis',
+  });
+  expect(await f.approve(id)).toMatchObject({ state: 'approved' });
+  expect(f.extend).toHaveBeenCalledWith(expect.objectContaining({ connectionRevision: 9 }));
+});
+
+it('keeps the card pending with an explicit refusal when coverage is momentarily unknown', async () => {
+  const f = fixture();
+  const { id } = f.request()!;
+  for (const [next, code] of [
+    [undefined, 'conversation_unavailable'],
+    [{ state: 'connection_unavailable' }, 'connection_unavailable'],
+    [{ state: 'connection_ambiguous' }, 'connection_ambiguous'],
+  ] as const) {
+    f.setCoverage(next);
+    await expect(f.approve(id)).rejects.toThrow(code);
+    expect(f.owner.forRepository('dimakis/mitzo-core')?.state).toBe('pending');
+  }
+  expect(f.notify.resolved).not.toHaveBeenCalled();
+  expect(f.extend).not.toHaveBeenCalled();
+});
+
+it('refuses a decline (and expiry) while the approval is extending the connection', async () => {
+  const f = fixture();
+  const { id } = f.request()!;
+  let finish = () => undefined as void;
+  f.extend.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = () => {
+          f.setCoverage({ state: 'covered', connectionId: 'conn' });
+          resolve();
+        };
+      }),
+  );
+  const approving = f.approve(id);
+  await vi.waitFor(() => expect(f.extend).toHaveBeenCalled());
+  expect(() => f.owner.decline({ id, assertAuthorized: () => undefined })).toThrow(
+    'coverage_request_busy',
+  );
+  await expect(f.approve(id)).rejects.toThrow('coverage_request_busy');
+  f.advance(PR_WATCH_COVERAGE_TTL_MS);
+  f.owner.sweep();
+  expect(f.owner.forRepository('dimakis/mitzo-core')?.state).toBe('pending');
+  finish();
+  expect(await approving).toMatchObject({ state: 'approved' });
+  expect(f.notify.resolved).toHaveBeenCalledTimes(1);
+  expect(f.notify.resolved).toHaveBeenCalledWith(expect.objectContaining({ id }), 'allowed');
+});
+
+it('retires a settled outcome once the repository is covered, or after the retention period', async () => {
+  const f = fixture();
+  const { id } = f.request()!;
+  f.owner.decline({ id, assertAuthorized: () => undefined });
+  expect(f.owner.list()).toEqual([expect.objectContaining({ id, state: 'declined' })]);
+  // The operator follows the remedy and adds it in Connections: no false card.
+  f.setCoverage({ state: 'covered', connectionId: 'conn' });
+  expect(f.owner.list()).toEqual([]);
+  expect(f.store.prWatchCoverage.find(id)).toBeUndefined();
+  expect(logs.info).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({ code: 'pr_watch_coverage_superseded', requestId: id }),
+  );
+  // Expired and never covered: listed for the retention period, then retired.
+  f.setCoverage({
+    state: 'repository_not_in_connection_scope',
+    connectionId: 'conn',
+    connectionRevision: 3,
+    connectionLabel: 'GitHub read-only',
+    connectionIdentity: 'dimakis',
+  });
+  const expired = f.request(sha('b'))!;
+  f.advance(PR_WATCH_COVERAGE_TTL_MS);
+  f.owner.sweep();
+  expect(f.owner.forRepository('dimakis/mitzo-core')?.state).toBe('expired');
+  f.advance(PR_WATCH_COVERAGE_RETENTION_MS - 1);
+  f.owner.sweep();
+  expect(f.owner.list()).toHaveLength(1);
+  f.advance(1);
+  f.owner.sweep();
+  expect(f.store.prWatchCoverage.find(expired.id)).toBeUndefined();
+  // A successful lookup also retires a declined card for the repository.
+  const again = f.request(sha('c'))!;
+  f.owner.decline({ id: again.id, assertAuthorized: () => undefined });
+  f.setCoverage({ state: 'covered', connectionId: 'conn' });
+  f.owner.satisfied('dimakis/mitzo-core');
+  expect(f.store.prWatchCoverage.find(again.id)).toBeUndefined();
 });
 
 it('retains requests across a restart of the store', () => {
