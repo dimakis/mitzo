@@ -1,7 +1,8 @@
 # Worker rotation: context visibility, automatic successors, retired predecessors
 
 Status: **accepted design** (Dimitri, 9 Dec 2026; see [Decisions](#decisions)).
-Not built yet; it lands in the small PRs of the delivery plan. Builds on
+It lands in the small PRs of the delivery plan; slice (a), context visibility,
+is #1601. Builds on
 [Permanent seats](cos-seat.md), in particular "Term rotation (slice 4)" and
 "Workers from reports and the runtime (slice 5)".
 
@@ -62,7 +63,7 @@ is the same code; a subject supplies only what differs:
 | Step                | Term (unchanged)                          | Worker                                                          |
 | ------------------- | ----------------------------------------- | --------------------------------------------------------------- |
 | Who is checked      | the seat's current term                   | each eligible workers row (see Triggers)                        |
-| Policy              | `seat.rotation`                           | `seat.workerRotation` (new, same shape)                         |
+| Policy              | `seat.rotation`                           | `seat.workerRotation` (new schema; adds `off`)                  |
 | Observe             | `observeSeatTerm`                         | the same function (rename: `observeSeatChat`)                   |
 | Minimum age         | 2 h since the term started                | 30 min since the worker's generation started                    |
 | **Flush** (new)     | no-op                                     | one host prompt: write the row, push commits (see Flush)        |
@@ -74,16 +75,37 @@ is the same code; a subject supplies only what differs:
 | Receipt / Incidents | `SeatRotationReceipt`, `incidents` rows   | the same, with `subject` and the worker chat ids                |
 
 Store: `seat_rotations` gains `subject` (`term` | `worker`, default `term`) and
-`subject_chat_id`. Indexes become:
+`subject_chat_id`. The two existing partial indexes
+(`server/seat-store.ts`) are seat-wide and would make term and worker
+rotations block each other: `seat_rotations_open` allows one open rotation
+per seat, and `seat_rotations_from` is unique on `(seat_id, from_term)`. The
+DDL uses `CREATE UNIQUE INDEX IF NOT EXISTS`, so redeclaring them would not
+change their `WHERE` clause. The migration therefore, in one transaction:
 
-- terms: one open rotation per seat (`WHERE subject='term' AND open`), one
-  non-superseded rotation per `(seat_id, from_term)` (as today);
-- workers: one open rotation per `subject_chat_id`, and **one non-superseded
-  rotation per predecessor chat** (`UNIQUE(from_chat_id) WHERE subject='worker'
-AND state <> 'superseded'`). That index is the double-successor guard.
+1. adds `subject TEXT NOT NULL DEFAULT 'term'` and `subject_chat_id TEXT`
+   (existing rows are terms);
+2. **drops and recreates** `seat_rotations_open` as `(seat_id) WHERE
+subject='term' AND state NOT IN ('completed','superseded')`, and
+   `seat_rotations_from` as `(seat_id, from_term) WHERE subject='term' AND
+state <> 'superseded'`, which is exactly today's behaviour for terms;
+3. adds `seat_worker_rotations_open` `UNIQUE(subject_chat_id) WHERE
+subject='worker' AND state NOT IN ('completed','superseded')` (one open
+   rotation per worker chat), and `seat_worker_rotations_from`
+   `UNIQUE(from_chat_id) WHERE subject='worker' AND state <> 'superseded'`
+   (**one successor per predecessor chat**: the double-successor guard).
 
-`SeatRotationState` gains `flushing` before `planned`. Term rotations skip it.
-The migration only adds columns and indexes; existing rows are terms.
+Worker rows keep the `NOT NULL` columns meaningful: `from_term` holds the
+worker's **generation** (1 for the first chat of a lineage, plus one per
+rotation), and `term_request_id` holds the `succeedWorker` request id, which
+is the same role it plays for terms (an exact replay of the commit). Neither
+is unique for workers. The "at most two worker rotations per seat" limit is
+enforced by the service when it plans, not by an index. A store test opens a
+term rotation and two worker rotations (different workers) of one seat at the
+same time, and checks that a second open rotation of the same worker, or a
+second successor of the same predecessor, is refused.
+
+`SeatRotationState` gains `flushing` (before `planned`) and `deferred` (see
+[Hold](#hold-from-flush-to-commit)). Term rotations never enter either.
 
 ## (a) Context visibility
 
@@ -139,10 +161,17 @@ read. Measured in the PR, not assumed.
 ### Seat setting
 
 `SeatRecord.workerRotation: SeatWorkerRotationPolicy | null` (null means the
-default): `{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90}`. The
-default is `{auto, 65}` (decisions 1 and 2). Edited in Seat info → Edit seat, beside the term
-rotation rule. `manual` works like a term's manual policy: the rotation shows as
-due, and the operator starts it (see Approval).
+default). `SeatWorkerRotationPolicy` is a **separate** strict schema,
+`{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90}`. `SeatRotationPolicy`
+(terms) stays `auto | manual`, so no term can be switched off by accident. The
+default is `{auto, 65}` (decisions 1 and 2). Edited in Seat info → Edit seat,
+beside the term rotation rule.
+
+`rotationDue` keeps its signature and only ever sees `auto` or `manual`: the
+worker subject never evaluates a worker of an `off` seat (no observation, no
+due state, nothing in Needs you), and passes `{mode, contextPercent}` through
+unchanged otherwise. `manual` works like a term's manual policy: the rotation
+shows as due, and the operator starts it (see Approval).
 
 ### Triggers (`rotationDue`, the same pure function, per eligible worker, every 30 s tick)
 
@@ -182,10 +211,14 @@ Step `flushing` (workers only), before freeze:
    rotation id. An uncertain delivery is never resent; it counts as not flushed.
    The prompt says:
    - Mitzo is rotating you (reason). Start no new work in this turn.
-   - Push every local-only commit on branches you own to its remote branch
-     (never force; never a protected branch). Commit uncommitted work as a WIP
-     commit on a `handover/<handover id>` branch and push that, not to a PR
-     branch (decision 4).
+   - Push every local-only commit, and uncommitted work as one WIP commit, to a
+     `handover/<handover id>/<branch>` branch (never force; never a protected
+     branch). **Never push to a PR branch during a rotation:** that changes the
+     PR's head, starts a new CI and Centaur cycle, and would make a recorded
+     `landing` (`updateBranchHead`, `rerunsUsed`) meaningless. This is decision
+     4 applied to committed work as well. The successor decides whether to
+     move those commits onto the PR branch, as ordinary work outside a
+     rotation.
    - Update your Workers row with the Ledger tool: `lastReport`, `nextStep`,
      `prs`, `branches`, `landing`, `openFindings` (fields below).
    - End the turn.
@@ -205,7 +238,13 @@ New optional Workers row fields (worker-written, validated like the rest, and
 listed by `seatLedgerSchemaGuide()`):
 
 ```ts
-branches?: Array<{ repo: string; branch: string; head: string /* sha */; pushed: boolean }>; // max 10
+branches?: Array<{
+  repo: string;
+  branch: string;          // the working branch, often a PR branch
+  head: string;            // its remote head (sha), unchanged by the flush
+  handoverBranch?: string; // handover/<id>/<branch>, when local work was pushed there
+  handoverHead?: string;   // that branch's head
+}>; // max 10
 landing?: {
   pr: string;               // owner/repo#number
   calledAt: string;         // ISO; when the CoS called the landing turn
@@ -222,6 +261,50 @@ hand-back. The worker charter (`DEFAULT_WORKER_CHARTER`) gains one paragraph
 saying so. These fields are status, not a free-text handover note; the seat
 design rejected free-text handovers ("Structured handoff").
 
+### Hold from flush to commit
+
+The handover is frozen after the flush, but the predecessor stays a registered
+worker until `succeedWorker` commits, which can take launch retries (1, 2, 5,
+10 min …). Without a hold, a PR Watch wake (CI green), a timer or a peer message
+could start a predecessor turn that runs update-branch, uses a rerun or merges
+after `landing` was frozen. The successor would then inherit stale `landing`,
+which is exactly what 9 Dec lost. So the predecessor is **held** from the moment
+the flush prompt is admitted until the commit:
+
+- **What is held.** Every new turn for the predecessor except the flush prompt
+  itself: PR Watch wakes and timer deliveries are held in the prompt queue,
+  queued SendSessionMessage deliveries stay queued, and AgentCommunication sends
+  to it are refused with `recipient_rotating` (with the rotation's handover
+  id). User sends in its chat are refused with "This worker is being rotated
+  (handover h-…). Messages wait for its successor", and the chat shows the
+  rotation banner. The existing `forwardForSeat` hold, which today starts only
+  once a chat is a former term, is extended to "a worker with an open rotation
+  past `flushing` admission" (`SeatStore.chatRole` reports `rotating_worker`).
+  The flush prompt tells the worker not to start a landing step in the flush
+  turn itself.
+- **What releases it.** The commit: held deliveries then follow the successor
+  (`moveCheckIns` and `movePrWatch`, as for terms), and messages to the
+  predecessor route to the successor.
+- **Bounded.** A hold lasts at most 30 min (`WORKER_ROTATION_HOLD_MS`). If no
+  chat has been prepared by then (the launch failed before preparing:
+  `login_required`, `launch_unavailable`, `launch_blocked`), the rotation goes
+  to `deferred`: the hold is released, held deliveries go to the predecessor in
+  their original order, the frozen plan is discarded, and one Incident says
+  "Worker X rotation deferred: <code>". The next retry starts again from
+  `flushing`, with a new attempt-scoped flush delivery id, and re-freezes. No
+  chat exists yet, so nothing accumulates. If a chat was prepared,
+  `succeedWorker` has already committed in `onPrepared` (it is synchronous), so
+  the hold has ended.
+- **Operator escape.** Seat info → the worker → **Cancel rotation** supersedes
+  an open worker rotation and releases the hold at once. It is never automatic.
+
+Row writes during the hold come only from others (the term or the operator):
+the predecessor runs no turn. `succeedWorker` copies the row **as of commit**,
+not as frozen, and the successor's seat context delivers its own row every
+turn, so a term annotation made during the hold is not lost. The frozen
+handover text carries only what the row cannot: the flush outcome, PR Watch
+state at freeze and what moved.
+
 ## (c) Successor, takeover and retirement
 
 ### Handover (generated, never hand-written)
@@ -234,9 +317,11 @@ helpers as `seat-handoff.ts`; all agent-written text is quoted as data):
    already registered as a worker of <seat>; your charter arrives with every turn."
 2. **Flush outcome** (`fresh`/`stale`/`skipped`) and the row's age. When it is not
    `fresh`: "Treat everything below as possibly stale; re-derive it first."
-3. **Before you act:** fetch each `branches` entry and check its remote head
-   equals the reported head (`git ls-remote`); attach checkouts with
-   AttachRepositoryCheckout at those branches; read PrStatus for each PR.
+3. **Before you act:** for each `branches` entry, check with `git ls-remote`
+   that the remote `head` (and `handoverHead`, if any) matches; attach the
+   working branch with AttachRepositoryCheckout; if a handover branch exists,
+   review its commits before moving any of them onto the PR branch; read
+   PrStatus for each PR.
 4. **Task:** `task`, `role`, `telosItemId`.
 5. **PRs:** per owned PR, PR Watch's observed state from the merge-queue row
    (head, CI, Centaur on head, gate and gate label, threads, mergeable), the
@@ -255,12 +340,19 @@ the same text (as for terms).
 
 Runs synchronously before the successor's first command is dispatched, so its
 first turn is already a registered worker. It refuses, writing nothing
-(`worker_rotation_conflict`, rotation superseded), if the predecessor is no
-longer a worker of this seat, or its row revision changed after freeze in a
-way flush did not write (an operator removal or a manual replacement).
+(`worker_rotation_conflict`), only when the operator or the term changed who
+the worker is: the predecessor is no longer a worker of this seat (removed or
+moved), or it already has a successor (lineage). Ordinary row edits during the
+hold do not refuse; the row is copied as of commit. On refusal the rotation is
+`superseded`. Its prepared chat has run nothing (the first command is never
+dispatched), is closed through the ordinary close path and is listed in the
+rotation record and one Incident. A superseded rotation is never retried:
+the predecessor is no longer an eligible worker, or already has a successor,
+so the next tick plans nothing for it and chats cannot pile up.
 
-1. Upsert the successor's row: copy `role`, `owns`, `task`, `telosItemId`, `prs`,
-   `nextStep`, `branches`, `landing`, `openFindings`; `reportsTo` = the seat's
+1. Upsert the successor's row: copy (as of commit) `role`, `owns`, `task`,
+   `telosItemId`, `prs`, `nextStep`, `branches`, `landing`, `openFindings`;
+   `reportsTo` = the seat's
    current term (not the predecessor's possibly stale value); `state: busy`;
    `lastReport: "Successor of <pred> (handover h-…)"`.
 2. Close the predecessor's row.
@@ -271,8 +363,31 @@ to_chat_id, rotation_id, at)`. The primary key is a second double-successor
    `ownerChatId = predecessor` gets `ownerChatId = successor`, keeping every
    hand field. Without this the feed's membership reconciliation ("closes rows
    whose owner left the seat") would close the rows when the predecessor's
-   Workers row closes, losing `order`, `note`, `deploy` and `nextStep`. This is
-   the most likely data-loss bug; it has its own test.
+   Workers row closes, losing `order`, `note`, `deploy` and `nextStep`.
+
+   **This has already happened.** At 13:03Z on 9 Dec the CoS (term 4) closed
+   the rows of three hand-retired workers (`5d560cc3`, `cf4d0afd`, `f38b3fca`).
+   PR Watch then closed seven merge-queue rows they still owned ("PR Watch:
+   owner chat left the seat"): #1594, #1598, #1599, #1588, #1591, #1464 and
+   #1466. The successors were already watching those PRs, but the feed's rule
+   "another member watching the same PR never displaces a worker owner" kept
+   `ownerChatId` on the predecessors. The CoS restored the rows by hand at
+   merge_queue r251.
+
+   Two changes, each with a regression test that replays exactly this sequence
+   (a worker owns PR rows with hand fields; a successor watches the same PRs;
+   the predecessor's Workers row closes; reconciliation runs):
+   - **Rotation commit:** `succeedWorker` re-owns the rows in the same
+     transaction as the row close. Expected: no row closes, `ownerChatId` is the
+     successor, and `order`, `note`, `deploy` and `nextStep` are unchanged.
+   - **Feed fallback, for hand takeovers:** when reconciliation finds an owner
+     that left the seat, it hands the row to the lineage successor if there is
+     one, else to another current member of the seat with a running Watch on
+     that PR (the most recently refreshed), keeping the hand fields. It closes
+     the row only when no member watches the PR. Expected for the 13:03Z
+     sequence without a rotation: the rows move to the successors instead of
+     closing. This lands with the store slice (PR 2), ahead of rotation itself,
+     because hand retirements continue until then.
 
 These writes are attributed to a new host-only author, `rotation`, allowed to
 write only the predecessor/successor Workers rows and the `ownerChatId` of rows
@@ -348,7 +463,13 @@ browser or live-model journeys.
 | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
 | Threshold reached mid-turn                                         | Waits (`busy`); never starts until idle                                                                                                                        | `rotationDue` unit                               |
 | Threshold reached during a called landing (`landing` set)          | `context` waits (`landing`) up to 85%; compaction or 85% rotates and the handover carries `landing`, so the successor does not repeat update-branch or a rerun | `rotationDue` unit + handover render             |
-| PR Watch wake (CI green, LGTM) arrives during the rotation         | Held until the move binds the successor, then delivered there; never to the read-only predecessor, never dropped                                               | service: wake held, then delivered to successor  |
+| PR Watch wake (CI green, LGTM) arrives during the rotation         | Held from flush admission until the move binds the successor, then delivered there; never starts a predecessor turn, never dropped                             | service: wake held, then delivered to successor  |
+| Timer, queued message or peer send to the predecessor in the hold  | Timer and queued deliveries held and moved at commit; AgentCommunication send refused `recipient_rotating`; user send refused with the banner text             | prompt-queue hold + guard units                  |
+| Launch keeps failing before a chat is prepared                     | Hold released after 30 min (`deferred`), held deliveries go to the predecessor in order, plan discarded; next retry re-flushes and re-freezes; no chat created | service, fake clock                              |
+| Term or operator edits the predecessor row during the hold         | Not a conflict: `succeedWorker` copies the row as of commit                                                                                                    | store                                            |
+| Flush would push to a PR branch (landing set or not)               | Never: local work goes to `handover/<id>/<branch>`; the PR head and `landing` stay valid                                                                       | flush prompt render                              |
+| Term rotation and worker rotations open at once                    | All proceed: term indexes filter `subject='term'`, worker indexes key on the worker chat                                                                       | store: migration + concurrent plans              |
+| Seat's worker policy is `off`                                      | The worker is never evaluated: no due state, no Needs you item                                                                                                 | service                                          |
 | Flush prompt delivery uncertain                                    | Never resent; outcome `stale`; Incident; rotation continues                                                                                                    | service with fake prompt port                    |
 | Flush turn fails or exceeds 20 min                                 | Outcome `stale`; continues; Incident resolved by successor's first row write                                                                                   | service, fake clock                              |
 | Worker cannot run a turn (stuck / not resumable)                   | Outcome `skipped`; continues; Incident                                                                                                                         | service                                          |
@@ -356,9 +477,10 @@ browser or live-model journeys.
 | Restart during any step                                            | Resumes from the stored state; launcher `inspect` decides; never relaunches blindly (unchanged term logic)                                                     | existing restart tests, parameterized by subject |
 | Two triggers / two ticks / tap + trigger                           | One open rotation per worker chat (unique index); the second reuses it                                                                                         | store: index                                     |
 | Double successor (two rotations of one predecessor)                | `UNIQUE(from_chat_id)` on non-superseded worker rotations, and lineage primary key; the second insert fails and is superseded                                  | store: both indexes                              |
-| Operator registers a replacement by hand meanwhile                 | `succeedWorker` sees the predecessor row changed or removed: rotation `superseded`, prepared chat left idle and reported (not deleted)                         | store + service                                  |
+| Operator removes the worker or registers a successor by hand       | `succeedWorker` refuses (`worker_rotation_conflict`): rotation `superseded`, never retried; the prepared chat ran nothing, is closed and reported              | store + service                                  |
 | CoS (term) rotates while a worker rotates                          | Successor's `reportsTo` is read at commit; routing to the old term already forwards                                                                            | store                                            |
-| Predecessor row closed → merge-queue rows closed by reconciliation | Prevented: `ownerChatId` re-owned in the same transaction as the row close                                                                                     | store + feed reconciliation                      |
+| Predecessor row closed → merge-queue rows closed by reconciliation | Prevented: `ownerChatId` re-owned in the same transaction as the row close. Replays 9 Dec 13:03Z: no row closes, hand fields kept                              | store + feed reconciliation                      |
+| Hand takeover, predecessor row closed (no rotation)                | Feed fallback hands each row to the lineage successor or a member watching the PR; closes only when nobody watches it. Replays 13:03Z without a rotation       | feed reconciliation                              |
 | PR Watch cannot bind the successor yet                             | Move pending, wakes held, retried each tick, Incident after 30 min (unchanged)                                                                                 | existing, parameterized                          |
 | Successor chat launch fails / blocked / stalls                     | Predecessor stays the worker (not retired); Incident; retries 1, 2, 5, 10, 15, then every 30 min                                                               | existing, parameterized                          |
 | Worker on an unsupported route (OpenShell, no profile)             | `launch_unavailable` before any flush prompt; the worker is shown as due with the reason; no Incident spam (one per worker)                                    | service                                          |
@@ -374,11 +496,14 @@ ids, and is visible as an Incident or rotation status; none is swallowed.
 1. **(a) Context visibility** (independent, useful alone): `readChatContext`,
    Workers runtime `context`, AgentCommunication `list` `context`, `/context`
    compactions. Replaces the duplicated readings.
-2. **Store and subject:** `seat_rotations.subject`, indexes, `flushing` state,
-   `workerRotation` policy (default off until 5 lands), `seat_worker_lineage`,
-   `rotation` author, Workers row fields (`branches`, `landing`,
-   `openFindings`), worker charter paragraph.
-3. **Worker rotation in the service:** triggers, flush, `buildWorkerHandover`,
+2. **Store and subject:** `seat_rotations.subject`, the index migration (drop
+   and recreate the term indexes, add the worker indexes), `flushing` and
+   `deferred` states, the separate `workerRotation` policy (default off until 5
+   lands), `seat_worker_lineage`, `rotation` author, Workers row fields
+   (`branches`, `landing`, `openFindings`), worker charter paragraph, and the
+   merge-queue **feed fallback** for hand takeovers (useful on its own; see
+   the 13:03Z evidence).
+3. **Worker rotation in the service:** triggers, flush, hold, `buildWorkerHandover`,
    `succeedWorker`, moves, receipts, failure tests above.
 4. **Retirement:** routing through lineage, read-only guard, `seatRetired` list
    filter (retired workers and former terms), runtime close.
@@ -388,15 +513,27 @@ ids, and is visible as an Incident or rotation status; none is swallowed.
 
 ## Decisions
 
-Dimitri, 9 Dec 2026 (~00:34Z), "All as recommended", relayed by the Mitzo CoS
-seat term 4 (chat `cb37b968`, message `53bcbca9`):
+Dimitri, 9 Dec 2026 (~00:34Z): "All as recommended". This is his own user
+message in the Mitzo CoS seat term 4 chat (`cb37b968`, event seq 9141462),
+answering that term's list of these eight questions with their recommendations.
+The term relayed it to this worker (message `53bcbca9`); the source message was
+read back from the CoS chat on 9 Dec. His approval covers the eight answers
+below. Later revisions for Centaur review findings are implementation detail
+within those answers (index migration, hold, separate worker policy schema),
+with two extensions that this PR's review covers: decision 4 now also sends
+local-only commits to the handover branch, not just uncommitted work, so a
+rotation never moves a PR head; and the merge-queue feed fallback for hand
+takeovers follows the CoS's 13:03Z evidence.
+
+Decisions:
 
 1. **Default mode:** `auto` at 65%.
 2. **Threshold:** 65%, the same as terms, settable per seat.
 3. **Former terms are hidden too:** the default chat list leaves out former terms
    and retired workers alike, behind one "Show retired" filter.
 4. **Uncommitted work at flush:** a WIP commit pushed to `handover/<id>`, never
-   to a PR branch, so it starts no CI or Centaur cycle.
+   to a PR branch, so it starts no CI or Centaur cycle. (Extended in review:
+   local-only commits go there too; see the provenance note above.)
 5. **Repository workspace:** successors start in a fresh workspace and attach the
    pushed branches. Workspace transfer is not planned.
 6. **Telos assignment:** rotation leaves it with the predecessor and raises a
