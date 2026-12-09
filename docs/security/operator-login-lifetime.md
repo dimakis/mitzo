@@ -39,9 +39,12 @@ logged.
    full window. Success is silent: no toast and no typed password. Cancel,
    lockout, a missing enrollment or a network failure keeps the current login,
    shows nothing new and retries no sooner than 30 min later. A pending logout
-   suppresses renewal. Browsers are unchanged. The renewal request presents the
-   current native bearer and says it is a renewal. The server accepts it only
-   while that presented login is still current. It mints the new login,
+   suppresses renewal. Browsers are unchanged. A renewal is an ordinary
+   passphrase login (the Face ID-unlocked Keychain passphrase, checked exactly as
+   today) that also presents the current native bearer and says it is a
+   renewal. A bearer alone never mints a login, so a leaked token cannot extend
+   itself. The server treats it as a renewal only while that presented login is
+   still current. It mints the new login,
    re-binds runtimes (3), then revokes the presented login as **superseded**, so
    a renewing device holds one valid login rather than accumulating them. A
    request whose presented login is not current is an ordinary login.
