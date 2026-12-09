@@ -39,35 +39,54 @@ logged.
    full window. Success is silent: no toast and no typed password. Cancel,
    lockout, a missing enrollment or a network failure keeps the current login,
    shows nothing new and retries no sooner than 30 min later. A pending logout
-   suppresses renewal. Browsers are unchanged.
+   suppresses renewal. Browsers are unchanged. The renewal request presents the
+   current native bearer and says it is a renewal. The server accepts it only
+   while that presented login is still current. It mints the new login,
+   re-binds runtimes (3), then revokes the presented login as **superseded**, so
+   a renewing device holds one valid login rather than accumulating them. A
+   request whose presented login is not current is an ordinary login.
 3. **Runtimes follow the operator's current login.** A successful operator login
    (passphrase or Face ID) re-binds every live owned runtime in the primary
-   operator realm (`ordinaryOperatorOwnsConversation`) to that login. Re-binding
-   reuses the Codex `reauthorize` pattern: retain the new login, then release the
-   old listener, so there is never a moment with none. A session approved at
-   hour 47 therefore lives as long as the operator keeps renewing. The superseded
-   login is not revoked, since other tabs or devices may still use it.
-4. **Sign-out still stops everything at once.** An explicit sign-out or
-   revocation stops every owned runtime of the operator immediately, whichever
-   login it is currently bound to. The settlement names it `operator_signed_out`
-   (#1609).
-5. **Expiry without renewal still stops.** If no renewal happens before the
-   bound login expires, the runtime stops as `operator_login_expired`. The
+   operator realm (`ordinaryOperatorOwnsConversation`) to that login. When the
+   login a runtime is bound to expires and another current operator login
+   exists, the runtime re-binds to the one that expires last instead of
+   stopping. Re-binding reuses the Codex `reauthorize` pattern: retain the new
+   login, then release the old listener, so there is never a moment with none. A
+   session approved at hour 47 therefore lives as long as the operator keeps a
+   current login. Only a renewal revokes the login it replaces (2); other
+   devices' and tabs' logins are left alone.
+4. **Sign-out still stops everything at once.** An explicit sign-out (the
+   logout route) or an operator revocation stops every owned runtime of the
+   operator immediately, whichever login it is currently bound to. The
+   settlement names it `operator_signed_out` (#1609). Superseding a login at
+   renewal is not a sign-out: it happens after re-binding, closes only that
+   login's own transports (which reconnect with the new login) and stops no
+   runtime.
+5. **Expiry with no current login still stops.** If the bound login expires and
+   no other operator login is current, the runtime stops as
+   `operator_login_expired`. The
    requesting chat or seat is woken and a Needs-you item is raised (separate
    change, decision (a)).
 6. **Observable.** Structured `auth` logs: `operator_login_created` (with
-   `otherCurrentLogins`; more than zero means a renewal, because Face ID logins
-   omit the old credential), `operator_login_expired` and
+   `otherCurrentLogins`, a plain count that cannot tell a renewal from a second
+   device), `operator_login_renewed` (only for an accepted renewal request (2),
+   with the superseded login's reference), `operator_login_expired` and
    `operator_login_revoked` (with `bound`, the transports and runtimes that
-   relied on the login; warn when nonzero), plus
-   `owned_runtime_authority_rebound` with a runtime count. Logs carry a one-way
-   login reference (a salted SHA-256 prefix of the login ID), `expiresAt` and
-   counts. No token, passphrase or raw login ID. Delivered in #1612.
+   relied on the login, warning when nonzero, and a reason: `signed_out` or
+   `superseded`), plus `owned_runtime_authority_rebound` with a runtime count and
+   trigger (`login` or `expiry`). Logs carry a one-way login reference (a salted
+   SHA-256 prefix of the login ID), `expiresAt` and counts. No token, passphrase
+   or raw login ID. Created, expired and revoked are proposed in #1612; renewed,
+   the revocation reason and re-binding follow with (2) and (3).
 
 ## Invariants
 
-- Authority never outlives every current login: a runtime stops when no login it
-  could follow remains valid.
+- A live runtime is bound to exactly one current operator login at every moment.
+  When that login ends by expiry, the runtime re-binds to another current login
+  if one exists (3) and otherwise stops (5). When it ends by sign-out, the
+  runtime stops (4). No runtime runs on an expired or revoked login.
+- Renewal does not accumulate credentials: each renewal revokes the login it
+  replaces (2), so a renewing phone holds one valid login.
 - Re-binding grants nothing new: same operator realm, same runtime, and the same
   tool, account and workspace grants.
 - Custodian and isolated realms, agent or internal tokens and Symposium never
@@ -102,12 +121,16 @@ not be the only place that knows:
 ## Delivery (small PRs, tests first through real paths)
 
 1. Auth event logging (6).
-2. Runtime re-binding on login, and sign-out stops all (3, 4), with tests through
-   the real login route, the auth core and an owned runtime: renew, then expire
-   the old login, and the runtime survives; sign out and it stops at once.
+2. Runtime re-binding on login and on expiry, and sign-out stops all (3, 4, 5),
+   with tests through the real login route, the auth core and an owned runtime:
+   log in again, expire the old login, and the runtime survives; with a second
+   current login, the bound login's expiry re-binds instead of stopping; with
+   none, expiry stops it; sign out and it stops at once.
 3. Default lifetime 48 h and docs (1), after the production value is reported.
-4. iOS Face ID renewal at about 6 h (2), with unit tests and a native-flow test
-   for silent success and for cancel without a prompt loop.
+4. iOS Face ID renewal at about 6 h (2): the server renewal request (presented
+   current bearer, re-bind, then supersede) with route tests, and the native
+   flow with tests for silent success, cancel without a prompt loop, and a
+   stale presented login falling back to an ordinary login.
 
 ## Open question
 
