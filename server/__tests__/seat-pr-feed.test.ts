@@ -497,6 +497,38 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').entries).toEqual([]);
   });
 
+  it('never hands a row to a chat whose Watch ended without publishing', () => {
+    worker('mitzo', 'p');
+    worker('mitzo', 'deleted');
+    worker('mitzo', 'stopped');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    feed.observed(observation('deleted', 1));
+    feed.observed(observation('stopped', 1));
+    // Deletion stops its Watches without publishing; its Workers row may outlive it.
+    feed.chatDeleted('deleted');
+    // A stopped Watch absent from the stored subscriptions no longer counts after a sync.
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    feed.sync([observation('p', 1)]);
+    expect(queue('mitzo').entries).toEqual([]);
+  });
+
+  it('prefers a worker over a former term, however recent the former term’s evidence', () => {
+    term('mitzo', 't1');
+    worker('mitzo', 'p');
+    worker('mitzo', 's');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    feed.observed(observation('s', 1));
+    term('mitzo', 't2', 1);
+    clock += 10;
+    // The former term's Watch reports after the worker's.
+    feed.observed(observation('t1', 1));
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    feed.observed(observation('p', 1));
+    expect(queue('mitzo').entries[0]!.data.ownerChatId).toBe('s');
+  });
+
   it("ignores another member's stale closed evidence, so a reopened PR keeps its row", () => {
     term('mitzo', 't');
     worker('mitzo', 'w');

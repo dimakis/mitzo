@@ -222,8 +222,12 @@ export function createSeatPrFeed(deps: {
             const from = row.data.ownerChatId;
             if (!from || (owner && from !== owner) || !rowKey(row.key)) return [];
             if (deps.seats.feedSeat(from) !== null) return [];
+            // A former term still feeds its seat but holds no role: never a candidate.
             const candidates = [...(watchers.get(row.key) ?? [])].filter(
-              ([chat]) => chat !== from && deps.seats.feedSeat(chat) === seat.id,
+              ([chat]) =>
+                chat !== from &&
+                deps.seats.feedSeat(chat) === seat.id &&
+                deps.seats.chatRole(chat)?.role !== 'former_term',
             );
             candidates.sort(
               ([a, at], [b, bt]) => Number(a === term) - Number(b === term) || bt - at,
@@ -361,6 +365,11 @@ export function createSeatPrFeed(deps: {
      * Watches without publishing, so the published hook never sees it.
      */
     chatDeleted(chatId: string): void {
+      // Its Watches ended unpublished: it is no successor for anyone's rows.
+      for (const [key, chats] of watchers) {
+        chats.delete(chatId);
+        if (!chats.size) watchers.delete(key);
+      }
       try {
         closeRows('PR Watch: owner chat deleted', (row) => row.data.ownerChatId === chatId);
       } catch (error) {
@@ -381,8 +390,11 @@ export function createSeatPrFeed(deps: {
      */
     sync(views: Iterable<PrMonitorObservation>): void {
       const all = [...views];
-      // Know every running Watch first, so a retired owner replayed before its
-      // successor hands its rows over instead of closing them.
+      // Rebuild the running-Watch index from the stored subscriptions, so a
+      // Watch that ended without publishing (deleted or stopped chat) drops out,
+      // and know every running Watch before replaying: a retired owner replayed
+      // before its successor then hands its rows over instead of closing them.
+      watchers.clear();
       for (const view of all) noteWatcher(view);
       try {
         handOverRetired(() => true);
