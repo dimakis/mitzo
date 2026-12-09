@@ -57,6 +57,22 @@ export interface InteractiveAuthConfig {
   cookieName: string;
   /** Explicit isolated realm: rejects ordinary/legacy JWTs and the normal cookie. */
   realm?: { issuer: string; audience: string };
+  /** Observe login lifecycle without a logger import. A throwing observer never
+   * affects authentication. */
+  onEvent?: (event: AuthLifecycleEvent) => void;
+}
+
+/** Login lifecycle facts for observability. `loginRef` is a one-way reference,
+ * never the login ID or token. `bound` counts the transports and runtimes that
+ * were relying on the login when it ended. */
+export type AuthLifecycleEvent =
+  | { type: 'login_created'; loginRef: string; expiresAt: number; otherCurrentLogins: number }
+  | { type: 'login_expired'; loginRef: string; expiresAt: number; bound: number }
+  | { type: 'login_revoked'; loginRef: string; expiresAt: number; bound: number };
+
+/** Stable, non-reversible reference to a login for correlating its log events. */
+export function authLoginRef(id: string): string {
+  return createHash('sha256').update(`mitzo-login:${id}`).digest('hex').slice(0, 12);
 }
 
 /** No ambient config, logger, filesystem, internal-token or custodian imports.
@@ -83,18 +99,56 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
   const activeSessions = new Map<string, Set<AuthInvalidationListener>>();
   const authenticatedOperators = new Map<string, AuthSession>();
   const MAX_TIMER_DELAY_MS = 2_147_000_000;
+  const onEvent = input.onEvent;
+  /** Logins whose expiry was already reported; every bound listener has its own timer. */
+  const reportedExpiries = new Set<string>();
+  function emit(event: AuthLifecycleEvent) {
+    try {
+      onEvent?.(event);
+    } catch {
+      // Observability must never change authentication; the observer owns its errors.
+    }
+  }
 
   async function login(passphrase: string): Promise<string | null> {
     if (passphrase !== PASSPHRASE) return null;
 
+    const id = randomUUID();
     const jwt = new SignJWT({ sub: 'user' });
     if (config.realm) jwt.setIssuer(config.realm.issuer).setAudience(config.realm.audience);
-    return jwt
+    const token = await jwt
       .setProtectedHeader({ alg: 'HS256' })
-      .setJti(randomUUID())
+      .setJti(id)
       .setExpirationTime(`${MAX_AGE_HOURS}h`)
       .setIssuedAt()
       .sign(SECRET);
+    if (onEvent) {
+      const { exp } = decodeJwt(token);
+      const now = Date.now();
+      let otherCurrentLogins = 0;
+      for (const session of authenticatedOperators.values())
+        if (session.expiresAt > now && !isSessionRevoked(session)) otherCurrentLogins++;
+      emit({
+        type: 'login_created',
+        loginRef: authLoginRef(id),
+        expiresAt: (exp ?? 0) * 1000,
+        otherCurrentLogins,
+      });
+    }
+    return token;
+  }
+
+  function reportExpiry(session: AuthSession) {
+    if (reportedExpiries.has(session.id)) return;
+    reportedExpiries.add(session.id);
+    // Sibling listeners' timers fire in the same pass; forget the login afterwards.
+    setTimeout(() => reportedExpiries.delete(session.id), 60_000).unref?.();
+    emit({
+      type: 'login_expired',
+      loginRef: authLoginRef(session.id),
+      expiresAt: session.expiresAt,
+      bound: activeSessions.get(session.id)?.size ?? 0,
+    });
   }
 
   /** Used only by narrowly scoped, recent-reauthorization flows. */
@@ -262,7 +316,10 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
     const listeners = activeSessions.get(session.id) ?? new Set<AuthInvalidationListener>();
     listeners.add(listener);
     activeSessions.set(session.id, listeners);
-    const cancelExpiry = scheduleAt(session.expiresAt, () => listener('expired'));
+    const cancelExpiry = scheduleAt(session.expiresAt, () => {
+      reportExpiry(session);
+      listener('expired');
+    });
     return () => {
       cancelExpiry();
       const current = activeSessions.get(session.id);
@@ -287,6 +344,12 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
     });
     const listeners = activeSessions.get(session.id);
     activeSessions.delete(session.id);
+    emit({
+      type: 'login_revoked',
+      loginRef: authLoginRef(session.id),
+      expiresAt: session.expiresAt,
+      bound: listeners?.size ?? 0,
+    });
     const failures: unknown[] = persistenceError ? [persistenceError] : [];
     for (const listener of listeners ?? []) {
       try {

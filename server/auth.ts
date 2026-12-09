@@ -1,5 +1,5 @@
 import { custodianRequestAuthority } from './symposium-custodian-authority.js';
-import type { AuthSession } from './interactive-auth-core.js';
+import type { AuthLifecycleEvent, AuthSession } from './interactive-auth-core.js';
 import type { Request, Response, NextFunction } from 'express';
 import { isValidInternalToken, isValidSignalCallbackToken } from './internal-token.js';
 
@@ -36,7 +36,27 @@ const interactive = createInteractiveAuth({
   secret: process.env.AUTH_SECRET!,
   maxAgeHours: MAX_AGE_HOURS,
   cookieName: COOKIE_NAME,
+  onEvent: logAuthLifecycle,
 });
+
+/** Login lifecycle in the auth log. A login that ends while chats or transports
+ * rely on it stops them all at once (9 Dec 2026, 00:39), so that ending warns.
+ * Only a one-way login reference is logged. */
+export function logAuthLifecycle(event: AuthLifecycleEvent): void {
+  const { type, ...fields } = event;
+  const at = { ...fields, expiresAt: new Date(event.expiresAt).toISOString() };
+  if (type === 'login_created')
+    log.info('Operator login created', {
+      code: 'operator_login_created',
+      maxAgeHours: MAX_AGE_HOURS,
+      ...at,
+    });
+  else
+    log[event.bound > 0 ? 'warn' : 'info'](
+      type === 'login_expired' ? 'Operator login expired' : 'Operator login revoked',
+      { code: `operator_${type}`, ...at },
+    );
+}
 export const {
   login,
   verifyPassphrase,

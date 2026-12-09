@@ -143,6 +143,58 @@ describe('configured interactive auth', () => {
     expect(expired).toHaveBeenCalledWith('expired');
     expect(await other.authenticateToken(token)).toBeNull();
   });
+  // 9 Dec 2026, 00:39: a login expired and stopped 30 chats, and nothing in the
+  // logs said a login had been created or had ended.
+  it('reports login creation, a once-per-login expiry with what relied on it, and revocation', async () => {
+    vi.useFakeTimers();
+    const events: Array<Record<string, unknown>> = [];
+    const auth = createInteractiveAuth({ ...config, onEvent: (event) => events.push(event) });
+    const token = (await auth.login(config.passphrase))!;
+    const session = (await auth.authenticateToken(token))!;
+    expect(events).toEqual([
+      {
+        type: 'login_created',
+        loginRef: expect.stringMatching(/^[0-9a-f]{12}$/),
+        expiresAt: session.expiresAt,
+        otherCurrentLogins: 0,
+      },
+    ]);
+    const loginRef = events[0]!.loginRef;
+    // Neither the login ID nor the token is ever reported.
+    expect(JSON.stringify(events)).not.toContain(session.id);
+    expect(JSON.stringify(events)).not.toContain(token);
+    await auth.authenticateToken((await auth.login(config.passphrase))!);
+    expect(events[1]).toMatchObject({ type: 'login_created', otherCurrentLogins: 1 });
+    expect(events[1]!.loginRef).not.toBe(loginRef);
+
+    // Three runtimes or transports rely on the first login when it expires.
+    const stopped = [vi.fn(), vi.fn(), vi.fn()];
+    for (const listener of stopped) auth.registerAuthSession(session, listener);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    for (const listener of stopped) expect(listener).toHaveBeenCalledWith('expired');
+    expect(events.filter((event) => event.type === 'login_expired')).toEqual([
+      { type: 'login_expired', loginRef, expiresAt: session.expiresAt, bound: 3 },
+    ]);
+
+    const third = (await auth.authenticateToken((await auth.login(config.passphrase))!))!;
+    auth.registerAuthSession(third, vi.fn());
+    auth.revokeAuthSession(third);
+    expect(events.at(-1)).toMatchObject({ type: 'login_revoked', bound: 1 });
+  });
+  it('never lets a failing lifecycle observer change authentication', async () => {
+    const auth = createInteractiveAuth({
+      ...config,
+      onEvent: () => {
+        throw Error('observer failed');
+      },
+    });
+    const token = await auth.login(config.passphrase);
+    const session = (await auth.authenticateToken(token!))!;
+    const notify = vi.fn();
+    auth.registerAuthSession(session, notify);
+    expect(() => auth.revokeAuthSession(session)).not.toThrow();
+    expect(notify).toHaveBeenCalledWith('revoked');
+  });
   it('rejects incomplete or normal-cookie recovery realms without creating a factory', () => {
     for (const patch of [
       { realm: { issuer: '', audience: 'x' } },
