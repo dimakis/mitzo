@@ -136,11 +136,14 @@ export function PrWatchRow({
   status,
   chatTitle,
   onStop,
+  onRenew,
   disabled,
 }: {
   status: PrMonitorStatus;
   chatTitle?: string | null;
   onStop?: () => void;
+  /** Shown only for an expired Watch: one tap renews it. */
+  onRenew?: () => void;
   disabled?: boolean;
 }) {
   const now = useNow();
@@ -170,6 +173,17 @@ export function PrWatchRow({
           <span className="pr-watch-row-reason">{status.needsYouReason}</span>
         )}
       </Link>
+      {onRenew && status.watchAction.kind === 'renew' && (
+        <button
+          type="button"
+          className="session-links-new"
+          disabled={disabled}
+          aria-label={`Renew watch for ${status.reference}`}
+          onClick={onRenew}
+        >
+          Renew watch
+        </button>
+      )}
       {onStop && (
         <button
           type="button"
@@ -229,6 +243,70 @@ function ControlRow({
   );
 }
 
+/** The Watch control: its state as text, and buttons named for what they do.
+ * A switch showing "On" was read as "turn on" and stopped an expired Watch;
+ * an expired Watch now leads with Renew watch, and only "Stop watching" stops. */
+function WatchControl({
+  id,
+  status,
+  pending,
+  disabled,
+  onStart,
+  onStop,
+}: {
+  id: string;
+  status: PrMonitorStatus;
+  pending: boolean;
+  disabled: boolean;
+  onStart(): void;
+  onStop(): void;
+}) {
+  const action = status.watchAction;
+  const busy = disabled || pending || action.kind === 'none';
+  return (
+    <div className="pr-watch-control" role="group" aria-labelledby={`${id}-label`}>
+      <div className="pr-watch-control-text">
+        <span id={`${id}-label`}>Watch</span>
+        <span id={`${id}-description`} className="workspace-muted">
+          {status.watch.detail}
+        </span>
+      </div>
+      <span className="pr-watch-control-state" data-state={status.watch.state}>
+        {pending ? 'Checking' : status.watch.label}
+      </span>
+      <div className="pr-watch-control-actions">
+        {(action.kind === 'start' || action.kind === 'renew') && (
+          <button
+            type="button"
+            className="workspace-primary"
+            aria-describedby={`${id}-description`}
+            disabled={busy}
+            onClick={onStart}
+          >
+            {action.label}
+          </button>
+        )}
+        {(action.kind === 'stop' || action.kind === 'renew') && (
+          <button
+            type="button"
+            className="session-links-new"
+            aria-describedby={`${id}-description`}
+            disabled={disabled || pending}
+            onClick={onStop}
+          >
+            Stop watching
+          </button>
+        )}
+        {action.kind === 'none' && (
+          <button type="button" className="session-links-new" disabled>
+            {action.label}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** One PR's evidence and its three independent controls. */
 export function PrWatchCard({
   projection,
@@ -247,7 +325,6 @@ export function PrWatchCard({
   );
   const id = useId();
   const terminal = status.attention === 'done';
-  const watchOn = ['on', 'paused', 'revoking'].includes(status.watch.state);
   return (
     <section className="pr-watch-card" aria-labelledby={`${id}-title`}>
       <header className="pr-watch-card-header">
@@ -330,15 +407,13 @@ export function PrWatchCard({
           role="group"
           aria-label={`Controls for ${status.reference}`}
         >
-          <ControlRow
+          <WatchControl
             id={`${id}-watch`}
-            title="Watch"
-            description={status.watch.detail}
-            checked={watchOn}
-            state={pending ? 'Checking' : status.watch.label}
-            disabled={disabled || pending || status.watch.state === 'revoking'}
-            // v008: reading status needs no approval; Watch and Stop are one tap.
-            onToggle={() => void (watchOn ? stopWatch(projection) : startWatch(projection))}
+            status={status}
+            pending={pending}
+            disabled={disabled}
+            onStart={() => void startWatch(projection)}
+            onStop={() => void stopWatch(projection)}
           />
           <ControlRow
             id={`${id}-autofix`}
@@ -653,6 +728,7 @@ export function PrWatchSection({
               status={status}
               disabled={disabled}
               onStop={canStop ? () => setUnwatch(status.key) : undefined}
+              onRenew={() => void startWatch(projection)}
             />
             {unwatch === status.key && (
               <div className="pr-watch-inline-form">

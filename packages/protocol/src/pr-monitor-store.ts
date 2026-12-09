@@ -201,6 +201,7 @@ export class PrMonitorStore {
   }
   projection(operatorId: string, conversationId: string, id: string): PrMonitorProjection {
     const view = this.read(operatorId, conversationId, id);
+    const watch = view.subscription.watch ? this.authority(id, 'pr-watch') : null;
     const byId = new Map(view.events.map((event) => [event.id, event]));
     const events = boundedEvents(
       view.outbox ? view.outbox.eventIds.map((id) => byId.get(id)!) : [...view.events].reverse(),
@@ -213,9 +214,10 @@ export class PrMonitorStore {
       revocationPending: this.pendingWatchRevocation(id),
       // Stop and a stopped chat both leave the row paused; consumers need the
       // Watch authority's own revocation to tell them apart.
-      watchRevokedAt: view.subscription.watch
-        ? (this.authority(id, 'pr-watch')?.revokedAt ?? null)
-        : null,
+      watchRevokedAt: view.subscription.watch ? (watch?.revokedAt ?? null) : null,
+      // A standing Watch has no expiry of its own; wakes are admitted under
+      // its issuer login, so that login's expiry is when the Watch lapses.
+      watchOwnerExpiresAt: view.subscription.watch ? (watch?.issuer.authExpiresAt ?? null) : null,
     };
   }
   pendingWatchRevocation(id: string): PrMonitorProjection['revocationPending'] {

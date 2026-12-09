@@ -73,6 +73,66 @@ describe('describePrMonitor', () => {
     });
   });
 
+  it('shows a standing Watch whose wake login lapsed as Expired with Renew, never as On', () => {
+    // The incident: the reference has no expiry, but the login it wakes the
+    // chat under ended, so wakes were blocked while the control said "On".
+    const lapsed = prProjectionFixture({ now });
+    lapsed.watchOwnerExpiresAt = now - 1;
+    const status = describePrMonitor(lapsed, now);
+    expect(status.watch).toMatchObject({ state: 'expired', label: 'Expired' });
+    expect(status.watch.detail).toMatch(/Renew watch/);
+    expect(status.watchAction).toEqual({ kind: 'renew', label: 'Renew watch' });
+    expect(status.needsYouReason).toBe(status.watch.detail);
+    // Older servers without the owner expiry: the blocked wake receipt says so.
+    const blocked = prProjectionFixture({ now });
+    blocked.delivery = {
+      id: 'wake-2',
+      commandId: null,
+      eventIds: ['a'.repeat(64)],
+      headSha: PR_FIXTURE_HEAD,
+      generation: 2,
+      state: 'blocked',
+      reason: 'authority_expired',
+      createdAt: now - 1000,
+      updatedAt: now,
+    };
+    expect(describePrMonitor(blocked, now).watchAction.kind).toBe('renew');
+    // Renewed: a current owner expiry wins over the stale blocked receipt.
+    blocked.watchOwnerExpiresAt = now + 3_600_000;
+    expect(describePrMonitor(blocked, now).watch.state).toBe('on');
+  });
+
+  it('names the Watch action, never the state, for every control state', () => {
+    const action = (p: ReturnType<typeof prProjectionFixture>) =>
+      describePrMonitor(p, now).watchAction;
+    expect(action(prProjectionFixture({ now }))).toEqual({
+      kind: 'stop',
+      label: 'Stop watching',
+    });
+    expect(action(prProjectionFixture({ now, watch: 'off' }))).toEqual({
+      kind: 'start',
+      label: 'Watch this PR',
+    });
+    const stopped = prProjectionFixture({ now, watch: 'revoked' });
+    stopped.watchRevokedAt = now - 1000;
+    expect(action(stopped)).toEqual({ kind: 'start', label: 'Watch this PR' });
+    expect(action(prProjectionFixture({ now, watch: 'expired' }))).toEqual({
+      kind: 'renew',
+      label: 'Renew watch',
+    });
+    expect(action(prProjectionFixture({ now, watch: 'paused' }))).toEqual({
+      kind: 'stop',
+      label: 'Stop watching',
+    });
+    const stopping = prProjectionFixture({ now });
+    stopping.revocationPending = {
+      requestId: 'r',
+      expectedRevision: 3,
+      expectedAuthorityRevision: 1,
+    } as never;
+    expect(action(stopping)).toEqual({ kind: 'none', label: 'Stopping…' });
+  });
+
   it('accepts a standing v008 Watch (expiresAt null) on the wire and shows it on', () => {
     const p = prProjectionFixture({ now });
     expect(p.subscription.watch?.expiresAt).toBeNull();
@@ -127,7 +187,7 @@ describe('describePrMonitor', () => {
     const stopping = Object.assign(prProjectionFixture({ now }), {
       revocationPending: { requestId: 'stop-1', expectedRevision: 3, expectedAuthorityRevision: 1 },
     });
-    expect(describePrMonitor(stopping, now).freshness.detail).not.toMatch(/Tap Watch/);
+    expect(describePrMonitor(stopping, now).freshness.detail).not.toMatch(/Watch this PR/);
   });
 
   it('surfaces dependency and stale states instead of healthy status', () => {
