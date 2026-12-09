@@ -1,7 +1,7 @@
 # Worker rotation: context visibility, automatic successors, retired predecessors
 
-Status: **spec for review** (Dimitri). Nothing here is built yet. Open questions
-are at the end; implementation starts only after they are decided. Builds on
+Status: **accepted design** (Dimitri, 9 Dec 2026; see [Decisions](#decisions)).
+Not built yet; it lands in the small PRs of the delivery plan. Builds on
 [Permanent seats](cos-seat.md), in particular "Term rotation (slice 4)" and
 "Workers from reports and the runtime (slice 5)".
 
@@ -49,8 +49,8 @@ Goals, in delivery order:
   uncertain, and against double successors.
 
 Non-goals: rotating chats that are not registered workers of a seat; moving a
-Telos canonical worker assignment (see open question Q6); transferring a
-repository task workspace between chats (Q5); OpenShell Claude workers (no
+Telos canonical worker assignment (decision 6); transferring a
+repository task workspace between chats (decision 5); OpenShell Claude workers (no
 supported launch route).
 
 ## Design summary: one rotation machine, two subjects
@@ -140,18 +140,18 @@ read. Measured in the PR, not assumed.
 
 `SeatRecord.workerRotation: SeatWorkerRotationPolicy | null` (null means the
 default): `{mode: 'auto' | 'manual' | 'off', contextPercent: 50..90}`. The
-default is `{auto, 65}` (Q1). Edited in Seat info → Edit seat, beside the term
+default is `{auto, 65}` (decisions 1 and 2). Edited in Seat info → Edit seat, beside the term
 rotation rule. `manual` works like a term's manual policy: the rotation shows as
 due, and the operator starts it (see Approval).
 
 ### Triggers (`rotationDue`, the same pure function, per eligible worker, every 30 s tick)
 
-| Trigger      | When                                                                                         |
-| ------------ | -------------------------------------------------------------------------------------------- |
-| `context`    | `fraction` at or above the seat's `workerRotation.contextPercent`, at an idle boundary       |
-| `compaction` | a completed compaction since the worker's generation started, at an idle boundary            |
-| `stuck`      | not for workers (Q7); a stuck worker is shown in its runtime state and Needs you instead     |
-| `manual`     | the operator taps Rotate worker (Seat info, or the Needs you item for a due manual rotation) |
+| Trigger      | When                                                                                             |
+| ------------ | ------------------------------------------------------------------------------------------------ |
+| `context`    | `fraction` at or above the seat's `workerRotation.contextPercent`, at an idle boundary           |
+| `compaction` | a completed compaction since the worker's generation started, at an idle boundary                |
+| `stuck`      | not for workers (decision 7); a stuck worker is shown in its runtime state and Needs you instead |
+| `manual`     | the operator taps Rotate worker (Seat info, or the Needs you item for a due manual rotation)     |
 
 - **Idle boundary:** no turn running, no approval pending (`busy` from the same
   observation). A rotation never starts mid-turn.
@@ -185,7 +185,7 @@ Step `flushing` (workers only), before freeze:
    - Push every local-only commit on branches you own to its remote branch
      (never force; never a protected branch). Commit uncommitted work as a WIP
      commit on a `handover/<handover id>` branch and push that, not to a PR
-     branch (Q4).
+     branch (decision 4).
    - Update your Workers row with the Ledger tool: `lastReport`, `nextStep`,
      `prs`, `branches`, `landing`, `openFindings` (fields below).
    - End the turn.
@@ -306,7 +306,7 @@ worker**, as it does from a former term.
   `seatRetired: {seat, successorChatId}`; the default list leaves those chats
   out, and a "Show retired" filter brings them back. The successor's header
   links to its predecessor, Seat info's Workers section shows the lineage.
-  (Q3: should former terms get the same?)
+  Former terms get the same flag and filter (decision 3).
 - **Runtime.** Once the moves land, the predecessor's live runtime is closed
   through the ordinary close path (not removal), so a retired chat does not
   hold memory.
@@ -327,7 +327,7 @@ mode, launched through the reviewed StartSession owner
 
 | Option                     | How                                                                                                                                                        | Trade-off                                                                                                     |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| **`auto` (recommended)**   | The operator approved the worker's registration; the successor inherits it through lineage. The seat's rotation authority (operator login) launches it.    | No tap. A worker cannot widen anything: same account, model, mode, seat and PRs. Costs one chat per rotation. |
+| **`auto` (decided)**       | The operator approved the worker's registration; the successor inherits it through lineage. The seat's rotation authority (operator login) launches it.    | No tap. A worker cannot widen anything: same account, model, mode, seat and PRs. Costs one chat per rotation. |
 | `manual`                   | The rotation shows as due: a Needs you item "Worker X at 68% · Rotate now", and Seat info. The tap (`POST /api/seats/:id/workers/:chatId/rotate`) runs it. | The operator sees each one. Meanwhile the worker keeps going and may compact.                                 |
 | StartSession proposal card | The trigger posts a StartSession proposal with the generated handover.                                                                                     | Not recommended: the proposal flow has no commit, move or retire step, so it would need a second path.        |
 | `off`                      | Context and compactions are visible ((a)); no rotation.                                                                                                    | Hand process as today.                                                                                        |
@@ -381,33 +381,27 @@ ids, and is visible as an Incident or rotation status; none is swallowed.
 3. **Worker rotation in the service:** triggers, flush, `buildWorkerHandover`,
    `succeedWorker`, moves, receipts, failure tests above.
 4. **Retirement:** routing through lineage, read-only guard, `seatRetired` list
-   filter, runtime close.
+   filter (retired workers and former terms), runtime close.
 5. **UI and activation:** Workers meters, Seat info lineage and policy editor,
-   the manual Rotate action and Needs you item; switch the default to the
-   decided mode.
+   the manual Rotate action and Needs you items (manual rotation, Telos
+   reassignment); switch the default to `auto` at 65%.
 
-## Open questions for Dimitri
+## Decisions
 
-1. **Default mode:** `auto` at 65% for every seat (recommended, same as terms),
-   or `manual` until it has run for a while?
-2. **Threshold:** the same 65% as terms, or lower for workers? Workers read
-   larger tool outputs (CI summaries, diffs), so a long landing turn can jump
-   10-15 points.
-3. **Hide former terms too?** The default chat list would leave out former terms
-   and retired workers alike, with one "Show retired" filter.
-4. **Uncommitted work at flush:** a WIP commit pushed to `handover/<id>`
-   (recommended: never touches a PR branch, so no CI or Centaur cycle), or leave
-   it uncommitted and only report it?
-5. **Repository workspace:** successors start in a fresh workspace and attach
-   the pushed branches (recommended now). Transferring the predecessor's task
-   workspace would keep uncommitted files and installed dependencies but needs a
-   new reviewed claim-transfer flow. Worth a later slice?
-6. **Telos assignment:** when the predecessor is the canonical worker of a Telos
-   item, rotation does not change it (that needs the reviewed replace-owner
-   flow). Leave it with a Needs you item to re-assign, or build the hand-off into
-   rotation later?
-7. **Stuck workers:** terms rotate after a 5 min stuck turn. Should workers too,
-   or only show the stuck state to the CoS (recommended: a stuck worker may be
-   mid-push or mid-merge, and the CoS can decide)?
-8. **Landing authority:** does a called landing turn carry over to the
-   successor (recommended, via `landing`), or must the CoS call it again?
+Dimitri, 9 Dec 2026 (~00:34Z), "All as recommended", relayed by the Mitzo CoS
+seat term 4 (chat `cb37b968`, message `53bcbca9`):
+
+1. **Default mode:** `auto` at 65%.
+2. **Threshold:** 65%, the same as terms, settable per seat.
+3. **Former terms are hidden too:** the default chat list leaves out former terms
+   and retired workers alike, behind one "Show retired" filter.
+4. **Uncommitted work at flush:** a WIP commit pushed to `handover/<id>`, never
+   to a PR branch, so it starts no CI or Centaur cycle.
+5. **Repository workspace:** successors start in a fresh workspace and attach the
+   pushed branches. Workspace transfer is not planned.
+6. **Telos assignment:** rotation leaves it with the predecessor and raises a
+   Needs you item to reassign it through the reviewed replace-owner flow.
+7. **Stuck workers:** not rotated; the stuck state is shown to the CoS, since a
+   stuck worker may be mid-push or mid-merge.
+8. **Landing authority:** a called landing turn carries over to the successor
+   through `landing`.
