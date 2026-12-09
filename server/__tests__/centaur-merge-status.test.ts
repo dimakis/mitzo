@@ -27,8 +27,11 @@ let failingWrite = 0;
 let attemptedWrites = 0;
 // When true, listing open PRs fails (transient error or rate limit).
 let failingList = false;
-// Run warnings (core.warning) emitted during the latest execute().
+// Run warnings (core.warning) and notices (core.notice) from the latest execute().
 const warnings: string[] = [];
+const notices: string[] = [];
+// API cost of the latest execute(): open-PR list calls and status-page reads.
+const calls = { lists: 0, statusReads: 0 };
 beforeEach(() => {
   failingWrite = 0;
   attemptedWrites = 0;
@@ -63,7 +66,12 @@ async function execute(
       issues: { listComments: 'comments' },
       // Real Octokit method names only: a misspelled method is undefined here too.
       repos: {
-        listCommitStatusesForRef: 'statuses',
+        // One page (newest first) per PR: never paginated, so commits carrying
+        // hundreds of old duplicate statuses cost one read, not nine.
+        listCommitStatusesForRef: async () => {
+          calls.statusReads++;
+          return { data: previous };
+        },
         createCommitStatus: async (status: (typeof statuses)[number]) => {
           attemptedWrites = ++writes;
           if (writes === failingWrite) {
@@ -74,20 +82,21 @@ async function execute(
       },
     },
     paginate: async (endpoint: string) => {
+      if (endpoint === 'pulls') calls.lists++;
       if (endpoint === 'pulls' && failingList) throw new Error('Server Error');
-      return endpoint === 'statuses'
-        ? previous
-        : endpoint === 'reviews'
-          ? records
-          : endpoint === 'pulls'
-            ? openPulls
-            : [];
+      return endpoint === 'reviews' ? records : endpoint === 'pulls' ? openPulls : [];
     },
   };
   warnings.length = 0;
+  notices.length = 0;
+  calls.lists = 0;
+  calls.statusReads = 0;
   await new Script(`(async () => {${script}})()`).runInNewContext({
     github,
-    core: { warning: (message: string) => warnings.push(String(message)) },
+    core: {
+      warning: (message: string) => warnings.push(String(message)),
+      notice: (message: string) => notices.push(String(message)),
+    },
     process: {
       env: { CENTAUR_STATUS_APP_LOGIN: 'centaur-status[bot]', CENTAUR_REVIEWER_LOGIN: reviewer },
     },
@@ -176,26 +185,89 @@ it('places the writer concurrency group on the admitted job, not the workflow', 
   );
 });
 
+const threeOpen = [{ number: 704 }, { number: 705 }, { number: 706 }];
+
 it.each([
   [{ pull_request: { number: 705 } }],
   [{ issue: { number: 705, pull_request: {} } }],
   [{ inputs: { pr_number: '705' } }],
-])('reconciles every open PR on a targeted run, target first (%j)', async (event) => {
-  // GitHub keeps one pending run per concurrency group and a newer pending run
-  // cancels it. A targeted run that replaces a queued review wake must still
-  // cover the PR that wake was for.
+  [{ workflow_run: { event: 'pull_request', pull_requests: [{ number: 705 }] } }],
+  [{ workflow_run: { event: 'pull_request_review', pull_requests: [{ number: 705 }] } }],
+])('reconciles only the event PR and never lists open PRs (%j)', async (event) => {
+  // Every run used to re-read every open PR through the one shared App
+  // installation: ~434 reads per run on this repo, which exhausted the
+  // installation's rate limit (9 Dec 2026). An event now costs only its PR.
+  const statuses = await execute([review], head, head, '', event, [], threeOpen);
+  expect([...new Set(reconciled)]).toEqual([705]);
+  expect(statuses).toHaveLength(1);
+  expect(calls.lists).toBe(0);
+  expect(calls.statusReads).toBe(1);
+});
+
+it('resolves a fork signal to its PR with one filtered list call', async () => {
+  // GitHub omits pull_requests for fork signals; the head repository and
+  // branch identify the PR, and the writer re-reads it from the API.
   const statuses = await execute(
     [review],
     head,
     head,
     '',
-    event,
+    {
+      workflow_run: {
+        event: 'pull_request',
+        pull_requests: [],
+        head_repository: { full_name: 'fork/mitzo' },
+        head_branch: 'topic',
+      },
+    },
     [],
-    [{ number: 704 }, { number: 705 }, { number: 706 }],
+    [
+      { number: 704, head: { ref: 'topic', repo: { full_name: 'fork/mitzo' } } },
+      ...threeOpen.slice(1),
+    ],
   );
-  expect(reconciled[0]).toBe(705);
+  expect([...new Set(reconciled)]).toEqual([704]);
+  expect(statuses).toHaveLength(1);
+  expect(calls.lists).toBe(1);
+});
+
+it('does nothing, visibly, for a signal it cannot resolve to a PR', async () => {
+  // Cheaper than a full reconcile; the scheduled run is the fallback.
+  const statuses = await execute(
+    [review],
+    head,
+    head,
+    '',
+    { workflow_run: { event: 'pull_request', pull_requests: [] } },
+    [],
+    threeOpen,
+  );
+  expect(statuses).toEqual([]);
+  expect(reconciled).toEqual([]);
+  expect(notices).toEqual([
+    'Centaur status: signal names no open PR; the scheduled reconciliation covers it',
+  ]);
+});
+
+it('reconciles every open PR only on the scheduled fallback, one status page each', async () => {
+  const statuses = await execute(
+    [review],
+    head,
+    head,
+    '',
+    { schedule: '*/30 * * * *' },
+    [],
+    threeOpen,
+  );
   expect([...new Set(reconciled)].sort()).toEqual([704, 705, 706]);
   expect(statuses).toHaveLength(3);
+  expect(calls.lists).toBe(1);
+  expect(calls.statusReads).toBe(3);
+});
+
+it('runs the fallback every 30 minutes, not every 5', () => {
+  const gate = readFileSync('.github/workflows/centaur-gate.yml', 'utf8');
+  expect(gate).toMatch(/\n {2}schedule:\n {4}- cron: '\*\/30 \* \* \* \*'\n/);
 });
 
 it('calls only Octokit REST methods that exist', () => {
@@ -226,44 +298,24 @@ it('keeps reconciling other PRs when one status write fails, then fails visibly'
   expect(attemptedWrites).toBe(3);
 });
 
-it('still reconciles the targeted PR when listing open PRs fails, and warns', async () => {
-  // Before reconcile-all, a targeted run never listed PRs; a transient list
-  // failure must not cost the targeted wake its status, nor fail the target
-  // PR's own `centaur` check. It is a visible run warning instead.
-  failingList = true;
-  await execute([review], head, head, '', { pull_request: { number: 705 } });
-  expect([...new Set(reconciled)]).toEqual([705]);
-  expect(attemptedWrites).toBe(1);
-  // No PR failed: the diagnostic must not count the list failure as one.
-  expect(warnings).toEqual([
-    'Centaur status reconciliation failed: open PR list failed (Server Error); 0 PR(s) failed',
-  ]);
-});
-
 it('fails a full run when the open PR list fails', async () => {
   failingList = true;
   await expect(execute([review], head, head, '', {})).rejects.toThrow('open PR list failed');
   expect(reconciled).toEqual([]);
 });
 
-it('warns instead of failing the targeted check when another PR fails', async () => {
-  // A targeted run's job is a check on the target PR. Another PR's failure
-  // (#1204 is permanently at GitHub's status cap) must not turn every PR's
-  // check red; it is a visible warning on the run instead.
-  failingWrite = 2;
-  await execute(
-    [review],
-    head,
-    head,
-    '',
-    { pull_request: { number: 705 } },
-    [],
-    [{ number: 704 }, { number: 706 }],
-  );
-  expect(reconciled[0]).toBe(705);
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]).toMatch(/#704.*maximum/);
-  expect(warnings[0]).not.toContain('#705');
+it('fails a fork signal run when its PR lookup fails', async () => {
+  failingList = true;
+  await expect(
+    execute([review], head, head, '', {
+      workflow_run: {
+        event: 'pull_request',
+        pull_requests: [],
+        head_repository: { full_name: 'fork/mitzo' },
+        head_branch: 'topic',
+      },
+    }),
+  ).rejects.toThrow('open PR list failed');
 });
 
 it("fails the targeted run when the target PR's own write fails", async () => {
@@ -449,7 +501,11 @@ it.each(['COMMENTED', 'DISMISSED'])(
   'recomputes %s reviews from the API despite forged bridge payload',
   async (state) => {
     const statuses = await execute([{ ...review, state }], head, head, '', {
-      workflow_run: { pull_requests: [], head_sha: 'b'.repeat(40), conclusion: 'success' },
+      workflow_run: {
+        pull_requests: [{ number: 704 }],
+        head_sha: 'b'.repeat(40),
+        conclusion: 'success',
+      },
     });
     expect(statuses.at(-1)?.state).toBe(state === 'DISMISSED' ? 'failure' : 'success');
     expect(statuses.at(-1)?.sha).toBe(head);

@@ -518,13 +518,21 @@ notifications before the repair and verifies they no longer escape teardown.
 Review submissions, edits and dismissals, and PR opens, pushes and reopens
 targeting `main`, run the credential-free `Centaur review event` signal
 (`pull_request_review` and `pull_request`). Its completion wakes the
-default-branch Centaur status writer, which reconciles every open PR from
-canonical PRs and reports rather than trusting the signal's head, result or
-artifacts. The writer does not use `pull_request_target`: GitHub's default
-Actions policy, enforced on 2 December 2026, blocks that event in public
-repositories, and every such run ended in `startup_failure` with no jobs. Scheduled reconciliation is only a fallback;
-GitHub does not guarantee its requested interval. Both workflows must be accepted
-on the default branch before the bridge operates.
+default-branch Centaur status writer. A signal, comment or dispatch reconciles
+only its own PR (a fork signal is matched by head repository and branch),
+re-reading that PR and its reports through the API rather than trusting the
+signal's head, result or artifacts. Only the scheduled fallback, every 30
+minutes, reconciles every open PR. Re-reading every open PR on every event
+exhausted the rate limit of the single App installation shared by every gated
+repository on 9 December 2026 (about 434 reads per run here). Status reads take
+one page. One concurrency group serializes writes: a pending wake that a newer
+one replaces waits for that PR's next event or the scheduled run.
+
+The writer does not use `pull_request_target`: GitHub's default Actions policy,
+enforced on 2 December 2026, blocks that event in public repositories, and every
+such run ended in `startup_failure` with no jobs. GitHub does not guarantee the
+scheduled interval. Both workflows must be accepted on the default branch before
+the bridge operates.
 
 The optional `PR landing request` / `PR landing reconciliation` workflows retain
 an explicitly authorized merge independently of the chat agent. Implementation,
