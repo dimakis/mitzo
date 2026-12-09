@@ -2233,6 +2233,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../host-codex-login-refresh-ledger.ts',
   '../host-codex-login-refresh.ts',
   '../host-github-credential.ts',
+  '../host-tool-admission-deadline.ts',
   '../html-preview-shell.ts',
   '../inbox-reconciliation.ts',
   '../inbox-scanner.ts',
