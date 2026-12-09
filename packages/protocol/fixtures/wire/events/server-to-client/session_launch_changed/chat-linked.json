@@ -1,0 +1,13 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "session_launch_changed",
+  "source": "captured",
+  "capturedBy": "tests/parity/session-links-removal.scenario.ts",
+  "description": "One of two chats that were just linked: its launch requests and links changed. The other chat gets the same broadcast with its own id.",
+  "message": {
+    "event": "session_launch_changed",
+    "data": { "sessionId": "00000000-0000-4000-8000-00000000a001" }
+  }
+}

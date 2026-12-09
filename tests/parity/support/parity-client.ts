@@ -1,9 +1,20 @@
-import { createMitzoStore, type MitzoStoreState } from '@mitzo/client';
+import { createMitzoStore, EventBus, type MitzoStoreState } from '@mitzo/client';
+import { WIRE_CATALOG } from '@mitzo/protocol/wire-catalog';
 import type { StoreApi } from 'zustand';
 import { PARITY_ACCOUNT_ID, PARITY_PASSPHRASE } from './parity-server.js';
 
 /** A server message exactly as it arrived on the wire, in arrival order. */
 export type WireMessage = Record<string, unknown> & { type: string };
+/** A named broadcast, as the apps' EventBus hands it to its listeners. */
+export interface Broadcast {
+  event: string;
+  data: unknown;
+}
+
+/** Every broadcast in the wire catalog: all the apps can listen for. */
+const BROADCAST_NAMES = WIRE_CATALOG.filter((entry) => entry.channel === 'events').map(
+  (entry) => entry.type,
+);
 
 /**
  * A browser-like EventSource over fetch for Node: named `welcome` events, the
@@ -188,6 +199,10 @@ export async function connectDevice(baseUrl: string, token?: string) {
     },
   });
   const unsubscribe = store.subscribe(() => wire.notify());
+  const broadcasts: Broadcast[] = [];
+  // Its own recorder: chat scenarios assert on `wire`, which stays chat-only.
+  const broadcastStream: WireRecorder = { ...wire, frames: [], ends: [], sources: new Set() };
+  let bus: EventBus | undefined;
 
   async function until<T>(
     find: () => T | undefined | false | null,
@@ -203,7 +218,7 @@ export async function connectDevice(baseUrl: string, token?: string) {
           new Error(
             `Timed out after ${timeoutMs} ms waiting for ${what}. Wire: ${wire.frames
               .map((m) => m.type)
-              .join(', ')}`,
+              .join(', ')}. Broadcasts: ${broadcasts.map((b) => b.event).join(', ')}`,
           ),
         );
       }, timeoutMs);
@@ -238,6 +253,27 @@ export async function connectDevice(baseUrl: string, token?: string) {
       timeoutMs?: number,
     ) =>
       until(() => wire.frames.find((m) => m.type === type && match(m)), `wire ${type}`, timeoutMs),
+    /** Catalogued broadcasts received since `listen()`, in arrival order. */
+    broadcasts,
+    /**
+     * Open the broadcast stream the apps keep beside the chat stream: their
+     * own EventBus over /api/events, listening for every catalogued broadcast.
+     */
+    async listen() {
+      if (bus) return;
+      bus = new EventBus(
+        (url) => new FetchEventSource(url, broadcastStream) as unknown as EventSource,
+      );
+      for (const event of BROADCAST_NAMES)
+        bus.on(event, (data) => {
+          broadcasts.push({ event, data });
+          wire.notify();
+        });
+      bus.connect(`${baseUrl}/api/events`);
+      await until(() => bus?.connected, 'broadcast stream');
+    },
+    /** An authenticated REST call to a `@mitzo/client` route, as the apps make it. */
+    fetch: authorizedFetch,
     /** Start a new chat, as the composer does. Resolves with its session id. */
     async open(prompt: string, mode: 'ask' | 'agent' | 'auto' = 'agent') {
       store.getState().newSession();
@@ -301,6 +337,7 @@ export async function connectDevice(baseUrl: string, token?: string) {
       unsubscribe();
       store.getState().invalidateAuthentication();
       for (const source of wire.sources) source.close();
+      bus?.disconnect();
     },
   };
   return device;
