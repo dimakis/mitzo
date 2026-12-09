@@ -124,5 +124,13 @@ export {
   parseGithubRepository,
 } from './github-repository-scope-api.js';
 
+export {
+  PrWatchCoverageApiClient,
+  PrWatchCoverageCardSchema,
+  type PrWatchCoverageCard,
+  type PrWatchCoverageDecision,
+  type PrWatchCoverageOutcome,
+} from './pr-watch-coverage-api.js';
+
 // Shared validation for browser persistence of the existing local command outbox.
 export { parseLocalCommandDelivery, localCommandSessionId } from './local-command-delivery.js';
