@@ -178,12 +178,14 @@ describe('combined Inbox', () => {
           ),
         ),
     );
-    show('/inbox?notice=permission:q');
+    // Start from the list: on a phone, selecting a record replaces the list.
+    show('/inbox');
     expect(
       await screen.findByText(
         (_, node) => node?.tagName === 'SMALL' && node.textContent === 'Question · Unanswered',
       ),
     ).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'A session has a question' }));
     expect(await screen.findByText(/Question expired unanswered/)).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     await waitFor(() => expect(mutate).toHaveBeenCalledWith('/permission%3Aq/archive'));

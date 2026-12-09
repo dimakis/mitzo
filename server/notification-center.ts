@@ -243,6 +243,17 @@ export class NotificationCenter {
       }),
     );
   }
+  /**
+   * Graceful shutdown: stop observing approval lifecycle before sessions are
+   * aborted. Shutdown aborts are reported as cancellations, which would read as
+   * the operator stopping each pending question. Left unresolved here, they are
+   * reconciled as expired at the next startup, so a question stays unanswered
+   * in Needs you. Idempotent; close() still releases everything.
+   */
+  releasePermissionLifecycle(): void {
+    this.unsubscribe();
+    this.unsubscribe = () => {};
+  }
   close(): void {
     clearInterval(this.timer);
     clearInterval(this.inboxSweep);
@@ -325,6 +336,11 @@ export class NotificationCenter {
     this.assertAvailable();
     if (this.store.resolveSessionNotice(`seat-binding:${requestId}`, sessionId, resolution))
       this.changed();
+  }
+  /** An archived or deleted chat's unanswered questions leave Needs you. */
+  clearUnanswered(sessionId?: string): void {
+    this.assertAvailable();
+    if (this.store.clearUnanswered(sessionId)) this.changed();
   }
   resolveSeatAccessRequest(
     sessionId: string,

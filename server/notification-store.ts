@@ -396,6 +396,18 @@ export class NotificationStore {
       )
       .run(now, resolution, unanswered, permId).changes;
   }
+  /** A chat that is archived or deleted no longer waits on the operator: its
+   * unanswered questions leave Needs you (all chats when no ID is given). The
+   * records stay in history as expired requests. */
+  clearUnanswered(sessionId?: string): number {
+    return sessionId === undefined
+      ? this.db.prepare('UPDATE notifications SET unanswered=0 WHERE unanswered=1').run().changes
+      : this.db
+          .prepare(
+            "UPDATE notifications SET unanswered=0 WHERE unanswered=1 AND json_extract(data, '$.sessionId')=?",
+          )
+          .run(sessionId).changes;
+  }
   resolveSessionNotice(
     id: string,
     sessionId: string,

@@ -237,6 +237,30 @@ describe('unanswered questions', () => {
     }
   });
 
+  it('clears unanswered questions when their chat is archived or deleted', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      store.record(question, 1000);
+      store.record({ ...question, id: 'permission:q2', permId: 'q2', sessionId: 's2' }, 1000);
+      store.record({ ...question, id: 'permission:q3', permId: 'q3', sessionId: 's3' }, 1000);
+      store.expire(2001);
+      expect(store.needsAttentionCount(2001)).toBe(3);
+      expect(store.clearUnanswered('s1')).toBe(1);
+      expect(store.feed('needs', 2001).items.map((i) => i.id)).toEqual([
+        'permission:q2',
+        'permission:q3',
+      ]);
+      // The record stays in history as an expired request.
+      expect(store.get(question.id)).toMatchObject({ resolution: 'expired' });
+      expect(store.get(question.id)?.unanswered).toBeUndefined();
+      // Archiving every chat clears the rest.
+      expect(store.clearUnanswered()).toBe(2);
+      expect(store.needsAttentionCount(2001)).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
   it('does not resurrect questions that expired before the upgrade', () => {
     const dir = mkdtempSync(join(tmpdir(), 'notification-unanswered-'));
     const path = join(dir, 'state.db');
