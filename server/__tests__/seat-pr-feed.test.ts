@@ -432,6 +432,71 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').entries[0]!.data).toMatchObject({ gate: 'merged', ownerChatId: 'w' });
   });
 
+  // 9 Dec 13:03Z: closing three hand-retired workers' rows closed seven Merge
+  // queue rows they still owned, although their successors watched those PRs.
+  it("hands a retired worker's rows to the member watching its PRs, keeping the term's fields", () => {
+    term('mitzo', 't');
+    worker('mitzo', 'p');
+    worker('mitzo', 's');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    feed.observed(observation('p', 2));
+    // The successor and the term watch the same PRs; neither displaces a worker owner.
+    for (const chat of ['s', 't']) {
+      feed.observed(observation(chat, 1));
+      feed.observed(observation(chat, 2));
+    }
+    expect(queue('mitzo').entries.map((row) => row.data.ownerChatId)).toEqual(['p', 'p']);
+    annotate('mitzo', 't', 'dimakis/mitzo#1', {
+      order: 5,
+      note: 'after #1590',
+      nextStep: { who: 't', what: 'call the landing turn' },
+    });
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    // The membership sync replays stored Watches, the predecessor's first.
+    feed.sync(['p', 's', 't'].flatMap((chat) => [observation(chat, 1), observation(chat, 2)]));
+    const rows = queue('mitzo').entries;
+    // A worker is preferred over the term, as when a worker takes a row from the term.
+    expect(rows.map((row) => [row.key, row.data.ownerChatId])).toEqual([
+      ['dimakis/mitzo#1', 's'],
+      ['dimakis/mitzo#2', 's'],
+    ]);
+    expect(rows[0]!.data).toMatchObject({
+      order: 5,
+      note: 'after #1590',
+      nextStep: { who: 't', what: 'call the landing turn' },
+    });
+  });
+
+  it("hands a retired worker's row over on its own later observation, without a sync", () => {
+    term('mitzo', 't');
+    worker('mitzo', 'p');
+    worker('mitzo', 's');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    feed.observed(observation('s', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { note: 'rerun used on this head' });
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    feed.observed(observation('p', 1, { ci: 'pending' }));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 's',
+      note: 'rerun used on this head',
+    });
+  });
+
+  it("closes a retired worker's row when no member of the seat watches the PR", () => {
+    worker('mitzo', 'p');
+    worker('mitzo', 's');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    // The other member's Watch of this PR stopped: it is no successor.
+    feed.observed(observation('s', 1));
+    feed.observed(observation('s', 1, {}, 'paused'));
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    feed.sync([observation('p', 1)]);
+    expect(queue('mitzo').entries).toEqual([]);
+  });
+
   it("ignores another member's stale closed evidence, so a reopened PR keeps its row", () => {
     term('mitzo', 't');
     worker('mitzo', 'w');

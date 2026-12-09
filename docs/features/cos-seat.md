@@ -608,6 +608,17 @@ seat that owns the PR's chat:
   routes, or a term writing Workers rows), the feed replays stored observations
   (local reads only, first 200 subscriptions, truncation logged) by lifecycle
   and closes rows whose owner left the seat. Other ledger writes do not sync.
+- **Retired owners hand over, not close:** a row whose owner is in no seat any
+  more (a worker retired by hand, its successor already watching) passes to a
+  member of that seat whose Watch of the PR is running: a worker before the
+  term, then the most recent evidence. It keeps every hand-set field (`order`,
+  `note`, `deploy`, `nextStep`). Only a row no member watches closes. Running
+  Watches are known before any observation is replayed, so the order of the
+  replay does not matter. A chat that moved to another seat is not retired;
+  its PRs still move with it. This fixes 9 Dec 13:03Z, when closing three
+  retired workers' rows closed seven rows their successors were watching
+  (#1594, #1598, #1599, #1588, #1591, #1464, #1466; restored by hand at
+  merge_queue r251). See `docs/features/worker-rotation.md` (#1600).
 - **Failure isolation:** a failing merge-ready source never hides Inbox
   requests in Needs you; the view lists it in `unavailable` and logs
   `merge_ready_unavailable`.
