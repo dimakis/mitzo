@@ -81,6 +81,9 @@ describe.skipIf(!parityAvailable)('chat links and removal', () => {
     expect(activityRows(overview.data).map((row) => row.sessionId)).toEqual([kept]);
     expect(await listedChats(watching)).toEqual([kept]);
 
+    const owner = activityRows(overview.data)[0].clientId;
+    if (!owner) throw new Error('The activity overview no longer names the client of its chat.');
+
     await captureWireFixture({
       channel: 'events',
       direction: 'server-to-client',
@@ -101,7 +104,7 @@ describe.skipIf(!parityAvailable)('chat links and removal', () => {
       message: overview,
       stableIds: {
         [kept]: FIRST_CHAT,
-        [activityRows(overview.data)[0].clientId ?? '']: 'conn-fixture:new-0001',
+        [owner]: 'conn-fixture:new-0001',
       },
     });
   });

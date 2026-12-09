@@ -24,18 +24,31 @@ export const FIXTURE_TIME_MS = 1_767_225_600_000;
  * identifiers become the given ones wherever they appear, and each clock
  * reading (a number under a key ending in `At`) becomes FIXTURE_TIME_MS.
  * Nothing else is changed.
+ *
+ * An empty identifier is refused: it would be inserted between every character
+ * of every string. It means the message no longer carries the value the
+ * scenario read the identifier from.
  */
-function stabilised(value: unknown, stableIds: Record<string, string>, key = ''): unknown {
+export function stabilised(value: unknown, stableIds: Record<string, string>): unknown {
+  for (const [actual, stable] of Object.entries(stableIds))
+    if (!actual)
+      throw new Error(
+        `The identifier to record as ${stable} is empty: the message no longer carries it.`,
+      );
+  return replaced(value, stableIds, '');
+}
+
+function replaced(value: unknown, stableIds: Record<string, string>, key: string): unknown {
   if (typeof value === 'string')
     return Object.entries(stableIds).reduce(
       (text, [actual, stable]) => text.replaceAll(actual, stable),
       value,
     );
   if (typeof value === 'number') return key.endsWith('At') ? FIXTURE_TIME_MS : value;
-  if (Array.isArray(value)) return value.map((item) => stabilised(item, stableIds, key));
+  if (Array.isArray(value)) return value.map((item) => replaced(item, stableIds, key));
   if (value && typeof value === 'object')
     return Object.fromEntries(
-      Object.entries(value).map(([name, item]) => [name, stabilised(item, stableIds, name)]),
+      Object.entries(value).map(([name, item]) => [name, replaced(item, stableIds, name)]),
     );
   return value;
 }
