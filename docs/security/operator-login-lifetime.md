@@ -75,6 +75,30 @@ logged.
 - A failed re-bind leaves the runtime on its current login and is logged. It
   never stops a healthy runtime.
 
+## Stopped-chat follow-up (decision (a))
+
+When a live turn is settled as interrupted (any cause), the stopped chat must
+not be the only place that knows:
+
+- **Needs you and push, always.** An inbox row `stopped:<sessionId>:<commandId>`
+  with `needsAttention`, naming the chat, the cause and "open it to continue".
+  It is pushed to the operator. This needs no login, so it works even when the
+  login expired. The row resolves when the chat's next turn is admitted. It is
+  attributed to the requesting seat (the seat term, or the term of the seat
+  whose chat proposed the launch) so it appears in that seat's Needs you, not
+  only in the unscoped view.
+- **Wake the requester, when a login is current.** The requester is the
+  `sourceSessionId` of the approved StartSession launch (`SessionLaunchStore`).
+  If it is a chat (not a seat-rotation source) and an operator login is
+  current, a session prompt (`SessionPromptStore.message`, sender = the stopped
+  chat, `requestId` derived from the command) tells it which chat stopped, why,
+  and whether tool calls are uncertain. Seat addresses forward to the current
+  term. With no current login (as at 00:39), the wake is skipped and logged
+  `interruption_wake_deferred`; Needs you and the push carry it until the
+  operator signs in.
+- Nothing is re-run and no authority is granted. A failure to notify is logged
+  with a stable code and never blocks settlement.
+
 ## Delivery (small PRs, tests first through real paths)
 
 1. Auth event logging (6).
