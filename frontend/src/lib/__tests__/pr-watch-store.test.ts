@@ -102,6 +102,37 @@ describe('describePrMonitor', () => {
     expect(describePrMonitor(blocked, now).watch.state).toBe('on');
   });
 
+  it('treats a revoked but unexpired owner login as Expired, and keeps the evidence fresh', () => {
+    // Logout or passphrase rotation revokes the login before its expiry; the
+    // server reports it with delivery's own check.
+    const revoked = prProjectionFixture({ now });
+    revoked.watchOwnerExpiresAt = now + 3_600_000;
+    revoked.watchOwnerCurrent = false;
+    const status = describePrMonitor(revoked, now);
+    expect(status.watch.state).toBe('expired');
+    expect(status.watchAction.kind).toBe('renew');
+    // Only wakes lapsed: GitHub is still observed, so freshness is its own.
+    expect(status.freshness.state).toBe('current');
+    expect(status.needsYouReason).toBe(status.watch.detail);
+    // Current owner: On, even with an older blocked receipt.
+    revoked.watchOwnerCurrent = true;
+    revoked.delivery = {
+      id: 'wake-3',
+      commandId: null,
+      eventIds: ['a'.repeat(64)],
+      headSha: PR_FIXTURE_HEAD,
+      generation: 2,
+      state: 'blocked',
+      reason: 'authority_expired',
+      createdAt: now - 1000,
+      updatedAt: now,
+    };
+    expect(describePrMonitor(revoked, now).watch.state).toBe('on');
+    // A bounded Watch reference that itself expired is not observed any more.
+    const ended = describePrMonitor(prProjectionFixture({ now, watch: 'expired' }), now);
+    expect(ended.freshness.state).toBe('stale');
+  });
+
   it('names the Watch action, never the state, for every control state', () => {
     const action = (p: ReturnType<typeof prProjectionFixture>) =>
       describePrMonitor(p, now).watchAction;

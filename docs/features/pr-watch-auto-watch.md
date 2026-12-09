@@ -27,12 +27,16 @@ _reading_ PR status. Acting (Auto-fix, merge) keeps its own authority.
 5. **Controls name the action, not the state** (9 Dec 2026). A switch reading
    "On" was taken for "turn on" and stopped an expired Watch. The Watch state
    is plain text; its buttons say "Watch this PR", "Renew watch" or "Stop
-   watching". A standing Watch whose issuer login has ended
-   (`watchOwnerExpiresAt` in the projection, or a wake blocked with
-   `authority_expired` from older servers) is **Expired**, needs you, and
-   offers a primary one-tap **Renew watch** on the PR page and its Links &
-   access row. Renewal re-issues the standing authority under the current
-   login (the ordinary Watch route); it never stops the Watch.
+   watching". A standing Watch whose issuer login no longer admits wakes is
+   **Expired**, needs you, and offers a primary one-tap **Renew watch** on the
+   PR page and its Links & access row. The application reports
+   `watchOwnerCurrent` with the same `isLoginCurrent` check delivery uses
+   (expired _or revoked_, for example by logout), plus `watchOwnerExpiresAt`;
+   older servers fall back to a wake blocked with `authority_expired`. Only
+   wakes lapse: GitHub is still observed, so freshness keeps its own state.
+   Renewal re-issues the standing authority under the current login (the
+   ordinary Watch route); it never stops the Watch. Controls are disabled
+   while a change for that PR is queued.
 
 ## Authority contract (shared with #1493 and #1495)
 

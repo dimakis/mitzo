@@ -103,6 +103,7 @@ export const PrMonitorProjectionWireSchema = z
     delivery: PrMonitorDeliveryViewSchema.nullable().optional(),
     watchRevokedAt: timestamp.nullable().optional(),
     watchOwnerExpiresAt: timestamp.nullable().optional(),
+    watchOwnerCurrent: z.boolean().optional(),
   })
   .superRefine((value, ctx) => {
     if (value.events.some((event) => event.subscriptionId !== value.subscription.id))
@@ -383,12 +384,17 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   // authority reference; only the authority's own revokedAt tells them apart.
   // Servers without watchRevokedAt are treated as paused, never as revoked.
   const paused = s.lifecycle === 'paused';
-  // The owner login's expiry is authoritative when the server reports it (a
-  // renewal moves it forward); older servers only say so in a blocked wake.
+  // Wakes are admitted only while the Watch's owner login is current: not
+  // expired and not revoked (logout, passphrase or secret rotation). The
+  // server reports that with the delivery owner's own check; its expiry time
+  // also lapses between reads. Older servers only say so in a blocked wake.
   const ownerLapsed =
-    view.watchOwnerExpiresAt != null
-      ? view.watchOwnerExpiresAt <= now
-      : view.delivery?.state === 'blocked' && view.delivery.reason === 'authority_expired';
+    view.watchOwnerCurrent === false ||
+    (view.watchOwnerExpiresAt != null && view.watchOwnerExpiresAt <= now) ||
+    (view.watchOwnerCurrent === undefined &&
+      view.watchOwnerExpiresAt == null &&
+      view.delivery?.state === 'blocked' &&
+      view.delivery.reason === 'authority_expired');
   const watch = authorityControl(
     s.watch,
     now,
@@ -404,8 +410,13 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   // never presented as current unless the last refresh is complete and recent.
   // Watch-owned states come first, so a pending Stop, an expired Watch or a
   // paused chat never renders as a failing "Blocked" dependency.
+  // A Watch expired only for wakes (its owner login lapsed) is still observed:
+  // consent keeps reading GitHub, so its evidence keeps its own freshness.
+  const refExpired = s.watch?.expiresAt != null && s.watch.expiresAt <= now;
+  const observing =
+    watch.state === 'on' || (watch.state === 'expired' && ownerLapsed && !refExpired);
   let freshness: PrFreshness;
-  if (watch.state !== 'on')
+  if (!observing)
     freshness =
       s.lastSuccessfulRefreshAt === null
         ? { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: watch.detail }

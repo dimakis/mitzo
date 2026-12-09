@@ -3,15 +3,23 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { describePrMonitor } from '@mitzo/protocol';
-import { PrWatchCard, PrWatchRow } from '../PrWatch';
+import { PrWatchCard, PrWatchRow, PrWatchSection } from '../PrWatch';
 import { startWatch, stopWatch } from '../../lib/pr-watch-store';
 import { prProjectionFixture } from '../../test-utils/pr-watch-fixture';
 
-vi.mock('../../lib/pr-watch-store', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../lib/pr-watch-store')>()),
-  startWatch: vi.fn(async () => undefined),
-  stopWatch: vi.fn(async () => undefined),
-}));
+/** Snapshot override for the Links & access section test (null: real store). */
+const snapshot = vi.hoisted(() => ({ current: null as unknown }));
+vi.mock('../../lib/pr-watch-store', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/pr-watch-store')>();
+  return {
+    ...actual,
+    startWatch: vi.fn(async () => undefined),
+    stopWatch: vi.fn(async () => undefined),
+    usePrWatchSnapshot: () =>
+      (snapshot.current as ReturnType<typeof actual.usePrWatchSnapshot> | null) ??
+      actual.usePrWatchSnapshot(),
+  };
+});
 afterEach(() => {
   cleanup();
   vi.mocked(startWatch).mockClear();
@@ -82,6 +90,46 @@ it('offers one-tap Renew on an expired row only, beside its Stop', () => {
   expect(onRenew).toHaveBeenCalledTimes(1);
   expect(onStop).not.toHaveBeenCalled();
   expect(screen.queryByRole('button', { name: 'Renew watch for dimakis/mitzo#7' })).toBeNull();
+});
+
+it('disables an expired row’s Renew while a change for that PR is queued (no double renew)', () => {
+  const lapsed = prProjectionFixture();
+  lapsed.watchOwnerCurrent = false;
+  const sid = lapsed.subscription.id;
+  const inventory = {
+    data: { executionAvailable: true, executionDigest: 'd'.repeat(64), subscriptions: [lapsed] },
+    loading: false,
+    error: null,
+  };
+  const queued = {
+    requestId: 'renew-1',
+    kind: 'watch',
+    sessionId: 'chat-1',
+    subscriptionId: sid,
+    reference: 'dimakis/mitzo#1432',
+    body: {},
+    state: 'queued',
+    message: '',
+    updatedAt: Date.now(),
+  };
+  const renew = () => screen.getByRole('button', { name: 'Renew watch for dimakis/mitzo#1432' });
+  snapshot.current = { inventories: { 'chat-1': inventory }, overview: {}, operations: [] };
+  const { rerender } = render(
+    <MemoryRouter>
+      <PrWatchSection sessionId="chat-1" />
+    </MemoryRouter>,
+  );
+  expect(renew()).toHaveProperty('disabled', false);
+  fireEvent.click(renew());
+  expect(startWatch).toHaveBeenCalledTimes(1);
+  snapshot.current = { inventories: { 'chat-1': inventory }, overview: {}, operations: [queued] };
+  rerender(
+    <MemoryRouter>
+      <PrWatchSection sessionId="chat-1" />
+    </MemoryRouter>,
+  );
+  expect(renew()).toHaveProperty('disabled', true);
+  snapshot.current = null;
 });
 
 it('offers Watch this PR when not watching', () => {

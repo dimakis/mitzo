@@ -692,6 +692,7 @@ export function PrWatchSection({
   disabled?: boolean;
 }) {
   const { inventory, projections, sorted } = useSessionPrStatuses(sessionId);
+  const { operations } = usePrWatchSnapshot();
   const [unwatch, setUnwatch] = useState<string | null>(null);
   if (!sessionId) return null;
   const error = inventory?.error;
@@ -726,7 +727,14 @@ export function PrWatchSection({
           <div key={status.key}>
             <PrWatchRow
               status={status}
-              disabled={disabled}
+              // A queued change for this PR (for example a Renew in flight)
+              // disables its row controls, as on the PR page.
+              disabled={
+                disabled ||
+                operations.some(
+                  (op) => op.subscriptionId === projection.subscription.id && op.state === 'queued',
+                )
+              }
               onStop={canStop ? () => setUnwatch(status.key) : undefined}
               onRenew={() => void startWatch(projection)}
             />
