@@ -51,6 +51,9 @@ export interface ManagedSession {
     authSessionId: string;
     /** Explicit same-operator sends can renew the retained login authority. */
     reauthorize?(operatorConnectionId: string): void;
+    /** Diagnostic only: the admitting login expired or was signed out, when
+     * that closed this owner. Used to name an interruption; grants nothing. */
+    authorityFailure?(): 'auth_expired' | 'auth_revoked' | undefined;
     identity: object;
     initialCommandId: string;
     /** Frozen server entry identity; absent resume is the ordinary first-command path. */

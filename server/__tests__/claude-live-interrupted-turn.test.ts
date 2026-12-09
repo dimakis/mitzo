@@ -357,6 +357,70 @@ it('settles a turn whose owner aborted on a result identity failure', async () =
   await x.nextMessageDispatches();
 });
 
+// 9 Dec 2026, 00:39: one operator login ended and Mitzo revoked every runtime
+// it had admitted. Thirty chats stopped together, each saying only "The agent
+// stopped unexpectedly", so nobody could tell the login was the cause.
+it('names a sign-out that stopped a running turn instead of an unexplained stop', async () => {
+  const x = await ownedClaudeChat();
+  const peer = await x.firstTurn();
+  x.acknowledge(peer);
+  x.toolCall(peer, 'toolu_edit', 'Edit', { file_path: 'README.md' });
+  const auth = await import('../auth.js');
+  await vi.waitFor(() =>
+    expect(JSON.stringify(x.store.getSessionEvents(x.sessionId))).toContain('toolu_edit'),
+  );
+  // The operator signs out while Edit is running: no result ever arrives.
+  auth.revokeAuthSession(x.f.auth);
+
+  await x.settled();
+  expect(x.notices()).toEqual([
+    expect.objectContaining({
+      interruption: {
+        reason: 'operator_signed_out',
+        commandId: x.f.request.clientMsgId,
+        uncertainOperations: [
+          expect.objectContaining({ toolUseId: 'toolu_edit', toolName: 'Edit' }),
+        ],
+      },
+      error: expect.stringMatching(
+        /^You signed out of Mitzo, which stopped this turn\. Every chat started under that sign-in stopped with it\. Nothing was re-run\..*Edit/,
+      ),
+    }),
+  ]);
+  expect(x.notices()[0]!.error).not.toMatch(/unexpectedly/);
+  // The live client and a reopened chat both see the named cause.
+  expect(x.sent).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: 'error',
+      interruption: expect.objectContaining({ reason: 'operator_signed_out' }),
+    }),
+  );
+  expect(x.restoredText()).toMatch(/You signed out of Mitzo, which stopped this turn/);
+  expect(x.store.getSession(x.sessionId)?.executionTerminalReason).toBe('interrupted');
+});
+
+it('names an expired login apart from a sign-out and never fails settlement on it', async () => {
+  const { endedTurnCause } = await import('../chat.js');
+  const { interruptionMessage } = await import('../restart-interruption.js');
+  expect(endedTurnCause({ authorityFailure: () => 'auth_expired' })).toBe('operator_login_expired');
+  expect(endedTurnCause({ authorityFailure: () => 'auth_revoked' })).toBe('operator_signed_out');
+  // Any other end, an owner without the accessor, or none at all: unchanged.
+  expect(endedTurnCause({ authorityFailure: () => undefined })).toBe('runtime_ended');
+  expect(endedTurnCause({})).toBe('runtime_ended');
+  expect(endedTurnCause(undefined)).toBe('runtime_ended');
+  // A classification that throws falls back rather than blocking settlement.
+  expect(
+    endedTurnCause({
+      authorityFailure: () => {
+        throw Error('owner disposed');
+      },
+    }),
+  ).toBe('runtime_ended');
+  expect(interruptionMessage('operator_login_expired', [])).toBe(
+    'Your Mitzo sign-in expired, which stopped this turn. Every chat started under that sign-in stopped with it. Nothing was re-run. No tool call was in progress. Send a message to continue.',
+  );
+});
+
 it('settles a turn whose owner failed to record its input acknowledgement', async () => {
   const x = await ownedClaudeChat();
   const peer = await x.firstTurn();

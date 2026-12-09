@@ -342,6 +342,7 @@ export async function startOwnedLocalVertexCommand(
             supportsTurnLifecycle: true,
             location: 'local',
             authSessionId: owner.authSessionId,
+            authorityFailure: () => owner.authorityFailure(),
             identity: owner,
             initialCommandId: command.clientMsgId,
             admit: (input, signal, current, lifecycle, retrySource) => {
