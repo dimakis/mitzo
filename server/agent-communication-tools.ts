@@ -303,11 +303,19 @@ export function sessionAgentCommunicationTools(owners: Owners) {
                 owners.native.readHostCustody(conversationId, meta.accountBinding)?.authSessionId,
                 captured.auth.id,
               )
-            : !ordinaryOperatorsShareIdentity(
-                owners.registry.findBySessionId(conversationId)?.session.ordinaryRuntimeOwner
-                  ?.authSessionId,
-                captured.auth.id,
-              ))
+            : // A local Claude chat whose runtime ended (for example when the
+              // login that admitted it expired) keeps its durable custody. It is
+              // listed as recipient_not_live, as a cold Codex chat is, instead
+              // of vanishing from the list and being refused as another
+              // operator's chat. Sends still require a live owner below.
+              !liveOwner &&
+                binding.harness.implementation === 'claude-sdk' &&
+                binding.execution.location === 'local'
+              ? !ordinaryOperatorOwnsConversation(
+                  owners.events.getOrdinaryLocalVertexCustody(conversationId)?.authSessionId,
+                  captured.auth.id,
+                )
+              : !ordinaryOperatorsShareIdentity(liveOwner?.authSessionId, captured.auth.id))
         )
           throw new AgentCommunicationError(
             conversationId === owners.conversationId
@@ -320,6 +328,14 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           );
         return meta;
       };
+      /** An owned chat whose runtime is not running, distinct from another
+       * operator's chat, so the sender knows what would make it reachable. */
+      const recipientNotLive = () =>
+        new AgentCommunicationError(
+          'recipient_not_live',
+          'capability',
+          'The recipient chat is not running: its runtime ended (for example after a sign-in expired) or it was never opened. Nothing was sent. The operator must open it and send a message before it accepts peer messages.',
+        );
       const liveRecipient = (conversationId: string) => {
         const target = owners.registry.findBySessionId(conversationId);
         const driver = target?.session.ordinaryRuntimeOwner;
@@ -592,12 +608,7 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           );
         }
         eligible(input.recipientConversationId);
-        if (!liveRecipient(input.recipientConversationId))
-          throw new AgentCommunicationError(
-            'recipient_unavailable',
-            'ownership',
-            'The recipient has no current live owner. Open it explicitly before sending a new message.',
-          );
+        if (!liveRecipient(input.recipientConversationId)) throw recipientNotLive();
         assertSupported(input.recipientConversationId);
         const permission = await owners.approve(input, signal);
         current();
@@ -612,12 +623,7 @@ export function sessionAgentCommunicationTools(owners: Owners) {
         current();
         permission.assertCurrent?.();
         eligible(input.recipientConversationId);
-        if (!liveRecipient(input.recipientConversationId))
-          throw new AgentCommunicationError(
-            'recipient_unavailable',
-            'ownership',
-            'The recipient has no current live owner. Open it explicitly before sending a new message.',
-          );
+        if (!liveRecipient(input.recipientConversationId)) throw recipientNotLive();
         assertSupported(input.recipientConversationId);
         effectsStarted = true;
         const message = owners.events.agentCommunication.reserve(
