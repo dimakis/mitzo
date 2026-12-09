@@ -1,0 +1,364 @@
+# SSH host connections (spec)
+
+Status: **proposed spec, not implemented.** Telos feature `09e16e7c0f561379`.
+Implementation starts only after the open decisions at the end are answered.
+
+## Why
+
+An agent should be able to administer an operator-owned host, such as the Ubuntu
+libvirt host that runs a Home Assistant VM, without the operator typing commands
+relayed through chat. On 9 December 2026, a Zigbee outage and a HeishaMon outage were both
+caused on that host: USB passthrough was pinned to a stale address, and the VM
+used a NAT network. Every fix, including a password recovery, was typed by hand
+at the host. The Claude SDK chat cannot reach the host: its outer OS sandbox
+denies `~/.ssh` and Connections has no SSH type. Typing a public key by hand was
+rejected as impractical.
+
+This adds an **SSH host** type to the Apple Keychain service connections
+([keychain-connections.md](../keychain-connections.md)). It uses the same custody
+model as Home Assistant and Jira: the trusted controller holds the credential,
+the agent never sees it, and access and commands go through Mitzo approval cards.
+
+## Threat model
+
+A credential that can run commands as root on a home host is the most dangerous
+thing Mitzo will hold. On the first target, membership of the `libvirt` group alone
+is root-equivalent: a VM definition can mount the host filesystem. The design
+therefore treats the connection as **root on that host** and makes the approval
+card, not the account's privileges, the primary control. Host-side restrictions
+reduce damage if Mitzo is compromised.
+
+| Asset         | Threat                                                                                                                                              | Control                                                                                                                                                                                                                                                              |
+| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Private key   | Read by an agent, tool, log, workspace, backup or OpenShell sandbox                                                                                 | Generated in the controller and stored only as a Mitzo-owned Keychain item. Read only in-process at execution time, after grant checks. Never returned by any tool, logged, or written to disk. The existing outer SDK sandbox denies Keychain and controller state. |
+| Host          | **Prompt-injected agent.** Host output, HA entity names, logs and web pages are untrusted text that can steer an agent toward a destructive command | Per-command card shows the exact bytes that will run, not the agent's summary. No heuristic "safe command" detection. Only operator-declared read-only entries may skip a card, and only in Auto (D2). Output is returned as data.                                   |
+| Host          | Man-in-the-middle or DNS rebinding sends the credential and commands to the wrong host                                                              | Host key pinned at setup after fingerprint confirmation; a mismatch fails closed. DNS is resolved once and each address is checked; the controller opens the TCP socket to the checked address itself.                                                               |
+| Host          | Stolen key used from elsewhere                                                                                                                      | `authorized_keys` line carries `restrict` (no PTY, forwarding, agent or X11) and, by default, `from="<controller tailnet address>"` (D5). Optional host-side forced command (D3).                                                                                    |
+| Host          | Pivot: port forwarding, agent forwarding, outbound tunnels through the host                                                                         | `restrict` on the key; the client requests no forwarding, agent or X11. Outbound network commands such as `curl` remain possible and need a card.                                                                                                                    |
+| Approval      | Approval fatigue leads to rubber-stamping                                                                                                           | Read-only operator entries can proceed in Auto (D2). Cards highlight `sudo`, redirection and destructive verbs visually but never auto-approve. One card per command; no "allow all for session" for free-form commands.                                             |
+| Approval      | Hijacked Mitzo browser session approves commands                                                                                                    | **Residual.** Mitzo authentication is the boundary. Setup, re-pinning, policy widening and key export of the install line require a recent passphrase reauthorization, as for other Keychain connections.                                                            |
+| Controller    | Compromised same-user process on the Mac                                                                                                            | **Residual.** It can read the key, as with every Keychain connection. `from=` and host-side forced command limit its use. The only complete revocation is removing the `authorized_keys` line.                                                                       |
+| Network scope | Connection used as a scanner or against cloud metadata or loopback services                                                                         | Private destinations only by default (see Network scope). Loopback, link-local, metadata, multicast and reserved addresses are never allowed.                                                                                                                        |
+| Supply chain  | SSH client library compromise                                                                                                                       | One pinned dependency (D7) reviewed like other connection handlers and registered in `reviewed-handler-artifacts.ts`. No shelling out to `/usr/bin/ssh`, so no `~/.ssh/config`, agent or known_hosts influence.                                                      |
+
+Out of scope: interactive shells, file transfer (SCP/SFTP), port forwarding,
+password authentication, importing an existing private key, and persistent
+connections. Each would need its own reviewed addition.
+
+## Connection record
+
+A new record kind in the existing `CredentialConnectionStore` (SQLite metadata,
+no secret values):
+
+- `kind: "ssh-host"`, `name`, `address` (IP or DNS name), `port` (default 22), `username`.
+- `hostKey`: algorithm, SHA-256 fingerprint and public key blob, plus `pinnedAt`.
+- `publicKey`: the generated OpenSSH public key line (not secret) and a comment tag
+  `mitzo-<namespace>-<connectionId>`, which identifies the line on the host for removal.
+- `commandPolicy`:
+  - `mode`: `shell` (free-form command string), `allowlist` (argv must match an entry) or `forced-command`.
+  - `entries`: `{ argvPrefix: string[], readOnly: boolean, label }`. These are set only by the operator
+    in the setup UI and are never proposed or edited by an agent tool.
+  - `defaultTimeoutSeconds` (30) and `maxTimeoutSeconds` (120; operator may raise to 600).
+- `network`: `allowPublicNetwork` (default false) and `fromRestriction` (D5).
+- `status`: `pending_install`, `active`, `disabled`, `host_key_changed` or `deleted`, plus `revision`.
+
+The private key is the Keychain item `mitzo.connection.<id>`, Mitzo-owned. It is
+never linked to an existing Keychain item and never imported.
+
+Setup reuses `PrepareConnectionSetup` with a new `profile: "ssh-host"`. Setup
+writes, re-pinning and policy changes go through the existing passphrase-gated
+setup routes and increment the revision. An increment revokes all chat grants,
+as the existing rotation and scope changes do.
+
+## Keypair generation and private key custody
+
+1. On setup completion, the controller generates an **Ed25519** keypair in-process.
+2. The private key is serialized as OpenSSH PEM in a `Buffer` and passed directly
+   to `vault.save`. The buffer is zero-filled afterwards (best effort). It never
+   enters a JavaScript string, a log field, a tool result, a temporary file or a
+   workspace. Sanitized structured logs record only the connection ID and stage.
+3. The public key line is stored in metadata and shown to the operator.
+4. At execution time, after grant, mode and revision checks, the controller reads
+   the key from the vault into a `Buffer` and passes it to the in-process SSH client.
+   The buffer is zero-filled when the connection closes.
+
+If `vault.save` fails after generation, the key is discarded and setup reports
+`key_store_failed`; nothing is installable. If metadata persistence fails after
+the save, the controller removes the item (existing `createVerified` pattern).
+Regression tests assert that the private key bytes appear in no tool result,
+error, log line or public record.
+
+## Public-key install from a phone, with no typing
+
+The operator should not need to type the key. The setup card (the existing
+`ConnectionSetupCard`) shows a **host install script** with the following parts:
+
+```bash
+# Generated per connection. Run once on the host as an administrator.
+sudo bash -euo pipefail <<'MITZO'
+id mitzo >/dev/null 2>&1 || useradd --create-home --shell /bin/bash mitzo
+passwd -l mitzo                       # no password login for this account
+install -d -m 700 -o mitzo -g mitzo ~mitzo/.ssh
+grep -qF 'mitzo-default-<id>' ~mitzo/.ssh/authorized_keys 2>/dev/null ||
+  echo 'restrict,from="<controller-address>" ssh-ed25519 AAAA... mitzo-default-<id>' \
+    >> ~mitzo/.ssh/authorized_keys
+chown mitzo:mitzo ~mitzo/.ssh/authorized_keys; chmod 600 ~mitzo/.ssh/authorized_keys
+# optional: sudoers drop-in and group membership chosen in setup (see Sudo)
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub   # prints the fingerprint to compare
+MITZO
+```
+
+The script is idempotent and only appends Mitzo's own public line. It relays
+no password through chat: the operator's own `sudo` password is typed locally.
+
+Three ways to get it onto the host without typing the key (D4):
+
+1. **Copy** on the phone, then paste into any shell on the host, such as a phone SSH
+   app or a remote desktop session.
+2. **Short enrollment URL** opened in the host's own browser. On 9 December the
+   operator copied commands into a terminal from the host's browser. The URL is
+   about 40 characters, for example `http://<mitzo-tailnet-name>/e/K7Q2-M9XD`. It
+   shows only the script and a Copy button, needs no Mitzo login, and is single-use.
+   It expires after 15 minutes and is served only on the controller's tailnet or
+   private address.
+3. **Short command** typed on the host:
+   `curl -fsS http://<mitzo-tailnet-name>/e/K7Q2-M9XD/install.sh | bash`. Use it only
+   over Tailscale (authenticated and encrypted). Mitzo refuses to serve the script over a
+   public address.
+
+Password bootstrap, where Mitzo logs in once with the host password to install the
+key, is **not** proposed. It would make Mitzo hold a host password and depends
+on `PasswordAuthentication`.
+
+After the script runs, the operator taps **Verify**. The controller connects, checks
+the pinned host key (next section), authenticates with the new key and runs a fixed
+`true`. It sets the connection `active` only after this succeeds.
+Failures surface `authentication_failed` or `host_unreachable` on the card and
+retain the install script.
+
+## Host key pinning
+
+- **Pinning at setup.** Before any credential is used, the controller performs a
+  key exchange without authenticating and records the host key. The card shows the
+  SHA-256 fingerprint with the last characters emphasized. The install script
+  prints the host's own fingerprint, so the operator compares two values on one
+  screen. The operator confirms explicitly; no automatic trust-on-first-use.
+- **Algorithm pinning.** Only the pinned algorithm is offered in the
+  `serverHostKey` list, preferring Ed25519, so algorithm negotiation cannot
+  produce a false mismatch or a downgrade.
+- **Mismatch fails closed.** Before authentication, the client compares the
+  presented key with the pin. On mismatch, it disconnects without sending the
+  key's signature or any command. The call returns `host_key_mismatch` with the
+  expected and presented fingerprints. The connection moves to
+  `host_key_changed`, which revokes all grants and cancels pending cards. An
+  agent cannot override this.
+- **Re-pinning** is an operator setup action behind a passphrase reauthorization. It shows
+  the old and new fingerprints and why they may differ (reinstall, key rotation
+  or interception), and increments the revision.
+
+## Exec tool
+
+New native connection tool **`SshExec`**, beside `ConnectionRequest`:
+
+```ts
+{ connectionId: string,
+  argv?: string[],          // preferred; each element quoted exactly once
+  command?: string,         // shell mode only; exactly one of argv/command
+  timeoutSeconds?: number,  // ≤ connection maxTimeoutSeconds
+  reason: string }          // shown on the card as agent-supplied
+```
+
+Bounds:
+
+| Bound           | Value                                                                                                                                                                                                                       |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Commands        | One per call, over an SSH `exec` channel. No PTY is requested, and the key's `restrict` refuses one anyway. No shell channel, subsystem, forwarding, agent or env requests.                                                 |
+| Input           | stdin is closed immediately (EOF), so prompts such as a `sudo` password fail fast instead of hanging.                                                                                                                       |
+| Command size    | 4 KiB after quoting. NUL and other control characters except tab are rejected. Newlines are rejected, so the card shows exactly what runs.                                                                                  |
+| argv quoting    | Each element is POSIX single-quoted by the controller. In `allowlist` mode only `argv` is accepted, so shell metacharacters cannot extend an approved prefix (`virsh list; rm …`).                                          |
+| Connect timeout | 10 s, covering TCP, key exchange and authentication.                                                                                                                                                                        |
+| Exec timeout    | Default 30 s, capped by `maxTimeoutSeconds`. On expiry the client sends `signal KILL`, closes the channel and returns `exec_timeout` with `mayHaveApplied: true`.                                                           |
+| Output          | Each of stdout and stderr is captured to 256 KiB. Beyond that, data is drained and discarded and `truncated` is set. Results go through the existing tool-output projection (8 KiB preview, `ReadToolOutput` for the rest). |
+| Sanitizing      | Output is UTF-8 with replacement characters. ANSI escapes and control characters except `\n` and `\t` are stripped before display.                                                                                          |
+| Concurrency     | One running command per chat per connection and two per connection overall; extra calls return `busy`. Every call uses a fresh TCP connection; nothing persists between calls.                                              |
+| Cancellation    | Chat Stop, mode downgrade, grant revocation or disable aborts the channel: `cancelled`, with `mayHaveApplied: true` once the exec request was sent.                                                                         |
+
+A remote process can outlive a closed channel: without a PTY there is no SIGHUP.
+The result says so. In `forced-command` mode the host gate wraps every command in
+`timeout --kill-after=5 <n>`. In `shell` mode the agent is told to do the same for
+long operations.
+
+The result returns `exitCode` or `signal`, `durationMs`, `stdout`, `stderr`,
+`truncated` and `auditId`. A non-zero exit is a successful call with that exit
+code, not a tool error.
+
+### Command policy modes
+
+- **`shell`**: free-form command or argv, each with a card (below). This is required
+  for troubleshooting like the 9 December incidents, which needed ad-hoc commands.
+- **`allowlist`**: argv must start with an operator entry's `argvPrefix`. Anything
+  else returns `command_not_allowed` without a card.
+- **`forced-command`**: the key line becomes
+  `restrict,command="/usr/local/lib/mitzo/ssh-gate",from=…`. A small gate script,
+  installed by the setup script, reads `SSH_ORIGINAL_COMMAND`, matches it against a
+  host-side allowlist file owned by root, applies `timeout` and logs to syslog. It
+  enforces the allowlist on the host even if Mitzo is compromised. The Mitzo-side
+  allowlist must mirror it, and setup verification checks that it does.
+
+## Approvals and modes
+
+Two approvals, each through the existing shared permission handler:
+
+1. **Session access.** `RequestConnectionAccess` is unchanged: a forced card in every
+   mode, bound to the exact chat and connection revision. The card shows host,
+   user, address, command mode and allowlist summary. Grants survive reconnects and
+   restarts and are revoked by any revision change.
+2. **Per command.** Each `SshExec` call raises a forced card (pattern:
+   `server/connections/capabilities/approval.ts`). The title is "Run on
+   `<connection>`?". The card shows `user@address`, the exact quoted command in
+   monospace, the timeout and the agent's reason labelled as agent-supplied. It
+   shows badges for `sudo`, redirection or pipes, and operator-declared read-only.
+   The only actions are **Allow once** and **Deny**: no session reuse for commands.
+   An expired card does not run and returns `approval_expired`; the agent may ask
+   again only when the user returns.
+
+| Command                                      | Ask  | Agent | Auto                                 |
+| -------------------------------------------- | ---- | ----- | ------------------------------------ |
+| Operator-declared `readOnly` allowlist entry | card | card  | **proceed** with `policy` audit (D2) |
+| Any other allowlisted command                | deny | card  | card                                 |
+| Free-form command (`shell` mode)             | deny | card  | card                                 |
+
+Nothing destructive skips a card in any mode. "Read-only" is never inferred from the
+command text: `systemctl status` and `systemctl restart` differ by one word. Only
+the operator's explicit entry counts, matched by exact argv prefix. Auto admission
+uses the existing `hostPolicy` route (`server/mode-admission.ts`). It is re-observed at
+admission; a mode drop re-decides through the card.
+
+## Audit and failure codes
+
+Every `SshExec` call, including denied, refused and failed calls, writes an
+`ssh_exec_audit` row in the connection store:
+
+`id, connection_id, connection_revision, session_id, tool_use_id, command (exact
+quoted bytes, ≤ 4 KiB), approval (card | auto-policy:<entry> | denied | expired),
+host_key_sha256, started_at, duration_ms, exit_code, signal, outcome_code,
+stdout_bytes, stderr_bytes, truncated`.
+
+Output content is **not** stored (D6); it remains in the chat transcript. Rows are
+kept for 180 days. Connections → SSH host → **Recent commands** lists them with
+session links. A structured pino log line (`module: ssh-exec`) carries the same
+fields except the command text; trace IDs correlate it with the permission audit.
+
+Failures return structured results with `code`, `retry` hint and `mayHaveApplied`,
+never empty output. They reuse `ConnectionRequestError` names where they match:
+
+| Code                                      | Meaning                                                             | mayHaveApplied |
+| ----------------------------------------- | ------------------------------------------------------------------- | -------------- |
+| `access_denied`                           | No grant for this chat and revision                                 | no             |
+| `mode_denied`                             | Ask ceiling or policy refusal                                       | no             |
+| `command_not_allowed`                     | Outside the allowlist, or invalid characters or size                | no             |
+| `approval_denied` / `approval_expired`    | Card denied or expired                                              | no             |
+| `destination_blocked`                     | Address outside the network scope                                   | no             |
+| `host_unreachable` / `connect_timeout`    | TCP failure or timeout                                              | no             |
+| `host_key_mismatch` / `host_key_unpinned` | Pin check failed or the connection is not yet pinned                | no             |
+| `authentication_failed`                   | Key refused: not installed, removed, or `from=` mismatch            | no             |
+| `channel_failed`                          | Exec channel refused, for example by a forced-command gate          | no             |
+| `exec_timeout`                            | Command exceeded its timeout                                        | yes            |
+| `cancelled`                               | Stop, downgrade, revoke or disable during the call                  | yes, if sent   |
+| `connection_lost`                         | Transport failed after the exec request                             | yes            |
+| `busy`                                    | Concurrency limit                                                   | no             |
+| `connection_disabled`                     | Disabled, `host_key_changed` or deleted                             | no             |
+| `key_unavailable`                         | Keychain locked or item missing: "Unlock Apple Keychain on the Mac" | no             |
+
+## Network scope
+
+SSH inverts the HTTP default:
+
+- **Allowed by default:** RFC1918 (`10/8`, `172.16/12`, `192.168/16`), Tailscale/CGNAT
+  `100.64.0.0/10` and IPv6 ULA `fc00::/7`, which includes Tailscale's `fd7a:115c:a1e0::/48`.
+  This reuses `isAllowedConnectionAddress(address, true)`.
+- **Public unicast:** only when the operator sets `allowPublicNetwork` in setup
+  (passphrase-gated, increments the revision, shown on the access card).
+- **Never:** loopback, link-local (`169.254/16`, `fe80::/10`), cloud metadata,
+  multicast and reserved ranges, as in the existing policy.
+
+DNS names, for example a MagicDNS name, are resolved once per call. Every returned
+address must pass, and the controller connects its own socket to a checked address
+(no rebinding window). The test-only loopback allowance needed for a local `sshd`
+is injected through the store's constructor and is unreachable from configuration.
+
+## Sudo strategy
+
+Passwords are never relayed through chat, setup cards or the agent.
+
+- Connect as a **dedicated `mitzo` account** with a locked password, not the
+  operator's own account (D1). Its `authorized_keys` holds only Mitzo's line.
+- Prefer **group membership** over `sudo` for routine reads, for example
+  `systemd-journal` for `journalctl`. Note that `libvirt` is root-equivalent
+  (threat model).
+- Privileged actions use a **sudoers drop-in with exact commands**, `NOPASSWD`,
+  validated with `visudo -cf`, for example `/etc/sudoers.d/mitzo`:
+
+  ```sudoers
+  # Exact argv only; no wildcards in arguments.
+  mitzo ALL=(root) NOPASSWD: /usr/bin/virsh list --all
+  mitzo ALL=(root) NOPASSWD: /usr/bin/virsh dumpxml haos
+  mitzo ALL=(root) NOPASSWD: /usr/bin/virsh start haos, /usr/bin/virsh shutdown haos
+  mitzo ALL=(root) NOPASSWD: /usr/bin/systemctl restart ha-mqtt-forward.service
+  ```
+
+- Commands use `sudo -n`, which fails rather than prompting. With stdin closed,
+  a missing rule returns a clear non-zero exit instead of hanging.
+- Broad `ALL` sudo is possible but means every approved free-form command can be
+  root. The setup UI shows this as a warning, and the access card displays it.
+
+## Revocation
+
+- **Revoke one chat**: existing per-session revoke; in-flight commands are cancelled.
+- **Disable**: all grants revoked, in-flight channels closed, pending cards cancelled.
+  The key is retained so the connection can be re-enabled.
+- **Delete**: disables, then removes the Mitzo-owned Keychain item. Mitzo can no longer
+  authenticate, and the record and audit rows are retained as `deleted`. The UI
+  shows the removal command for the host, keyed on the comment tag:
+
+  ```bash
+  sudo sed -i '/ mitzo-default-<id>$/d' ~mitzo/.ssh/authorized_keys
+  sudo rm -f /etc/sudoers.d/mitzo   # if installed
+  ```
+
+  It also says that host-side removal is the only complete revocation if the Mac
+  itself may be compromised.
+
+- **Rotate**: generates a new keypair and a new install script, and increments the
+  revision. The old line stays valid on the host until removed, and the UI shows both tags.
+
+## Slices and acceptance mapping
+
+Each slice is one session and one PR, test-first, and merged through the Centaur
+clean-LGTM gate (criterion 11 applies to every slice).
+
+| Slice                                | Delivers                                                                                                                                                                                                          | Criteria |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| S1 Catalog and custody               | `ssh-host` record and setup profile, Ed25519 generation, Keychain save, public line rendering, network scope with tests, SSH library dependency (D7), reviewed-handler registration                               | 1, 2, 9  |
+| S2 Install and pinning               | Install script and enrollment URL or command (D4), fingerprint probe and confirmation card, pin storage, Verify, mismatch fail-closed and re-pin; tests with an in-process SSH server and one real `sshd` journey | 3, 4, 9  |
+| S3 Bounded exec, approvals and audit | `SshExec`, grants, per-command card, mode table, quoting, timeouts, output caps, cancellation, `ssh_exec_audit`, failure codes, Recent commands list                                                              | 5, 6, 9  |
+| S4 Policy modes, sudo and revocation | Allowlist and read-only entries, forced-command gate, sudo setup options, delete and rotate with `authorized_keys` guidance, user documentation                                                                   | 1, 7, 8  |
+| S5 End-to-end on the first host      | With the operator present: enroll from the phone, verify pin, run `virsh list --all` from a Claude SDK chat after approval; record the evidence                                                                   | 3, 10    |
+
+Criterion 9 (CI green with `sshd` coverage) accrues across S1 to S4. Most cases use
+an in-process SSH server fixture. One real OpenSSH `sshd` journey on an ephemeral
+port proves interoperability; its availability on CI runners is checked in S2. No
+slice touches a real host before S5.
+
+## Open decisions for Dimitri
+
+| #   | Decision                                         | Recommendation                                                                                                                                                                                                                                                                                |
+| --- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Which host account and sudo policy?              | Dedicated `mitzo` user, locked password, `systemd-journal` group, plus exact-command `NOPASSWD` rules for virsh and the named services. Avoid broad `ALL` sudo initially. Accept that `libvirt` group equals root if you want ad-hoc `virsh` edits.                                           |
+| D2  | May Auto run read-only commands without a card?  | **Yes, but only operator-declared `readOnly` allowlist entries**, matched by exact argv prefix, with a `policy` audit row. Ask and Agent still card them. This follows your 7 Dec direction against Auto card noise. Nothing else skips a card.                                               |
+| D3  | Command mode for the first host?                 | `shell` mode with a card per command, plus read-only entries such as `virsh list --all`, `virsh dumpxml haos`, `journalctl -u … -n 200` and `lsusb`. Ad-hoc troubleshooting needs free-form commands. Offer `forced-command` for hosts that need a host-enforced allowlist.                   |
+| D4  | How do you get the install script onto the host? | The short enrollment URL opened in the host's browser (what worked on 9 Dec), plus copy-to-clipboard. Add the `curl … \| bash` command over Tailscale only if you want it. No password bootstrap.                                                                                             |
+| D5  | Restrict the key to Mitzo's address (`from=`)?   | Yes, the controller Mac's Tailscale address, and connect over Tailscale rather than the LAN address. A stolen key is then useless elsewhere. The cost is that it stops working if the Mac's tailnet address changes, until re-installed.                                                      |
+| D6  | Store command output in the audit?               | No: metadata only (command, exit, duration, byte counts, session), kept 180 days. Output stays in the chat transcript. Storing output would copy host secrets into another store.                                                                                                             |
+| D7  | Which SSH client implementation?                 | The `ssh2` npm library in-process: in-memory key, host-key callback, no PTY, and no influence from `~/.ssh`, agent or config. The alternative is `/usr/bin/ssh` with a per-call private agent socket, which adds a process boundary and a key-in-agent window. Lead's call unless you object. |
+| D8  | Maximum command timeout?                         | Default 30 s and maximum 120 s per connection, raisable by you to 600 s for operations such as upgrades. Longer work should be a host-side systemd unit that the agent starts and then polls.                                                                                                 |
