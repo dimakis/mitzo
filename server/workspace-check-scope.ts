@@ -130,9 +130,11 @@ export async function reuseWorkspaceCheck(
   const existing = entries.get(key);
   if (!existing && succeeded.has(target)) tallyWorkspaceCheckOutcome('voided');
   if (existing) {
-    tallyWorkspaceCheckOutcome('reused');
     try {
-      return await abandonOnAbort(existing.promise, signal);
+      await abandonOnAbort(existing.promise, signal);
+      // Counted only once satisfied: a fallback below is a physical check.
+      tallyWorkspaceCheckOutcome('reused');
+      return;
     } catch (error) {
       // Another caller's cancellation is not this caller's result.
       if (signal.aborted || !existing.signal.aborted) throw error;

@@ -52,6 +52,7 @@ describe('workspace checks per request', () => {
         route: '/api/telos/work/roles/ordinary/setup-reviewed',
         workspaceChecks: 4,
         workspaceCheckMs: expect.any(Number),
+        workspaceCheckWallMs: expect.any(Number),
         workspaceChecksReused: 1,
         workspaceChecksUnscoped: 1,
         workspaceChecksVoided: 1,

@@ -10,9 +10,18 @@ import { performance } from 'node:perf_hooks';
  * runs.
  */
 export interface WorkspaceCheckTally {
-  /** Physical validations run, and their total elapsed time. */
+  /** Physical validations run. */
   physical: number;
+  /** Cumulative elapsed time of those validations, including waits for the
+   * owner's read lock. Concurrent checks overlap, so this can exceed the
+   * request's own duration; compare `wallMs` with the request instead. */
   physicalMs: number;
+  /** Wall-clock time during which at least one physical validation was in
+   * flight (the union of their intervals); never exceeds the request. */
+  wallMs: number;
+  /** Validations currently in flight, and when the current union began. */
+  active: number;
+  activeSince: number;
   /** Satisfied by an earlier check in the same request scope. */
   reused: number;
   /** Reusable checks made outside any request scope (never reused). */
@@ -25,7 +34,16 @@ export interface WorkspaceCheckTally {
 const storage = new AsyncLocalStorage<WorkspaceCheckTally>();
 
 export function newWorkspaceCheckTally(): WorkspaceCheckTally {
-  return { physical: 0, physicalMs: 0, reused: 0, unscoped: 0, voided: 0 };
+  return {
+    physical: 0,
+    physicalMs: 0,
+    wallMs: 0,
+    active: 0,
+    activeSince: 0,
+    reused: 0,
+    unscoped: 0,
+    voided: 0,
+  };
 }
 
 /** Run `work` (and everything it schedules) against `tally`. */
@@ -39,10 +57,13 @@ export async function tallyPhysicalWorkspaceCheck<T>(work: () => Promise<T>): Pr
   if (!tally) return work();
   const started = performance.now();
   tally.physical++;
+  if (tally.active++ === 0) tally.activeSince = started;
   try {
     return await work();
   } finally {
-    tally.physicalMs += performance.now() - started;
+    const ended = performance.now();
+    tally.physicalMs += ended - started;
+    if (--tally.active === 0) tally.wallMs += ended - tally.activeSince;
   }
 }
 
@@ -58,6 +79,7 @@ export function workspaceCheckTallyFields(tally: WorkspaceCheckTally): Record<st
   return {
     workspaceChecks: tally.physical,
     workspaceCheckMs: Math.round(tally.physicalMs),
+    workspaceCheckWallMs: Math.round(tally.wallMs),
     workspaceChecksReused: tally.reused,
     workspaceChecksUnscoped: tally.unscoped,
     workspaceChecksVoided: tally.voided,
