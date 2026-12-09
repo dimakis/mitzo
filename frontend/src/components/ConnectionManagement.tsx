@@ -344,7 +344,7 @@ export function ConnectionCard({
               </label>
             );
           })}
-          {pendingChange && (
+          {pendingChange && !pendingChange.area && (
             <p className="connections-notice" role="status">
               {pendingChange.description}.{' '}
               {onConfirmIdentity ? (
@@ -364,6 +364,8 @@ export function ConnectionCard({
           busy={busy}
           requireReauthorization={requireReauthorization}
           onAction={onAction}
+          pendingChange={pendingChange?.area === 'github-repositories' ? pendingChange : null}
+          onConfirmIdentity={onConfirmIdentity}
         />
         <CapabilityGrants
           connection={connection}

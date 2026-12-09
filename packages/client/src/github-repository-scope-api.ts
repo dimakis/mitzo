@@ -5,11 +5,14 @@ import type { ApiFetch } from './api-client.js';
 export const GITHUB_REPOSITORY_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[\w.-]{1,100}$/;
 
 export function parseGithubRepository(value: string): string | null {
+  // Pasted forms: https/http, with or without scheme or www., the SSH remote
+  // (git@github.com:owner/repo.git), and a trailing slash after .git.
   const repository = value
     .trim()
-    .replace(/^https:\/\/github\.com\//i, '')
-    .replace(/\.git$/i, '')
-    .replace(/\/$/, '');
+    .replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
   const name = repository.split('/')[1];
   return GITHUB_REPOSITORY_PATTERN.test(repository) && name !== '.' && name !== '..'
     ? repository

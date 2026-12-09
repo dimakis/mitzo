@@ -13,6 +13,19 @@ it('accepts owner/name and GitHub URLs, and rejects anything else', () => {
     'dimakis/contexgin',
   );
   expect(parseGithubRepository('https://github.com/dimakis/life-ops/')).toBe('dimakis/life-ops');
+  // Common pasted forms: no scheme, http, www, SSH remote, .git plus slash.
+  for (const pasted of [
+    'github.com/dimakis/centaur',
+    'http://github.com/dimakis/centaur',
+    'https://www.github.com/dimakis/centaur',
+    'www.github.com/dimakis/centaur',
+    'git@github.com:dimakis/centaur.git',
+    'https://github.com/dimakis/centaur.git/',
+    'HTTPS://GitHub.com/dimakis/centaur',
+  ])
+    expect(parseGithubRepository(pasted)).toBe('dimakis/centaur');
+  // A repository genuinely named with a .git-like suffix keeps the rest.
+  expect(parseGithubRepository('dimakis/site.github.io')).toBe('dimakis/site.github.io');
   for (const bad of ['', 'mitzo', 'a/b/c', '-x/y', 'x/..', 'x/.', 'own er/repo', 'x/y z'])
     expect(parseGithubRepository(bad)).toBeNull();
 });

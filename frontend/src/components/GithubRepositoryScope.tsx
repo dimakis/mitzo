@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { parseGithubRepository } from '@mitzo/client';
 import { addGithubRepository } from '../lib/connections-api';
 import type { PendingConnectionChange } from '../lib/connection-change-authorization';
@@ -23,20 +23,34 @@ export function GithubRepositoryScope({
   busy,
   requireReauthorization,
   onAction,
+  pendingChange = null,
+  onConfirmIdentity,
 }: {
   connection: ManagedConnection;
   csrf: string;
   busy: string | null;
   requireReauthorization: RequireReauthorization;
   onAction: OnAction;
+  /** This control's change retained while identity is confirmed. */
+  pendingChange?: PendingConnectionChange | null;
+  onConfirmIdentity?: () => void;
 }) {
   const [value, setValue] = useState('');
   const [error, setError] = useState('');
   const [proposed, setProposed] = useState<string | null>(null);
-  if (connection.templateId !== 'github-readonly' || connection.templateVersion !== 1) return null;
   const allowed = Array.isArray(connection.publicConfig.allowedRepositories)
     ? connection.publicConfig.allowedRepositories
     : [];
+  const allowedKey = allowed.join('\n').toLowerCase();
+  const typed = useRef(value);
+  typed.current = value;
+  // The repository now in scope (added directly, or after identity
+  // confirmation applied the retained change) is cleared from the field.
+  useEffect(() => {
+    const repository = parseGithubRepository(typed.current);
+    if (repository && allowedKey.split('\n').includes(repository.toLowerCase())) setValue('');
+  }, [allowedKey]);
+  if (connection.templateId !== 'github-readonly' || connection.templateVersion !== 1) return null;
   const active = connection.status === 'active';
   const headingId = `github-repositories-${connection.id}`;
   const review = (event: FormEvent) => {
@@ -69,16 +83,11 @@ export function GithubRepositoryScope({
       description: `Add ${repository} to ${connection.label}`,
       success,
       apply: save,
+      area: 'github-repositories',
     };
     setProposed(null);
     if (!requireReauthorization(request)) return;
-    void onAction(
-      `repository:${connection.id}`,
-      () => save(csrf),
-      success,
-      undefined,
-      () => setValue(''),
-    );
+    void onAction(`repository:${connection.id}`, () => save(csrf), success);
   };
   const accounts = connection.desiredAccountIds.length
     ? connection.desiredAccountIds.join(', ')
@@ -129,6 +138,19 @@ export function GithubRepositoryScope({
           Review addition
         </button>
       </form>
+      {pendingChange && (
+        <p className="connections-notice" role="status">
+          {pendingChange.description}.{' '}
+          {onConfirmIdentity ? (
+            <button type="button" className="workspace-text-link" onClick={onConfirmIdentity}>
+              Confirm your identity
+            </button>
+          ) : (
+            'Confirm your identity'
+          )}{' '}
+          and it will be applied automatically.
+        </p>
+      )}
       {proposed && (
         <div
           className="connections-repository-confirmation"

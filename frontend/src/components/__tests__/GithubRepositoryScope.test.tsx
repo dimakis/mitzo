@@ -35,34 +35,49 @@ function setup(
   const requireReauthorization = vi.fn(
     (_request?: PendingConnectionChange | true) => options.authorized ?? true,
   );
-  const onAction = vi.fn(
-    async (
-      _name: string,
-      action: () => Promise<unknown>,
-      _success: string,
-      _onFailure?: () => void,
-      onSuccess?: () => void,
-    ) => {
-      await action();
-      onSuccess?.();
-      return true;
-    },
-  );
-  render(
+  const onAction = vi.fn(async (_name: string, action: () => Promise<unknown>) => {
+    await action();
+    return true;
+  });
+  const onConfirmIdentity = vi.fn();
+  const view = (props: {
+    connection: ManagedConnection;
+    pendingChange?: PendingConnectionChange | null;
+  }) => (
     <GithubRepositoryScope
-      connection={options.connection ?? connection()}
+      connection={props.connection}
       csrf="current-csrf"
       busy={options.busy ?? null}
       requireReauthorization={requireReauthorization}
       onAction={onAction}
-    />,
+      pendingChange={props.pendingChange ?? null}
+      onConfirmIdentity={onConfirmIdentity}
+    />
   );
+  const { rerender } = render(view({ connection: options.connection ?? connection() }));
   const add = (value: string) => {
     fireEvent.change(screen.getByLabelText('Repository to add'), { target: { value } });
     fireEvent.click(screen.getByRole('button', { name: 'Review addition' }));
   };
-  return { requireReauthorization, onAction, add };
+  const input = () => (screen.getByLabelText('Repository to add') as HTMLInputElement).value;
+  return {
+    requireReauthorization,
+    onAction,
+    onConfirmIdentity,
+    add,
+    input,
+    rerender: (props: Parameters<typeof view>[0]) => rerender(view(props)),
+  };
 }
+/** The connection after the server added `repository` (revision advanced). */
+const withRepository = (repository: string) =>
+  connection({
+    revision: 8,
+    publicConfig: {
+      allowedRepositories: ['dimakis/mitzo', repository],
+      allowedBaseBranches: ['main'],
+    },
+  });
 
 it('lists the repositories the connection can read', () => {
   setup();
@@ -117,17 +132,15 @@ it('confirms every effect before adding, then sends exactly that repository', as
     'repository:conn-1',
     expect.any(Function),
     'dimakis/mitzo-core added to GitHub read-only.',
-    undefined,
-    expect.any(Function),
   );
-  // Done: the form is cleared and the confirmation closed.
   expect(screen.queryByRole('group', { name: /Add dimakis\/mitzo-core/ })).toBeNull();
-  await vi.waitFor(() =>
-    expect((screen.getByLabelText('Repository to add') as HTMLInputElement).value).toBe(''),
-  );
+  // The refreshed connection now lists it: the field is cleared.
+  expect(f.input()).toBe('https://github.com/dimakis/mitzo-core');
+  f.rerender({ connection: withRepository('dimakis/mitzo-core') });
+  expect(f.input()).toBe('');
 });
 
-it('retains the change for identity confirmation instead of sending it without the step-up', async () => {
+it('waits for identity beside this control, then clears the field once the retained add lands', async () => {
   const f = setup({ authorized: false });
   f.add('dimakis/contexgin');
   fireEvent.click(screen.getByRole('button', { name: 'Add repository' }));
@@ -137,12 +150,34 @@ it('retains the change for identity confirmation instead of sending it without t
   expect(request).toMatchObject({
     connectionId: 'conn-1',
     description: 'Add dimakis/contexgin to GitHub read-only',
+    area: 'github-repositories',
   });
+  // The retained change is named next to the repository control.
+  f.rerender({ connection: connection(), pendingChange: request });
+  const section = screen.getByRole('region', { name: 'GitHub repositories' });
+  expect(within(section).getByRole('status').textContent).toMatch(
+    /Add dimakis\/contexgin to GitHub read-only\. Confirm your identity/,
+  );
+  fireEvent.click(within(section).getByRole('button', { name: 'Confirm your identity' }));
+  expect(f.onConfirmIdentity).toHaveBeenCalled();
   // Applied with the capability the confirmation issues, not the stale one.
   await request.apply('fresh-csrf');
   expect(addMock).toHaveBeenCalledWith(
     expect.objectContaining({ repository: 'dimakis/contexgin', csrf: 'fresh-csrf' }),
   );
+  // The page applies it without onSuccess; the refreshed scope clears the field.
+  f.rerender({ connection: withRepository('dimakis/contexgin'), pendingChange: null });
+  expect(f.input()).toBe('');
+  expect(within(section).queryByRole('status')).toBeNull();
+});
+
+it('keeps a typed repository that is not yet in scope when the connection refreshes', () => {
+  const f = setup();
+  fireEvent.change(screen.getByLabelText('Repository to add'), {
+    target: { value: 'dimakis/life-ops' },
+  });
+  f.rerender({ connection: withRepository('dimakis/centaur') });
+  expect(f.input()).toBe('dimakis/life-ops');
 });
 
 it('cancels without a change and disables adding while the connection is not active', () => {
