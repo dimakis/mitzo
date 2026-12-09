@@ -73,14 +73,18 @@ as the existing rotation and scope changes do.
 ## Keypair generation and private key custody
 
 1. On setup completion, the controller generates an **Ed25519** keypair in-process.
-2. The private key is serialized as OpenSSH PEM in a `Buffer` and passed directly
-   to `vault.save`. The buffer is zero-filled afterwards (best effort). It never
-   enters a JavaScript string, a log field, a tool result, a temporary file or a
-   workspace. Sanitized structured logs record only the connection ID and stage.
+2. The private key is serialized as OpenSSH PEM and passed directly to
+   `vault.save`. Like every Keychain connection credential, it crosses the
+   existing `CredentialVault` string interface to the Keychain helper. It exists
+   only in controller memory for that call. It never enters a log field, a tool
+   result, an error message, SQLite, a temporary file or a workspace.
+   Sanitized structured logs record only the connection ID, stage and code.
 3. The public key line is stored in metadata and shown to the operator.
 4. At execution time, after grant, mode and revision checks, the controller reads
-   the key from the vault into a `Buffer` and passes it to the in-process SSH client.
-   The buffer is zero-filled when the connection closes.
+   the key from the vault and passes it to the in-process SSH client for that one
+   connection. The key is held in no cache or long-lived reference.
+   JavaScript cannot guarantee that memory is zeroed, so the controller process
+   stays within the trusted host boundary, as for other Keychain credentials.
 
 If `vault.save` fails after generation, the key is discarded and setup reports
 `key_store_failed`; nothing is installable. If metadata persistence fails after
