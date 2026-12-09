@@ -6,11 +6,19 @@ import { isLandingCandidate, selectCiJobs } from '../ci-selection.mjs';
 const none = {
   browser: false,
   native: false,
+  native_build: false,
   prepared: false,
   ordinary: false,
   ordinary_macos: false,
 };
-const every = { browser: true, native: true, prepared: true, ordinary: true, ordinary_macos: true };
+const every = {
+  browser: true,
+  native: true,
+  native_build: true,
+  prepared: true,
+  ordinary: true,
+  ordinary_macos: true,
+};
 
 it.each(['AGENTS.md', 'CLAUDE.md', 'skills/land-pr/SKILL.md', '.cursor/rules/ci-discipline.mdc'])(
   'selects composed authority coverage without unrelated browser/native builds: %s',
@@ -18,6 +26,7 @@ it.each(['AGENTS.md', 'CLAUDE.md', 'skills/land-pr/SKILL.md', '.cursor/rules/ci-
     expect(selectCiJobs({ eventName: 'pull_request', files: [{ filename }] })).toEqual({
       browser: false,
       native: false,
+      native_build: false,
       prepared: true,
       ordinary: true,
       ordinary_macos: true,
@@ -31,7 +40,14 @@ it('retains dependent coverage when a rename crosses the prose boundary', () => 
       eventName: 'pull_request',
       files: [{ filename: 'skills/land-pr/SKILL.md', previous_filename: 'frontend/src/api.ts' }],
     }),
-  ).toEqual({ browser: true, native: false, prepared: true, ordinary: true, ordinary_macos: true });
+  ).toEqual({
+    browser: true,
+    native: false,
+    native_build: false,
+    prepared: true,
+    ordinary: true,
+    ordinary_macos: true,
+  });
 });
 
 describe('CI job selection', () => {
@@ -45,6 +61,7 @@ describe('CI job selection', () => {
       expect(selectCiJobs(input)).toEqual({
         browser: true,
         native: true,
+        native_build: true,
         prepared: true,
         ordinary: true,
         ordinary_macos: true,
@@ -75,6 +92,7 @@ describe('CI job selection', () => {
     expect(selectCiJobs({ eventName: 'pull_request', files: [{ filename }] })).toEqual({
       browser,
       native,
+      native_build: native,
       prepared: browser,
       ordinary,
       ordinary_macos: ordinary,
@@ -93,6 +111,7 @@ describe('CI job selection', () => {
     ).toEqual({
       browser: true,
       native: true,
+      native_build: true,
       prepared: true,
       ordinary: true,
       ordinary_macos: true,
@@ -105,6 +124,7 @@ it('fails closed on malformed diff entries rather than omitting the composed own
     expect(selectCiJobs({ eventName: 'pull_request', files: [{ filename }] })).toEqual({
       browser: true,
       native: true,
+      native_build: true,
       prepared: true,
       ordinary: true,
       ordinary_macos: true,
@@ -120,6 +140,7 @@ it('does not admit executable or proof documentation as unrelated prose', () => 
     expect(selectCiJobs({ eventName: 'pull_request', files: [{ filename }] })).toEqual({
       browser: true,
       native: true,
+      native_build: true,
       prepared: true,
       ordinary: true,
       ordinary_macos: true,
@@ -171,6 +192,7 @@ it('fails closed on malformed filenames and previous rename paths', () => {
     expect(selectCiJobs({ eventName: 'pull_request', files })).toEqual({
       browser: true,
       native: true,
+      native_build: true,
       prepared: true,
       ordinary: true,
       ordinary_macos: true,
@@ -186,6 +208,7 @@ it('keeps an iOS-only change in its native build owner without the unrelated ser
   ).toEqual({
     browser: false,
     native: true,
+    native_build: true,
     prepared: false,
     ordinary: false,
     ordinary_macos: false,
@@ -198,7 +221,14 @@ it('keeps an iOS-only change in its native build owner without the unrelated ser
         { filename: 'packages/protocol/src/index.ts' },
       ],
     }),
-  ).toEqual({ browser: true, native: true, prepared: true, ordinary: true, ordinary_macos: true });
+  ).toEqual({
+    browser: true,
+    native: true,
+    native_build: true,
+    prepared: true,
+    ordinary: true,
+    ordinary_macos: true,
+  });
 });
 
 describe('draft pull requests', () => {
@@ -221,6 +251,7 @@ describe('draft pull requests', () => {
       expect(selectCiJobs({ eventName: 'pull_request', files, draft })).toEqual({
         browser: true,
         native: false,
+        native_build: false,
         prepared: true,
         ordinary: true,
         ordinary_macos: true,
@@ -306,9 +337,29 @@ describe('macOS owners run only for a landing candidate', () => {
     },
   );
 
-  it('ignores malformed labels rather than trusting them', () => {
-    for (const labels of [undefined, null, 'landing', [{ name: 'landing' }], [1]])
+  it('fails safe to landing when the labels could not be read', () => {
+    for (const labels of [undefined, null, 'landing', {}])
+      expect(isLandingCandidate({ eventName: 'pull_request', labels, behindBy: 2 })).toBe(true);
+  });
+
+  it('ignores malformed label entries rather than trusting them', () => {
+    for (const labels of [[{ name: 'landing' }], [1], [null], ['Landing']])
       expect(isLandingCandidate({ eventName: 'pull_request', labels, behindBy: 2 })).toBe(false);
+  });
+
+  it('keeps the Linux iOS-mode build on the diff while deferring macOS native', () => {
+    const files = [{ filename: 'frontend/ios/App/App/NotificationBridge.swift' }];
+    expect(selectCiJobs({ eventName: 'pull_request', files, landing: false })).toMatchObject({
+      native: false,
+      native_build: true,
+    });
+    expect(
+      selectCiJobs({
+        eventName: 'pull_request',
+        files: [{ filename: 'README.md' }],
+        landing: false,
+      }).native_build,
+    ).toBe(false);
   });
 
   it('defers Native Swift and the macOS ordinary owners, but not their Linux peers', () => {
@@ -321,6 +372,7 @@ describe('macOS owners run only for a landing candidate', () => {
     ).toEqual({
       browser: true,
       native: false,
+      native_build: true,
       prepared: true,
       ordinary: true,
       ordinary_macos: false,
@@ -336,6 +388,7 @@ describe('macOS owners run only for a landing candidate', () => {
     ).toEqual({
       browser: true,
       native: false,
+      native_build: true,
       prepared: true,
       ordinary: true,
       ordinary_macos: false,
@@ -397,6 +450,27 @@ describe('landing selection in the workflow', () => {
     expect(script).toContain(
       'selectCiJobs({ eventName: context.eventName, files, complete, draft, landing })',
     );
+  });
+
+  it('reads the live PR once for draft state and labels, and skips landing reads for drafts', () => {
+    expect(script.split('github.rest.pulls.get').length - 1).toBe(1);
+    expect(script).toContain("context.eventName === 'pull_request' && !draft");
+    expect(script.indexOf("context.eventName === 'pull_request' && !draft")).toBeLessThan(
+      script.indexOf('github.rest.repos.compareCommitsWithBasehead'),
+    );
+  });
+
+  it('builds the iOS-mode web assets on the diff-based native selection', () => {
+    expect(workflow.jobs.changes.outputs?.native_build).toBe(
+      '${{ steps.select.outputs.native_build }}',
+    );
+    const ios = (
+      workflow.jobs['frontend-build'] as unknown as { steps: Array<{ if?: string }> }
+    ).steps.filter((step) => step.if?.includes('outputs.native'));
+    expect(ios.length).toBeGreaterThan(0);
+    for (const step of ios)
+      expect(step.if).toContain("needs.changes.outputs.native_build == 'true'");
+    expect(workflow.jobs.native.if).toContain("needs.changes.outputs.native == 'true'");
   });
 
   it.each(['ordinary-journey', 'ordinary-joined'])(

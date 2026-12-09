@@ -14,15 +14,20 @@ export function selectCiJobs({ eventName, files, complete = true, draft = false,
   return {
     ...selected,
     native: selected.native && !deferMacos,
+    // The Linux iOS-mode web build keeps the diff-based native selection, so
+    // its build errors surface before landing.
+    native_build: selected.native,
     ordinary_macos: selected.ordinary && !deferMacos,
   };
 }
 
-/** Whether this run validates a head that can land now. Any doubt (a failed or
- * malformed comparison) counts as landing, so macOS coverage is never lost. */
+/** Whether this run validates a head that can land now. Any doubt (labels that
+ * could not be read, or a failed or malformed comparison) counts as landing, so
+ * macOS coverage is never lost. */
 export function isLandingCandidate({ eventName, labels, behindBy }) {
   if (eventName !== 'pull_request') return true;
-  if (Array.isArray(labels) && labels.some((label) => label === 'landing')) return true;
+  if (!Array.isArray(labels)) return true;
+  if (labels.some((label) => label === 'landing')) return true;
   if (Number.isInteger(behindBy) && behindBy >= 0) return behindBy === 0;
   return true;
 }

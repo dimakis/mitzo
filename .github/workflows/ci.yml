@@ -30,6 +30,7 @@ jobs:
     outputs:
       browser: ${{ steps.select.outputs.browser }}
       native: ${{ steps.select.outputs.native }}
+      native_build: ${{ steps.select.outputs.native_build }}
       prepared: ${{ steps.select.outputs.prepared }}
       ordinary: ${{ steps.select.outputs.ordinary }}
       ordinary_macos: ${{ steps.select.outputs.ordinary_macos }}
@@ -46,20 +47,24 @@ jobs:
             );
             let files = [];
             let complete = false;
-            // Deselect only when the event and the live PR both say draft;
-            // any doubt runs the full suite.
-            let draft = false;
-            if (context.eventName === 'pull_request' && context.payload.pull_request?.draft === true) {
+            // One live PR read serves the draft state and the landing label.
+            let live;
+            if (context.eventName === 'pull_request') {
               try {
-                const { data: live } = await github.rest.pulls.get({
+                ({ data: live } = await github.rest.pulls.get({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
                   pull_number: context.issue.number,
-                });
-                draft = live.draft === true;
+                }));
               } catch (error) {
-                core.warning(`Could not confirm draft state; running all jobs: ${error.message}`);
+                core.warning(`Could not read the live PR; running all jobs: ${error.message}`);
               }
+            }
+            // Deselect only when the event and the live PR both say draft;
+            // any doubt runs the full suite.
+            let draft = false;
+            if (context.payload.pull_request?.draft === true && live) {
+              draft = live.draft === true;
             }
             core.setOutput('draft', String(draft));
             if (draft) core.info('Draft PR: running cheap checks only; mark ready for full CI');
@@ -79,20 +84,12 @@ jobs:
             // macOS owners run only for a landing candidate: a head that
             // contains the current default branch, or a PR labelled `landing`
             // (read live, so a full re-run honours a label added later). Any
-            // doubt counts as landing.
+            // doubt (unread labels, failed comparison) counts as landing.
+            // Confirmed drafts skip these reads: every owner is deselected.
             let labels;
             let behindBy;
-            if (context.eventName === 'pull_request') {
-              try {
-                const { data: live } = await github.rest.pulls.get({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  pull_number: context.issue.number,
-                });
-                labels = live.labels.map((label) => label.name);
-              } catch (error) {
-                core.warning(`Could not read PR labels: ${error.message}`);
-              }
+            if (context.eventName === 'pull_request' && !draft) {
+              if (Array.isArray(live?.labels)) labels = live.labels.map((label) => label?.name);
               try {
                 const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
                   owner: context.repo.owner,
@@ -221,13 +218,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Build distinct iOS-mode web assets before native synchronization
-        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
+        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}
         run: cd frontend && npx tsc -b && npx vite build --mode ios --outDir dist-ios
       - name: Package generated iOS web assets
-        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
+        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}
         run: python3 scripts/ci-build-output.py pack ios-web "$RUNNER_TEMP/ci-ios-web.zip"
       - name: Publish immutable iOS web output
-        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
+        if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}
         id: ios-web-output
         uses: actions/upload-artifact@v7
         with:
