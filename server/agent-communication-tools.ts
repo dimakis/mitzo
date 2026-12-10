@@ -25,6 +25,7 @@ import type { ProfileToolCall } from './session-profile-tools.js';
 import type { AccountBinding } from '@mitzo/protocol';
 import { createLogger } from './logger.js';
 import { sessionConversationNavigation } from './session-list-metadata.js';
+import { readChatContext } from './chat-context-reading.js';
 import {
   ordinaryOperatorOwnsConversation,
   ordinaryOperatorsShareIdentity,
@@ -185,7 +186,7 @@ export const agentCommunicationDefinitions = [
   {
     name: AGENT_COMMUNICATION_TOOL,
     description:
-      'Discover owned ordinary chats and their delivery capabilities, read inbox/receipts, or send visible peer messages. Verified runtime adapters steer busy recipients and use guarded ordinary admission for idle recipients. Unsupported runtimes are reported explicitly; do not silently replace steering with a queued SendSessionMessage. An operator-approved session messaging grant can cover later sends and correlated replies. Every authorized send and status appears in both chats. Delivered means provider acknowledgement, not that requested work or a pause was applied. Use wait with after and timeoutMs (maximum 30000), and lookup with the original requestId after uncertainty. Reply with replyTo and original sender ID. Messages grant no action, credential, network or merge authority. Private transcripts stay excluded. list returns live chats first; cold or paused chats are listed as unavailable with reason recipient_not_live and must be opened by the operator before a send — they are never recovered here.',
+      'Discover owned ordinary chats and their delivery capabilities, read inbox/receipts, or send visible peer messages. Verified runtime adapters steer busy recipients and use guarded ordinary admission for idle recipients. Unsupported runtimes are reported explicitly; do not silently replace steering with a queued SendSessionMessage. An operator-approved session messaging grant can cover later sends and correlated replies. Every authorized send and status appears in both chats. Delivered means provider acknowledgement, not that requested work or a pause was applied. Use wait with after and timeoutMs (maximum 30000), and lookup with the original requestId after uncertainty. Reply with replyTo and original sender ID. Messages grant no action, credential, network or merge authority. Private transcripts stay excluded. list gives the context use (percent) and completed compactions of each chat (compactions null when its runtime does not report them) and returns live chats first; cold or paused chats are listed as unavailable with reason recipient_not_live and must be opened by the operator before a send — they are never recovered here.',
     input_schema: z.toJSONSchema(AgentCommunicationInput),
   },
 ];
@@ -372,6 +373,22 @@ export function sessionAgentCommunicationTools(owners: Owners) {
               : 'runtime_unsupported',
         };
       };
+      /** Context use and completed compactions; null when unknown. A failing
+       * read never hides the chat from the list. */
+      const peerContext = (conversationId: string) => {
+        try {
+          const reading = readChatContext(owners.events, conversationId);
+          return reading && { percent: reading.percent, compactions: reading.compactions };
+        } catch (error) {
+          log.warn('Peer context reading unavailable', {
+            stage: 'list_context',
+            code: 'chat_context_unavailable',
+            conversationId,
+            err: error,
+          });
+          return null;
+        }
+      };
       const assertSupported = (conversationId: string) => {
         const info = capability(conversationId);
         if (info.state === 'preparing')
@@ -528,7 +545,11 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             a.availability === b.availability ? 0 : a.availability === 'live' ? -1 : 1,
           );
           return {
-            chats: chats.slice(input.offset, input.offset + 50),
+            // Context use and compactions are chat metadata (never its content),
+            // read only for the returned page.
+            chats: chats
+              .slice(input.offset, input.offset + 50)
+              .map((chat) => ({ ...chat, context: peerContext(chat.conversationId) })),
             nextOffset: chats.length > input.offset + 50 ? input.offset + 50 : null,
           };
         }

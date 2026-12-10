@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ChatContextReading } from './context-usage.js';
 
 /**
  * Chief of Staff seat contract (slice 1).
@@ -271,13 +272,17 @@ export const mergeQueueKey = (repo: string, number: number) => `${repo}#${number
 /**
  * Live state of a worker chat, derived from the Mitzo runtime at read time and
  * never stored: busy (a turn is running or waiting on you), idle (open, no
- * turn), offline (no live session). PRs are the open merge-queue rows the chat owns.
+ * turn), offline (no live session), and its context use and compactions. PRs
+ * are the open merge-queue rows the chat owns.
  */
 export interface SeatWorkerRuntime {
   chatId: string;
   title: string | null;
   state: 'busy' | 'idle' | 'offline';
   lastActivityAt: number | null;
+  /** Context use and completed compactions (the meters' reading); null when
+   * the chat is unknown. Changes every turn, so it is never stored. */
+  context: ChatContextReading | null;
   telosItemId: string | null;
   prs: string[];
 }

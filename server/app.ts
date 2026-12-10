@@ -215,6 +215,7 @@ import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-r
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
@@ -3846,11 +3847,17 @@ app.get('/api/sessions/:id/context', (req, res) => {
     res.status(404).json({ error: 'Session not found' });
     return;
   }
-  const { contextUsage } = sessionListMetadata(
-    meta,
-    eventStore.getLatestEvent(meta.sessionId, 'token_update'),
+  res.json(
+    sessionContextResponse(eventStore, meta, (error) =>
+      // The meter is still served; only the compaction fields are unavailable.
+      log.warn('Session compaction count unavailable', {
+        stage: 'session_context',
+        code: 'chat_context_unavailable',
+        sessionId: meta.sessionId,
+        err: error,
+      }),
+    ),
   );
-  res.json({ sessionId: meta.sessionId, contextUsage: contextUsage ?? null });
 });
 
 app.get(
@@ -6103,6 +6110,20 @@ const seatChatRuntime: SeatChatRuntimeSource = {
           lastActivityAt: meta.lastSpeakerAt ?? meta.lastStateChange,
         }
       : undefined;
+  },
+  context: (chatId) => {
+    try {
+      return readChatContext(eventStore, chatId);
+    } catch (error) {
+      // The Workers ledger stays readable; this worker's context reads as unknown.
+      log.warn('Worker context reading unavailable', {
+        stage: 'seat_worker_runtime',
+        code: 'chat_context_unavailable',
+        chatId,
+        err: error,
+      });
+      return null;
+    }
   },
 };
 // The owner's Watch for this PR is running and its evidence is recent.
