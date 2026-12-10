@@ -707,10 +707,18 @@ const runtime = (states: Record<string, SessionActivity['state'] | undefined>) =
         ? ({ sessionId: chatId, state: states[chatId], lastEventAt: 77 } as SessionActivity)
         : undefined,
     session: (chatId) => ({ title: `Chat ${chatId}`, telosItemId: 'slice-1', lastActivityAt: 33 }),
+    context: (chatId) => (chatId === 'gone' ? null : contextReading),
   }) satisfies SeatChatRuntimeSource;
+const contextReading = {
+  percent: 68,
+  fraction: 0.68,
+  compactions: 2,
+  compactionsTruncated: false,
+  lastCompactedAt: 55,
+};
 
 describe('Workers runtime and Needs you', () => {
-  it('derives busy, idle and offline with last activity, Telos slice and owned PRs', () => {
+  it('derives busy, idle and offline with last activity, context use, Telos slice and owned PRs', () => {
     worker('mitzo', 'busy');
     worker('mitzo', 'idle');
     worker('mitzo', 'gone');
@@ -729,6 +737,7 @@ describe('Workers runtime and Needs you', () => {
         title: 'Chat busy',
         state: 'busy',
         lastActivityAt: 77,
+        context: contextReading,
         telosItemId: 'slice-1',
         prs: ['dimakis/mitzo#1'],
       },
@@ -737,6 +746,7 @@ describe('Workers runtime and Needs you', () => {
         title: 'Chat idle',
         state: 'idle',
         lastActivityAt: 77,
+        context: contextReading,
         telosItemId: 'slice-1',
         prs: [],
       },
@@ -745,6 +755,7 @@ describe('Workers runtime and Needs you', () => {
         title: 'Chat gone',
         state: 'offline',
         lastActivityAt: 33,
+        context: null,
         telosItemId: 'slice-1',
         prs: ['dimakis/mitzo#2'],
       },
