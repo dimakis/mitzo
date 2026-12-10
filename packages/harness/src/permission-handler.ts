@@ -215,6 +215,23 @@ export interface PermissionHandlerOptions {
   assertCurrentSync?(): void;
 }
 
+const permissionWaitSettledListeners = new Set<() => void>();
+/**
+ * Observe every human permission wait settling, whatever its outcome
+ * (approved, denied, expired or cancelled). Hosts use it to void state that
+ * must not survive a wait of unbounded length, such as a request-scoped
+ * workspace check. Listeners must be synchronous and must not throw: a
+ * throwing listener fails that decision visibly rather than being ignored.
+ * Returns the unsubscribe function.
+ */
+export function onPermissionWaitSettled(listener: () => void): () => void {
+  permissionWaitSettledListeners.add(listener);
+  return () => permissionWaitSettledListeners.delete(listener);
+}
+function notifyPermissionWaitSettled(): void {
+  for (const listener of [...permissionWaitSettledListeners]) listener();
+}
+
 export function buildPermissionHandler(
   clientId: string,
   registry: SessionRegistry,
@@ -984,7 +1001,7 @@ export function buildPermissionHandler(
       for (const transport of registry.getPermissionTransports(session))
         transportSend(transport, event);
     });
-    return withToolGuardPhase('approval', () => pending);
+    return withToolGuardPhase('approval', () => pending.finally(notifyPermissionWaitSettled));
   };
   return async (...args: Parameters<typeof decide>): Promise<ApprovalPermissionResult> => {
     const sessionId = registry.get(clientId)?.sessionId;

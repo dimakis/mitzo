@@ -13,8 +13,8 @@ import {
   SandboxCreationPreflightError,
   SymposiumWorkspaceLifecycle,
 } from '../symposium-workspace-lifecycle.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { copyFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SymposiumSeatSandboxRecord } from '@mitzo/protocol/event-store';
@@ -4165,6 +4165,18 @@ it('retains the recovery claim when the production stop path times out before a 
 });
 
 describe('trusted durable native review transport observer', () => {
+  // Creating these stores commits each schema step with a disk flush, which made
+  // up most of this setup and can outlast the timeout on a loaded runner. Create
+  // the schemas once; each test opens its own private copies, so isolation and
+  // the durable writes below are unchanged.
+  let schemas!: string;
+  beforeAll(async () => {
+    const { CodexConversationStore } = await import('../codex-conversation-store.js');
+    schemas = mkdtempSync(join(tmpdir(), 'symposium-observer-schema-'));
+    new CodexConversationStore(join(schemas, 'codex.db')).close();
+    new SymposiumAttemptRegistry(join(schemas, 'registry.db')).close();
+  });
+  afterAll(() => rmSync(schemas, { recursive: true, force: true }));
   async function setupObserver(
     observer: NonNullable<
       import('../symposium-codex-native.js').OpenAiCodexSeatInput['observeDurableReviewToolResult']
@@ -4189,6 +4201,8 @@ describe('trusted durable native review transport observer', () => {
       },
     };
     const root = registryDirectory();
+    for (const file of ['codex.db', 'registry.db'])
+      copyFileSync(join(schemas, file), join(root, file));
     const eventPath = join(root, 'events.db');
     const events = new EventStore(eventPath);
     const db = new Database(eventPath);

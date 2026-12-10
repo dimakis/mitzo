@@ -130,7 +130,10 @@ wakes. Do not run the Monitor tool, `sleep` loops, `gh run watch`, `gh pr checks
 calls per chat, stop on restart and are invisible to the operator. The Watch
 shows in the chat's Links & access and in All pull requests; the operator can
 Stop it there. Registration needs exactly one read-only GitHub connection for
-the repository, so it can be absent: if no PR Watch wake arrives within about
+the repository. When that connection omits a repository a chat pushed to (for
+example one created today), Mitzo raises one approval card to add it, and
+`PrStatus` with `repository` reports `notWatched` with the reason and remedy.
+If no PR Watch wake arrives within about
 30 minutes of pushing, make one bounded read, then schedule a later check-in
 instead of looping. Only a push from the chat's own checkout registers a
 Watch; fetching or checking out another chat's PR does not. `gh pr view --json
@@ -179,7 +182,7 @@ host check. `--list` is safe inside the sandbox. The offline `npm run test:ui`
 suite intercepts all app traffic and needs no backend or model calls; live tests
 still require a separately selected and authorized target and the Luna requirements above.
 
-The `Centaur merge gate` workflow requires a dedicated GitHub App credential isolated in the default-branch-only `centaur-status-writer` environment. Branch protection must bind `Centaur final LGTM` to this App's numeric ID alongside CI. See `docs/operations/mgmt-knowledge-publication.md` for mandatory provisioning. Pushes, review comments and a credential-free review-event bridge wake the trusted writer. Scheduled reconciliation is a fallback with no timing guarantee. Missing or stale reports stay pending, blocking or dismissed reports fail. Verify App identity, environment restrictions, a real status and branch protection before claiming enforcement.
+The `Centaur merge gate` workflow requires a dedicated GitHub App credential isolated in the default-branch-only `centaur-status-writer` environment. Branch protection must bind `Centaur final LGTM` to this App's numeric ID alongside CI. See `docs/operations/mgmt-knowledge-publication.md` for mandatory provisioning. Review comments, manual dispatches and the credential-free `Centaur review event` bridge (reviews, and PR opens, pushes and reopens targeting `main`) wake the trusted writer; it does not use `pull_request_target`, which GitHub's default policy blocks in public repositories. Scheduled reconciliation is a fallback with no timing guarantee. Missing or stale reports stay pending, blocking or dismissed reports fail. Verify App identity, environment restrictions, a real status and branch protection before claiming enforcement.
 
 For a separate Centaur publishing account, configure the GitHub repository variable `CENTAUR_REVIEWER_LOGIN`; keep it consistent with Mitzo’s `trusted_reviewer`/host `CENTAUR_REVIEWER_LOGIN`. The MGMT CLI and shepherd also honor that host variable (the CLI permits an explicit `--centaur-author`). Otherwise the repository owner is the trusted publishing account.
 
