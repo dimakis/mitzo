@@ -2,13 +2,41 @@ import type { SeatStore } from './seat-store.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('seat-term-guard');
-let seats: Pick<SeatStore, 'chatRole' | 'routeRecipient'> | undefined;
+type GuardStore = Pick<SeatStore, 'chatRole' | 'routeRecipient' | 'workerHold'>;
+let seats: GuardStore | undefined;
 
 /** Composition installs the seat store; tests and tools run without it. */
-export function installSeatTermGuard(
-  store: Pick<SeatStore, 'chatRole' | 'routeRecipient'> | undefined,
-) {
+export function installSeatTermGuard(store: GuardStore | undefined) {
   seats = store;
+}
+
+/** A peer message to a worker held for its rotation (docs/features/worker-rotation.md). */
+export class SeatWorkerRotatingError extends Error {
+  readonly code = 'recipient_rotating';
+  constructor(
+    readonly seat: string,
+    readonly handoverId: string,
+  ) {
+    super(
+      `This worker is being rotated (handover ${handoverId}). Send to seat:${seat}, or message its successor once it starts.`,
+    );
+    this.name = 'SeatWorkerRotatingError';
+  }
+}
+
+/** The worker's rotation hold, or null. An unreadable store never blocks a chat. */
+function heldWorker(chatId: string) {
+  try {
+    return seats?.workerHold(chatId) ?? null;
+  } catch (error) {
+    log.warn('Worker rotation hold unavailable; allowing the message', {
+      stage: 'seat_worker_hold',
+      code: 'seat_store_unavailable',
+      chatId,
+      err: error,
+    });
+    return null;
+  }
 }
 
 /**
@@ -25,6 +53,18 @@ export function routeSeatSend<T>(input: T): T {
   };
   if (!seats || send.operation !== 'send' || typeof send.recipientConversationId !== 'string')
     return input;
+  // A held worker runs no new turn until its successor takes over.
+  const hold = heldWorker(send.recipientConversationId);
+  if (hold) {
+    log.info('Peer message to a rotating worker refused', {
+      stage: 'seat_route',
+      code: 'recipient_rotating',
+      seat: hold.seat,
+      rotationId: hold.rotationId,
+      to: send.recipientConversationId,
+    });
+    throw new SeatWorkerRotatingError(hold.seat, hold.handoverId);
+  }
   let routed: ReturnType<SeatStore['routeRecipient']>;
   try {
     routed = seats.routeRecipient(send.recipientConversationId);
@@ -67,6 +107,12 @@ export class SeatTermReadOnlyError extends Error {
  * never blocks ordinary chats; it is logged.
  */
 export function assertSeatTermWritable(chatId: string) {
+  const hold = heldWorker(chatId);
+  if (hold)
+    throw new SeatTermReadOnlyError(
+      `This worker is being rotated (handover ${hold.handoverId}). Messages wait for its successor.`,
+      null,
+    );
   let role: ReturnType<SeatStore['chatRole']>;
   try {
     role = seats?.chatRole(chatId) ?? null;

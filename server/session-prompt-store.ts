@@ -675,11 +675,22 @@ export class SessionPromptStore {
   }
   /** Shutdown interrupted an attempt that admitted nothing: keep it queued,
    * unchanged, for the next process. No retry is consumed. */
-  requeue(id: string): boolean {
+  /**
+   * `heldWorker`: the recipient became held for its rotation after the claim
+   * and the caller proved nothing was admitted. A PR wake may then return to
+   * the queue too: its next dispatch re-runs the PR fence, so a wake that went
+   * stale meanwhile is still cancelled there, and otherwise it follows the
+   * worker's subscription to the successor instead of failing for good.
+   */
+  requeue(id: string, options: { heldWorker?: boolean } = {}): boolean {
     return this.db
       .transaction(() => {
         const delivery = this.delivery(id);
-        if (delivery.kind === 'pr-monitor' || delivery.state !== 'dispatching') return false;
+        if (
+          (delivery.kind === 'pr-monitor' && !options.heldWorker) ||
+          delivery.state !== 'dispatching'
+        )
+          return false;
         delivery.state = 'pending';
         this.saveDelivery(delivery);
         return true;
