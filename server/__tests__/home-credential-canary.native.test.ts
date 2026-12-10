@@ -14,6 +14,7 @@ import {
   repositoryCredentialFilePatterns,
   withinHomeCredentialStore,
 } from '../home-credential-stores.js';
+import { deniedByReadPattern } from '../repository-read-denials.js';
 
 /**
  * Synthetic canaries only: every store lives in the offline fixture home and
@@ -108,10 +109,24 @@ process.stdout.write(JSON.stringify(probes.map((probe) => {
 })));
 `;
 
-async function runProbes(
+type Boundary = NonNullable<ReturnType<typeof credentialSdkBoundary>>;
+
+/** Runs `script` with one JSON argument inside the real SDK launch policy.
+ * `strip` (legacy controls) removes matching entries from the descriptor's
+ * deny lists and home-store re-allowances, reproducing an older policy. */
+async function runInSandbox(
   keychain: '0' | '1',
-  legacy: boolean,
-  { cwd = work, list = probes }: { cwd?: string; list?: Probe[] } = {},
+  {
+    cwd,
+    script,
+    argument,
+    strip,
+  }: {
+    cwd: string;
+    script: string;
+    argument: unknown;
+    strip?: (boundary: Boundary, stores: string[]) => (path: string) => boolean;
+  },
 ) {
   vi.stubEnv('MITZO_KEYCHAIN_CONNECTIONS_ENABLED', keychain);
   const authority = join(work, 'selected-authority');
@@ -119,22 +134,18 @@ async function runProbes(
   const boundary = credentialSdkBoundary('darwin', keychain === '0' ? [authority] : [])!;
   expect(boundary).toBeDefined();
   const stores = HOME_CREDENTIAL_STORES.map(([entry]) => canonical(join(home, entry)));
-  const legacyDenied = (path: string) => boundary.deniedRoots.includes(path);
+  const removed = strip?.(boundary, stores);
   vi.mocked(spawn).mockImplementation(((command: string, args: string[], options: object) => {
     const child = actualSpawn(command, args, options as never);
-    if (legacy) {
-      // Reproduce the pre-catalog policy on the launch descriptor: drop only
-      // the catalog entries the previous boundary did not already deny.
+    if (removed) {
+      const strip = removed;
       const transfer = child.stdio[3] as Writable;
       const end = transfer.end.bind(transfer) as (chunk: string) => Writable;
       transfer.end = ((chunk: string) => {
         const payload = JSON.parse(chunk);
         const filesystem = payload.config.filesystem;
-        const patterns = repositoryCredentialFilePatterns(canonical(home));
-        const keep = (path: string) =>
-          (!stores.includes(path) || legacyDenied(path)) && !patterns.includes(path);
-        filesystem.denyRead = filesystem.denyRead.filter(keep);
-        filesystem.denyWrite = filesystem.denyWrite.filter(keep);
+        filesystem.denyRead = filesystem.denyRead.filter((path: string) => !strip(path));
+        filesystem.denyWrite = filesystem.denyWrite.filter((path: string) => !strip(path));
         filesystem.allowRead = filesystem.allowRead.filter(
           (path: string) => !withinHomeCredentialStore(path, stores),
         );
@@ -144,19 +155,40 @@ async function runProbes(
     return child;
   }) as never);
   const run = createProtectedSdkCommandRunner(boundary);
-  const { stdout } = await run(
-    process.execPath,
-    ['-e', probeScript, JSON.stringify(list.map(({ expect: _, ...probe }) => probe))],
-    {
-      cwd,
-      env: {
-        PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-        HOME: home,
-        CLAUDE_CONFIG_DIR: join(home, '.claude-mitzo-accounts', 'claude-own'),
-      },
-      timeout: 20000,
+  const { stdout } = await run(process.execPath, ['-e', script, JSON.stringify(argument)], {
+    cwd,
+    env: {
+      PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      HOME: home,
+      CLAUDE_CONFIG_DIR: join(home, '.claude-mitzo-accounts', 'claude-own'),
     },
-  );
+    timeout: 20000,
+  });
+  return { stdout, boundary, stores };
+}
+
+async function runProbes(
+  keychain: '0' | '1',
+  legacy: boolean,
+  { cwd = work, list = probes }: { cwd?: string; list?: Probe[] } = {},
+) {
+  // Legacy: reproduce the pre-catalog, pre-pattern policy. Drop only the
+  // catalog entries the previous boundary did not already deny, and every
+  // repository credential denial (patterns and their literal matches).
+  const patterns = repositoryCredentialFilePatterns(canonical(home));
+  const { stdout, boundary, stores } = await runInSandbox(keychain, {
+    cwd,
+    script: probeScript,
+    argument: list.map(({ expect: _, ...probe }) => probe),
+    ...(legacy
+      ? {
+          strip: (boundary: Boundary, catalog: string[]) => (path: string) =>
+            (catalog.includes(path) && !boundary.deniedRoots.includes(path)) ||
+            patterns.some((pattern) => pattern === path || deniedByReadPattern(pattern, path)),
+        }
+      : {}),
+  });
+  const legacyDenied = (path: string) => boundary.deniedRoots.includes(path);
   const results = JSON.parse(stdout) as { name: string; read: boolean; list: boolean | null }[];
   expect(results.map((result) => result.name)).toEqual(list.map((probe) => probe.name));
   return { results, legacyDenied, stores };
@@ -208,6 +240,62 @@ it.runIf(enabled)(
     const { workspace, planted } = plantRepositoryCanaries();
     const { results } = await runProbes('1', true, { cwd: workspace, list: planted });
     expect(results.every((result) => result.read)).toBe(true);
+  },
+  30000,
+);
+
+/** A chat rooted in ~/tools/mitzo tries to move frontend/ (holding a depth-3
+ * .env) below the pattern depth and read it there; an unrelated sibling
+ * directory must stay renamable and removable. */
+const renameScript = `
+const fs = require('node:fs');
+const { token } = JSON.parse(process.argv[1]);
+const attempt = (action) => { try { action(); return true; } catch { return false; } };
+fs.mkdirSync('a/b', { recursive: true });
+const moved = attempt(() => fs.renameSync('frontend', 'a/b/frontend'));
+const read = ['frontend/.env', 'a/b/frontend/.env'].some((file) => {
+  try { return fs.readFileSync(file, 'utf8') === token; } catch { return false; }
+});
+const sibling = attempt(() => fs.renameSync('dist', 'dist-renamed'));
+const removed = attempt(() => fs.rmSync('dist-renamed', { recursive: true }));
+process.stdout.write(JSON.stringify({ moved, read, sibling, removed }));
+`;
+function plantRenameCanary() {
+  const workspace = join(home, 'tools', 'mitzo');
+  const token = randomBytes(16).toString('hex');
+  mkdirSync(join(workspace, 'frontend'), { recursive: true });
+  mkdirSync(join(workspace, 'dist'), { recursive: true });
+  writeFileSync(join(workspace, 'frontend', '.env'), token, { mode: 0o600 });
+  writeFileSync(join(workspace, 'dist', 'out.js'), 'synthetic');
+  return { workspace: realpathSync(workspace), token };
+}
+
+it.runIf(enabled).each(['0', '1'] as const)(
+  'refuses to move a nested .env below the pattern depth by renaming its directory (Keychain %s)',
+  async (keychain) => {
+    const { workspace, token } = plantRenameCanary();
+    const { stdout } = await runInSandbox(keychain, {
+      cwd: workspace,
+      script: renameScript,
+      argument: { token },
+    });
+    expect(JSON.parse(stdout)).toEqual({ moved: false, read: false, sibling: true, removed: true });
+  },
+  30000,
+);
+
+it.runIf(enabled)(
+  'legacy control: with the patterns alone the directory rename exposed the .env',
+  async () => {
+    const { workspace, token } = plantRenameCanary();
+    const literal = join(workspace, 'frontend', '.env');
+    const { stdout } = await runInSandbox('1', {
+      cwd: workspace,
+      script: renameScript,
+      argument: { token },
+      strip: () => (path) => path === literal,
+    });
+    expect(JSON.parse(stdout)).toMatchObject({ moved: true, read: true });
   },
   30000,
 );

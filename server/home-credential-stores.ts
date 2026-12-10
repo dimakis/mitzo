@@ -1,5 +1,6 @@
+import { readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 
 export type HomeCredentialStoreKind = 'directory' | 'file';
 
@@ -166,6 +167,59 @@ export function repositoryCredentialFilePatterns(home: string): string[] {
     patterns.push(join(base, '.env'), join(base, '.env.*'));
   }
   return patterns;
+}
+
+/** Bounds for workspaceRepositoryCredentialFiles; exceeding either refuses. */
+export const MAX_WORKSPACE_CREDENTIAL_FILES = 128;
+const MAX_WORKSPACE_CREDENTIAL_DIRECTORIES = 4096;
+const isRepositoryCredentialName = (name: string) => name === '.env' || name.startsWith('.env.');
+const UNREADABLE_DIRECTORY = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM']);
+
+/**
+ * Existing files matched by repositoryCredentialFilePatterns that lie inside
+ * one of `roots` (canonical, writable for a launch). A glob deny only stops the
+ * sandbox from renaming the pattern's static base (`home`) and its ancestors,
+ * so inside a writable workspace an agent could otherwise rename a parent
+ * (`mv frontend a/b/`) to move a file below the pattern depth and read it.
+ * Denying these files as literal paths as well makes the sandbox protect their
+ * parent directories (the vnodes only; sibling rm/mv keep working).
+ * Only roots at most REPOSITORY_CREDENTIAL_FILE_DEPTH below `home` can hold
+ * matches, so deep task checkouts cost nothing. Directories the host cannot
+ * list are skipped; the scan refuses past its bounds rather than truncating.
+ */
+export function workspaceRepositoryCredentialFiles(
+  home: string,
+  roots: readonly string[],
+): string[] {
+  const files = new Set<string>();
+  let directories = 0;
+  const walk = (directory: string, depth: number) => {
+    if (++directories > MAX_WORKSPACE_CREDENTIAL_DIRECTORIES)
+      throw Error('Workspace credential file scan exceeds its directory bound');
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      if (UNREADABLE_DIRECTORY.has((error as NodeJS.ErrnoException).code ?? '')) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const path = join(directory, entry.name);
+      if (isRepositoryCredentialName(entry.name)) {
+        files.add(path);
+        if (files.size > MAX_WORKSPACE_CREDENTIAL_FILES)
+          throw Error('Workspace holds too many repository credential files');
+      } else if (entry.isDirectory() && depth < REPOSITORY_CREDENTIAL_FILE_DEPTH)
+        walk(path, depth + 1);
+    }
+  };
+  for (const root of new Set(roots)) {
+    const below = relative(home, root);
+    if (below === '..' || below.startsWith(`..${sep}`) || isAbsolute(below)) continue;
+    const depth = below === '' ? 0 : below.split(sep).length;
+    if (depth <= REPOSITORY_CREDENTIAL_FILE_DEPTH) walk(root, depth);
+  }
+  return [...files].sort();
 }
 
 /** True when `path` is one of `roots` or lies inside one. Callers pass

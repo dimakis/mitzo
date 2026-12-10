@@ -2,7 +2,7 @@ import { resetOfflineUserEnvironment } from './fixtures/offline-user-home.js';
 import { sdkLaunchChild, sdkLaunchPayload } from './fixtures/sdk-launch-child.js';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { canonical } from '../sandbox-authority.js';
 import { credentialSdkBoundary } from '../credential-sdk-boundary.js';
@@ -15,7 +15,9 @@ import {
   HOME_CREDENTIAL_STORES,
   MAX_NATIVE_POLICY_ROOTS,
   homeCredentialStoreRoots,
+  MAX_WORKSPACE_CREDENTIAL_FILES,
   repositoryCredentialFilePatterns,
+  workspaceRepositoryCredentialFiles,
 } from '../home-credential-stores.js';
 import { deniedByReadPattern } from '../repository-read-denials.js';
 import { nativeGrantFence } from '../codex-native-grant-fence.js';
@@ -145,9 +147,17 @@ it.each(['0', '1'] as const)(
     // A local/primary chat rooted in the repository whose .env holds a token.
     // One workspace per case: the diagnostic is reported once per process.
     const workspace = join(homedir(), 'projects', `centaur-${keychain}`);
-    mkdirSync(workspace, { recursive: true });
-    for (const name of ['.env', '.env.local', '.envrc', 'README.md'])
+    for (const name of [
+      '.env',
+      '.env.local',
+      '.envrc',
+      'README.md',
+      'frontend/.env',
+      'deep/a/.env',
+    ]) {
+      mkdirSync(dirname(join(workspace, name)), { recursive: true });
       writeFileSync(join(workspace, name), 'synthetic');
+    }
     const authority = join(homedir(), 'selected-authority');
     mkdirSync(authority, { recursive: true });
     try {
@@ -169,14 +179,23 @@ it.each(['0', '1'] as const)(
       expect(filesystem.allowRead!.filter(denied)).toEqual([]);
       expect(denied(join(canonical(workspace), '.env'))).toBe(true);
       expect(denied(join(canonical(workspace), 'README.md'))).toBe(false);
-      // Sanitized, names only, once per workspace.
+      // Existing matches inside the writable workspace are also literal
+      // denials, so the sandbox refuses to rename their parent directories
+      // (mv frontend a/b/) below the pattern depth. Depth 4 is not matched.
+      const literals = ['.env', '.env.local', 'frontend/.env'].map((name) =>
+        join(canonical(workspace), name),
+      );
+      for (const list of [filesystem.denyRead, filesystem.denyWrite, projection.deniedRoots])
+        expect(list).toEqual(expect.arrayContaining(literals));
+      expect(filesystem.denyRead).not.toContain(join(canonical(workspace), 'deep/a/.env'));
+      // Sanitized, workspace-relative paths only, once per workspace.
       expect(boundaryWarn).toHaveBeenCalledWith(
         'SDK sandbox denies repository credential files in its workspace',
         {
           stage: 'sdk_launch',
           code: 'sdk_workspace_credential_files_denied',
           workspace: canonical(workspace),
-          files: ['.env', '.env.local'],
+          files: ['.env', '.env.local', 'frontend/.env'],
         },
       );
       const reports = boundaryWarn.mock.calls.filter(
@@ -194,6 +213,31 @@ it.each(['0', '1'] as const)(
     }
   },
 );
+
+it('scans only writable roots within the pattern depth and refuses past its bound', () => {
+  const home = canonical(homedir());
+  const repository = join(home, 'projects', 'scan-repo');
+  const task = join(home, 'redhat', 'mgmt', '.claude', 'repository-tasks', 't1');
+  for (const file of [join(repository, 'app', '.env.ios'), join(task, '.env')]) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'synthetic');
+  }
+  try {
+    // Deep task checkouts and paths outside home are never scanned.
+    expect(workspaceRepositoryCredentialFiles(home, [task, '/usr'])).toEqual([]);
+    expect(workspaceRepositoryCredentialFiles(home, [repository])).toEqual([
+      join(repository, 'app', '.env.ios'),
+    ]);
+    for (let index = 0; index < MAX_WORKSPACE_CREDENTIAL_FILES; index++)
+      writeFileSync(join(repository, `.env.${index}`), 'synthetic');
+    expect(() => workspaceRepositoryCredentialFiles(home, [repository])).toThrow(
+      'too many repository credential files',
+    );
+  } finally {
+    rmSync(join(home, 'projects'), { recursive: true, force: true });
+    rmSync(join(home, 'redhat'), { recursive: true, force: true });
+  }
+});
 
 it('denies relocated account and Codex stores on both routes, re-allowing only the own account', () => {
   const relocated = join(homedir(), 'relocated-operator-stores');

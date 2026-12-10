@@ -6,13 +6,12 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isIP } from 'node:net';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { createRequire } from 'node:module';
@@ -28,39 +27,26 @@ import {
 import { githubReadAgentLaunch, githubReadShimAdmissible } from './github-read-agent-launch.js';
 const log = createLogger('credential-sdk-boundary');
 
-/** Workspaces already reported this process, so each is logged once. */
+/** Workspaces already reported this process, so each is logged once. Only
+ * workspaces that hold denied files are recorded, so the set stays small. */
 const reportedCredentialWorkspaces = new Set<string>();
 /** The kernel denial itself is silent to Mitzo. When a launch's own workspace
- * holds credential files the sandbox denies, say so once per workspace, with
- * file names only (never contents), so an agent's EPERM is explainable. */
-function reportWorkspaceCredentialDenials(workspace: string, patterns: readonly string[]) {
-  if (!patterns.length || reportedCredentialWorkspaces.has(workspace)) return;
-  let names: string[];
-  try {
-    names = readdirSync(workspace);
-  } catch (cause) {
-    reportedCredentialWorkspaces.add(workspace);
-    log.warn('SDK workspace credential check failed', {
-      stage: 'sdk_launch',
-      code: 'sdk_workspace_credential_check_failed',
-      workspace,
-      causeCode: (cause as NodeJS.ErrnoException).code ?? 'unknown',
-    });
-    return;
-  }
-  const files = names
-    .filter((name) =>
-      patterns.some((pattern) => deniedByReadPattern(pattern, join(workspace, name))),
-    )
-    .sort();
+ * holds credential files the sandbox denies (at any depth the patterns reach),
+ * say so once per workspace with workspace-relative paths only, never
+ * contents, so an agent's EPERM is explainable. */
+function reportWorkspaceCredentialDenials(workspace: string, deniedFiles: readonly string[]) {
+  if (reportedCredentialWorkspaces.has(workspace)) return;
+  const files = deniedFiles
+    .filter((path) => path.startsWith(workspace + '/'))
+    .map((path) => relative(workspace, path));
+  if (!files.length) return;
   reportedCredentialWorkspaces.add(workspace);
-  if (files.length)
-    log.warn('SDK sandbox denies repository credential files in its workspace', {
-      stage: 'sdk_launch',
-      code: 'sdk_workspace_credential_files_denied',
-      workspace,
-      files,
-    });
+  log.warn('SDK sandbox denies repository credential files in its workspace', {
+    stage: 'sdk_launch',
+    code: 'sdk_workspace_credential_files_denied',
+    workspace,
+    files,
+  });
 }
 export type ProtectedSdkProcess = SpawnedProcess & {
   stderr: Readable;
@@ -101,9 +87,9 @@ import { telosPrivateStorageRoots } from './telos-private-paths.js';
 import {
   operatorCredentialStoreRoots,
   repositoryCredentialFilePatterns,
+  workspaceRepositoryCredentialFiles,
   withinHomeCredentialStore,
 } from './home-credential-stores.js';
-import { deniedByReadPattern } from './repository-read-denials.js';
 import {
   workspaceRuntimeAuthorityPaths,
   workspaceRuntimePrivateFiles,
@@ -386,7 +372,6 @@ function createSdkBoundary(
       const homeReadDenials = runtimeOnly ? [] : homeCredentialRoots;
       // Read- and write-denied with no re-allowance, even inside the workspace.
       const repositoryCredentialDenials = runtimeOnly ? [] : repositoryCredentialPatterns;
-      reportWorkspaceCredentialDenials(gitWorkRoot, repositoryCredentialDenials);
       const homeReadAllowances = providerPaths.filter((path) =>
         withinHomeCredentialStore(path, homeReadDenials),
       );
@@ -410,6 +395,41 @@ function createSdkBoundary(
           }
         }
       };
+      // The patterns deny reads by current path. Existing matches inside a
+      // writable root are also denied literally, so the sandbox refuses to
+      // rename their parent directories below the pattern depth. A name the
+      // policy cannot express literally keeps only the pattern denial.
+      let repositoryCredentialFiles: string[] = [];
+      if (!runtimeOnly) {
+        try {
+          repositoryCredentialFiles = workspaceRepositoryCredentialFiles(
+            canonical(homedir()),
+            writableRoots,
+          ).filter((path) => {
+            try {
+              validatePath(path);
+              return true;
+            } catch {
+              log.warn('SDK credential file has no literal sandbox denial', {
+                stage: 'sdk_launch',
+                code: 'sdk_workspace_credential_file_unprotected_rename',
+                workspace: gitWorkRoot,
+              });
+              return false;
+            }
+          });
+        } catch (error) {
+          log.warn('SDK workspace credential scan refused the launch', {
+            stage: 'sdk_launch',
+            code: 'sdk_workspace_credential_scan_failed',
+            workspace: gitWorkRoot,
+            err: error,
+          });
+          cleanup();
+          throw error;
+        }
+        reportWorkspaceCredentialDenials(gitWorkRoot, repositoryCredentialFiles);
+      }
       // SRT keeps hooks read-only. Git's stock template copies sample hooks on
       // init/clone, so give setup an empty, immutable template instead.
       const gitTemplate = join(temporary, 'git-template');
@@ -506,6 +526,7 @@ function createSdkBoundary(
               ...homeReadDenials,
               ...privateEnvironmentPatterns,
               ...repositoryCredentialDenials,
+              ...repositoryCredentialFiles,
               ...sessions.legacyPatterns,
               sessions.root,
               temporary,
@@ -520,6 +541,7 @@ function createSdkBoundary(
               ...homeWriteDenials,
               ...privateEnvironmentPatterns,
               ...repositoryCredentialDenials,
+              ...repositoryCredentialFiles,
               ...runtime.writeRoots,
               ...selectedWriteRoots,
               ...runtime.patterns,
@@ -610,6 +632,7 @@ function createSdkBoundary(
         const literalDenials = Object.freeze([
           ...launchDeniedRoots,
           ...homeReadDenials,
+          ...repositoryCredentialFiles,
           sessions.root,
           temporary,
         ]);
