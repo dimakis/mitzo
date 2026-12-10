@@ -862,7 +862,9 @@ jobs:
           NODE
       - name: Publish native operator CPU hotspots
         if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
-        run: node scripts/ci-cpu-profile-hotspots.mjs test-results/native-operator-cpu qualified-local-repository-materializer
+        # Also rank the callers of the outermost currency fences, to find the
+        # loop that multiplies them during the materializer's second preparation.
+        run: node scripts/ci-cpu-profile-hotspots.mjs test-results/native-operator-cpu qualified-local-repository-materializer server/frozen-host-codex-bootstrap.ts,server/prepared-repository-barrier-read.ts,server/local-repository-native-reader.ts
       - name: Retain native operator CPU profiles
         if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
