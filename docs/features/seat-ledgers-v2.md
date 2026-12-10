@@ -311,7 +311,13 @@ rendered text.
   state below (today it keeps only `dataKey`). The cursor advances only when a
   delivery commits.
 - **Material state.** One tuple per section, with no ages and no rendered text:
-  - landing: `(pr, head, ci, centaurOnHead, gateReady, gate, owner state)`;
+  - landing: `(pr, head, ci, centaurOnHead, gateReady, gate)`. The owner's
+    state is **not** compared. It flips between busy and idle at every turn
+    boundary, so even a working-versus-away class would make most turns
+    material. A landing owner's absence becomes material only through the
+    landing-staleness wake, whose dedupe key is in the fleet-exceptions tuple
+    below. The owner's current state is still shown on the landing line
+    whenever a delta is sent;
   - incidents: open incident `(key, revision)` pairs;
   - decisions: the ids of open seat decision items;
   - fleet exceptions: the orphaned chat ids, and the dedupe keys of
@@ -385,8 +391,19 @@ and the host rank `order`. In an agent's `upsert` or `patch`:
   field in `set` or `unset` is refused, because a patch only ever names
   fields its writer means to change.
 
-The charter and tool description gain one line: "change merge-queue order
-with `move`; lifecycle fields are the host's".
+**Deliberate break: hand `order`.** Today the term charter tells terms to set
+`order` by hand (`seat-charter.ts:23`: "you add order, deploy and notes"). In
+v2, a hand `order` that differs from the stored rank is refused. That includes
+the first `order` on a row PR Watch created. B2 changes three things in the
+same PR:
+
+- **The charter line is rewritten.** It becomes "you add deploy and notes,
+  and set landing order with `move`; never hand-copy CI or review state".
+- **The tool description and its fixture** (`tests/fixtures/agent-tool-catalog.json`)
+  replace `order?: int` in the merge_queue guide with the `move` operation, and
+  add "lifecycle fields are the host's".
+- **The refusal itself teaches the fix.** It includes a ready-to-send `move`
+  example for the same key.
 
 ### Guarded `upsert`
 
@@ -395,7 +412,9 @@ field that the current row has (`note`, `nextStep`, `lastReport`,
 `postDeployChecks` and so on), it is refused with `ledger_upsert_drops_fields`
 and the list of those fields, unless the entry carries `replace: true`. This
 prevents the note-wipe incident. With the owned-field rule above, every
-well-formed write today (one that keeps its row's hand fields) still succeeds.
+well-formed write today (one that keeps its row's hand fields) still succeeds,
+with one exception: a hand `order` that differs from the stored rank (the
+deliberate break above).
 
 ### Row preconditions
 
