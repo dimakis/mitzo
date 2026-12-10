@@ -169,6 +169,14 @@ export function needsYouView(input: {
   const workerChats = new Set(
     input.seats.ledger(input.seatId, 'workers').entries.map((entry) => entry.data.chatId),
   );
+  // A chat asking to join this seat is not linked yet, but its request is the
+  // seat's business: it counts in seat scope, so the term sees new joiners and
+  // its check-in wakes for them (Inbox ids are `seat-binding:<requestId>`).
+  const joinRequests = new Set(
+    input.seats
+      .bindingRequests({ seatId: input.seatId, pending: true })
+      .map((request) => `seat-binding:${request.id}`),
+  );
   // A failing seat-derived source never hides Inbox requests: report it and
   // mark it unavailable in the view instead.
   const unavailable: NonNullable<NeedsYouView['unavailable']> = [];
@@ -215,7 +223,7 @@ export function needsYouView(input: {
       const sessionId = item.sessionId;
       const relation = !sessionId
         ? 'unlinked'
-        : termChats.has(sessionId)
+        : termChats.has(sessionId) || joinRequests.has(item.id)
           ? 'seat'
           : workerChats.has(sessionId)
             ? 'worker'

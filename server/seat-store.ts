@@ -116,6 +116,12 @@ export interface AppendReceipt {
   updatedBy: string;
   updatedAt: number;
   entries: number;
+  /**
+   * Pending worker binding requests this write approved: adding a chat's
+   * Workers row is its registration, so its own request is settled with it.
+   * The caller settles each request's Inbox approval.
+   */
+  approvedBindings?: string[];
 }
 
 interface TermRow {
@@ -922,6 +928,18 @@ export class SeatStore {
         )
         .all(...args) as BindingRow[]
     ).map(binding);
+  }
+
+  /** Worker requests approved by the Workers write at this revision (its new rows). */
+  private bindingsApprovedBy(seatId: string, workersRevision: number): string[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT id FROM seat_binding_requests WHERE seat_id=? AND role='worker' AND status='approved'
+             AND json_extract(result,'$.workersRevision')=? ORDER BY requested_at`,
+        )
+        .all(seatId, workersRevision) as { id: string }[]
+    ).map((row) => row.id);
   }
 
   /** Record the operator's decision. The caller applies an approval's effect first. */
@@ -1870,6 +1888,10 @@ export class SeatStore {
                 requestId: input.requestId,
               },
             );
+          // A retry re-derives the requests that write approved, so a caller
+          // interrupted before settling their Inbox cards can settle them now.
+          const approvedBindings =
+            prior.ledger === 'workers' ? this.bindingsApprovedBy(seat.id, prior.revision) : [];
           return {
             status: 'replayed',
             seat: seat.id,
@@ -1879,6 +1901,7 @@ export class SeatStore {
             updatedBy: prior.updated_by,
             updatedAt: prior.updated_at,
             entries: JSON.parse(prior.entries).length,
+            ...(approvedBindings.length ? { approvedBindings } : {}),
           };
         }
         const role = this.memberships(input.chatId).find((entry) => entry.seat === seat.id)?.role;
@@ -2071,6 +2094,25 @@ export class SeatStore {
         const remove = this.db.prepare(
           'DELETE FROM seat_ledger_rows WHERE seat_id=? AND ledger=? AND key=?',
         );
+        // A new Workers row registers that chat: its pending worker request to
+        // this seat is approved by the same write (term or operator), so it
+        // never lingers in Needs you after the chat already joined.
+        const approvedBindings: string[] = [];
+        if (ledger === 'workers') {
+          const settle = this.db.prepare(
+            `UPDATE seat_binding_requests SET status='approved', decided_at=?, result=?
+               WHERE seat_id=? AND chat_id=? AND role='worker' AND status='pending' RETURNING id`,
+          );
+          for (const entry of changed)
+            if (entry.op === 'upsert' && !existing(entry.key))
+              for (const row of settle.all(
+                at,
+                JSON.stringify({ workersRevision: revision }),
+                seat.id,
+                entry.key,
+              ) as { id: string }[])
+                approvedBindings.push(row.id);
+        }
         for (const entry of changed)
           if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
           else {
@@ -2096,6 +2138,7 @@ export class SeatStore {
           updatedBy: input.chatId,
           updatedAt: at,
           entries: changed.length,
+          ...(approvedBindings.length ? { approvedBindings } : {}),
         };
       })
       .immediate();

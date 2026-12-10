@@ -340,6 +340,61 @@ it('lets a non-member ask to bind, raising one operator approval and changing no
   ).toMatchObject({ code: 'ledger_input_invalid' });
 });
 
+it('lets the term register a chat that asked to join, settling its card on the first call and on a retry', async () => {
+  release();
+  const decided: string[] = [];
+  release = installSeatLedgerRuntime({
+    seats,
+    needsYou: (seat, scope) => ({
+      ledger: 'needs_you',
+      seat,
+      scope,
+      generatedAt: 1,
+      count: 0,
+      items: [],
+    }),
+    bindingRequested: () => {},
+    bindingDecided: (request) => decided.push(`${request.id}:${request.status}`),
+  });
+  const askId = '99999999-9999-4999-8999-999999999999';
+  await ledger('stranger', {
+    action: 'request_binding',
+    seatId: 'cos',
+    role: 'worker',
+    workerRole: 'PR worker',
+    reason: 'Owns #1600',
+    requestId: askId,
+  });
+  const register = {
+    action: 'append',
+    ledger: 'workers',
+    expectedRevision: 0,
+    requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    source: 'join request',
+    entries: [{ key: 'stranger', data: { chatId: 'stranger', role: 'PR worker', state: 'busy' } }],
+  };
+  const appended = await ledger('term-1', register);
+  expect(appended.body).toMatchObject({ status: 'appended', approvedBindings: [askId] });
+  expect(decided).toEqual([`${askId}:approved`]);
+  // The requester's own retry now reports the approval.
+  expect(
+    (
+      await ledger('stranger', {
+        action: 'request_binding',
+        seatId: 'cos',
+        role: 'worker',
+        workerRole: 'PR worker',
+        reason: 'Owns #1600',
+        requestId: askId,
+      })
+    ).body,
+  ).toMatchObject({ status: 'approved', request: { result: { workersRevision: 1 } } });
+  // An exact retry of the term's write settles the card again (idempotent).
+  const replayed = await ledger('term-1', register);
+  expect(replayed.body).toMatchObject({ status: 'replayed', approvedBindings: [askId] });
+  expect(decided).toEqual([`${askId}:approved`, `${askId}:approved`]);
+});
+
 it('reports an unavailable store rather than an empty ledger', async () => {
   release();
   const result = await ledger('term-1', { action: 'read' });

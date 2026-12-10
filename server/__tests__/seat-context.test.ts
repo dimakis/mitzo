@@ -147,7 +147,19 @@ describe('observeSeatContext', () => {
         data: { incident: long(i), status: 'open' },
       })),
     );
+    // Pending join requests have their own share of the same budget.
+    for (let i = 0; i < 6; i++)
+      seats.requestBinding({
+        id: uuid(),
+        seatId: 'mitzo',
+        chatId: `joiner-${i}`,
+        role: 'worker',
+        workerRole: 'r'.repeat(120),
+        reason: long(i),
+      });
     const snapshot = observeSeatContext('term-1')!.snapshot;
+    expect(snapshot).toContain('### join requests (6 pending)');
+    expect(snapshot).toContain('- 3 more not shown.');
     const ledgerPart = snapshot.slice(snapshot.indexOf('## Ledger snapshot'));
     // Measured: the whole ledger snapshot stays within its budget (~2.3k tokens).
     expect(ledgerPart.length).toBeLessThanOrEqual(SNAPSHOT_CHARS);

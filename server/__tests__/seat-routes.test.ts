@@ -129,6 +129,71 @@ it('creates a seat, starts terms with a snapshot at handover, and serves summari
   expect(retry.body).toEqual({ ...second.body, replayed: true });
 });
 
+it('approves worker requests by registering the row and settles every card it approved', async () => {
+  const settled: string[] = [];
+  app = express();
+  app.use(express.json());
+  app.use(
+    '/api/seats',
+    seatRouter({
+      seats,
+      sink,
+      needsYou: (seat, scope) => ({
+        ledger: 'needs_you',
+        seat,
+        scope,
+        generatedAt: 1,
+        count: 0,
+        items: [],
+      }),
+      operatorAuth: (_req, _res, next) => next(),
+      items: telosItems,
+      bindingDecided: (request) => settled.push(`${request.id}:${request.status}`),
+    }),
+  );
+  seats.seedDefaultSeats();
+  const ask = (chatId: string, reason: string) => {
+    const id = crypto.randomUUID();
+    seats.requestBinding({ id, seatId: 'mitzo', chatId, role: 'worker', workerRole: 'w', reason });
+    return id;
+  };
+  // A chat that asked twice: approving one registers it, which approves both.
+  const first = ask('dev-1', 'PR #1600');
+  const second = ask('dev-1', 'PR #1600, again');
+  const approved = await request(app)
+    .post(`/api/seats/bindings/${first}/decision`)
+    .send({ decision: 'approve' })
+    .expect(200);
+  const workersRevision = seats.ledgerRevisions('mitzo').workers;
+  expect(approved.body).toMatchObject({
+    id: first,
+    status: 'approved',
+    result: { workersRevision },
+  });
+  expect(seats.bindingRequest(second)).toMatchObject({ status: 'approved' });
+  expect(settled.sort()).toEqual([`${first}:approved`, `${second}:approved`].sort());
+  expect(seats.memberships('dev-1')).toEqual([{ seat: 'mitzo', role: 'worker' }]);
+
+  // The operator's direct registration settles the chat's pending request too.
+  settled.length = 0;
+  const pending = ask('dev-2', 'PR #1601');
+  const registerId = crypto.randomUUID();
+  const registered = await request(app)
+    .post('/api/seats/mitzo/workers')
+    .send({ chatId: 'dev-2', role: 'feature', requestId: registerId })
+    .expect(201);
+  expect(registered.body.approvedBindings).toEqual([pending]);
+  expect(settled).toEqual([`${pending}:approved`]);
+  // An exact retry re-derives the approval, so an interrupted settle completes.
+  settled.length = 0;
+  const retried = await request(app)
+    .post('/api/seats/mitzo/workers')
+    .send({ chatId: 'dev-2', role: 'feature', requestId: registerId })
+    .expect(200);
+  expect(retried.body).toMatchObject({ status: 'replayed', approvedBindings: [pending] });
+  expect(settled).toEqual([`${pending}:approved`]);
+});
+
 it('binds terms, workers and predecessors and decides agent binding requests', async () => {
   const settled: string[] = [];
   const changed: string[] = [];

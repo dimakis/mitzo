@@ -168,6 +168,24 @@ export function seatRouter(deps: SeatRouteDeps) {
       });
     }
   };
+  /** Settle the Inbox cards of requests a Workers row approved (store-approved). */
+  const settleApproved = (ids: readonly string[]) => {
+    for (const requestId of ids) {
+      let request: SeatBindingRequest;
+      try {
+        request = deps.seats.bindingRequest(requestId);
+      } catch (error) {
+        log.warn('Seat binding notice not settled', {
+          err: error,
+          stage: 'seat_binding_notice',
+          code: 'seat_binding_notice_failed',
+          requestId,
+        });
+        continue;
+      }
+      settled(request);
+    }
+  };
   router.use(deps.operatorAuth, (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     next();
@@ -294,6 +312,8 @@ export function seatRouter(deps: SeatRouteDeps) {
           request,
         });
       let result: SeatBindingRequest['result'] = null;
+      // Other requests of the same chat that its new Workers row also approved.
+      let alsoApproved: string[] = [];
       if (body.data.decision === 'approve') {
         if (request.role === 'term') {
           const seat = deps.seats.seat(request.seat);
@@ -324,14 +344,24 @@ export function seatRouter(deps: SeatRouteDeps) {
             source: `Approved request: ${request.reason}`,
           });
           result = { workersRevision: receipt.revision };
+          alsoApproved = (receipt.approvedBindings ?? []).filter((id) => id !== request.id);
         }
       }
-      const decided = deps.seats.decideBinding(
-        request.id,
-        body.data.decision === 'approve' ? 'approved' : 'declined',
-        result,
-      );
+      // Registering the worker row already approved this request (seat-store
+      // append settles a chat's pending worker request with its row).
+      const settledByRow =
+        body.data.decision === 'approve' &&
+        request.role === 'worker' &&
+        deps.seats.bindingRequest(request.id).status === 'approved';
+      const decided = settledByRow
+        ? deps.seats.bindingRequest(request.id)
+        : deps.seats.decideBinding(
+            request.id,
+            body.data.decision === 'approve' ? 'approved' : 'declined',
+            result,
+          );
       settled(decided);
+      settleApproved(alsoApproved);
       deps.changed?.(decided.seat);
       res.json(decided);
     } catch (error) {
@@ -439,6 +469,8 @@ export function seatRouter(deps: SeatRouteDeps) {
     if (!body.success) return res.status(400).json({ status: 'refused', code: 'worker_invalid' });
     try {
       const receipt = deps.seats.registerWorker({ seatId: id, ...body.data });
+      // The chat's own pending requests to join are approved by its new row.
+      settleApproved(receipt.approvedBindings ?? []);
       if (receipt.status === 'appended') deps.changed?.(id);
       res.status(receipt.status === 'appended' ? 201 : 200).json(receipt);
     } catch (error) {

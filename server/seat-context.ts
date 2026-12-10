@@ -11,6 +11,7 @@ import {
   type StoredSeatLedgerName,
 } from '@mitzo/protocol';
 import { currentSeatLedgerRuntime, type SeatLedgerRuntime } from './session-ledger-tools.js';
+import { observeSeatNotice } from './seat-notice.js';
 import { createLogger } from './logger.js';
 import type { CodexConversationOptions } from './codex-conversation.js';
 import type { HookCallbackMatcher, HookEvent } from '@anthropic-ai/claude-agent-sdk';
@@ -23,17 +24,19 @@ import type { HookCallbackMatcher, HookEvent } from '@anthropic-ai/claude-agent-
  * so binding, rotation, charter edits and unbinding take effect on the next
  * turn without a user message that compaction could lose. The charter is the
  * operator's instructions; ledger rows are rendered as JSON data and labelled
- * as data. Chats that never joined a seat get nothing.
+ * as data. A chat with no seat role that works in a seat-owned repository gets
+ * only a read-only seat notice (seat-notice.ts); any other chat gets nothing.
  */
 const log = createLogger('seat-context');
 
 const ROW_CHARS = 600;
 /**
- * The per-turn ledger snapshot is at most this long (about 2.3k tokens). Each
+ * The per-turn ledger snapshot is at most this long (about 2.6k tokens). Each
  * ledger has its own share, so a full Merge queue never hides decisions or
- * incidents; rows past a share are named, never dropped silently.
+ * incidents; rows past a share are named, never dropped silently. Pending join
+ * requests have their own share (JOIN_REQUESTS_SHOWN × JOIN_REQUEST_CHARS).
  */
-export const SNAPSHOT_CHARS = 9000;
+export const SNAPSHOT_CHARS = 10_400;
 /** Each ledger's share, its "not shown" line included; the header and notes use the rest. */
 export const LEDGER_SNAPSHOT_CHARS: Readonly<Record<StoredSeatLedgerName, number>> = {
   merge_queue: 3000,
@@ -41,6 +44,9 @@ export const LEDGER_SNAPSHOT_CHARS: Readonly<Record<StoredSeatLedgerName, number
   decisions: 1800,
   incidents: 1200,
 };
+/** Pending join requests shown in the term snapshot, and each one's size. */
+const JOIN_REQUESTS_SHOWN = 3;
+const JOIN_REQUEST_CHARS = 380;
 /** Keys listed for rows past a ledger's share (the count is always exact). */
 const OMITTED_KEYS_SHOWN = 5;
 /** Room kept in a ledger's share for its "not shown" line. */
@@ -57,6 +63,26 @@ export interface SeatContextObservation {
   snapshot: string;
   /** One line used when nothing changed since the last delivery. */
   brief: string;
+  /**
+   * Only a seat notice (a chat with no seat role): delivered once and again
+   * only when it changes, on every engine, so it never adds per-turn tokens.
+   */
+  noticeOnly?: boolean;
+}
+
+/** The notice is advisory: a failing evidence source never hides seat context. */
+function seatNotice(chatId: string, runtime: SeatLedgerRuntime) {
+  try {
+    return observeSeatNotice(chatId, runtime);
+  } catch (cause) {
+    log.warn('Seat notice unavailable', {
+      stage: 'seat_notice',
+      code: 'seat_notice_unavailable',
+      chatId,
+      causeType: cause instanceof Error ? cause.name : typeof cause,
+    });
+    return undefined;
+  }
 }
 
 const iso = (at: number) => new Date(at).toISOString();
@@ -174,7 +200,34 @@ function termSnapshot(
         );
     }
   }
-  return { text: lines.join('\n'), dataKey: JSON.stringify([seat.id, revisions, needsYou]) };
+  // Chats asking to join: not members yet, so absent from every ledger above.
+  // The reason is the requester's own text (data).
+  const joining = runtime.seats.bindingRequests({ seatId: seat.id, pending: true });
+  if (joining.length) {
+    lines.push(`### join requests (${joining.length} pending)`);
+    for (const request of joining.slice(0, JOIN_REQUESTS_SHOWN))
+      lines.push(
+        `- ${json(
+          {
+            requestId: request.id,
+            chatId: request.chatId,
+            role: request.role,
+            age: seatRowAge(request.requestedAt, now),
+            ...(request.workerRole ? { workerRole: request.workerRole } : {}),
+            reason: request.reason,
+          },
+          JOIN_REQUEST_CHARS,
+        )}`,
+      );
+    if (joining.length > JOIN_REQUESTS_SHOWN)
+      lines.push(
+        `- ${joining.length - JOIN_REQUESTS_SHOWN} more not shown. They are in Needs you (Ledger read needs_you).`,
+      );
+  }
+  return {
+    text: lines.join('\n'),
+    dataKey: JSON.stringify([seat.id, revisions, needsYou, joining.map((request) => request.id)]),
+  };
 }
 
 /** Seat features this host provides; the context only promises what exists. */
@@ -213,6 +266,7 @@ function termMechanics(
       : `- You own the seat's one check-in timer in this chat (SessionTimers). It stays with this chat, so a successor term sets its own. PR Watch wakes the chat that watches a PR.`,
     rotationLine(seat, capabilities),
     ...repositoryLines(seat, owners, 'term'),
+    `- Joining: chats with no seat role that work in these repositories receive a read-only seat notice naming this chat${capabilities?.seatAddress ? ` and seat:${seat.id}` : ''}. Chats ask to join with Ledger request_binding; pending requests appear under "join requests" in the snapshot and in Needs you. Register a worker yourself by upserting its workers row (key and chatId = its chat id, reportsTo this chat): that approves its request and settles the operator's card. Only register chats doing this seat's work; the operator can remove a worker, declines requests and decides term requests.`,
     `- Handover snapshots go to Telos item ${seat.telosItemId ?? '(Mitzo creates the seat’s own item at the first handover; nothing to set)'}.`,
   ];
 }
@@ -317,7 +371,18 @@ export function observeSeatContext(
   if (!chatId || !runtime) return undefined;
   const seats = runtime.seats;
   const joined = seats.joinedSeats(chatId);
-  if (!joined.length) return undefined;
+  const notice = seatNotice(chatId, runtime);
+  if (!joined.length)
+    return notice
+      ? {
+          key: createHash('sha256').update(notice.text).digest('hex'),
+          dataKey: '',
+          instructions: notice.text,
+          snapshot: '',
+          brief: '',
+          noticeOnly: true,
+        }
+      : undefined;
   const memberships = seats.memberships(chatId);
   const capabilities = runtime.capabilities;
   // Read once per observation, and only for chats that hold a current role.
@@ -401,6 +466,8 @@ export function observeSeatContext(
       revoked.push(`you no longer hold a role in the ${seat.title} seat`);
     }
   }
+  // A former member working in a seat-owned repository again (same class only).
+  if (notice) sections.push(notice.text);
   const instructions = sections.join('\n\n');
   const brief = [
     active.length
@@ -584,6 +651,8 @@ export class SeatContextDelivery {
     if (mode === 'full' || !previous || previous.key !== value.key)
       return { text: join(value.instructions, value.snapshot), commit };
     const dataChanged = previous.dataKey !== value.dataKey;
+    // Unchanged notice: nothing this turn (no brief, no repeat).
+    if (value.noticeOnly) return { text: undefined, commit };
     if (this.options.instructionsEveryTurn)
       return {
         text: join(

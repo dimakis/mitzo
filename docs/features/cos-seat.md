@@ -110,6 +110,32 @@ reason, requestId, workerRole?, predecessors?}`. It records a pending request,
   runs the same handover or worker registration under the request id, records
   any predecessors and settles the Inbox card. Retrying the exact call returns
   the current status. Ask mode refuses it like `append`.
+- **Term:** the current term registers a worker by upserting that chat's
+  `workers` row (the same class and one-seat rules as the operator). A new row
+  also approves the chat's pending worker request to the seat in the same
+  revision (`approvedBindings` on the receipt) and settles its Inbox card, so a
+  chat that asked to join never waits on the operator once the term has added
+  it. Term requests stay the operator's; only the operator declines.
+- **Join requests are visible to the term:** pending requests to the seat are
+  listed under "join requests" in the term's ledger snapshot (at most 3 rows,
+  the requester's reason as data) and count in seat-scoped Needs you, so the
+  term's check-in wakes for them.
+- **Seat notice (chats with no seat role, Dimitri 8 Dec 2026):** a chat that
+  holds no current term or worker role in any active seat, and whose
+  host-observed work touches a repository a seat owns (its claimed repository
+  workspace, an open PR Watch subscription, or a branch it pushed within the PR
+  discovery window), gets a read-only notice through the same seat-context
+  channel: the seat, the current term's chat id and `seat:<id>`, who sequences
+  landing turns ("ask for your landing turn; never merge out of order"), the
+  merge rule, how to join, and that it grants no authority. It carries no
+  charter or ledger data and only host text, operator-set seat fields, matched
+  `owner/name` repositories, PR numbers and chat ids. It is bounded
+  (`SEAT_NOTICE_CHARS`, at most 2 seats, 4 repositories and 5 PR numbers each)
+  and delivered once, then again only when it changes (new PR, new term,
+  pending request), on every engine. A chat that has joined a seat of one class
+  is never told about seats of the other class. Implementation:
+  `server/seat-notice.ts`; evidence comes from `chatRepositories` on the seat
+  runtime.
 - **Predecessors:** chats that held the role by hand before the seat existed
   (`POST /:id/predecessors`, or `predecessors` on a term request) are listed in
   Seat info's term history as "Before the seat", with no receipt.
@@ -157,7 +183,7 @@ Every write is one append-only revision of one ledger:
 
 | Caller                   | Read                             | Append                                                           |
 | ------------------------ | -------------------------------- | ---------------------------------------------------------------- |
-| Current term chat        | all ledgers, including Needs you | any stored ledger                                                |
+| Current term chat        | all ledgers, including Needs you | any stored ledger (a new `workers` row registers that chat)      |
 | Former term chat         | stored ledgers                   | refused (read-only history)                                      |
 | Chat listed in `workers` | stored ledgers                   | only its own `workers` row (key and `data.chatId` = its chat id) |
 | Operator (Mitzo UI)      | all ledgers                      | `workers` (register/remove) and closing a promoted decision      |
