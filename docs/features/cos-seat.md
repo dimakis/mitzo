@@ -937,6 +937,38 @@ Settle and continue disabled), "New term failed · retrying" or "Starting Term N
 A former term's chip links the current term. The Today card shows Stuck, New
 term failed · retrying or Starting new term.
 
+## Worker rotation: storage and schema (S2)
+
+Worker rotation is specified in `docs/features/worker-rotation.md` (PR #1600).
+This slice adds its storage and schema; nothing reads them at runtime yet.
+
+- **One table, two subjects.** `seat_rotations` gains `subject` (`term` |
+  `worker`, default `term`) and `subject_chat_id`. The seat-wide indexes
+  `seat_rotations_open` / `seat_rotations_from` are dropped and replaced by
+  `seat_rotations_term_open` / `seat_rotations_term_from` (term rows only) and
+  `seat_worker_rotations_open` (one open rotation per worker chat) /
+  `seat_worker_rotations_from` (one successor per predecessor). The drop runs
+  at every start and is idempotent. Every seat-scoped term read
+  (`openRotation`, `planRotation`, `latestRotation`, `openRotations`,
+  `prWatchPendingRotations`, `rotationReceipts`) filters `subject='term'`, so an
+  open worker rotation never blocks or answers for the term's.
+- **Worker reads.** `planWorkerRotation` (reuses the worker's open rotation;
+  refuses a chat that is not a worker of the seat with `seat_membership_missing`
+  and a second successor with `worker_rotation_conflict`; stores the worker's
+  generation in `from_term`), `openWorkerRotation`, `openWorkerRotations`,
+  `latestWorkerRotation`, `workerRotationReceipts`.
+- **Policy.** `SeatRecord.workerRotation` (`SeatWorkerRotationPolicy`:
+  `auto | manual | off`, a whole 50–90%, default `auto` at 65%; decision 9,
+  Dimitri 9 Dec 2026). Stored in `seats.worker_rotation`; null follows the
+  default, as for the term policy. Set it with `SeatCreateInput` /
+  `SeatUpdateInput` `workerRotation`; an out-of-range or fractional value is
+  refused with `seat_invalid` (`field`, `min`, `max`).
+- **Workers row handover fields.** `branches` (working branches, remote heads,
+  and the handover branch with unpushed work), `landing` (the called landing
+  turn: PR, `calledAt`, `updateBranchHead`, `rerunsUsed` per head) and
+  `openFindings`. The default worker charter asks workers to keep them current,
+  so a successor resumes from the row alone.
+
 ## Not in this slice
 
 Account-class enforcement and confidential grants (see Labels), and settling a
