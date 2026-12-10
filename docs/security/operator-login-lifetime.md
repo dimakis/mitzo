@@ -3,7 +3,8 @@
 Status: proposed (spec only). Decisions from Dimitri, relayed by the Mitzo seat
 (CoS term 4, chat `cb37b968`) on 9 Dec 2026 ~15:15Z. Decisions 1, 4 and 7
 updated by Dimitri, 10 Dec 2026, via the Mitzo seat (seat term chat
-`5916305b`). Incident evidence: dimakis/mitzo#1609.
+`5916305b`); he confirmed 7 and the no-login case of 4 on 10 Dec ~01:30Z
+("Yes on all the defaults"). Incident evidence: dimakis/mitzo#1609.
 
 ## Problem
 
@@ -27,7 +28,7 @@ logged.
 | Runtime authority | Fixed to the admitting login. An explicit send re-binds Codex only (`reauthorize`).          | Follows the operator's current login (3).                     |
 | Expiry            | Every runtime bound to that login stops, "stopped unexpectedly" (named by #1609).            | Re-binds to another current login; stops only if none (3, 5). |
 | Sign-out          | Revokes the presented login(s); runtimes bound to them stop.                                 | Revokes the login(s); runtimes keep running (4).              |
-| Revocation        | No separate action. Sign-out is the only way to revoke a login.                              | Stops every owned runtime (7, pending).                       |
+| Revocation        | No separate action. Sign-out is the only way to revoke a login.                              | Stops the runtimes bound to the revoked login (7).            |
 | Logging           | No login, renewal or expiry events.                                                          | Structured `auth` events (6).                                 |
 
 ## Decisions
@@ -70,7 +71,8 @@ logged.
    (3). If none exists, it keeps running on the signed-out login's runtime
    authority, which no client can use, until that login's original expiry. The
    next operator login re-binds it (3); if none arrives before then, it stops
-   at that expiry as `operator_login_expired` (5). Superseding a login at
+   at that expiry as `operator_login_expired` (5). Dimitri confirmed this
+   no-login case on 10 Dec 2026. Superseding a login at
    renewal (2) is not a sign-out: it happens after re-binding, closes only that
    login's own transports (which reconnect with the new login) and stops no
    runtime. Today sign-out still stops the runtimes bound to the revoked login,
@@ -92,12 +94,12 @@ logged.
    SHA-256 prefix of the login ID), `expiresAt` and counts. No token, passphrase
    or raw login ID. Created, expired and revoked are proposed in #1612; renewed,
    the revocation reason and re-binding follow with (2), (3) and (4).
-7. **Revocation stops every owned runtime (pending Dimitri's confirmation).**
-   Revoking the operator's logins because a device can no longer be trusted
-   (for example a lost phone) stops every owned runtime of the operator
-   immediately, whichever login it is bound to. This is distinct from sign-out
-   (4). Until Dimitri confirms, the spec keeps this behaviour; see the open
-   question below.
+7. **Revocation stops the runtimes that depend on the login.** Revoking a
+   login because its device can no longer be trusted (for example a lost
+   phone) stops every owned runtime bound to that login immediately, without
+   re-binding to another login. This is distinct from sign-out (4), which keeps
+   them running. Revoking all of the operator's logins therefore stops every
+   owned runtime. Confirmed by Dimitri, 10 Dec 2026.
 
 ## Invariants
 
@@ -108,8 +110,8 @@ logged.
   signed-out login's expiry, unless a new login re-binds it first (4).
 - A signed-out login authenticates no request or transport. Only the runtimes
   already bound to it keep its authority, and only until its expiry.
-- Revocation (7, pending) stops every owned runtime at once. No runtime runs on
-  an expired login or after a revocation (7).
+- Revocation (7) stops the runtimes bound to the revoked login at once, without
+  re-binding. No runtime runs on an expired or revoked login.
 - Renewal does not accumulate credentials: each renewal revokes the login it
   replaces (2), so a renewing phone holds one valid login.
 - Re-binding grants nothing new: same operator realm, same runtime, and the same
@@ -147,27 +149,27 @@ not be the only place that knows:
 
 1. Auth event logging (6).
 2. Runtime re-binding on login, expiry and sign-out (3, 4, 5), and revocation
-   stops all (7), with tests through the real login route, the auth core and an
+   stops the runtimes bound to the revoked login (7), with tests through the real login route, the auth core and an
    owned runtime: log in again, expire the old login, and the runtime survives;
    with a second current login, the bound login's expiry or sign-out re-binds
    instead of stopping; with none, sign-out leaves it running, a new login
-   re-binds it, and the signed-out login's expiry stops it; revoke and it stops
-   at once. Revocation ships in the same change as the sign-out change, so there
-   is always a way to stop every runtime. If Dimitri decides revocation should
-   not stop them, that part is dropped.
+   re-binds it, and the signed-out login's expiry stops it; revoke its login and
+   it stops at once without re-binding. Revocation ships in the same change as
+   the sign-out change, so there is always a way to stop every runtime. Today
+   the logout route is the only way to revoke a login, so this slice also adds
+   a revocation action distinct from sign-out.
 3. Default lifetime 72 h and docs (1), after the production value is reported.
 4. iOS Face ID renewal at about 6 h (2): the server renewal request (presented
    current bearer, re-bind, then supersede) with route tests, and the native
    flow with tests for silent success, cancel without a prompt loop, and a
    stale presented login falling back to an ordinary login.
 
-## Open question
+## Answered questions
 
-Does revocation (for example after losing a device) still stop every owned
-runtime? Until Dimitri answers, the spec says it does (7). Today the logout
-route is the only way to revoke a login, so slice 2 also adds a revocation
-action distinct from sign-out.
+All open questions are answered (Dimitri, 10 Dec 2026, via the Mitzo seat):
 
-The earlier open questions are answered (Dimitri, 10 Dec 2026, via the Mitzo
-seat): the login lifetime is 72 h (1), and sign-out does not stop active
-sessions (4).
+- The login lifetime is 72 h (1).
+- Sign-out does not stop active sessions (4). After the last login signs out,
+  runtimes keep running until that login's original expiry, then stop as
+  `operator_login_expired` unless a new sign-in has re-bound them.
+- Revoking a login does stop the runtimes that depend on it (7).
