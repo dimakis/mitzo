@@ -929,9 +929,29 @@ export const SEAT_MIN_TERM_MS = 2 * 60 * 60_000;
 /** Waits between rotation attempts after a failure (the last one repeats). */
 export const SEAT_ROTATION_RETRY_DELAYS_MS = [1, 2, 5, 10, 15, 30].map((m) => m * 60_000);
 
+// Worker rotation (docs/features/worker-rotation.md).
+/** A worker generation runs at least this long before context rotates it (no flapping). */
+export const SEAT_WORKER_MIN_GENERATION_MS = 30 * 60_000;
+/** Worker rotations in flight per seat at once; the rest wait for a later tick. */
+export const SEAT_WORKER_ROTATIONS_IN_FLIGHT = 2;
+/** The flush turn may run this long before its outcome is recorded as stale. */
+export const SEAT_WORKER_FLUSH_LIMIT_MS = 20 * 60_000;
+/** After this long on hold, a rotation that provably admitted nothing is deferred. */
+export const SEAT_WORKER_ROTATION_HOLD_MS = 30 * 60_000;
+/** A worker with no turn for this long and nothing pending is not rotated. */
+export const SEAT_WORKER_RECENT_TURN_MS = 24 * 60 * 60_000;
+
 export const SeatRotationTrigger = z.enum(['context', 'compaction', 'stuck', 'manual']);
 export type SeatRotationTrigger = z.infer<typeof SeatRotationTrigger>;
+/** How a worker's flush turn ended: it wrote its row during the turn
+ * (`fresh`), settled without a row write, failed or timed out (`stale`), or
+ * could not run a turn at all (`skipped`). */
+export type SeatWorkerFlushOutcome = 'fresh' | 'stale' | 'skipped';
 /**
+ * flushing (workers only): the worker writes its row and pushes local work
+ *   to a handover branch; it is held from the flush prompt's admission.
+ * deferred (workers only): the hold was released because the launch provably
+ *   admitted nothing; the next attempt starts again from flushing.
  * planned: handover built, nothing created yet.
  * launching: the new chat is being prepared (its launch identity is retained).
  * term_committed: the new chat holds the seat; check-ins may not have moved yet.
@@ -939,6 +959,8 @@ export type SeatRotationTrigger = z.infer<typeof SeatRotationTrigger>;
  * superseded: another term took the seat first; this rotation holds nothing.
  */
 export const SeatRotationState = z.enum([
+  'flushing',
+  'deferred',
   'planned',
   'launching',
   'term_committed',

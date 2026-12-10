@@ -108,7 +108,7 @@ describe('worker rotations in the seat store', () => {
   it('reuses the open rotation of a worker and gives a predecessor at most one successor', () => {
     const first = planWorker('w1');
     expect(planWorker('w1')).toMatchObject({ created: false, rotation: { id: first.rotation.id } });
-    store.updateRotation(first.rotation.id, 'planned', { state: 'completed' });
+    store.updateRotation(first.rotation.id, 'flushing', { state: 'completed' });
     expect(refusal(() => planWorker('w1'))).toMatchObject({
       code: 'worker_rotation_conflict',
       chatId: 'w1',
@@ -119,7 +119,7 @@ describe('worker rotations in the seat store', () => {
 
   it('allows a new rotation of a worker once the earlier one was superseded', () => {
     const first = planWorker('w1');
-    store.updateRotation(first.rotation.id, 'planned', { state: 'superseded' });
+    store.updateRotation(first.rotation.id, 'flushing', { state: 'superseded' });
     expect(planWorker('w1').created).toBe(true);
   });
 
@@ -140,7 +140,7 @@ describe('worker rotations in the seat store', () => {
 
   it('lists only term receipts in the term history', () => {
     const worker = planWorker('w1');
-    store.updateRotation(worker.rotation.id, 'planned', {
+    store.updateRotation(worker.rotation.id, 'flushing', {
       state: 'completed',
       receipt: { handoverId: 'h-w' } as never,
     });
@@ -321,5 +321,106 @@ describe('Workers row handover fields', () => {
       { openFindings: ['x'.repeat(241)] },
     ])
       expect(refusal(() => report(bad))).toMatchObject({ code: 'ledger_entry_invalid' });
+  });
+});
+
+// S3a: the flush step and the predecessor hold.
+describe('worker rotation flush and hold in the seat store', () => {
+  it('starts a worker rotation in flushing; a term rotation still starts planned', () => {
+    expect(planWorker('w1').rotation.state).toBe('flushing');
+    expect(planTerm(1).rotation.state).toBe('planned');
+  });
+
+  it('dates a first-generation worker from its registration, and again after re-registration', () => {
+    const registered = store.ledger('cos', 'workers').entries.find((row) => row.key === 'w1')!;
+    expect(store.workerGeneration('cos', 'w1')).toEqual({
+      generation: 1,
+      startedAt: registered.updatedAt,
+    });
+    // A later report by the worker does not restart its generation.
+    store.append({
+      seatId: 'cos',
+      ledger: 'workers',
+      chatId: 'w1',
+      expectedRevision: store.ledger('cos', 'workers').revision,
+      requestId: uuid(),
+      source: 'report',
+      entries: [{ key: 'w1', data: { chatId: 'w1', role: 'implementer', state: 'busy' } }],
+    });
+    expect(store.workerGeneration('cos', 'w1').startedAt).toBe(registered.updatedAt);
+    store.removeWorker({ seatId: 'cos', chatId: 'w1', requestId: uuid() });
+    store.registerWorker({ seatId: 'cos', chatId: 'w1', role: 'again', requestId: uuid() });
+    expect(store.workerGeneration('cos', 'w1').startedAt).toBeGreaterThan(registered.updatedAt);
+  });
+
+  it('does not hold a worker before its flush prompt is recorded', () => {
+    planWorker('w1');
+    expect(store.workerHold('w1')).toBeNull();
+  });
+
+  it('holds the worker from the recorded flush prompt until the rotation ends, except that prompt', () => {
+    const { rotation } = planWorker('w1');
+    store.recordWorkerFlush(rotation.id, {
+      attempt: 1,
+      deliveryId: 'flush-1',
+      requestedAt: 5,
+      rowRevision: 3,
+    });
+    expect(store.workerHold('w1')).toEqual({
+      seat: 'cos',
+      rotationId: rotation.id,
+      handoverId: rotation.handoverId,
+      flushDeliveryId: 'flush-1',
+      since: 5,
+    });
+    expect(store.workerHold('w2')).toBeNull();
+    store.recordWorkerFlush(rotation.id, { outcome: 'fresh', settledAt: 9 });
+    expect(store.workerFlush(rotation.id)).toMatchObject({
+      attempt: 1,
+      deliveryId: 'flush-1',
+      outcome: 'fresh',
+      settledAt: 9,
+    });
+    store.updateRotation(rotation.id, 'flushing', { state: 'planned' });
+    expect(store.workerHold('w1')?.rotationId).toBe(rotation.id);
+    // A deferred rotation releases the hold; it stays the worker's open rotation.
+    store.updateRotation(rotation.id, 'planned', { state: 'deferred' });
+    expect(store.workerHold('w1')).toBeNull();
+    expect(store.openWorkerRotation('w1')?.id).toBe(rotation.id);
+    store.updateRotation(rotation.id, 'deferred', { state: 'superseded' });
+    expect(store.workerHold('w1')).toBeNull();
+  });
+
+  it('records the flush only while the rotation is flushing', () => {
+    const { rotation } = planWorker('w1');
+    store.updateRotation(rotation.id, 'flushing', { state: 'planned' });
+    expect(
+      refusal(() => store.recordWorkerFlush(rotation.id, { outcome: 'stale', settledAt: 1 })),
+    ).toMatchObject({ code: 'seat_rotation_conflict' });
+  });
+
+  it('starts a new flush attempt from a clean record (a deferred rotation re-flushes)', () => {
+    const { rotation } = planWorker('w1');
+    store.recordWorkerFlush(rotation.id, {
+      attempt: 1,
+      deliveryId: 'flush-1',
+      requestedAt: 5,
+      rowRevision: 3,
+    });
+    store.recordWorkerFlush(rotation.id, { outcome: 'stale', settledAt: 9 });
+    store.recordWorkerFlush(rotation.id, {
+      attempt: 2,
+      deliveryId: 'flush-2',
+      requestedAt: 20,
+      rowRevision: 4,
+    });
+    expect(store.workerFlush(rotation.id)).toEqual({
+      attempt: 2,
+      deliveryId: 'flush-2',
+      requestedAt: 20,
+      rowRevision: 4,
+      outcome: null,
+      settledAt: null,
+    });
   });
 });

@@ -21,6 +21,7 @@ import {
   SeatRepositories,
   SeatRotationPolicy,
   SeatWorkerRotationPolicy,
+  type SeatWorkerFlushOutcome,
   type SeatRepository,
   mergeQueueKey,
   seatHandoverId,
@@ -54,6 +55,19 @@ import {
 } from '@mitzo/protocol';
 
 /** Stable, user-safe refusal codes. Messages never echo entry payloads. */
+/** A worker rotation's flush step (docs/features/worker-rotation.md). */
+export interface WorkerFlushRecord {
+  /** One per flush attempt; a deferred rotation re-flushes with the next. */
+  attempt: number;
+  /** The host prompt's delivery id, derived from the rotation and attempt. */
+  deliveryId: string;
+  requestedAt: number;
+  /** The worker's Workers row revision before the prompt (null: no row). */
+  rowRevision: number | null;
+  outcome: SeatWorkerFlushOutcome | null;
+  settledAt: number | null;
+}
+
 export type SeatErrorCode =
   | 'seat_not_found'
   | 'seat_invalid'
@@ -429,6 +443,8 @@ export class SeatStore {
     add('seats', 'worker_rotation', 'TEXT');
     add('seat_rotations', 'subject', "TEXT NOT NULL DEFAULT 'term'");
     add('seat_rotations', 'subject_chat_id', 'TEXT');
+    // The worker flush step's record (JSON WorkerFlushRecord); null before it.
+    add('seat_rotations', 'flush', 'TEXT');
     this.db.exec(`
       DROP INDEX IF EXISTS seat_rotations_open;
       DROP INDEX IF EXISTS seat_rotations_from;
@@ -2448,7 +2464,8 @@ export class SeatStore {
             input.chatId,
             input.trigger,
             input.reason.trim().slice(0, 500),
-            'planned',
+            // Workers flush (write their row, push) before anything is frozen.
+            'flushing',
             input.requestId,
             JSON.stringify(input.plan),
             at,
@@ -2475,6 +2492,121 @@ export class SeatStore {
           "SELECT * FROM seat_rotations WHERE subject='worker' AND seat_id=? AND state NOT IN ('completed','superseded') ORDER BY created_at, rowid",
         )
         .all(seatId) as RotationRow[]
+    ).map(rotation);
+  }
+
+  /**
+   * The worker's current generation: 1 from its (latest) registration, or the
+   * committed rotation that made it a successor. Compactions before
+   * `startedAt` never count, so enabling rotation does not rotate every
+   * already-compacted worker at once. Later reports do not restart it.
+   */
+  workerGeneration(seatId: string, chatId: string): { generation: number; startedAt: number } {
+    const successor = this.db
+      .prepare(
+        "SELECT from_term, updated_at FROM seat_rotations WHERE subject='worker' AND seat_id=? AND new_chat_id=? AND state NOT IN ('superseded','deferred','flushing','planned','launching') ORDER BY updated_at DESC LIMIT 1",
+      )
+      .get(seatId, chatId) as { from_term: number; updated_at: number } | undefined;
+    // The row's lifetime starts at the first write after its latest close.
+    const writes = this.db
+      .prepare(
+        `SELECT w.updated_at AS at, json_extract(e.value, '$.op') AS op
+           FROM seat_ledger_writes w, json_each(w.entries) e
+          WHERE w.seat_id=? AND w.ledger='workers' AND json_extract(e.value, '$.key')=?
+          ORDER BY w.revision`,
+      )
+      .all(seatId, chatId) as { at: number; op: string | null }[];
+    let registeredAt: number | null = null;
+    for (const write of writes)
+      if (write.op === 'close') registeredAt = null;
+      else registeredAt ??= write.at;
+    if (registeredAt === null)
+      throw new SeatError('seat_membership_missing', 'This chat is not a worker of the seat', {
+        seat: seatId,
+        chatId,
+      });
+    if (successor && successor.updated_at >= registeredAt)
+      return { generation: successor.from_term + 1, startedAt: successor.updated_at };
+    return { generation: 1, startedAt: registeredAt };
+  }
+
+  /** The flush step's record for a worker rotation (null before the step ran). */
+  workerFlush(id: string): WorkerFlushRecord | null {
+    const row = this.db.prepare('SELECT flush FROM seat_rotations WHERE id=?').get(id) as
+      { flush: string | null } | undefined;
+    if (!row) throw new SeatError('seat_not_found', 'Rotation not found', { rotationId: id });
+    return row.flush ? (JSON.parse(row.flush) as WorkerFlushRecord) : null;
+  }
+
+  /**
+   * Record the flush step, only while the rotation is flushing. A new
+   * `attempt` (with its delivery id, set before the prompt is delivered)
+   * starts a clean record; an outcome settles the current attempt.
+   */
+  recordWorkerFlush(
+    id: string,
+    patch:
+      | { attempt: number; deliveryId: string; requestedAt: number; rowRevision: number | null }
+      | { outcome: SeatWorkerFlushOutcome; settledAt: number },
+  ): WorkerFlushRecord {
+    return this.db
+      .transaction(() => {
+        const current = this.rotation(id);
+        if (current.subject !== 'worker' || current.state !== 'flushing')
+          throw new SeatError('seat_rotation_conflict', 'The rotation is not flushing', {
+            rotationId: id,
+            state: current.state,
+          });
+        const prior = this.workerFlush(id);
+        let next: WorkerFlushRecord;
+        if ('attempt' in patch) next = { ...patch, outcome: null, settledAt: null };
+        else if (prior) next = { ...prior, ...patch };
+        else
+          throw new SeatError('seat_rotation_conflict', 'No flush prompt was recorded', {
+            rotationId: id,
+          });
+        this.db
+          .prepare('UPDATE seat_rotations SET flush=?, updated_at=? WHERE id=?')
+          .run(JSON.stringify(next), this.now(), id);
+        return next;
+      })
+      .immediate();
+  }
+
+  /**
+   * A worker held for its rotation: from the recorded flush prompt until the
+   * rotation commits, is deferred or is superseded. Nothing but that prompt
+   * may start a turn in it, so a frozen `landing` cannot go stale.
+   */
+  workerHold(chatId: string): {
+    seat: string;
+    rotationId: string;
+    handoverId: string;
+    flushDeliveryId: string;
+    since: number;
+  } | null {
+    const open = this.openWorkerRotation(chatId);
+    if (!open || !['flushing', 'planned', 'launching'].includes(open.state)) return null;
+    const flush = this.workerFlush(open.id);
+    if (!flush) return null;
+    return {
+      seat: open.seat,
+      rotationId: open.id,
+      handoverId: open.handoverId,
+      flushDeliveryId: flush.deliveryId,
+      since: flush.requestedAt,
+    };
+  }
+
+  /** Open worker rotations of every seat, archived ones included (restart
+   * recovery; an archived seat's are superseded by the service). */
+  openWorkerRotationsAll(): SeatRotation[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM seat_rotations WHERE subject='worker' AND state NOT IN ('completed','superseded') ORDER BY created_at, rowid",
+        )
+        .all() as RotationRow[]
     ).map(rotation);
   }
 

@@ -5,9 +5,13 @@ import {
   SEAT_ROTATION_CONTEXT_THRESHOLD,
   SEAT_ROTATION_RETRY_DELAYS_MS,
   SEAT_STUCK_ROTATION_MS,
+  SEAT_WORKER_FLUSH_LIMIT_MS,
+  SEAT_WORKER_MIN_GENERATION_MS,
+  SEAT_WORKER_ROTATIONS_IN_FLIGHT,
   seatHandoverId,
   STORED_SEAT_LEDGERS,
   type SeatRecord,
+  type SeatWorkerFlushOutcome,
   type SeatRotationPolicy,
   type SeatRotation,
   type SeatRotationMoves,
@@ -17,7 +21,13 @@ import {
   type SeatSnapshotReceipt,
   type SeatTerm,
 } from '@mitzo/protocol';
-import { SeatError, type LedgerRevisions, type SeatStore } from './seat-store.js';
+import {
+  SeatError,
+  type LedgerRevisions,
+  type SeatStore,
+  type WorkerFlushRecord,
+} from './seat-store.js';
+import { buildWorkerFlushPrompt, workerEligibility } from './worker-rotation.js';
 import { SeatSnapshotError } from './seat-snapshot.js';
 import { renderSeatHandoff } from './seat-handoff.js';
 import type { AuthSession } from './interactive-auth-core.js';
@@ -130,6 +140,35 @@ export interface SeatRotationPorts {
   needsYouCount?(seatId: string): number | null;
   changed?(seatId: string): void;
   now?(): number;
+  /** Worker rotation (docs/features/worker-rotation.md). Absent: workers are
+   * never evaluated (composition wires it when worker rotation ships). */
+  workers?: SeatWorkerRotationPorts;
+}
+
+/** Where a flush prompt's delivery is. `absent`: it was never enqueued;
+ * `refused`: the worker could not admit a turn; `uncertain`: never resent. */
+export type SeatWorkerFlushState =
+  'absent' | 'pending' | 'running' | 'settled' | 'failed' | 'uncertain' | 'refused';
+
+export interface SeatWorkerRotationPorts {
+  /** What a successor would continue (no transcript is read). */
+  facts(chatId: string): {
+    chatExists: boolean;
+    /** Active PR Watch subscriptions. */
+    prWatch: number;
+    liveTimers: number;
+    lastTurnAt: number | null;
+  };
+  /** Enqueue the flush prompt durably under `deliveryId` (idempotent per id),
+   * exempt from the worker's hold. Throws when the worker cannot admit it. */
+  deliverFlush(input: {
+    seatId: string;
+    chatId: string;
+    rotationId: string;
+    deliveryId: string;
+    prompt: string;
+  }): void;
+  flushState(deliveryId: string): SeatWorkerFlushState;
 }
 
 interface FrozenPlan {
@@ -173,16 +212,28 @@ export function derivedUuid(seed: string) {
  */
 export function rotationDue(input: {
   observation: SeatTermObservation;
+  /** When the term started, or (workers) when this worker's generation started. */
   termStartedAt: number;
   now: number;
-  /** The seat's policy (slice 6); defaults to automatic at 65%. */
+  /** The seat's policy (slice 6); defaults to automatic at 65%. For a worker,
+   * the seat's worker policy (never `off`: such workers are not evaluated). */
   policy?: SeatRotationPolicy;
+  /**
+   * The subject is a worker (docs/features/worker-rotation.md): a 30 min
+   * minimum generation instead of the term's 2 h, a stuck turn is never
+   * rotated (decision 7), and a called landing holds the context trigger up to
+   * the guard. Absent for terms, whose behaviour is unchanged.
+   */
+  worker?: { landing: boolean };
 }): {
   trigger: SeatRotationTrigger | null;
   reason: string;
   rotatesAt: number | null;
-  waiting: 'min_term' | 'busy' | 'manual' | null;
+  waiting: 'min_term' | 'busy' | 'manual' | 'landing' | 'stuck' | null;
 } {
+  // A stuck worker may be mid-push or mid-merge: it is shown, never rotated.
+  if (input.worker && input.observation.stuckSince !== null)
+    return { trigger: null, reason: 'turn stuck', rotatesAt: null, waiting: 'stuck' };
   const due = automaticRotationDue(input);
   // Manual seats: the same conditions make the rotation due; the operator starts
   // it. A stuck turn is due at once: nothing will start on its own, so there is
@@ -197,11 +248,12 @@ function automaticRotationDue(input: {
   termStartedAt: number;
   now: number;
   policy?: SeatRotationPolicy;
+  worker?: { landing: boolean };
 }): {
   trigger: SeatRotationTrigger | null;
   reason: string;
   rotatesAt: number | null;
-  waiting: 'min_term' | 'busy' | null;
+  waiting: 'min_term' | 'busy' | 'landing' | null;
 } {
   const { observation: o, now } = input;
   const threshold = (input.policy?.contextPercent ?? SEAT_ROTATION_CONTEXT_THRESHOLD * 100) / 100;
@@ -226,7 +278,12 @@ function automaticRotationDue(input: {
       ? `context ${Math.round(context * 100)}% (rule: ${Math.round(threshold * 100)}%)`
       : 'a context compaction happened';
   if (o.busy) return { trigger: null, reason, rotatesAt: null, waiting: 'busy' };
-  const minimum = input.termStartedAt + SEAT_MIN_TERM_MS;
+  // A called landing keeps its worker until the guard; a compaction has already
+  // lost landing detail, so it rotates anyway (the handover carries `landing`).
+  if (input.worker?.landing && trigger === 'context' && context < guard)
+    return { trigger: null, reason, rotatesAt: null, waiting: 'landing' };
+  const minimum =
+    input.termStartedAt + (input.worker ? SEAT_WORKER_MIN_GENERATION_MS : SEAT_MIN_TERM_MS);
   if (now < minimum && context < guard)
     return { trigger: null, reason, rotatesAt: minimum, waiting: 'min_term' };
   return { trigger, reason, rotatesAt: now, waiting: null };
@@ -364,6 +421,331 @@ export class SeatRotationService {
         });
       }
     }
+    if (this.ports.workers) await this.runWorkers(seats);
+  }
+
+  /**
+   * The worker subject: advance open worker rotations (archived seats
+   * included, so theirs are superseded), then plan new ones for due, eligible
+   * workers of each active seat, at most SEAT_WORKER_ROTATIONS_IN_FLIGHT per
+   * seat at once. A seat whose worker policy is `off` is never evaluated.
+   */
+  private async runWorkers(seats: SeatRecord[]) {
+    try {
+      for (const rotation of this.ports.seats.openWorkerRotationsAll()) {
+        if (this.closed) return;
+        await this.advance(rotation.id);
+      }
+    } catch (error) {
+      log.error('Worker rotation tick failed', {
+        stage: 'worker_rotation_tick',
+        code: 'seat_store_unavailable',
+        err: error,
+      });
+      return;
+    }
+    for (const seat of seats) {
+      if (this.closed) return;
+      const policy = seat.workerRotation;
+      if (policy.mode === 'off' || !seat.currentTerm) continue;
+      try {
+        let inFlight = this.ports.seats.openWorkerRotations(seat.id).length;
+        for (const row of this.ports.seats.ledger(seat.id, 'workers').entries) {
+          if (this.closed) return;
+          if (this.ports.seats.openWorkerRotation(row.key)) continue;
+          const due = this.evaluateWorker(seat, row.key, !!row.data.landing, {
+            mode: policy.mode,
+            contextPercent: policy.contextPercent,
+          });
+          if (!due?.trigger) continue;
+          if (inFlight >= SEAT_WORKER_ROTATIONS_IN_FLIGHT) {
+            log.info('Worker rotation waits for a free slot', {
+              stage: 'worker_rotation_trigger',
+              code: 'worker_rotation_seat_busy',
+              seatId: seat.id,
+              chatId: row.key,
+            });
+            continue;
+          }
+          const rotation = this.planWorker(seat.id, row.key, due.trigger, due.reason);
+          if (!rotation) continue;
+          inFlight++;
+          await this.advance(rotation.id);
+        }
+      } catch (error) {
+        log.error('Worker rotation trigger failed', {
+          stage: 'worker_rotation_trigger',
+          code: error instanceof SeatError ? error.code : 'worker_rotation_trigger_failed',
+          seatId: seat.id,
+          err: error,
+        });
+      }
+    }
+  }
+
+  /** Due state for one worker row, or null when it is not eligible or not observable. */
+  private evaluateWorker(
+    seat: SeatRecord,
+    chatId: string,
+    landing: boolean,
+    policy: SeatRotationPolicy,
+  ) {
+    const seats = this.ports.seats;
+    const facts = this.ports.workers!.facts(chatId);
+    const latest = seats.latestWorkerRotation(chatId);
+    const eligibility = workerEligibility({
+      ...facts,
+      termAnywhere: seats.chatMembership(chatId).memberships.some((m) => m.role === 'term'),
+      retired: latest?.state === 'completed',
+      ownedMergeQueueRows: seats
+        .ledger(seat.id, 'merge_queue')
+        .entries.filter((row) => row.data.ownerChatId === chatId).length,
+      now: this.now(),
+    });
+    if (!eligibility.eligible) return null;
+    const generation = seats.workerGeneration(seat.id, chatId);
+    const observation = this.observe(chatId, generation.startedAt);
+    if (!observation) return null;
+    return rotationDue({
+      observation,
+      termStartedAt: generation.startedAt,
+      now: this.now(),
+      policy,
+      worker: { landing },
+    });
+  }
+
+  private planWorker(
+    seatId: string,
+    chatId: string,
+    trigger: SeatRotationTrigger,
+    reason: string,
+  ): SeatRotation | null {
+    try {
+      const { rotation, created } = this.ports.seats.planWorkerRotation({
+        id: randomUUID(),
+        seatId,
+        chatId,
+        generation: this.ports.seats.workerGeneration(seatId, chatId).generation,
+        trigger,
+        reason,
+        requestId: randomUUID(),
+        plan: {},
+      });
+      if (created) {
+        log.info('Worker rotation planned', {
+          stage: 'worker_rotation_plan',
+          code: 'worker_rotation_planned',
+          seatId,
+          rotationId: rotation.id,
+          handoverId: rotation.handoverId,
+          chatId,
+          generation: rotation.fromTerm,
+          trigger,
+          reason,
+        });
+        this.ports.changed?.(seatId);
+      }
+      return rotation;
+    } catch (error) {
+      if (error instanceof SeatError && error.code === 'worker_rotation_conflict') return null;
+      throw error;
+    }
+  }
+
+  /**
+   * One worker rotation step. S3a covers the flush; `planned` and later
+   * (freeze, launch, commit) follow with the successor commit (S3b), so a
+   * planned worker rotation waits here, its worker still held.
+   */
+  private async stepWorker(rotation: SeatRotation) {
+    const seats = this.ports.seats;
+    try {
+      const seat = seats.seat(rotation.seat);
+      if (seat.archivedAt !== null) return this.supersedeWorker(rotation, 'seat_archived');
+      if (rotation.state === 'flushing') this.flush(rotation, seat);
+    } catch (error) {
+      const code = error instanceof SeatError ? error.code : 'worker_rotation_step_failed';
+      const delay =
+        SEAT_ROTATION_RETRY_DELAYS_MS[
+          Math.min(rotation.attempts, SEAT_ROTATION_RETRY_DELAYS_MS.length - 1)
+        ]!;
+      log.error('Worker rotation step failed; retrying', {
+        stage: 'worker_rotation_step',
+        code,
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        chatId: rotation.fromChatId,
+        state: rotation.state,
+        err: error,
+      });
+      try {
+        seats.updateRotation(rotation.id, rotation.state, {
+          attempt: true,
+          lastError: { code, message: error instanceof Error ? error.message : String(error) },
+          nextAttemptAt: this.now() + delay,
+        });
+      } catch (writeError) {
+        log.error('Worker rotation failure could not be recorded', {
+          stage: 'worker_rotation_step',
+          code: 'seat_store_unavailable',
+          rotationId: rotation.id,
+          err: writeError,
+        });
+      }
+    }
+  }
+
+  /**
+   * Flush: one host prompt asks the worker to push its local work to a
+   * handover branch and write its row. The delivery id is recorded before the
+   * prompt is enqueued (from then on the worker is held), and an uncertain
+   * delivery is never resent. Every outcome continues; `stale` and `skipped`
+   * open an Incident so the successor re-derives state.
+   */
+  private flush(rotation: SeatRotation, seat: SeatRecord) {
+    const seats = this.ports.seats;
+    const workers = this.ports.workers!;
+    const chatId = rotation.fromChatId;
+    const row = () => seats.ledger(seat.id, 'workers').entries.find((r) => r.key === chatId);
+    let record = seats.workerFlush(rotation.id);
+    if (!record) {
+      const deliveryId = derivedUuid(`${rotation.id}:flush:1`);
+      record = seats.recordWorkerFlush(rotation.id, {
+        attempt: 1,
+        deliveryId,
+        requestedAt: this.now(),
+        rowRevision: row()?.revision ?? null,
+      });
+      try {
+        workers.deliverFlush({
+          seatId: seat.id,
+          chatId,
+          rotationId: rotation.id,
+          deliveryId,
+          prompt: buildWorkerFlushPrompt({
+            seatTitle: seat.title,
+            role: row()?.data.role ?? 'worker',
+            handoverId: rotation.handoverId,
+            reason: rotation.reason,
+            landing: row()?.data.landing,
+          }),
+        });
+      } catch (error) {
+        log.warn('Worker flush prompt refused; rotating without it', {
+          stage: 'worker_rotation_flush',
+          code: 'worker_flush_refused',
+          seatId: seat.id,
+          rotationId: rotation.id,
+          chatId,
+          err: error,
+        });
+        return this.settleFlush(rotation, record, 'skipped', 'The worker could not run a turn.');
+      }
+      log.info('Worker flush prompt enqueued', {
+        stage: 'worker_rotation_flush',
+        code: 'worker_flush_requested',
+        seatId: seat.id,
+        rotationId: rotation.id,
+        chatId,
+        deliveryId,
+      });
+      this.ports.changed?.(seat.id);
+      return;
+    }
+    if (record.outcome) return this.settleFlush(rotation, record, record.outcome, null);
+    const state = workers.flushState(record.deliveryId);
+    switch (state) {
+      case 'settled': {
+        const current = row();
+        const written =
+          !!current &&
+          current.updatedBy === chatId &&
+          current.revision > (record.rowRevision ?? 0) &&
+          current.updatedAt >= record.requestedAt;
+        return written
+          ? this.settleFlush(rotation, record, 'fresh', null)
+          : this.settleFlush(
+              rotation,
+              record,
+              'stale',
+              'The flush turn ended without a Workers row write.',
+            );
+      }
+      case 'failed':
+        return this.settleFlush(rotation, record, 'stale', 'The flush turn failed.');
+      case 'uncertain':
+        return this.settleFlush(
+          rotation,
+          record,
+          'stale',
+          'The flush prompt delivery is uncertain; it is never resent.',
+        );
+      case 'absent':
+      case 'refused':
+        return this.settleFlush(rotation, record, 'skipped', 'The worker could not run a turn.');
+      default:
+        if (this.now() - record.requestedAt >= SEAT_WORKER_FLUSH_LIMIT_MS)
+          return this.settleFlush(
+            rotation,
+            record,
+            'stale',
+            'The flush turn did not finish within 20 minutes.',
+          );
+    }
+  }
+
+  private settleFlush(
+    rotation: SeatRotation,
+    record: WorkerFlushRecord,
+    outcome: SeatWorkerFlushOutcome,
+    cause: string | null,
+  ) {
+    const seats = this.ports.seats;
+    // A recorded outcome is only finishing its transition (after a restart):
+    // its Incident was already written.
+    const settling = !record.outcome;
+    if (settling) seats.recordWorkerFlush(rotation.id, { outcome, settledAt: this.now() });
+    if (settling && outcome !== 'fresh')
+      this.writeIncident(
+        rotation.seat,
+        `worker-rotation-${rotation.handoverId}`,
+        `${rotation.id}:flush:${record.attempt}:${outcome}`,
+        {
+          incident: `Worker ${rotation.fromChatId} rotated without a confirmed handover (handover ${rotation.handoverId})`,
+          ...(cause ? { cause: `${outcome}: ${cause}` } : {}),
+          action: 'Its successor re-derives state from PR Watch and remote branches before acting.',
+          status: 'open',
+        },
+        'Mitzo worker rotation',
+      );
+    seats.updateRotation(rotation.id, 'flushing', { state: 'planned' });
+    log.info('Worker flush settled', {
+      stage: 'worker_rotation_flush',
+      code: `worker_flush_${outcome}`,
+      seatId: rotation.seat,
+      rotationId: rotation.id,
+      chatId: rotation.fromChatId,
+      attempt: record.attempt,
+    });
+    this.ports.changed?.(rotation.seat);
+  }
+
+  private supersedeWorker(rotation: SeatRotation, code: string) {
+    this.ports.seats.updateRotation(rotation.id, rotation.state, {
+      state: 'superseded',
+      lastError: { code, message: 'The seat was archived during the worker rotation.' },
+      nextAttemptAt: null,
+    });
+    log.warn('Worker rotation superseded', {
+      stage: 'worker_rotation_step',
+      code: 'worker_rotation_superseded',
+      seatId: rotation.seat,
+      rotationId: rotation.id,
+      chatId: rotation.fromChatId,
+      reason: code,
+    });
+    this.ports.changed?.(rotation.seat);
   }
 
   /** First time a former term's PR Watch could not move, per old chat. */
@@ -566,7 +948,11 @@ export class SeatRotationService {
         rotation && !['completed', 'superseded'].includes(rotation.state)
           ? (rotation.nextAttemptAt ?? this.now())
           : (evaluation?.rotatesAt ?? null),
-      waiting: evaluation?.waiting ?? null,
+      // Term evaluations never wait on a landing or a stuck worker.
+      waiting:
+        evaluation?.waiting === 'landing' || evaluation?.waiting === 'stuck'
+          ? null
+          : (evaluation?.waiting ?? null),
       rotation,
       settleAvailable: false,
     };
@@ -586,6 +972,7 @@ export class SeatRotationService {
     let rotation = seats.rotation(rotationId);
     if (rotation.state === 'completed' || rotation.state === 'superseded') return;
     if (rotation.nextAttemptAt !== null && rotation.nextAttemptAt > this.now()) return;
+    if (rotation.subject === 'worker') return this.stepWorker(rotation);
     try {
       const seat = seats.seat(rotation.seat);
       const current = seat.currentTerm;
@@ -1086,6 +1473,7 @@ export class SeatRotationService {
     key: string,
     seed: string,
     data: { incident: string; cause?: string; action?: string; status: 'open' | 'resolved' },
+    source = 'Mitzo term rotation',
   ) {
     const seats = this.ports.seats;
     try {
@@ -1100,7 +1488,7 @@ export class SeatRotationService {
             chatId: holder.chatId,
             expectedRevision: revision,
             requestId: derivedUuid(seed),
-            source: 'Mitzo term rotation',
+            source,
             entries: [{ key, data }],
           });
           return;

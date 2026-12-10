@@ -52,7 +52,9 @@ export type SessionPromptDeferral =
   | 'recipient_user_queued'
   | 'uncertain_command'
   | 'maintenance'
-  | 'seat_rotation';
+  | 'seat_rotation'
+  /** The recipient worker is held while it is rotated. */
+  | 'worker_rotation';
 /** Stable per-timer request ID derived from one operator request (UUID form). */
 function derivedRequestId(requestId: string, timerId: string) {
   const hex = createHash('sha256').update(`${requestId}:${timerId}`).digest('hex');
@@ -96,6 +98,9 @@ export interface SessionPromptSeatHooks {
   checkIn(delivery: SessionPromptDelivery): 'deliver' | 'skip';
   /** The PR subscription now lives in this chat (moved with the seat). */
   prFollows?(subscriptionId: string, chatId: string): boolean;
+  /** The recipient is a worker held for its rotation and this is not its
+   * flush prompt: the delivery waits (it moves to the successor at commit). */
+  held?(delivery: Pick<SessionPromptDelivery, 'id' | 'recipientSessionId'>): boolean;
 }
 
 /** One durable scheduler, shared by human and agent entry points. Timers never
@@ -196,6 +201,20 @@ export class SessionPromptService {
       return { forwarded: true, routed };
     }
     return { forwarded: false, routed };
+  }
+  /** A held worker's queued prompt waits; an unreadable hold never blocks delivery. */
+  private workerHeld(delivery: SessionPromptDelivery) {
+    try {
+      return !!this.seatHooks?.held?.(delivery);
+    } catch (error) {
+      log.warn('Worker rotation hold unavailable; delivering', {
+        stage: 'route',
+        code: 'seat_worker_hold_unavailable',
+        ...deliveryFields(delivery),
+        cause: diagnosticCause(error),
+      });
+      return false;
+    }
   }
   /** True when this due seat check-in was ended without a model turn. */
   private checkInUnchanged(delivery: SessionPromptDelivery): boolean {
@@ -534,6 +553,11 @@ export class SessionPromptService {
     let claimed = false;
     let deferred = false;
     try {
+      if (this.workerHeld(delivery)) {
+        this.noteDeferral(delivery, 'worker_rotation');
+        deferred = true;
+        return;
+      }
       const seat = this.forwardForSeat(delivery);
       if (seat.forwarded) {
         deferred = true;

@@ -974,6 +974,48 @@ This slice adds its storage and schema; nothing reads them at runtime yet.
   `openFindings`. The default worker charter asks workers to keep them current,
   so a successor resumes from the row alone.
 
+## Worker rotation: triggers, flush and hold (S3a)
+
+The rotation service gains its worker subject up to the end of the flush. It
+runs only when composition supplies `SeatRotationPorts.workers`, which ships
+with the successor commit (S3b); until then no worker is evaluated in
+production.
+
+- **Triggers.** `rotationDue` takes `worker: { landing }`: a 30 min minimum
+  generation (`SEAT_WORKER_MIN_GENERATION_MS`) instead of the term's 2 h, a
+  stuck worker is never rotated (`waiting: 'stuck'`, decision 7), and a called
+  `landing` holds the context trigger (`waiting: 'landing'`) up to the guard
+  max(threshold, 85%); a compaction rotates anyway. Term behaviour is
+  unchanged. A seat whose worker policy is `off` is never evaluated; `manual`
+  shows the rotation as due for the operator.
+- **Eligibility** (`workerEligibility`): the chat exists, is not a term
+  anywhere, is not retired, and has an active PR Watch, a live timer, an owned
+  merge-queue row or a turn in the last 24 h. Compactions count only from the
+  worker's generation start (`SeatStore.workerGeneration`: its registration, or
+  the rotation that made it a successor).
+- **Concurrency.** At most `SEAT_WORKER_ROTATIONS_IN_FLIGHT` (2) open worker
+  rotations per seat; the rest wait (`worker_rotation_seat_busy`).
+- **Flush.** A worker rotation starts in `flushing`. The service records the
+  flush (`seat_rotations.flush`: attempt, delivery id derived from the
+  rotation, row revision) before enqueueing one host prompt
+  (`buildWorkerFlushPrompt`: push local work to `handover/<id>/<branch>`,
+  never a PR branch; write the Workers row; end the turn; no update-branch,
+  rerun or merge). The outcome is `fresh` (the turn settled after the worker
+  wrote its own row), `stale` (settled without that write, failed, uncertain
+  and never resent, or past 20 min) or `skipped` (refused or never enqueued).
+  `stale` and `skipped` open the Incident `worker-rotation-<handover>`. Every
+  outcome moves the rotation to `planned`, where it waits for S3b.
+- **Hold.** From the recorded flush until the rotation commits, is deferred or
+  is superseded (`SeatStore.workerHold`), the worker runs no new turn except
+  its flush prompt: queued prompts wait (deferral `worker_rotation`),
+  AgentCommunication sends are refused with `recipient_rotating` and the
+  handover id, and user sends are refused with "This worker is being rotated
+  (handover h-…). Messages wait for its successor." An unreadable store never
+  blocks a chat. `workerHoldDeferral` states the release rule S3b applies:
+  after 30 min, only when no launch was started or `inspect` returns
+  `resumable`.
+- **Archived seat.** Open worker rotations of an archived seat are superseded.
+
 ## Not in this slice
 
 Account-class enforcement and confidential grants (see Labels), and settling a
