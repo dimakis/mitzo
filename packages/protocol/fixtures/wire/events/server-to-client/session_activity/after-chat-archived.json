@@ -1,0 +1,33 @@
+{
+  "fixtureVersion": 1,
+  "channel": "events",
+  "direction": "server-to-client",
+  "type": "session_activity",
+  "source": "captured",
+  "capturedBy": "tests/parity/session-links-removal.scenario.ts",
+  "description": "The activity overview sent after a chat is archived: one finished chat remains.",
+  "message": {
+    "event": "session_activity",
+    "data": [
+      {
+        "sessionId": "00000000-0000-4000-8000-00000000a001",
+        "clientId": "conn-fixture:new-0001",
+        "title": "Parity text turn",
+        "modelObservedAt": 1767225600000,
+        "model": "claude-parity-offline",
+        "accountLabel": "Parity offline stub",
+        "repo": "workspace",
+        "state": "done",
+        "flags": [],
+        "lastEventAt": 1767225600000,
+        "lastMessageAt": 1767225600000,
+        "turnStartedAt": 1767225600000,
+        "completedAt": 1767225600000,
+        "stateChangedAt": 1767225600000,
+        "uncommittedWork": false,
+        "awaitingReply": true,
+        "idleMinutes": 0
+      }
+    ]
+  }
+}

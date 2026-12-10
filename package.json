@@ -41,6 +41,7 @@
     "test:browser": "node scripts/run-playwright.mjs test",
     "test:design": "vitest run frontend/src/styles/__tests__",
     "test:parity": "vitest run --config tests/parity/vitest.parity.config.ts",
+    "capture:wire-fixtures": "PARITY_CAPTURE=write vitest run --config tests/parity/vitest.parity.config.ts",
     "test:ui": "tsc -b packages/protocol packages/harness packages/client && npm run build && node scripts/run-playwright.mjs test --config playwright.offline.config.ts",
     "test:ui:ci:prebuilt": "node scripts/ci-browser-batches.mjs",
     "test:ui:ci": "tsc -b packages/protocol packages/harness packages/client && npm run build && node scripts/ci-browser-batches.mjs",

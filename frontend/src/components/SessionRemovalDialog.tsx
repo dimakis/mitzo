@@ -3,6 +3,7 @@ import { HomeDialog } from './HomeDialog';
 import { readApiJson } from '../lib/api-json-read';
 import { sessionRemovalAction } from '../lib/session-removal-action';
 import { AUTH_LOST_EVENT, AUTH_RESTORED_EVENT } from '../lib/api-fetch';
+import { sessionRoutes } from '@mitzo/client';
 import type { SandboxCleanupPreview, SessionRemovalOptions } from '../types/sandboxes';
 interface Review {
   sandbox: SandboxCleanupPreview | null;
@@ -98,7 +99,7 @@ export function SessionRemovalDialog({
     setError('');
     try {
       const next = await sessionRemovalAction<Review>(
-        '/api/sessions/' + encodeURIComponent(sessionId) + '/' + kind,
+        sessionRoutes.removalStep(sessionId, kind),
         kind === 'keep-chat' ? { removalOperationId: review?.removal?.operationId } : {},
         signal,
       );

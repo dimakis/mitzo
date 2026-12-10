@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { apiFetch } from './api-fetch';
+import { chatRuntimeRoutes } from '@mitzo/client';
 import { DEFAULT_MITZO_PROFILE_ID, DEFAULT_MITZO_PROFILE_REVISION } from '@mitzo/protocol';
 import { ExplicitLocalInventorySchema } from './explicit-local-chat';
 import { resolveRuntimeTarget } from './chat-runtime-route';
@@ -115,7 +116,7 @@ export async function readLocalAccountChatIntent(
   provider: 'anthropic-claude' | 'anthropic-api' | 'openai',
   modelId?: string,
 ): Promise<ChatRuntimeSelection> {
-  const response = await apiFetch('/api/chat/runtime/capabilities?workspaceDefaults=1');
+  const response = await apiFetch(chatRuntimeRoutes.capabilities());
   if (!response.ok) throw Error('Local Mac choices unavailable');
   const inventory = ExplicitLocalInventorySchema.parse(await response.json());
   const account = inventory.accounts.find(

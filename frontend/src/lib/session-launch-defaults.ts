@@ -4,6 +4,7 @@ import {
   type SessionLaunchDefaults,
 } from '@mitzo/protocol';
 import { apiFetch } from './api-fetch';
+import { sessionLaunchRoutes } from '@mitzo/client';
 import { createChatDraft, type ChatDraft } from './chat-drafts';
 import type { ChatRuntimeSelection } from './chat-runtime-selection';
 import { visibleAccountModelSelection } from './account-preference';
@@ -70,7 +71,7 @@ export async function loadSessionLaunchDefaults(
   signal?: AbortSignal,
 ): Promise<SessionLaunchDefaults> {
   return readDefaults(
-    await apiFetch('/api/session-launch/defaults', signal ? { signal } : undefined),
+    await apiFetch(sessionLaunchRoutes.defaults(), signal ? { signal } : undefined),
   );
 }
 export async function saveSessionLaunchDefaults(
@@ -78,7 +79,7 @@ export async function saveSessionLaunchDefaults(
   expectedRevision: number,
 ): Promise<SessionLaunchDefaults> {
   return readDefaults(
-    await apiFetch('/api/session-launch/defaults', {
+    await apiFetch(sessionLaunchRoutes.defaults(), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ expectedRevision, configuration }),

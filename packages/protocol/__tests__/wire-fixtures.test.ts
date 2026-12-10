@@ -11,6 +11,7 @@ import { IncomingWsMessageV2 } from '../src/ws-schemas-v2.js';
 import { findSensitiveValues } from '../src/wire-fixture-scrub.js';
 
 const FIXTURE_ROOT = path.resolve(__dirname, '../fixtures/wire');
+const REPO_ROOT = path.resolve(__dirname, '../../..');
 
 interface LoadedFixture {
   file: string;
@@ -82,6 +83,23 @@ describe('wire fixtures', () => {
     expect(parsed.error?.issues ?? []).toEqual([]);
     if (fixture.source === 'captured') expect(fixture.capturedBy).toBeTruthy();
   });
+
+  // Only the scenario that records a captured fixture re-checks it. A fixture
+  // whose scenario is gone, or no longer records it, would go stale unnoticed.
+  const captured = fixtures.filter(({ fixture }) => fixture.source === 'captured');
+  it.each(captured.map((f) => [f.file, f] as const))(
+    '%s is still recorded by its capture scenario',
+    (file, { fixture }) => {
+      const scenario = path.join(REPO_ROOT, fixture.capturedBy ?? '');
+      expect(fs.existsSync(scenario), `${fixture.capturedBy} does not exist`).toBe(true);
+      const source = fs.readFileSync(scenario, 'utf8');
+      const name = path.basename(file, '.json');
+      expect(
+        source.includes(`type: '${fixture.type}'`) && source.includes(`name: '${name}'`),
+        `${fixture.capturedBy} no longer records ${fixture.type}/${name}: delete or re-record it`,
+      ).toBe(true);
+    },
+  );
 
   it('contains no credential-, cookie- or personal-path-like values', () => {
     const findings = fixtures.flatMap(({ file, fixture }) =>
