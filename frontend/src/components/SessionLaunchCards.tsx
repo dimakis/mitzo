@@ -345,6 +345,9 @@ export function LaunchReview({
             <details className="session-launch-settings">
               <summary>
                 <span>Session settings</span>
+                {pending && !request.telos?.adoption && (
+                  <span className="session-launch-settings-action">Change account or model</span>
+                )}
                 <ConfigSummary configuration={frozen.current?.configuration ?? configuration} />
               </summary>
               <SessionLaunchConfigEditor

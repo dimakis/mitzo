@@ -191,6 +191,8 @@ for (const mode of ['start', 'create', 'adopt', 'replace', 'release']) {
       await trigger.click();
       await dialog.getByText('Session settings', { exact: true }).click();
       if (!adoption) {
+        // The operator can change the proposed account before approval.
+        await expect(dialog.getByRole('combobox', { name: 'Account', exact: true })).toBeEnabled();
         await dialog.getByLabel('Execution host').selectOption('build-mac');
         await expect(dialog.getByLabel('Execution host')).toHaveValue('build-mac');
         await dialog
