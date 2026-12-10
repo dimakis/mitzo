@@ -210,15 +210,34 @@ export function createPrMonitorController(options: Options) {
     transport: (endpoint, signal, current, request) =>
       read(endpoint, signal, current, connectionFor(request.subscription).identity!),
   });
+  /** Whether the current Watch authority's owner login still admits wakes:
+   * the delivery owner's own check (expired or revoked both fail), so the
+   * view never shows On while wakes are refused with authority_expired. */
+  const watchOwnerCurrent = (projection: PrMonitorProjection) => {
+    if (!projection.subscription.watch) return undefined;
+    const authority = options.eventStore.prMonitor.authority(
+      projection.subscription.id,
+      'pr-watch',
+    );
+    if (!authority || authority.revokedAt !== null) return undefined;
+    return options.auth.isLoginCurrent({
+      id: authority.issuer.authSessionId,
+      expiresAt: authority.issuer.authExpiresAt,
+    });
+  };
   const withDelivery = (projection: PrMonitorProjection): PrMonitorProjection => {
     const receipt = options.deliveryReceipt?.(projection.subscription.id);
-    return receipt
-      ? {
-          ...projection,
-          delivery: receipt.delivery,
-          counters: { ...projection.counters, wakes: receipt.wakes },
-        }
-      : projection;
+    const ownerCurrent = watchOwnerCurrent(projection);
+    return {
+      ...projection,
+      ...(ownerCurrent === undefined ? {} : { watchOwnerCurrent: ownerCurrent }),
+      ...(receipt
+        ? {
+            delivery: receipt.delivery,
+            counters: { ...projection.counters, wakes: receipt.wakes },
+          }
+        : {}),
+    };
   };
   function registered(auth: AuthSession, conversationId: string, id: string) {
     authorize(auth);
