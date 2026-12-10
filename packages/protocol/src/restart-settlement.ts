@@ -11,8 +11,8 @@ export interface RestartedOrdinarySdkCommand {
  *   example the CLI exited or the owner aborted on an identity/store failure.
  * - startup_failed: owned startup failed before any SDK query existed.
  * - operator_login_expired / operator_signed_out: the runtime ended because the
- *   operator login that admitted it expired or was signed out. Mitzo revokes
- *   every runtime that login admitted, so several chats stop together. */
+ *   operator login it held expired or was signed out. Today a runtime stops
+ *   when the login it holds ends, so several chats can stop together. */
 export type OrdinarySdkInterruptionCause =
   | 'server_restart'
   | 'runtime_ended'

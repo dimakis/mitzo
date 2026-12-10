@@ -41,10 +41,12 @@ const INTERRUPTION_HEADS: Record<OrdinarySdkInterruptionCause, string> = {
     'Mitzo restarted while this turn was running, so the turn stopped. Nothing was re-run.',
   runtime_ended: 'The agent stopped unexpectedly before finishing this turn. Nothing was re-run.',
   startup_failed: 'Claude stopped while starting this turn. Nothing was re-run.',
+  // Name only what settlement knows: the login this chat's runtime held
+  // ended. Other chats may or may not have stopped with it.
   operator_login_expired:
-    'Your Mitzo sign-in expired, which stopped this turn. Every chat started under that sign-in stopped with it. Nothing was re-run.',
+    'This turn stopped because the Mitzo sign-in this chat was running under expired. Nothing was re-run.',
   operator_signed_out:
-    'You signed out of Mitzo, which stopped this turn. Every chat started under that sign-in stopped with it. Nothing was re-run.',
+    'This turn stopped because the Mitzo sign-in this chat was running under was signed out. Nothing was re-run.',
 };
 
 /** User-facing notice for an interrupted turn. It names what may have run
@@ -252,7 +254,7 @@ export function settleEndedOrdinarySdkTurn(
     return { cancelled, interrupted, outcome };
   });
   if (cancelled || interrupted || outcome)
-    // An ended login stops every chat it admitted at once: warn so it is seen.
+    // An ended login can stop several chats at once: warn so it is seen.
     log[cause === 'runtime_ended' ? 'info' : 'warn']('Ended SDK turn settled', {
       code: 'ordinary_sdk_turn_interrupted',
       stage: 'runtime_end_settlement',

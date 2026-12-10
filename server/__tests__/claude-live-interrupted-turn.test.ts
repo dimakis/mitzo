@@ -357,8 +357,8 @@ it('settles a turn whose owner aborted on a result identity failure', async () =
   await x.nextMessageDispatches();
 });
 
-// 9 Dec 2026, 00:39: one operator login ended and Mitzo revoked every runtime
-// it had admitted. Thirty chats stopped together, each saying only "The agent
+// 9 Dec 2026, 00:39: one operator login expired and the owned runtimes holding
+// it stopped. Thirty chats stopped together, each saying only "The agent
 // stopped unexpectedly", so nobody could tell the login was the cause.
 it('names a sign-out that stopped a running turn instead of an unexplained stop', async () => {
   const x = await ownedClaudeChat();
@@ -383,11 +383,12 @@ it('names a sign-out that stopped a running turn instead of an unexplained stop'
         ],
       },
       error: expect.stringMatching(
-        /^You signed out of Mitzo, which stopped this turn\. Every chat started under that sign-in stopped with it\. Nothing was re-run\..*Edit/,
+        /^This turn stopped because the Mitzo sign-in this chat was running under was signed out\. Nothing was re-run\..*Edit/,
       ),
     }),
   ]);
-  expect(x.notices()[0]!.error).not.toMatch(/unexpectedly/);
+  // Settlement checks only this chat, so the notice claims nothing about others.
+  expect(x.notices()[0]!.error).not.toMatch(/unexpectedly|every chat/i);
   // The live client and a reopened chat both see the named cause.
   expect(x.sent).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -395,29 +396,65 @@ it('names a sign-out that stopped a running turn instead of an unexplained stop'
       interruption: expect.objectContaining({ reason: 'operator_signed_out' }),
     }),
   );
-  expect(x.restoredText()).toMatch(/You signed out of Mitzo, which stopped this turn/);
+  expect(x.restoredText()).toMatch(/sign-in this chat was running under was signed out/);
   expect(x.store.getSession(x.sessionId)?.executionTerminalReason).toBe('interrupted');
 });
 
 it('names an expired login apart from a sign-out and never fails settlement on it', async () => {
+  const warned: Array<[string, Record<string, unknown>]> = [];
+  vi.doMock('../logger.js', async (original) => {
+    const actual = await original<typeof import('../logger.js')>();
+    return {
+      ...actual,
+      createLogger(module: string) {
+        const log = actual.createLogger(module);
+        if (module !== 'chat') return log;
+        return {
+          ...log,
+          warn: (msg: string, ctx: Record<string, unknown>) => warned.push([msg, ctx]),
+        };
+      },
+    };
+  });
+  cleanups.push(() => vi.doUnmock('../logger.js'));
   const { endedTurnCause } = await import('../chat.js');
   const { interruptionMessage } = await import('../restart-interruption.js');
-  expect(endedTurnCause({ authorityFailure: () => 'auth_expired' })).toBe('operator_login_expired');
-  expect(endedTurnCause({ authorityFailure: () => 'auth_revoked' })).toBe('operator_signed_out');
+  const turn = { sessionId: 'session-1', commandId: 'command-1' };
+  expect(endedTurnCause({ authorityFailure: () => 'auth_expired' }, turn)).toBe(
+    'operator_login_expired',
+  );
+  expect(endedTurnCause({ authorityFailure: () => 'auth_revoked' }, turn)).toBe(
+    'operator_signed_out',
+  );
   // Any other end, an owner without the accessor, or none at all: unchanged.
-  expect(endedTurnCause({ authorityFailure: () => undefined })).toBe('runtime_ended');
-  expect(endedTurnCause({})).toBe('runtime_ended');
-  expect(endedTurnCause(undefined)).toBe('runtime_ended');
-  // A classification that throws falls back rather than blocking settlement.
+  expect(endedTurnCause({ authorityFailure: () => undefined }, turn)).toBe('runtime_ended');
+  expect(endedTurnCause({}, turn)).toBe('runtime_ended');
+  expect(endedTurnCause(undefined, turn)).toBe('runtime_ended');
+  expect(warned).toEqual([]);
+  // A classification that throws falls back rather than blocking settlement,
+  // and the warning names the chat and command it concerns.
   expect(
-    endedTurnCause({
-      authorityFailure: () => {
-        throw Error('owner disposed');
+    endedTurnCause(
+      {
+        authorityFailure: () => {
+          throw Error('owner disposed');
+        },
       },
-    }),
+      turn,
+    ),
   ).toBe('runtime_ended');
+  expect(warned).toEqual([
+    [
+      'Interruption cause classification failed',
+      expect.objectContaining({
+        code: 'ordinary_sdk_interruption_cause_unavailable',
+        sessionId: 'session-1',
+        commandId: 'command-1',
+      }),
+    ],
+  ]);
   expect(interruptionMessage('operator_login_expired', [])).toBe(
-    'Your Mitzo sign-in expired, which stopped this turn. Every chat started under that sign-in stopped with it. Nothing was re-run. No tool call was in progress. Send a message to continue.',
+    'This turn stopped because the Mitzo sign-in this chat was running under expired. Nothing was re-run. No tool call was in progress. Send a message to continue.',
   );
 });
 

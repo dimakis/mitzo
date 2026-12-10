@@ -4289,7 +4289,7 @@ function settleEndedOwnedSdkTurn(
   if (!runtimeEnded) return;
   const ended: EndedOrdinarySdkTurn = {
     ...runtimeEnded,
-    cause: endedTurnCause(session.ordinaryRuntimeOwner),
+    cause: endedTurnCause(session.ordinaryRuntimeOwner, runtimeEnded),
   };
   // Release the ended native query before recording its outcome.
   if (!abortController.signal.aborted)
@@ -4367,12 +4367,14 @@ type EndedOrdinarySdkTurn = NonNullable<
 > &
   Pick<Parameters<typeof settleEndedOrdinarySdkTurn>[1], 'cause'>;
 
-/** Name an ended operator login as the interruption cause. Mitzo revokes every
- * runtime that login admitted, so without this several chats stop together
- * with an unexplained "stopped unexpectedly" notice. A failure to read the
- * classification falls back to runtime_ended and is logged, never thrown. */
+/** Name an ended operator login as the interruption cause. Today an owned
+ * runtime stops when the login it holds ends, so without this several chats
+ * can stop together with an unexplained "stopped unexpectedly" notice. A
+ * failure to read the classification falls back to runtime_ended and is
+ * logged with the turn's identity, never thrown. */
 export function endedTurnCause(
   owner: Pick<NonNullable<ManagedSession['ordinaryRuntimeOwner']>, 'authorityFailure'> | undefined,
+  turn: Pick<EndedOrdinarySdkTurn, 'sessionId' | 'commandId'>,
 ): NonNullable<EndedOrdinarySdkTurn['cause']> {
   let failure: 'auth_expired' | 'auth_revoked' | undefined;
   try {
@@ -4381,6 +4383,8 @@ export function endedTurnCause(
     log.warn('Interruption cause classification failed', {
       code: 'ordinary_sdk_interruption_cause_unavailable',
       stage: 'runtime_end_settlement',
+      sessionId: turn.sessionId,
+      commandId: turn.commandId,
       err,
     });
   }
