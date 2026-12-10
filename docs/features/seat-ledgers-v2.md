@@ -394,14 +394,24 @@ and the host rank `order`. In an agent's `upsert` or `patch`:
 **Deliberate break: hand `order`.** Today the term charter tells terms to set
 `order` by hand (`seat-charter.ts:23`: "you add order, deploy and notes"). In
 v2, a hand `order` that differs from the stored rank is refused. That includes
-the first `order` on a row PR Watch created. B2 changes three things in the
-same PR:
+the first `order` on a row PR Watch created. B2 rewrites every place that
+tells agents to add `order` by hand, in the same PR. A sweep at `609f5ec`
+found these:
 
-- **The charter line is rewritten.** It becomes "you add deploy and notes,
-  and set landing order with `move`; never hand-copy CI or review state".
-- **The tool description and its fixture** (`tests/fixtures/agent-tool-catalog.json`)
-  replace `order?: int` in the merge_queue guide with the `move` operation, and
-  add "lifecycle fields are the host's".
+- **The charter line is rewritten** (`seat-charter.ts:23`). It becomes "you
+  add deploy and notes, and set landing order with `move`; never hand-copy CI
+  or review state". The doc comment at `seat-charter.ts:148` changes to match.
+- **The cold-start mechanics are rewritten** (`seat-context.ts:285`). "PR Watch
+  fills their state; you add order, deploy and note" becomes "…you add deploy
+  and note, and rank them with `move`". Session start and compaction deliver
+  this text, so it is not left as it is.
+- **The Ledger tool description is rewritten** (`session-ledger-tools.ts:33`,
+  "add order, deploy or note"), together with its schema guide and the
+  offline fixture (`tests/fixtures/agent-tool-catalog.json`). `order?: int`
+  becomes the `move` operation, and the description adds "lifecycle fields
+  are the host's".
+- **A test sweeps these surfaces.** It asserts that no agent-facing text
+  still says "add order".
 - **The refusal itself teaches the fix.** It includes a ready-to-send `move`
   example for the same key.
 
