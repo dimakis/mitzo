@@ -376,6 +376,22 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             state: 'unavailable',
             reason: 'recipient_not_live',
           };
+        // A registered owner is not proof of admission: report the exact reason
+        // its retained runtime would refuse, instead of live/idle followed by an
+        // uncertain send.
+        const blocker = native
+          ? target.session.ordinaryRuntimeOwner?.agentMessageAdmissionBlocker?.({
+              idle: owners.nativeState?.(target.session) === 'idle',
+            })
+          : null;
+        if (blocker)
+          return {
+            runtime: binding.harness.implementation,
+            activeDelivery: 'unsupported',
+            idleDelivery: 'unsupported',
+            state: 'unavailable',
+            reason: blocker,
+          };
         return {
           runtime: binding.harness.implementation,
           activeDelivery: adapter || (native && owners.steer) ? 'steer' : 'unsupported',
@@ -426,6 +442,12 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'recipient_stopped',
             'capability',
             'The recipient is stopped. Open it and explicitly resume before sending new work.',
+          );
+        if (info.state === 'unavailable' && info.reason)
+          throw new AgentCommunicationError(
+            info.reason,
+            'capability',
+            'The recipient cannot admit a peer message now. Nothing was sent; reopen the recipient chat, then check its capability before sending again.',
           );
         if (info.activeDelivery === 'unsupported' && info.idleDelivery === 'unsupported')
           throw new AgentCommunicationError(
@@ -794,6 +816,11 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           } finally {
             log.warn('Agent message delivery not confirmed', {
               ...agentCommunicationDiagnostic(error),
+              // An unclassified failure keeps its error class internally so the
+              // generic public code is still traceable to its origin.
+              ...(error instanceof AgentCommunicationError
+                ? {}
+                : { errorName: error instanceof Error ? error.name : typeof error }),
               messageId: message.messageId,
               commandId: message.commandId,
               senderConversationId: message.senderConversationId,
