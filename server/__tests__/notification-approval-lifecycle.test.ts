@@ -201,3 +201,49 @@ it.each(['shared-provider', 'native-local', 'native-openshell'] as const)(
     }
   },
 );
+
+it('keeps an expired or shutdown-interrupted question for the operator, but not a cancelled one', () => {
+  const store = new NotificationStore(':memory:');
+  const deps = {
+    push: vi.fn(),
+    changed() {},
+    configured: () => false,
+    devices: () => 0,
+    sessionTitle: () => undefined,
+  };
+  let center = new NotificationCenter(store, deps);
+  const ask = (permId: string) =>
+    registerPending(permId, 'AskUserQuestion', vi.fn(), {}, 'elevated', 'chat', {
+      permId,
+      sessionId: 'chat',
+      toolName: 'AskUserQuestion',
+      toolInput: '',
+      expiresAt: Date.now() + 120_000,
+      questions: [{ id: 'q', question: `${permId}?`, header: '', options: [], multiSelect: false }],
+    });
+  try {
+    for (const permId of ['timed-out', 'stopped', 'shutdown']) ask(permId);
+    // Real harness lifecycle -> NotificationCenter -> store.
+    removePending('timed-out');
+    removePending('stopped', 'cancelled');
+    // Graceful shutdown stops observing before sessions are aborted, so the
+    // abort is not read as the operator cancelling the question.
+    center.releasePermissionLifecycle();
+    removePending('shutdown', 'cancelled');
+    expect(store.get('permission:shutdown')?.resolvedAt).toBeNull();
+    center.close();
+    // The next startup reconciles the lost card as expired.
+    center = new NotificationCenter(store, deps);
+    expect(
+      store
+        .feed('needs')
+        .items.map((item) => item.id)
+        .sort(),
+    ).toEqual(['permission:shutdown', 'permission:timed-out']);
+    expect(store.get('permission:stopped')).toMatchObject({ resolution: 'expired' });
+    expect(store.get('permission:stopped')?.unanswered).toBeUndefined();
+  } finally {
+    center.close();
+    store.close();
+  }
+});

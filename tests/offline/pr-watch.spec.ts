@@ -285,10 +285,14 @@ for (const theme of ['dark', 'light'])
     await expect(card).toContainText('Centaur final LGTM: success');
     await expect(card).toContainText('No review threads opened on this head (resolution not read)');
     await expect(card).toContainText('Gate-ready for this head');
-    const watch = card.getByRole('switch', { name: 'Watch' });
+    // Watch shows its state as text and names its action: a state-labelled
+    // switch ("On") was read as "turn on" and stopped an expired Watch.
+    const watchControl = card.getByRole('group', { name: 'Watch' });
+    const watch = watchControl.getByRole('button', { name: 'Stop watching' });
     const autoFix = card.getByRole('switch', { name: 'Auto-fix flakes' });
     const merge = card.getByRole('switch', { name: 'Merge when ready' });
-    await expect(watch).toHaveAttribute('aria-checked', 'true');
+    await expect(watchControl).toContainText('On');
+    await expect(card.getByRole('switch', { name: 'Watch' })).toHaveCount(0);
     await expect(autoFix).toBeDisabled();
     await expect(autoFix).toHaveAttribute('aria-checked', 'false');
     await expect(merge).toBeDisabled();

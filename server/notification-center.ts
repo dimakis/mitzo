@@ -144,13 +144,16 @@ export class NotificationCenter {
       if (this.released) return;
       if (event.type === 'requested') this.permission(event.request);
       else {
-        store.resolvePermission(event.permId, event.resolution);
+        store.resolvePermission(event.permId, event.resolution, Date.now(), {
+          cancelled: event.cancelled === true,
+        });
         log.info('Approval notification resolved', {
           stage: 'notification_resolution',
           code: 'approval_notification_resolved',
           notificationId: `permission:${event.permId}`,
           permId: event.permId,
           resolution: event.resolution,
+          ...(event.cancelled ? { cancelled: true } : {}),
         });
         // Persist authority immediately, but keep feed scans and notification
         // delivery off the approval response stack. Concurrent resolutions need
@@ -239,6 +242,17 @@ export class NotificationCenter {
         ...errorDiagnostic(error),
       }),
     );
+  }
+  /**
+   * Graceful shutdown: stop observing approval lifecycle before sessions are
+   * aborted. Shutdown aborts are reported as cancellations, which would read as
+   * the operator stopping each pending question. Left unresolved here, they are
+   * reconciled as expired at the next startup, so a question stays unanswered
+   * in Needs you. Idempotent; close() still releases everything.
+   */
+  releasePermissionLifecycle(): void {
+    this.unsubscribe();
+    this.unsubscribe = () => {};
   }
   close(): void {
     clearInterval(this.timer);
@@ -347,6 +361,11 @@ export class NotificationCenter {
     this.assertAvailable();
     if (this.store.resolveSessionNotice(`seat-binding:${requestId}`, sessionId, resolution))
       this.changed();
+  }
+  /** An archived or deleted chat's unanswered questions leave Needs you. */
+  clearUnanswered(sessionId?: string): void {
+    this.assertAvailable();
+    if (this.store.clearUnanswered(sessionId)) this.changed();
   }
   resolveSeatAccessRequest(
     sessionId: string,

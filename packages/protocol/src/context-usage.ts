@@ -10,8 +10,27 @@ export interface ContextUsageReading {
 }
 
 /**
+ * A chat's context use and compaction history, read without its transcript.
+ * One reading serves the meters, seat rotation, the Workers ledger's live
+ * state and AgentCommunication `list`, so they all show the same numbers.
+ */
+export interface ChatContextReading {
+  /** Rounded percent of the current limit, as the meters show; null when unknown. */
+  percent: number | null;
+  /** used / limit (0..1, unrounded); null when unknown. */
+  fraction: number | null;
+  /** Completed context compactions in this chat; null when the runtime does
+   * not report them (Codex), never 0 by guess. */
+  compactions: number | null;
+  /** The count stopped at the bounded read (more compactions happened). */
+  compactionsTruncated: boolean;
+  /** When the latest completed compaction was recorded. */
+  lastCompactedAt: number | null;
+}
+
+/**
  * One reading of a session's context use; null when usage was never observed.
- * Shared by the UI meters and the seat's 75% rotation trigger, so both agree.
+ * Shared by the UI meters and the seat's rotation trigger, so both agree.
  */
 export function readContextUsage(
   usage: SessionContextUsage | null | undefined,

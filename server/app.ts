@@ -215,6 +215,7 @@ import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-r
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
@@ -1017,6 +1018,21 @@ export const notificationCenter = new NotificationCenter(
 const inboxRouter = unifiedInboxRouter(notificationCenter, () => getRepoConfig().resolvedInboxPath);
 setNotificationCenter(notificationCenter);
 if (process.env.NODE_ENV !== 'test') notificationCenter.start();
+/** An archived or deleted chat (all chats without an ID) no longer waits on the
+ * operator. The chat is already removed: a failure here leaves stale Needs you
+ * rows the operator can dismiss, so report it rather than fail the removal. */
+function clearUnansweredQuestions(sessionId?: string): void {
+  try {
+    notificationCenter.clearUnanswered(sessionId);
+  } catch (error) {
+    log.warn('Unanswered questions not cleared for a removed chat', {
+      stage: 'notification_unanswered_clear',
+      code: 'unanswered_clear_failed',
+      sessionId,
+      errorType: error instanceof Error ? error.name : 'non-Error',
+    });
+  }
+}
 
 export function setUpdateBroadcast(fn: () => void) {
   onUpdateAvailable = fn;
@@ -3846,11 +3862,17 @@ app.get('/api/sessions/:id/context', (req, res) => {
     res.status(404).json({ error: 'Session not found' });
     return;
   }
-  const { contextUsage } = sessionListMetadata(
-    meta,
-    eventStore.getLatestEvent(meta.sessionId, 'token_update'),
+  res.json(
+    sessionContextResponse(eventStore, meta, (error) =>
+      // The meter is still served; only the compaction fields are unavailable.
+      log.warn('Session compaction count unavailable', {
+        stage: 'session_context',
+        code: 'chat_context_unavailable',
+        sessionId: meta.sessionId,
+        err: error,
+      }),
+    ),
   );
-  res.json({ sessionId: meta.sessionId, contextUsage: contextUsage ?? null });
 });
 
 app.get(
@@ -4059,7 +4081,10 @@ mountObservedRouter(
           !!process.env.MITZO_OPENSHELL_SANDBOX_NAME || process.env.MITZO_OPENSHELL_ENABLED === '1',
       });
     },
-    hide: hideSession,
+    hide: (id) => {
+      hideSession(id);
+      clearUnansweredQuestions(id);
+    },
     changed: (id) => {
       // An archived or deleted worker chat leaves its seat's Workers ledger.
       scheduleSeatRetention();
@@ -5083,6 +5108,7 @@ app.delete('/api/sessions', (_req, res) => {
     });
   }
   hideAllSessions();
+  clearUnansweredQuestions();
   clearPublicationControllerSessionGrants(registry);
   overviewEmitter?.scheduleBroadcast();
   sseRegistry.broadcast('sessions_changed', {});
@@ -6103,6 +6129,20 @@ const seatChatRuntime: SeatChatRuntimeSource = {
           lastActivityAt: meta.lastSpeakerAt ?? meta.lastStateChange,
         }
       : undefined;
+  },
+  context: (chatId) => {
+    try {
+      return readChatContext(eventStore, chatId);
+    } catch (error) {
+      // The Workers ledger stays readable; this worker's context reads as unknown.
+      log.warn('Worker context reading unavailable', {
+        stage: 'seat_worker_runtime',
+        code: 'chat_context_unavailable',
+        chatId,
+        err: error,
+      });
+      return null;
+    }
   },
 };
 // The owner's Watch for this PR is running and its evidence is recent.
