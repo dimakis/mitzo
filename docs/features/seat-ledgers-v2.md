@@ -112,11 +112,18 @@ A workers row has three groups of fields. Only `hand` is writable by agents.
   - `waiting_on_account` (af9fb35b's proposal) carries `{accountLabel,
 resetsAt?}`. The chat's account binding is usage-exhausted. It clears
     automatically when the account clears, and every chat on that account
-    flips together. The source is af9fb35b's account-level exhaustion store
-    ("PR B", not built yet; the read is named in their design note). Until it
-    exists, this state is never set. It is not `stopped`: exhaustion is not a
-    dead chat, and showing every worker on the account as stopped would repeat
-    the 9 Dec confusion.
+    flips together. The source is af9fb35b's account-level usage store
+    ("PR B", not built yet). Its proposed read is `chatAccountUsage(sessionId)`
+    (or `readAccountUsage(binding)`), returning
+    `{state: exhausted | warning | reset_due | ok, accountLabel, provider,
+    resetsAt?, limitType?, since}`. These names may change until PR B lands. - `exhausted` and `reset_due` (the reset time has passed, but no turn has
+    succeeded yet) map to `waiting_on_account`. - `ok` and `warning` do not. - Its `account_usage_changed` event triggers re-projection, but it is not
+    a material delta change on its own.
+
+        Until PR B exists, this state is never set. It is not `stopped`: exhaustion is not a
+        dead chat, and showing every worker on the account as stopped would repeat
+        the 9 Dec confusion.
+
   - Per-turn exhaustion facts (`providerFailure.category: usage_exhausted`
     on the stored error event, af9fb35b's "PR A") are evidence for the
     account state, not a worker state.
@@ -525,18 +532,36 @@ v2 adds nothing parallel. It depends on #1615, owned by 7f554bbd.
   #1615 owns the tool. This spec owns the seat charter lines; #1615 slice 2 no
   longer edits charters.
 - **Answers into the ledger (D-D1).** When Dimitri answers a seat-scoped item,
-  the same store transaction that records the answer also appends the seat's
-  decisions row:
-  - `by: Dimitri` and `at`;
-  - the answer quoted verbatim (option label plus free text);
-  - `source: {chatId, messageId, decisionItemId}`;
-  - author `decision-items`.
+  the host records it as a seat decisions row. These cannot share one
+  transaction: answers live in `notifications.db`, ledgers in `seats.db`, and
+  a ledger refusal must never block saving his answer. So:
+  1. **The answer is committed first.**
+  2. **Then the host appends the row.** The append is idempotent:
+     - row key `decision-item:<decisionItemId>`;
+     - author `decision-items`, a host system writer. Like PR Watch evidence,
+       it is exempt from the decisions row cap;
+     - `by: Dimitri` and `at`;
+     - the answer quoted verbatim (option label plus free text);
+     - `source: {chatId, decisionItemId, promptDeliveryId}`. There is no
+       `messageId`, because an answer from the Inbox or a push has no chat
+       message yet when it is saved.
+  3. **Revision conflicts** are reread and reapplied.
+  4. **The item shows the outcome:**
+     - `recorded`;
+     - `not_recorded` with reason `seat_archived`, which is not retried;
+     - or `failed`, retried at 1, 5 and 15 minutes, then offered as a Retry
+       button.
 
   The answer is his own words, so this is a record, not an inference. The term
   adds `why` and `scope` later with a `patch`. A dismissal writes no row, and
-  neither does an answer for a chat outside a seat. #1615 owns the answer path
-  and this hook (its slice 3). This spec owns the row shape. 7f554bbd agreed
-  this on 10 Dec, and #1615 describes the same mechanism.
+  neither does an answer for a chat outside a seat. The decisions schema
+  already makes `source.messageId` optional. B1 adds
+  `source.decisionItemId` and `source.promptDeliveryId`.
+
+  #1615 owns the answer path and this hook (its slice 3). This spec owns the
+  row shape. 7f554bbd agreed this on 10 Dec and corrected the
+  same-transaction wording after Centaur's review of #1615 (head `6a69e6b3`).
+  #1615 describes the same mechanism.
 
 - **Push text.** This spec adds no push of its own. The delta and the seat
   brief are model context, not notifications. Lock-screen text follows #1615
@@ -551,7 +576,7 @@ v2 adds nothing parallel. It depends on #1615, owned by 7f554bbd.
 | ---------------------------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Worker rotation, `succeedWorker`, `WorkerEntryData` handover fields (#1600, #1621) | ea2b5678 | agreed 10 Dec: S3b writes `lineage.predecessors` (the `rotation` author; the lineage table stays the source of truth) and may expose `successorOf`; the handover builder does not use hand `prs`; land #1621 before slice E1 edits `WorkerEntryData` |
 | Context % and compactions in `SeatWorkerRuntime` (#1601)                           | ea2b5678 | nothing new; E1 reads `context` once it lands, and shows `—` before that                                                                                                                                                                             |
-| Decision items, `RaiseDecision`, Needs you kind `decision` (#1615, #1619)          | 7f554bbd | agreed 10 Dec: #1615 slice 3 appends the decisions row in the answer transaction (D-D1); #1623 owns the row shape and the charter lines                                                                                                              |
+| Decision items, `RaiseDecision`, Needs you kind `decision` (#1615, #1619)          | 7f554bbd | agreed 10 Dec: #1615 slice 3 appends the decisions row after the answer commits (idempotent system write, key `decision-item:<id>`, outcome shown on the item; D-D1); #1623 owns the row shape and the charter lines                                 |
 | Account exhaustion state                                                           | af9fb35b | the account-level exhaustion read (their "PR B") for `waiting_on_account`; PR A's per-turn `providerFailure` is evidence only                                                                                                                        |
 
 ## Decisions for Dimitri
