@@ -31,14 +31,14 @@ on 9 Dec 2026:
 
 Facts are verified in source. Hypotheses are labelled.
 
-| #   | Finding                                                                                                                                                                                                                                                                                                                                                                                                                            | Reference                                                                                                                                                                     |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| F1  | Fact: every card has the same 2-minute deadline: approvals, `AskUserQuestion` and Telos review cards. Codex native approvals and questions use the same constant.                                                                                                                                                                                                                                                                  | `PERMISSION_TIMEOUT_MS = 120_000` in `packages/harness/src/constants.ts`; applied in `permission-handler.ts` (`expiresAt`); `server/codex-native-approvals.ts`                |
-| F2  | Fact: expiry resolves the Inbox row (`resolution='expired'`). The Inbox `needs` filter, the badge count and Ledger `needs_you` all require `resolved_at IS NULL`. `needsYouView` also drops rows whose `expiresAt` has passed. An expired question leaves every surface, and its push is cancelled if it has not been sent yet.                                                                                                    | `server/notification-store.ts` (`needs`, `expire`, `reconcilePermissions`); `server/seat-needs-you.ts` (pending filter); `notification-center.ts` `flush` skips resolved rows |
-| F3  | Fact: questions are pushed immediately through APNs, unless quiet hours apply, question alerts are off or no device is registered. With sensitive previews off, the alert reads "Mitzo has a question / Open Mitzo to review this notification." It uses category `SESSION_PERMISSION`, whose only button is "Approve or deny". A question cannot be answered from the notification, and the button label is wrong for a question. | `notification-center.ts` `permission()` and `flush`; `server/notification-actions.ts`; `frontend/ios/App/App/AppDelegate.swift` categories                                    |
-| F4  | Fact: agents have no way to create a lasting item for Dimitri. `needs_you` is read-only and derived from Inbox (writes are refused). Every charter tells the term to "Escalate to Dimitri (Needs you)", but the only channels are chat prose and 2-minute cards. "Needs you: …" prose is the predictable result.                                                                                                                   | `server/seat-store.ts` (`Needs you is derived from Inbox and cannot be written`); `packages/protocol/src/seat-charter.ts` (all charters)                                      |
-| F5  | Fact: the parts needed for wake-back already exist. The session prompt store delivers durably to a chat: it waits until the chat is idle, retries for about 63 minutes, then offers a one-tap resume in Needs you. The `SESSION_UPDATE` push category already has a text-input Reply action that sends to a chat.                                                                                                                  | `server/session-prompt-store.ts`; `frontend/src/lib/push.ts` (`REPLY_ACTION`)                                                                                                 |
-| H1  | Hypothesis: on 9 Dec the question pushes were delivered, but the cards had expired by the time he opened them, so the tap opened nothing actionable. Server logs `notification_delivery_*` with `notificationId=permission:<permId>` would confirm or refute this. Not yet checked.                                                                                                                                                | —                                                                                                                                                                             |
+| #   | Finding                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Reference                                                                                                                                                                     |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| F1  | Fact: every card has the same 2-minute deadline: approvals, `AskUserQuestion` and Telos review cards. Codex native approvals and questions use the same constant.                                                                                                                                                                                                                                                                                                                                                                                              | `PERMISSION_TIMEOUT_MS = 120_000` in `packages/harness/src/constants.ts`; applied in `permission-handler.ts` (`expiresAt`); `server/codex-native-approvals.ts`                |
+| F2  | Fact: expiry resolves the Inbox row (`resolution='expired'`). The Inbox `needs` filter, the badge count and Ledger `needs_you` all require `resolved_at IS NULL`. `needsYouView` also drops rows whose `expiresAt` has passed. An expired question leaves every surface, and its push is cancelled if it has not been sent yet.                                                                                                                                                                                                                                | `server/notification-store.ts` (`needs`, `expire`, `reconcilePermissions`); `server/seat-needs-you.ts` (pending filter); `notification-center.ts` `flush` skips resolved rows |
+| F3  | Fact: questions are pushed immediately through APNs, unless quiet hours apply, question alerts are off or no device is registered. The question text never reaches the push. With sensitive previews off, the alert reads "Mitzo has a question / Open Mitzo to review this notification". With previews on, it reads "Mitzo: A session has a question" plus the chat title. It uses category `SESSION_PERMISSION`, whose only button is "Approve or deny". A question cannot be answered from the notification, and the button label is wrong for a question. | `notification-center.ts` `permission()` and `flush`; `server/notification-actions.ts`; `frontend/ios/App/App/AppDelegate.swift` categories                                    |
+| F4  | Fact: agents have no way to create a lasting item for Dimitri. `needs_you` is read-only and derived from Inbox (writes are refused). Every charter tells the term to "Escalate to Dimitri (Needs you)", but the only channels are chat prose and 2-minute cards. "Needs you: …" prose is the predictable result.                                                                                                                                                                                                                                               | `server/seat-store.ts` (`Needs you is derived from Inbox and cannot be written`); `packages/protocol/src/seat-charter.ts` (all charters)                                      |
+| F5  | Fact: the parts needed for wake-back already exist. The session prompt store delivers durably to a chat: it waits until the chat is idle, retries for about 63 minutes, then offers a one-tap resume in Needs you. The `SESSION_UPDATE` push category already has a text-input Reply action that sends to a chat.                                                                                                                                                                                                                                              | `server/session-prompt-store.ts`; `frontend/src/lib/push.ts` (`REPLY_ACTION`)                                                                                                 |
+| H1  | Hypothesis: on 9 Dec the question pushes were delivered, but the cards had expired by the time he opened them, so the tap opened nothing actionable. Server logs `notification_delivery_*` with `notificationId=permission:<permId>` would confirm or refute this. Not yet checked.                                                                                                                                                                                                                                                                            | —                                                                                                                                                                             |
 
 The 2-minute deadline is deliberate. It bounds how long a tool call and its
 turn stay suspended, and expiry is recoverable (`docs/features/approval-timeouts.md`).
@@ -52,21 +52,23 @@ A **decision item** is a durable Inbox row of the new kind `decision`. It
 belongs to the asking chat and never blocks a tool call. The agent raises it,
 then keeps working or ends its turn.
 
-| Field                  | Notes                                                                                                       |
-| ---------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `id`                   | `decision:<uuid>`, created by the server                                                                    |
-| `requestId`            | Supplied by the agent; an exact retry returns the same item                                                 |
-| `sessionId`, `seatId?` | The asking chat, plus its seat when the chat is a term or worker                                            |
-| `dedupeKey?`           | Short, stable key chosen by the agent, for example `cookie-max-age`. One open item per (seat or chat, key). |
-| `title`                | The question in 120 characters or fewer. The push shows it only with sensitive previews on (D2).            |
-| `context`              | Up to 2,000 characters of Markdown: why it matters, what each option costs, links                           |
-| `options`              | 0–4 `{id, label, detail?}`                                                                                  |
-| `recommendation?`      | `{optionId?, why}`; the UI highlights it                                                                    |
-| `allowFreeText`        | Default true                                                                                                |
-| `blocking`             | The asker cannot make progress without the answer. Used for sorting and for the push title.                 |
-| `status`               | `open` → `answered` \| `dismissed` \| `withdrawn`                                                           |
-| `answer?`              | `{optionId?, text?, at, via: 'push' \| 'inbox' \| 'chat'}`                                                  |
-| `delivery?`            | `{state: pending \| delivered \| failed \| uncertain, promptDeliveryId, recipientSessionId}`                |
+| Field                  | Notes                                                                                                            |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `id`                   | `decision:<uuid>`, created by the server                                                                         |
+| `requestId`            | Supplied by the agent; an exact retry returns the same item                                                      |
+| `sessionId`, `seatId?` | The asking chat, plus its seat when the chat is a term or worker                                                 |
+| `dedupeKey?`           | Short, stable key chosen by the agent, for example `cookie-max-age`. One open item per key in its scope (below). |
+| `revision`             | Increases on every in-place update. An answer names the revision it was given against.                           |
+| `title`                | The question in 120 characters or fewer. The push shows it only with sensitive previews on (D2).                 |
+| `context`              | Up to 2,000 characters of Markdown: why it matters, what each option costs, links                                |
+| `options`              | 0–4 `{id, label, detail?}`                                                                                       |
+| `recommendation?`      | `{optionId?, why}`; the UI highlights it                                                                         |
+| `allowFreeText`        | Default true                                                                                                     |
+| `blocking`             | The asker cannot make progress without the answer. Used for sorting and for the push title.                      |
+| `status`               | `open` → `answered` \| `dismissed` \| `withdrawn`                                                                |
+| `answer?`              | `{optionId?, text?, at, itemRevision, requestId, via: 'push' \| 'inbox'}`                                        |
+| `ledger?`              | Seat items only: `{state: pending \| recorded \| failed \| not_recorded, reason?}` (delivery step 5)             |
+| `delivery?`            | `{state: pending \| delivered \| failed \| uncertain, promptDeliveryId, recipientSessionId}`                     |
 
 Lifecycle and policy:
 
@@ -74,8 +76,17 @@ Lifecycle and policy:
   withdrawn. After 7 days it shows as stale (age only); nothing closes it
   automatically.
 - **De-dup.** Raising the same `dedupeKey` while an item is open updates it in
-  place and does not send a new push. A seat-level key is shared by the seat's
-  term chats, so a rotated term does not duplicate its predecessor's question.
+  place, increments `revision`, and does not send a new push.
+- **De-dup scope.** A seat's term chats share one key space, so a rotated term
+  does not duplicate its predecessor's question. A worker's keys are scoped to
+  its own chat and never merge with the term's items, even though the worker
+  carries the same `seatId`. Any other chat's keys are scoped to that chat.
+- **Answers bind to a revision.** Every answer carries the `itemRevision` it
+  was given against, from the sheet or the push payload. If the item has
+  changed since, the answer is refused with "This question changed. Review it
+  again". Nothing is saved or delivered, so an answer chosen for old text or
+  options never applies to new content. Answers are idempotent by
+  `requestId`: a repeat returns the first result.
 - **Withdraw.** The agent withdraws an item when it becomes moot. A withdrawn
   item leaves Needs you, and the history keeps it.
 - **Dismiss.** Dimitri can dismiss an item with an optional note. The asker
@@ -100,18 +111,35 @@ Lifecycle and policy:
 4. The item shows the delivery state: "Delivered to <chat>", "Waiting for
    <chat>" or "Not delivered — Retry". An uncertain delivery is reconciled by
    its delivery ID, never sent twice.
-5. **Seat items write the decisions row (shared with #1623 D-D1).** When
-   Dimitri answers a seat-scoped item, the same store transaction that records
-   the answer also appends the seat's `decisions` row:
-   - `by: Dimitri`, `at`, and his answer quoted verbatim (option label plus
-     free text);
-   - `source: {chatId, messageId, decisionItemId}`;
-   - written by the `decision-items` author.
+5. **Seat items write the decisions row (shared with #1623 D-D1).** The answer
+   lives in `notifications.db`, and seat ledgers live in a separate `seats.db`
+   with its own connection. One transaction cannot cover both. A ledger
+   refusal must also never block saving the answer. So:
+   - **Answer first.** Step 1 commits the answer and sets `ledger.state:
+pending`.
+   - **Then an idempotent ledger append.** The row key is
+     `decision-item:<decisionItemId>`, so a retry upserts the same row and
+     never duplicates it. It is written by the `decision-items` author as a
+     system writer (`system: true`). Like PR Watch evidence, it is exempt from
+     the decisions row cap, so `ledger_row_cap` cannot refuse it. Revision
+     conflicts reread and reapply.
+   - **Row content.** `by: Dimitri`, `at`, his answer quoted verbatim (option
+     label plus free text), and `source: {chatId, decisionItemId,
+promptDeliveryId}`. There is no `messageId`: an Inbox or push answer has
+     no chat message when it is saved.
+   - **Outcomes on the item.**
+     - "Recorded in <seat> decisions" (`recorded`).
+     - An archived seat: `not_recorded`, reason `seat_archived`, with no
+       retry. An archived seat's ledgers are read-only history.
+     - Any other failure, for example an I/O error: `failed`, with a bounded
+       automatic retry (1, 5 and 15 minutes), then a visible **Retry**. Each
+       failure is logged with stage `decision_ledger_append`, the item ID and
+       the seat ID.
 
-   This is his own words, so it is a record, not an inference. The term later
-   adds `why` and `scope` with a patch (#1623). A dismissal writes no row.
-   Chats outside a seat get no ledger row. One mechanism serves both specs:
-   this spec owns the answer path and its hook, and #1623 owns the ledger
+   The row is his own words, so it is a record, not an inference. The term
+   later adds `why` and `scope` with a patch (#1623). A dismissal writes no
+   row, and chats outside a seat get none. One mechanism serves both specs:
+   this spec owns the answer path and this append, and #1623 owns the ledger
    shape and the charter lines.
 
 ## Notifications and answering on iPhone
@@ -124,11 +152,19 @@ Lifecycle and policy:
   "Decision waiting · <seat>", or "Decision waiting · Mitzo" for a chat outside
   a seat. It never shows the question text. With previews on, the title is
   "Decision needed" or "Blocking decision" and the body is the item `title`.
-- **Push actions.** A new category, `DECISION`, has three buttons:
-  - **Accept recommendation**: shown only when a recommendation exists; requires
-    authentication.
-  - **Reply**: a text input, sent as free text.
+- **Push actions.** A new category, `DECISION`, has three buttons. Each uses
+  its own action ID, and the payload carries the item ID and `itemRevision`:
+  - **Accept recommendation** (`DECISION_ACCEPT_ACTION`): shown only when a
+    recommendation exists; requires authentication.
+  - **Reply** (`DECISION_REPLY_ACTION`): a text input, sent as free text.
   - **Open**: opens the item in the app.
+
+  Both answer actions post to the decision answer API, never to the chat.
+  The answer is then saved on the item first, bound to its revision, and
+  delivered once through the item's delivery record, exactly like an in-app
+  answer. The existing `REPLY_ACTION` sends text straight to the chat as a user
+  message. Using it would skip the item and could deliver the answer twice,
+  so it is not used.
 
   iOS categories are registered statically, so per-item option buttons would need
   a notification content extension. That is deferred.
@@ -172,11 +208,36 @@ they say:
 
 ## Migrating current card types
 
-| Card                                                     | Proposal                                                                                                                                                                                                                                                                                                                                                                  |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AskUserQuestion` (Claude) and native questions (Codex)  | Keep the 2-minute live card. At expiry, convert it into a decision item automatically: same question and options, `requestId` from the permission ID. The tool result tells the agent "Question saved for Dimitri; his answer will arrive as a message". A long TTL is rejected: it keeps the turn suspended, is lost on server restart, and still produces a stale card. |
-| Tool approvals                                           | Keep the 2-minute live card. An approval binds to one in-flight call and its scope fences. An expired approval appears in Needs you as "Approval timed out" with **Ask to retry**. That button sends the chat a message asking it to request approval again. It never grants anything after the fact.                                                                     |
-| Proposals (`TelosCreate*`, `StartSession`, seat binding) | Same as tool approvals at first. Later they can become decision items with a host-held proposal, because approval only has to stay valid against the proposal's current revision. Out of scope here.                                                                                                                                                                      |
+| Card                                                     | Proposal                                                                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AskUserQuestion` (Claude) and native questions (Codex)  | Keep the 2-minute live card; a long TTL is rejected because it keeps the turn suspended, is lost on server restart, and still produces a stale card. At expiry, a card converts into a decision item only when it **fits**, with `requestId` from the permission ID (see "Converting expired questions" below). A card that does not fit stays an "Unanswered question" row from #1619, answered in its chat. |
+| Tool approvals                                           | Keep the 2-minute live card. An approval binds to one in-flight call and its scope fences. An expired approval appears in Needs you as "Approval timed out" with **Ask to retry**. That button sends the chat a message asking it to request approval again. It never grants anything after the fact.                                                                                                         |
+| Proposals (`TelosCreate*`, `StartSession`, seat binding) | Same as tool approvals at first. Later they can become decision items with a host-held proposal, because approval only has to stay valid against the proposal's current revision. Out of scope here.                                                                                                                                                                                                          |
+
+### Converting expired questions
+
+- **Fits.** One question, at most 4 options, `multiSelect` false, and
+  `isSecret` not set. The item takes the question as `title`, its options as
+  `options`, and `allowFreeText` from the card.
+- **Does not fit.** A card with several questions, more than 4 options (Codex
+  allows 8), or `multiSelect` is not converted. No mapping would preserve its
+  meaning. It stays a #1619 "Unanswered question" row with its chat linked.
+- **`isSecret` is never converted.** A secret's answer must not be stored on
+  an Inbox row, delivered as a plain chat message, or shown on a lock screen.
+  It can be answered only through a live card. Its expired card leaves a #1619
+  row that names the chat but shows "A secret question expired" instead of the
+  prompt. That redaction ships with step 5.
+- **Claude.** The `AskUserQuestion` tool result at expiry says "Question saved
+  for Dimitri as a decision; his answer will arrive as a message". It says
+  this only when the card was converted. Otherwise the existing expiry result
+  is unchanged.
+- **Codex.** Native questions have no tool-result text channel: at expiry,
+  `server/codex-user-input.ts` must return the fixed `{answers: {}}` RPC shape,
+  and the host never fabricates an answer (`approval-timeouts.md`). The RPC
+  stays exactly as it is, and no expiry notice is sent; a notice would only wake
+  the chat with nothing to do. When Dimitri answers, the delivered message is
+  self-contained: `Dimitri answered your earlier question "<title>" (its card
+timed out): <answer>`.
 
 ## Delivery plan (small PRs, tests first)
 
@@ -188,11 +249,14 @@ they say:
    push is cancelled at expiry.
 2. Decision item store, `RaiseDecision` tool, and Needs you and Ledger
    projection. The charter lines land with #1623 slice D1.
-3. Answer API, the sheet in the app, wake-back through the session prompt
-   store, and the host-written decisions row for seat items (#1623 D-D1).
-4. iOS `DECISION` push category and its actions (needs a TestFlight build).
-5. Convert `AskUserQuestion` to a decision item at expiry, and add **Ask to
-   retry** for expired approvals.
+3. Answer API (revision-bound, idempotent), the sheet in the app, wake-back
+   through the session prompt store, and the follow-up decisions-row append
+   for seat items (#1623 D-D1).
+4. iOS `DECISION` push category with its own answer actions (needs a
+   TestFlight build).
+5. Convert fitting expired questions to decision items (Claude and Codex
+   rules above), redact expired `isSecret` rows, and add **Ask to retry** for
+   expired approvals.
 
 ## Decisions (answered)
 
