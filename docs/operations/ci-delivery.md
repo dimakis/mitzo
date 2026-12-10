@@ -589,13 +589,32 @@ notifications before the repair and verifies they no longer escape teardown.
 Review submissions, edits and dismissals, and PR opens, pushes and reopens
 targeting `main`, run the credential-free `Centaur review event` signal
 (`pull_request_review` and `pull_request`). Its completion wakes the
-default-branch Centaur status writer, which reconciles every open PR from
-canonical PRs and reports rather than trusting the signal's head, result or
-artifacts. The writer does not use `pull_request_target`: GitHub's default
-Actions policy, enforced on 2 December 2026, blocks that event in public
-repositories, and every such run ended in `startup_failure` with no jobs. Scheduled reconciliation is only a fallback;
-GitHub does not guarantee its requested interval. Both workflows must be accepted
-on the default branch before the bridge operates.
+default-branch Centaur status writer. A signal, comment or dispatch reconciles
+only its own PR (a fork signal is matched by head repository and branch),
+re-reading that PR and its reports through the API rather than trusting the
+signal's head, result or artifacts. Only the scheduled fallback, every 30
+minutes, reconciles every open PR. Re-reading every open PR on every event
+exhausted the rate limit of the single App installation shared by every gated
+repository on 9 December 2026 (about 434 reads per run here). Status reads take
+one page. Concurrency groups are namespaced: `centaur-status-writer-pr-<number>`,
+`-fork-<head repository>-<branch>`, `-schedule` and `-unresolved`. A newer wake
+replaces only an older wake for the same PR, and no branch name can reach
+another namespace, so no PR event can cancel another PR's wake or the scheduled
+run. Because the schedule and an event run can overlap on one PR, each status
+records in its target URL when its reading started (GitHub's `Date` header on the
+PR read, one clock for every runner). A later reading's status is never
+overwritten by an earlier one, so a deleted or edited report is still picked up;
+within the same second the stricter verdict wins. An unchanged verdict is never
+rewritten (rewrites would spend the shared quota and approach GitHub's
+1000-statuses-per-commit cap), so before publishing `success` the writer re-reads
+the reports and publishes only if the approving report is still the latest and
+unchanged. The scheduled run is best-effort; GitHub can delay it.
+
+The writer does not use `pull_request_target`: GitHub's default Actions policy,
+enforced on 2 December 2026, blocks that event in public repositories, and every
+such run ended in `startup_failure` with no jobs. GitHub does not guarantee the
+scheduled interval. Both workflows must be accepted on the default branch before
+the bridge operates.
 
 The optional `PR landing request` / `PR landing reconciliation` workflows retain
 an explicitly authorized merge independently of the chat agent. Implementation,

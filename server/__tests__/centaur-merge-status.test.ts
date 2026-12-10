@@ -21,18 +21,29 @@ const review = {
 
 // PR numbers the writer fetched, in order, during the latest execute().
 const reconciled: number[] = [];
+// When the harness's GitHub says each PR was read (whole seconds, as in Date).
+const readAt = Date.parse('2026-10-09T12:00:00Z');
 // 1-based index of a status write that fails (0: none), reset by each test.
 let failingWrite = 0;
 // Status writes attempted during the latest execute(), including a failed one.
 let attemptedWrites = 0;
 // When true, listing open PRs fails (transient error or rate limit).
 let failingList = false;
-// Run warnings (core.warning) emitted during the latest execute().
+// Reviews returned from the second review read onward (null: unchanged), to
+// model a review changing while a run is in flight.
+let laterReviews: Partial<typeof review>[] | null = null;
+// Run warnings (core.warning) and notices (core.notice) from the latest execute().
 const warnings: string[] = [];
+const notices: string[] = [];
+// API cost of the latest execute(): open-PR list calls and status-page reads.
+const calls = { lists: 0, statusReads: 0 };
+// Parameters of each open-PR list call during the latest execute().
+const listParams: Record<string, unknown>[] = [];
 beforeEach(() => {
   failingWrite = 0;
   attemptedWrites = 0;
   failingList = false;
+  laterReviews = null;
 });
 
 async function execute(
@@ -49,13 +60,18 @@ async function execute(
   const statuses: { state: string; sha: string; context: string }[] = [];
   reconciled.length = 0;
   let reads = 0;
+  let reviewReads = 0;
   let writes = 0;
   const github = {
     rest: {
       pulls: {
         get: async ({ pull_number }: { pull_number: number }) => {
           reconciled.push(pull_number);
-          return { data: { state: 'open', head: { sha: reads++ ? next : current } } };
+          // GitHub's Date header marks when the PR was read (readAt).
+          return {
+            headers: { date: new Date(readAt).toUTCString() },
+            data: { state: 'open', head: { sha: reads++ ? next : current } },
+          };
         },
         listReviews: 'reviews',
         list: 'pulls',
@@ -63,7 +79,12 @@ async function execute(
       issues: { listComments: 'comments' },
       // Real Octokit method names only: a misspelled method is undefined here too.
       repos: {
-        listCommitStatusesForRef: 'statuses',
+        // One page (newest first) per PR: never paginated, so commits carrying
+        // hundreds of old duplicate statuses cost one read, not nine.
+        listCommitStatusesForRef: async () => {
+          calls.statusReads++;
+          return { data: previous };
+        },
         createCommitStatus: async (status: (typeof statuses)[number]) => {
           attemptedWrites = ++writes;
           if (writes === failingWrite) {
@@ -73,21 +94,27 @@ async function execute(
         },
       },
     },
-    paginate: async (endpoint: string) => {
+    paginate: async (endpoint: string, params?: Record<string, unknown>) => {
+      if (endpoint === 'pulls') {
+        calls.lists++;
+        listParams.push(params ?? {});
+      }
       if (endpoint === 'pulls' && failingList) throw new Error('Server Error');
-      return endpoint === 'statuses'
-        ? previous
-        : endpoint === 'reviews'
-          ? records
-          : endpoint === 'pulls'
-            ? openPulls
-            : [];
+      if (endpoint === 'reviews') return reviewReads++ && laterReviews ? laterReviews : records;
+      return endpoint === 'pulls' ? openPulls : [];
     },
   };
   warnings.length = 0;
+  notices.length = 0;
+  calls.lists = 0;
+  calls.statusReads = 0;
+  listParams.length = 0;
   await new Script(`(async () => {${script}})()`).runInNewContext({
     github,
-    core: { warning: (message: string) => warnings.push(String(message)) },
+    core: {
+      warning: (message: string) => warnings.push(String(message)),
+      notice: (message: string) => notices.push(String(message)),
+    },
     process: {
       env: { CENTAUR_STATUS_APP_LOGIN: 'centaur-status[bot]', CENTAUR_REVIEWER_LOGIN: reviewer },
     },
@@ -161,7 +188,7 @@ it('isolates the status identity and serializes every trigger', () => {
   expect(gate).toContain('environment: centaur-status-writer');
   expect(gate).toContain('actions/create-github-app-token@v2');
   expect(gate).toContain('github-token: ${{ steps.status-token.outputs.token }}');
-  expect(gate).toContain('group: centaur-status-writer');
+  expect(gate).toContain('centaur-status-writer-${{');
   expect(gate).toContain('cancel-in-progress: false');
 });
 
@@ -172,30 +199,95 @@ it('places the writer concurrency group on the admitted job, not the workflow', 
   const gate = readFileSync('.github/workflows/centaur-gate.yml', 'utf8');
   expect(gate).not.toMatch(/^concurrency:/m);
   expect(gate).toMatch(
-    /\n {2}centaur:\n[\s\S]*?\n {4}concurrency:\n {6}group: centaur-status-writer\n {6}cancel-in-progress: false\n/,
+    /\n {2}centaur:\n[\s\S]*?\n {4}concurrency:\n {6}group: >-\n {8}centaur-status-writer-\$\{\{[\s\S]*?\}\}\n {6}cancel-in-progress: false\n/,
   );
 });
+
+const threeOpen = [{ number: 704 }, { number: 705 }, { number: 706 }];
 
 it.each([
   [{ pull_request: { number: 705 } }],
   [{ issue: { number: 705, pull_request: {} } }],
   [{ inputs: { pr_number: '705' } }],
-])('reconciles every open PR on a targeted run, target first (%j)', async (event) => {
-  // GitHub keeps one pending run per concurrency group and a newer pending run
-  // cancels it. A targeted run that replaces a queued review wake must still
-  // cover the PR that wake was for.
+  [{ workflow_run: { event: 'pull_request', pull_requests: [{ number: 705 }] } }],
+  [{ workflow_run: { event: 'pull_request_review', pull_requests: [{ number: 705 }] } }],
+])('reconciles only the event PR and never lists open PRs (%j)', async (event) => {
+  // Every run used to re-read every open PR through the one shared App
+  // installation: ~434 reads per run on this repo, which exhausted the
+  // installation's rate limit (9 Dec 2026). An event now costs only its PR.
+  const statuses = await execute([review], head, head, '', event, [], threeOpen);
+  expect([...new Set(reconciled)]).toEqual([705]);
+  expect(statuses).toHaveLength(1);
+  expect(calls.lists).toBe(0);
+  expect(calls.statusReads).toBe(1);
+});
+
+it('resolves a fork signal to its PR with one filtered list call', async () => {
+  // GitHub omits pull_requests for fork signals; the head repository and
+  // branch identify the PR, and the writer re-reads it from the API.
   const statuses = await execute(
     [review],
     head,
     head,
     '',
-    event,
+    {
+      workflow_run: {
+        event: 'pull_request',
+        pull_requests: [],
+        head_repository: { full_name: 'fork/mitzo' },
+        head_branch: 'topic',
+      },
+    },
     [],
-    [{ number: 704 }, { number: 705 }, { number: 706 }],
+    [
+      { number: 704, head: { ref: 'topic', repo: { full_name: 'fork/mitzo' } } },
+      ...threeOpen.slice(1),
+    ],
   );
-  expect(reconciled[0]).toBe(705);
+  expect([...new Set(reconciled)]).toEqual([704]);
+  expect(statuses).toHaveLength(1);
+  expect(calls.lists).toBe(1);
+  // The head filter must reach GitHub, or the lookup pages every open PR again.
+  expect(listParams[0]).toMatchObject({ state: 'open', head: 'fork:topic' });
+});
+
+it('does nothing, visibly, for a signal it cannot resolve to a PR', async () => {
+  // Cheaper than a full reconcile; the scheduled run is the fallback.
+  const statuses = await execute(
+    [review],
+    head,
+    head,
+    '',
+    { workflow_run: { event: 'pull_request', pull_requests: [] } },
+    [],
+    threeOpen,
+  );
+  expect(statuses).toEqual([]);
+  expect(reconciled).toEqual([]);
+  expect(notices).toEqual([
+    'Centaur status: signal names no open PR; the scheduled reconciliation covers it',
+  ]);
+});
+
+it('reconciles every open PR only on the scheduled fallback, one status page each', async () => {
+  const statuses = await execute(
+    [review],
+    head,
+    head,
+    '',
+    { schedule: '*/30 * * * *' },
+    [],
+    threeOpen,
+  );
   expect([...new Set(reconciled)].sort()).toEqual([704, 705, 706]);
   expect(statuses).toHaveLength(3);
+  expect(calls.lists).toBe(1);
+  expect(calls.statusReads).toBe(3);
+});
+
+it('runs the fallback every 30 minutes, not every 5', () => {
+  const gate = readFileSync('.github/workflows/centaur-gate.yml', 'utf8');
+  expect(gate).toMatch(/\n {2}schedule:\n {4}- cron: '\*\/30 \* \* \* \*'\n/);
 });
 
 it('calls only Octokit REST methods that exist', () => {
@@ -226,44 +318,24 @@ it('keeps reconciling other PRs when one status write fails, then fails visibly'
   expect(attemptedWrites).toBe(3);
 });
 
-it('still reconciles the targeted PR when listing open PRs fails, and warns', async () => {
-  // Before reconcile-all, a targeted run never listed PRs; a transient list
-  // failure must not cost the targeted wake its status, nor fail the target
-  // PR's own `centaur` check. It is a visible run warning instead.
-  failingList = true;
-  await execute([review], head, head, '', { pull_request: { number: 705 } });
-  expect([...new Set(reconciled)]).toEqual([705]);
-  expect(attemptedWrites).toBe(1);
-  // No PR failed: the diagnostic must not count the list failure as one.
-  expect(warnings).toEqual([
-    'Centaur status reconciliation failed: open PR list failed (Server Error); 0 PR(s) failed',
-  ]);
-});
-
 it('fails a full run when the open PR list fails', async () => {
   failingList = true;
   await expect(execute([review], head, head, '', {})).rejects.toThrow('open PR list failed');
   expect(reconciled).toEqual([]);
 });
 
-it('warns instead of failing the targeted check when another PR fails', async () => {
-  // A targeted run's job is a check on the target PR. Another PR's failure
-  // (#1204 is permanently at GitHub's status cap) must not turn every PR's
-  // check red; it is a visible warning on the run instead.
-  failingWrite = 2;
-  await execute(
-    [review],
-    head,
-    head,
-    '',
-    { pull_request: { number: 705 } },
-    [],
-    [{ number: 704 }, { number: 706 }],
-  );
-  expect(reconciled[0]).toBe(705);
-  expect(warnings).toHaveLength(1);
-  expect(warnings[0]).toMatch(/#704.*maximum/);
-  expect(warnings[0]).not.toContain('#705');
+it('fails a fork signal run when its PR lookup fails', async () => {
+  failingList = true;
+  await expect(
+    execute([review], head, head, '', {
+      workflow_run: {
+        event: 'pull_request',
+        pull_requests: [],
+        head_repository: { full_name: 'fork/mitzo' },
+        head_branch: 'topic',
+      },
+    }),
+  ).rejects.toThrow('open PR list failed');
 });
 
 it("fails the targeted run when the target PR's own write fails", async () => {
@@ -346,11 +418,133 @@ it('still rejects findings with blockers, critical findings or a non-merge verdi
   }
 });
 
-const prior = (state: string, login = 'centaur-status[bot]') => ({
+const prior = (state: string, login = 'centaur-status[bot]', rev?: number) => ({
   state,
   context: 'Centaur final LGTM',
   creator: { login },
+  ...(rev === undefined
+    ? {}
+    : { target_url: `https://github.com/dimakis/mitzo/pull/704#centaur-rev=${rev}` }),
 });
+
+// When the run read the PR: GitHub's Date header in the harness, in ms.
+const rev = readAt;
+
+it.each([
+  // A status from a later reading is never overwritten by an earlier one (the
+  // scheduled run and an event run may overlap on one PR).
+  [prior('failure', undefined, rev + 1000), 'success', false],
+  [prior('success', undefined, rev + 1000), 'failure', false],
+  // A status from an earlier reading is replaced, whatever it said: this covers
+  // a deleted LGTM comment and a review edited to a clean LGTM, neither of
+  // which makes a report timestamp newer.
+  [prior('failure', undefined, rev - 1000), 'success', true],
+  [prior('success', undefined, rev - 1000), 'pending', true],
+  // Same second (the Date header has second resolution): stricter wins.
+  [prior('success', undefined, rev), 'failure', true],
+  [prior('failure', undefined, rev), 'success', false],
+  // Legacy statuses without a revision are replaced when they differ.
+  [prior('failure'), 'success', true],
+  [prior('success'), 'success', false],
+  // An unchanged verdict is never rewritten, whatever its revision: rewriting
+  // it every run would spend the shared quota and pile up statuses towards
+  // GitHub's 1000-per-commit cap.
+  [prior('success', undefined, rev - 1000), 'success', false],
+  [prior('failure', undefined, rev - 1000), 'failure', false],
+  [prior('pending', undefined, rev - 1000), 'pending', false],
+] as const)('orders status writes by reading time %#', async (existing, mine, writes) => {
+  const records =
+    mine === 'pending'
+      ? []
+      : [mine === 'failure' ? { ...review, body: body.replace('`merge`', '`fix`') } : review];
+  const statuses = await execute(records, head, head, '', {}, [existing]);
+  expect(statuses.length > 0).toBe(writes);
+  if (writes) {
+    expect(statuses.at(-1)?.state).toBe(mine);
+    expect((statuses.at(-1) as { target_url?: string }).target_url).toMatch(
+      new RegExp(`#centaur-rev=${rev}$`),
+    );
+  }
+});
+
+it('never publishes success once the approving report has changed mid-run', async () => {
+  // Unchanged verdicts are not rewritten, so a newer run that agrees with the
+  // existing failure leaves no newer revision behind. An overlapping older
+  // reading that saw the LGTM before it was dismissed must therefore re-check
+  // the report before it may publish success.
+  laterReviews = [{ ...review, state: 'DISMISSED' }];
+  const statuses = await execute([review], head, head, '', {}, [
+    prior('failure', undefined, rev - 1000),
+  ]);
+  expect(statuses).toEqual([]);
+});
+
+it('publishes success when the approving report is unchanged on re-check', async () => {
+  const statuses = await execute([review], head, head, '', {}, [
+    prior('failure', undefined, rev - 1000),
+  ]);
+  expect(statuses.map((s) => s.state)).toEqual(['success']);
+});
+
+it('withdraws success when the LGTM report is deleted', async () => {
+  // No approving report remains on record, so the earlier success must not
+  // survive (branch protection would allow a UI merge).
+  const statuses = await execute([], head, head, '', {}, [
+    prior('success', undefined, rev - 60_000),
+  ]);
+  expect(statuses.at(-1)?.state).toBe('pending');
+});
+
+const forkSignal = (branch: string) => ({
+  workflow_run: {
+    pull_requests: [],
+    head_repository: { full_name: 'fork/mitzo' },
+    head_branch: branch,
+  },
+});
+
+it.each([
+  ['schedule', {}, 'centaur-status-writer-schedule'],
+  ['issue_comment', { issue: { number: 7 } }, 'centaur-status-writer-pr-7'],
+  ['workflow_dispatch', { inputs: { pr_number: '7' } }, 'centaur-status-writer-pr-7'],
+  [
+    'workflow_run',
+    { workflow_run: { pull_requests: [{ number: 7 }] } },
+    'centaur-status-writer-pr-7',
+  ],
+  // Fork signals carry no PR number: their own namespace keeps a branch named
+  // "schedule", "pr-7" or "7" from cancelling the fallback or a PR's wake,
+  // and the head repository separates forks sharing a branch name.
+  ['workflow_run', forkSignal('topic'), 'centaur-status-writer-fork-fork/mitzo-topic'],
+  ['workflow_run', forkSignal('schedule'), 'centaur-status-writer-fork-fork/mitzo-schedule'],
+  ['workflow_run', forkSignal('pr-7'), 'centaur-status-writer-fork-fork/mitzo-pr-7'],
+  ['workflow_run', forkSignal('7'), 'centaur-status-writer-fork-fork/mitzo-7'],
+  ['workflow_run', { workflow_run: { pull_requests: [] } }, 'centaur-status-writer-unresolved'],
+])(
+  'keeps wakes for different PRs and the fallback in separate groups (%s)',
+  (name, event, group) => {
+    // GitHub keeps one pending job per group and a newer one cancels it. With
+    // one shared group a later PR event could cancel the pending scheduled
+    // fallback or another PR's wake; per-PR groups confine replacement to a
+    // newer wake for the same PR.
+    const gate = readFileSync('.github/workflows/centaur-gate.yml', 'utf8');
+    const expression = gate.match(/ {6}group: >-\n([\s\S]+?)\n {6}cancel-in-progress/)![1];
+    const [prefix, rest] = expression.trim().replace(/\s+/g, ' ').split('${{');
+    // GitHub yields null for missing properties; optional chaining matches it.
+    const js = rest!
+      .slice(0, rest!.lastIndexOf('}}'))
+      .replace(/\./g, '?.')
+      .replace(/\[0\]/g, '?.[0]')
+      .replace('github?.event_name', 'github.event_name');
+    const value = new Script(`String(${js})`).runInNewContext({
+      github: { event_name: name, event },
+      // GitHub's format(): positional {N} placeholders.
+      format: (text: string, ...args: unknown[]) =>
+        text.replace(/\{(\d+)\}/g, (_: string, i: string) => String(args[Number(i)])),
+    });
+    expect(prefix + value).toBe(group);
+  },
+);
 it('does not consume status quota for unchanged periodic verdicts', async () => {
   expect(await execute([review], head, head, '', {}, [prior('success')])).toEqual([]);
   expect(await execute([], head, head, '', {}, [prior('pending')])).toEqual([]);
@@ -449,7 +643,11 @@ it.each(['COMMENTED', 'DISMISSED'])(
   'recomputes %s reviews from the API despite forged bridge payload',
   async (state) => {
     const statuses = await execute([{ ...review, state }], head, head, '', {
-      workflow_run: { pull_requests: [], head_sha: 'b'.repeat(40), conclusion: 'success' },
+      workflow_run: {
+        pull_requests: [{ number: 704 }],
+        head_sha: 'b'.repeat(40),
+        conclusion: 'success',
+      },
     });
     expect(statuses.at(-1)?.state).toBe(state === 'DISMISSED' ? 'failure' : 'success');
     expect(statuses.at(-1)?.sha).toBe(head);
