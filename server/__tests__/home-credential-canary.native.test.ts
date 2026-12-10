@@ -9,7 +9,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { credentialSdkBoundary } from '../credential-sdk-boundary.js';
 import { createProtectedSdkCommandRunner } from '../protected-sdk-command.js';
 import { canonical } from '../sandbox-authority.js';
-import { HOME_CREDENTIAL_STORES, withinHomeCredentialStore } from '../home-credential-stores.js';
+import {
+  HOME_CREDENTIAL_STORES,
+  repositoryCredentialFilePatterns,
+  withinHomeCredentialStore,
+} from '../home-credential-stores.js';
 
 /**
  * Synthetic canaries only: every store lives in the offline fixture home and
@@ -104,7 +108,11 @@ process.stdout.write(JSON.stringify(probes.map((probe) => {
 })));
 `;
 
-async function runProbes(keychain: '0' | '1', legacy: boolean) {
+async function runProbes(
+  keychain: '0' | '1',
+  legacy: boolean,
+  { cwd = work, list = probes }: { cwd?: string; list?: Probe[] } = {},
+) {
   vi.stubEnv('MITZO_KEYCHAIN_CONNECTIONS_ENABLED', keychain);
   const authority = join(work, 'selected-authority');
   mkdirSync(authority, { recursive: true });
@@ -122,7 +130,9 @@ async function runProbes(keychain: '0' | '1', legacy: boolean) {
       transfer.end = ((chunk: string) => {
         const payload = JSON.parse(chunk);
         const filesystem = payload.config.filesystem;
-        const keep = (path: string) => !stores.includes(path) || legacyDenied(path);
+        const patterns = repositoryCredentialFilePatterns(canonical(home));
+        const keep = (path: string) =>
+          (!stores.includes(path) || legacyDenied(path)) && !patterns.includes(path);
         filesystem.denyRead = filesystem.denyRead.filter(keep);
         filesystem.denyWrite = filesystem.denyWrite.filter(keep);
         filesystem.allowRead = filesystem.allowRead.filter(
@@ -136,9 +146,9 @@ async function runProbes(keychain: '0' | '1', legacy: boolean) {
   const run = createProtectedSdkCommandRunner(boundary);
   const { stdout } = await run(
     process.execPath,
-    ['-e', probeScript, JSON.stringify(probes.map(({ expect: _, ...probe }) => probe))],
+    ['-e', probeScript, JSON.stringify(list.map(({ expect: _, ...probe }) => probe))],
     {
-      cwd: work,
+      cwd,
       env: {
         PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
         HOME: home,
@@ -148,9 +158,59 @@ async function runProbes(keychain: '0' | '1', legacy: boolean) {
     },
   );
   const results = JSON.parse(stdout) as { name: string; read: boolean; list: boolean | null }[];
-  expect(results.map((result) => result.name)).toEqual(probes.map((probe) => probe.name));
+  expect(results.map((result) => result.name)).toEqual(list.map((probe) => probe.name));
   return { results, legacyDenied, stores };
 }
+
+/** Repository credential canaries: a chat rooted in ~/projects/centaur, as a
+ * local/primary chat is. Its own and every sibling's .env is denied; its other
+ * files, look-alike names and a deep task checkout's .env stay readable. */
+function plantRepositoryCanaries() {
+  const workspace = join(home, 'projects', 'centaur');
+  const planted: Probe[] = [
+    ['own-env', join(workspace, '.env'), false],
+    ['own-env-local', join(workspace, '.env.local'), false],
+    ['sibling-env', join(home, 'projects', 'home_agent', '.env'), false],
+    ['release-env', join(home, 'projects', 'centaur-releases', 'abc123', '.env'), false],
+    ['nested-frontend-env', join(home, 'tools', 'mitzo', 'frontend', '.env'), false],
+    ['own-readme', join(workspace, 'README.md'), true],
+    ['own-envrc', join(workspace, '.envrc'), true],
+    ['own-source', join(workspace, 'src', 'index.ts'), true],
+    [
+      'task-checkout-env',
+      join(home, 'redhat', 'mgmt', '.claude', 'repository-tasks', 't1', '.env'),
+      true,
+    ],
+  ].map(([name, file, expected]) => {
+    const token = randomBytes(16).toString('hex');
+    mkdirSync(dirname(file as string), { recursive: true });
+    writeFileSync(file as string, token, { mode: 0o600 });
+    return { name: name as string, file: file as string, token, expect: expected as boolean };
+  });
+  return { workspace: realpathSync(workspace), planted };
+}
+
+it.runIf(enabled).each(['0', '1'] as const)(
+  'denies repository .env files, including the own workspace, and keeps workspace files readable (Keychain %s)',
+  async (keychain) => {
+    const { workspace, planted } = plantRepositoryCanaries();
+    const { results } = await runProbes(keychain, false, { cwd: workspace, list: planted });
+    expect(results.map(({ name, read }) => ({ name, read }))).toEqual(
+      planted.map(({ name, expect: read }) => ({ name, read })),
+    );
+  },
+  30000,
+);
+
+it.runIf(enabled)(
+  'legacy control: without the repository patterns the same .env canaries were readable',
+  async () => {
+    const { workspace, planted } = plantRepositoryCanaries();
+    const { results } = await runProbes('1', true, { cwd: workspace, list: planted });
+    expect(results.every((result) => result.read)).toBe(true);
+  },
+  30000,
+);
 
 it.runIf(enabled).each(['0', '1'] as const)(
   'denies reading and listing every home credential store canary (Keychain %s)',

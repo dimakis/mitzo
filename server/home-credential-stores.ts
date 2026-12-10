@@ -137,6 +137,37 @@ export function operatorCredentialStoreRoots(home: string = homedir()): string[]
   ];
 }
 
+/**
+ * Deepest level below $HOME at which repository credential files are denied:
+ * 3 covers `~/projects/centaur/.env`, `~/projects/centaur-releases/<id>/.env`
+ * and `~/tools/mitzo/frontend/.env`. Task checkouts live deeper (for example
+ * `~/<repo>/.claude/repository-tasks/<id>` or `~/.local/share/mitzo/ordinary-
+ * tasks/<id>`), so their own files stay readable.
+ */
+export const REPOSITORY_CREDENTIAL_FILE_DEPTH = 3;
+
+/**
+ * Read-deny globs for `.env` and `.env.*` files in the operator's repositories
+ * under $HOME (incident centaur-pat-readable-from-sandboxes: another
+ * repository's .env held a GitHub token). Each `*` is one whole path segment,
+ * so the patterns match `<home>/.env`, `<home>/a/.env`, ... down to
+ * REPOSITORY_CREDENTIAL_FILE_DEPTH segments; `.envrc` and other names do not
+ * match. They apply regardless of the chat's workspace: a chat rooted in a
+ * repository cannot read that repository's credential file either. Templates
+ * such as `.env.example` are denied too; a deny glob has no exceptions.
+ * `home` must be canonical and free of glob characters.
+ */
+export function repositoryCredentialFilePatterns(home: string): string[] {
+  if (!isAbsolute(home) || /[\\*?[\]{}]/.test(home))
+    throw Error('Repository credential patterns need a literal absolute home');
+  const patterns: string[] = [];
+  for (let depth = 0; depth <= REPOSITORY_CREDENTIAL_FILE_DEPTH; depth++) {
+    const base = join(home, ...Array<string>(depth).fill('*'));
+    patterns.push(join(base, '.env'), join(base, '.env.*'));
+  }
+  return patterns;
+}
+
 /** True when `path` is one of `roots` or lies inside one. Callers pass
  * canonical paths for both sides. */
 export function withinHomeCredentialStore(path: string, roots: readonly string[]): boolean {

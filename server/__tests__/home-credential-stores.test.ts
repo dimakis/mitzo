@@ -1,6 +1,6 @@
 import { resetOfflineUserEnvironment } from './fixtures/offline-user-home.js';
 import { sdkLaunchChild, sdkLaunchPayload } from './fixtures/sdk-launch-child.js';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -15,7 +15,9 @@ import {
   HOME_CREDENTIAL_STORES,
   MAX_NATIVE_POLICY_ROOTS,
   homeCredentialStoreRoots,
+  repositoryCredentialFilePatterns,
 } from '../home-credential-stores.js';
+import { deniedByReadPattern } from '../repository-read-denials.js';
 import { nativeGrantFence } from '../codex-native-grant-fence.js';
 import { NativeApprovalRequestSchema } from '../codex-native-permission-protocol.js';
 import { existsSync } from 'node:fs';
@@ -28,6 +30,17 @@ vi.mock('node:child_process', async (original) => ({
 vi.mock('@anthropic-ai/sandbox-runtime', () => ({
   SandboxManager: { checkDependencies: () => ({ errors: [], warnings: [] }) },
 }));
+const boundaryWarn = vi.hoisted(() => vi.fn());
+vi.mock('../logger.js', async (original) => {
+  const actual = await original<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) =>
+      module === 'credential-sdk-boundary'
+        ? { warn: boundaryWarn, info: vi.fn(), debug: vi.fn(), error: vi.fn() }
+        : actual.createLogger(module),
+  };
+});
 
 // The finding that motivated this catalog (5 Dec 2026): these were listable
 // from a live chat. They must stay denied on every route.
@@ -60,7 +73,12 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function sdkPolicy(env: NodeJS.ProcessEnv, keychain: '0' | '1', writeRoots: string[] = []) {
+function sdkPolicy(
+  env: NodeJS.ProcessEnv,
+  keychain: '0' | '1',
+  writeRoots: string[] = [],
+  cwd?: string,
+) {
   vi.stubEnv('MITZO_KEYCHAIN_CONNECTIONS_ENABLED', keychain);
   const boundary = credentialSdkBoundary('darwin', writeRoots);
   expect(boundary).toBeDefined();
@@ -68,6 +86,7 @@ function sdkPolicy(env: NodeJS.ProcessEnv, keychain: '0' | '1', writeRoots: stri
     command: '/usr/bin/true',
     args: [],
     env,
+    ...(cwd ? { cwd } : {}),
     signal: new AbortController().signal,
   });
   const payload = sdkLaunchPayload(mocked.spawn.mock.results.at(-1)!.value);
@@ -115,6 +134,62 @@ it.each(['0', '1'] as const)(
       expect(filesystem.denyWrite).toContain(canonical(join(homedir(), '.config', 'gh')));
     } finally {
       rmSync(accounts, { recursive: true, force: true });
+      rmSync(authority, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each(['0', '1'] as const)(
+  'SDK chat sandbox (Keychain %s) denies repository .env files, even in its own workspace',
+  (keychain) => {
+    // A local/primary chat rooted in the repository whose .env holds a token.
+    // One workspace per case: the diagnostic is reported once per process.
+    const workspace = join(homedir(), 'projects', `centaur-${keychain}`);
+    mkdirSync(workspace, { recursive: true });
+    for (const name of ['.env', '.env.local', '.envrc', 'README.md'])
+      writeFileSync(join(workspace, name), 'synthetic');
+    const authority = join(homedir(), 'selected-authority');
+    mkdirSync(authority, { recursive: true });
+    try {
+      const { filesystem, projection } = sdkPolicy(
+        {},
+        keychain,
+        keychain === '0' ? [authority] : [],
+        workspace,
+      );
+      const patterns = repositoryCredentialFilePatterns(canonical(homedir()));
+      expect(filesystem.denyRead).toEqual(expect.arrayContaining(patterns));
+      expect(filesystem.denyWrite).toEqual(expect.arrayContaining(patterns));
+      expect(projection.deniedReadPatterns).toEqual(expect.arrayContaining(patterns));
+      // No re-allowance opens a matched file: the workspace is writable and
+      // default-readable, but nothing in allowRead falls under the patterns.
+      expect(filesystem.allowWrite).toContain(canonical(workspace));
+      const denied = (path: string) =>
+        patterns.some((pattern) => deniedByReadPattern(pattern, path));
+      expect(filesystem.allowRead!.filter(denied)).toEqual([]);
+      expect(denied(join(canonical(workspace), '.env'))).toBe(true);
+      expect(denied(join(canonical(workspace), 'README.md'))).toBe(false);
+      // Sanitized, names only, once per workspace.
+      expect(boundaryWarn).toHaveBeenCalledWith(
+        'SDK sandbox denies repository credential files in its workspace',
+        {
+          stage: 'sdk_launch',
+          code: 'sdk_workspace_credential_files_denied',
+          workspace: canonical(workspace),
+          files: ['.env', '.env.local'],
+        },
+      );
+      const reports = boundaryWarn.mock.calls.filter(
+        ([, fields]) => fields?.code === 'sdk_workspace_credential_files_denied',
+      ).length;
+      sdkPolicy({}, keychain, keychain === '0' ? [authority] : [], workspace);
+      expect(
+        boundaryWarn.mock.calls.filter(
+          ([, fields]) => fields?.code === 'sdk_workspace_credential_files_denied',
+        ),
+      ).toHaveLength(reports);
+    } finally {
+      rmSync(join(homedir(), 'projects'), { recursive: true, force: true });
       rmSync(authority, { recursive: true, force: true });
     }
   },
