@@ -572,7 +572,8 @@ jobs:
   native:
     needs: [changes, preflight, frontend-build]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
-    name: Native Swift tests and builds
+    # Path filtered, so not the required context: native-validation reports it.
+    name: Native Swift tests and builds (macOS)
     # Opt-in operator runner for same-repository PRs only; main and forks stay hosted.
     runs-on: ${{ vars.MITZO_MACOS_SELF_HOSTED == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","macOS","ARM64","mitzo-ci"]') || 'macos-26' }}
     # Cold boot, first launch and WebKit readiness have separate bounded waits.
@@ -656,6 +657,25 @@ jobs:
           path: test-results/native-notification/
           retention-days: 7
           if-no-files-found: warn
+
+  # The required `Native Swift tests and builds` context. The macOS job above is
+  # skipped when no native files change (or until a landing candidate), and the
+  # merge gate refuses a skipped required check, so docs-only PRs could never
+  # land. This Linux job always reports: success when native is not selected or
+  # the selected macOS run succeeded, failure otherwise. No macOS runner cost.
+  native-validation:
+    name: Native Swift tests and builds
+    needs: [changes, native]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Require the selected native run
+        env:
+          CI_NATIVE_NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-native-gate.mjs
 
   ordinary-journey:
     needs: [changes, preflight]
@@ -862,7 +882,9 @@ jobs:
           NODE
       - name: Publish native operator CPU hotspots
         if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
-        run: node scripts/ci-cpu-profile-hotspots.mjs test-results/native-operator-cpu qualified-local-repository-materializer
+        # Also rank the callers of the outermost currency fences, to find the
+        # loop that multiplies them during the materializer's second preparation.
+        run: node scripts/ci-cpu-profile-hotspots.mjs test-results/native-operator-cpu qualified-local-repository-materializer server/frozen-host-codex-bootstrap.ts,server/prepared-repository-barrier-read.ts,server/local-repository-native-reader.ts
       - name: Retain native operator CPU profiles
         if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
