@@ -131,6 +131,18 @@ describe('seat charters', () => {
     expect(DEFAULT_WORKER_CHARTER).toContain('do not assume the gate checks it');
   });
 
+  it('tells workers to keep the handover fields a successor resumes from', () => {
+    for (const part of [
+      'landing',
+      'updateBranchHead',
+      'rerunsUsed',
+      'branches',
+      'openFindings',
+      'a successor resumes from this row alone',
+    ])
+      expect(DEFAULT_WORKER_CHARTER).toContain(part);
+  });
+
   it('tells the Mitzo term its job, loop and what effective ledger rows look like', () => {
     const mitzo = DEFAULT_SEAT_CHARTERS.mitzo;
     for (const part of [

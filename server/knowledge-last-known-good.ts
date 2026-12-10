@@ -176,17 +176,15 @@ export function lastKnownGoodKnowledgeStore(
   const now = options.now ?? Date.now;
   let failure: { since: number; reason: string } | undefined;
   let latest: KnowledgeFreshness | undefined;
-  // Convergence under rapid change: concurrent turns and prewarm race to the
-  // publisher, and their completions can arrive in any order. Only the attempt
-  // that started last may change host state (freshness, failure age and the
-  // retained record), so a slow, superseded attempt never regresses it.
+  // Convergence under rapid change. Fresh reconciliations run one at a time (see
+  // `run`), so each completes in start order and decides host state (freshness,
+  // failure age and the retained record). Prewarm runs beside them and observes
+  // a snapshot without the freshness barrier: its failure marks host state stale
+  // only if no reconciliation that started after it has already applied, and it
+  // never outranks a reconciliation's success, even one that started earlier.
   let started = 0;
-  let applied = 0;
-  const supersedes = (attempt: number) => {
-    if (attempt < applied) return false;
-    applied = attempt;
-    return true;
-  };
+  /** Start order of the last reconciliation that applied its outcome. */
+  let appliedReconcile = 0;
 
   const contained = (seed: string) => {
     const root = realpathSync(options.bundleRoot);
@@ -195,17 +193,7 @@ export function lastKnownGoodKnowledgeStore(
   // Only a fresh reconciliation passes the publisher's freshness barrier, so only
   // it clears a failure or advances verifiedAt. Prewarm observes an existing
   // snapshot and must not make a failing publication look current.
-  const remember = (selection: KnowledgeBundleSelection, attempt: number) => {
-    if (!supersedes(attempt))
-      // The superseded turn still receives the bundle it verified.
-      return {
-        ...selection,
-        freshness: {
-          status: 'current' as const,
-          sourceCommit: selection.sourceCommit,
-          verifiedAt: now(),
-        },
-      };
+  const remember = (selection: KnowledgeBundleSelection) => {
     const record: VerifiedRecord = {
       schema: 1,
       storeId: store.id,
@@ -238,11 +226,11 @@ export function lastKnownGoodKnowledgeStore(
     }
     return { ...selection, freshness: latest };
   };
-  const failed = (error: unknown, attempt: number) => {
+  const failed = (error: unknown, applies: boolean) => {
     const classified = options.classify(error);
     const reason = reasonPattern.test(classified) ? classified : 'unexpected_failure';
-    // A newer attempt already decided host state; this turn reports its own cause.
-    if (!supersedes(attempt)) return { since: failure?.since ?? now(), reason, applied: false };
+    // A newer reconciliation already decided host state; this attempt reports its own cause.
+    if (!applies) return { since: failure?.since ?? now(), reason, applied: false };
     failure = { since: failure?.since ?? now(), reason };
     if (latest)
       latest = {
@@ -313,9 +301,12 @@ export function lastKnownGoodKnowledgeStore(
     return (async (): Promise<FlightOutcome> => {
       try {
         const selection = await store.reconcile(AbortSignal.timeout(refreshTimeoutMs));
-        return { ok: true, selection: remember(selection, attempt) };
+        appliedReconcile = attempt;
+        return { ok: true, selection: remember(selection) };
       } catch (error) {
-        return { ok: false, error, failure: failed(error, attempt) };
+        // Serialized: no newer reconciliation can have applied before this one.
+        appliedReconcile = attempt;
+        return { ok: false, error, failure: failed(error, true) };
       } finally {
         if (flight === entry) flight = undefined;
       }
@@ -424,7 +415,7 @@ export function lastKnownGoodKnowledgeStore(
             try {
               return await store.prewarm!(signal);
             } catch (error) {
-              if (!signal.aborted) failed(error, attempt);
+              if (!signal.aborted) failed(error, attempt > appliedReconcile);
               throw error;
             }
           },
