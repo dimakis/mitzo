@@ -72,11 +72,33 @@ async function serve(page: Page, theme: string) {
       truncated: false,
     },
   ];
+  const coverageId = '0b6f2a1e-4c3d-4e5f-8a9b-1c2d3e4f5a6b';
   const state = {
     projections: [ready, failing],
     readStatus: 200,
     abortWrites: false,
     posts: [] as { path: string; body: Record<string, unknown> }[],
+    // A repository the chat created and pushed to, outside the connection scope.
+    coverage: [
+      {
+        version: 1,
+        id: coverageId,
+        repository: 'dimakis/mitzo-core',
+        conversationId: 'chat-1',
+        conversationTitle: 'PR monitoring chat',
+        headSha: PR_FIXTURE_HEAD,
+        connectionId: 'connection-1',
+        connectionRevision: 3,
+        connectionLabel: 'GitHub read-only',
+        connectionIdentity: 'dimakis',
+        state: 'pending',
+        failure: null,
+        requestedAt: now - 60_000,
+        expiresAt: now + 86_400_000,
+        decidedAt: null as number | null,
+      },
+    ],
+    coveragePosts: [] as string[],
   };
   await page.route('**/*', async (route) => {
     const request = route.request();
@@ -92,6 +114,15 @@ async function serve(page: Page, theme: string) {
         body: files.find((f) => f.path.endsWith('.css'))?.text ?? '',
       });
     if (path.startsWith('/api/')) {
+      if (path === '/api/pr-monitor/coverage')
+        return route.fulfill({ json: { observedAt: Date.now(), requests: state.coverage } });
+      if (path.startsWith('/api/pr-monitor/coverage/') && request.method() === 'POST') {
+        state.coveragePosts.push(path);
+        const card = state.coverage.find((c) => path.includes(c.id))!;
+        card.state = path.endsWith('/approve') ? 'approved' : 'declined';
+        card.decidedAt = Date.now();
+        return route.fulfill({ json: { request: card } });
+      }
       if (request.method() === 'POST') {
         const body = request.postDataJSON() as Record<string, unknown>;
         state.posts.push({ path, body });
@@ -197,6 +228,9 @@ for (const theme of ['dark', 'light'])
     await expect(section.getByRole('link', { name: /dimakis\/mitzo#1432/ })).toContainText(
       'Ready for your merge decision.',
     );
+    // The chat pushed to a repository the read-only connection omits: one card.
+    await expect(section.getByRole('heading', { name: 'Watch dimakis/mitzo-core?' })).toBeVisible();
+    await expect(section).toContainText('read-only GitHub connection “GitHub read-only”');
     await shot('links-access');
 
     // Stop watching from the row uses the inline confirm and only the Watch revoke.
@@ -224,7 +258,22 @@ for (const theme of ['dark', 'light'])
     }
     await expect(page.getByRole('heading', { name: 'Pull requests', level: 1 })).toBeVisible();
     await expect(page.getByRole('region', { name: 'Needs you' })).toContainText('#1432');
+    const approvals = page.getByRole('region', {
+      name: 'Repositories waiting for Watch approval',
+    });
+    await expect(approvals).toContainText('From PR monitoring chat');
     await shot('all-pull-requests');
+    // One approval, with the same identity step-up as Connections: the card
+    // leaves once the server confirms it.
+    await approvals.getByRole('button', { name: 'Watch repository' }).click();
+    await approvals.getByLabel('Passphrase').fill('offline-passphrase');
+    await shot('watch-approval-identity');
+    await approvals.getByRole('button', { name: 'Confirm and add' }).click();
+    await expect(approvals).toHaveCount(0);
+    expect(state.posts.at(-1)?.path).toBe('/api/connections/reauthorize');
+    expect(state.coveragePosts).toEqual([
+      '/api/pr-monitor/coverage/0b6f2a1e-4c3d-4e5f-8a9b-1c2d3e4f5a6b/approve',
+    ]);
 
     // PR page: exact head, refresh, CI/review/merge and three independent controls.
     await page.getByRole('link', { name: /dimakis\/mitzo#1432/ }).click();

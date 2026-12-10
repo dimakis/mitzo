@@ -94,14 +94,28 @@ const hostToolFailureMessages = {
     'This tool is unavailable in the current Mitzo conversation. Check the exposed tools and connection grants. Do not bypass the missing grant with shell networking.',
   tool_ledger_unavailable:
     'Mitzo could not record this tool request safely. No tool was executed. Inspect conversation recovery before retrying.',
+  tool_admission_timeout:
+    'Mitzo could not confirm this tool request in time because the host is busy. No tool was executed. Retry the same request.',
+  tool_admission_exhausted:
+    'Mitzo could not confirm several tool requests in a row because the host is busy. No tool was executed. Do not retry now: tell the user the host is busy and end this turn.',
 } as const;
 
-/** Server-authored classes only: never expose provider arguments or exception text. */
+/** Server-authored classes only: never expose provider arguments or exception text.
+ * `diagnosticId` is a server-generated reference only. */
 export class CodexHostToolRequestError extends Error {
-  constructor(readonly category: keyof typeof hostToolFailureMessages) {
+  constructor(
+    readonly category: keyof typeof hostToolFailureMessages,
+    readonly diagnosticId?: string,
+  ) {
     super(hostToolFailureMessages[category]);
     this.name = 'CodexHostToolRequestError';
   }
+}
+function hostToolFailureText(error: CodexHostToolRequestError): string {
+  return (
+    hostToolFailureMessages[error.category] +
+    (error.diagnosticId ? ` Reference: ${error.diagnosticId}` : '')
+  );
 }
 
 /** The launched app-server reported a Codex version outside the trusted launcher
@@ -1166,6 +1180,7 @@ export class CodexAppServerClient {
             const known = error instanceof CodexHostToolRequestError;
             createLogger('codex-app-server-client').warn('Codex host tool request rejected', {
               failureClass: known ? error.category : 'tool_dispatch_failed',
+              ...(known && error.diagnosticId ? { diagnosticId: error.diagnosticId } : {}),
             });
             // JSON-RPC errors are collapsed by Codex into "dynamic tool request
             // failed". A failed tool result preserves our bounded diagnostic.
@@ -1177,7 +1192,7 @@ export class CodexAppServerClient {
                   {
                     type: 'inputText',
                     text: known
-                      ? hostToolFailureMessages[error.category]
+                      ? hostToolFailureText(error)
                       : 'Mitzo could not dispatch this tool request. No external action was confirmed. Inspect current state before retrying.',
                   },
                 ],
