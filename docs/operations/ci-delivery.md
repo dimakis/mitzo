@@ -381,7 +381,8 @@ Confirmed drafts skip both reads: every expensive owner is already deselected.
 Pushes to main always count as landing. For any other PR run,
 `scripts/ci-selection.mjs` deselects the macOS owners:
 
-- `Native Swift tests and builds` (`native`);
+- `Native Swift tests and builds (macOS)` (`native`; the required context of the
+  same name without the suffix is its always-running verdict);
 - `Native repository and authorization workflows` (`ordinary-journey`);
 - the three `Telos joined acceptance (macOS n/3)` shards (`ordinary-joined`).
 
@@ -394,8 +395,14 @@ PR skips them there too.
 
 **Why the required checks stay honest:**
 
-- A deselected job reports `skipped`. GitHub counts that as satisfying the required
-  `Native Swift tests and builds`.
+- The required `Native Swift tests and builds` context comes from
+  `native-validation`, a Linux job that always runs
+  (`scripts/ci-native-gate.mjs`). It succeeds when the successful selector says
+  native is not needed, or when the selected macOS job
+  (`Native Swift tests and builds (macOS)`) succeeded, and fails otherwise. A
+  required check therefore never reports `skipped`: since mgmt#392 the merge
+  gate refuses a skipped required check, so docs-only PRs could not land while
+  the macOS job itself carried the required name.
 - `ci` and `Complete joined acceptance coverage` accept a skip only when the
   successful selector explicitly deselected that owner. They still reject any
   other skip, any failure and any unknown selection.
