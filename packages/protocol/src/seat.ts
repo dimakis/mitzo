@@ -286,6 +286,38 @@ export const WorkerEntryData = z.strictObject({
     .array(z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/))
     .max(20)
     .optional(),
+  // Handover state (docs/features/worker-rotation.md): what a successor needs
+  // and compaction loses. Status, not a free-text handover note.
+  /** Working branches and where unpushed work went at a rotation flush
+   * (handover/<id>/<branch>, never a PR branch). */
+  branches: z
+    .array(
+      z.strictObject({
+        repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+        branch: text(200),
+        head: sha,
+        handoverBranch: text(240).optional(),
+        handoverHead: sha.optional(),
+      }),
+    )
+    .max(10)
+    .optional(),
+  /** A landing turn the term called: set when called, cleared on merge or
+   * hand-back. Carries the single update-branch and the reruns used per head,
+   * so a successor never repeats them. */
+  landing: z
+    .strictObject({
+      pr: z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/),
+      calledAt: z.iso.datetime({ offset: true }),
+      updateBranchHead: sha.optional(),
+      rerunsUsed: z
+        .array(z.strictObject({ head: sha, job: text(200) }))
+        .max(10)
+        .optional(),
+    })
+    .optional(),
+  /** Found and not yet reported to the term. */
+  openFindings: z.array(text(240)).max(10).optional(),
 });
 /** Merge queue row key for a pull request: `owner/name#number` (GitHub casing). */
 export const mergeQueueKey = (repo: string, number: number) => `${repo}#${number}`;

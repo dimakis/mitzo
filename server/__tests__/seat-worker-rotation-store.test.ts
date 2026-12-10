@@ -231,3 +231,56 @@ describe('worker rotation policy', () => {
     expect(store.seat('cos').workerRotation).toEqual(DEFAULT_SEAT_WORKER_ROTATION_POLICY);
   });
 });
+
+// What 9 Dec's compactions lost: pushed work, the landing's one update-branch
+// and one rerun per head, and findings not yet reported.
+describe('Workers row handover fields', () => {
+  const report = (data: Record<string, unknown>) =>
+    store.append({
+      seatId: 'cos',
+      ledger: 'workers',
+      chatId: 'w1',
+      expectedRevision: store.ledger('cos', 'workers').revision,
+      requestId: uuid(),
+      source: 'flush',
+      entries: [{ key: 'w1', data: { chatId: 'w1', role: 'implementer', state: 'busy', ...data } }],
+    });
+
+  it('accepts branches, landing and open findings on a worker’s own row', () => {
+    report({
+      branches: [
+        {
+          repo: 'dimakis/mitzo',
+          branch: 'fix/merge-queue-hand-takeover',
+          head: '2569a424b99c',
+          handoverBranch: 'handover/h-1a2b3c4d/fix/merge-queue-hand-takeover',
+          handoverHead: '5a0f3b565516',
+        },
+      ],
+      landing: {
+        pr: 'dimakis/mitzo#1616',
+        calledAt: '2026-12-10T00:26:00Z',
+        updateBranchHead: '5a0f3b5655164d76e8260e69f1bce7e0b35afce2',
+        rerunsUsed: [{ head: '5a0f3b56', job: 'Telos joined acceptance (macOS 1/3)' }],
+      },
+      openFindings: ['non-git browser contract failed on main at c4f01ea6 too'],
+    });
+    expect(
+      store.ledger('cos', 'workers').entries.find((row) => row.key === 'w1')?.data,
+    ).toMatchObject({
+      landing: { pr: 'dimakis/mitzo#1616', rerunsUsed: [{ head: '5a0f3b56' }] },
+      openFindings: ['non-git browser contract failed on main at c4f01ea6 too'],
+    });
+  });
+
+  it('refuses malformed handover fields with the failing path', () => {
+    for (const bad of [
+      { branches: [{ repo: 'dimakis/mitzo', branch: 'x', head: 'not-a-sha' }] },
+      { landing: { pr: '#1616', calledAt: '2026-12-10T00:26:00Z' } },
+      { landing: { pr: 'dimakis/mitzo#1616', calledAt: 'yesterday' } },
+      { openFindings: Array.from({ length: 11 }, (_, i) => `finding ${i}`) },
+      { openFindings: ['x'.repeat(241)] },
+    ])
+      expect(refusal(() => report(bad))).toMatchObject({ code: 'ledger_entry_invalid' });
+  });
+});
