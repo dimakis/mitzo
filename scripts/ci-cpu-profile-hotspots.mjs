@@ -1,12 +1,14 @@
 // Summarizes V8 .cpuprofile files into a short hotspot table that agents without
-// artifact or job-log access can read: printed as one notice annotation per
-// profile (check-run annotations are readable through the API) and appended to
-// the job summary.
+// artifact or job-log access can read. Each matching profile prints at most two
+// notice annotations (check-run annotations are readable through the API): its
+// hotspots, and, when fences are given, one combined notice ranking the callers
+// of every fence. Both are also appended to the job summary.
 //
-//   node scripts/ci-cpu-profile-hotspots.mjs <profile-dir> [match]
+//   node scripts/ci-cpu-profile-hotspots.mjs <profile-dir> [match] [fence,fence,...]
 //
 // Only profiles whose frames include `match` (a source path substring) are
-// summarized. This only reports; it never changes an exit status.
+// summarized. Each optional fence is a source path substring whose outermost
+// callers are ranked. This only reports; it never changes an exit status.
 import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,7 +69,9 @@ export function hotspots(profile, { root = process.cwd(), top = TOP_FRAMES } = {
 }
 
 export const CALLER_DEPTH = 24;
-export const TOP_CHAINS = 6;
+// Bounds the combined fence notice: 3 fences x 4 paths x 24 frames stays well
+// under GitHub's annotation message size.
+export const TOP_CHAINS = 4;
 
 function repositoryFrame(callFrame, root) {
   if (!callFrame.url) return false;
@@ -162,17 +166,19 @@ export function summarizeDirectory(directory, match, { root = process.cwd(), fen
       const text = readFileSync(join(directory, file), 'utf8');
       if (match && !text.includes(match)) return [];
       const profile = JSON.parse(text);
-      // One notice per section keeps each annotation small (GitHub truncates long ones).
+      // At most two notices per profile: GitHub keeps a limited number of notices
+      // per step and silently drops the rest, so all fences share one notice.
       const sections = [
         {
           title: `CPU profile hotspots (${file})`,
           text: renderHotspots(file, hotspots(profile, { root })),
         },
-        ...callerChains(profile, fences, { root }).map((result) => ({
-          title: `CPU fence callers (${file}, ${result.fence})`,
-          text: renderCallerChains(result),
-        })),
       ];
+      if (fences.length)
+        sections.push({
+          title: `CPU fence callers (${file})`,
+          text: callerChains(profile, fences, { root }).map(renderCallerChains).join('\n'),
+        });
       return [{ file, sections }];
     });
 }

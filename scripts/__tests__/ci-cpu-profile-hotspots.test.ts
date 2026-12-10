@@ -65,13 +65,23 @@ it('summarizes only profiles that contain the requested source', () => {
     }),
   );
   writeFileSync(join(dir, 'notes.txt'), 'a.test.ts');
-  const reports = summarizeDirectory(dir, 'a.test.ts', { root, fences: ['server/walk.ts'] });
+  const reports = summarizeDirectory(dir, 'a.test.ts', {
+    root,
+    fences: ['server/walk.ts', 'server/schema.ts'],
+  });
   expect(reports.map((report) => report.file)).toEqual(['a.cpuprofile']);
+  // At most two notices per profile: every fence shares one combined notice.
   expect(reports[0].sections.map((section) => section.title)).toEqual([
     'CPU profile hotspots (a.cpuprofile)',
-    'CPU fence callers (a.cpuprofile, server/walk.ts)',
+    'CPU fence callers (a.cpuprofile)',
   ]);
-  expect(reports[0].sections[1].text).toContain('5 ms\n    test server/a.test.ts:10');
+  expect(reports[0].sections[1].text).toContain(
+    'Callers of server/walk.ts (5 ms):\n  5 ms\n    test server/a.test.ts:10',
+  );
+  expect(reports[0].sections[1].text).toContain('Callers of server/schema.ts (20 ms):');
+  expect(
+    summarizeDirectory(dir, 'a.test.ts', { root })[0].sections.map((section) => section.title),
+  ).toEqual(['CPU profile hotspots (a.cpuprofile)']);
   expect(summarizeDirectory(join(dir, 'missing'), 'a.test.ts')).toEqual([]);
 });
 
