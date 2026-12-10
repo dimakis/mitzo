@@ -5068,7 +5068,8 @@ export async function startOwnedLocalCodexCommand(
           signal,
           assertPermissionCurrent,
         ),
-      agentMessageAdmissionBlocker: () => retainedDriver.agentMessageAdmissionBlocker(),
+      agentMessageAdmissionBlocker: (options) =>
+        retainedDriver.agentMessageAdmissionBlocker(options),
       retryInitial: (command) =>
         preparationOperationId !== undefined
           ? retainedDriver.admitPreparedFirst(preparationOperationId, command)

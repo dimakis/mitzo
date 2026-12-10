@@ -1220,7 +1220,7 @@ async function fixture(
       admit: (command, signal) => driver.admitContinuation(command, signal),
       admitAgentMessage: (id, assertCurrent, signal, assertPermissionCurrent) =>
         driver.admitAgentMessage(id, assertCurrent, signal, assertPermissionCurrent),
-      agentMessageAdmissionBlocker: () => driver.agentMessageAdmissionBlocker(),
+      agentMessageAdmissionBlocker: (options) => driver.agentMessageAdmissionBlocker(options),
       retryInitial: (command) => driver.admit(command),
       close: () => driver.close(),
     };

@@ -1640,9 +1640,13 @@ export class OrdinaryLocalCodexOwnedRuntime<K extends LocalWorkspaceKind = 'repo
   /** Effect-free readiness for a peer message: null, or the stable reason this
    * retained runtime cannot admit one now. Discovery reports the same code that
    * admission would refuse with, so a listed chat is never "idle" yet unable. */
-  agentMessageAdmissionBlocker(): AgentMessageAdmissionBlocker | null {
+  agentMessageAdmissionBlocker(
+    { idle }: { idle: boolean } = { idle: true },
+  ): AgentMessageAdmissionBlocker | null {
     try {
-      this.assertAgentMessageAdmissible({ initial: true });
+      // A busy recipient is steered, not admitted: only the runtime's own
+      // currency applies; the entry conditions belong to an idle admission.
+      this.assertAgentMessageAdmissible({ initial: idle });
       return null;
     } catch (error) {
       if (error instanceof AgentCommunicationError)

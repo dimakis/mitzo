@@ -356,7 +356,9 @@ export function sessionAgentCommunicationTools(owners: Owners) {
         // its retained runtime would refuse, instead of live/idle followed by an
         // uncertain send.
         const blocker = native
-          ? target.session.ordinaryRuntimeOwner?.agentMessageAdmissionBlocker?.()
+          ? target.session.ordinaryRuntimeOwner?.agentMessageAdmissionBlocker?.({
+              idle: owners.nativeState?.(target.session) === 'idle',
+            })
           : null;
         if (blocker)
           return {
