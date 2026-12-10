@@ -6,11 +6,16 @@ import {
   type CodexLifecycleTransport,
 } from './codex-app-server-client.js';
 import type { FrozenHostCodexBootstrapLease } from './frozen-host-codex-bootstrap.js';
+import { HostToolAdmissionDeadline } from './host-tool-admission-deadline.js';
+import { createLogger } from './logger.js';
 import { observeLocalCodexPhase } from './local-codex-observation.js';
 import { findSessionRuntimeError } from './session-runtime-error.js';
 import { codexLifecycleFailure } from './codex-lifecycle-failure.js';
 import { withWorkspaceCheckScope } from './workspace-check-scope.js';
 
+const log = createLogger('owned-codex-lifecycle-bridge');
+/** Consecutive admission refusals after which the agent is told to stop retrying. */
+const maxConsecutiveAdmissionRefusals = 3;
 const unavailable = () => new Error('Owned Codex lifecycle unavailable');
 
 /** Installs native lifecycle restrictions before bootstrap, then hands that exact
@@ -29,6 +34,7 @@ export class OwnedCodexLifecycleBridge {
   #notificationTail?: Promise<void>;
   #pendingNotificationBytes = 0;
   #pendingNotifications = 0;
+  #consecutiveAdmissionRefusals = 0;
 
   constructor(
     private readonly currentLease: () => FrozenHostCodexBootstrapLease | undefined,
@@ -131,7 +137,10 @@ export class OwnedCodexLifecycleBridge {
               signal.throwIfAborted();
               this.assertCurrentSync();
             });
-            await observeLocalCodexPhase('host_tool_admission', () => this.admit(lease, signal));
+            await observeLocalCodexPhase('host_tool_admission', () =>
+              this.admit(lease, signal, method === 'item/tool/call'),
+            );
+            this.#consecutiveAdmissionRefusals = 0;
             signal.throwIfAborted();
             this.assertCurrentSync();
             const requestContext =
@@ -178,6 +187,25 @@ export class OwnedCodexLifecycleBridge {
             this.assertCurrentSync();
             return result;
           } catch (error) {
+            if (stage === 'host_tool_admission' && error instanceof HostToolAdmissionDeadline) {
+              if (method === 'item/tool/call') {
+                // An admission over its bound refuses this tool call only,
+                // provided the request, transport and original lease are all
+                // still current.
+                let current = false;
+                try {
+                  signal.throwIfAborted();
+                  current = !this.#closed && this.assertCurrentSync() === originalLease;
+                } catch {
+                  /* A changed owner keeps the existing retirement below. */
+                }
+                if (current) throw this.refuseAdmission(error);
+              } else {
+                // Approval and user-input requests keep the reviewed transport
+                // closure: Codex's handling of an error reply to them is unverified.
+                this.close(new CodexTransportError('timeout', { reason: error.code }));
+              }
+            }
             let safelyRefused = false;
             if (preExecutionRefusal !== undefined && error === preExecutionRefusal) {
               try {
@@ -230,18 +258,44 @@ export class OwnedCodexLifecycleBridge {
     return lease.qualifyCredentialRefresh?.(signal);
   }
 
-  private async admit(lease: FrozenHostCodexBootstrapLease, signal: AbortSignal): Promise<void> {
+  /** A bounded refusal policy: retry while the host is briefly busy; after
+   * consecutive refusals tell the agent to stop and report, still without
+   * closing the turn. Any admission that completes resets the count. */
+  private refuseAdmission(deadline: HostToolAdmissionDeadline): CodexHostToolRequestError {
+    const consecutiveRefusals = ++this.#consecutiveAdmissionRefusals;
+    if (consecutiveRefusals < maxConsecutiveAdmissionRefusals)
+      return new CodexHostToolRequestError('tool_admission_timeout', deadline.diagnosticId);
+    log.error('Host tool admissions keep exceeding their bound; the agent is told to stop', {
+      code: 'host_tool_admission_exhausted',
+      diagnosticId: deadline.diagnosticId,
+      consecutiveRefusals,
+    });
+    return new CodexHostToolRequestError('tool_admission_exhausted', deadline.diagnosticId);
+  }
+
+  private async admit(
+    lease: FrozenHostCodexBootstrapLease,
+    signal: AbortSignal,
+    refusable: boolean,
+  ): Promise<void> {
     const controller = new AbortController();
     const current = AbortSignal.any([signal, this.#abort.signal, controller.signal]);
+    const boundMs = this.options.admissionTimeoutMs ?? 15_000;
     const timer = setTimeout(() => {
-      const error = new CodexTransportError('timeout', {
-        reason: 'host_tool_admission_timeout',
-      });
-      // Retain the cause before cancellation makes the physical reader retire
-      // its lease and synchronously reenter with a generic transport closure.
-      this.close(error);
-      controller.abort(error);
-    }, this.options.admissionTimeoutMs ?? 15_000);
+      // Over its bound, a tool call's admission refuses only that call: the
+      // in-flight check is cancelled with a deadline reason that owners treat
+      // as benign (no lease retirement), the transport and turn stay alive,
+      // and the next call re-validates in full (operator decision, 8 Dec).
+      // Other host requests keep the transport closure (see onRequest).
+      const deadline = new HostToolAdmissionDeadline(boundMs);
+      log.warn(
+        refusable
+          ? 'Host tool admission exceeded its bound; refusing this call only'
+          : 'Host request admission exceeded its bound; closing the transport',
+        { code: deadline.code, diagnosticId: deadline.diagnosticId, boundMs },
+      );
+      controller.abort(deadline);
+    }, boundMs);
     let abort: () => void = () => {};
     try {
       await Promise.race([
