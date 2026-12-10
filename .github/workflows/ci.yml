@@ -826,11 +826,17 @@ jobs:
         env:
           MITZO_SANDBOX_INTEGRATION: '1'
           MITZO_PREPARATION_OWNER_PROFILE: '0'
-        # Diagnostics only: each vitest worker records a coarse 10 ms sampling
-        # CPU profile, retained on failure to attribute the materializer's slow
-        # second preparation. No deadline or test behavior changes.
+        # Diagnostics only, on reruns only: each vitest worker records a coarse
+        # 10 ms sampling CPU profile to attribute the materializer's slow second
+        # preparation (slow in passing runs too). First attempts stay unprofiled,
+        # so profiling overhead never touches the 180 s tool-guard budget there.
+        # No deadline or test behavior changes.
         run: |
-          npx vitest run server/__tests__/native-host-operator-lifetime.test.ts server/__tests__/native-local-repository-preparation-registration-dispatch.test.ts server/__tests__/native-local-repository-read-tools.test.ts server/__tests__/native-reader-path-authorization.test.ts server/__tests__/qualified-local-repository-materializer.test.ts server/__tests__/qualified-local-repository-operation-owner.test.ts --maxWorkers=1 --execArgv=--cpu-prof --execArgv=--cpu-prof-interval=10000 --execArgv=--cpu-prof-dir=test-results/native-operator-cpu --reporter=default --reporter=json --outputFile=test-results/native-host-authorization.json
+          PROFILE=''
+          if [ "${{ github.run_attempt }}" -gt 1 ]; then
+            PROFILE='--execArgv=--cpu-prof --execArgv=--cpu-prof-interval=10000 --execArgv=--cpu-prof-dir=test-results/native-operator-cpu'
+          fi
+          npx vitest run server/__tests__/native-host-operator-lifetime.test.ts server/__tests__/native-local-repository-preparation-registration-dispatch.test.ts server/__tests__/native-local-repository-read-tools.test.ts server/__tests__/native-reader-path-authorization.test.ts server/__tests__/qualified-local-repository-materializer.test.ts server/__tests__/qualified-local-repository-operation-owner.test.ts --maxWorkers=1 $PROFILE --reporter=default --reporter=json --outputFile=test-results/native-host-authorization.json
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs';
           const result = JSON.parse(readFileSync('test-results/native-host-authorization.json', 'utf8'));
@@ -853,8 +859,11 @@ jobs:
             }
           }
           NODE
-      - name: Retain native operator CPU profiles after a failure
-        if: ${{ !cancelled() && steps.native-operator.outcome == 'failure' }}
+      - name: Publish native operator CPU hotspots
+        if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
+        run: node scripts/ci-cpu-profile-hotspots.mjs test-results/native-operator-cpu qualified-local-repository-materializer
+      - name: Retain native operator CPU profiles
+        if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
         uses: actions/upload-artifact@v7
         with:
           name: native-operator-cpu-${{ github.run_id }}-${{ github.run_attempt }}
