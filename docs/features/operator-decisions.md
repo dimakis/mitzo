@@ -1,16 +1,19 @@
 ---
 kind: spec
-as_of: 2026-12-09
+as_of: 2026-12-10
 sources:
   - 'Dimitri, 9 Dec 2026, relayed by the Mitzo CoS term chat cb37b968: questions and decisions do not reach him; he does not want them timing out in approval cards'
+  - 'Dimitri, 10 Dec 2026 ~00:42Z, relayed by CoS term 5 (chat 5916305b, message 2cb006f1): "I agree with your defaults", except D2 (lock screen shows only "Decision waiting · <seat>" with previews off)'
   - 'Mitzo source at 883ab0ebd5df6e71a9be4840acd970eb9cf8d793 (code references below)'
 knowledge_status: unverified
-review_trigger: 'Dimitri answers the open decisions; each implementation PR updates its section'
+review_trigger: 'Each implementation PR updates its section'
 ---
 
 # Operator decisions: questions that reach Dimitri and wait for him
 
-Status: proposal. Open decisions for Dimitri are at the end.
+Status: decisions D1–D6 answered by Dimitri on 10 Dec 2026 (see the end).
+Step 1 is #1619. The answer-to-ledger hook is shared with
+[seat ledgers v2 (#1623)](https://github.com/dimakis/mitzo/pull/1623) as its D-D1.
 
 ## Problem
 
@@ -55,7 +58,7 @@ then keeps working or ends its turn.
 | `requestId`            | Supplied by the agent; an exact retry returns the same item                                                 |
 | `sessionId`, `seatId?` | The asking chat, plus its seat when the chat is a term or worker                                            |
 | `dedupeKey?`           | Short, stable key chosen by the agent, for example `cookie-max-age`. One open item per (seat or chat, key). |
-| `title`                | The question in 120 characters or fewer. This is the text of the push.                                      |
+| `title`                | The question in 120 characters or fewer. The push shows it only with sensitive previews on (D2).            |
 | `context`              | Up to 2,000 characters of Markdown: why it matters, what each option costs, links                           |
 | `options`              | 0–4 `{id, label, detail?}`                                                                                  |
 | `recommendation?`      | `{optionId?, why}`; the UI highlights it                                                                    |
@@ -97,6 +100,19 @@ Lifecycle and policy:
 4. The item shows the delivery state: "Delivered to <chat>", "Waiting for
    <chat>" or "Not delivered — Retry". An uncertain delivery is reconciled by
    its delivery ID, never sent twice.
+5. **Seat items write the decisions row (shared with #1623 D-D1).** When
+   Dimitri answers a seat-scoped item, the same store transaction that records
+   the answer also appends the seat's `decisions` row:
+   - `by: Dimitri`, `at`, and his answer quoted verbatim (option label plus
+     free text);
+   - `source: {chatId, messageId, decisionItemId}`;
+   - written by the `decision-items` author.
+
+   This is his own words, so it is a record, not an inference. The term later
+   adds `why` and `scope` with a patch (#1623). A dismissal writes no row.
+   Chats outside a seat get no ledger row. One mechanism serves both specs:
+   this spec owns the answer path and its hook, and #1623 owns the ledger
+   shape and the charter lines.
 
 ## Notifications and answering on iPhone
 
@@ -104,8 +120,10 @@ Lifecycle and policy:
   the row. Items that arrive within 10 minutes of an unacknowledged decision
   push are folded into one "N decisions waiting" push. Quiet hours and the
   existing question preference apply. The badge counts open items.
-- **Push text.** The title is "Decision needed" or "Blocking decision", and
-  the body is the item `title`. See open decision D2 on previews.
+- **Push text (D2).** With sensitive previews off, the lock screen shows only
+  "Decision waiting · <seat>", or "Decision waiting · Mitzo" for a chat outside
+  a seat. It never shows the question text. With previews on, the title is
+  "Decision needed" or "Blocking decision" and the body is the item `title`.
 - **Push actions.** A new category, `DECISION`, has three buttons:
   - **Accept recommendation**: shown only when a recommendation exists; requires
     authentication.
@@ -134,8 +152,9 @@ chats. It has three operations:
 
 The tool returns the item ID and never waits for an answer.
 
-The tool description and the seat charters (the `Escalate to Dimitri (Needs you)`
-line) say:
+This spec owns the tool description. #1623 owns the seat charter lines that
+replace `Escalate to Dimitri (Needs you)` with the same guidance. Together
+they say:
 
 - Raise a decision when the answer is Dimitri's, and the work can wait or
   continue around it.
@@ -145,10 +164,11 @@ line) say:
   not ask again in chat.
 - Use `AskUserQuestion` only when Dimitri is actively in this conversation and
   the turn needs the answer within a couple of minutes.
-- Never put secrets or private details in `title`: it can appear on a lock
-  screen.
-- When the answer arrives as a message, act on it, record it as a decision in
-  the seat ledgers if you are a term, and do not raise it again.
+- Never put secrets or private details in `title`: with previews on, it
+  appears on the lock screen.
+- When the answer arrives as a message, act on it, and do not raise it again.
+  For a seat item the host has already written the decisions row. A term only
+  adds `why` and `scope` (#1623).
 
 ## Migrating current card types
 
@@ -160,25 +180,30 @@ line) say:
 
 ## Delivery plan (small PRs, tests first)
 
-1. **Quick win** (no new model): Inbox and `needs_you` keep an expired
+1. **Quick win** (#1619, no new model): Inbox and `needs_you` keep an expired
    `AskUserQuestion` as an open "Unanswered question" row, with the source chat
-   linked, until Dimitri dismisses it or answers in the chat. Pushes for it
-   still need a fix: today a queued push is cancelled at expiry.
-2. Decision item store, `RaiseDecision` tool, Needs you and Ledger
-   projection, and charter text.
-3. Answer API, the sheet in the app, and wake-back through the session prompt
-   store.
+   linked, until Dimitri dismisses it or its chat is archived or deleted.
+   Stopped (cancelled) questions are not kept. Questions interrupted by a
+   graceful shutdown are kept. Pushes for it still need a fix: today a queued
+   push is cancelled at expiry.
+2. Decision item store, `RaiseDecision` tool, and Needs you and Ledger
+   projection. The charter lines land with #1623 slice D1.
+3. Answer API, the sheet in the app, wake-back through the session prompt
+   store, and the host-written decisions row for seat items (#1623 D-D1).
 4. iOS `DECISION` push category and its actions (needs a TestFlight build).
 5. Convert `AskUserQuestion` to a decision item at expiry, and add **Ask to
    retry** for expired approvals.
 
-## Open decisions for Dimitri
+## Decisions (answered)
 
-| #   | Decision                                                                                            | Recommendation                                                                                                                                 |
-| --- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Should expired `AskUserQuestion` cards become durable items (convert at expiry), or get a long TTL? | Convert at expiry; keep the live card at 2 minutes                                                                                             |
-| D2  | Should the question title show on the lock screen when sensitive previews are off?                  | Yes for decisions: the agent writes the title, and the instructions forbid secrets in it. Otherwise "Decision needed" alone is not actionable. |
-| D3  | Push batching window                                                                                | First push immediately; fold later ones into one push for 10 minutes                                                                           |
-| D4  | When the asking term has rotated, where does the answer go?                                         | The seat's current term                                                                                                                        |
-| D5  | Expired tool approvals                                                                              | Keep them in Needs you as "Approval timed out" with **Ask to retry**; never approve late                                                       |
-| D6  | Ship the quick win (step 1) before the spec is accepted?                                            | Yes. It is small, server-side and reversible.                                                                                                  |
+Dimitri answered on 10 Dec 2026 at about 00:42Z: "I agree with your defaults",
+except D2. The CoS term 5 relayed this (chat 5916305b, message 2cb006f1).
+
+| #   | Decision                                                                                            | Decided                                                                                                             |
+| --- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| D1  | Should expired `AskUserQuestion` cards become durable items (convert at expiry), or get a long TTL? | Convert at expiry; keep the live card at 2 minutes                                                                  |
+| D2  | Should the question title show on the lock screen when sensitive previews are off?                  | **No** (overrides the recommendation): with previews off, only "Decision waiting · <seat>"; never the question text |
+| D3  | Push batching window                                                                                | First push immediately; fold later ones into one push for 10 minutes                                                |
+| D4  | When the asking term has rotated, where does the answer go?                                         | The seat's current term                                                                                             |
+| D5  | Expired tool approvals                                                                              | Keep them in Needs you as "Approval timed out" with **Ask to retry**; never approve late                            |
+| D6  | Ship the quick win (step 1) before the spec is accepted?                                            | Yes (#1619)                                                                                                         |
