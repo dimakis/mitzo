@@ -154,6 +154,89 @@ export async function resolveSessionLaunchProposalRoute(
   };
 }
 
+export type SessionLaunchAccount = {
+  accountId: string;
+  label: string;
+  engine: LaunchHarness;
+  /** Exactly what StartSession's runtime.accountReference expects. */
+  accountReference: { accountId: string; provider: string; profileRevision: string };
+  /** Local Mac hosts (execution.targetId) that run this account's engine. */
+  hosts: string[];
+  modes: string[];
+  models: {
+    id: string;
+    label: string;
+    reasoningEfforts?: string[];
+    defaultReasoningEffort?: string;
+  }[];
+  eligible: boolean;
+  reason?: string;
+};
+
+/** The accounts an agent may name in StartSession, from the same ordinary
+ * Local Mac inventory proposals and New chat use. Public identity only: the
+ * inventory's routing references, labels and model names, never endpoints or
+ * credentials. Read-only; listing grants and reserves nothing. */
+export async function listSessionLaunchAccounts(scope: SessionLaunchScope = 'session'): Promise<{
+  accounts: SessionLaunchAccount[];
+  unavailableEngines: LaunchHarness[];
+}> {
+  const { ordinaryRepositoryRuntimeInventory } = await import('./ordinary-local-codex-entry.js');
+  const engines = [...new Set(Object.values(LAUNCH_HARNESS_BY_PROVIDER) as LaunchHarness[])].filter(
+    (harness) => scope !== 'telos' || harness === 'codex',
+  );
+  const accounts: SessionLaunchAccount[] = [];
+  const unavailableEngines: LaunchHarness[] = [];
+  for (const engine of engines) {
+    let inventory: ReturnType<typeof ordinaryRepositoryRuntimeInventory>['result'];
+    try {
+      inventory = ordinaryRepositoryRuntimeInventory('local', engine).result;
+    } catch (err) {
+      // Reported to the caller (an engine that is off or misconfigured), and logged.
+      log.warn('Session launch account inventory unavailable', {
+        code: 'session_launch_accounts_inventory_failed',
+        stage: 'list_accounts',
+        harness: engine,
+        err,
+      });
+      unavailableEngines.push(engine);
+      continue;
+    }
+    for (const entry of inventory.accounts) {
+      const { accountId, provider, profileRevision } = entry.account;
+      if (launchHarness(provider, scope) !== engine) continue;
+      const routes = inventory.routes.filter(
+        (route) =>
+          route.harness === engine &&
+          route.account.accountId === accountId &&
+          route.account.provider === provider &&
+          route.account.profileRevision === profileRevision,
+      );
+      const hosts = [...new Set(routes.map((route) => route.targetId))];
+      accounts.push({
+        accountId,
+        label: entry.label,
+        engine,
+        accountReference: { accountId, provider, profileRevision },
+        hosts,
+        modes: [...new Set(routes.flatMap((route) => route.modes))],
+        models: entry.models.map((model) => ({
+          id: model.id,
+          label: model.label,
+          ...(model.reasoningEfforts ? { reasoningEfforts: [...model.reasoningEfforts] } : {}),
+          ...(model.defaultReasoningEffort
+            ? { defaultReasoningEffort: model.defaultReasoningEffort }
+            : {}),
+        })),
+        eligible: hosts.length > 0,
+        ...(hosts.length ? {} : { reason: SESSION_LAUNCH_ROUTE_UNAVAILABLE }),
+      });
+    }
+  }
+  accounts.sort((a, b) => a.accountId.localeCompare(b.accountId));
+  return { accounts, unavailableEngines };
+}
+
 /** Proposal-time presentation of static startup limits, including the
  * supported account routes. Approve & start still requalifies everything,
  * including a missing or changed saved account reference. */

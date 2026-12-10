@@ -95,7 +95,12 @@ import { sessionToolOperatorConnection } from './native-host-tool-operator.js';
 import { watchAgentMessageTranscript } from './agent-message-transcript.js';
 import { createAgentMessageApprover } from './agent-communication-permission.js';
 import { sessionPromptDefinitions } from './session-prompt-definitions.js';
-import { sessionLaunchDefinitions, sessionLaunchTools } from './session-launch-tools.js';
+import {
+  SessionAccountsInputSchema,
+  sessionAccountsResult,
+  sessionLaunchDefinitions,
+  sessionLaunchTools,
+} from './session-launch-tools.js';
 import { SessionLaunchError } from './session-launch-store.js';
 import { retainTelosSessionProposalFailure } from './telos-session-proposal-failure.js';
 import {
@@ -4147,6 +4152,16 @@ async function openCodexChatBound(
             recipientConversationId: input.recipientConversationId,
           },
         );
+      }
+      if (name === 'SessionAccounts') {
+        // Read-only listing for StartSession; same owned Local Mac boundary.
+        if (!launchTools)
+          return {
+            content: 'Session creation requires an ordinary Local Mac Codex session.',
+            isError: true,
+          };
+        SessionAccountsInputSchema.parse(input ?? {});
+        return { content: JSON.stringify(await sessionAccountsResult()), isError: false };
       }
       if (name === 'StartSession' || name === 'TelosCreateSession') {
         if (!launchTools)

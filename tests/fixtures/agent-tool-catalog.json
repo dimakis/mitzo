@@ -465,10 +465,21 @@
     "id": "mitzo:StartSession",
     "version": 1,
     "name": "StartSession",
-    "description": "Propose a new ordinary Mitzo chat using saved defaults and optional overrides. Put the complete self-contained handover in prompt; do not rely on a temporary file path. The retained request provides handoverDownloadUrl for exact Markdown download, even before startup. The user reviews and edits configuration, title and handoff before Approve & start. A pending proposal has not allocated or started a chat. Reuse the exact requestId and arguments after uncertainty. Starts independent Local Mac Codex or Claude sessions, each on the engine New chat uses for that account; any other account returns startupBlocker at proposal and cannot be approved until a Codex or Claude account is chosen. Additional tools must already be exposed by the selected agent profile; selection grants no permissions. Unsupported account, context or workspace choices return startupBlocker and remain editable in review.",
+    "description": "Propose a new ordinary Mitzo chat using saved defaults and optional overrides. Put the complete self-contained handover in prompt; do not rely on a temporary file path. The retained request provides handoverDownloadUrl for exact Markdown download, even before startup. The user reviews and edits configuration, title and handoff before Approve & start. A pending proposal has not allocated or started a chat. Reuse the exact requestId and arguments after uncertainty. Starts independent Local Mac Codex or Claude sessions, each on the engine New chat uses for that account; any other account returns startupBlocker at proposal and cannot be approved until a Codex or Claude account is chosen. Additional tools must already be exposed by the selected agent profile; selection grants no permissions. Unsupported account, context or workspace choices return startupBlocker and remain editable in review. To start on a specific account (for example a different model family for review), call SessionAccounts first and pass its accountId, model and runtime.accountReference.",
     "source": "Session creation",
     "required": false,
     "behavior": "write",
+    "routes": ["codex-owned-local", "claude-sdk"],
+    "requirement": "Existing session permissions, cancellation and runtime admission apply."
+  },
+  {
+    "id": "mitzo:SessionAccounts",
+    "version": 1,
+    "name": "SessionAccounts",
+    "description": "List the accounts StartSession can start on this Mac: accountId, label, engine (codex or claude-sdk), runtime.accountReference {accountId, provider, profileRevision}, Local Mac hosts, permission modes, models with reasoning efforts, and whether each is eligible (with the reason if not). Read-only public identity: no credentials or endpoints, and listing reserves or grants nothing. unavailableEngines names an engine whose inventory could not be read.",
+    "source": "Session creation",
+    "required": false,
+    "behavior": "read",
     "routes": ["codex-owned-local", "claude-sdk"],
     "requirement": "Existing session permissions, cancellation and runtime admission apply."
   },
