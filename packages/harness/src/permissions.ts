@@ -44,7 +44,14 @@ const pending = new Map<string, PendingEntry>();
 
 export type PermissionLifecycleEvent =
   | { type: 'requested'; request: PermissionRequest }
-  | { type: 'resolved'; permId: string; resolution: 'allowed' | 'denied' | 'expired' };
+  | {
+      type: 'resolved';
+      permId: string;
+      resolution: 'allowed' | 'denied' | 'expired';
+      /** Cancellation (stop, takeover) also reports `expired`; this tells it
+       * apart from a missed deadline. Present only when true. */
+      cancelled?: true;
+    };
 const lifecycleListeners = new Set<(event: PermissionLifecycleEvent) => void>();
 export function onPermissionLifecycle(
   listener: (event: PermissionLifecycleEvent) => void,
@@ -251,11 +258,11 @@ function applyPendingResult(
       : behavior === 'deny'
         ? 'denied'
         : 'allowed');
-  notifyLifecycle({
-    type: 'resolved',
-    permId,
-    resolution: outcome === 'cancelled' ? 'expired' : outcome,
-  });
+  notifyLifecycle(
+    outcome === 'cancelled'
+      ? { type: 'resolved', permId, resolution: 'expired', cancelled: true }
+      : { type: 'resolved', permId, resolution: outcome },
+  );
   auditResolution(entry, permId, outcome, decision);
 }
 
@@ -421,7 +428,12 @@ export function dismissReviewedTelosSourcePermission(
 export function removePending(permId: string, outcome: 'expired' | 'cancelled' = 'expired') {
   const entry = pending.get(permId);
   if (entry && pending.delete(permId)) {
-    notifyLifecycle({ type: 'resolved', permId, resolution: 'expired' });
+    notifyLifecycle({
+      type: 'resolved',
+      permId,
+      resolution: 'expired',
+      ...(outcome === 'cancelled' ? { cancelled: true as const } : {}),
+    });
     auditResolution(entry, permId, outcome);
   }
 }
