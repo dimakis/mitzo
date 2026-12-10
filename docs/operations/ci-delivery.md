@@ -706,6 +706,44 @@ without this optional setup. Workflow/API behavior is validated with offline
 fixtures; first hosted activation must be checked against the configured App and
 environment before claiming the interruption handoff works end to end.
 
+## Gate-file code owners, 10 December 2026
+
+`.github/CODEOWNERS` gives the gate files to the owner: `.github/` (workflows,
+composite actions, rulesets) and the scripts that decide a required check or a
+merge. Those scripts are `scripts/pr-landing.mjs`; `scripts/ci-selection.mjs`,
+whose outputs the gates trust (a deselected owner that skipped counts as a
+pass); every gate entry point that feeds the required `ci` job
+(`ci-required-gate`, `ci-unit-gate`, `ci-prepared-consumer-gate`,
+`ci-joined-gate`, `ci-browser-gate` and, once mitzo#1633 lands, `ci-native-gate`); and the full closure of local modules
+those import (`ci-unit-duration-budget`, `ci-prepared-consumers`,
+`ci-browser-run` and
+`tests/integration/telos-s9/integrated-candidate/joined-shards.mjs`). A gate
+can be weakened through an imported module, so the closure is owned, not only
+the entry files.
+
+When a gate script or its imports change, recompute the closure and update
+CODEOWNERS in the same PR. From the repository root:
+
+```sh
+node -e 'const fs=require("fs"),p=require("path");const s=["pr-landing","ci-required-gate","ci-unit-gate","ci-prepared-consumer-gate","ci-selection","ci-joined-gate","ci-browser-gate","ci-native-gate"].map(n=>`scripts/${n}.mjs`);const seen=new Set();while(s.length){const f=s.shift();if(seen.has(f)||!fs.existsSync(f))continue;seen.add(f);for(const m of fs.readFileSync(f,"utf8").matchAll(/(?:from|import)\s*\(?\s*["\x27](\.{1,2}\/[^"\x27]+)["\x27]/g))s.push(p.normalize(p.join(p.dirname(f),m[1])));}console.log([...seen].sort().join("\n"))'
+```
+
+Add any new gate entry point to that list. Only the `protected-paths` ruleset in
+`.github/rulesets/protected-paths.json` enforces them. It requires code-owner
+review, approval after the last push, resolved threads and squash merges. Its
+only bypass actor is the admin role (the owner, on this personal repository),
+in `pull_request` mode. Classic branch protection and its `enforce_admins` stay
+unchanged.
+
+Only the owner applies the ruleset; agents never do. Run
+`gh api -X POST repos/dimakis/mitzo/rulesets --input .github/rulesets/protected-paths.json`
+from a checkout at `main`, then run the test plan in the operator package
+(Telos artifact `c6ce56c2dfbadecc8ee5fe2a87ed5cf7`). Until the ruleset is
+active, CODEOWNERS is advisory. It becomes a real control only once agents act
+as their own GitHub App rather than as the owner. This is decision D6 of the
+agent GitHub identity design (Telos artifact `37a358e84a5a7bd103e4e4fbac7d827e`),
+accepted by Dimitri on 2026-12-10.
+
 ## Browser journey readiness
 
 On 14 November, native repository run `43535298136` retained a publication
