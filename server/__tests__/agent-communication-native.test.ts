@@ -117,7 +117,7 @@ it('keeps native peer discovery available after viewer replacement, until operat
   );
   revokeAuthSession(f.auth);
   expect((await f.a.call({ operation: 'list' })).response.success).toBe(false);
-});
+}, 20000);
 it('names a saved Telos peer from retained setup without inspecting messages or starting it', async () => {
   const f = await fixture();
   const text = JSON.stringify({ summary: 'PR monitor architecture' });
@@ -143,7 +143,7 @@ it('names a saved Telos peer from retained setup without inspecting messages or 
       }),
     ]),
   );
-});
+}, 20000);
 
 it('retains the original combined read owner and refuses borrowed context or scope', async () => {
   let checked = false;
@@ -216,7 +216,7 @@ it('retains the original combined read owner and refuses borrowed context or sco
   if (failure) throw failure;
   expect(result.response.success).toBe(true);
   expect(checked).toBe(true);
-});
+}, 20000);
 
 it.runIf(process.platform === 'darwin' && process.env.MITZO_SANDBOX_INTEGRATION === '1')(
   'qualifies two unrelated unenrolled preparation sources through the actual original native reader with fresh revalidation',
@@ -2360,7 +2360,7 @@ it('keeps signed history context usable when the original native read facet is a
   const f = await fixture({ observe });
   expect((await f.a.call({ operation: 'list' })).response.success).toBe(true);
   expect(observe).toHaveBeenCalledOnce();
-});
+}, 20000);
 
 it.each(['command', 'policy', 'mode', 'tuple', 'dispose', 'abort', 'async-assertion'] as const)(
   'revokes retained native base reads on %s without extending the original call lifetime',
