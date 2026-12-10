@@ -57,6 +57,53 @@ Observed consequences:
 - **Production:** every native launch pauses every other user's requests for
   the same time.
 
+### CI CPU profile (10 Dec): what this note does and does not fix
+
+Source: the first CI CPU profile from #1625's instrumentation (main run
+48526057345, attempt 2, job 149101744470, "CPU profile hotspots"
+annotation). It covers the `qualified-local-repository-materializer` rerun on
+macOS: 330.8 s sampled, 78.8 s idle.
+
+| Self time                | ms     |
+| ------------------------ | ------ |
+| `lstat`                  | 47,651 |
+| `realpathSync`           | 25,157 |
+| better-sqlite3 `prepare` | 19,293 |
+| `structuredClone`        | 7,018  |
+| `lstatSync`              | 3,847  |
+
+| Inclusive time                                                                               | ms      |
+| -------------------------------------------------------------------------------------------- | ------- |
+| `assertSync` (`frozen-host-codex-bootstrap.ts`, the bootstrap's composite synchronous check) | 145,661 |
+| `composeOwnedLocalNativeExecutionPolicy`                                                     | 139,726 |
+| `assertCurrentSync` (`prepared-repository-barrier-read.ts`)                                  | 127,037 |
+| `current` (`local-repository-native-reader.ts`)                                              | 97,168  |
+| `assertPreparedRepositoryBoundaryCurrentSync` (`owned-local-codex-chat-admission.ts`)        | 90,951  |
+| `realpathSync`                                                                               | 73,256  |
+
+What it shows:
+
+- `assertSync` checks runtime, selection, profile, login and executable
+  identity. 127 s of its 146 s inclusive time is the prepared-repository
+  barrier check, reached through native execution-policy composition and
+  workspace reads. Executable identity (`assertCurrent()`: `realpathSync` and
+  `lstat` of the source and owned copy) is at most the remaining ~19 s.
+- SHA-256 hashing (`readSync`, `hash.update`) is **not** among the top
+  self-time entries, so content passes are not this test's cost.
+- The cost is the **frequency** of synchronous custody checks (`lstat` and
+  `realpathSync` on every check), not their per-call cost or the launch hash.
+
+Consequence for this decision:
+
+- (a) still removes the per-launch event-loop stall measured above, which
+  affects probes, requests and production users.
+- (a) is **not** a fix for the materializer flake. That needs fewer
+  repeated synchronous barrier and identity checks per operation, owned by
+  the macOS flake work (6a950fdc). The leading hypothesis there is repeated
+  receipt re-parsing in the decision path.
+- (b)'s identity-keyed cache would not help either: identity checks are what
+  is being repeated.
+
 ## Today's guarantees
 
 1. **Content.** At capture and before an explicit launch, the bytes hashed
