@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
 import type { AuthSession } from './auth.js';
 import { createLogger } from './logger.js';
+import { isOperatorCommandId } from './operator-command-id.js';
+import {
+  recordStoppedChatNotification,
+  resolveStoppedChatNotification,
+} from './notification-center.js';
+import { launchRequester, type SessionLaunchStore } from './session-launch-store.js';
+import type { SessionPromptStore } from './session-prompt-store.js';
 
 const log = createLogger('stopped-chat-follow-up');
 
@@ -20,8 +27,8 @@ export interface StoppedChatFollowUpDeps {
   sessionTitle(sessionId: string): string | undefined;
   /** Publish the Needs-you row and push it. */
   notify(input: {
-    id: string;
     sessionId: string;
+    commandId: string;
     relatedSessionId?: string;
     title: string;
     body: string;
@@ -32,19 +39,25 @@ export interface StoppedChatFollowUpDeps {
   requester(sessionId: string): string | undefined;
   /** The login, only while it is still current. */
   currentLogin(authSessionId: string): AuthSession | undefined;
-  /** Queue a session prompt to `recipient` from `sender` (SessionPromptStore.message). */
+  /** Queue a Mitzo notice to the requester about the stopped chat
+   * (SessionPromptStore.notice): never framed as a message from that chat. */
   wake(
     raw: { requestId: string; sessionId: string; text: string },
     auth: AuthSession,
-    sender: string,
+    stoppedSessionId: string,
   ): void;
 }
 
+/** Wording per settled cause. Only live settlement (attemptSdkSettlement) calls
+ * this follow-up, and it currently settles every ended turn as runtime_ended;
+ * the other entries name causes it may distinguish later. Startup recovery
+ * (recoverAfterRestart, settleInterruptedTurn(..., 'server_restart')) does not
+ * call it yet, so server_restart is deliberately absent: wiring startup
+ * recovery to this follow-up is the next slice. */
 const CAUSES: Record<string, string> = {
   operator_login_expired: 'the Mitzo sign-in that started it expired',
   operator_signed_out: 'the operator signed out of Mitzo',
   runtime_ended: 'its agent process stopped unexpectedly',
-  server_restart: 'Mitzo restarted',
   startup_failed: 'Claude stopped while starting the turn',
 };
 
@@ -58,9 +71,9 @@ export function stoppedTurnRequestId(sessionId: string, commandId: string): stri
 /** 9 Dec 2026, 00:39: a login expired and stopped the chats a seat had started.
  * The notice was written only into each stopped chat, so nobody noticed for 13
  * hours. Make every interrupted turn visible to the operator (Needs you and a
- * push, which need no login) and to the chat that requested it (a wake, only
- * while a login is current). Nothing is re-run and no authority is granted. A
- * failure here is logged and never affects settlement. */
+ * push, which need no login) and to the chat that requested it (a Mitzo notice,
+ * only while a login is current). Nothing is re-run and no authority is
+ * granted. A failure here is logged and never affects settlement. */
 export function createStoppedChatFollowUp(deps: StoppedChatFollowUpDeps) {
   return {
     stopped(turn: StoppedTurn): void {
@@ -77,8 +90,8 @@ export function createStoppedChatFollowUp(deps: StoppedChatFollowUpDeps) {
       const fields = { sessionId, commandId, cause: turn.cause };
       try {
         deps.notify({
-          id: `stopped:${sessionId}:${commandId}`,
           sessionId,
+          commandId,
           ...(requester ? { relatedSessionId: requester } : {}),
           title: `${title} stopped`,
           body: `It stopped mid-turn because ${why}. Nothing was re-run.${uncertain} Open it and send a message to continue.`,
@@ -111,7 +124,7 @@ export function createStoppedChatFollowUp(deps: StoppedChatFollowUpDeps) {
           {
             requestId: stoppedTurnRequestId(sessionId, commandId),
             sessionId: requester,
-            text: `The chat you started, "${title}" (${sessionId}), stopped mid-turn because ${why}. Nothing was re-run.${uncertain} It continues only when someone sends it a message.`,
+            text: `The chat you started, "${title}" (${sessionId}), stopped mid-turn because ${why}. Nothing was re-run.${uncertain} The operator has been asked in Needs you to check it and continue it.`,
           },
           login,
           sessionId,
@@ -132,8 +145,11 @@ export function createStoppedChatFollowUp(deps: StoppedChatFollowUpDeps) {
         });
       }
     },
-    /** The chat started a new turn: its stop no longer needs the operator. */
-    resumed(sessionId: string): void {
+    /** The chat started a turn. Only the operator's own next message clears its
+     * stop: a requester or peer agent, a timer or this follow-up's own notice
+     * starting a turn has not checked the uncertain tool calls. */
+    resumed(sessionId: string, commandId: string): void {
+      if (!isOperatorCommandId(commandId)) return;
       try {
         deps.resolve(sessionId);
       } catch (err) {
@@ -141,11 +157,37 @@ export function createStoppedChatFollowUp(deps: StoppedChatFollowUpDeps) {
           code: 'stopped_chat_resolve_failed',
           stage: 'stopped_chat_follow_up',
           sessionId,
+          commandId,
           err,
         });
       }
     },
   };
+}
+
+/** Production wiring: Needs you through the installed NotificationCenter, the
+ * requester from the launch store and the notice through SessionPromptStore.
+ * Sources resolve lazily, at the first stop or turn start. */
+export function createStoppedChatFollowUpRuntime(sources: {
+  launches(): Pick<SessionLaunchStore, 'forSession'>;
+  sessionTitle(sessionId: string): string | undefined;
+  currentLogin(authSessionId: string): AuthSession | undefined;
+  prompts(): Pick<SessionPromptStore, 'notice'>;
+}) {
+  return createStoppedChatFollowUp({
+    sessionTitle: sources.sessionTitle,
+    notify: recordStoppedChatNotification,
+    resolve: resolveStoppedChatNotification,
+    requester: (id) => {
+      const source = launchRequester(sources.launches(), id);
+      // Seat rotation names its launch source, not a chat that can be woken.
+      return source && !source.startsWith('seat-rotation:') ? source : undefined;
+    },
+    currentLogin: sources.currentLogin,
+    wake: (raw, auth, stoppedSessionId) => {
+      sources.prompts().notice(raw, auth, stoppedSessionId);
+    },
+  });
 }
 
 function safe<T>(read: () => T): T | undefined {

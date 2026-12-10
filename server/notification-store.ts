@@ -29,6 +29,14 @@ const derivedColumns = `inbox_ref=CASE WHEN NOT json_valid(data) THEN 2
     THEN COALESCE(json_extract(data,'$.inbox.needsAttention'),0)=1 ELSE 0 END`;
 type InboxReadPolicy = (filename: string, sourcePath?: string) => boolean;
 
+/** A chat stopped mid-turn (Needs you): one row per stopped command. */
+export function stoppedChatNotificationId(sessionId: string, commandId: string): string {
+  return `stopped:${sessionId}:${commandId}`;
+}
+export function isStoppedChatNotificationId(id: string): boolean {
+  return id.startsWith('stopped:');
+}
+
 type Input = Omit<
   MitzoNotification,
   'createdAt' | 'readAt' | 'resolvedAt' | 'resolution' | 'archivedAt'
@@ -389,13 +397,15 @@ export class NotificationStore {
       )
       .run(now, resolution, id, sessionId).changes;
   }
-  /** Resolve every open stopped-chat row for this chat (it started a new turn). */
+  /** Resolve every open stopped-chat row for this chat (the operator continued
+   * it). A primary-key range (';' sorts right after ':') keeps this indexed. */
   resolveStoppedChat(sessionId: string, now = Date.now()): number {
+    const prefix = stoppedChatNotificationId(sessionId, '');
     return this.db
       .prepare(
-        "UPDATE notifications SET resolved_at=?, resolution='allowed', delivery_status='cancelled' WHERE substr(id, 1, ?)=? AND json_extract(data, '$.sessionId')=? AND resolved_at IS NULL",
+        "UPDATE notifications SET resolved_at=?, resolution='allowed', delivery_status='cancelled' WHERE id>=? AND id<? AND json_extract(data, '$.sessionId')=? AND resolved_at IS NULL",
       )
-      .run(now, `stopped:${sessionId}:`.length, `stopped:${sessionId}:`, sessionId).changes;
+      .run(now, prefix, `${prefix.slice(0, -1)};`, sessionId).changes;
   }
   markRead(id: string, now = Date.now()): boolean {
     this.refreshInboxPolicy();

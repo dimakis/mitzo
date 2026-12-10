@@ -38,6 +38,25 @@ vi.mock('../hook-bridge.js', async (original) => ({
   ...(await original<object>()),
   loadProjectHooks: vi.fn(),
 }));
+// The real chat logger, observed: a contained follow-up failure is still logged.
+const chatWarnings = vi.hoisted(() => vi.fn());
+vi.mock('../logger.js', async (original) => {
+  const actual = await original<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      if (module !== 'chat') return logger;
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          chatWarnings(message, ctx);
+          logger.warn(message, ctx);
+        },
+      };
+    },
+  };
+});
 
 // Each case builds a real repository workspace and owned SDK route; bound it
 // like the sibling owned-runtime suites rather than the 5s default.
@@ -64,7 +83,8 @@ type Peer = {
   crash(): void;
 };
 
-async function ownedClaudeChat() {
+/** `holdInput`: the CLI process never reads its input, so no input is yielded. */
+async function ownedClaudeChat({ holdInput = false } = {}) {
   const { ownedVertexRuntimeFixture } = await import('./fixtures/owned-local-vertex-runtime.js');
   const f = await ownedVertexRuntimeFixture(cleanups, { chatRoute: true });
   vi.stubEnv('WORKTREE_ENABLED', 'false');
@@ -103,10 +123,11 @@ async function ownedClaudeChat() {
     peers.push(peer);
     if (typeof request.prompt === 'string') throw Error('Expected guarded SDK input');
     const input = request.prompt[Symbol.asyncIterator]();
-    void (async () => {
-      for (let next = await input.next(); !next.done; next = await input.next())
-        peer.inputs.push(next.value);
-    })().catch(() => events.close());
+    if (!holdInput)
+      void (async () => {
+        for (let next = await input.next(); !next.done; next = await input.next())
+          peer.inputs.push(next.value);
+      })().catch(() => events.close());
     const native = sdkQueryPeer(
       request,
       (async function* () {
@@ -240,6 +261,8 @@ async function ownedClaudeChat() {
     chat,
     sessionId,
     sent,
+    peers,
+    start,
     firstTurn,
     acknowledge,
     toolCall,
@@ -306,17 +329,85 @@ it('tells the follow-up observer about a stopped turn once, and again when the c
     uncertainOperations: 1,
     authSessionId: x.f.auth.id,
   });
-  // Every turn start resolves; count only those after the stop.
-  const resumedBefore = observer.resumed.mock.calls.length;
-  // A failing observer never blocks the next message.
-  observer.stopped.mockImplementation(() => {
-    throw Error('observer failed');
-  });
+  // Each turn start names its command, so the observer can tell the operator's
+  // next message from an automated one.
   await x.nextMessageDispatches();
-  await vi.waitFor(() =>
-    expect(observer.resumed.mock.calls.slice(resumedBefore)).toContainEqual([x.sessionId]),
-  );
+  await vi.waitFor(() => expect(observer.resumed).toHaveBeenCalledWith(x.sessionId, 'next'));
   expect(observer.stopped).toHaveBeenCalledOnce();
+});
+
+it('settles, delivers its notice and dispatches the next message when the observer throws', async () => {
+  const x = await ownedClaudeChat();
+  const observer = {
+    stopped: vi.fn(() => {
+      throw Error('observer failed');
+    }),
+    resumed: vi.fn(() => {
+      throw Error('observer failed');
+    }),
+  };
+  x.chat.setTurnInterruptionObserver(observer);
+  cleanups.push(() => x.chat.setTurnInterruptionObserver(undefined));
+  const peer = await x.firstTurn();
+  x.acknowledge(peer);
+  x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
+  peer.crash();
+
+  await x.settled();
+  await vi.waitFor(() => expect(observer.stopped).toHaveBeenCalledOnce());
+  // Settlement wrote and delivered its notice despite the throwing observer...
+  expect(x.notices()).toEqual([
+    expect.objectContaining({ interruption: expect.objectContaining({ reason: 'runtime_ended' }) }),
+  ]);
+  expect(x.sent).toHaveBeenCalledWith(
+    expect.objectContaining({ type: 'error', interruption: expect.anything() }),
+  );
+  // ...and the failure is reported with the stopped command's identity.
+  expect(chatWarnings).toHaveBeenCalledWith(
+    'Stopped turn follow-up failed',
+    expect.objectContaining({
+      code: 'stopped_chat_follow_up_failed',
+      stage: 'runtime_end_settlement',
+      sessionId: x.sessionId,
+      commandId: x.f.request.clientMsgId,
+    }),
+  );
+  // A throwing turn-start observer never fails the command it was told about.
+  await x.nextMessageDispatches();
+  expect(chatWarnings).toHaveBeenCalledWith(
+    'Stopped chat resume follow-up failed',
+    expect.objectContaining({
+      code: 'stopped_chat_resume_failed',
+      stage: 'turn_start',
+      sessionId: x.sessionId,
+      commandId: 'next',
+    }),
+  );
+});
+
+// The chat's own notice says this input never reached the agent: nothing
+// stopped mid-turn, so nothing is raised in Needs you and nobody is woken.
+it('tells the observer nothing when settlement proves the input never reached the CLI', async () => {
+  const x = await ownedClaudeChat({ holdInput: true });
+  const observer = { stopped: vi.fn(), resumed: vi.fn() };
+  x.chat.setTurnInterruptionObserver(observer);
+  cleanups.push(() => x.chat.setTurnInterruptionObserver(undefined));
+  await expect(x.start(x.f.request.clientMsgId)).resolves.toMatchObject({ dispatched: true });
+  await vi.waitFor(() => expect(x.peers).toHaveLength(1), { timeout: 10_000 });
+  x.peers[0]!.crash();
+
+  await vi.waitFor(
+    () =>
+      expect(x.notices()).toEqual([
+        expect.objectContaining({
+          restartCommandId: x.f.request.clientMsgId,
+          restartSettlement: 'not_delivered',
+        }),
+      ]),
+    { timeout: 10_000 },
+  );
+  expect(x.peers[0]!.inputs).toEqual([]);
+  expect(observer.stopped).not.toHaveBeenCalled();
 });
 
 it('settles a turn interrupted while built-in Agent sub-agents are running', async () => {

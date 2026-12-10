@@ -6,7 +6,11 @@ import type {
   PermissionRequest,
 } from '@mitzo/protocol';
 import { hasPending, onPermissionLifecycle } from './permissions.js';
-import { NotificationStore } from './notification-store.js';
+import {
+  NotificationStore,
+  isStoppedChatNotificationId,
+  stoppedChatNotificationId,
+} from './notification-store.js';
 import { createLogger } from './logger.js';
 import { registerPermissionNotificationOwner } from '@mitzo/harness';
 import * as ntfy from './notify.js';
@@ -296,16 +300,21 @@ export class NotificationCenter {
       expiresAt,
     });
   }
-  /** A chat stopped mid-turn: it needs the operator to continue (Needs you, pushed). */
-  stoppedChat(input: {
-    id: string;
+  /** A chat stopped mid-turn: it needs the operator to continue (Needs you,
+   * pushed regardless of the completion preference). */
+  stoppedChat({
+    commandId,
+    ...input
+  }: {
     sessionId: string;
+    commandId: string;
     relatedSessionId?: string;
     title: string;
     body: string;
   }): void {
     this.publish({
       ...input,
+      id: stoppedChatNotificationId(input.sessionId, commandId),
       kind: 'session',
       inbox: {
         agent: 'mitzo',
@@ -426,8 +435,12 @@ export class NotificationCenter {
       delivery: { configured: this.deps.configured(), registeredDevices: this.deps.devices() },
     };
   }
+  /** Per-kind push preference. Quiet hours apply to every push at delivery. */
   private enabled(item: MitzoNotification): boolean {
     const prefs = this.store.preferences();
+    // A stopped chat is not a turn completion: it is often the only signal
+    // that work halted, so the completion preference never silences it.
+    if (isStoppedChatNotificationId(item.id)) return true;
     return item.kind === 'approval'
       ? prefs.approvals
       : item.kind === 'question'

@@ -446,15 +446,38 @@ export function setSessionChangeCallback(cb: SessionChangeCallback): void {
 
 function notifyTurnStart(clientId: string): void {
   _onSessionChange?.(clientId, 'turn_start');
-  const sessionId = registry.get(clientId)?.sessionId;
-  if (sessionId) _turnInterruptionObserver?.resumed(sessionId);
 }
 
-/** Told when a live owned turn is settled as interrupted, and when that chat
- * starts its next turn. Observer failures stay inside the observer. */
+/** A command's input was queued, so a turn starts for that command. Unlike a
+ * provider message start (notifyTurnStart from the query loop), this names
+ * the command, so the observer can tell the operator's message from automated
+ * ones. */
+function notifyCommandTurnStart(clientId: string, commandId: string): void {
+  notifyTurnStart(clientId);
+  const observer = _turnInterruptionObserver;
+  const sessionId = registry.get(clientId)?.sessionId;
+  if (!observer || !sessionId) return;
+  // The command's input is already queued: an observer failure is reported
+  // here and never fails that command.
+  try {
+    observer.resumed(sessionId, commandId);
+  } catch (err) {
+    log.warn('Stopped chat resume follow-up failed', {
+      code: 'stopped_chat_resume_failed',
+      stage: 'turn_start',
+      sessionId,
+      commandId,
+      err,
+    });
+  }
+}
+
+/** Told when a live owned turn is settled as interrupted, and when a chat
+ * starts a turn for a command (operator or automated; the observer decides).
+ * Observer failures are logged here and never affect settlement or dispatch. */
 export interface TurnInterruptionObserver {
   stopped(turn: StoppedTurn): void;
-  resumed(sessionId: string): void;
+  resumed(sessionId: string, commandId: string): void;
 }
 let _turnInterruptionObserver: TurnInterruptionObserver | undefined;
 export function setTurnInterruptionObserver(observer: TurnInterruptionObserver | undefined): void {
@@ -470,8 +493,11 @@ function reportStoppedTurn(pending: PendingSdkSettlement, notices: StoredEvent[]
     .map((notice) => notice.payload as Record<string, unknown>);
   const turn = payloads.find((payload) => payload.interruption)?.interruption as
     { reason?: unknown; uncertainOperations?: unknown[] } | undefined;
-  // An input whose delivery is unknown is settled with a command notice only.
-  if (!turn && !payloads.some((payload) => typeof payload.restartCommandId === 'string')) return;
+  // Only an interrupted turn, or an input whose delivery is unknown (settled
+  // with a command notice only), may have done work. A not_delivered
+  // settlement proved the CLI never received the input, and the chat's own
+  // notice says so: nothing stopped mid-turn and nobody needs to be told.
+  if (!turn && !payloads.some((payload) => payload.restartSettlement === 'unknown')) return;
   try {
     observer.stopped({
       sessionId: pending.ended.sessionId,
@@ -4033,7 +4059,7 @@ async function _startChatInner(
         yield message;
       }
     };
-    if (!options.reattachOnly) notifyTurnStart(clientId);
+    if (!options.reattachOnly) notifyCommandTurnStart(clientId, initialMessageId);
     await runQueryLoop(
       sdkContextEvents(),
       clientId,
@@ -6315,7 +6341,7 @@ export async function sendToChat(
             responses ? images : undefined,
           ),
         );
-        notifyTurnStart(clientId);
+        notifyCommandTurnStart(clientId, messageId);
       } catch (error) {
         failPreparedProviderCommand(error);
       }
