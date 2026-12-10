@@ -286,6 +286,26 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'The original signed sender authority changed.',
           );
       };
+      /** The login recorded in a cold local Claude chat's durable custody. The
+       * read throws when the record is invalid or no longer matches the chat
+       * (cwd, workspace or runtime binding changed). Such a record proves no
+       * ownership, so only that chat is refused as recipient_unavailable: list
+       * omits it and its retained receipts stay readable, instead of the raw
+       * store error failing the whole operation for every peer. */
+      const retainedClaudeCustodyLogin = (conversationId: string) => {
+        try {
+          return owners.events.getOrdinaryLocalVertexCustody(conversationId)?.authSessionId;
+        } catch (error) {
+          // The record holds login ids; log only the bounded failure class.
+          log.warn('Cold Claude chat custody unreadable; treating it as unavailable', {
+            code: 'recipient_custody_unavailable',
+            stage: 'recipient_custody',
+            conversationId,
+            errorName: error instanceof Error ? error.name : typeof error,
+          });
+          return undefined;
+        }
+      };
       const eligible = (conversationId: string) => {
         const meta = owners.events.getSession(conversationId);
         const binding = owners.events.getSessionRuntimeBinding(conversationId);
@@ -312,7 +332,7 @@ export function sessionAgentCommunicationTools(owners: Owners) {
                 binding.harness.implementation === 'claude-sdk' &&
                 binding.execution.location === 'local'
               ? !ordinaryOperatorOwnsConversation(
-                  owners.events.getOrdinaryLocalVertexCustody(conversationId)?.authSessionId,
+                  retainedClaudeCustodyLogin(conversationId),
                   captured.auth.id,
                 )
               : !ordinaryOperatorsShareIdentity(liveOwner?.authSessionId, captured.auth.id))
