@@ -109,20 +109,21 @@ A workers row has three groups of fields. Only `hand` is writable by agents.
   - `stopped`: the user stopped the chat (Stop), or its runtime is stopped.
     It leaves this state only when someone opens and resumes the chat, as
     AgentCommunication already reports.
-  - `waiting_on_account` (af9fb35b's proposal) carries `{accountLabel,
-resetsAt?}`. The chat's account binding is usage-exhausted. It clears
-    automatically when the account clears, and every chat on that account
-    flips together. The source is af9fb35b's account-level usage store
-    ("PR B", not built yet). Its proposed read is `chatAccountUsage(sessionId)`
-    (or `readAccountUsage(binding)`), returning
-    `{state: exhausted | warning | reset_due | ok, accountLabel, provider,
-    resetsAt?, limitType?, since}`. These names may change until PR B lands. - `exhausted` and `reset_due` (the reset time has passed, but no turn has
-    succeeded yet) map to `waiting_on_account`. - `ok` and `warning` do not. - Its `account_usage_changed` event triggers re-projection, but it is not
-    a material delta change on its own.
-
-        Until PR B exists, this state is never set. It is not `stopped`: exhaustion is not a
-        dead chat, and showing every worker on the account as stopped would repeat
-        the 9 Dec confusion.
+  - `waiting_on_account` (af9fb35b's proposal) carries `accountLabel` and an
+    optional `resetsAt`. The chat's account binding is usage-exhausted. It
+    clears automatically when the account clears, and every chat on that
+    account flips together. It is not `stopped`: exhaustion is not a dead
+    chat, and showing every worker on the account as stopped would repeat the
+    9 Dec confusion. Until af9fb35b's account-level usage store ("PR B", not
+    built yet) exists, this state is never set.
+  - The PR B read is `chatAccountUsage(sessionId)` or
+    `readAccountUsage(binding)`. These names are proposed and may change until
+    PR B lands. It returns `state` (`exhausted`, `warning`, `reset_due` or
+    `ok`), `accountLabel`, `provider`, and optionally `resetsAt` and
+    `limitType`, plus `since`. `exhausted` and `reset_due` (the reset time has
+    passed, but no turn has succeeded yet) map to `waiting_on_account`; `ok`
+    and `warning` do not. Its `account_usage_changed` event triggers
+    re-projection, but on its own it is not a material delta change.
 
   - Per-turn exhaustion facts (`providerFailure.category: usage_exhausted`
     on the stored error event, af9fb35b's "PR A") are evidence for the
@@ -556,7 +557,10 @@ v2 adds nothing parallel. It depends on #1615, owned by 7f554bbd.
   adds `why` and `scope` later with a `patch`. A dismissal writes no row, and
   neither does an answer for a chat outside a seat. The decisions schema
   already makes `source.messageId` optional. B1 adds
-  `source.decisionItemId` and `source.promptDeliveryId`.
+  `source.decisionItemId` and `source.promptDeliveryId`. B1 also adds a
+  `decision-items` system author to `SeatStore.append`, alongside
+  `pr-watch` and `lifecycle` (`seat-store.ts:1736`). It may only upsert
+  decisions rows whose key starts with `decision-item:`.
 
   #1615 owns the answer path and this hook (its slice 3). This spec owns the
   row shape. 7f554bbd agreed this on 10 Dec and corrected the
