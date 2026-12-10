@@ -691,7 +691,7 @@ merge. Those scripts are `scripts/pr-landing.mjs`; `scripts/ci-selection.mjs`,
 whose outputs the gates trust (a deselected owner that skipped counts as a
 pass); every gate entry point that feeds the required `ci` job
 (`ci-required-gate`, `ci-unit-gate`, `ci-prepared-consumer-gate`,
-`ci-joined-gate` and `ci-browser-gate`); and the full closure of local modules
+`ci-joined-gate`, `ci-browser-gate` and, once mitzo#1633 lands, `ci-native-gate`); and the full closure of local modules
 those import (`ci-unit-duration-budget`, `ci-prepared-consumers`,
 `ci-browser-run` and
 `tests/integration/telos-s9/integrated-candidate/joined-shards.mjs`). A gate
@@ -702,7 +702,7 @@ When a gate script or its imports change, recompute the closure and update
 CODEOWNERS in the same PR. From the repository root:
 
 ```sh
-node -e 'const fs=require("fs"),p=require("path");const s=["pr-landing","ci-required-gate","ci-unit-gate","ci-prepared-consumer-gate","ci-selection","ci-joined-gate","ci-browser-gate"].map(n=>`scripts/${n}.mjs`);const seen=new Set();while(s.length){const f=s.shift();if(seen.has(f)||!fs.existsSync(f))continue;seen.add(f);for(const m of fs.readFileSync(f,"utf8").matchAll(/(?:from|import)\s*\(?\s*["\x27](\.{1,2}\/[^"\x27]+)["\x27]/g))s.push(p.normalize(p.join(p.dirname(f),m[1])));}console.log([...seen].sort().join("\n"))'
+node -e 'const fs=require("fs"),p=require("path");const s=["pr-landing","ci-required-gate","ci-unit-gate","ci-prepared-consumer-gate","ci-selection","ci-joined-gate","ci-browser-gate","ci-native-gate"].map(n=>`scripts/${n}.mjs`);const seen=new Set();while(s.length){const f=s.shift();if(seen.has(f)||!fs.existsSync(f))continue;seen.add(f);for(const m of fs.readFileSync(f,"utf8").matchAll(/(?:from|import)\s*\(?\s*["\x27](\.{1,2}\/[^"\x27]+)["\x27]/g))s.push(p.normalize(p.join(p.dirname(f),m[1])));}console.log([...seen].sort().join("\n"))'
 ```
 
 Add any new gate entry point to that list. Only the `protected-paths` ruleset in

@@ -23,4 +23,5 @@
 /scripts/ci-joined-gate.mjs            @dimakis
 /scripts/ci-browser-gate.mjs           @dimakis
 /scripts/ci-browser-run.mjs            @dimakis
+/scripts/ci-native-gate.mjs            @dimakis
 /tests/integration/telos-s9/integrated-candidate/joined-shards.mjs @dimakis
