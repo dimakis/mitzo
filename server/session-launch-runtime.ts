@@ -179,27 +179,40 @@ export type SessionLaunchAccount = {
  * credentials. Read-only; listing grants and reserves nothing. */
 export async function listSessionLaunchAccounts(scope: SessionLaunchScope = 'session'): Promise<{
   accounts: SessionLaunchAccount[];
-  unavailableEngines: LaunchHarness[];
+  /** engine_disabled: turned off on this host (expected, not logged).
+   * inventory_unavailable: on, but its inventory could not be read (logged). */
+  unavailableEngines: {
+    engine: LaunchHarness;
+    reason: 'engine_disabled' | 'inventory_unavailable';
+  }[];
 }> {
-  const { ordinaryRepositoryRuntimeInventory } = await import('./ordinary-local-codex-entry.js');
+  const { ordinaryRepositoryRuntimeInventory, ordinaryLocalEngineEnabled } =
+    await import('./ordinary-local-codex-entry.js');
   const engines = [...new Set(Object.values(LAUNCH_HARNESS_BY_PROVIDER) as LaunchHarness[])].filter(
     (harness) => scope !== 'telos' || harness === 'codex',
   );
   const accounts: SessionLaunchAccount[] = [];
-  const unavailableEngines: LaunchHarness[] = [];
+  const unavailableEngines: Awaited<
+    ReturnType<typeof listSessionLaunchAccounts>
+  >['unavailableEngines'] = [];
   for (const engine of engines) {
+    if (!ordinaryLocalEngineEnabled(engine)) {
+      // Expected absence on this host: reported once per call, never logged.
+      unavailableEngines.push({ engine, reason: 'engine_disabled' });
+      continue;
+    }
     let inventory: ReturnType<typeof ordinaryRepositoryRuntimeInventory>['result'];
     try {
       inventory = ordinaryRepositoryRuntimeInventory('local', engine).result;
     } catch (err) {
-      // Reported to the caller (an engine that is off or misconfigured), and logged.
+      // An enabled engine whose inventory cannot be read: reported and logged.
       log.warn('Session launch account inventory unavailable', {
         code: 'session_launch_accounts_inventory_failed',
         stage: 'list_accounts',
         harness: engine,
         err,
       });
-      unavailableEngines.push(engine);
+      unavailableEngines.push({ engine, reason: 'inventory_unavailable' });
       continue;
     }
     for (const entry of inventory.accounts) {

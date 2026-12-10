@@ -3,8 +3,12 @@ import { afterEach, expect, it, vi } from 'vitest';
 const inventories = vi.hoisted(() => ({
   byHarness: {} as Record<string, unknown>,
   calls: [] as string[],
+  disabled: new Set<string>(),
 }));
+const logs = vi.hoisted(() => ({ warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() }));
+vi.mock('../logger.js', () => ({ createLogger: () => logs }));
 vi.mock('../ordinary-local-codex-entry.js', () => ({
+  ordinaryLocalEngineEnabled: (harness: string) => !inventories.disabled.has(harness),
   ordinaryRepositoryRuntimeInventory: (location: string, harness: string) => {
     inventories.calls.push(`${location}:${harness}`);
     const result = inventories.byHarness[harness];
@@ -54,6 +58,8 @@ function inventory(
 afterEach(() => {
   inventories.byHarness = {};
   inventories.calls = [];
+  inventories.disabled.clear();
+  vi.clearAllMocks();
 });
 
 it('lists each launchable account with its StartSession reference, engine, hosts and models', async () => {
@@ -126,14 +132,37 @@ it('marks an account without a Local Mac host as not eligible, with the reason',
   });
 });
 
-it('reports an engine whose inventory is unavailable instead of silently omitting it', async () => {
+it('reports an enabled engine whose inventory cannot be read, and logs it', async () => {
   inventories.byHarness.codex = inventory(
     [{ account: codexAccount, label: 'EnMaaS Codex' }],
     [{ account: codexAccount, targetId: 'mac', harness: 'codex', modes: ['agent'] }],
   );
   const result = await listSessionLaunchAccounts();
   expect(result.accounts.map((a) => a.accountId)).toEqual(['enmaas']);
-  expect(result.unavailableEngines).toEqual(['claude-sdk']);
+  expect(result.unavailableEngines).toEqual([
+    { engine: 'claude-sdk', reason: 'inventory_unavailable' },
+  ]);
+  expect(logs.warn).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      code: 'session_launch_accounts_inventory_failed',
+      harness: 'claude-sdk',
+    }),
+  );
+});
+
+it('reports an engine turned off on this host as disabled without logging or reading it', async () => {
+  inventories.disabled.add('claude-sdk');
+  inventories.byHarness.codex = inventory(
+    [{ account: codexAccount, label: 'EnMaaS Codex' }],
+    [{ account: codexAccount, targetId: 'mac', harness: 'codex', modes: ['agent'] }],
+  );
+  for (let call = 0; call < 3; call++)
+    expect((await listSessionLaunchAccounts()).unavailableEngines).toEqual([
+      { engine: 'claude-sdk', reason: 'engine_disabled' },
+    ]);
+  expect(inventories.calls).not.toContain('local:claude-sdk');
+  expect(logs.warn).not.toHaveBeenCalled();
 });
 
 it('exposes SessionAccounts as a read-only tool beside StartSession with no inputs', () => {

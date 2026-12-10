@@ -54,7 +54,7 @@ export const sessionLaunchDefinitions = [
   {
     name: 'SessionAccounts',
     description:
-      'List the accounts StartSession can start on this Mac: accountId, label, engine (codex or claude-sdk), runtime.accountReference {accountId, provider, profileRevision}, Local Mac hosts, permission modes, models with reasoning efforts, and whether each is eligible (with the reason if not). Read-only public identity: no credentials or endpoints, and listing reserves or grants nothing. unavailableEngines names an engine whose inventory could not be read.',
+      'List the accounts StartSession can start on this Mac: accountId, label, engine (codex or claude-sdk), runtime.accountReference {accountId, provider, profileRevision}, Local Mac hosts, permission modes, models with reasoning efforts, and whether each is eligible (with the reason if not). Read-only public identity: no credentials or endpoints, and listing reserves or grants nothing. unavailableEngines names an engine with its reason: engine_disabled (turned off on this host) or inventory_unavailable (on, but its inventory could not be read).',
     input_schema: z.toJSONSchema(SessionAccountsInputSchema),
   },
   telosSessionLaunchDefinition,

@@ -4160,8 +4160,13 @@ async function openCodexChatBound(
             content: 'Session creation requires an ordinary Local Mac Codex session.',
             isError: true,
           };
-        SessionAccountsInputSchema.parse(input ?? {});
-        return { content: JSON.stringify(await sessionAccountsResult()), isError: false };
+        const request = SessionAccountsInputSchema.safeParse(input ?? {});
+        if (!request.success)
+          return toolInputError('SessionAccounts input', SessionAccountsInputSchema, request.error);
+        const listed = await sessionAccountsResult();
+        // Same authority recheck as the Claude SDK route before returning a read.
+        await assertHostCurrent();
+        return { content: JSON.stringify(listed), isError: false };
       }
       if (name === 'StartSession' || name === 'TelosCreateSession') {
         if (!launchTools)
