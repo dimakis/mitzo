@@ -380,15 +380,26 @@ v2 adds nothing parallel. It depends on #1615, owned by 7f554bbd.
 - **Charter text.** The term charter line "Escalate to Dimitri (Needs you)"
   becomes: raise each question with `RaiseDecision` (#1615), with a stable
   seat `dedupeKey`, your recommendation and 2–4 options; never ask in prose.
-  #1615 owns the tool. This spec owns only the seat charter lines.
+  #1615 owns the tool. This spec owns the seat charter lines; #1615 slice 2 no
+  longer edits charters.
 - **Answers into the ledger (D-D1).** When Dimitri answers a seat-scoped item,
-  the host writes the decisions row itself: `by: Dimitri`, `at`, the answer
-  text quoted verbatim, and `source: {chatId, messageId, decisionItemId}`.
-  The author is `decision-items`. The answer is his own words, so this is a
-  record, not an inference. The term adds `why` and `scope` with a `patch`.
-- **Not yet confirmed with 7f554bbd.** On 10 Dec that chat was stopped
-  (`recipient_stopped`), so the D-D1 hook into the answer path still needs its
-  owner's agreement.
+  the same store transaction that records the answer also appends the seat's
+  decisions row:
+  - `by: Dimitri` and `at`;
+  - the answer quoted verbatim (option label plus free text);
+  - `source: {chatId, messageId, decisionItemId}`;
+  - author `decision-items`.
+
+  The answer is his own words, so this is a record, not an inference. The term
+  adds `why` and `scope` later with a `patch`. A dismissal writes no row, and
+  neither does an answer for a chat outside a seat. #1615 owns the answer path
+  and this hook (its slice 3). This spec owns the row shape. 7f554bbd agreed
+  this on 10 Dec, and #1615 describes the same mechanism.
+
+- **Push text.** This spec adds no push of its own. The delta and the seat
+  brief are model context, not notifications. Lock-screen text follows #1615
+  as Dimitri decided it on 10 Dec: with previews off, it shows only
+  "Decision waiting · <seat>", never the question.
 - **Until #1615 slice 2 lands**, the charter keeps today's line, and the delta
   shows the `question` count from Inbox.
 
@@ -398,7 +409,7 @@ v2 adds nothing parallel. It depends on #1615, owned by 7f554bbd.
 | ---------------------------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Worker rotation, `succeedWorker`, `WorkerEntryData` handover fields (#1600, #1621) | ea2b5678 | agreed 10 Dec: S3b writes `lineage.predecessors` (the `rotation` author; the lineage table stays the source of truth) and may expose `successorOf`; the handover builder does not use hand `prs`; land #1621 before slice E1 edits `WorkerEntryData` |
 | Context % and compactions in `SeatWorkerRuntime` (#1601)                           | ea2b5678 | nothing new; E1 reads `context` once it lands, and shows `—` before that                                                                                                                                                                             |
-| Decision items, `RaiseDecision`, Needs you kind `decision` (#1615, #1619)          | 7f554bbd | D-D1 (host-written decisions row on answer); the seat-scoped `dedupeKey` already in #1615                                                                                                                                                            |
+| Decision items, `RaiseDecision`, Needs you kind `decision` (#1615, #1619)          | 7f554bbd | agreed 10 Dec: #1615 slice 3 appends the decisions row in the answer transaction (D-D1); #1623 owns the row shape and the charter lines                                                                                                              |
 | Account exhaustion state                                                           | af9fb35b | the account-level exhaustion read (their "PR B") for `waiting_on_account`; PR A's per-turn `providerFailure` is evidence only                                                                                                                        |
 
 ## Decisions for Dimitri
@@ -426,7 +437,7 @@ priority on E and the token saving.
 | B1    | `patch`, guarded `upsert`, `expectedRowRevision`                                                                                                  | `server/seat-store.ts`, `packages/protocol/src/seat.ts`, tool description                         | none                                           |
 | B2    | merge_queue `move` operations, dense ranks, migration                                                                                             | `server/seat-store.ts`, `seat-pr-feed.ts` (ranks are kept across feed writes)                     | B1                                             |
 | C1    | Decision `scope` and `disposition`; register artifact and outbox; close receipt with promotion; `include: register`                               | `server/seat-store.ts`, `server/seat-snapshot.ts`, `server/seat-retention.ts`                     | B1 (patch for `scope`)                         |
-| D1    | Charter lines; host-written decisions row on answer; decision items in the delta                                                                  | `packages/protocol/src/seat-charter.ts`, decision-item answer path                                | #1615 slice 2; A1                              |
+| D1    | Charter lines; decision items in the delta (the answer-to-row hook is #1615 slice 3)                                                              | `packages/protocol/src/seat-charter.ts`, `server/seat-context.ts`                                 | #1615 slice 2; A1                              |
 
 Not in scope: Codex charter repetition (`seat-context.ts:438`; measure first),
 confidential grants, Ledgers page UI beyond the existing meters, and any
