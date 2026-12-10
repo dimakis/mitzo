@@ -23,6 +23,7 @@ import {
   type PrWatchOperation,
 } from '../lib/pr-watch-store';
 import { UiIcon } from './UiIcon';
+import { PrWatchCoverageCards } from './PrWatchCoverageCards';
 import '../styles/pr-watch.css';
 
 const attentionLabel: Record<PrMonitorStatus['attention'], string> = {
@@ -639,6 +640,7 @@ export function PrWatchSection({
           {inventory?.data ? ' Earlier status is shown and may be stale.' : ''}
         </p>
       )}
+      <PrWatchCoverageCards sessionId={sessionId} disabled={disabled} />
       {inventory?.data && !inventory.data.executionAvailable && (
         <p role="alert">
           This chat’s account or runtime is unavailable, so new PRs cannot be watched.
