@@ -74,6 +74,7 @@ export type SeatErrorCode =
   | 'ledger_entry_invalid'
   | 'seat_term_missing'
   | 'seat_rotation_conflict'
+  | 'worker_rotation_conflict'
   | 'ledger_label_forbidden'
   | 'seat_label_conflict'
   | 'seat_term_held_elsewhere'
@@ -341,12 +342,9 @@ export class SeatStore {
         reason TEXT NOT NULL, state TEXT NOT NULL, new_chat_id TEXT,
         term_request_id TEXT NOT NULL, plan TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, next_attempt_at INTEGER,
-        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, receipt TEXT, moves TEXT
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, receipt TEXT, moves TEXT,
+        subject TEXT NOT NULL DEFAULT 'term', subject_chat_id TEXT
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS seat_rotations_open
-        ON seat_rotations(seat_id) WHERE state NOT IN ('completed','superseded');
-      CREATE UNIQUE INDEX IF NOT EXISTS seat_rotations_from
-        ON seat_rotations(seat_id, from_term) WHERE state <> 'superseded';
       CREATE TABLE IF NOT EXISTS seat_rotation_authority (
         seat_id TEXT PRIMARY KEY REFERENCES seats(id), auth TEXT NOT NULL, updated_at INTEGER NOT NULL
       );
@@ -420,6 +418,24 @@ export class SeatStore {
     add('seats', 'revision', 'INTEGER NOT NULL DEFAULT 0');
     // A handover snapshot Telos could not take yet (seat-snapshot.ts retries it).
     add('seat_terms', 'pending_snapshot', 'TEXT');
+    // Worker rotation (docs/features/worker-rotation.md): one table, two
+    // subjects. The seat-wide slice 4 indexes would make a worker rotation block
+    // the term's, so they are replaced by term-only and worker-only indexes
+    // (CREATE ... IF NOT EXISTS cannot change an existing index's WHERE clause).
+    add('seat_rotations', 'subject', "TEXT NOT NULL DEFAULT 'term'");
+    add('seat_rotations', 'subject_chat_id', 'TEXT');
+    this.db.exec(`
+      DROP INDEX IF EXISTS seat_rotations_open;
+      DROP INDEX IF EXISTS seat_rotations_from;
+      CREATE UNIQUE INDEX IF NOT EXISTS seat_rotations_term_open ON seat_rotations(seat_id)
+        WHERE subject='term' AND state NOT IN ('completed','superseded');
+      CREATE UNIQUE INDEX IF NOT EXISTS seat_rotations_term_from ON seat_rotations(seat_id, from_term)
+        WHERE subject='term' AND state <> 'superseded';
+      CREATE UNIQUE INDEX IF NOT EXISTS seat_worker_rotations_open ON seat_rotations(subject_chat_id)
+        WHERE subject='worker' AND state NOT IN ('completed','superseded');
+      CREATE UNIQUE INDEX IF NOT EXISTS seat_worker_rotations_from ON seat_rotations(from_chat_id)
+        WHERE subject='worker' AND state <> 'superseded';
+    `);
     // Owned repositories (JSON SeatRepository[]); null reads as none.
     const hadRepositories = (
       this.db.prepare('PRAGMA table_info(seats)').all() as { name: string }[]
@@ -2183,7 +2199,7 @@ export class SeatStore {
           });
         const prior = this.db
           .prepare(
-            "SELECT id FROM seat_rotations WHERE seat_id=? AND from_term=? AND state <> 'superseded'",
+            "SELECT id FROM seat_rotations WHERE subject='term' AND seat_id=? AND from_term=? AND state <> 'superseded'",
           )
           .get(seat.id, input.fromTerm) as { id: string } | undefined;
         if (prior)
@@ -2280,10 +2296,13 @@ export class SeatStore {
       .immediate();
   }
 
+  // Term rotations. Every seat-scoped read filters subject='term', so an open
+  // worker rotation never blocks, answers for or mixes into the term's.
+
   openRotation(seatId: string): SeatRotation | null {
     const row = this.db
       .prepare(
-        "SELECT * FROM seat_rotations WHERE seat_id=? AND state NOT IN ('completed','superseded')",
+        "SELECT * FROM seat_rotations WHERE subject='term' AND seat_id=? AND state NOT IN ('completed','superseded')",
       )
       .get(seatId) as RotationRow | undefined;
     return row ? rotation(row) : null;
@@ -2292,27 +2311,30 @@ export class SeatStore {
   latestRotation(seatId: string): SeatRotation | null {
     const row = this.db
       .prepare(
-        'SELECT * FROM seat_rotations WHERE seat_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1',
+        "SELECT * FROM seat_rotations WHERE subject='term' AND seat_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
       )
       .get(seatId) as RotationRow | undefined;
     return row ? rotation(row) : null;
   }
 
-  /** Completed rotations whose PR Watch has not bound the new term yet. */
+  /** Completed term rotations whose PR Watch has not bound the new term yet. */
   prWatchPendingRotations(): SeatRotation[] {
     return (
       this.db
         .prepare(
-          "SELECT * FROM seat_rotations WHERE state='completed' AND json_extract(moves, '$.prPendingSince') IS NOT NULL",
+          "SELECT * FROM seat_rotations WHERE subject='term' AND state='completed' AND json_extract(moves, '$.prPendingSince') IS NOT NULL",
         )
         .all() as RotationRow[]
     ).map(rotation);
   }
 
+  /** Open term rotations (restart recovery); worker rotations have their own read. */
   openRotations(): SeatRotation[] {
     return (
       this.db
-        .prepare("SELECT * FROM seat_rotations WHERE state NOT IN ('completed','superseded')")
+        .prepare(
+          "SELECT * FROM seat_rotations WHERE subject='term' AND state NOT IN ('completed','superseded')",
+        )
         .all() as RotationRow[]
     ).map(rotation);
   }
@@ -2322,7 +2344,114 @@ export class SeatStore {
     return (
       this.db
         .prepare(
-          "SELECT receipt FROM seat_rotations WHERE seat_id=? AND state='completed' AND receipt IS NOT NULL ORDER BY from_term",
+          "SELECT receipt FROM seat_rotations WHERE subject='term' AND seat_id=? AND state='completed' AND receipt IS NOT NULL ORDER BY from_term",
+        )
+        .all(seatId) as { receipt: string }[]
+    ).map((row) => JSON.parse(row.receipt) as SeatRotationReceipt);
+  }
+
+  // Worker rotations, keyed by the worker chat they replace.
+
+  /**
+   * Plan a worker rotation; idempotent per worker (its open rotation is
+   * reused). A predecessor gets at most one successor: a non-superseded
+   * rotation from the same chat refuses (`worker_rotation_conflict`), backed by
+   * the `seat_worker_rotations_from` index. `generation` is stored in
+   * `from_term` and `requestId` (the successor commit's request) in
+   * `term_request_id`.
+   */
+  planWorkerRotation(input: {
+    id: string;
+    seatId: string;
+    chatId: string;
+    generation: number;
+    trigger: SeatRotationTrigger;
+    reason: string;
+    requestId: string;
+    plan: Record<string, unknown>;
+  }): { rotation: SeatRotation; created: boolean } {
+    return this.db
+      .transaction(() => {
+        const open = this.openWorkerRotation(input.chatId);
+        if (open) return { rotation: open, created: false };
+        const seat = this.seat(input.seatId);
+        const isWorker = this.ledger(seat.id, 'workers').entries.some(
+          (row) => row.key === input.chatId,
+        );
+        if (!isWorker)
+          throw new SeatError('seat_membership_missing', 'This chat is not a worker of the seat', {
+            seat: seat.id,
+            chatId: input.chatId,
+          });
+        const prior = this.db
+          .prepare(
+            "SELECT id FROM seat_rotations WHERE subject='worker' AND from_chat_id=? AND state <> 'superseded'",
+          )
+          .get(input.chatId) as { id: string } | undefined;
+        if (prior)
+          throw new SeatError('worker_rotation_conflict', 'This worker already has a successor', {
+            seat: seat.id,
+            chatId: input.chatId,
+            rotationId: prior.id,
+          });
+        const at = this.now();
+        this.db
+          .prepare(
+            "INSERT INTO seat_rotations (id, seat_id, subject, subject_chat_id, from_term, from_chat_id, trigger, reason, state, term_request_id, plan, created_at, updated_at) VALUES (?,?,'worker',?,?,?,?,?,?,?,?,?,?)",
+          )
+          .run(
+            input.id,
+            seat.id,
+            input.chatId,
+            input.generation,
+            input.chatId,
+            input.trigger,
+            input.reason.trim().slice(0, 500),
+            'planned',
+            input.requestId,
+            JSON.stringify(input.plan),
+            at,
+            at,
+          );
+        return { rotation: this.rotation(input.id), created: true };
+      })
+      .immediate();
+  }
+
+  openWorkerRotation(chatId: string): SeatRotation | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM seat_rotations WHERE subject='worker' AND subject_chat_id=? AND state NOT IN ('completed','superseded')",
+      )
+      .get(chatId) as RotationRow | undefined;
+    return row ? rotation(row) : null;
+  }
+
+  openWorkerRotations(seatId: string): SeatRotation[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM seat_rotations WHERE subject='worker' AND seat_id=? AND state NOT IN ('completed','superseded') ORDER BY created_at, rowid",
+        )
+        .all(seatId) as RotationRow[]
+    ).map(rotation);
+  }
+
+  latestWorkerRotation(chatId: string): SeatRotation | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM seat_rotations WHERE subject='worker' AND subject_chat_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(chatId) as RotationRow | undefined;
+    return row ? rotation(row) : null;
+  }
+
+  /** Completed worker rotations' receipts for the seat (oldest first). */
+  workerRotationReceipts(seatId: string): SeatRotationReceipt[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT receipt FROM seat_rotations WHERE subject='worker' AND seat_id=? AND state='completed' AND receipt IS NOT NULL ORDER BY created_at, rowid",
         )
         .all(seatId) as { receipt: string }[]
     ).map((row) => JSON.parse(row.receipt) as SeatRotationReceipt);
@@ -2823,6 +2952,8 @@ export type CompactionPlan =
 interface RotationRow {
   id: string;
   seat_id: string;
+  subject: SeatRotation['subject'];
+  subject_chat_id: string | null;
   from_term: number;
   from_chat_id: string;
   trigger: SeatRotationTrigger;
@@ -2841,6 +2972,8 @@ function rotation(row: RotationRow): SeatRotation {
     id: row.id,
     handoverId: seatHandoverId(row.id),
     seat: row.seat_id,
+    subject: row.subject,
+    subjectChatId: row.subject_chat_id,
     fromTerm: row.from_term,
     fromChatId: row.from_chat_id,
     trigger: row.trigger,

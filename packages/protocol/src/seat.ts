@@ -923,10 +923,17 @@ export interface SeatRotationReceipt {
   handover: 'accepted' | 'admitted' | 'failed';
   moves: SeatRotationMoves;
 }
+/** What a rotation replaces: the seat's term, or one registered worker chat. */
+export type SeatRotationSubject = 'term' | 'worker';
 export interface SeatRotation {
   id: string;
   handoverId: string;
   seat: string;
+  subject: SeatRotationSubject;
+  /** The worker chat a worker rotation replaces; null for a term rotation. */
+  subjectChatId: string | null;
+  /** Term rotations: the ending term. Worker rotations: the worker's
+   * generation (1 for the first chat of a lineage, plus one per rotation). */
   fromTerm: number;
   fromChatId: string;
   trigger: SeatRotationTrigger;
