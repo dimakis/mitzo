@@ -567,7 +567,7 @@ test('Local first command: metadata failure stays blocked and Retry restores the
   const readFailures = fixture.beacons.filter((beacon) => beacon.kind === 'read_failed');
   expect(readFailures).toHaveLength(1);
   expect(readFailures[0]).toMatchObject({
-    apiRoute: '/api/sessions/:id/meta',
+    read: 'session_metadata',
     code: 'runtime_session_metadata_unavailable',
     stage: 'http',
     httpStatus: 503,

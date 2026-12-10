@@ -43,11 +43,11 @@ describe('client diagnostics beacon', () => {
     });
   });
 
-  it('logs a failed required read with its route, stage and structure, refusing identifiers', async () => {
+  it('logs a failed required read with its name, stage and structure, refusing identifiers', async () => {
     const event = {
       kind: 'read_failed',
       ...context,
-      apiRoute: '/api/sessions/:id/meta',
+      read: 'session_metadata',
       code: 'runtime_session_metadata_unavailable',
       stage: 'schema',
       errorName: 'ZodError',
@@ -57,7 +57,7 @@ describe('client diagnostics beacon', () => {
     expect(log.warn).toHaveBeenCalledWith('Client could not complete a required read', {
       code: 'client_read_failed',
       readCode: 'runtime_session_metadata_unavailable',
-      apiRoute: '/api/sessions/:id/meta',
+      read: 'session_metadata',
       stage: 'schema',
       errorName: 'ZodError',
       issues: [{ code: 'invalid_type', path: 'runtimeBinding.account' }],
@@ -67,10 +67,10 @@ describe('client diagnostics beacon', () => {
       route: 'chat',
       uptimeMs: 1830,
     });
-    // A route carrying a concrete identifier or an unknown field is refused.
+    // A read name carrying a path or identifier, or an unknown field, is refused.
     await request(app())
       .post('/api/telemetry/client/events')
-      .send({ ...event, apiRoute: '/api/sessions/169cb61c/meta' })
+      .send({ ...event, read: 'sessions/169cb61c/meta' })
       .expect(400);
     await request(app())
       .post('/api/telemetry/client/events')

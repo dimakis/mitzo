@@ -83,15 +83,12 @@ const ClientEvent = z.discriminatedUnion('kind', [
     clientBundle: bundle,
     serverBundle: bundle,
   }),
-  // A required read the client could not complete (settings, inventory).
-  // Route templates only: a concrete identifier segment is refused.
+  // A required read the client could not complete (settings, inventory),
+  // named by a stable read identifier: never a route or identifier.
   z.strictObject({
     kind: z.literal('read_failed'),
     ...ClientContext,
-    apiRoute: z
-      .string()
-      .max(120)
-      .regex(/^\/api(?:\/(?:[a-z]+(?:-[a-z]+)*|:[a-z][A-Za-z]*))+$/),
+    read: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
     code: z.string().regex(/^[a-z][a-z0-9_]{0,79}$/),
     stage: z.enum(['timeout', 'network', 'http', 'identity', 'schema', 'unknown']),
     errorName: z.string().regex(/^[\w$.]{1,64}$/),
@@ -168,7 +165,7 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
       log.warn('Client could not complete a required read', {
         code: 'client_read_failed',
         readCode: event.code,
-        apiRoute: event.apiRoute,
+        read: event.read,
         stage: event.stage,
         errorName: event.errorName,
         ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),

@@ -52,7 +52,7 @@ function metadataReadFailure(cause: unknown) {
   else if (errorName === 'TimeoutError') stage = 'timeout';
   else if (cause instanceof TypeError) stage = 'network';
   return {
-    apiRoute: '/api/sessions/:id/meta',
+    read: 'session_metadata',
     code: 'runtime_session_metadata_unavailable',
     stage,
     errorName,

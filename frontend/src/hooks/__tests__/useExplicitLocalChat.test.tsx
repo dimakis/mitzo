@@ -66,7 +66,7 @@ it.each([
     expect(reportReadFailure).toHaveBeenCalledTimes(1);
     const report = vi.mocked(reportReadFailure).mock.calls[0][0];
     expect(report).toMatchObject({
-      apiRoute: '/api/sessions/:id/meta',
+      read: 'session_metadata',
       code: 'runtime_session_metadata_unavailable',
       ...expected,
     });
@@ -863,7 +863,7 @@ it('reports a sanitized model-settings restore failure without losing its visibl
     await waitFor(() => expect(result.current.metadataUnavailable).toBe(true));
     expect(result.current.reason).toContain('Retry to continue');
     expect(warn).toHaveBeenCalledWith('[mitzo] Conversation settings unavailable', {
-      apiRoute: '/api/sessions/:id/meta',
+      read: 'session_metadata',
       code: 'runtime_session_metadata_unavailable',
       stage: 'unknown',
       errorName: 'Error',
