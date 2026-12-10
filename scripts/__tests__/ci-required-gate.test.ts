@@ -30,7 +30,13 @@ const selection = JSON.parse(
     'utf8',
   ),
 );
-function fixture(native = 'true', prepared = 'true', ordinary = 'true', draft = 'false') {
+function fixture(
+  native = 'true',
+  prepared = 'true',
+  ordinary = 'true',
+  draft = 'false',
+  ordinaryMacos = ordinary,
+) {
   return Object.fromEntries(
     [
       'changes',
@@ -49,7 +55,8 @@ function fixture(native = 'true', prepared = 'true', ordinary = 'true', draft = 
       {
         result:
           (name === 'native' && native === 'false') ||
-          (['ordinary-journey', 'ordinary-supplemental'].includes(name) && ordinary === 'false')
+          (name === 'ordinary-supplemental' && ordinary === 'false') ||
+          (name === 'ordinary-journey' && ordinaryMacos === 'false')
             ? 'skipped'
             : 'success',
         ...(name === 'changes'
@@ -59,6 +66,7 @@ function fixture(native = 'true', prepared = 'true', ordinary = 'true', draft = 
                 native,
                 prepared,
                 ordinary,
+                ordinary_macos: ordinaryMacos,
                 draft,
               },
             }
@@ -336,4 +344,30 @@ it('gives the ci job no draft bypass and no extra token scope', () => {
     'actions/checkout@v7',
     'node scripts/ci-required-gate.mjs',
   ]);
+});
+
+it('accepts a pre-landing run whose macOS ordinary owner is deferred while Linux journeys pass', () => {
+  const needs = fixture('false', 'true', 'true', 'false', 'false');
+  expect(needs['ordinary-journey'].result).toBe('skipped');
+  expect(needs['ordinary-supplemental'].result).toBe('success');
+  expect(run(needs).status).toBe(0);
+});
+it('requires the macOS ordinary owner exactly when it is selected', () => {
+  for (const selected of ['true', 'false', '', 'unknown'])
+    for (const result of ['success', 'failure', 'cancelled', 'skipped', '']) {
+      const needs = fixture('true', 'true', 'true', 'false', selected);
+      needs['ordinary-journey'].result = result;
+      expect(run(needs).status).toBe(
+        (selected === 'true' && result === 'success') ||
+          (selected === 'false' && result === 'skipped')
+          ? 0
+          : 1,
+      );
+    }
+});
+it('rejects a macOS ordinary selection without the ordinary owner, and in a draft', () => {
+  expect(run(fixture('true', 'true', 'false', 'false', 'true')).status).toBe(1);
+  const draft = fixture('false', 'false', 'false', 'true', 'true');
+  draft['ordinary-journey'].result = 'success';
+  expect(run(draft).status).toBe(1);
 });
