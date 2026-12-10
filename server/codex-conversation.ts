@@ -4074,6 +4074,7 @@ export class CodexConversation {
           ? classifyProviderFailure(turn.data.error, {
               correlationId: turn.data.id,
               attempt: this.active.command.attempt,
+              accountLabel: this.binding?.accountLabel,
             })
           : undefined;
       const failedToolSource =

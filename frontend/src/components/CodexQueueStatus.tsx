@@ -28,6 +28,8 @@ const Queue = z.object({
   interrupted: z.number().int().nonnegative(),
   failed: z.number().int().nonnegative().optional().default(0),
   retryAvailableAt: z.number().int().positive().optional(),
+  /** usage_limit: the provider refused the turn because the account's usage ran out. */
+  retryReason: z.enum(['usage_limit']).optional().catch(undefined),
   retryable: z.boolean().optional(),
   requiresRetryConfirmation: z.boolean().optional(),
   retrySourceCommandId: z.string().min(1).max(200).optional(),
@@ -330,6 +332,17 @@ export function CodexQueueStatus({
     return () => clearInterval(timer);
   }, [queue?.capacityRecovery?.status, queue?.capacityRecovery?.nextRetryAt]);
 
+  // Re-render once when a server-reported retry wait (an OpenAI retry-after or
+  // a usage reset) ends, so the retry action becomes available on time.
+  const retryAvailableAt = queue?.retryAvailableAt;
+  useEffect(() => {
+    if (!retryAvailableAt) return;
+    const delay = retryAvailableAt - Date.now();
+    if (delay <= 0) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(delay + 250, 2_147_000_000));
+    return () => clearTimeout(timer);
+  }, [retryAvailableAt]);
+
   useEffect(() => {
     const previous = previousCollapsed.current;
     previousCollapsed.current = collapsed;
@@ -374,6 +387,21 @@ export function CodexQueueStatus({
   const retryWaitSeconds = queue.retryAvailableAt
     ? Math.max(0, Math.ceil((queue.retryAvailableAt - Date.now()) / 1_000))
     : 0;
+  const usageLimit = queue.retryReason === 'usage_limit';
+  const usageReset = queue.retryAvailableAt
+    ? new Intl.DateTimeFormat(undefined, {
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      }).format(new Date(queue.retryAvailableAt))
+    : undefined;
+  const usageStatus = !usageLimit
+    ? undefined
+    : retryWaitSeconds > 0
+      ? `Usage limit reached. Resets ${usageReset}. Your message was kept; retry after the reset.`
+      : queue.retryAvailableAt
+        ? 'Usage limit should have reset. Your message was kept; retry when ready.'
+        : 'Usage limit reached. Reset time unknown. Your message was kept; retry after the reset.';
 
   const capacity = queue.capacityRecovery;
   const canRetry =
@@ -417,11 +445,15 @@ export function CodexQueueStatus({
                 ? 'This failed turn needs attention and cannot be retried.'
                 : (!queue.connected || reattaching) && !sourceRetry
                   ? 'Restarting provider… The failed turn remains saved.'
-                  : retryWaitSeconds > 0
-                    ? `OpenAI asked us to wait ${retryWaitSeconds}s before retrying.`
-                    : queue.requiresRetryConfirmation
-                      ? 'Retrying may repeat tool actions that already ran.'
-                      : 'Previous turn failed. Retry when available.'
+                  : usageStatus && !queue.requiresRetryConfirmation
+                    ? usageStatus
+                    : usageStatus
+                      ? `${usageStatus} Tools already ran in this turn, so a retry may repeat them.`
+                      : retryWaitSeconds > 0
+                        ? `OpenAI asked us to wait ${retryWaitSeconds}s before retrying.`
+                        : queue.requiresRetryConfirmation
+                          ? 'Retrying may repeat tool actions that already ran.'
+                          : 'Previous turn failed. Retry when available.'
               : queue.paused
                 ? 'Chat interrupted. Your work is saved.'
                 : queue.queued > 0
@@ -626,7 +658,9 @@ export function CodexQueueStatus({
         label: retrying
           ? 'Retrying…'
           : retryWaitSeconds > 0
-            ? `Retry in ${retryWaitSeconds}s`
+            ? usageLimit
+              ? 'Retry after reset'
+              : `Retry in ${retryWaitSeconds}s`
             : queue.requiresRetryConfirmation
               ? 'Retry despite possible repeats'
               : 'Retry saved turn',

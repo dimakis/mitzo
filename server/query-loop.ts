@@ -33,7 +33,8 @@ import { extractSnippet } from './notification-helpers.js';
 import { NOTIFY_SNIPPET_MAX_CHARS } from './constants.js';
 import { createGoal, reportUsage, deriveGoalTitle } from './goal-client.js';
 import { tracer } from './tracing.js';
-import { recordRuntimeFailure } from './runtime-failure-diagnostics.js';
+import { recordRuntimeFailure, retainRuntimeFailure } from './runtime-failure-diagnostics.js';
+import { ClaudeProviderSignals, claudeRuntimeNotice } from './claude-runtime-notices.js';
 import { context, trace, SpanStatusCode, type Span } from '@opentelemetry/api';
 import { ProgressTracker } from './progress-tracker.js';
 import type { ProviderFailure, AccountBinding } from '@mitzo/protocol';
@@ -49,7 +50,6 @@ import { findSessionRuntimeError } from './session-runtime-error.js';
 import { uncertainOperationsNotice } from './uncertain-operations-notice.js';
 import { reportRetainedRuntimeFailure } from './retained-runtime-failure.js';
 import { ClaudeMessageRetractions } from './claude-message-retractions.js';
-import { retainRuntimeFailure } from './runtime-failure-diagnostics.js';
 import {
   cleanupMissingAgentConversationRuntime,
   isMissingAgentConversation,
@@ -284,8 +284,10 @@ export interface QueryLoopOptions {
   /** Settle the echoed parent input before publishing terminal success. */
   onResult?: (
     clientId: string,
-    result: { is_error?: boolean },
+    result: { is_error?: boolean; provider_failure?: ProviderFailure },
     inputUuid?: string,
+    /** Host-observed: whether a top-level tool call began during this turn. */
+    evidence?: { toolsStarted: boolean },
   ) => void | Promise<void>;
   /** Prepare queued work after the settled result's usage and completion are published.
    * Failure belongs to that successor and cannot erase the confirmed result. */
@@ -888,6 +890,8 @@ async function _runQueryLoopInner(
     options?.onFirstEventOutcome?.(error);
   };
   let terminalOutcomeReported = false;
+  const claudeSignals = new ClaudeProviderSignals();
+  const runtimeNoticeIds = new Set<string>();
   const persistenceNotices = new Set<string>();
   const reportTerminalOutcome = (error?: Error) => {
     if (terminalOutcomeReported) return;
@@ -974,6 +978,35 @@ async function _runQueryLoopInner(
         }
 
         log.debug('sdk event', { clientId, type: msg.type });
+
+        // Native account evidence for this SDK process. Before the first
+        // assistant event resolves the session, the event's own id is the only
+        // one this process has.
+        const signalSessionId =
+          currentSession.sessionId ||
+          resolvedSessionId ||
+          (typeof msg.session_id === 'string' ? msg.session_id : '');
+        const signalProvider = currentSession.accountBinding?.provider;
+        claudeSignals.observe(msg, signalSessionId, signalProvider);
+        const runtimeNotice = claudeRuntimeNotice(msg, signalSessionId, signalProvider);
+        if (runtimeNotice) {
+          if (abortController.signal.aborted || runtimeNoticeIds.has(runtimeNotice.correlationId))
+            continue;
+          if (runtimeNoticeIds.size >= 256)
+            runtimeNoticeIds.delete(runtimeNoticeIds.values().next().value!);
+          runtimeNoticeIds.add(runtimeNotice.correlationId);
+          retainRuntimeFailure(runtimeNotice.correlationId, msg, () =>
+            log.warn('Claude reported a request failure', {
+              stage: runtimeNotice.stage,
+              code: runtimeNotice.code,
+              correlationId: runtimeNotice.correlationId,
+              sessionId: resolvedSessionId,
+              ...claudeSignals.diagnostic(),
+            }),
+          );
+          emit(v2('error', runtimeNotice));
+          continue;
+        }
 
         const observedMessageId = messageState.messageId;
 
@@ -1149,10 +1182,51 @@ async function _runQueryLoopInner(
           closeUnconfirmedCompaction();
           // Extract usage data from SDK result event
           const result = msg as SdkResultEvent;
+          // Classify a top-level Claude error result from native account
+          // evidence before any consumer settles it. A Stop, steer or abort also
+          // ends in an error result and is never relabelled as a provider limit.
+          const resultTopLevel = !msg.parent_tool_use_id;
+          const resultToolsStarted = claudeSignals.toolsStarted;
+          let resultDiagnosticId: string | undefined;
+          if (result.is_error === true && resultTopLevel) {
+            resultDiagnosticId = randomUUID();
+            const classified =
+              !result.provider_failure &&
+              currentSession.userInterruptRequested !== true &&
+              msg.account_use_cancelled !== true &&
+              !abortController.signal.aborted
+                ? claudeSignals.classify({
+                    correlationId: resultDiagnosticId,
+                    accountLabel: currentSession.accountBinding?.accountLabel,
+                  })
+                : undefined;
+            if (classified) result.provider_failure = classified;
+            // The sanitized cause of every failed result, classified or not.
+            // The raw native result stays host-internal under the same id. A
+            // classified failure already warns below ('provider turn failed').
+            const diagnosticId = resultDiagnosticId;
+            const classifiedFailure = !!result.provider_failure;
+            const write = (message: string, context: Record<string, unknown>) =>
+              classifiedFailure ? log.info(message, context) : log.warn(message, context);
+            retainRuntimeFailure(diagnosticId, msg, () =>
+              write('provider result failed', {
+                code: 'provider_result_failed',
+                stage: 'provider_result',
+                clientId,
+                sessionId: msg.session_id,
+                correlationId: diagnosticId,
+                provider: currentSession.accountBinding?.provider,
+                classifiedCategory: result.provider_failure?.category,
+                ...claudeSignals.diagnostic(msg),
+              }),
+            );
+          }
+          if (resultTopLevel) claudeSignals.endTurn();
           await options?.onResult?.(
             clientId,
             result,
             parentInputCorrelationAmbiguous ? undefined : pendingParentInputUuid,
+            { toolsStarted: resultToolsStarted },
           );
           pendingParentInputUuid = undefined;
           parentInputCorrelationAmbiguous = false;
@@ -1279,8 +1353,10 @@ async function _runQueryLoopInner(
             // An error result the provider did not classify still ends the
             // turn. Without this typed, durable error the session_end's
             // terminalReason "failed" is the only trace and every client
-            // shows just the user's prompt. Raw provider text stays in logs.
-            const correlationId = randomUUID();
+            // shows just the user's prompt. Its sanitized cause was logged
+            // under the same correlation id (provider_result_failed); the raw
+            // native result is retained host-internally, never published.
+            const correlationId = resultDiagnosticId ?? randomUUID();
             log.warn('provider turn ended in an unclassified error result', {
               code: 'provider_turn_failed',
               stage: 'provider_result',

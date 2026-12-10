@@ -5,6 +5,8 @@ import {
   OrdinarySdkTurnSettledSchema as Settled,
   OrdinarySdkInterruptTargetSchema,
   type ExecutionToken,
+  type OrdinarySdkTurnRefusal,
+  type ProviderFailure,
 } from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
 import {
@@ -107,7 +109,12 @@ export class OrdinarySdkTurnEvidence {
       execution,
     );
   }
-  settled(commandId: string, inputUuid: string, status: z.infer<typeof Settled>['status']) {
+  settled(
+    commandId: string,
+    inputUuid: string,
+    status: z.infer<typeof Settled>['status'],
+    refusal?: OrdinarySdkTurnRefusal,
+  ) {
     const previous = retained(this.store, this.sessionId, commandId);
     if (
       !previous.accepted ||
@@ -115,7 +122,12 @@ export class OrdinarySdkTurnEvidence {
       previous.accepted.providerTurnId !== inputUuid
     )
       throw Error('Original ordinary SDK result acknowledgment unavailable');
-    const next = Settled.parse({ ...previous.accepted, status });
+    // A refusal describes only a failed turn; it never qualifies a success.
+    const next = Settled.parse({
+      ...previous.accepted,
+      status,
+      ...(status === 'failed' && refusal ? { refusal } : {}),
+    });
     if (previous.settled && !isDeepStrictEqual(previous.settled, next))
       throw Error('Original ordinary SDK terminal outcome changed');
     this.store.recordOrdinaryProviderTurnTerminal(this.sessionId, commandId, status);
@@ -150,5 +162,21 @@ export function readOrdinarySdkTurnDiagnostic(store: Store, sessionId: string, c
       : {}),
     ...(cancellation ? { inputCancellation: cancellation } : {}),
     sdkOutcome,
+    ...(sdkOutcome === 'failed' && settled?.refusal ? { refusal: settled.refusal } : {}),
+  };
+}
+
+/** The retained refusal for a failed SDK result: only a classified usage
+ * exhaustion, with whether any top-level tool call began during the turn. */
+export function ordinarySdkTurnRefusal(
+  result: { is_error?: boolean; provider_failure?: ProviderFailure },
+  evidence: { toolsStarted: boolean } | undefined,
+): OrdinarySdkTurnRefusal | undefined {
+  const failure = result.provider_failure;
+  if (result.is_error !== true || failure?.category !== 'usage_exhausted' || !evidence) return;
+  return {
+    category: 'usage_exhausted',
+    toolsStarted: evidence.toolsStarted,
+    ...(failure.resetsAt ? { resetsAt: failure.resetsAt } : {}),
   };
 }

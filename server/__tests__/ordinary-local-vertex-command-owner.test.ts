@@ -3,12 +3,16 @@ import { EventStore } from '../event-store.js';
 import type { OrdinaryLocalCommandAdmission } from '../../packages/protocol/src/ordinary-local-admission.js';
 import { OrdinaryLocalVertexCommandOwner } from '../ordinary-local-vertex-command-owner.js';
 import type { OrdinaryTurnLifecycle } from '../ordinary-turn-lifecycle.js';
-import { OrdinarySdkTurnEvidence } from '../ordinary-sdk-turn-evidence.js';
+import {
+  OrdinarySdkTurnEvidence,
+  readOrdinarySdkTurnDiagnostic,
+} from '../ordinary-sdk-turn-evidence.js';
 import { randomUUID } from 'node:crypto';
 import { replayEventsToMessages } from '../conversation-transcript.js';
 import type { OrdinarySdkCommandToolAuthority } from '../ordinary-local-vertex-sdk-query.js';
 import {
   ordinarySdkRetryCommandId,
+  readOwnedVertexQueue,
   readOwnedVertexRetrySource,
 } from '../ordinary-local-vertex-queue.js';
 const stores: EventStore[] = [];
@@ -766,6 +770,60 @@ it.each([undefined, 'foreign-input'])(
     expect(f.query.push.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
   },
 );
+it.each([
+  [undefined, true, undefined],
+  [
+    { category: 'usage_exhausted', toolsStarted: true, resetsAt: 1_796_875_200_000 },
+    true,
+    'usage_limit',
+  ],
+  [
+    { category: 'usage_exhausted', toolsStarted: false, resetsAt: 1_796_875_200_000 },
+    false,
+    'usage_limit',
+  ],
+  [{ category: 'usage_exhausted', toolsStarted: false }, false, 'usage_limit'],
+] as const)(
+  'retains a settled usage refusal for retry confirmation and reset timing (%j)',
+  async (refusal, requiresConfirmation, retryReason) => {
+    const f = setup(undefined, true);
+    await f.owner.enqueue('first');
+    f.owner.assertInputCurrent('first');
+    f.owner.inputObserved('input');
+    await f.owner.resultObserved('input', true, { dispatchSuccessor: false, refusal });
+    expect(readOrdinarySdkTurnDiagnostic(f.store, 'session', 'first')).toMatchObject({
+      sdkOutcome: 'failed',
+      ...(refusal ? { refusal } : {}),
+    });
+    // A settled failure keeps the derived (not unsent) retry context either way.
+    expect(readOwnedVertexRetrySource(f.store, 'session')).toMatchObject({
+      sourceCommandId: 'first',
+      settledFailure: true,
+      requiresConfirmation,
+    });
+    const queue = readOwnedVertexQueue(f.store, 'session', true);
+    expect(queue).toMatchObject({
+      failed: 1,
+      retryable: true,
+      requiresRetryConfirmation: requiresConfirmation,
+    });
+    expect(queue.retryReason).toBe(retryReason);
+    expect(queue.retryAvailableAt).toBe(
+      refusal && 'resetsAt' in refusal ? refusal.resetsAt : undefined,
+    );
+  },
+);
+it('never records a refusal for a result settled by Stop', async () => {
+  const f = setup(undefined, true);
+  await f.owner.enqueue('first');
+  f.owner.assertInputCurrent('first');
+  f.owner.inputObserved('input');
+  f.store.transitionExecution(f.store.getExecutionAdmission('session', 'first')!.token, 'STOPPING');
+  await f.owner.resultObserved('input', true, {
+    refusal: { category: 'usage_exhausted', toolsStarted: false },
+  });
+  expect(readOrdinarySdkTurnDiagnostic(f.store, 'session', 'first')).not.toHaveProperty('refusal');
+});
 it('still fails a foreign result identity when no Stop is in progress', async () => {
   const f = setup(undefined, true);
   await f.owner.enqueue('first');
