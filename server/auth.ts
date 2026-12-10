@@ -39,18 +39,36 @@ const interactive = createInteractiveAuth({
   onEvent: logAuthLifecycle,
 });
 
-/** Login lifecycle in the auth log. A login that ends while chats or transports
- * rely on it stops them all at once (9 Dec 2026, 00:39), so that ending warns.
- * Only a one-way login reference is logged. */
+/** Login lifecycle in the auth log. Every transport and runtime registered on a
+ * login is notified when that login ends, so an ending with any registered
+ * warns: on 9 Dec 2026 at 00:39 an expiry ended many chats' runtimes and the
+ * log had no record of the login. Only a one-way login reference is logged. */
 export function logAuthLifecycle(event: AuthLifecycleEvent): void {
+  if (event.type === 'login_invalidation_relayed') {
+    // Forwarded from the process that owns this login, which logs the cause.
+    log.info('Relayed operator login invalidation applied', {
+      code: 'operator_login_invalidation_relayed',
+      loginRef: event.loginRef,
+      bound: event.bound,
+    });
+    return;
+  }
   const { type, ...fields } = event;
   const at = { ...fields, expiresAt: new Date(event.expiresAt).toISOString() };
   if (type === 'login_created')
-    log.info('Operator login created', {
-      code: 'operator_login_created',
-      maxAgeHours: MAX_AGE_HOURS,
-      ...at,
-    });
+    log[event.otherCurrentLogins === null ? 'warn' : 'info'](
+      event.otherCurrentLogins === null
+        ? 'Operator login created; other current logins unknown'
+        : 'Operator login created',
+      {
+        code: 'operator_login_created',
+        maxAgeHours: MAX_AGE_HOURS,
+        ...at,
+        ...(event.otherCurrentLogins === null
+          ? { countStage: 'revocation_read', countCode: 'auth_revocation_read_failed' }
+          : {}),
+      },
+    );
   else
     log[event.bound > 0 ? 'warn' : 'info'](
       type === 'login_expired' ? 'Operator login expired' : 'Operator login revoked',
@@ -67,6 +85,7 @@ export const {
   authenticateWs,
   registerAuthSession,
   revokeAuthSession,
+  invalidateRelayedAuthSession,
   revokeOperatorSessions,
   setRevocationStore: setAuthRevocationStore,
   hasPersistentRevocationAuthority,

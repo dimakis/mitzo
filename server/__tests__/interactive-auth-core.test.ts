@@ -143,8 +143,8 @@ describe('configured interactive auth', () => {
     expect(expired).toHaveBeenCalledWith('expired');
     expect(await other.authenticateToken(token)).toBeNull();
   });
-  // 9 Dec 2026, 00:39: a login expired and stopped 30 chats, and nothing in the
-  // logs said a login had been created or had ended.
+  // 9 Dec 2026, 00:39: a login expired and the runtimes of 30 chats ended with
+  // it, and nothing in the logs said a login had been created or had ended.
   it('reports login creation, a once-per-login expiry with what relied on it, and revocation', async () => {
     vi.useFakeTimers();
     const events: Array<Record<string, unknown>> = [];
@@ -167,11 +167,11 @@ describe('configured interactive auth', () => {
     expect(events[1]).toMatchObject({ type: 'login_created', otherCurrentLogins: 1 });
     expect(events[1]!.loginRef).not.toBe(loginRef);
 
-    // Three runtimes or transports rely on the first login when it expires.
-    const stopped = [vi.fn(), vi.fn(), vi.fn()];
-    for (const listener of stopped) auth.registerAuthSession(session, listener);
+    // Three runtimes or transports are registered on the first login when it expires.
+    const registered = [vi.fn(), vi.fn(), vi.fn()];
+    for (const listener of registered) auth.registerAuthSession(session, listener);
     await vi.advanceTimersByTimeAsync(3_600_000);
-    for (const listener of stopped) expect(listener).toHaveBeenCalledWith('expired');
+    for (const listener of registered) expect(listener).toHaveBeenCalledWith('expired');
     expect(events.filter((event) => event.type === 'login_expired')).toEqual([
       { type: 'login_expired', loginRef, expiresAt: session.expiresAt, bound: 3 },
     ]);
@@ -180,6 +180,68 @@ describe('configured interactive auth', () => {
     auth.registerAuthSession(third, vi.fn());
     auth.revokeAuthSession(third);
     expect(events.at(-1)).toMatchObject({ type: 'login_revoked', bound: 1 });
+  });
+  it('still creates a login, with the count reported unknown, when the revocation read fails', async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const auth = createInteractiveAuth({ ...config, onEvent: (event) => events.push(event) });
+    let readFails = false;
+    auth.setRevocationStore({
+      isAuthSessionRevoked: () => {
+        if (readFails) throw Error('durable revocation read failed');
+        return false;
+      },
+      revokeAuthSession() {},
+    });
+    await auth.authenticateToken((await auth.login(config.passphrase))!);
+    readFails = true;
+    const token = await auth.login(config.passphrase);
+    expect(typeof token).toBe('string');
+    expect(events.at(-1)).toEqual({
+      type: 'login_created',
+      loginRef: expect.stringMatching(/^[0-9a-f]{12}$/),
+      expiresAt: expect.any(Number),
+      otherCurrentLogins: null,
+      countFailure: 'Error',
+    });
+  });
+  it('reports an expiry once even when a listener timer fires long after its siblings', async () => {
+    vi.useFakeTimers();
+    const events: Array<Record<string, unknown>> = [];
+    const auth = createInteractiveAuth({ ...config, onEvent: (event) => events.push(event) });
+    const session = (await auth.authenticateToken((await auth.login(config.passphrase))!))!;
+    const early = vi.fn();
+    const late = vi.fn();
+    auth.registerAuthSession(session, late);
+    // The host sleeps for 50 minutes: wall time moves, but timers set before
+    // the sleep do not advance, so this listener's timer fires 50 minutes late.
+    vi.setSystemTime(Date.now() + 50 * 60_000);
+    const disposeEarly = auth.registerAuthSession(session, early);
+    await vi.advanceTimersByTimeAsync(session.expiresAt - Date.now());
+    expect(early).toHaveBeenCalledWith('expired');
+    expect(late).not.toHaveBeenCalled();
+    disposeEarly();
+    await vi.advanceTimersByTimeAsync(50 * 60_000);
+    expect(late).toHaveBeenCalledWith('expired');
+    expect(events.filter((event) => event.type === 'login_expired')).toEqual([
+      expect.objectContaining({ type: 'login_expired', bound: 2 }),
+    ]);
+  });
+  it('reports a relayed invalidation without an invented expiry or an operator revocation', async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const auth = createInteractiveAuth({ ...config, onEvent: (event) => events.push(event) });
+    const token = (await auth.login(config.passphrase))!;
+    const session = (await auth.authenticateToken(token))!;
+    const notify = vi.fn();
+    auth.registerAuthSession(session, notify);
+    auth.invalidateRelayedAuthSession({
+      id: session.id,
+      expiresAt: Date.now() + 365 * 24 * 3_600_000,
+    });
+    expect(notify).toHaveBeenCalledWith('revoked');
+    expect(await auth.authenticateToken(token)).toBeNull();
+    expect(events.slice(1)).toEqual([
+      { type: 'login_invalidation_relayed', loginRef: events[0]!.loginRef, bound: 1 },
+    ]);
   });
   it('never lets a failing lifecycle observer change authentication', async () => {
     const auth = createInteractiveAuth({
