@@ -53,6 +53,44 @@ it('retains command arguments, narrow mounts and the real failing container exit
   expect(args).toContain('--pull=never');
 });
 
+// Fake Docker: `pull` fails until the configured attempt, `run` succeeds.
+const flakyPull = (failures: number) =>
+  `if [ "$1" = pull ]; then\n` +
+  `  echo "pull $2" >> "$TRACE"\n` +
+  `  [ "$(grep -c '^pull ' "$TRACE")" -gt ${failures} ] || { echo 'Client.Timeout exceeded' >&2; exit 1; }\n` +
+  `else echo "$1" >> "$TRACE"; fi\nexit 0\n`;
+
+it('retries a transient pull of the exact pinned image and logs every attempt', () => {
+  const { env } = fixture(flakyPull(2));
+  const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
+    env: { ...env, CI_BROWSER_PULL_BACKOFF_SECONDS: '0' },
+    encoding: 'utf8',
+  });
+  expect(result.status).toBe(0);
+  const trace = readFileSync(env.TRACE, 'utf8').trim().split('\n');
+  expect(trace.at(-1)).toBe('run');
+  const pulls = trace.filter((line) => line.startsWith('pull '));
+  expect(pulls).toHaveLength(3);
+  expect(new Set(pulls).size).toBe(1);
+  expect(pulls[0]).toMatch(/^pull mcr\.microsoft\.com\/playwright:.+@sha256:[0-9a-f]{64}$/);
+  for (const attempt of [1, 2, 3])
+    expect(result.stderr).toContain(`CI_BROWSER_IMAGE_PULL: attempt ${attempt} of 3`);
+  expect(result.stderr.match(/CI_BROWSER_IMAGE_PULL_RETRY/g)).toHaveLength(2);
+});
+
+it('fails the job after three failed pulls without starting the browser container', () => {
+  const { env } = fixture(flakyPull(3));
+  const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
+    env: { ...env, CI_BROWSER_PULL_BACKOFF_SECONDS: '0' },
+    encoding: 'utf8',
+  });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain('CI_BROWSER_IMAGE_PULL_FAILED');
+  expect(readFileSync(env.TRACE, 'utf8').trim().split('\n')).toEqual(
+    Array(3).fill(expect.stringMatching(/^pull /)),
+  );
+});
+
 it('refuses Node outside the selected tool cache before starting Docker', () => {
   const { env } = fixture('touch "$TRACE"\n');
   const result = spawnSync('bash', [script, 'node', 'test.js'], {
