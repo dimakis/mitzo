@@ -83,6 +83,21 @@ const ClientEvent = z.discriminatedUnion('kind', [
     clientBundle: bundle,
     serverBundle: bundle,
   }),
+  // A required read the client could not complete (settings, inventory),
+  // named by a stable read identifier: never a route or identifier.
+  z.strictObject({
+    kind: z.literal('read_failed'),
+    ...ClientContext,
+    read: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+    code: z.string().regex(/^[a-z][a-z0-9_]{0,79}$/),
+    stage: z.enum(['timeout', 'network', 'http', 'identity', 'schema', 'unknown']),
+    errorName: z.string().regex(/^[\w$.]{1,64}$/),
+    httpStatus: z.number().int().min(100).max(599).optional(),
+    issues: z
+      .array(z.strictObject({ code: issueText, path: issueText }))
+      .max(10)
+      .optional(),
+  }),
 ]);
 
 /** Script URLs can carry query parameters; frames keep only file, line and column. */
@@ -144,6 +159,17 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
         serverBundle: event.serverBundle,
         bundleSkew:
           !!event.clientBundle && !!event.serverBundle && event.clientBundle !== event.serverBundle,
+        ...context,
+      });
+    else if (event.kind === 'read_failed')
+      log.warn('Client could not complete a required read', {
+        code: 'client_read_failed',
+        readCode: event.code,
+        read: event.read,
+        stage: event.stage,
+        errorName: event.errorName,
+        ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),
+        ...(event.issues ? { issues: event.issues } : {}),
         ...context,
       });
     else

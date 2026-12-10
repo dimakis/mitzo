@@ -10,6 +10,7 @@ import { createDeploymentRouter } from './deployment-routes.js';
 import { getLocalCommit } from './git-version.js';
 import {
   assertQueueOperator,
+  notificationCenter,
   prMonitorController,
   startSeatRotation,
   stopSeatRotation,
@@ -1463,6 +1464,9 @@ async function shutdown(signal: string) {
   // End live turns before cleanup that can wait for minutes: launchd kills the
   // server after its exit timeout, and a killed server cannot stop the detached
   // CLI process groups. Startup recovery then ends each cut turn recoverably.
+  // Shutdown aborts must not read as the operator cancelling pending questions:
+  // startup reconciles them as expired, so they stay unanswered in Needs you.
+  notificationCenter.releasePermissionLifecycle();
   const interruptedTurns = registry.abortOrdinaryRuntimeOwners();
   if (interruptedTurns) log.info('Live turns interrupted for shutdown', { interruptedTurns });
   await terminalPlanAdviserHost?.close();

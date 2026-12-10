@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  readContextUsage,
   SessionLaunchConfigSchema,
   type AccountBinding,
   type NeedsYouScope,
@@ -24,7 +23,7 @@ import type { SessionPromptSeatHooks, SessionPromptService } from './session-pro
 import type { SessionPromptDelivery } from './session-prompt-store.js';
 import type { SessionLaunchAuthority, SessionLaunchPort } from './session-launch-service.js';
 import type { RetainedSessionLaunch } from './session-launch-store.js';
-import { sessionListMetadata } from './session-list-metadata.js';
+import { readChatContext } from './chat-context-reading.js';
 import { readPrMonitorExecution } from './pr-monitor-application.js';
 import { createLogger } from './logger.js';
 
@@ -88,17 +87,10 @@ export function observeSeatTerm(
   termStartedAt: number,
 ): SeatTermObservation {
   const meta = events.getSession(chatId);
-  if (!meta) throw Error('term_chat_unavailable');
-  const usage = sessionListMetadata(
-    meta,
-    events.getLatestEvent(chatId, 'token_update'),
-  ).contextUsage;
-  const context = readContextUsage(usage)?.fraction ?? null;
-  const compaction = events.getLatestEvent(chatId, 'context_compaction');
-  const compacted =
-    !!compaction &&
-    compaction.createdAt >= termStartedAt &&
-    (compaction.payload.phase === 'completed' || compaction.payload.phase === undefined);
+  const reading = meta && readChatContext(events, chatId);
+  if (!meta || !reading) throw Error('term_chat_unavailable');
+  const context = reading.fraction;
+  const compacted = reading.lastCompactedAt !== null && reading.lastCompactedAt >= termStartedAt;
   const live = !!registry.findBySessionId(chatId);
   const phase = meta.executionPhase;
   const since = meta.executionUpdatedAt ?? meta.updatedAt;
@@ -112,6 +104,19 @@ export function observeSeatTerm(
     busy: !unconfirmed && !!phase && phase !== 'TERMINAL',
     stuckSince: unconfirmed ? since : null,
   };
+}
+
+/**
+ * A worker held for its rotation runs no new turn except its flush prompt:
+ * PR Watch wakes, timers and queued messages wait, and move to the successor
+ * at commit (docs/features/worker-rotation.md, "Hold from flush to commit").
+ */
+export function seatWorkerHeld(
+  seats: Pick<SeatStore, 'workerHold'>,
+  delivery: { id: string; recipientSessionId: string },
+): boolean {
+  const hold = seats.workerHold(delivery.recipientSessionId);
+  return !!hold && hold.flushDeliveryId !== delivery.id;
 }
 
 /** Launch the new term through the reviewed StartSession owner, under the
@@ -362,6 +367,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
   });
   const hooks: SessionPromptSeatHooks = {
     route: (address) => seats.routeRecipient(address),
+    held: (delivery) => seatWorkerHeld(seats, delivery),
     prFollows: (subscriptionId, chatId) =>
       !!events.prMonitor.find('ordinary:user', chatId, subscriptionId),
     checkIn: (delivery) =>

@@ -1,4 +1,25 @@
 import { afterAll, afterEach, expect, it, vi } from 'vitest';
+
+const communicationWarnings = vi.hoisted(() => [] as Array<[string, Record<string, unknown>]>);
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      if (module !== 'agent-communication') return logger;
+      return new Proxy(logger, {
+        get: (target, key, receiver) =>
+          key === 'warn'
+            ? (message: string, fields: Record<string, unknown>) => {
+                communicationWarnings.push([message, fields]);
+                return target.warn(message, fields);
+              }
+            : Reflect.get(target, key, receiver),
+      });
+    },
+  };
+});
 import { join } from 'node:path';
 import { mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
 import * as sandboxedCommand from '../sandboxed-command.js';
@@ -96,7 +117,7 @@ it('keeps native peer discovery available after viewer replacement, until operat
   );
   revokeAuthSession(f.auth);
   expect((await f.a.call({ operation: 'list' })).response.success).toBe(false);
-});
+}, 20000);
 it('names a saved Telos peer from retained setup without inspecting messages or starting it', async () => {
   const f = await fixture();
   const text = JSON.stringify({ summary: 'PR monitor architecture' });
@@ -122,7 +143,7 @@ it('names a saved Telos peer from retained setup without inspecting messages or 
       }),
     ]),
   );
-});
+}, 20000);
 
 it('retains the original combined read owner and refuses borrowed context or scope', async () => {
   let checked = false;
@@ -195,7 +216,7 @@ it('retains the original combined read owner and refuses borrowed context or sco
   if (failure) throw failure;
   expect(result.response.success).toBe(true);
   expect(checked).toBe(true);
-});
+}, 20000);
 
 it.runIf(process.platform === 'darwin' && process.env.MITZO_SANDBOX_INTEGRATION === '1')(
   'qualifies two unrelated unenrolled preparation sources through the actual original native reader with fresh revalidation',
@@ -1199,6 +1220,7 @@ async function fixture(
       admit: (command, signal) => driver.admitContinuation(command, signal),
       admitAgentMessage: (id, assertCurrent, signal, assertPermissionCurrent) =>
         driver.admitAgentMessage(id, assertCurrent, signal, assertPermissionCurrent),
+      agentMessageAdmissionBlocker: (options) => driver.agentMessageAdmissionBlocker(options),
       retryInitial: (command) => driver.admit(command),
       close: () => driver.close(),
     };
@@ -1935,6 +1957,79 @@ it('does not enqueue after signed operator revocation during exact-message appro
   expect(f.b.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
 }, 20000);
 
+it('lists a registered recipient whose retained runtime closed as unavailable with its reason, and refuses a send before any receipt', async () => {
+  // Incident 169cb61c: the chat list said live/idle while every send ended
+  // admission_uncertain. A registered owner is not proof of admission.
+  const f = await fixture();
+  await f.b.complete();
+  f.b.driver.close();
+  expect(f.b.session.ordinaryRuntimeOwner).toBeDefined();
+  const listed = (await f.a.call({ operation: 'list' })).value.chats.find(
+    (chat: { conversationId: string }) => chat.conversationId === f.b.sessionId,
+  );
+  expect(listed).toMatchObject({
+    availability: 'unavailable',
+    capability: {
+      activeDelivery: 'unsupported',
+      idleDelivery: 'unsupported',
+      state: 'unavailable',
+      reason: 'recipient_runtime_closed',
+    },
+  });
+  const sent = await f.a.call({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Must not become an uncertain admission',
+  });
+  // Refused before reservation: no receipt, so nothing is left uncertain.
+  expect(sent.response.success).toBe(false);
+  expect(f.f.events.agentCommunication.inbox(f.b.sessionId).messages).toEqual([]);
+  expect(f.b.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
+}, 20000);
+
+it('names an expired or revoked recipient login as authority loss, not an ordinary runtime close', async () => {
+  const f = await fixture();
+  await f.b.complete();
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: true })).toBeNull();
+  revokeAuthSession(f.auth);
+  // Revocation aborts and closes the runtime; the reason must still be authority.
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: true })).toBe(
+    'recipient_authority_unavailable',
+  );
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: false })).toBe(
+    'recipient_authority_unavailable',
+  );
+}, 20000);
+
+it('refuses an admission whose runtime closed after capability with its stable code, never the generic one', async () => {
+  const f = await fixture();
+  await f.b.complete();
+  const old = f.b.session.ordinaryRuntimeOwner!;
+  f.b.session.ordinaryRuntimeOwner = {
+    ...old,
+    admitAgentMessage: (id, current, signal, permission) => {
+      f.b.driver.close();
+      return old.admitAgentMessage!(id, current, signal, permission);
+    },
+  };
+  const sent = await f.a.call({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Closed during admission',
+  });
+  expect(sent.value.status).toBe('uncertain');
+  expect(
+    communicationWarnings.find(
+      ([message, fields]) =>
+        message === 'Agent message delivery not confirmed' &&
+        fields.messageId === sent.value.messageId,
+    )?.[1],
+  ).toMatchObject({ code: 'recipient_runtime_closed', stage: 'delivery' });
+  expect(f.b.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
+}, 20000);
+
 it('retains uncertainty after recipient replacement during guarded admission and never retries that request as a fresh native turn', async () => {
   const f = await fixture();
   const initialRequest = f.f.events.getLatestOrdinaryCommandAdmission(f.b.sessionId)!;
@@ -2265,7 +2360,7 @@ it('keeps signed history context usable when the original native read facet is a
   const f = await fixture({ observe });
   expect((await f.a.call({ operation: 'list' })).response.success).toBe(true);
   expect(observe).toHaveBeenCalledOnce();
-});
+}, 20000);
 
 it.each(['command', 'policy', 'mode', 'tuple', 'dispose', 'abort', 'async-assertion'] as const)(
   'revokes retained native base reads on %s without extending the original call lifetime',

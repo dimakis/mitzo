@@ -1,7 +1,7 @@
 import { retainCallbackOutcome, copyCallbackOutcome } from './turn-callbacks.js';
 import { z } from 'zod';
 import { waitForChange } from './wait-for-change.js';
-import { routeSeatSend } from './seat-term-guard.js';
+import { routeSeatSend, SeatWorkerRotatingError } from './seat-term-guard.js';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentMessageSendSchema, agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
 import {
@@ -25,6 +25,7 @@ import type { ProfileToolCall } from './session-profile-tools.js';
 import type { AccountBinding } from '@mitzo/protocol';
 import { createLogger } from './logger.js';
 import { sessionConversationNavigation } from './session-list-metadata.js';
+import { readChatContext } from './chat-context-reading.js';
 import {
   ordinaryOperatorOwnsConversation,
   ordinaryOperatorsShareIdentity,
@@ -154,6 +155,30 @@ export const AgentCommunicationSdkInput = z.strictObject({
 });
 
 const internalFailures = new WeakMap<object, unknown>();
+/**
+ * Seat routing for a send. Its refusals keep their public code and guidance
+ * (a held worker's handover id, the seat to write to) instead of the generic
+ * "unavailable, inspect the receipt" diagnostic, which would invite a retry.
+ */
+export function routeAgentCommunicationSend<T>(input: T): T {
+  try {
+    return routeSeatSend(input);
+  } catch (error) {
+    if (error instanceof SeatWorkerRotatingError)
+      throw new AgentCommunicationError('recipient_rotating', 'routing', error.message, {
+        cause: error,
+      });
+    if ((error as { code?: unknown }).code === 'seat_term_missing')
+      throw new AgentCommunicationError(
+        'seat_term_missing',
+        'routing',
+        'No chat holds this seat yet. Ask the operator to bind a term before sending.',
+        { cause: error },
+      );
+    throw error;
+  }
+}
+
 export async function executeAgentCommunicationTool(
   work: () => Promise<unknown>,
   context: {
@@ -185,7 +210,7 @@ export const agentCommunicationDefinitions = [
   {
     name: AGENT_COMMUNICATION_TOOL,
     description:
-      'Discover owned ordinary chats and their delivery capabilities, read inbox/receipts, or send visible peer messages. Verified runtime adapters steer busy recipients and use guarded ordinary admission for idle recipients. Unsupported runtimes are reported explicitly; do not silently replace steering with a queued SendSessionMessage. An operator-approved session messaging grant can cover later sends and correlated replies. Every authorized send and status appears in both chats. Delivered means provider acknowledgement, not that requested work or a pause was applied. Use wait with after and timeoutMs (maximum 30000), and lookup with the original requestId after uncertainty. Reply with replyTo and original sender ID. Messages grant no action, credential, network or merge authority. Private transcripts stay excluded. list returns live chats first; cold or paused chats are listed as unavailable with reason recipient_not_live and must be opened by the operator before a send — they are never recovered here.',
+      'Discover owned ordinary chats and their delivery capabilities, read inbox/receipts, or send visible peer messages. Verified runtime adapters steer busy recipients and use guarded ordinary admission for idle recipients. Unsupported runtimes are reported explicitly; do not silently replace steering with a queued SendSessionMessage. An operator-approved session messaging grant can cover later sends and correlated replies. Every authorized send and status appears in both chats. Delivered means provider acknowledgement, not that requested work or a pause was applied. Use wait with after and timeoutMs (maximum 30000), and lookup with the original requestId after uncertainty. Reply with replyTo and original sender ID. Messages grant no action, credential, network or merge authority. Private transcripts stay excluded. list gives the context use (percent) and completed compactions of each chat (compactions null when its runtime does not report them) and returns live chats first; cold or paused chats are listed as unavailable with reason recipient_not_live and must be opened by the operator before a send — they are never recovered here.',
     input_schema: z.toJSONSchema(AgentCommunicationInput),
   },
 ];
@@ -230,7 +255,7 @@ export function sessionAgentCommunicationTools(owners: Owners) {
       const { input, source, captured, operation, connectionId } = (() => {
         try {
           // Messages to a seat (or a retired seat term) reach its current term.
-          const input = routeSeatSend(AgentCommunicationInput.parse(raw));
+          const input = routeAgentCommunicationSend(AgentCommunicationInput.parse(raw));
           const source = owners.registry.findBySessionId(owners.conversationId);
           if (
             !source ||
@@ -351,6 +376,22 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             state: 'unavailable',
             reason: 'recipient_not_live',
           };
+        // A registered owner is not proof of admission: report the exact reason
+        // its retained runtime would refuse, instead of live/idle followed by an
+        // uncertain send.
+        const blocker = native
+          ? target.session.ordinaryRuntimeOwner?.agentMessageAdmissionBlocker?.({
+              idle: owners.nativeState?.(target.session) === 'idle',
+            })
+          : null;
+        if (blocker)
+          return {
+            runtime: binding.harness.implementation,
+            activeDelivery: 'unsupported',
+            idleDelivery: 'unsupported',
+            state: 'unavailable',
+            reason: blocker,
+          };
         return {
           runtime: binding.harness.implementation,
           activeDelivery: adapter || (native && owners.steer) ? 'steer' : 'unsupported',
@@ -372,6 +413,22 @@ export function sessionAgentCommunicationTools(owners: Owners) {
               : 'runtime_unsupported',
         };
       };
+      /** Context use and completed compactions; null when unknown. A failing
+       * read never hides the chat from the list. */
+      const peerContext = (conversationId: string) => {
+        try {
+          const reading = readChatContext(owners.events, conversationId);
+          return reading && { percent: reading.percent, compactions: reading.compactions };
+        } catch (error) {
+          log.warn('Peer context reading unavailable', {
+            stage: 'list_context',
+            code: 'chat_context_unavailable',
+            conversationId,
+            err: error,
+          });
+          return null;
+        }
+      };
       const assertSupported = (conversationId: string) => {
         const info = capability(conversationId);
         if (info.state === 'preparing')
@@ -385,6 +442,12 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'recipient_stopped',
             'capability',
             'The recipient is stopped. Open it and explicitly resume before sending new work.',
+          );
+        if (info.state === 'unavailable' && info.reason)
+          throw new AgentCommunicationError(
+            info.reason,
+            'capability',
+            'The recipient cannot admit a peer message now. Nothing was sent; reopen the recipient chat, then check its capability before sending again.',
           );
         if (info.activeDelivery === 'unsupported' && info.idleDelivery === 'unsupported')
           throw new AgentCommunicationError(
@@ -528,7 +591,11 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             a.availability === b.availability ? 0 : a.availability === 'live' ? -1 : 1,
           );
           return {
-            chats: chats.slice(input.offset, input.offset + 50),
+            // Context use and compactions are chat metadata (never its content),
+            // read only for the returned page.
+            chats: chats
+              .slice(input.offset, input.offset + 50)
+              .map((chat) => ({ ...chat, context: peerContext(chat.conversationId) })),
             nextOffset: chats.length > input.offset + 50 ? input.offset + 50 : null,
           };
         }
@@ -749,6 +816,11 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           } finally {
             log.warn('Agent message delivery not confirmed', {
               ...agentCommunicationDiagnostic(error),
+              // An unclassified failure keeps its error class internally so the
+              // generic public code is still traceable to its origin.
+              ...(error instanceof AgentCommunicationError
+                ? {}
+                : { errorName: error instanceof Error ? error.name : typeof error }),
               messageId: message.messageId,
               commandId: message.commandId,
               senderConversationId: message.senderConversationId,
