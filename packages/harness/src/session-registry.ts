@@ -95,6 +95,9 @@ export interface ManagedSession {
       signal: AbortSignal,
       assertPermissionCurrent?: () => void,
     ): Promise<{ dispatched: boolean }>;
+    /** Synchronous, effect-free readiness of admitAgentMessage: null when a
+     * peer message could be admitted now, else the stable refusal code. */
+    agentMessageAdmissionBlocker?(): string | null;
     retryInitial(command: unknown): Promise<{ dispatched: boolean }>;
     close(): void;
   };

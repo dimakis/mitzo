@@ -80,9 +80,22 @@ import { composeOwnedLocalNativeExecutionPolicyForWorkspace } from './owned-loca
 import { freezePendingHostTaskData } from './pending-host-task.js';
 import type { CredentialSetupNotification } from './credential-setup-continuation.js';
 import { RetainedLocalCodexRecovery } from './retained-local-codex-recovery.js';
+import { AgentCommunicationError } from './agent-message-runtime.js';
 
 const unavailable = (cause?: unknown) =>
   new Error('Owned local Codex runtime unavailable', { cause });
+/** Public, bounded reasons a retained runtime cannot admit a peer message. */
+const AGENT_MESSAGE_BLOCKER_MESSAGES = {
+  recipient_runtime_closed: 'The recipient runtime has closed. Reopen the chat to resume it.',
+  recipient_authority_unavailable:
+    'The recipient runtime authority is no longer current. Reopen the chat with the current login.',
+  recipient_work_role_unavailable: 'The recipient work-role context is unavailable.',
+  recipient_command_unsettled: 'The recipient has no settled previous command to continue from.',
+  recipient_thread_unavailable: 'The recipient native thread is not established.',
+  recipient_receipt_mismatch:
+    'The retained peer message does not belong to this recipient admission.',
+} as const;
+export type AgentMessageAdmissionBlocker = keyof typeof AGENT_MESSAGE_BLOCKER_MESSAGES;
 function strictSync(result: unknown): void {
   if (result === undefined) return;
   void Promise.resolve(result).catch(() => {});
@@ -1579,30 +1592,28 @@ export class OrdinaryLocalCodexOwnedRuntime<K extends LocalWorkspaceKind = 'repo
     signal: AbortSignal,
     assertPermissionCurrent?: () => void,
   ) {
+    this.assertAgentMessageAdmissible({ initial: true });
     const assertCurrent = () => {
       signal.throwIfAborted();
       assertSenderCurrent();
-      this.assertCurrent();
+      this.assertAgentMessageAdmissible({ initial: false });
       const retained = this.owners.eventStore.agentCommunication.forHost(messageId);
       if (
         retained.operatorAuthSessionId !== this.#authSessionId ||
         retained.message.recipientConversationId !== this.#reservation.conversationId ||
         !this.owners.eventStore.agentCommunication.admissionInFlight(messageId)
       )
-        throw unavailable();
+        throw new AgentCommunicationError(
+          'recipient_receipt_mismatch',
+          'delivery',
+          AGENT_MESSAGE_BLOCKER_MESSAGES.recipient_receipt_mismatch,
+        );
       return retained.message;
     };
     const message = assertCurrent();
     const current = this.owners.eventStore.getLatestOrdinaryCommandAdmission(
       this.#reservation.conversationId,
-    );
-    if (
-      !current ||
-      current.state !== 'consumed' ||
-      current.binding.harness.implementation !== 'codex' ||
-      !this.#expected
-    )
-      throw unavailable();
+    )!;
     const catalog = new OrdinaryLocalCodexCapabilityCatalog(
       loadAccountProfiles(),
       this.#runtime.target(),
@@ -1624,6 +1635,58 @@ export class OrdinaryLocalCodexOwnedRuntime<K extends LocalWorkspaceKind = 'repo
       signal,
       { messageId, assertCurrent, assertPermissionCurrent },
     );
+  }
+
+  /** Effect-free readiness for a peer message: null, or the stable reason this
+   * retained runtime cannot admit one now. Discovery reports the same code that
+   * admission would refuse with, so a listed chat is never "idle" yet unable. */
+  agentMessageAdmissionBlocker(): AgentMessageAdmissionBlocker | null {
+    try {
+      this.assertAgentMessageAdmissible({ initial: true });
+      return null;
+    } catch (error) {
+      if (error instanceof AgentCommunicationError)
+        return error.code as AgentMessageAdmissionBlocker;
+      throw error;
+    }
+  }
+
+  /** `initial` adds the entry conditions: the previous command settled and the
+   * native thread is known. Rechecks during the admission omit them because the
+   * peer message's own admission supersedes the previous one. */
+  private assertAgentMessageAdmissible({ initial }: { initial: boolean }): void {
+    const refuse = (code: AgentMessageAdmissionBlocker, cause?: unknown): never => {
+      throw new AgentCommunicationError(code, 'delivery', AGENT_MESSAGE_BLOCKER_MESSAGES[code], {
+        cause,
+      });
+    };
+    if (this.#closed || this.#signal.aborted) refuse('recipient_runtime_closed');
+    try {
+      this.#operator.assertCurrent();
+    } catch (cause) {
+      refuse('recipient_authority_unavailable', cause);
+    }
+    try {
+      resolveTelosWorkRoleContext(
+        this.owners.eventStore,
+        this.#reservation.conversationId,
+        this.owners.eventStore.getSession(this.#reservation.conversationId)?.accountBinding ??
+          undefined,
+      );
+    } catch (cause) {
+      refuse('recipient_work_role_unavailable', cause);
+    }
+    if (!initial) return;
+    const current = this.owners.eventStore.getLatestOrdinaryCommandAdmission(
+      this.#reservation.conversationId,
+    );
+    if (
+      !current ||
+      current.state !== 'consumed' ||
+      current.binding.harness.implementation !== 'codex'
+    )
+      refuse('recipient_command_unsettled');
+    if (!this.#expected) refuse('recipient_thread_unavailable');
   }
 
   private assertCurrent(): void {

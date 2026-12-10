@@ -54,7 +54,7 @@ function context() {
 
 function send(
   event: {
-    kind: 'boot' | 'error' | 'response_invalid' | 'transport_reset';
+    kind: 'boot' | 'error' | 'response_invalid' | 'transport_reset' | 'read_failed';
   } & Record<string, unknown>,
 ): void {
   const token = getStoredAuthToken();
@@ -123,6 +123,23 @@ export function reportResponseInvalid(report: {
   serverBundle: string | null;
 }): void {
   send({ kind: 'response_invalid', ...context(), ...report });
+}
+
+export type ReadFailureStage = 'timeout' | 'network' | 'http' | 'identity' | 'schema' | 'unknown';
+
+/** A required read the client could not complete: route template, stage and
+ * structure only (never identifiers, values or messages). */
+export function reportReadFailure(report: {
+  apiRoute: string;
+  code: string;
+  stage: ReadFailureStage;
+  errorName: string;
+  httpStatus?: number;
+  issues?: Array<{ code: string; path: string }>;
+}): void {
+  if (errorReports >= MAX_ERROR_REPORTS) return;
+  errorReports += 1;
+  send({ kind: 'read_failed', ...context(), ...report });
 }
 
 export function reportClientError(source: ClientErrorSource, error: unknown): void {
