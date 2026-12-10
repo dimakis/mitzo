@@ -4,6 +4,7 @@ import type {
   SessionCapabilityInventory,
 } from '../../../server/session-capability-grants';
 import { apiFetch, AUTH_LOST_EVENT, AUTH_RESTORED_EVENT } from '../lib/api-fetch';
+import { sessionAccessRoutes } from '@mitzo/client';
 import { MotionPresence } from './MotionPresence';
 
 const names = {
@@ -41,7 +42,7 @@ function GrantControls({ sessionId, connected }: { sessionId: string; connected:
   const [notice, setNotice] = useState('');
   const [now, setNow] = useState(Date.now);
   const current = useRef<AbortController | null>(null);
-  const path = `/api/sessions/${encodeURIComponent(sessionId)}/access-grants`;
+  const path = sessionAccessRoutes.grants(sessionId);
   const refresh = useCallback(async () => {
     current.current?.abort();
     const controller = new AbortController();
@@ -152,26 +153,29 @@ function GrantControls({ sessionId, connected }: { sessionId: string; connected:
             : kind === 'telos-progress'
               ? { kind, itemId: itemId.trim() }
               : { kind };
-      const response = await apiFetch(grantId ? `${path}/${encodeURIComponent(grantId)}` : path, {
-        method,
-        signal: controller.signal,
-        headers: { 'Content-Type': 'application/json', 'X-Mitzo-Access-Intent': 'manage-grants' },
-        ...(method === 'POST'
-          ? {
-              body: JSON.stringify({
-                sessionIds: selected,
-                capability,
-                durationMinutes: minutes,
-                ...(scope !== 'sessions' ? { scope } : {}),
-                expectedContexts: Object.fromEntries(
-                  data.sessions
-                    .filter((s) => selected.includes(s.sessionId))
-                    .map((s) => [s.sessionId, s.revision]),
-                ),
-              }),
-            }
-          : {}),
-      });
+      const response = await apiFetch(
+        grantId ? sessionAccessRoutes.grant(sessionId, grantId) : path,
+        {
+          method,
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json', 'X-Mitzo-Access-Intent': 'manage-grants' },
+          ...(method === 'POST'
+            ? {
+                body: JSON.stringify({
+                  sessionIds: selected,
+                  capability,
+                  durationMinutes: minutes,
+                  ...(scope !== 'sessions' ? { scope } : {}),
+                  expectedContexts: Object.fromEntries(
+                    data.sessions
+                      .filter((s) => selected.includes(s.sessionId))
+                      .map((s) => [s.sessionId, s.revision]),
+                  ),
+                }),
+              }
+            : {}),
+        },
+      );
       if (controller.signal.aborted || current.current !== controller) return;
       if (!response.ok) throw Error('Refused');
       clearTimeout(timeout);

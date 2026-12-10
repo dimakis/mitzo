@@ -65,6 +65,7 @@ export type { ServerMessage, WsMsg } from './server-messages.js';
 export { MitzoApiClient, parseStartupContextStatus, parseToolLibraryStatus } from './api-client.js';
 export { sessionRoutes } from './session-routes.js';
 export { CollaborationApiClient, CollaborationApiError } from './collaboration-api.js';
+export { sessionAccessRoutes, webSearchConsentRoutes } from './access-routes.js';
 export {
   ResponseValidationError,
   onResponseValidationFailure,
