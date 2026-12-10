@@ -1,0 +1,15 @@
+# Gate files. A change to any of these needs the owner's approval.
+#
+# Enforced only once the protected-paths ruleset (.github/rulesets/
+# protected-paths.json) is applied to main by the owner: code-owner review,
+# with the owner's admin bypass in pull_request mode. Until then this file is
+# advisory. See docs/operations/ci-delivery.md, "Gate-file code owners".
+#
+# Workflows, composite actions, rulesets and this file:
+/.github/                              @dimakis
+#
+# Scripts that decide a required check or a merge:
+/scripts/pr-landing.mjs                @dimakis
+/scripts/ci-required-gate.mjs          @dimakis
+/scripts/ci-unit-gate.mjs              @dimakis
+/scripts/ci-prepared-consumer-gate.mjs @dimakis

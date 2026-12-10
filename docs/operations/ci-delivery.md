@@ -683,6 +683,27 @@ without this optional setup. Workflow/API behavior is validated with offline
 fixtures; first hosted activation must be checked against the configured App and
 environment before claiming the interruption handoff works end to end.
 
+## Gate-file code owners, 10 December 2026
+
+`.github/CODEOWNERS` gives the gate files to the owner: `.github/` (workflows,
+composite actions, rulesets) and the scripts that decide a required check or a
+merge (`scripts/pr-landing.mjs`, `ci-required-gate.mjs`, `ci-unit-gate.mjs`,
+`ci-prepared-consumer-gate.mjs`). Only the `protected-paths` ruleset in
+`.github/rulesets/protected-paths.json` enforces them. It requires code-owner
+review, approval after the last push, resolved threads and squash merges. Its
+only bypass actor is the admin role (the owner, on this personal repository),
+in `pull_request` mode. Classic branch protection and its `enforce_admins` stay
+unchanged.
+
+Only the owner applies the ruleset; agents never do. Run
+`gh api -X POST repos/dimakis/mitzo/rulesets --input .github/rulesets/protected-paths.json`
+from a checkout at `main`, then run the test plan in the operator package
+(Telos artifact `c6ce56c2dfbadecc8ee5fe2a87ed5cf7`). Until the ruleset is
+active, CODEOWNERS is advisory. It becomes a real control only once agents act
+as their own GitHub App rather than as the owner. This is decision D6 of the
+agent GitHub identity design (Telos artifact `37a358e84a5a7bd103e4e4fbac7d827e`),
+accepted by Dimitri on 2026-12-10.
+
 ## Browser journey readiness
 
 On 14 November, native repository run `43535298136` retained a publication
