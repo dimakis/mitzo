@@ -821,12 +821,16 @@ jobs:
             test-results/native-repository-workflows/
           if-no-files-found: warn
       - name: Verify signed native operator lifetime and repository tools
+        id: native-operator
         if: ${{ !cancelled() }}
         env:
           MITZO_SANDBOX_INTEGRATION: '1'
           MITZO_PREPARATION_OWNER_PROFILE: '0'
+        # Diagnostics only: each vitest worker records a coarse 10 ms sampling
+        # CPU profile, retained on failure to attribute the materializer's slow
+        # second preparation. No deadline or test behavior changes.
         run: |
-          npx vitest run server/__tests__/native-host-operator-lifetime.test.ts server/__tests__/native-local-repository-preparation-registration-dispatch.test.ts server/__tests__/native-local-repository-read-tools.test.ts server/__tests__/native-reader-path-authorization.test.ts server/__tests__/qualified-local-repository-materializer.test.ts server/__tests__/qualified-local-repository-operation-owner.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=test-results/native-host-authorization.json
+          npx vitest run server/__tests__/native-host-operator-lifetime.test.ts server/__tests__/native-local-repository-preparation-registration-dispatch.test.ts server/__tests__/native-local-repository-read-tools.test.ts server/__tests__/native-reader-path-authorization.test.ts server/__tests__/qualified-local-repository-materializer.test.ts server/__tests__/qualified-local-repository-operation-owner.test.ts --maxWorkers=1 --execArgv=--cpu-prof --execArgv=--cpu-prof-interval=10000 --execArgv=--cpu-prof-dir=test-results/native-operator-cpu --reporter=default --reporter=json --outputFile=test-results/native-host-authorization.json
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs';
           const result = JSON.parse(readFileSync('test-results/native-host-authorization.json', 'utf8'));
@@ -849,6 +853,14 @@ jobs:
             }
           }
           NODE
+      - name: Retain native operator CPU profiles after a failure
+        if: ${{ !cancelled() && steps.native-operator.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-operator-cpu-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/native-operator-cpu/
+          retention-days: 7
+          if-no-files-found: warn
       - name: Verify signed helper worker boundaries
         if: ${{ !cancelled() }}
         env:
