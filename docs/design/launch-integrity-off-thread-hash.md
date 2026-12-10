@@ -18,12 +18,12 @@ A **content pass** below means one full `assertLaunchCurrent()` (phase
 
 ### Hash passes per launch today
 
-| Launch path (`server/frozen-host-codex-bootstrap.ts` `bootstrap_executable` onwards)         | Synchronous hashing before spawn                                                                                                                                                    |
-| -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Retained conversation: `reopen()` → `companionUpgradePlan()` → `launchIsolated()`            | **3 content passes**: `reopen` ends in `assertLaunchCurrent()`; `companionUpgradePlan()` starts with `assertLaunchCurrent()`; `launchIsolated()` calls it again before `launchHost` |
-| New adoption reusing a process bundle: `captureReusable()` → `reopen()` → `launchIsolated()` | 2 content passes                                                                                                                                                                    |
-| First adoption: `captureReusable()` → `capture()` → `launchIsolated()`                       | Copy plus hash of the source, hash of the owned copy (and the companion, `native_capture`), then 1 content pass                                                                     |
-| Explicit companion upgrade (`completeRuntimeBundle`)                                         | 1 to 2 content passes plus the companion capture                                                                                                                                    |
+| Launch path (`server/frozen-host-codex-bootstrap.ts` `bootstrap_executable` onwards)                     | Synchronous hashing before spawn                                                                                                                                                                                                                                                            |
+| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Retained conversation: `reopen()` → `companionUpgradePlan()` → `launchIsolated()`                        | **3 content passes**: `reopen` ends in `assertLaunchCurrent()`; `companionUpgradePlan()` starts with `assertLaunchCurrent()`; `launchIsolated()` calls it again before `launchHost`                                                                                                         |
+| New adoption reusing a process bundle: `captureReusable()` → `reopen()` → `launchIsolated()`             | 2 content passes                                                                                                                                                                                                                                                                            |
+| First adoption: `captureReusable()` → `capture()` → `launchIsolated()`                                   | Copy plus hash of the source, hash of the owned copy (and the companion, `native_capture`), then 1 content pass                                                                                                                                                                             |
+| Explicit companion upgrade (once per conversation, on top of the retained row's `reopen` and plan check) | 3 content passes plus the companion capture: `completeHostRuntimeBundle` (`codex-conversation-store.ts`) calls `companionUpgradePlan()`; `completeRuntimeBundle` calls it again, runs `captureFile`, and ends with `assertLaunchCurrent()`. Step 1 merges these duplicated plan checks too. |
 
 The API resume and API login launch paths (`launchIsolatedApiResume`,
 `codex-app-server-client.ts`) also run one content pass just before spawn.
@@ -108,6 +108,9 @@ changes no threading.
 - `reopen()` and `companionUpgradePlan()` inside a bootstrap check identity
   only (`assertCurrent()`). The single content pass is the one before spawn.
 - `reopen()` outside a launch keeps its current full check.
+- The companion upgrade computes its plan once (store and executable share
+  it), so it does one content pass after the new companion's capture,
+  instead of three.
 - Effect: a retained launch goes from 3 content passes to 1, roughly
   0.7 s → 0.23 s of stall locally (same extrapolation as above). Property 3 is
   unchanged.
