@@ -72,7 +72,7 @@ it('reattaches output, keeps writes deliberate and detaches without ending the s
   const view = render(
     <TerminalConsole ref={ref} terminalId="owned" onStatus={onStatus} onError={vi.fn()} />,
   );
-  await waitFor(() => expect(mocks.write).toHaveBeenCalledWith('prompt'));
+  await waitFor(() => expect(mocks.write).toHaveBeenCalledWith('prompt', expect.any(Function)));
   expect(apiFetch).not.toHaveBeenCalledWith(expect.stringContaining('/input'), expect.anything());
   await ref.current!.send('pwd\r');
   expect(apiFetch).toHaveBeenCalledWith(
@@ -120,7 +120,7 @@ it('applies a latched Ctrl to typed input, reports unsent input and opens output
     onError = vi.fn();
   const props = { terminalId: 'owned', onStatus: vi.fn(), onError, onCtrlConsumed, onLongPress };
   const view = render(<TerminalConsole ref={ref} {...props} ctrlLatched />);
-  await waitFor(() => expect(mocks.write).toHaveBeenCalledWith('prompt'));
+  await waitFor(() => expect(mocks.write).toHaveBeenCalledWith('prompt', expect.any(Function)));
   expect(ref.current!.applicationCursor()).toBe(true);
   const typed = (mocks.onData.mock.calls.at(-1) as unknown as [(data: string) => void])[0];
   typed('c');
