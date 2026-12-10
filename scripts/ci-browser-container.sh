@@ -82,9 +82,26 @@ run_container() {
   wait "$docker_client_pid"
   docker_client_pid=''
 }
+# The image is content-addressed, so a retried pull fetches exactly the same
+# bytes; only registry transport failures (MCR connection timeouts) repeat.
+# Each failed attempt stays visible in the log and the last one fails the job.
+pull_image() {
+  local attempt delay
+  for attempt in 1 2 3; do
+    echo "CI_BROWSER_IMAGE_PULL: attempt $attempt of 3 for $image" >&2
+    if docker pull "$image"; then return 0; fi
+    if ((attempt == 3)); then
+      echo "CI_BROWSER_IMAGE_PULL_FAILED: $image after $attempt attempts" >&2
+      return 1
+    fi
+    delay=$((attempt * ${CI_BROWSER_PULL_BACKOFF_SECONDS:-15}))
+    echo "CI_BROWSER_IMAGE_PULL_RETRY: attempt $attempt failed; retrying in ${delay}s" >&2
+    sleep "$delay"
+  done
+}
 if [[ ${1:-} == --prepare ]]; then
   shift
-  docker pull "$image"
+  pull_image
   run_container node -e '
     const fs = require("node:fs");
     const version = require("playwright-core/package.json").version;
