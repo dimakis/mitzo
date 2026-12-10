@@ -29,13 +29,17 @@ import { reportReadFailure, type ReadFailureStage } from '../lib/client-diagnost
 /** A settings read the hook itself refused, with the step that refused it. */
 class MetadataReadError extends Error {
   constructor(
-    readonly stage: 'http' | 'identity',
+    readonly stage: 'http' | 'identity' | 'network',
     readonly httpStatus?: number,
+    cause?: unknown,
   ) {
     super(
       stage === 'http'
         ? `Metadata unavailable (${httpStatus})`
-        : 'Ordinary conversation identity unavailable',
+        : stage === 'network'
+          ? 'Metadata request failed'
+          : 'Ordinary conversation identity unavailable',
+      { cause },
     );
     this.name = 'MetadataReadError';
   }
@@ -44,13 +48,17 @@ class MetadataReadError extends Error {
 /** Classify a failed settings read without its values: identifiers, response
  * fields and messages stay on the device. */
 function metadataReadFailure(cause: unknown) {
-  const errorName =
-    cause instanceof Error && /^[\w$.]{1,64}$/.test(cause.name) ? cause.name : 'UnknownError';
+  // A tagged request failure reports the class of its original error.
+  const origin =
+    cause instanceof MetadataReadError && cause.stage === 'network' ? cause.cause : cause;
+  // DOMException (the deadline's TimeoutError) is not an Error subclass in
+  // every runtime: read its name directly.
+  const name = (origin as { name?: unknown } | null | undefined)?.name;
+  const errorName = typeof name === 'string' && /^[\w$.]{1,64}$/.test(name) ? name : 'UnknownError';
   let stage: ReadFailureStage = 'unknown';
   if (cause instanceof MetadataReadError) stage = cause.stage;
   else if (cause instanceof z.ZodError) stage = 'schema';
   else if (errorName === 'TimeoutError') stage = 'timeout';
-  else if (cause instanceof TypeError) stage = 'network';
   return {
     read: 'session_metadata',
     code: 'runtime_session_metadata_unavailable',
@@ -388,7 +396,13 @@ export function useExplicitLocalChat(
             signal: controller.signal,
           },
           shareMount ? 'session-metadata-mount' : undefined,
-        ),
+        ).catch((cause: unknown) => {
+          // Only the request itself is a network failure; a TypeError while
+          // handling the body is a client defect and must not be blamed on it.
+          throw cause instanceof TypeError
+            ? new MetadataReadError('network', undefined, cause)
+            : cause;
+        }),
       )
       .then(async (response) => {
         if (controller.signal.aborted || scope.current.sessionId !== sessionId) return;

@@ -1664,7 +1664,12 @@ export class OrdinaryLocalCodexOwnedRuntime<K extends LocalWorkspaceKind = 'repo
         cause,
       });
     };
-    if (this.#closed || this.#signal.aborted) refuse('recipient_runtime_closed');
+    // Authority loss aborts and closes the runtime, so name it first: an
+    // expired or revoked login is not an ordinary runtime close.
+    const invalidation = this.#operator.failure();
+    if (invalidation) refuse('recipient_authority_unavailable', invalidation);
+    if (this.#closed || this.#signal.aborted)
+      refuse('recipient_runtime_closed', this.#signal.aborted ? this.#signal.reason : undefined);
     try {
       this.#operator.assertCurrent();
     } catch (cause) {

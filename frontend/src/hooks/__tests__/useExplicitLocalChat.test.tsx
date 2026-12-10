@@ -55,6 +55,17 @@ it.each([
     meta: () => Response.json({ runtimeBinding: { version: 2, private: 'SECRET' } }),
     expected: { stage: 'schema', errorName: 'ZodError' },
   },
+  {
+    name: 'a request that never reached the server',
+    meta: () => Promise.reject(new TypeError('Failed to fetch SECRET')),
+    expected: { stage: 'network', errorName: 'TypeError' },
+  },
+  {
+    // A TypeError while handling a received body is a client defect, not network.
+    name: 'a body the hook mishandles',
+    meta: () => Response.json(null),
+    expected: { stage: 'unknown', errorName: 'TypeError' },
+  },
 ])('reports $name to the server with its stage and no values', async ({ meta, expected }) => {
   vi.mocked(apiFetch).mockImplementation(async (path) =>
     String(path).endsWith('/meta') ? meta() : Response.json(localInventoryFixture()),
@@ -73,6 +84,30 @@ it.each([
     expect(JSON.stringify(report)).not.toMatch(/SECRET|known-session|7d0f3c1e|repo-1/);
   } finally {
     warn.mockRestore();
+  }
+});
+
+it('reports a settings read that outlives its deadline as a timeout', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    vi.mocked(apiFetch).mockImplementation((path) =>
+      String(path).endsWith('/meta')
+        ? new Promise<Response>(() => {})
+        : Promise.resolve(Response.json(localInventoryFixture())),
+    );
+    const { result } = renderHook(() => useExplicitLocalChat('draft', null, 'known-session', true));
+    await act(async () => vi.advanceTimersByTimeAsync(16_000));
+    expect(result.current.metadataUnavailable).toBe(true);
+    expect(reportReadFailure).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(reportReadFailure).mock.calls[0][0]).toMatchObject({
+      read: 'session_metadata',
+      stage: 'timeout',
+      errorName: 'TimeoutError',
+    });
+  } finally {
+    warn.mockRestore();
+    vi.useRealTimers();
   }
 });
 

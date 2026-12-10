@@ -1988,6 +1988,20 @@ it('lists a registered recipient whose retained runtime closed as unavailable wi
   expect(f.b.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);
 }, 20000);
 
+it('names an expired or revoked recipient login as authority loss, not an ordinary runtime close', async () => {
+  const f = await fixture();
+  await f.b.complete();
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: true })).toBeNull();
+  revokeAuthSession(f.auth);
+  // Revocation aborts and closes the runtime; the reason must still be authority.
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: true })).toBe(
+    'recipient_authority_unavailable',
+  );
+  expect(f.b.driver.agentMessageAdmissionBlocker({ idle: false })).toBe(
+    'recipient_authority_unavailable',
+  );
+}, 20000);
+
 it('refuses an admission whose runtime closed after capability with its stable code, never the generic one', async () => {
   const f = await fixture();
   await f.b.complete();
