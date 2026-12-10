@@ -137,13 +137,16 @@ jobs:
                 ' repository(owner: $owner, name: $name) {' +
                 ' pullRequests(states: OPEN, first: 25, after: $after) {' +
                 ' pageInfo { hasNextPage endCursor } nodes { number headRefOid' +
-                ' reviews(last: 100) { totalCount nodes { databaseId state body submittedAt' +
-                ' author { login } commit { oid } } }' +
-                ' comments(last: 100) { totalCount nodes { databaseId body createdAt updatedAt' +
-                ' author { login } } }' +
-                ' commits(last: 1) { nodes { commit { status {' +
-                ' context(name: "Centaur final LGTM") { state targetUrl creator { login } }' +
-                ' } } } } } } } }';
+                ' reviews(last: 100) { totalCount nodes { fullDatabaseId state body submittedAt' +
+                ' author { __typename login } commit { oid } } }' +
+                ' comments(last: 100) { totalCount nodes { fullDatabaseId body createdAt updatedAt' +
+                ' author { __typename login } } }' +
+                ' commits(last: 1) { nodes { commit { oid status {' +
+                ' context(name: "Centaur final LGTM") { state targetUrl' +
+                ' creator { __typename login } } } } } } } } } }';
+              // GraphQL reports an App's bot login without the "[bot]" suffix that REST
+              // uses; restore it so identities are compared exactly on both paths.
+              const actorLogin = a => a?.__typename === 'Bot' ? `${a.login}[bot]` : a?.login;
               numbers = [];
               try {
                 stage = 'graphql-open-prs';
@@ -151,25 +154,37 @@ jobs:
                 do {
                   const {data: result, headers} = await github.request('POST /graphql',
                     {query, variables: {owner: repo.owner, name: repo.repo, after}});
-                  if (result.errors?.length)
-                    throw new Error(`GraphQL: ${result.errors.map(e => e.message).join('; ')}`);
+                  if (result.errors?.length) {
+                    const message = `GraphQL: ${result.errors.map(e => e.message).join('; ')}`;
+                    // GitHub sends a GraphQL rate limit as HTTP 200 with a RATE_LIMITED
+                    // error: give it the shape of a REST rate-limit error.
+                    if (result.errors.some(e => e.type === 'RATE_LIMITED'))
+                      throw Object.assign(new Error(message), {status: 403, response: {headers}});
+                    throw new Error(message);
+                  }
                   const page = result.data.repository.pullRequests;
                   const readAt = Date.parse(headers?.date ?? '') || Date.now();
                   for (const node of page.nodes) {
                     numbers.push(node.number);
                     if (node.reviews.totalCount > node.reviews.nodes.length ||
                       node.comments.totalCount > node.comments.nodes.length) continue;
-                    const status = node.commits.nodes[0]?.commit?.status?.context;
+                    // GitHub orders PR commits by date, so commits(last: 1) may not be the
+                    // head: its status is used only when it is the head's; otherwise the
+                    // status is read through REST.
+                    const lastCommit = node.commits.nodes[0]?.commit;
+                    const status = lastCommit?.status?.context;
                     snapshot.set(node.number, {readAt, head: node.headRefOid,
-                      reviews: node.reviews.nodes.map(r => ({id: r.databaseId, state: r.state,
-                        body: r.body, submitted_at: r.submittedAt, user: {login: r.author?.login},
-                        commit_id: r.commit?.oid})),
-                      comments: node.comments.nodes.map(c => ({id: c.databaseId, body: c.body,
-                        created_at: c.createdAt, updated_at: c.updatedAt,
-                        user: {login: c.author?.login}})),
-                      statuses: status ? [{context: 'Centaur final LGTM',
-                        state: status.state.toLowerCase(), target_url: status.targetUrl,
-                        creator: {login: status.creator?.login}}] : []});
+                      // fullDatabaseId (BigInt, as a string): IDs have passed 2^31.
+                      reviews: node.reviews.nodes.map(r => ({id: r.fullDatabaseId,
+                        state: r.state, body: r.body, submitted_at: r.submittedAt,
+                        user: {login: actorLogin(r.author)}, commit_id: r.commit?.oid})),
+                      comments: node.comments.nodes.map(c => ({id: c.fullDatabaseId,
+                        body: c.body, created_at: c.createdAt, updated_at: c.updatedAt,
+                        user: {login: actorLogin(c.author)}})),
+                      statuses: lastCommit?.oid !== node.headRefOid ? null :
+                        status ? [{context: 'Centaur final LGTM',
+                          state: status.state.toLowerCase(), target_url: status.targetUrl,
+                          creator: {login: actorLogin(status.creator)}}] : []});
                   }
                   after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
                 } while (after);
@@ -179,8 +194,9 @@ jobs:
                 else listError = error?.message ?? String(error);
               }
             }
-            // GraphQL reports an App's bot login without the "[bot]" suffix.
-            const plainLogin = login => String(login ?? '').toLowerCase().replace(/\[bot\]$/, '');
+            // Logins compare exactly (case-insensitively); the snapshot has already
+            // restored GraphQL's bot logins to their REST form.
+            const loginOf = login => String(login ?? '').toLowerCase();
             const reconcile = async number => {
             if (!Number.isSafeInteger(number) || number <= 0) throw new Error('Invalid PR');
             const seen = snapshot.get(number);
@@ -202,7 +218,7 @@ jobs:
               comments = await github.paginate(github.rest.issues.listComments,
                 {...repo, issue_number: number, per_page: 100});
             }
-            const reviewer = plainLogin(process.env.CENTAUR_REVIEWER_LOGIN?.trim() || context.repo.owner);
+            const reviewer = loginOf(process.env.CENTAUR_REVIEWER_LOGIN?.trim() || context.repo.owner);
             const timestamp = r => {
               const times = [r.submitted_at, r.created_at, r.updated_at]
                 .filter(value => value !== undefined && value !== null)
@@ -212,7 +228,7 @@ jobs:
             };
             // Trusted Centaur reports, oldest first.
             const reportsIn = (reviewList, commentList) => [...reviewList, ...commentList]
-              .filter(r => plainLogin(r.user?.login) === reviewer &&
+              .filter(r => loginOf(r.user?.login) === reviewer &&
                 r.body?.includes('## Centaur Review'))
               .sort((a, b) => timestamp(a) - timestamp(b));
             const reports = reportsIn(reviews, comments);
@@ -251,17 +267,19 @@ jobs:
             // every run rewrote every status until commits hit GitHub's cap.
             // One page only: the API returns newest first, so our latest status is on
             // it. Paginating cost nine reads per commit carrying old duplicates.
-            // The scheduled snapshot already carries the current status context.
-            let statuses = seen?.statuses;
-            if (!seen) {
+            // The scheduled snapshot usually carries the head's current status context.
+            const readStatuses = async () => {
               stage = 'read-statuses';
-              ({data: statuses} = await github.rest.repos.listCommitStatusesForRef(
-                {...repo, ref: head, per_page: 100}));
-            }
+              return (await github.rest.repos.listCommitStatusesForRef(
+                {...repo, ref: head, per_page: 100})).data;
+            };
+            const fresh = !seen?.statuses;
+            const statuses = fresh ? await readStatuses() : seen.statuses;
             // Ignore statuses from other identities;
             // branch protection is bound to our dedicated App, not their statuses.
-            const previous = statuses.find(s => s.context === 'Centaur final LGTM' &&
-              plainLogin(s.creator?.login) === plainLogin(appLogin));
+            const ours = list => list.find(s => s.context === 'Centaur final LGTM' &&
+              loginOf(s.creator?.login) === loginOf(appLogin));
+            const previous = ours(statuses);
             // Each status records when its reading started (GitHub's Date header, ms).
             // The scheduled run and an event run may overlap on one PR: a status
             // from a later reading is never overwritten by an earlier one, so a
@@ -272,14 +290,22 @@ jobs:
             // statuses up towards GitHub's 1000-per-commit cap.
             const rev = readAt;
             const strictness = {success: 0, pending: 1, failure: 2};
-            const previousRev = Number(
-              /#centaur-rev=(\d+)$/.exec(previous?.target_url ?? '')?.[1] ?? -1);
-            if (previous && (previous.state === state || previousRev > rev ||
-              (previousRev === rev && strictness[previous.state] >= strictness[state]))) return;
+            const fenced = status => {
+              if (!status) return false;
+              const statusRev = Number(
+                /#centaur-rev=(\d+)$/.exec(status.target_url ?? '')?.[1] ?? -1);
+              return status.state === state || statusRev > rev ||
+                (statusRev === rev && strictness[status.state] >= strictness[state]);
+            };
+            if (fenced(previous)) return;
             // A head advance must never receive a verdict computed for the old head.
             stage = 'refresh-pr';
             const {data: refreshed} = await github.rest.pulls.get({...repo, pull_number: number});
             if (refreshed.state !== 'open' || refreshed.head.sha !== head) return;
+            // The snapshot status was read at the start of a scheduled run; another
+            // run may have written since. Re-apply the ordering fence to a fresh read
+            // before writing (one read per write; writes are rare).
+            if (!fresh && fenced(ours(await readStatuses()))) return;
             // Because unchanged verdicts leave no newer revision behind, a newer run
             // that agreed with the existing status cannot fence an overlapping older
             // reading. Success is the only verdict that unblocks a merge, so it is
@@ -293,7 +319,9 @@ jobs:
                   {...repo, pull_number: number, per_page: 100}),
                 await github.paginate(github.rest.issues.listComments,
                   {...repo, issue_number: number, per_page: 100})).at(-1);
-              const identity = r => r && [r.id, r.state, timestamp(r), r.body].join('\u0000');
+              // IDs compare as strings: REST numbers, GraphQL fullDatabaseId strings.
+              const identity = r => r &&
+                [String(r.id ?? ''), r.state, timestamp(r), r.body].join('\u0000');
               if (identity(again) !== identity(latest)) return;
             }
             stage = 'write-status';
@@ -321,7 +349,8 @@ jobs:
                     await new Promise(resolve => setTimeout(resolve, limit.waitMs));
                     continue;
                   }
-                  if (limit) exhausted = {...limit, pr: number, notReconciled: ordered.length - index - 1};
+                  // Counts the PR that hit the limit as well as the ones after it.
+                  if (limit) exhausted = {...limit, pr: number, notReconciled: ordered.length - index};
                   else failures.push(`#${number}: ${error?.message ?? error}`);
                   break;
                 }
