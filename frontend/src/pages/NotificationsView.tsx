@@ -213,9 +213,11 @@ export function RequestDetail({
         ) : (
           <p className="notification-result">
             <span>
-              {item.resolution === 'expired' || !item.resolution
-                ? 'Request expired'
-                : 'Decision recorded'}
+              {item.unanswered
+                ? 'Question expired unanswered. Answer it in its chat, then dismiss it here.'
+                : item.resolution === 'expired' || !item.resolution
+                  ? 'Request expired'
+                  : 'Decision recorded'}
             </span>
             {item.resolution === 'allowed'
               ? ' · allowed'

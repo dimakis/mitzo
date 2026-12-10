@@ -559,6 +559,11 @@ export interface NeedsYouItem {
   };
   /** kind `disk` only: the live reading and the page showing what can be reclaimed. */
   disk?: { freeBytes: number; floorBytes: number; href: string };
+  /**
+   * kind `question` only: its live card expired before anyone answered it.
+   * Answer it in the chat; it stays here until dismissed in Inbox.
+   */
+  unanswered?: true;
 }
 export interface NeedsYouView {
   ledger: 'needs_you';
