@@ -84,14 +84,17 @@ macOS: 330.8 s sampled, 78.8 s idle.
 What it shows:
 
 - `assertSync` checks runtime, selection, profile, login and executable
-  identity. 127 s of its 146 s inclusive time is the prepared-repository
-  barrier check, reached through native execution-policy composition and
-  workspace reads. Executable identity (`assertCurrent()`: `realpathSync` and
-  `lstat` of the source and owned copy) is at most the remaining ~19 s.
+  identity. Inclusive totals alone cannot show nesting order between it and
+  the barrier, reader, admission and policy checks.
+- The macOS flake worker's trace places the `lstat`/`realpathSync` self time
+  inside `executable.assertCurrent()`: `canonical()`, `sameDirectory()` and
+  `metadata()` on about six paths, about 8 µs per call. It is reached
+  repeatedly through those nested fences.
 - SHA-256 hashing (`readSync`, `hash.update`) is **not** among the top
   self-time entries, so content passes are not this test's cost.
-- The cost is the **frequency** of synchronous custody checks (`lstat` and
-  `realpathSync` on every check), not their per-call cost or the launch hash.
+- The cost is the **number of calls** to identity-only checks, not their
+  per-call cost or the launch hash. Receipt re-parsing was ruled out: zod
+  parsing is about 7 s.
 
 Consequence for this decision:
 
@@ -99,8 +102,11 @@ Consequence for this decision:
   affects probes, requests and production users.
 - (a) is **not** a fix for the materializer flake. That needs fewer
   repeated synchronous barrier and identity checks per operation, owned by
-  the macOS flake work (6a950fdc). The leading hypothesis there is repeated
-  receipt re-parsing in the decision path.
+  the macOS flake work (6a950fdc). Candidate fixes there are one check per
+  bounded batch (before and after, so every effect is still preceded by a
+  fresh full check), or deduplicating identical checks within one synchronous
+  stack, which needs integrity review. Neither changes this note's options;
+  (a) leaves `assertCurrent()` itself unchanged.
 - (b)'s identity-keyed cache would not help either: identity checks are what
   is being repeated.
 
