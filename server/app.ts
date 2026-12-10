@@ -215,6 +215,7 @@ import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-r
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
@@ -3861,11 +3862,17 @@ app.get('/api/sessions/:id/context', (req, res) => {
     res.status(404).json({ error: 'Session not found' });
     return;
   }
-  const { contextUsage } = sessionListMetadata(
-    meta,
-    eventStore.getLatestEvent(meta.sessionId, 'token_update'),
+  res.json(
+    sessionContextResponse(eventStore, meta, (error) =>
+      // The meter is still served; only the compaction fields are unavailable.
+      log.warn('Session compaction count unavailable', {
+        stage: 'session_context',
+        code: 'chat_context_unavailable',
+        sessionId: meta.sessionId,
+        err: error,
+      }),
+    ),
   );
-  res.json({ sessionId: meta.sessionId, contextUsage: contextUsage ?? null });
 });
 
 app.get(
@@ -4115,6 +4122,35 @@ export const prMonitorController = createApplicationPrMonitor({
   operatorSession: (id) => authenticatedOperatorSession(id),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
+  // One approval card per pushed repository the read-only connection omits;
+  // approval uses the audited additive Connections scope operation.
+  extendConnection: async (input) => {
+    const runtime = getConnectionsRuntime();
+    if (!runtime) throw Error('connections_unavailable');
+    await runtime.service.addGithubRepository(
+      input.connectionId,
+      input.connectionRevision,
+      input.repository,
+      'operator',
+      input.signal,
+      input.assertAuthorized,
+    );
+  },
+  coverageNotices: {
+    requested: (request) =>
+      notificationCenter.prWatchCoverageRequest({
+        requestId: request.id,
+        sessionId: request.conversationId,
+        repository: request.repository,
+        expiresAt: request.expiresAt,
+      }),
+    resolved: (request, resolution) =>
+      notificationCenter.resolvePrWatchCoverageRequest(
+        request.conversationId,
+        request.id,
+        resolution,
+      ),
+  },
 });
 // v008: a PR the chat's agent publishes or pushes through the managed GitHub
 // publisher is watched automatically. Best effort: failures are logged with a
@@ -4159,6 +4195,10 @@ setPrStatusSource({
       ...row,
       title: prMonitorSessionTitle(row.conversationId) ?? null,
     })),
+  coverage: (caller, repository) => ({
+    coverage: prMonitorController.repositoryCoverage(caller, repository)?.state,
+    request: prMonitorController.coverage.forRepository(repository),
+  }),
 });
 mountObservedRouter(
   app,
@@ -4177,8 +4217,10 @@ mountObservedRouter(
   operatorAuthMiddleware,
   createPrMonitorOverviewRouter({
     monitor: prMonitorController,
+    coverage: prMonitorController.coverage,
     hasSession: prMonitorVisibleSession,
     title: prMonitorSessionTitle,
+    isLoginCurrent: (session) => isAuthSessionCurrent(session),
   }),
 );
 mountObservedRouter(
@@ -6087,6 +6129,20 @@ const seatChatRuntime: SeatChatRuntimeSource = {
           lastActivityAt: meta.lastSpeakerAt ?? meta.lastStateChange,
         }
       : undefined;
+  },
+  context: (chatId) => {
+    try {
+      return readChatContext(eventStore, chatId);
+    } catch (error) {
+      // The Workers ledger stays readable; this worker's context reads as unknown.
+      log.warn('Worker context reading unavailable', {
+        stage: 'seat_worker_runtime',
+        code: 'chat_context_unavailable',
+        chatId,
+        err: error,
+      });
+      return null;
+    }
   },
 };
 // The owner's Watch for this PR is running and its evidence is recent.
