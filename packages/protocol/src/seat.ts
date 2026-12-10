@@ -123,6 +123,27 @@ export const DEFAULT_SEAT_ROTATION_POLICY: SeatRotationPolicy = {
   contextPercent: SEAT_ROTATION_CONTEXT_PERCENT,
 };
 
+/**
+ * Worker rotation policy (docs/features/worker-rotation.md). A separate schema
+ * from the term policy, because only workers can be switched `off`. The
+ * operator picks any whole percentage (decision 9, Dimitri 9 Dec 2026: "at 60
+ * or 70 or 85, whatever I choose"); 50–90 bounds as proposed by the CoS. The
+ * editor warns above 80% (the flush itself uses context) and from 85% (the
+ * guard is max(threshold, 85%), so a called landing no longer delays rotation).
+ */
+export const SeatWorkerRotationPolicy = z.strictObject({
+  mode: z.enum(['auto', 'manual', 'off']),
+  contextPercent: z.number().int().min(50).max(90),
+});
+export type SeatWorkerRotationPolicy = z.infer<typeof SeatWorkerRotationPolicy>;
+/** The worker default (decision 9), separate from the term default: a seat
+ * that never chose follows it, so a term-default change must not move it. */
+export const SEAT_WORKER_ROTATION_CONTEXT_PERCENT = 65;
+export const DEFAULT_SEAT_WORKER_ROTATION_POLICY: SeatWorkerRotationPolicy = {
+  mode: 'auto',
+  contextPercent: SEAT_WORKER_ROTATION_CONTEXT_PERCENT,
+};
+
 export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
 // Telos ids: 16-hex feature and child ids, and UUID outcome ids.
@@ -164,6 +185,7 @@ export const SeatCreateInput = z.strictObject({
   seatClass: SeatClass,
   readableLabels: z.array(SeatLabel).min(1).max(SEAT_LABELS.length).optional(),
   rotation: SeatRotationPolicy.optional(),
+  workerRotation: SeatWorkerRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
   charter: SeatCharterText.nullable().optional(),
@@ -183,6 +205,8 @@ export const SeatUpdateInput = z.strictObject({
   seatClass: SeatClass.optional(),
   readableLabels: z.array(SeatLabel).min(1).max(SEAT_LABELS.length).optional(),
   rotation: SeatRotationPolicy.optional(),
+  /** Worker rotation policy; choosing the default goes back to following it. */
+  workerRotation: SeatWorkerRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
   /** Term charter; null restores the built-in default. */
@@ -266,6 +290,38 @@ export const WorkerEntryData = z.strictObject({
     .array(z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/))
     .max(20)
     .optional(),
+  // Handover state (docs/features/worker-rotation.md): what a successor needs
+  // and compaction loses. Status, not a free-text handover note.
+  /** Working branches and where unpushed work went at a rotation flush
+   * (handover/<id>/<branch>, never a PR branch). */
+  branches: z
+    .array(
+      z.strictObject({
+        repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+        branch: text(200),
+        head: sha,
+        handoverBranch: text(240).optional(),
+        handoverHead: sha.optional(),
+      }),
+    )
+    .max(10)
+    .optional(),
+  /** A landing turn the term called: set when called, cleared on merge or
+   * hand-back. Carries the single update-branch and the reruns used per head,
+   * so a successor never repeats them. */
+  landing: z
+    .strictObject({
+      pr: z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/),
+      calledAt: z.iso.datetime({ offset: true }),
+      updateBranchHead: sha.optional(),
+      rerunsUsed: z
+        .array(z.strictObject({ head: sha, job: text(200) }))
+        .max(10)
+        .optional(),
+    })
+    .optional(),
+  /** Found and not yet reported to the term. */
+  openFindings: z.array(text(240)).max(10).optional(),
 });
 /** Merge queue row key for a pull request: `owner/name#number` (GitHub casing). */
 export const mergeQueueKey = (repo: string, number: number) => `${repo}#${number}`;
@@ -445,6 +501,8 @@ export interface SeatRecord {
   /** Label policy: what the seat reads and holds (see seatLabelPolicy). */
   readableLabels: SeatLabel[];
   rotation: SeatRotationPolicy;
+  /** How the seat rotates its workers (the default unless the operator chose). */
+  workerRotation: SeatWorkerRotationPolicy;
   /** Optional Symposium profile the seat's terms start with. */
   symposiumProfileId: string | null;
   /** Position in Today, Chats and the seat lists (0 first). */
@@ -881,9 +939,29 @@ export const SEAT_MIN_TERM_MS = 2 * 60 * 60_000;
 /** Waits between rotation attempts after a failure (the last one repeats). */
 export const SEAT_ROTATION_RETRY_DELAYS_MS = [1, 2, 5, 10, 15, 30].map((m) => m * 60_000);
 
+// Worker rotation (docs/features/worker-rotation.md).
+/** A worker generation runs at least this long before context rotates it (no flapping). */
+export const SEAT_WORKER_MIN_GENERATION_MS = 30 * 60_000;
+/** Worker rotations in flight per seat at once; the rest wait for a later tick. */
+export const SEAT_WORKER_ROTATIONS_IN_FLIGHT = 2;
+/** The flush turn may run this long before its outcome is recorded as stale. */
+export const SEAT_WORKER_FLUSH_LIMIT_MS = 20 * 60_000;
+/** After this long on hold, a rotation that provably admitted nothing is deferred. */
+export const SEAT_WORKER_ROTATION_HOLD_MS = 30 * 60_000;
+/** A worker with no turn for this long and nothing pending is not rotated. */
+export const SEAT_WORKER_RECENT_TURN_MS = 24 * 60 * 60_000;
+
 export const SeatRotationTrigger = z.enum(['context', 'compaction', 'stuck', 'manual']);
 export type SeatRotationTrigger = z.infer<typeof SeatRotationTrigger>;
+/** How a worker's flush turn ended: it wrote its row during the turn
+ * (`fresh`), settled without a row write, failed or timed out (`stale`), or
+ * could not run a turn at all (`skipped`). */
+export type SeatWorkerFlushOutcome = 'fresh' | 'stale' | 'skipped';
 /**
+ * flushing (workers only): the worker writes its row and pushes local work
+ *   to a handover branch; it is held from the flush prompt's admission.
+ * deferred (workers only): the hold was released because the launch provably
+ *   admitted nothing; the next attempt starts again from flushing.
  * planned: handover built, nothing created yet.
  * launching: the new chat is being prepared (its launch identity is retained).
  * term_committed: the new chat holds the seat; check-ins may not have moved yet.
@@ -891,6 +969,8 @@ export type SeatRotationTrigger = z.infer<typeof SeatRotationTrigger>;
  * superseded: another term took the seat first; this rotation holds nothing.
  */
 export const SeatRotationState = z.enum([
+  'flushing',
+  'deferred',
   'planned',
   'launching',
   'term_committed',
@@ -933,10 +1013,17 @@ export interface SeatRotationReceipt {
   handover: 'accepted' | 'admitted' | 'failed';
   moves: SeatRotationMoves;
 }
+/** What a rotation replaces: the seat's term, or one registered worker chat. */
+export type SeatRotationSubject = 'term' | 'worker';
 export interface SeatRotation {
   id: string;
   handoverId: string;
   seat: string;
+  subject: SeatRotationSubject;
+  /** The worker chat a worker rotation replaces; null for a term rotation. */
+  subjectChatId: string | null;
+  /** Term rotations: the ending term. Worker rotations: the worker's
+   * generation (1 for the first chat of a lineage, plus one per rotation). */
   fromTerm: number;
   fromChatId: string;
   trigger: SeatRotationTrigger;

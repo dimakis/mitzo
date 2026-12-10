@@ -106,6 +106,19 @@ export function observeSeatTerm(
   };
 }
 
+/**
+ * A worker held for its rotation runs no new turn except its flush prompt:
+ * PR Watch wakes, timers and queued messages wait, and move to the successor
+ * at commit (docs/features/worker-rotation.md, "Hold from flush to commit").
+ */
+export function seatWorkerHeld(
+  seats: Pick<SeatStore, 'workerHold'>,
+  delivery: { id: string; recipientSessionId: string },
+): boolean {
+  const hold = seats.workerHold(delivery.recipientSessionId);
+  return !!hold && hold.flushDeliveryId !== delivery.id;
+}
+
 /** Launch the new term through the reviewed StartSession owner, under the
  * seat's operator login. The launch identity derives from the rotation id. */
 export function createSeatTermLauncher(deps: {
@@ -354,6 +367,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
   });
   const hooks: SessionPromptSeatHooks = {
     route: (address) => seats.routeRecipient(address),
+    held: (delivery) => seatWorkerHeld(seats, delivery),
     prFollows: (subscriptionId, chatId) =>
       !!events.prMonitor.find('ordinary:user', chatId, subscriptionId),
     checkIn: (delivery) =>

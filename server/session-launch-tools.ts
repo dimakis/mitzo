@@ -21,6 +21,7 @@ import { SessionLaunchError } from './session-launch-store.js';
 import {
   resolveSessionLaunchProposalRoute,
   sessionLaunchStartupBlocker,
+  listSessionLaunchAccounts,
   type SessionLaunchScope,
 } from './session-launch-runtime.js';
 import type { SessionLaunchAuthority } from './session-launch-service.js';
@@ -29,12 +30,32 @@ import {
   TelosSessionProposalResponseSchema,
 } from './telos-session-launch-tool.js';
 
+/** SessionAccounts takes no input: it lists, it never selects or reserves. */
+export const SessionAccountsInputSchema = z.strictObject({});
+
+/** Read-only result for SessionAccounts (shared by the Claude SDK and Codex
+ * routes). Public account identity only; listing grants nothing. */
+export async function sessionAccountsResult() {
+  const listed = await listSessionLaunchAccounts('session');
+  return {
+    ...listed,
+    usage:
+      'Pass an eligible entry to StartSession as overrides.runtime: account {accountId, model (one of models[].id), reasoningEffort (optional, one of reasoningEfforts)} plus accountReference exactly as listed. The operator can still change it in review.',
+  };
+}
+
 export const sessionLaunchDefinitions = [
   {
     name: 'StartSession',
     description:
-      'Propose a new ordinary Mitzo chat using saved defaults and optional overrides. Put the complete self-contained handover in prompt; do not rely on a temporary file path. The retained request provides handoverDownloadUrl for exact Markdown download, even before startup. The user reviews and edits configuration, title and handoff before Approve & start. A pending proposal has not allocated or started a chat. Reuse the exact requestId and arguments after uncertainty. Starts independent Local Mac Codex or Claude sessions, each on the engine New chat uses for that account; any other account returns startupBlocker at proposal and cannot be approved until a Codex or Claude account is chosen. Additional tools must already be exposed by the selected agent profile; selection grants no permissions. Unsupported account, context or workspace choices return startupBlocker and remain editable in review.',
+      'Propose a new ordinary Mitzo chat using saved defaults and optional overrides. Put the complete self-contained handover in prompt; do not rely on a temporary file path. The retained request provides handoverDownloadUrl for exact Markdown download, even before startup. The user reviews and edits configuration, title and handoff before Approve & start. A pending proposal has not allocated or started a chat. Reuse the exact requestId and arguments after uncertainty. Starts independent Local Mac Codex or Claude sessions, each on the engine New chat uses for that account; any other account returns startupBlocker at proposal and cannot be approved until a Codex or Claude account is chosen. Additional tools must already be exposed by the selected agent profile; selection grants no permissions. Unsupported account, context or workspace choices return startupBlocker and remain editable in review. To start on a specific account (for example a different model family for review), call SessionAccounts first and pass its accountId, model and runtime.accountReference.',
     input_schema: z.toJSONSchema(StartSessionInputSchema),
+  },
+  {
+    name: 'SessionAccounts',
+    description:
+      'List the accounts StartSession can start on this Mac: accountId, label, engine (codex or claude-sdk), runtime.accountReference {accountId, provider, profileRevision}, Local Mac hosts, permission modes, models with reasoning efforts, and whether each is eligible (with the reason if not). Read-only public identity: no credentials or endpoints, and listing reserves or grants nothing. unavailableEngines names an engine with its reason: engine_disabled (turned off on this host) or inventory_unavailable (on, but its inventory could not be read).',
+    input_schema: z.toJSONSchema(SessionAccountsInputSchema),
   },
   telosSessionLaunchDefinition,
 ];
