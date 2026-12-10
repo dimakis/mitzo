@@ -5,7 +5,7 @@ import { createPrMonitorController } from '../pr-monitor-controller.js';
 import { createPrBranchDiscovery, PR_DISCOVERY_SCAN_MS } from '../pr-monitor-branch-discovery.js';
 import { createPrWatchCoverage } from '../pr-watch-coverage.js';
 import { createInteractiveAuth } from '../interactive-auth-core.js';
-import type { PrMonitorSubscription } from '@mitzo/protocol';
+import { describePrMonitor, type PrMonitorSubscription } from '@mitzo/protocol';
 import express from 'express';
 import request from 'supertest';
 import { capabilityFixture } from './fixtures/session-capabilities.js';
@@ -256,6 +256,85 @@ it('registers a canonical PR and starts standing read-only Watch at once without
   const view = f.controller.list(f.login, 'chat')[0];
   expect(view.refreshState).toBe('current');
   expect(view.counters.modelTurns).toBe(0);
+  await f.controller.close();
+});
+it('reports the Watch owner login as delivery sees it: expiry, revocation before expiry, and renewal', async () => {
+  const f = await fixture();
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const id = registered.projection.subscription.id;
+  const projection = () =>
+    f.controller.cachedOverview(() => true).find((r) => r.projection.subscription.id === id)!
+      .projection;
+  expect(projection()).toMatchObject({
+    watchOwnerExpiresAt: f.login.expiresAt,
+    watchOwnerCurrent: true,
+  });
+  expect(describePrMonitor(projection(), Date.now()).watchAction.kind).toBe('stop');
+  // Logged out before the login expires: wakes are refused (authority_expired),
+  // so the Watch must read Expired with Renew, not On.
+  f.auth.revokeAuthSession(f.login);
+  expect(projection()).toMatchObject({
+    watchOwnerExpiresAt: f.login.expiresAt,
+    watchOwnerCurrent: false,
+  });
+  expect(f.login.expiresAt).toBeGreaterThan(Date.now());
+  const lapsed = describePrMonitor(projection(), Date.now());
+  expect(lapsed.watch.state).toBe('expired');
+  expect(lapsed.watchAction).toEqual({ kind: 'renew', label: 'Renew watch' });
+  // Renew under a current login: the owner moves to it and is current again.
+  const renewed = (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  const s = projection().subscription;
+  f.controller.consent.startStanding(renewed, {
+    requestId: 'renew-1',
+    conversationId: 'chat',
+    subscriptionId: id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: s.watch!.revision,
+    grantedBy: 'operator',
+  });
+  expect(projection()).toMatchObject({
+    watchOwnerExpiresAt: renewed.expiresAt,
+    watchOwnerCurrent: true,
+  });
+  expect(describePrMonitor(projection(), Date.now()).watch.state).toBe('on');
+  await f.controller.close();
+});
+it('exposes no Watch owner for a subscription without a Watch', async () => {
+  const f = await fixture();
+  f.store.prMonitor.create('bare', {
+    version: 1,
+    id: randomUUID(),
+    revision: 1,
+    operatorId: 'ordinary:user',
+    conversationId: 'chat',
+    github: {
+      connectionId,
+      identityRevision: '1',
+      principalId: 'github:42',
+      repositoryId: 'repo-node',
+      prNodeId: 'other-pr-node',
+      owner: 'owner',
+      name: 'repo',
+      pr: 8,
+    },
+    execution: f.execution,
+    head: null,
+    watch: null,
+    autoFix: null,
+    merge: null,
+    lifecycle: 'paused',
+    lastAttemptAt: null,
+    lastSuccessfulRefreshAt: null,
+    nextRefreshAt: null,
+    snapshotRevision: 0,
+    eligibilityRevision: 0,
+    eligibilityDigest: 'a'.repeat(64),
+  });
+  const bare = f.controller
+    .cachedOverview(() => true)
+    .find((r) => r.projection.subscription.github.pr === 8)!.projection;
+  expect(bare.watchOwnerExpiresAt).toBeNull();
+  expect(bare.watchOwnerCurrent).toBeUndefined();
   await f.controller.close();
 });
 it('does not restart a stopped Watch when the same registration is retried', async () => {

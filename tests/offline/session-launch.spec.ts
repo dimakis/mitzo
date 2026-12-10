@@ -191,6 +191,13 @@ for (const mode of ['start', 'create', 'adopt', 'replace', 'release']) {
       await trigger.click();
       await dialog.getByText('Session settings', { exact: true }).click();
       if (!adoption) {
+        // The operator can change the proposed account before approval.
+        await expect(dialog.getByText('Change account or model')).toBeVisible();
+        await expect(dialog.getByRole('combobox', { name: 'Account', exact: true })).toBeEnabled();
+        // Visual evidence for the summary hint and expanded account editor.
+        await page.screenshot({
+          path: info.outputPath(`session-launch-${theme}-settings.png`),
+        });
         await dialog.getByLabel('Execution host').selectOption('build-mac');
         await expect(dialog.getByLabel('Execution host')).toHaveValue('build-mac');
         await dialog
