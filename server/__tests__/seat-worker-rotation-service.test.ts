@@ -459,6 +459,51 @@ describe('worker flush outcome', () => {
     store.close();
   });
 
+  it('returns a claimed PR Watch wake to the queue when the worker becomes held during delivery', async () => {
+    const store = new SessionPromptStore(join(dir, 'events.db'));
+    let hold = false;
+    const port = {
+      authorized: vi.fn(() => true),
+      inspect: vi.fn<SessionPromptPort['inspect']>(async () => ({ busy: false })),
+      deliver: vi.fn<SessionPromptPort['deliver']>(async (_d, _s, assertCurrent) => {
+        hold = true;
+        assertCurrent();
+      }),
+      receipt: vi.fn(() => 'absent' as const),
+      close: vi.fn(),
+    };
+    const prompts = new SessionPromptService(store, port, {
+      reconcileDue: async () => undefined,
+      stopConversation: () => undefined,
+      close: async () => undefined,
+      wakes: { collect: () => [], check: () => 'ready' },
+    });
+    prompts.setSeatHooks({
+      route: () => null,
+      checkIn: () => 'deliver',
+      held: (delivery) => hold && delivery.recipientSessionId === 'w1',
+    });
+    const auth = { id: 'login', expiresAt: clock.value + 24 * HOUR };
+    const wake = store.recordPrWake({
+      subscriptionId: 'sub-1',
+      operatorId: 'ordinary:user',
+      eventIds: ['ci-green'],
+      headSha: 'a'.repeat(40),
+      generation: 1,
+      watchRevision: 1,
+      recipientSessionId: 'w1',
+      text: 'CI is green',
+      auth,
+      blocked: null,
+    })!;
+    await prompts.tick();
+    expect(port.deliver).toHaveBeenCalledTimes(1);
+    // Nothing was admitted: the wake waits under its own identity, not failed.
+    expect(store.delivery(wake.id).state).toBe('pending');
+    prompts.close();
+    store.close();
+  });
+
   it('keeps a worker generation across ledger compaction of its registration write', async () => {
     const before = seats.workerGeneration('cos', 'w1');
     report('w1', { lastReport: 'later report' });

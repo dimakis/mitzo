@@ -641,7 +641,7 @@ export class SessionPromptService {
         error instanceof WorkerHeld &&
         receipt === 'absent' &&
         !this.closed &&
-        (!claimed || this.store.requeue(delivery.id))
+        (!claimed || this.store.requeue(delivery.id, { heldWorker: true }))
       ) {
         this.noteDeferral(delivery, 'worker_rotation');
         deferred = true;
