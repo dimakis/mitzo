@@ -19,6 +19,25 @@ when the login is lost, the Login page unlocks the Keychain passphrase and calls
 old one, so they still stop at its expiry. Login creation and expiry are not
 logged.
 
+## Terms
+
+A login carries two kinds of authority: **request authority** (its token
+authenticates requests and transports) and **runtime authority** (owned
+runtimes bound to it may keep running). This spec ends a login in three
+distinct ways:
+
+- **Signed out** (4): request authority ends. Runtime authority continues until
+  the login's original expiry, or until its runtimes re-bind (3).
+- **Superseded** (2): request authority ends after renewal has re-bound its
+  runtimes to the new login; nothing stops.
+- **Revoked** (7): request and runtime authority both end at once. Runtimes
+  bound to it stop without re-binding.
+
+In the decided behaviour below, "revoke" always means (7). Today all three go
+through the single `revokeOperatorSessions` path, whose listeners stop runtimes,
+so the "Today" column says "revokes" for sign-out. Delivery slice 2 separates
+them: sign-out must not stay on a path that stops runtimes.
+
 ## Current behaviour
 
 | Item              | Today                                                                                        | Decided                                                       |
@@ -27,7 +46,7 @@ logged.
 | Renewal           | None. Face ID re-login runs only after the login is lost, and creates a new login.           | iOS Face ID renewal after about 6 h (2).                      |
 | Runtime authority | Fixed to the admitting login. An explicit send re-binds Codex only (`reauthorize`).          | Follows the operator's current login (3).                     |
 | Expiry            | Every runtime bound to that login stops, "stopped unexpectedly" (named by #1609).            | Re-binds to another current login; stops only if none (3, 5). |
-| Sign-out          | Revokes the presented login(s); runtimes bound to them stop.                                 | Revokes the login(s); runtimes keep running (4).              |
+| Sign-out          | Revokes the presented login(s); runtimes bound to them stop.                                 | Signs out the login(s); runtimes keep running (4).            |
 | Revocation        | No separate action. Sign-out is the only way to revoke a login.                              | Stops the runtimes bound to the revoked login (7).            |
 | Logging           | No login, renewal or expiry events.                                                          | Structured `auth` events (6).                                 |
 
@@ -50,7 +69,7 @@ logged.
    renewal. A bearer alone never mints a login, so a leaked token cannot extend
    itself. The server treats it as a renewal only while that presented login is
    still current. It mints the new login,
-   re-binds runtimes (3), then revokes the presented login as **superseded**, so
+   re-binds runtimes (3), then ends the presented login as **superseded**, so
    a renewing device holds one valid login rather than accumulating them. A
    request whose presented login is not current is an ordinary login.
 3. **Runtimes follow the operator's current login.** A successful operator login
@@ -61,11 +80,13 @@ logged.
    stopping. Re-binding reuses the Codex `reauthorize` pattern: retain the new
    login, then release the old listener, so there is never a moment with none. A
    session approved at hour 71 therefore lives as long as the operator keeps a
-   current login. Only a renewal revokes the login it replaces (2); other
+   current login. Only a renewal supersedes the login it replaces (2); other
    devices' and tabs' logins are left alone.
 4. **Sign-out does not stop active sessions.** An explicit sign-out (the logout
-   route) revokes the presented login(s): their transports close and their
-   tokens stop authenticating requests. Owned runtimes keep running and follow
+   route) signs out the presented login(s): their request authority ends, so
+   their transports close and their tokens stop authenticating requests. It
+   does not revoke them (7), and it must not use a path that stops runtimes.
+   Owned runtimes keep running and follow
    the current valid login. A runtime bound to a signed-out login re-binds to
    another current operator login if one exists, by the same rule as expiry
    (3). If none exists, it keeps running on the signed-out login's runtime
@@ -75,8 +96,9 @@ logged.
    no-login case on 10 Dec 2026. Superseding a login at
    renewal (2) is not a sign-out: it happens after re-binding, closes only that
    login's own transports (which reconnect with the new login) and stops no
-   runtime. Today sign-out still stops the runtimes bound to the revoked login,
-   settled as `operator_signed_out` (#1609); that changes with delivery slice 2.
+   runtime. Today sign-out still stops the runtimes bound to the signed-out
+   login, settled as `operator_signed_out` (#1609); that changes with delivery
+   slice 2.
 5. **Expiry with no current login still stops.** If the bound login expires and
    no other operator login is current, the runtime stops as
    `operator_login_expired`. This includes a runtime kept after sign-out (4).
@@ -86,9 +108,10 @@ logged.
    `otherCurrentLogins`, a plain count that cannot tell a renewal from a second
    device), `operator_login_renewed` (only for an accepted renewal request (2),
    with the superseded login's reference), `operator_login_expired` and
-   `operator_login_revoked` (with `bound`, the transports and runtimes that
-   relied on the login, and a reason: `signed_out`, `superseded` or `revoked`;
-   it warns when the revocation stops runtimes), plus
+   `operator_login_revoked` (the event name #1612 ships for any ended login's
+   request authority, with `bound`, the transports and runtimes registered on
+   the login, and a reason: `signed_out`, `superseded` or `revoked`; only
+   `revoked` ends runtime authority, and it warns when that stops runtimes), plus
    `owned_runtime_authority_rebound` with a runtime count and trigger (`login`,
    `expiry` or `sign_out`). Logs carry a one-way login reference (a salted
    SHA-256 prefix of the login ID), `expiresAt` and counts. No token, passphrase
@@ -111,8 +134,9 @@ logged.
 - A signed-out login authenticates no request or transport. Only the runtimes
   already bound to it keep its authority, and only until its expiry.
 - Revocation (7) stops the runtimes bound to the revoked login at once, without
-  re-binding. No runtime runs on an expired or revoked login.
-- Renewal does not accumulate credentials: each renewal revokes the login it
+  re-binding. No runtime runs on an expired login or on a login revoked under
+  (7). A signed-out or superseded login is not revoked in this sense.
+- Renewal does not accumulate credentials: each renewal supersedes the login it
   replaces (2), so a renewing phone holds one valid login.
 - Re-binding grants nothing new: same operator realm, same runtime, and the same
   tool, account and workspace grants.
