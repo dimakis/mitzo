@@ -169,33 +169,45 @@ export function repositoryCredentialFilePatterns(home: string): string[] {
   return patterns;
 }
 
-/** Bounds for workspaceRepositoryCredentialFiles; exceeding either refuses. */
+/** Bounds for workspaceRepositoryCredentialFiles. Past either, the scan stops
+ * and reports itself incomplete; the files found so far are still returned. */
 export const MAX_WORKSPACE_CREDENTIAL_FILES = 128;
-const MAX_WORKSPACE_CREDENTIAL_DIRECTORIES = 4096;
+export const MAX_WORKSPACE_CREDENTIAL_DIRECTORIES = 2048;
 const isRepositoryCredentialName = (name: string) => name === '.env' || name.startsWith('.env.');
 const UNREADABLE_DIRECTORY = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM']);
 
 /**
- * Existing files matched by repositoryCredentialFilePatterns that lie inside
- * one of `roots` (canonical, writable for a launch). A glob deny only stops the
- * sandbox from renaming the pattern's static base (`home`) and its ancestors,
- * so inside a writable workspace an agent could otherwise rename a parent
- * (`mv frontend a/b/`) to move a file below the pattern depth and read it.
- * Denying these files as literal paths as well makes the sandbox protect their
- * parent directories (the vnodes only; sibling rm/mv keep working).
- * Only roots at most REPOSITORY_CREDENTIAL_FILE_DEPTH below `home` can hold
- * matches, so deep task checkouts cost nothing. Directories the host cannot
- * list are skipped; the scan refuses past its bounds rather than truncating.
+ * Existing files matched by repositoryCredentialFilePatterns inside a launch's
+ * workspace (canonical). A glob deny only stops the sandbox renaming the
+ * pattern's static base (`home`) and its ancestors, so inside a writable
+ * workspace an agent could otherwise rename a parent (`mv frontend a/b/`) to
+ * move a file below the pattern depth and read it. Denying these files as
+ * literal paths as well makes the sandbox protect their parent directories
+ * (the vnodes only; sibling rm/mv keep working).
+ *
+ * Only a workspace at most REPOSITORY_CREDENTIAL_FILE_DEPTH below `home` can
+ * hold matches, so deep task checkouts cost nothing; a depth-2 repository costs
+ * one listing per top-level directory. Model account and other credential-store
+ * subtrees (`skip`) are not repositories and are never walked; unlistable
+ * directories are skipped. An unusually shallow workspace (`~`, `~/projects`)
+ * can exceed the bounds: the scan then stops with complete: false and the
+ * caller reports that rename protection is partial. The read denial itself
+ * never depends on this scan.
  */
 export function workspaceRepositoryCredentialFiles(
   home: string,
-  roots: readonly string[],
-): string[] {
+  workspace: string,
+  skip: (directory: string) => boolean = () => false,
+): { files: string[]; complete: boolean } {
   const files = new Set<string>();
   let directories = 0;
+  let complete = true;
   const walk = (directory: string, depth: number) => {
-    if (++directories > MAX_WORKSPACE_CREDENTIAL_DIRECTORIES)
-      throw Error('Workspace credential file scan exceeds its directory bound');
+    if (!complete || skip(directory)) return;
+    if (++directories > MAX_WORKSPACE_CREDENTIAL_DIRECTORIES) {
+      complete = false;
+      return;
+    }
     let entries;
     try {
       entries = readdirSync(directory, { withFileTypes: true });
@@ -204,22 +216,21 @@ export function workspaceRepositoryCredentialFiles(
       throw error;
     }
     for (const entry of entries) {
+      if (!complete) return;
       const path = join(directory, entry.name);
       if (isRepositoryCredentialName(entry.name)) {
-        files.add(path);
-        if (files.size > MAX_WORKSPACE_CREDENTIAL_FILES)
-          throw Error('Workspace holds too many repository credential files');
+        if (files.size >= MAX_WORKSPACE_CREDENTIAL_FILES) complete = false;
+        else files.add(path);
       } else if (entry.isDirectory() && depth < REPOSITORY_CREDENTIAL_FILE_DEPTH)
         walk(path, depth + 1);
     }
   };
-  for (const root of new Set(roots)) {
-    const below = relative(home, root);
-    if (below === '..' || below.startsWith(`..${sep}`) || isAbsolute(below)) continue;
+  const below = relative(home, workspace);
+  if (below !== '..' && !below.startsWith(`..${sep}`) && !isAbsolute(below)) {
     const depth = below === '' ? 0 : below.split(sep).length;
-    if (depth <= REPOSITORY_CREDENTIAL_FILE_DEPTH) walk(root, depth);
+    if (depth <= REPOSITORY_CREDENTIAL_FILE_DEPTH) walk(workspace, depth);
   }
-  return [...files].sort();
+  return { files: [...files].sort(), complete };
 }
 
 /** True when `path` is one of `roots` or lies inside one. Callers pass

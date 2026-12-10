@@ -15,6 +15,7 @@ import {
   HOME_CREDENTIAL_STORES,
   MAX_NATIVE_POLICY_ROOTS,
   homeCredentialStoreRoots,
+  MAX_WORKSPACE_CREDENTIAL_DIRECTORIES,
   MAX_WORKSPACE_CREDENTIAL_FILES,
   repositoryCredentialFilePatterns,
   workspaceRepositoryCredentialFiles,
@@ -214,7 +215,7 @@ it.each(['0', '1'] as const)(
   },
 );
 
-it('scans only writable roots within the pattern depth and refuses past its bound', () => {
+it('scans a workspace only within the pattern depth, skips stores and stops at its bounds', () => {
   const home = canonical(homedir());
   const repository = join(home, 'projects', 'scan-repo');
   const task = join(home, 'redhat', 'mgmt', '.claude', 'repository-tasks', 't1');
@@ -224,18 +225,61 @@ it('scans only writable roots within the pattern depth and refuses past its boun
   }
   try {
     // Deep task checkouts and paths outside home are never scanned.
-    expect(workspaceRepositoryCredentialFiles(home, [task, '/usr'])).toEqual([]);
-    expect(workspaceRepositoryCredentialFiles(home, [repository])).toEqual([
-      join(repository, 'app', '.env.ios'),
-    ]);
+    const none = { files: [], complete: true };
+    expect(workspaceRepositoryCredentialFiles(home, task)).toEqual(none);
+    expect(workspaceRepositoryCredentialFiles(home, '/usr')).toEqual(none);
+    expect(workspaceRepositoryCredentialFiles(home, repository)).toEqual({
+      files: [join(repository, 'app', '.env.ios')],
+      complete: true,
+    });
+    const app = join(repository, 'app');
+    expect(workspaceRepositoryCredentialFiles(home, repository, (path) => path === app)).toEqual(
+      none,
+    );
+    // Past the file bound the scan keeps what it found and says so.
     for (let index = 0; index < MAX_WORKSPACE_CREDENTIAL_FILES; index++)
       writeFileSync(join(repository, `.env.${index}`), 'synthetic');
-    expect(() => workspaceRepositoryCredentialFiles(home, [repository])).toThrow(
-      'too many repository credential files',
-    );
+    const bounded = workspaceRepositoryCredentialFiles(home, repository);
+    expect(bounded.complete).toBe(false);
+    expect(bounded.files).toHaveLength(MAX_WORKSPACE_CREDENTIAL_FILES);
   } finally {
     rmSync(join(home, 'projects'), { recursive: true, force: true });
     rmSync(join(home, 'redhat'), { recursive: true, force: true });
+  }
+});
+
+it('never walks a default ~/.claude account and degrades, not refuses, a shallow workspace', () => {
+  // Vertex launches without CLAUDE_CONFIG_DIR write to ~/.claude, whose
+  // per-project and per-session folders grow without bound on a real Mac.
+  const home = canonical(homedir());
+  const sessions = join(home, '.claude', 'projects');
+  const shallow = join(home, 'shallow-workspace');
+  for (let index = 0; index <= MAX_WORKSPACE_CREDENTIAL_DIRECTORIES; index++) {
+    mkdirSync(join(sessions, `p${index}`), { recursive: true });
+    mkdirSync(join(shallow, `d${index}`), { recursive: true });
+  }
+  writeFileSync(join(sessions, 'p0', '.env'), 'synthetic');
+  try {
+    const { filesystem } = sdkPolicy({}, '1', [], shallow);
+    expect(filesystem.allowWrite).toContain(join(home, '.claude'));
+    expect(filesystem.denyRead).not.toContain(join(sessions, 'p0', '.env'));
+    // The read denial never depends on the scan.
+    expect(filesystem.denyRead).toEqual(
+      expect.arrayContaining(repositoryCredentialFilePatterns(home)),
+    );
+    expect(boundaryWarn).toHaveBeenCalledWith(
+      'SDK workspace credential rename protection is partial',
+      {
+        stage: 'sdk_launch',
+        code: 'sdk_workspace_credential_scan_partial',
+        workspace: shallow,
+        complete: false,
+        unprotected: 0,
+      },
+    );
+  } finally {
+    rmSync(join(home, '.claude'), { recursive: true, force: true });
+    rmSync(shallow, { recursive: true, force: true });
   }
 });
 

@@ -28,25 +28,43 @@ import { githubReadAgentLaunch, githubReadShimAdmissible } from './github-read-a
 const log = createLogger('credential-sdk-boundary');
 
 /** Workspaces already reported this process, so each is logged once. Only
- * workspaces that hold denied files are recorded, so the set stays small. */
+ * workspaces with something to report are recorded, so the set stays small. */
 const reportedCredentialWorkspaces = new Set<string>();
 /** The kernel denial itself is silent to Mitzo. When a launch's own workspace
  * holds credential files the sandbox denies (at any depth the patterns reach),
  * say so once per workspace with workspace-relative paths only, never
- * contents, so an agent's EPERM is explainable. */
-function reportWorkspaceCredentialDenials(workspace: string, deniedFiles: readonly string[]) {
-  if (reportedCredentialWorkspaces.has(workspace)) return;
-  const files = deniedFiles
+ * contents, so an agent's EPERM is explainable. An incomplete or failed scan,
+ * or a file without a literal denial, means rename protection is partial. */
+function reportWorkspaceCredentialDenials(
+  workspace: string,
+  scan: { files: readonly string[]; complete: boolean; failure?: unknown; unprotected: number },
+) {
+  const partial = !scan.complete || scan.unprotected > 0;
+  if (reportedCredentialWorkspaces.has(workspace) || (!scan.files.length && !partial)) return;
+  reportedCredentialWorkspaces.add(workspace);
+  const files = scan.files
     .filter((path) => path.startsWith(workspace + '/'))
     .map((path) => relative(workspace, path));
-  if (!files.length) return;
-  reportedCredentialWorkspaces.add(workspace);
-  log.warn('SDK sandbox denies repository credential files in its workspace', {
-    stage: 'sdk_launch',
-    code: 'sdk_workspace_credential_files_denied',
-    workspace,
-    files,
-  });
+  if (files.length)
+    log.warn('SDK sandbox denies repository credential files in its workspace', {
+      stage: 'sdk_launch',
+      code: 'sdk_workspace_credential_files_denied',
+      workspace,
+      files,
+    });
+  if (partial)
+    log.warn('SDK workspace credential rename protection is partial', {
+      stage: 'sdk_launch',
+      code: scan.failure
+        ? 'sdk_workspace_credential_scan_failed'
+        : 'sdk_workspace_credential_scan_partial',
+      workspace,
+      complete: scan.complete,
+      unprotected: scan.unprotected,
+      ...(scan.failure
+        ? { causeCode: (scan.failure as NodeJS.ErrnoException).code ?? 'unknown' }
+        : {}),
+    });
 }
 export type ProtectedSdkProcess = SpawnedProcess & {
   stderr: Readable;
@@ -395,40 +413,36 @@ function createSdkBoundary(
           }
         }
       };
-      // The patterns deny reads by current path. Existing matches inside a
-      // writable root are also denied literally, so the sandbox refuses to
-      // rename their parent directories below the pattern depth. A name the
-      // policy cannot express literally keeps only the pattern denial.
+      // The patterns deny reads by current path. Existing matches inside the
+      // workspace are also denied literally, so the sandbox refuses to rename
+      // their parent directories below the pattern depth. Only the git work
+      // root is a repository: scratch is outside home and account directories
+      // are credential stores. Rename protection is defense in depth over the
+      // read denial, so an incomplete or failed scan degrades (reported once
+      // per workspace) rather than refusing the chat.
       let repositoryCredentialFiles: string[] = [];
       if (!runtimeOnly) {
+        let scan: { files: string[]; complete: boolean; failure?: unknown };
         try {
-          repositoryCredentialFiles = workspaceRepositoryCredentialFiles(
-            canonical(homedir()),
-            writableRoots,
-          ).filter((path) => {
-            try {
-              validatePath(path);
-              return true;
-            } catch {
-              log.warn('SDK credential file has no literal sandbox denial', {
-                stage: 'sdk_launch',
-                code: 'sdk_workspace_credential_file_unprotected_rename',
-                workspace: gitWorkRoot,
-              });
-              return false;
-            }
-          });
-        } catch (error) {
-          log.warn('SDK workspace credential scan refused the launch', {
-            stage: 'sdk_launch',
-            code: 'sdk_workspace_credential_scan_failed',
-            workspace: gitWorkRoot,
-            err: error,
-          });
-          cleanup();
-          throw error;
+          scan = workspaceRepositoryCredentialFiles(canonical(homedir()), gitWorkRoot, (path) =>
+            withinHomeCredentialStore(path, homeCredentialRoots),
+          );
+        } catch (failure) {
+          scan = { files: [], complete: false, failure };
         }
-        reportWorkspaceCredentialDenials(gitWorkRoot, repositoryCredentialFiles);
+        // A name the policy cannot express literally keeps only the pattern.
+        repositoryCredentialFiles = scan.files.filter((path) => {
+          try {
+            validatePath(path);
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        reportWorkspaceCredentialDenials(gitWorkRoot, {
+          ...scan,
+          unprotected: scan.files.length - repositoryCredentialFiles.length,
+        });
       }
       // SRT keeps hooks read-only. Git's stock template copies sample hooks on
       // init/clone, so give setup an empty, immutable template instead.
