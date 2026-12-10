@@ -22,21 +22,22 @@ and does not replace them.
 The CoS observed these problems on 9–10 Dec. Each fact below was checked at
 `609f5ec`. Hypotheses are labelled as such.
 
-| #   | Finding                                                                                                                                                                                                                                                                                               | Reference                                                                             |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| P1a | The term's per-turn ledger snapshot is budgeted at 9,000 characters, about 2.3k tokens, shared out per ledger. The charter and seat mechanics come on top of that.                                                                                                                                    | `server/seat-context.ts:36-43`, `:356-369`                                            |
-| P1b | The data key is every ledger revision plus the Needs you count. Any write, including each PR Watch feed write, resends the whole snapshot on the next turn. On Claude, every prompt passes through `UserPromptSubmit`, including peer messages. Codex repeats the charter on every turn.              | `seat-context.ts:177`, `:584-599`, `:496-511`, `:438`                                 |
-| P1c | The rows are the wrong ones. Rows are read `ORDER BY key` and cut at the merge_queue share of 3,000 characters. The queue is therefore listed lexically (`dimakis/mgmt#…` before `dimakis/mitzo#1464` before `#1596`), not by landing order. The PR that is landing can fall outside the budget.      | `server/seat-store.ts:1616`; `seat-context.ts:70-83`, `:144-162`                      |
-| P1d | The snapshot reads stored rows (`seats.ledger`), not the live view (`ledgerView`). Workers therefore appear with their hand-typed `state` and are flagged `reverify` after 12 h, even though the host knows their live state.                                                                         | `seat-context.ts:124`, `:137`; `packages/protocol/src/seat.ts:313-330`                |
-| P2a | `upsert` replaces the row's entire `data`. Only PR Watch fields are carried over, so a hand write that omits `note` erases it.                                                                                                                                                                        | `seat-store.ts:2068-2089`, `:1959-1978`                                               |
-| P2b | `order` is a hand-typed integer with no uniqueness and no reorder operation. Renumbering means rewriting every row.                                                                                                                                                                                   | `protocol/src/seat.ts:222`                                                            |
-| P2c | Hypothesis: the revision is per ledger, so PR Watch feed writes to merge_queue race a term's bulk rewrite (`ledger_revision_conflict`). The frequency has not been measured.                                                                                                                          | `seat-store.ts:1945-1955`                                                             |
-| P3a | Decisions are capped at 25 open rows. A write past the cap is refused, and the refusal tells the term to close rows.                                                                                                                                                                                  | `protocol/src/seat.ts:614-619`; `seat-store.ts:2025-2046`                             |
-| P3b | The only promotion path is operator-only, into the charter, which is itself size-capped. Correction to the brief: closed rows are not deleted. The write log keeps them, and compaction archives them as JSONL to the seat's Telos item. They are unindexed, though, and no later term is shown them. | `seat-store.ts:2724-2790`; `server/seat-retention.ts:31-33`; `seat-handoff.ts:73-126` |
-| P4a | A worker row is retired only when its chat is archived or deleted. A chat that has been offline for days stays listed. The live read on 10 Dec had 27 rows, 10 of them offline, some since 6 Dec.                                                                                                     | `server/app.ts:6242-6246`; `seat-retention.ts:136-144`                                |
-| P4b | `state` is a required hand-written field. Runtime `prs` is the union of PR Watch ownership and the hand `prs`, so a predecessor keeps showing PRs that its successor took over (for example `da8e2ec4` still shows `#1518` and `#1519`).                                                              | `protocol/src/seat.ts:255`; `server/seat-pr-feed.ts:458-473`                          |
-| P4c | Worker membership is the existence of the row. Retiring a row therefore unbinds the worker, and its merge_queue rows leave the seat.                                                                                                                                                                  | `seat-store.ts:1470-1480`; `seat-pr-feed.ts:206-238`                                  |
-| P5  | `needs_you` is derived only from Inbox, and writes to it are refused. An agent has no way to create an item, so questions end up in chat prose. #1615 records the same fact as F4.                                                                                                                    | `server/seat-needs-you.ts:203-221`; `seat-store.ts:1738-1745`                         |
+| #   | Finding                                                                                                                                                                                                                                                                                                                                                                           | Reference                                                                             |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| P1a | The term's per-turn ledger snapshot is budgeted at 9,000 characters, about 2.3k tokens, shared out per ledger. The charter and seat mechanics come on top of that.                                                                                                                                                                                                                | `server/seat-context.ts:36-43`, `:356-369`                                            |
+| P1b | The data key is every ledger revision plus the Needs you count. Any write, including each PR Watch feed write, resends the whole snapshot on the next turn. On Claude, every prompt passes through `UserPromptSubmit`, including peer messages. Codex repeats the charter on every turn.                                                                                          | `seat-context.ts:177`, `:584-599`, `:496-511`, `:438`                                 |
+| P1c | The rows are the wrong ones. Rows are read `ORDER BY key` and cut at the merge_queue share of 3,000 characters. The queue is therefore listed lexically (`dimakis/mgmt#…` before `dimakis/mitzo#1464` before `#1596`), not by landing order. The PR that is landing can fall outside the budget.                                                                                  | `server/seat-store.ts:1616`; `seat-context.ts:70-83`, `:144-162`                      |
+| P1d | The snapshot reads stored rows (`seats.ledger`), not the live view (`ledgerView`). Workers therefore appear with their hand-typed `state` and are flagged `reverify` after 12 h, even though the host knows their live state.                                                                                                                                                     | `seat-context.ts:124`, `:137`; `packages/protocol/src/seat.ts:313-330`                |
+| P2a | `upsert` replaces the row's entire `data`. Only PR Watch fields are carried over, so a hand write that omits `note` erases it.                                                                                                                                                                                                                                                    | `seat-store.ts:2068-2089`, `:1959-1978`                                               |
+| P2b | `order` is a hand-typed integer with no uniqueness and no reorder operation. Renumbering means rewriting every row.                                                                                                                                                                                                                                                               | `protocol/src/seat.ts:222`                                                            |
+| P2c | Hypothesis: the revision is per ledger, so PR Watch feed writes to merge_queue race a term's bulk rewrite (`ledger_revision_conflict`). The frequency has not been measured.                                                                                                                                                                                                      | `seat-store.ts:1945-1955`                                                             |
+| P3a | Decisions are capped at 25 open rows. A write past the cap is refused, and the refusal tells the term to close rows.                                                                                                                                                                                                                                                              | `protocol/src/seat.ts:614-619`; `seat-store.ts:2025-2046`                             |
+| P3b | The only promotion path is operator-only, into the charter, which is itself size-capped. Correction to the brief: closed rows are not deleted. The write log keeps them, and compaction archives them as JSONL to the seat's Telos item. They are unindexed, though, and no later term is shown them.                                                                             | `seat-store.ts:2724-2790`; `server/seat-retention.ts:31-33`; `seat-handoff.ts:73-126` |
+| P4a | A worker row is retired only when its chat is archived or deleted. A chat that has been offline for days stays listed. The live read on 10 Dec had 27 rows, 10 of them offline, some since 6 Dec.                                                                                                                                                                                 | `server/app.ts:6242-6246`; `seat-retention.ts:136-144`                                |
+| P4b | `state` is a required hand-written field. Runtime `prs` is the union of PR Watch ownership and the hand `prs`, so a predecessor keeps showing PRs that its successor took over (for example `da8e2ec4` still shows `#1518` and `#1519`).                                                                                                                                          | `protocol/src/seat.ts:255`; `server/seat-pr-feed.ts:458-473`                          |
+| P4c | Worker membership is the existence of the row. Retiring a row therefore unbinds the worker, and its merge_queue rows leave the seat.                                                                                                                                                                                                                                              | `seat-store.ts:1470-1480`; `seat-pr-feed.ts:206-238`                                  |
+| P4d | The Workers runtime state and AgentCommunication read different sources, and on 10 Dec they disagreed. `7f554bbd` showed `idle` in the Workers read (from `SessionActivity`), while AgentCommunication refused a send to it with `recipient_stopped` (from the message adapter's `state()`). Workers can report "unreachable (stopped)" for a peer that the ledger shows as idle. | `seat-pr-feed.ts:434-450`; `server/agent-communication-tools.ts:339-368`, `:384-388`  |
+| P5  | `needs_you` is derived only from Inbox, and writes to it are refused. An agent has no way to create an item, so questions end up in chat prose. #1615 records the same fact as F4.                                                                                                                                                                                                | `server/seat-needs-you.ts:203-221`; `seat-store.ts:1738-1745`                         |
 
 ## Principles
 
@@ -64,28 +65,53 @@ The CoS observed these problems on 9–10 Dec. Each fact below was checked at
 
 A workers row has three groups of fields. Only `hand` is writable by agents.
 
-| Group                        | Fields                                                                                                                                                                    | Written by                                                              | Stored |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ------ |
-| `hand`                       | `role`, `task`, `nextStep`, `lastReport`, `telosItemId`, `reportsTo`; #1621's `branches`, `landing`, `openFindings`; `claims` (see below)                                 | the worker (own row) or the term                                        | yes    |
-| `lifecycle` (host-owned)     | `lifecycle: active \| orphaned \| retired`, `lifecycleSince`, `lifecycleReason`, `lineage: {predecessors: chatId[], successor?: chatId}`                                  | host author `workers-lifecycle`; #1621 `succeedWorker` for `lineage`    | yes    |
-| `observed` (read projection) | `state: busy \| idle \| offline \| stopped`, `lastActivityAt`, `context: {percent, compactions}` (#1601), `account` and `model` (D-E3), `ownedPrs`, `seatMember`, `title` | computed on every read from the runtime, PR Watch and the session store | no     |
+| Group                        | Fields                                                                                                                                                                                                       | Written by                                                                                          | Stored |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- | ------ |
+| `hand`                       | `role`, `task`, `nextStep`, `lastReport`, `telosItemId`, `reportsTo`; #1621's `branches`, `landing`, `openFindings`; `claims` (see below)                                                                    | the worker (own row) or the term                                                                    | yes    |
+| `lifecycle` (host-owned)     | `lifecycle: active \| orphaned \| retired`, `lifecycleSince`, `lifecycleReason`; `lineage.predecessors: chatId[]`                                                                                            | host author `workers-lifecycle`; `lineage` by the `rotation` author (ea2b5678, worker rotation S3b) | yes    |
+| `observed` (read projection) | `state: busy \| idle \| offline \| stopped \| waiting_on_account`, `lastActivityAt`, `context: {percent, compactions}` (#1601), `account` and `model` (D-E3), `ownedPrs`, `seatMember`, `successor`, `title` | computed on every read from the runtime, PR Watch and the session store                             | no     |
 
-- `observed.state`:
-  - `busy`, `idle` and `offline` are today's `chatRuntimeState` values
-    (`seat-pr-feed.ts:434-450`).
-  - `stopped` is new: the chat exists, but its last turn ended in a terminal
-    failure (account exhausted, runtime refused). It reuses af9fb35b's
-    exhaustion state when that lands. Until then it is never set.
+- `observed.state` uses **one source, the same capability AgentCommunication
+  reads** (`agent-communication-tools.ts:339-368`). The Workers ledger and
+  `AgentCommunication list` can then no longer disagree (P4d).
+  - `busy`, `idle` and `offline` keep their current meanings.
+  - `stopped`: the user stopped the chat (Stop), or its runtime is stopped.
+    It reaches it only when someone opens and resumes the chat, as
+    AgentCommunication already reports.
+  - `waiting_on_account` (af9fb35b's proposal) carries `{accountLabel,
+resetsAt?}`. The chat's account binding is usage-exhausted. It clears
+    automatically when the account clears, and every chat on that account
+    flips together. The source is af9fb35b's account-level exhaustion store
+    ("PR B", not built yet; the read is named in their design note). Until it
+    exists, this state is never set. It is not `stopped`: exhaustion is not a
+    dead chat, and showing every worker on the account as stopped would repeat
+    the 9 Dec confusion.
+  - Per-turn exhaustion facts (`providerFailure.category: usage_exhausted`
+    on the stored error event, af9fb35b's "PR A") are evidence for the
+    account state, not a worker state.
+- `observed.model` is read from the chat's existing `accountBinding`.
+- `observed.successor` is read from the worker-lineage table
+  (`seat_worker_lineage`, the source of truth for routing and the
+  double-successor guard; ea2b5678 S3b), for example through a store
+  `successorOf(chatId)`. The predecessor row is closed, so its successor is
+  visible from history and from the lineage read, never from a stored field
+  on a closed row.
 - `observed.ownedPrs` is the set of open merge_queue rows whose `ownerChatId`
   is this chat. That includes #1616's re-owning. PR Watch is the only source.
 - `hand.claims` replaces the hand `prs`: PRs a worker says it owns that PR
   Watch does not yet watch, each with `{pr, at}`. The fleet view shows a claim
   with its age. A claim drops out of the view once PR Watch observes the PR
   under any owner.
-- Deprecated: the hand fields `state`, `owns` and `prs`. They become optional.
-  Writes that still carry them are accepted for one release and then ignored.
-  Reads never use them, and `runtime.prs` stops unioning them (fixes P4b). A
-  migration copies today's `prs` that are not yet watched into `claims`.
+- Deprecated: the hand fields `state`, `owns` and `prs`.
+  - They become optional, and reads never use them. `runtime.prs` stops
+    unioning them (fixes P4b).
+  - `prs` stays accepted as a deprecated alias for one release: it is written
+    into `claims`. Today the charter tells workers to write it, and live rows
+    carry it.
+  - A migration copies stored `prs` that are not yet watched into `claims`.
+  - The charter text and the offline tool inventory fixture
+    (`tests/fixtures/agent-tool-catalog.json`, which mirrors the Ledger schema
+    guide) change in the same PR.
 - `lifecycle` fields are kept across hand writes, the same way PR Watch fields
   are kept today (`seat-store.ts:1959-1978`). An agent write that sets one is
   refused with `ledger_field_owned`. Today such a write is silently dropped.
@@ -97,7 +123,7 @@ active ──(chat archived/deleted, or offline ≥ R; owns nothing)──▶ re
 active ──(chat archived/deleted, or offline ≥ R; still owns an open PR)──▶ orphaned
 orphaned ──(PRs handed over, merged or closed)──▶ retired
 orphaned ──(chat active again)──▶ active
-active ──(#1621 succeedWorker)──▶ retired, with lineage.successor set
+active ──(worker rotation succeedWorker)──▶ retired (successor recorded in the lineage table)
 ```
 
 - **Owns nothing** means all of the following:
@@ -121,20 +147,27 @@ active ──(#1621 succeedWorker)──▶ retired, with lineage.successor set
   2. if the row is still orphaned after 60 min, one Needs you item of kind
      `worker_orphaned`, relation `seat`, with links to the PRs and the chat.
      It is resolved automatically when the row leaves `orphaned`.
-- **Rotation** follows #1621's `succeedWorker`, owned by ea2b5678. In the
-  same transaction, the successor row receives the predecessor's `hand`
-  fields and `lineage.predecessors` = [the predecessor's predecessors…,
-  predecessor], and the predecessor row closes with `lineage.successor` set.
-  This spec only asks #1621 to also write `lineage` and to keep `claims`
-  instead of `prs`. Everything else in that transaction stays theirs.
+- **Rotation** uses worker rotation's `succeedWorker`, owned by ea2b5678 and
+  agreed with them on 10 Dec. In the same transaction:
+  - the successor row receives the predecessor's `hand` fields;
+  - the successor row receives `lineage.predecessors`, a projection of the
+    lineage table written by the `rotation` author and kept across hand
+    writes. ea2b5678 owns this in S3b;
+  - the predecessor row closes.
+    The handover builder already takes owned PRs from merge_queue `ownerChatId`
+    and `landing.pr`, never from the hand `prs`. Everything else in that
+    transaction stays theirs.
 
 ### Staleness: a landing owner that went quiet
 
 - **The landing PR** is the PR named by a workers row's `hand.landing`, the
-  landing turn the term called (#1621). If no row has one, there is no
-  landing PR. The host does not guess from `order`.
-- **Rule.** If the landing owner's `observed.state` is `idle`, `offline` or
-  `stopped` and `now − lastActivityAt ≥ N`, the host sends one wake to the
+  landing turn the term called (#1621). Its shape is fixed by #1621:
+  `{pr, calledAt, updateBranchHead?, rerunsUsed?[{head, job}]}`. It is cleared
+  on merge or hand-back. If no row has one, there is no landing PR. The host
+  does not guess from `order`.
+- **Rule.** If the landing owner's `observed.state` is `idle`, `offline`,
+  `stopped` or `waiting_on_account`, and
+  `now − max(landing.calledAt, lastActivityAt) ≥ N`, the host sends one wake to the
   current term. N is set by decision D-E2; the recommendation is 20 min. Text:
   "Landing owner <id8> has been quiet for <age> on <PR> (head <sha7>,
   <ci>/<centaur>/gateReady <bool>)." It is deduplicated by
@@ -148,7 +181,8 @@ active ──(#1621 succeedWorker)──▶ retired, with lineage.successor set
 
 `Ledger read {ledger: "workers", view: "fleet"}` returns one line per `active`
 or `orphaned` worker the reader may see (label policy applies). Orphaned workers
-come first, then busy, idle, stopped and offline. Within each group, the most
+come first, then busy, waiting_on_account (with its reset time), idle, stopped
+and offline. Within each group, the most
 recently active come first.
 
 ```
@@ -352,44 +386,47 @@ v2 adds nothing parallel. It depends on #1615, owned by 7f554bbd.
   text quoted verbatim, and `source: {chatId, messageId, decisionItemId}`.
   The author is `decision-items`. The answer is his own words, so this is a
   record, not an inference. The term adds `why` and `scope` with a `patch`.
+- **Not yet confirmed with 7f554bbd.** On 10 Dec that chat was stopped
+  (`recipient_stopped`), so the D-D1 hook into the answer path still needs its
+  owner's agreement.
 - **Until #1615 slice 2 lands**, the charter keeps today's line, and the delta
   shows the `question` count from Inbox.
 
 ## Ownership and coordination
 
-| Area                                                                               | Owner    | This spec asks                                                                                       |
-| ---------------------------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------- |
-| Worker rotation, `succeedWorker`, `WorkerEntryData` handover fields (#1600, #1621) | ea2b5678 | write `lineage`; carry `claims` instead of `prs`; land #1621 before slice E1 edits `WorkerEntryData` |
-| Context % and compactions in `SeatWorkerRuntime` (#1601)                           | ea2b5678 | nothing new; E1 reads `context` once it lands, and shows `—` before that                             |
-| Decision items, `RaiseDecision`, Needs you kind `decision` (#1615, #1619)          | 7f554bbd | D-D1 (host-written decisions row on answer); the seat-scoped `dedupeKey` already in #1615            |
-| Account exhaustion state                                                           | af9fb35b | an observable per-chat `stopped` reason and account label for `observed`                             |
+| Area                                                                               | Owner    | This spec asks                                                                                                                                                                                                                                       |
+| ---------------------------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Worker rotation, `succeedWorker`, `WorkerEntryData` handover fields (#1600, #1621) | ea2b5678 | agreed 10 Dec: S3b writes `lineage.predecessors` (the `rotation` author; the lineage table stays the source of truth) and may expose `successorOf`; the handover builder does not use hand `prs`; land #1621 before slice E1 edits `WorkerEntryData` |
+| Context % and compactions in `SeatWorkerRuntime` (#1601)                           | ea2b5678 | nothing new; E1 reads `context` once it lands, and shows `—` before that                                                                                                                                                                             |
+| Decision items, `RaiseDecision`, Needs you kind `decision` (#1615, #1619)          | 7f554bbd | D-D1 (host-written decisions row on answer); the seat-scoped `dedupeKey` already in #1615                                                                                                                                                            |
+| Account exhaustion state                                                           | af9fb35b | the account-level exhaustion read (their "PR B") for `waiting_on_account`; PR A's per-turn `providerFailure` is evidence only                                                                                                                        |
 
 ## Decisions for Dimitri
 
-| #    | Question                                                                                                                                                                                           | Recommendation                                                                                           |
-| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| D-E1 | Auto-retire only archived and deleted chats, or also chats offline for ≥ R that own nothing?                                                                                                       | Also offline chats, with R = 24 h                                                                        |
-| D-E2 | How long may the landing owner be quiet before the CoS is woken (N)? Should it wake only the CoS?                                                                                                  | N = 20 min; wake only the CoS                                                                            |
-| D-E3 | Should the CoS see each worker's account and model? AgentCommunication currently withholds "account detail, provider identity".                                                                    | Show the account **label** and model id, plus `stopped` when exhausted; never identifiers or credentials |
-| D-A1 | Drop the full per-turn snapshot: a seat brief at session start and compaction, then a ≤600-token delta?                                                                                            | Yes                                                                                                      |
-| D-C1 | Is "durable" correctly defined as `scope: standing` or `outcome: rejected`, by you? Such decisions go to a Telos register on close and are offered as memory candidates; the charter stays manual. | Yes                                                                                                      |
-| D-D1 | May the host write the decisions row itself when you answer a seat decision item, quoting your answer?                                                                                             | Yes                                                                                                      |
-| D-D2 | Should CoS questions be enforced through the charter only, or should the host also flag "Needs you:" prose in term replies?                                                                        | Charter only; measure prose questions for a week first                                                   |
+| #    | Question                                                                                                                                                                                           | Recommendation                                                                                                           |
+| ---- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| D-E1 | Auto-retire only archived and deleted chats, or also chats offline for ≥ R that own nothing?                                                                                                       | Also offline chats, with R = 24 h                                                                                        |
+| D-E2 | How long may the landing owner be quiet before the CoS is woken (N)? Should it wake only the CoS?                                                                                                  | N = 20 min; wake only the CoS                                                                                            |
+| D-E3 | Should the CoS see each worker's account and model? AgentCommunication currently withholds "account detail, provider identity".                                                                    | Show the account **label** and model id, plus `waiting_on_account` with its reset time; never identifiers or credentials |
+| D-A1 | Drop the full per-turn snapshot: a seat brief at session start and compaction, then a ≤600-token delta?                                                                                            | Yes                                                                                                                      |
+| D-C1 | Is "durable" correctly defined as `scope: standing` or `outcome: rejected`, by you? Such decisions go to a Telos register on close and are offered as memory candidates; the charter stays manual. | Yes                                                                                                                      |
+| D-D1 | May the host write the decisions row itself when you answer a seat decision item, quoting your answer?                                                                                             | Yes                                                                                                                      |
+| D-D2 | Should CoS questions be enforced through the charter only, or should the host also flag "Needs you:" prose in term replies?                                                                        | Charter only; measure prose questions for a week first                                                                   |
 
 ## Implementation slices (proposal)
 
 Each slice is one session and one PR, tests first. The order follows the
 priority on E and the token saving.
 
-| Slice | Scope                                                                                                                                             | Main files                                                                                        | Depends on                     |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------ |
-| E1    | Projection: `observed` in the workers view; deprecated hand `state`/`owns`/`prs`; `claims` with migration; `ledger_field_owned`; fleet view; docs | `packages/protocol/src/seat.ts`, `server/seat-pr-feed.ts`, `server/session-ledger-tools.ts`       | #1621 merged; #1601 optional   |
-| A1    | Seat brief and delta; material-change filter; delivery cursor; delivery telemetry; merge_queue sorted by rank, then `openedAt`                    | `server/seat-context.ts`, `server/seat-store.ts` (read order)                                     | E1 (fleet lines)               |
-| E2    | Lifecycle: the `workers-lifecycle` author; retire and orphan rules; orphan wake and Needs you item; landing-owner staleness wake                  | `server/seat-retention.ts`, `server/seat-pr-feed.ts`, `server/seat-needs-you.ts`, `server/app.ts` | E1; #1621 (`landing`, lineage) |
-| B1    | `patch`, guarded `upsert`, `expectedRowRevision`                                                                                                  | `server/seat-store.ts`, `packages/protocol/src/seat.ts`, tool description                         | none                           |
-| B2    | merge_queue `move` operations, dense ranks, migration                                                                                             | `server/seat-store.ts`, `seat-pr-feed.ts` (ranks are kept across feed writes)                     | B1                             |
-| C1    | Decision `scope` and `disposition`; register artifact and outbox; close receipt with promotion; `include: register`                               | `server/seat-store.ts`, `server/seat-snapshot.ts`, `server/seat-retention.ts`                     | B1 (patch for `scope`)         |
-| D1    | Charter lines; host-written decisions row on answer; decision items in the delta                                                                  | `packages/protocol/src/seat-charter.ts`, decision-item answer path                                | #1615 slice 2; A1              |
+| Slice | Scope                                                                                                                                             | Main files                                                                                        | Depends on                                     |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| E1    | Projection: `observed` in the workers view; deprecated hand `state`/`owns`/`prs`; `claims` with migration; `ledger_field_owned`; fleet view; docs | `packages/protocol/src/seat.ts`, `server/seat-pr-feed.ts`, `server/session-ledger-tools.ts`       | #1621 merged; #1601 and af9fb35b PR B optional |
+| A1    | Seat brief and delta; material-change filter; delivery cursor; delivery telemetry; merge_queue sorted by rank, then `openedAt`                    | `server/seat-context.ts`, `server/seat-store.ts` (read order)                                     | E1 (fleet lines)                               |
+| E2    | Lifecycle: the `workers-lifecycle` author; retire and orphan rules; orphan wake and Needs you item; landing-owner staleness wake                  | `server/seat-retention.ts`, `server/seat-pr-feed.ts`, `server/seat-needs-you.ts`, `server/app.ts` | E1; #1621 (`landing`); S3b (lineage)           |
+| B1    | `patch`, guarded `upsert`, `expectedRowRevision`                                                                                                  | `server/seat-store.ts`, `packages/protocol/src/seat.ts`, tool description                         | none                                           |
+| B2    | merge_queue `move` operations, dense ranks, migration                                                                                             | `server/seat-store.ts`, `seat-pr-feed.ts` (ranks are kept across feed writes)                     | B1                                             |
+| C1    | Decision `scope` and `disposition`; register artifact and outbox; close receipt with promotion; `include: register`                               | `server/seat-store.ts`, `server/seat-snapshot.ts`, `server/seat-retention.ts`                     | B1 (patch for `scope`)                         |
+| D1    | Charter lines; host-written decisions row on answer; decision items in the delta                                                                  | `packages/protocol/src/seat-charter.ts`, decision-item answer path                                | #1615 slice 2; A1                              |
 
 Not in scope: Codex charter repetition (`seat-context.ts:438`; measure first),
 confidential grants, Ledgers page UI beyond the existing meters, and any
