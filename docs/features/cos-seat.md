@@ -991,8 +991,10 @@ production.
 - **Eligibility** (`workerEligibility`): the chat exists, is not a term
   anywhere, is not retired, and has an active PR Watch, a live timer, an owned
   merge-queue row or a turn in the last 24 h. Compactions count only from the
-  worker's generation start (`SeatStore.workerGeneration`: its registration, or
-  the rotation that made it a successor).
+  worker's generation start (`SeatStore.workerGeneration`: its registration,
+  kept in `seat_worker_starts` because ledger compaction prunes write history,
+  or the rotation that made it a successor). Each worker row is evaluated on
+  its own, so one unreadable row never blocks its peers.
 - **Concurrency.** At most `SEAT_WORKER_ROTATIONS_IN_FLIGHT` (2) open worker
   rotations per seat; the rest wait (`worker_rotation_seat_busy`).
 - **Flush.** A worker rotation starts in `flushing`. The service records the
@@ -1003,13 +1005,19 @@ production.
   rerun or merge). The outcome is `fresh` (the turn settled after the worker
   wrote its own row), `stale` (settled without that write, failed, uncertain
   and never resent, or past 20 min) or `skipped` (refused or never enqueued).
-  `stale` and `skipped` open the Incident `worker-rotation-<handover>`. Every
-  outcome moves the rotation to `planned`, where it waits for S3b.
+  `stale` and `skipped` open the Incident `worker-rotation-<handover>`, written
+  before the outcome is recorded and again on any later pass (idempotent). A
+  flush prompt still queued at 20 min, or when the rotation is superseded, is
+  cancelled (`cancelFlush`), and once an outcome is recorded the prompt is no
+  longer exempt from the hold. Every outcome moves the rotation to `planned`,
+  where it waits for S3b.
 - **Hold.** From the recorded flush until the rotation commits, is deferred or
   is superseded (`SeatStore.workerHold`), the worker runs no new turn except
-  its flush prompt: queued prompts wait (deferral `worker_rotation`),
-  AgentCommunication sends are refused with `recipient_rotating` and the
-  handover id, and user sends are refused with "This worker is being rotated
+  its flush prompt: queued prompts wait (deferral `worker_rotation`; the hold
+  is re-checked after every await of a dispatch, and a prompt claimed before
+  admission is returned to the queue), AgentCommunication sends are refused
+  with `recipient_rotating` and the handover id (kept through the tool's
+  diagnostic, as is `seat_term_missing`), and user sends are refused with "This worker is being rotated
   (handover h-…). Messages wait for its successor." An unreadable store never
   blocks a chat. `workerHoldDeferral` states the release rule S3b applies:
   after 30 min, only when no launch was started or `inspect` returns

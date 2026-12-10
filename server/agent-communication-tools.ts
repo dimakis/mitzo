@@ -1,7 +1,7 @@
 import { retainCallbackOutcome, copyCallbackOutcome } from './turn-callbacks.js';
 import { z } from 'zod';
 import { waitForChange } from './wait-for-change.js';
-import { routeSeatSend } from './seat-term-guard.js';
+import { routeSeatSend, SeatWorkerRotatingError } from './seat-term-guard.js';
 import { isDeepStrictEqual } from 'node:util';
 import { AgentMessageSendSchema, agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
 import {
@@ -154,6 +154,30 @@ export const AgentCommunicationSdkInput = z.strictObject({
 });
 
 const internalFailures = new WeakMap<object, unknown>();
+/**
+ * Seat routing for a send. Its refusals keep their public code and guidance
+ * (a held worker's handover id, the seat to write to) instead of the generic
+ * "unavailable, inspect the receipt" diagnostic, which would invite a retry.
+ */
+export function routeAgentCommunicationSend<T>(input: T): T {
+  try {
+    return routeSeatSend(input);
+  } catch (error) {
+    if (error instanceof SeatWorkerRotatingError)
+      throw new AgentCommunicationError('recipient_rotating', 'routing', error.message, {
+        cause: error,
+      });
+    if ((error as { code?: unknown }).code === 'seat_term_missing')
+      throw new AgentCommunicationError(
+        'seat_term_missing',
+        'routing',
+        'No chat holds this seat yet. Ask the operator to bind a term before sending.',
+        { cause: error },
+      );
+    throw error;
+  }
+}
+
 export async function executeAgentCommunicationTool(
   work: () => Promise<unknown>,
   context: {
@@ -230,7 +254,7 @@ export function sessionAgentCommunicationTools(owners: Owners) {
       const { input, source, captured, operation, connectionId } = (() => {
         try {
           // Messages to a seat (or a retired seat term) reach its current term.
-          const input = routeSeatSend(AgentCommunicationInput.parse(raw));
+          const input = routeAgentCommunicationSend(AgentCommunicationInput.parse(raw));
           const source = owners.registry.findBySessionId(owners.conversationId);
           if (
             !source ||

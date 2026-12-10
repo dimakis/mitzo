@@ -169,6 +169,10 @@ export interface SeatWorkerRotationPorts {
     prompt: string;
   }): void;
   flushState(deliveryId: string): SeatWorkerFlushState;
+  /** Cancel the flush prompt if it has not started; idempotent, never
+   * interrupts a running turn. Used when the flush timed out or the rotation
+   * ended, so the prompt cannot run later behind the successor. */
+  cancelFlush(deliveryId: string): void;
 }
 
 interface FrozenPlan {
@@ -448,10 +452,24 @@ export class SeatRotationService {
       if (this.closed) return;
       const policy = seat.workerRotation;
       if (policy.mode === 'off' || !seat.currentTerm) continue;
+      let inFlight: number;
+      let rows: Array<{ key: string; data: { landing?: unknown } }>;
       try {
-        let inFlight = this.ports.seats.openWorkerRotations(seat.id).length;
-        for (const row of this.ports.seats.ledger(seat.id, 'workers').entries) {
-          if (this.closed) return;
+        inFlight = this.ports.seats.openWorkerRotations(seat.id).length;
+        rows = this.ports.seats.ledger(seat.id, 'workers').entries;
+      } catch (error) {
+        log.error('Worker rotation trigger failed', {
+          stage: 'worker_rotation_trigger',
+          code: error instanceof SeatError ? error.code : 'worker_rotation_trigger_failed',
+          seatId: seat.id,
+          err: error,
+        });
+        continue;
+      }
+      // Each row on its own: one unreadable worker never blocks its peers.
+      for (const row of rows) {
+        if (this.closed) return;
+        try {
           if (this.ports.seats.openWorkerRotation(row.key)) continue;
           const due = this.evaluateWorker(seat, row.key, !!row.data.landing, {
             mode: policy.mode,
@@ -471,14 +489,15 @@ export class SeatRotationService {
           if (!rotation) continue;
           inFlight++;
           await this.advance(rotation.id);
+        } catch (error) {
+          log.error('Worker rotation trigger failed', {
+            stage: 'worker_rotation_trigger',
+            code: error instanceof SeatError ? error.code : 'worker_rotation_trigger_failed',
+            seatId: seat.id,
+            chatId: row.key,
+            err: error,
+          });
         }
-      } catch (error) {
-        log.error('Worker rotation trigger failed', {
-          stage: 'worker_rotation_trigger',
-          code: error instanceof SeatError ? error.code : 'worker_rotation_trigger_failed',
-          seatId: seat.id,
-          err: error,
-        });
       }
     }
   }
@@ -685,13 +704,34 @@ export class SeatRotationService {
       case 'refused':
         return this.settleFlush(rotation, record, 'skipped', 'The worker could not run a turn.');
       default:
-        if (this.now() - record.requestedAt >= SEAT_WORKER_FLUSH_LIMIT_MS)
+        if (this.now() - record.requestedAt >= SEAT_WORKER_FLUSH_LIMIT_MS) {
+          // A prompt still queued must not run later, behind the successor.
+          this.cancelFlush(rotation, record);
           return this.settleFlush(
             rotation,
             record,
             'stale',
             'The flush turn did not finish within 20 minutes.',
           );
+        }
+    }
+  }
+
+  /** Cancel a flush prompt that has not started (idempotent; a running turn is
+   * not interrupted). Its outcome is already decided without it. */
+  private cancelFlush(rotation: SeatRotation, record: WorkerFlushRecord) {
+    try {
+      this.ports.workers!.cancelFlush(record.deliveryId);
+    } catch (error) {
+      log.error('Worker flush prompt could not be cancelled', {
+        stage: 'worker_rotation_flush',
+        code: 'worker_flush_cancel_failed',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        chatId: rotation.fromChatId,
+        deliveryId: record.deliveryId,
+        err: error,
+      });
     }
   }
 
@@ -702,11 +742,9 @@ export class SeatRotationService {
     cause: string | null,
   ) {
     const seats = this.ports.seats;
-    // A recorded outcome is only finishing its transition (after a restart):
-    // its Incident was already written.
-    const settling = !record.outcome;
-    if (settling) seats.recordWorkerFlush(rotation.id, { outcome, settledAt: this.now() });
-    if (settling && outcome !== 'fresh')
+    // The Incident first, on every pass (idempotent per derived request id),
+    // so a restart or a failed append after the outcome never loses it.
+    if (outcome !== 'fresh')
       this.writeIncident(
         rotation.seat,
         `worker-rotation-${rotation.handoverId}`,
@@ -719,6 +757,7 @@ export class SeatRotationService {
         },
         'Mitzo worker rotation',
       );
+    if (!record.outcome) seats.recordWorkerFlush(rotation.id, { outcome, settledAt: this.now() });
     seats.updateRotation(rotation.id, 'flushing', { state: 'planned' });
     log.info('Worker flush settled', {
       stage: 'worker_rotation_flush',
@@ -732,6 +771,9 @@ export class SeatRotationService {
   }
 
   private supersedeWorker(rotation: SeatRotation, code: string) {
+    // Released: an unstarted flush prompt must not run after the rotation ended.
+    const record = this.ports.seats.workerFlush(rotation.id);
+    if (record && !record.outcome) this.cancelFlush(rotation, record);
     this.ports.seats.updateRotation(rotation.id, rotation.state, {
       state: 'superseded',
       lastError: { code, message: 'The seat was archived during the worker rotation.' },
@@ -1494,6 +1536,9 @@ export class SeatRotationService {
           return;
         } catch (error) {
           if (error instanceof SeatError && error.code === 'ledger_revision_conflict') continue;
+          // The seed's derived request id already wrote this Incident (a
+          // repeated pass after a restart): nothing more to record.
+          if (error instanceof SeatError && error.code === 'ledger_request_conflict') return;
           throw error;
         }
       }

@@ -38,6 +38,12 @@ export interface PassiveObservationLifecycle {
   close(): Promise<void>;
   wakes?: PrWakeSource;
 }
+/** The recipient worker became held for its rotation during dispatch. */
+class WorkerHeld extends Error {
+  constructor() {
+    super('The recipient worker is held for its rotation.');
+  }
+}
 class PrWakeCancelled extends Error {
   constructor(readonly reason: PrMonitorDeliveryReason) {
     super(reason);
@@ -575,6 +581,9 @@ export class SessionPromptService {
       }
       const current = () => {
         controller.signal.throwIfAborted();
+        // A rotation may record its flush during any await: from then on only
+        // the flush prompt may start a turn in that worker.
+        if (this.workerHeld(delivery)) throw new WorkerHeld();
         // Re-fence PR authority, head and binding across every await. Once
         // claimed, a busy recipient is the native owner's queue to manage.
         const verdict = this.prVerdict(delivery);
@@ -626,6 +635,18 @@ export class SessionPromptService {
         return;
       }
       const receipt = claimed ? this.receipt(delivery) : 'absent';
+      // Held before anything was admitted: the prompt waits, under its own
+      // identity, for the successor (a claimed one is returned to the queue).
+      if (
+        error instanceof WorkerHeld &&
+        receipt === 'absent' &&
+        !this.closed &&
+        (!claimed || this.store.requeue(delivery.id))
+      ) {
+        this.noteDeferral(delivery, 'worker_rotation');
+        deferred = true;
+        return;
+      }
       // Deploy/restart: shutdown aborted an attempt that admitted nothing. It
       // is not a verdict on the recipient, so the same request stays queued
       // for the next process (and its timer stays active).

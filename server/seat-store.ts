@@ -389,6 +389,11 @@ export class SeatStore {
         PRIMARY KEY (seat_id, chat_id)
       );
       CREATE INDEX IF NOT EXISTS seat_chat_history_chat ON seat_chat_history(chat_id);
+      CREATE TABLE IF NOT EXISTS seat_worker_starts (
+        seat_id TEXT NOT NULL REFERENCES seats(id), chat_id TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        PRIMARY KEY (seat_id, chat_id)
+      );
       CREATE TABLE IF NOT EXISTS seat_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS seat_ledger_checkpoints (
         seat_id TEXT NOT NULL REFERENCES seats(id), ledger TEXT NOT NULL,
@@ -767,6 +772,23 @@ export class SeatStore {
         .prepare('SELECT seat_id FROM seat_chat_history WHERE chat_id=? ORDER BY joined_at')
         .all(chatId) as { seat_id: string }[]
     ).map((row) => row.seat_id);
+  }
+
+  /**
+   * A Workers row that is not in the current view is (re)created now: its
+   * generation starts here. Durable apart from the write history, which
+   * ledger compaction prunes; later reports never move it.
+   */
+  private recordWorkerStart(seatId: string, chatId: string, at: number) {
+    const current = this.db
+      .prepare("SELECT 1 FROM seat_ledger_rows WHERE seat_id=? AND ledger='workers' AND key=?")
+      .get(seatId, chatId);
+    if (current) return;
+    this.db
+      .prepare(
+        'INSERT INTO seat_worker_starts (seat_id, chat_id, started_at) VALUES (?,?,?) ON CONFLICT(seat_id, chat_id) DO UPDATE SET started_at=excluded.started_at',
+      )
+      .run(seatId, chatId, at);
   }
 
   private recordJoin(seatId: string, chatId: string, at: number) {
@@ -1303,6 +1325,7 @@ export class SeatStore {
           // a seat that never held a term is deleted with them.
           this.db.prepare('DELETE FROM seat_rotation_authority WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seat_checkins WHERE seat_id=?').run(id);
+          this.db.prepare('DELETE FROM seat_worker_starts WHERE seat_id=?').run(id);
           // Compaction outcomes are status, not history (a seat with compacted
           // writes has terms, so it never reaches here).
           this.db.prepare('DELETE FROM seat_compactions WHERE seat_id=?').run(id);
@@ -2145,7 +2168,10 @@ export class SeatStore {
         for (const entry of changed)
           if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
           else {
-            if (ledger === 'workers') this.recordJoin(seat.id, entry.key, at);
+            if (ledger === 'workers') {
+              this.recordJoin(seat.id, entry.key, at);
+              this.recordWorkerStart(seat.id, entry.key, at);
+            }
             upsert.run(
               seat.id,
               ledger,
@@ -2507,24 +2533,25 @@ export class SeatStore {
         "SELECT from_term, updated_at FROM seat_rotations WHERE subject='worker' AND seat_id=? AND new_chat_id=? AND state NOT IN ('superseded','deferred','flushing','planned','launching') ORDER BY updated_at DESC LIMIT 1",
       )
       .get(seatId, chatId) as { from_term: number; updated_at: number } | undefined;
-    // The row's lifetime starts at the first write after its latest close.
-    const writes = this.db
+    // Durable state only: ledger compaction prunes the write history.
+    const row = this.db
       .prepare(
-        `SELECT w.updated_at AS at, json_extract(e.value, '$.op') AS op
-           FROM seat_ledger_writes w, json_each(w.entries) e
-          WHERE w.seat_id=? AND w.ledger='workers' AND json_extract(e.value, '$.key')=?
-          ORDER BY w.revision`,
+        `SELECT r.updated_at AS updatedAt, s.started_at AS startedAt, h.joined_at AS joinedAt
+           FROM seat_ledger_rows r
+           LEFT JOIN seat_worker_starts s ON s.seat_id=r.seat_id AND s.chat_id=r.key
+           LEFT JOIN seat_chat_history h ON h.seat_id=r.seat_id AND h.chat_id=r.key
+          WHERE r.seat_id=? AND r.ledger='workers' AND r.key=?`,
       )
-      .all(seatId, chatId) as { at: number; op: string | null }[];
-    let registeredAt: number | null = null;
-    for (const write of writes)
-      if (write.op === 'close') registeredAt = null;
-      else registeredAt ??= write.at;
-    if (registeredAt === null)
+      .get(seatId, chatId) as
+      { updatedAt: number; startedAt: number | null; joinedAt: number | null } | undefined;
+    if (!row)
       throw new SeatError('seat_membership_missing', 'This chat is not a worker of the seat', {
         seat: seatId,
         chatId,
       });
+    // Rows created before worker starts were recorded fall back to the chat's
+    // first join of the seat, then to the row's latest write.
+    const registeredAt = row.startedAt ?? row.joinedAt ?? row.updatedAt;
     if (successor && successor.updated_at >= registeredAt)
       return { generation: successor.from_term + 1, startedAt: successor.updated_at };
     return { generation: 1, startedAt: registeredAt };
@@ -2582,7 +2609,8 @@ export class SeatStore {
     seat: string;
     rotationId: string;
     handoverId: string;
-    flushDeliveryId: string;
+    /** The flush prompt exempt from the hold; null once its outcome is recorded. */
+    flushDeliveryId: string | null;
     since: number;
   } | null {
     const open = this.openWorkerRotation(chatId);
@@ -2593,7 +2621,9 @@ export class SeatStore {
       seat: open.seat,
       rotationId: open.id,
       handoverId: open.handoverId,
-      flushDeliveryId: flush.deliveryId,
+      // Only an unsettled flush prompt may still run; once its outcome is
+      // recorded (for example stale after 20 min) it is held like any other.
+      flushDeliveryId: flush.outcome === null ? flush.deliveryId : null,
       since: flush.requestedAt,
     };
   }

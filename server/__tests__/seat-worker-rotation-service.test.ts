@@ -4,7 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SEAT_WORKER_FLUSH_LIMIT_MS, type SeatWorkerRotationPolicy } from '@mitzo/protocol';
+import Database from 'better-sqlite3';
 import { SeatStore } from '../seat-store.js';
+import {
+  executeAgentCommunicationTool,
+  routeAgentCommunicationSend,
+} from '../agent-communication-tools.js';
 import {
   derivedUuid,
   SeatRotationService,
@@ -30,6 +35,7 @@ let facts: Map<string, Partial<ReturnType<SeatWorkerRotationPorts['facts']>>>;
 let flushStates: Map<string, SeatWorkerFlushState>;
 let workers: SeatWorkerRotationPorts & {
   deliverFlush: ReturnType<typeof vi.fn>;
+  cancelFlush: ReturnType<typeof vi.fn>;
 };
 let service: SeatRotationService;
 let observe: ReturnType<typeof vi.fn<SeatRotationPorts['observe']>>;
@@ -74,6 +80,9 @@ beforeEach(() => {
       flushStates.set(input.deliveryId, 'pending');
     }),
     flushState: (deliveryId) => flushStates.get(deliveryId) ?? 'absent',
+    cancelFlush: vi.fn((deliveryId: string) => {
+      if (flushStates.get(deliveryId) === 'pending') flushStates.set(deliveryId, 'refused');
+    }),
   };
   const ports: SeatRotationPorts = {
     seats,
@@ -261,6 +270,39 @@ describe('worker flush outcome', () => {
     expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
   });
 
+  it('cancels a flush prompt still queued at 20 min, and holds it like any other prompt', async () => {
+    const { rotation, deliveryId } = await start();
+    expect(seatWorkerHeld(seats, { id: deliveryId, recipientSessionId: 'w1' })).toBe(false);
+    clock.value += SEAT_WORKER_FLUSH_LIMIT_MS;
+    await service.tick();
+    expect(workers.cancelFlush).toHaveBeenCalledWith(deliveryId);
+    expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
+    // Settled: the old flush prompt is no longer exempt from the hold.
+    expect(seatWorkerHeld(seats, { id: deliveryId, recipientSessionId: 'w1' })).toBe(true);
+  });
+
+  it('writes a missing Incident on a later pass when the outcome was recorded first', async () => {
+    const { rotation } = await start();
+    // As after a failed append (or a crash) between outcome and Incident.
+    seats.recordWorkerFlush(rotation.id, { outcome: 'stale', settledAt: clock.value });
+    expect(incident(rotation.id)).toBeUndefined();
+    await service.tick();
+    expect(incident(rotation.id)?.data).toMatchObject({ status: 'open' });
+    expect(seats.rotation(rotation.id).state).toBe('planned');
+  });
+
+  it('does not duplicate or fail on an Incident already written by an earlier pass', async () => {
+    const { rotation, deliveryId } = await start();
+    flushStates.set(deliveryId, 'failed');
+    await service.tick();
+    const revision = seats.ledger('cos', 'incidents').revision;
+    // Replays the settle pass (restart before the transition was observed).
+    seats.updateRotation(rotation.id, 'planned', { state: 'flushing' });
+    await service.tick();
+    expect(seats.ledger('cos', 'incidents').revision).toBe(revision);
+    expect(seats.rotation(rotation.id).state).toBe('planned');
+  });
+
   it('is skipped, with an Incident, when the worker cannot run a turn', async () => {
     workers.deliverFlush.mockImplementationOnce(() => {
       throw new Error('recipient refused admission');
@@ -330,5 +372,112 @@ describe('worker flush outcome', () => {
     await service.tick();
     expect(seats.rotation(rotation.id).state).toBe('superseded');
     expect(seats.workerHold('w1')).toBeNull();
+    // Released: its unstarted flush prompt can no longer run behind the successor.
+    expect(workers.cancelFlush).toHaveBeenCalledWith(derivedUuid(`${rotation.id}:flush:1`));
+  });
+
+  it('gives a held-worker refusal its own code through the AgentCommunication tool owner', async () => {
+    const { rotation } = await start();
+    installSeatTermGuard(seats);
+    const result = await executeAgentCommunicationTool(
+      async () =>
+        routeAgentCommunicationSend({
+          operation: 'send',
+          recipientConversationId: 'w1',
+          text: 'land #1518',
+        }),
+      { conversationId: 'term-1', recipientConversationId: 'w1' },
+    );
+    expect(result.isError).toBe(true);
+    const diagnostic = JSON.parse(result.content);
+    expect(diagnostic).toMatchObject({ code: 'recipient_rotating', stage: 'routing' });
+    expect(diagnostic.message).toContain(rotation.handoverId);
+    expect(diagnostic.message).toContain('seat:cos');
+    expect(diagnostic.message).not.toContain('retrying');
+  });
+
+  it('holds a queued prompt that became held during its readiness check or its delivery', async () => {
+    const { rotation } = await start();
+    // Release, then re-hold mid-dispatch.
+    seats.updateRotation(rotation.id, 'flushing', { state: 'superseded' });
+    const store = new SessionPromptStore(join(dir, 'events.db'));
+    const holdW2 = () => {
+      const plan = seats.planWorkerRotation({
+        id: randomUUID(),
+        seatId: 'cos',
+        chatId: 'w2',
+        generation: 1,
+        trigger: 'context',
+        reason: 'race',
+        requestId: randomUUID(),
+        plan: {},
+      }).rotation;
+      if (!seats.workerFlush(plan.id))
+        seats.recordWorkerFlush(plan.id, {
+          attempt: 1,
+          deliveryId: 'flush-w2',
+          requestedAt: clock.value,
+          rowRevision: null,
+        });
+    };
+    let holdDuring: 'inspect' | 'deliver' = 'inspect';
+    const port = {
+      authorized: vi.fn(() => true),
+      inspect: vi.fn<SessionPromptPort['inspect']>(async () => {
+        if (holdDuring === 'inspect') holdW2();
+        return { busy: false };
+      }),
+      deliver: vi.fn<SessionPromptPort['deliver']>(async (_d, _s, assertCurrent) => {
+        if (holdDuring === 'deliver') holdW2();
+        assertCurrent();
+      }),
+      receipt: vi.fn(() => 'absent' as const),
+      close: vi.fn(),
+    };
+    const prompts = new SessionPromptService(store, port);
+    prompts.setSeatHooks({
+      route: (address) => seats.routeRecipient(address),
+      checkIn: () => 'deliver',
+      held: (delivery) => seatWorkerHeld(seats, delivery),
+    });
+    const auth = { id: 'login', expiresAt: clock.value + 24 * HOUR };
+    const queued = store.message(
+      { requestId: randomUUID(), sessionId: 'w2', text: 'merge it' },
+      auth,
+      'term-1',
+    );
+    await prompts.tick();
+    expect(port.deliver).not.toHaveBeenCalled();
+    expect(store.delivery(queued.id).state).toBe('pending');
+    // Now the hold arrives after the claim, inside delivery: returned to the queue.
+    seats.updateRotation(seats.openWorkerRotation('w2')!.id, 'flushing', { state: 'superseded' });
+    holdDuring = 'deliver';
+    await prompts.tick();
+    expect(port.deliver).toHaveBeenCalledTimes(1);
+    expect(store.delivery(queued.id).state).toBe('pending');
+    prompts.close();
+    store.close();
+  });
+
+  it('keeps a worker generation across ledger compaction of its registration write', async () => {
+    const before = seats.workerGeneration('cos', 'w1');
+    report('w1', { lastReport: 'later report' });
+    const db = new Database(join(dir, 'seats.db'));
+    db.prepare("DELETE FROM seat_ledger_writes WHERE seat_id='cos' AND ledger='workers'").run();
+    db.close();
+    expect(seats.workerGeneration('cos', 'w1')).toEqual(before);
+  });
+
+  it('keeps evaluating the other workers when one worker row cannot be read', async () => {
+    observations.set('w1', { context: 0.9 });
+    observations.set('w2', { context: 0.9 });
+    const facts = workers.facts;
+    workers.facts = (chatId) => {
+      if (chatId === 'w1') throw new Error('unreadable worker');
+      return facts(chatId);
+    };
+    await service.tick();
+    expect(open('w1')).toBeNull();
+    expect(open('w2')).not.toBeNull();
   });
 });
