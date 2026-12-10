@@ -7360,23 +7360,60 @@ export function reconcileSessionsBackground(): void {
     });
 }
 
+// The first reconcile (startup) always logs at info. Later runs follow every
+// session-list refresh, so they log at info only when they changed something or
+// were slow enough to matter for event-loop stalls.
+let sessionTimestampReconcileLogged = false;
+const SLOW_SESSION_TIMESTAMP_RECONCILE_MS = 1000;
+
 /**
  * Full timestamp sync: scan filesystem and update EventStore timestamps
  * for all sessions to match their actual lastModified time.
  */
 export async function syncSessionTimestamps(): Promise<void> {
+  const started = performance.now();
+  // Counts and durations only: these fields diagnose startup event-loop stalls
+  // without recording session identities, paths or transcript content.
+  const stats = {
+    dirs: 0,
+    sessionsListed: 0,
+    transcriptsParsed: 0,
+    listSessionsMs: 0,
+    maxListSessionsMs: 0,
+    maxTranscriptParseMs: 0,
+    dirFailures: 0,
+    firstDirFailureCode: undefined as string | undefined,
+  };
   const seen = new Map<
     string,
     { lastModified: number; summary: string; branch?: string; cwd?: string }
   >();
   const fetchLimit = 250;
   for (const dir of await getSessionDirs()) {
+    stats.dirs++;
     try {
+      const listStarted = performance.now();
       const sessions = await listSessions({ dir, limit: fetchLimit, includeWorktrees: true });
+      const listMs = performance.now() - listStarted;
+      stats.listSessionsMs += listMs;
+      stats.maxListSessionsMs = Math.max(stats.maxListSessionsMs, listMs);
       for (const s of sessions) {
+        // Transcript parsing is synchronous inside the SDK; let queued requests run.
+        if (stats.sessionsListed > 0 && stats.sessionsListed % 50 === 0)
+          await new Promise<void>((resolveYield) => setImmediate(resolveYield));
+        stats.sessionsListed++;
         const registered = eventStore.getSession(s.sessionId);
         if (!isRegisteredConversation(registered) || registered.isHidden) continue;
-        if (!registered.sdkTranscriptVerified && !(await hasSdkConversation(s, dir))) continue;
+        if (!registered.sdkTranscriptVerified) {
+          const parseStarted = performance.now();
+          const hasConversation = await hasSdkConversation(s, dir);
+          stats.transcriptsParsed++;
+          stats.maxTranscriptParseMs = Math.max(
+            stats.maxTranscriptParseMs,
+            performance.now() - parseStarted,
+          );
+          if (!hasConversation) continue;
+        }
         const existing = seen.get(s.sessionId);
         if (!existing || s.lastModified > existing.lastModified) {
           seen.set(s.sessionId, {
@@ -7387,8 +7424,13 @@ export async function syncSessionTimestamps(): Promise<void> {
           });
         }
       }
-    } catch {
-      // Expected when session dir doesn't exist
+    } catch (error: unknown) {
+      // A directory without Claude project history is expected, but a failure while
+      // reading registered sessions is not: count both so the summary shows them.
+      stats.dirFailures++;
+      stats.firstDirFailureCode ??=
+        (error as NodeJS.ErrnoException | undefined)?.code ??
+        (error instanceof Error ? error.name : 'unknown');
     }
   }
 
@@ -7420,9 +7462,25 @@ export async function syncSessionTimestamps(): Promise<void> {
       });
     }
   }
-  if (synced > 0) {
-    log.info('reconciled session timestamps', { synced, total: seen.size });
-  }
+  const durationMs = Math.round(performance.now() - started);
+  const notable =
+    !sessionTimestampReconcileLogged ||
+    synced > 0 ||
+    durationMs >= SLOW_SESSION_TIMESTAMP_RECONCILE_MS;
+  sessionTimestampReconcileLogged = true;
+  (notable ? log.info : log.debug)('reconciled session timestamps', {
+    synced,
+    total: seen.size,
+    durationMs,
+    dirs: stats.dirs,
+    sessionsListed: stats.sessionsListed,
+    transcriptsParsed: stats.transcriptsParsed,
+    listSessionsMs: Math.round(stats.listSessionsMs),
+    maxListSessionsMs: Math.round(stats.maxListSessionsMs),
+    maxTranscriptParseMs: Math.round(stats.maxTranscriptParseMs),
+    dirFailures: stats.dirFailures,
+    ...(stats.firstDirFailureCode ? { firstDirFailureCode: stats.firstDirFailureCode } : {}),
+  });
 }
 
 /** Explicit import invoked by the user, scoped to configured project histories. */
