@@ -341,6 +341,11 @@ regression` and `Native Swift tests and builds` keep their aggregation rules.
   protection no longer forces each PR to be validated against the latest main.
   Main runs are never cancelled, and the recovery and cleanup controllers act
   only on PR runs. A red main run is a post-merge regression to fix forward.
+- **Landing turns** still integrate main once. Waiting PRs are not refreshed when
+  main advances, but the PR whose turn it is runs `gh pr update-branch`. It
+  merges only when its final head contains the live main tip and that head's
+  full CI passed. Since 9 December this is also when its macOS owners run (see
+  below).
 
 A ready PR's full run creates its aggregate checks only after its owners finish.
 A draft verdict must never satisfy the required `ci` in that window, so the draft
@@ -354,6 +359,72 @@ run and candidate identity. Do not relabel PR artifacts as accepted-commit
 artifacts. Recovery and landing reconciliation remain separate trusted
 default-branch workflows, and Centaur's App-bound final LGTM is still required.
 The narrow native-helper workflows retain their existing independent triggers.
+
+### macOS jobs run at landing, 9 December 2026
+
+macOS capacity, not Linux, is the merge-train bottleneck. On 9 December twelve PR
+runs were queued, a landing turn's macOS jobs waited over 75 minutes, and main's
+own run waited over an hour. Most of that macOS work validated heads that could
+not land: a waiting PR is behind main, so it gets a new head and a full rerun at
+its landing turn anyway.
+
+The `changes` job now asks whether a PR run is a **landing candidate**:
+
+- its head contains the current default branch (the compare API reports
+  `behind_by: 0`), which is the state after the landing turn's `update-branch`;
+- or the PR carries the `landing` label, read live from the API;
+- if the live PR read fails (labels unknown) or the comparison fails or is
+  malformed, the run counts as landing.
+
+Confirmed drafts skip both reads: every expensive owner is already deselected.
+
+Pushes to main always count as landing. For any other PR run,
+`scripts/ci-selection.mjs` deselects the macOS owners:
+
+- `Native Swift tests and builds` (`native`);
+- `Native repository and authorization workflows` (`ordinary-journey`);
+- the three `Telos joined acceptance (macOS n/3)` shards (`ordinary-joined`).
+
+The Linux owners keep their diff-based selection, including the supplemental
+journeys, which follow `ordinary`. The Linux iOS-mode web build in
+`frontend-build` follows `native_build`, the diff-based native selection, so
+iOS-mode build errors still show up before landing. The macOS owners follow
+`native` and `ordinary_macos`. The diff still decides at landing: a prose-only
+PR skips them there too.
+
+**Why the required checks stay honest:**
+
+- A deselected job reports `skipped`. GitHub counts that as satisfying the required
+  `Native Swift tests and builds`.
+- `ci` and `Complete joined acceptance coverage` accept a skip only when the
+  successful selector explicitly deselected that owner. They still reject any
+  other skip, any failure and any unknown selection.
+- The landing contract (`skills/land-pr/SKILL.md` and the landing-turn rule
+  above) requires the final head to contain the live main tip.
+- MGMT's `python -m mgmt_lib.pr_merge_gate` enforces this:
+  - [`read_base_freshness`](https://github.com/dimakis/mgmt/blob/4332f811f2aaa53592253661635ea5a4c03a8066/mgmt_lib/pr_merge_gate.py#L212-L226)
+    compares `{base}...{head}` against the live base branch by name, not a
+    recorded `base.sha`;
+  - [`freshness_blocker`](https://github.com/dimakis/mgmt/blob/4332f811f2aaa53592253661635ea5a4c03a8066/mgmt_lib/pr_merge_gate.py#L92-L125)
+    refuses any `behind_by` other than 0, and fails closed when the comparison
+    is unavailable;
+  - a non-default base is refused unless explicitly allowed
+    ([MGMT #388](https://github.com/dimakis/mgmt/pull/388),
+    [MGMT #385](https://github.com/dimakis/mgmt/pull/385)).
+
+  So every head it merges is a landing candidate, and its CI ran the selected
+  macOS owners.
+
+- Main is not protected by strict up-to-date checks. A manual merge outside the
+  gate could therefore land a pre-landing head on its green `ci`. The post-merge
+  main run, which always includes macOS, then catches any regression. Merges go
+  through the gate.
+
+To get macOS results early (for example, to debug a native change before its
+landing turn), add the `landing` label and use **Re-run all jobs**, which
+re-evaluates `changes`. Labelling alone starts no run. `labeled` is
+deliberately not a trigger: it would cancel an in-flight run for the same head,
+and Centaur's rereview label would also restart CI.
 
 ### Optional self-hosted macOS runner
 

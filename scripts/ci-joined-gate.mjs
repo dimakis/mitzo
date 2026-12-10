@@ -10,7 +10,8 @@ import {
 } from '../tests/integration/telos-s9/integrated-candidate/joined-shards.mjs';
 
 export function requireJoinedEvidence(root, needs) {
-  const selection = needs.changes?.outputs?.ordinary;
+  // The joined shards are macOS owners: selected by the diff and a landing candidate.
+  const selection = needs.changes?.outputs?.ordinary_macos;
   if (needs.changes?.result !== 'success' || !['true', 'false'].includes(selection))
     throw Error('Joined acceptance selection did not succeed');
   if (selection === 'false') {

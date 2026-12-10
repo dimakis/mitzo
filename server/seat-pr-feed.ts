@@ -189,10 +189,61 @@ export function createSeatPrFeed(deps: {
     }
   }
 
+  /** Chats whose Watch of a PR is running, by row key, with their latest evidence time. */
+  const watchers = new Map<string, Map<string, number>>();
+  function noteWatcher(view: PrMonitorObservation) {
+    const key = keyOf(view);
+    const chatId = view.subscription.conversationId;
+    const chats = watchers.get(key) ?? new Map<string, number>();
+    if (view.subscription.lifecycle === 'watching' && view.snapshot)
+      chats.set(chatId, view.snapshot.observedAt);
+    else chats.delete(chatId);
+    if (chats.size) watchers.set(key, chats);
+    else watchers.delete(key);
+  }
+
+  /**
+   * A retired owner (a chat in no seat any more, such as a worker retired by
+   * hand) passes each row it owns to a member of that seat whose Watch of the
+   * PR is running: a worker before the term, then the most recent evidence.
+   * The row keeps every hand-set field (order, note, deploy, nextStep). A row
+   * with no such member is left for the caller to close. A chat that moved to
+   * another seat is not retired: its PRs move with it (one queue per PR).
+   */
+  function handOverRetired(rowKey: (key: string) => boolean, owner?: string) {
+    for (const seat of deps.seats.seats()) {
+      if (seat.archivedAt !== null) continue;
+      const term = seat.currentTerm?.chatId;
+      write(
+        seat.id,
+        'PR Watch: owner chat left the seat; handed to the member watching it',
+        (rows) =>
+          [...rows.values()].flatMap((row) => {
+            const from = row.data.ownerChatId;
+            if (!from || (owner && from !== owner) || !rowKey(row.key)) return [];
+            if (deps.seats.feedSeat(from) !== null) return [];
+            // A former term still feeds its seat but holds no role: never a candidate.
+            const candidates = [...(watchers.get(row.key) ?? [])].filter(
+              ([chat]) =>
+                chat !== from &&
+                deps.seats.feedSeat(chat) === seat.id &&
+                deps.seats.chatRole(chat)?.role !== 'former_term',
+            );
+            candidates.sort(
+              ([a, at], [b, bt]) => Number(a === term) - Number(b === term) || bt - at,
+            );
+            const to = candidates[0]?.[0];
+            return to ? [{ key: row.key, data: { ...row.data, ownerChatId: to } }] : [];
+          }),
+      );
+    }
+  }
+
   function apply(view: PrMonitorObservation): void {
     const chatId = view.subscription.conversationId;
     const key = keyOf(view);
     const lifecycle = view.subscription.lifecycle;
+    noteWatcher(view);
     // Deleted chat, or a Watch no longer running: the seat has no current
     // evidence for this owner's PR, so its row closes wherever it is.
     if (lifecycle === 'removed' || lifecycle === 'paused' || lifecycle === 'unavailable') {
@@ -217,7 +268,9 @@ export function createSeatPrFeed(deps: {
         code: 'seat_feed_ambiguous',
         chatId,
       });
-    // A chat that moved seats takes its PRs with it.
+    // A retired chat's rows pass to a member watching the PR; a chat that moved
+    // seats takes its PRs with it.
+    if (!seatId) handOverRetired((rowKey) => rowKey === key, chatId);
     closeRows(
       'PR Watch: owner chat left the seat',
       (row) => row.key === key && row.data.ownerChatId === chatId,
@@ -312,6 +365,11 @@ export function createSeatPrFeed(deps: {
      * Watches without publishing, so the published hook never sees it.
      */
     chatDeleted(chatId: string): void {
+      // Its Watches ended unpublished: it is no successor for anyone's rows.
+      for (const [key, chats] of watchers) {
+        chats.delete(chatId);
+        if (!chats.size) watchers.delete(key);
+      }
       try {
         closeRows('PR Watch: owner chat deleted', (row) => row.data.ownerChatId === chatId);
       } catch (error) {
@@ -331,7 +389,23 @@ export function createSeatPrFeed(deps: {
      * running Watches), so a row closed by hand never returns from a stopped one.
      */
     sync(views: Iterable<PrMonitorObservation>): void {
-      for (const view of views) this.observed(view);
+      const all = [...views];
+      // Rebuild the running-Watch index from the stored subscriptions, so a
+      // Watch that ended without publishing (deleted or stopped chat) drops out,
+      // and know every running Watch before replaying: a retired owner replayed
+      // before its successor then hands its rows over instead of closing them.
+      watchers.clear();
+      for (const view of all) noteWatcher(view);
+      try {
+        handOverRetired(() => true);
+      } catch (error) {
+        log.error('Merge queue hand-over of retired owners failed', {
+          stage: 'seat_feed_sync',
+          code: error instanceof SeatError ? error.code : 'seat_feed_failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      for (const view of all) this.observed(view);
       try {
         closeRows(
           'PR Watch: owner chat left the seat',
