@@ -525,7 +525,16 @@ signal's head, result or artifacts. Only the scheduled fallback, every 30
 minutes, reconciles every open PR. Re-reading every open PR on every event
 exhausted the rate limit of the single App installation shared by every gated
 repository on 9 December 2026 (about 434 reads per run here). Status reads take
-one page. Concurrency groups are namespaced: `centaur-status-writer-pr-<number>`,
+one page. The scheduled run reads every open PR's head, latest 100 reviews and
+comments, and current Centaur status through GraphQL in pages of 25 (its own
+quota, not the REST core quota), re-reading through REST only PRs with more
+reports than that; writes always use REST. Conditional requests (ETag) are not
+used: runs are ephemeral, so a cache would have to be persisted, and little
+remains to save. A GitHub rate limit (403/429 with an exhausted quota or
+`Retry-After`) produces a structured `core.error` diagnostic (`github_rate_limited`
+with stage, PR, resource, remaining, limit and reset). If the limit resets within
+a minute the PR is retried once after waiting; otherwise the run stops instead of
+hammering the remaining PRs and fails naming how many were not reconciled. Concurrency groups are namespaced: `centaur-status-writer-pr-<number>`,
 `-fork-<head repository>-<branch>`, `-schedule` and `-unresolved`. A newer wake
 replaces only an older wake for the same PR, and no branch name can reach
 another namespace, so no PR event can cancel another PR's wake or the scheduled

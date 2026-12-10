@@ -32,18 +32,44 @@ let failingList = false;
 // Reviews returned from the second review read onward (null: unchanged), to
 // model a review changing while a run is in flight.
 let laterReviews: Partial<typeof review>[] | null = null;
-// Run warnings (core.warning) and notices (core.notice) from the latest execute().
+// Run warnings, notices and errors (core.*) from the latest execute().
 const warnings: string[] = [];
 const notices: string[] = [];
-// API cost of the latest execute(): open-PR list calls and status-page reads.
-const calls = { lists: 0, statusReads: 0 };
+const errors: string[] = [];
+// API cost of the latest execute(): open-PR list calls, status-page reads and
+// GraphQL requests.
+const calls = { lists: 0, statusReads: 0, graphql: 0 };
 // Parameters of each open-PR list call during the latest execute().
 const listParams: Record<string, unknown>[] = [];
+// Adjusts each GraphQL pull-request node (for example a truncated review list).
+type GraphqlNode = {
+  number: number;
+  reviews: { totalCount: number; nodes: unknown[] };
+  [field: string]: unknown;
+};
+let graphqlNode: (node: GraphqlNode) => GraphqlNode = (node) => node;
+// After `skip` successful PR reads, makes the next `times` fail with GitHub's
+// rate-limit response, resetting `resetInMs` from now (negative: already reset).
+let rateLimited: { skip?: number; times: number; resetInMs: number } | null = null;
+const rateLimitError = (resetInMs: number) =>
+  Object.assign(new Error('API rate limit exceeded for installation ID 167368454.'), {
+    status: 403,
+    response: {
+      headers: {
+        'x-ratelimit-remaining': '0',
+        'x-ratelimit-limit': '5000',
+        'x-ratelimit-resource': 'core',
+        'x-ratelimit-reset': String(Math.floor((Date.now() + resetInMs) / 1000)),
+      },
+    },
+  });
 beforeEach(() => {
   failingWrite = 0;
   attemptedWrites = 0;
   failingList = false;
   laterReviews = null;
+  graphqlNode = (node) => node;
+  rateLimited = null;
 });
 
 async function execute(
@@ -66,6 +92,11 @@ async function execute(
     rest: {
       pulls: {
         get: async ({ pull_number }: { pull_number: number }) => {
+          if (rateLimited && (rateLimited.skip ?? 0) > 0) rateLimited.skip!--;
+          else if (rateLimited && rateLimited.times > 0) {
+            rateLimited.times--;
+            throw rateLimitError(rateLimited.resetInMs);
+          }
           reconciled.push(pull_number);
           // GitHub's Date header marks when the PR was read (readAt).
           return {
@@ -103,17 +134,82 @@ async function execute(
       if (endpoint === 'reviews') return reviewReads++ && laterReviews ? laterReviews : records;
       return endpoint === 'pulls' ? openPulls : [];
     },
+    // The scheduled fallback's GraphQL snapshot, in GitHub's shapes: review and
+    // comment authors and the status creator carry GraphQL logins (an App's
+    // bot login has no "[bot]" suffix), and states are enum-cased.
+    request: async (route: string) => {
+      if (route !== 'POST /graphql') throw new Error(`Unexpected route ${route}`);
+      calls.graphql++;
+      if (failingList) throw new Error('Server Error');
+      // The snapshot is this run's first review read (see laterReviews).
+      reviewReads++;
+      const latest = previous.find((s) => s.context === 'Centaur final LGTM');
+      return {
+        headers: { date: new Date(readAt).toUTCString() },
+        data: {
+          data: {
+            repository: {
+              pullRequests: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: openPulls.map(({ number }) =>
+                  graphqlNode({
+                    number,
+                    headRefOid: current,
+                    reviews: {
+                      totalCount: records.length,
+                      nodes: records.map((r) => ({
+                        databaseId: (r as { id?: number }).id ?? null,
+                        state: r.state,
+                        body: r.body,
+                        submittedAt: r.submitted_at,
+                        author: { login: r.user?.login },
+                        commit: { oid: r.commit_id },
+                      })),
+                    },
+                    comments: { totalCount: 0, nodes: [] },
+                    commits: {
+                      nodes: [
+                        {
+                          commit: {
+                            status: latest
+                              ? {
+                                  context: {
+                                    state: latest.state.toUpperCase(),
+                                    targetUrl:
+                                      (latest as { target_url?: string }).target_url ?? null,
+                                    creator: {
+                                      login: latest.creator.login.replace(/\[bot\]$/, ''),
+                                    },
+                                  },
+                                }
+                              : null,
+                          },
+                        },
+                      ],
+                    },
+                  }),
+                ),
+              },
+            },
+          },
+        },
+      };
+    },
   };
   warnings.length = 0;
   notices.length = 0;
+  errors.length = 0;
   calls.lists = 0;
   calls.statusReads = 0;
+  calls.graphql = 0;
   listParams.length = 0;
   await new Script(`(async () => {${script}})()`).runInNewContext({
     github,
+    setTimeout,
     core: {
       warning: (message: string) => warnings.push(String(message)),
       notice: (message: string) => notices.push(String(message)),
+      error: (message: string) => errors.push(String(message)),
     },
     process: {
       env: { CENTAUR_STATUS_APP_LOGIN: 'centaur-status[bot]', CENTAUR_REVIEWER_LOGIN: reviewer },
@@ -269,25 +365,97 @@ it('does nothing, visibly, for a signal it cannot resolve to a PR', async () => 
   ]);
 });
 
-it('reconciles every open PR only on the scheduled fallback, one status page each', async () => {
+const scheduled = { schedule: '*/30 * * * *' };
+
+it('reads every open PR for the scheduled fallback in one GraphQL page, not per-PR REST', async () => {
+  // Writes still use REST (head refresh, success re-check, status write).
+  const statuses = await execute([review], head, head, '', scheduled, [], threeOpen);
+  expect(statuses.map((s) => s.state)).toEqual(['success', 'success', 'success']);
+  expect(calls.graphql).toBe(1);
+  expect(calls.lists).toBe(0);
+  expect(calls.statusReads).toBe(0);
+});
+
+it('costs one GraphQL request and no REST reads when every verdict is unchanged', async () => {
+  // GraphQL reports an App's bot login without "[bot]"; it is still our status.
   const statuses = await execute(
     [review],
     head,
     head,
     '',
-    { schedule: '*/30 * * * *' },
-    [],
+    scheduled,
+    [prior('success')],
     threeOpen,
   );
-  expect([...new Set(reconciled)].sort()).toEqual([704, 705, 706]);
-  expect(statuses).toHaveLength(3);
-  expect(calls.lists).toBe(1);
-  expect(calls.statusReads).toBe(3);
+  expect(statuses).toEqual([]);
+  expect(calls.graphql).toBe(1);
+  expect(reconciled).toEqual([]);
+  expect(calls.statusReads).toBe(0);
+});
+
+it('falls back to REST for a PR whose reviews exceed the GraphQL page', async () => {
+  graphqlNode = (node) =>
+    node.number === 705 ? { ...node, reviews: { ...node.reviews, totalCount: 101 } } : node;
+  const statuses = await execute(
+    [review],
+    head,
+    head,
+    '',
+    scheduled,
+    [prior('success')],
+    threeOpen,
+  );
+  expect(statuses).toEqual([]);
+  expect(calls.statusReads).toBe(1);
+  expect(reconciled).toEqual([705]);
+});
+
+it('stops on an exhausted rate limit with a structured diagnostic, not a bare failure', async () => {
+  rateLimited = { times: 1, resetInMs: 30 * 60_000 };
+  await expect(execute([review])).rejects.toThrow(
+    /Centaur status reconciliation stopped: GitHub rate limit exhausted \(core, 0\/5000 remaining, resets at \d{4}-\d\d-\d\dT[\d:.]+Z\) at stage read-pr for #704; 0 PR\(s\) not reconciled/,
+  );
+  const diagnostic = JSON.parse(errors.at(-1)!);
+  expect(diagnostic).toMatchObject({
+    code: 'github_rate_limited',
+    stage: 'read-pr',
+    pr: 704,
+    resource: 'core',
+    remaining: 0,
+    limit: 5000,
+  });
+  expect(Date.parse(diagnostic.reset)).toBeGreaterThan(Date.now());
+});
+
+it('backs off and retries once when the rate limit resets within a minute', async () => {
+  rateLimited = { times: 1, resetInMs: -5000 };
+  const statuses = await execute([review]);
+  expect(statuses.map((s) => s.state)).toEqual(['success']);
+  expect(errors).toEqual([]);
+});
+
+it('stops a scheduled run at an exhausted limit instead of hammering the remaining PRs', async () => {
+  // GraphQL read every PR. 704's REST head refresh and write succeed; 705's
+  // refresh hits the limit (reset 30 minutes away); 706 is never touched.
+  rateLimited = { skip: 1, times: 1, resetInMs: 30 * 60_000 };
+  await expect(execute([review], head, head, '', scheduled, [], threeOpen)).rejects.toThrow(
+    /at stage refresh-pr for #705; 1 PR\(s\) not reconciled/,
+  );
+  expect(reconciled).toEqual([704]);
+  expect(attemptedWrites).toBe(1);
 });
 
 it('runs the fallback every 30 minutes, not every 5', () => {
   const gate = readFileSync('.github/workflows/centaur-gate.yml', 'utf8');
   expect(gate).toMatch(/\n {2}schedule:\n {4}- cron: '\*\/30 \* \* \* \*'\n/);
+});
+
+it('makes its only raw request to the GraphQL endpoint', () => {
+  // github.request keeps GitHub's Date header (one clock for every runner),
+  // which github.graphql would drop.
+  expect([...script.matchAll(/github\.request\('([^']+)'/g)].map(([, route]) => route)).toEqual([
+    'POST /graphql',
+  ]);
 });
 
 it('calls only Octokit REST methods that exist', () => {
