@@ -68,7 +68,7 @@ it('builds server and frontend in parallel, publishing separate immutable artifa
       step.id === 'ios-web-output',
   ))
     expect((step as Step & { if?: string }).if).toBe(
-      "${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}",
+      "${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}",
     );
 });
 
