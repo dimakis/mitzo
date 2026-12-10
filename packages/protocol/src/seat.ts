@@ -122,6 +122,24 @@ export const DEFAULT_SEAT_ROTATION_POLICY: SeatRotationPolicy = {
   contextPercent: SEAT_ROTATION_CONTEXT_PERCENT,
 };
 
+/**
+ * Worker rotation policy (docs/features/worker-rotation.md). A separate schema
+ * from the term policy, because only workers can be switched `off`. The
+ * operator picks any whole percentage (decision 9, Dimitri 9 Dec 2026: "at 60
+ * or 70 or 85, whatever I choose"); 50–90 bounds as proposed by the CoS. The
+ * editor warns above 80% (the flush itself uses context) and from 85% (the
+ * guard is max(threshold, 85%), so a called landing no longer delays rotation).
+ */
+export const SeatWorkerRotationPolicy = z.strictObject({
+  mode: z.enum(['auto', 'manual', 'off']),
+  contextPercent: z.number().int().min(50).max(90),
+});
+export type SeatWorkerRotationPolicy = z.infer<typeof SeatWorkerRotationPolicy>;
+export const DEFAULT_SEAT_WORKER_ROTATION_POLICY: SeatWorkerRotationPolicy = {
+  mode: 'auto',
+  contextPercent: SEAT_ROTATION_CONTEXT_PERCENT,
+};
+
 export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
 // Telos ids: 16-hex feature and child ids, and UUID outcome ids.
@@ -163,6 +181,7 @@ export const SeatCreateInput = z.strictObject({
   seatClass: SeatClass,
   readableLabels: z.array(SeatLabel).min(1).max(SEAT_LABELS.length).optional(),
   rotation: SeatRotationPolicy.optional(),
+  workerRotation: SeatWorkerRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
   charter: SeatCharterText.nullable().optional(),
@@ -182,6 +201,8 @@ export const SeatUpdateInput = z.strictObject({
   seatClass: SeatClass.optional(),
   readableLabels: z.array(SeatLabel).min(1).max(SEAT_LABELS.length).optional(),
   rotation: SeatRotationPolicy.optional(),
+  /** Worker rotation policy; choosing the default goes back to following it. */
+  workerRotation: SeatWorkerRotationPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
   /** Term charter; null restores the built-in default. */
@@ -440,6 +461,8 @@ export interface SeatRecord {
   /** Label policy: what the seat reads and holds (see seatLabelPolicy). */
   readableLabels: SeatLabel[];
   rotation: SeatRotationPolicy;
+  /** How the seat rotates its workers (the default unless the operator chose). */
+  workerRotation: SeatWorkerRotationPolicy;
   /** Optional Symposium profile the seat's terms start with. */
   symposiumProfileId: string | null;
   /** Position in Today, Chats and the seat lists (0 first). */

@@ -13,12 +13,14 @@ import {
   SEAT_LEDGER_ENTRY_EXAMPLES,
   describeSeatLedgerEntry,
   DEFAULT_SEAT_ROTATION_POLICY,
+  DEFAULT_SEAT_WORKER_ROTATION_POLICY,
   DEFAULT_SEAT_SEEDS,
   SEAT_ADDRESS_PREFIX,
   SEAT_ID_PATTERN,
   STORED_SEAT_LEDGERS,
   SeatRepositories,
   SeatRotationPolicy,
+  SeatWorkerRotationPolicy,
   type SeatRepository,
   mergeQueueKey,
   seatHandoverId,
@@ -228,6 +230,7 @@ interface SeatRow {
   archived_at: number | null;
   readable_labels: string | null;
   rotation: string | null;
+  worker_rotation: string | null;
   symposium_profile_id: string | null;
   revision: number;
 }
@@ -422,6 +425,8 @@ export class SeatStore {
     // subjects. The seat-wide slice 4 indexes would make a worker rotation block
     // the term's, so they are replaced by term-only and worker-only indexes
     // (CREATE ... IF NOT EXISTS cannot change an existing index's WHERE clause).
+    // Worker rotation policy (JSON SeatWorkerRotationPolicy); null follows the default.
+    add('seats', 'worker_rotation', 'TEXT');
     add('seat_rotations', 'subject', "TEXT NOT NULL DEFAULT 'term'");
     add('seat_rotations', 'subject_chat_id', 'TEXT');
     this.db.exec(`
@@ -479,6 +484,20 @@ export class SeatStore {
   private rotationColumn(policy: SeatRotationPolicy | null): string | null {
     if (!policy || isDeepStrictEqual(policy, DEFAULT_SEAT_ROTATION_POLICY)) return null;
     return JSON.stringify(policy);
+  }
+
+  /** The worker_rotation column: null follows the default, as for terms. */
+  private workerRotationColumn(input: unknown): string | null {
+    const parsed = SeatWorkerRotationPolicy.safeParse(input);
+    if (!parsed.success)
+      throw new SeatError(
+        'seat_invalid',
+        'Worker rotation is auto, manual or off, at a whole percentage from 50 to 90',
+        { field: 'workerRotation', min: 50, max: 90 },
+      );
+    return isDeepStrictEqual(parsed.data, DEFAULT_SEAT_WORKER_ROTATION_POLICY)
+      ? null
+      : JSON.stringify(parsed.data);
   }
 
   /**
@@ -993,6 +1012,7 @@ export class SeatStore {
     seatClass?: SeatClass;
     readableLabels?: SeatCreateInput['readableLabels'];
     rotation?: SeatRotationPolicy;
+    workerRotation?: SeatWorkerRotationPolicy;
     symposiumProfileId?: string | null;
     charter?: string | null;
     workerCharter?: string | null;
@@ -1002,6 +1022,9 @@ export class SeatStore {
     const repositories = this.repositoriesFor(input.repositories ?? []);
     const labels = this.labelPolicy(seatClass, input.readableLabels);
     const rotation = input.rotation ? this.rotationPolicy(input.rotation) : null;
+    const workerRotation = input.workerRotation
+      ? this.workerRotationColumn(input.workerRotation)
+      : null;
     const title = input.title.trim();
     if (!title || title.length > 200)
       throw new SeatError('seat_invalid', 'A seat needs a title of up to 200 characters');
@@ -1023,8 +1046,8 @@ export class SeatStore {
           .prepare(
             `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class,
                sort, readable_labels, rotation, symposium_profile_id, charter, worker_charter,
-               repositories)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+               repositories, worker_rotation)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           )
           .run(
             id,
@@ -1040,6 +1063,7 @@ export class SeatStore {
             input.charter?.trim() || null,
             input.workerCharter?.trim() || null,
             JSON.stringify(repositories),
+            workerRotation,
           ).changes;
         if (!created) throw new SeatError('seat_exists', 'Seat already exists', { seat: id });
         return this.seat(id);
@@ -1131,7 +1155,7 @@ export class SeatStore {
           .prepare(
             `UPDATE seats SET title=?, scope=?, seat_class=?, readable_labels=?, rotation=?,
                symposium_profile_id=?, telos_item_id=?, charter=?, worker_charter=?,
-               repositories=?, revision=revision+1 WHERE id=?`,
+               repositories=?, worker_rotation=?, revision=revision+1 WHERE id=?`,
           )
           .run(
             title,
@@ -1158,6 +1182,14 @@ export class SeatStore {
               ? seat.workerCharter
               : (input.workerCharter?.trim() ?? null),
             JSON.stringify(repositories),
+            // As for the term policy: only a supplied policy is written.
+            input.workerRotation
+              ? this.workerRotationColumn(input.workerRotation)
+              : (
+                  this.db.prepare('SELECT worker_rotation FROM seats WHERE id=?').get(id) as {
+                    worker_rotation: string | null;
+                  }
+                ).worker_rotation,
             id,
           );
         return this.seat(id);
@@ -1319,6 +1351,10 @@ export class SeatStore {
     const rotation = row.rotation
       ? SeatRotationPolicy.safeParse(JSON.parse(row.rotation))
       : undefined;
+    // An unreadable stored policy reads as the default, like the term policy.
+    const workerRotation = row.worker_rotation
+      ? SeatWorkerRotationPolicy.safeParse(JSON.parse(row.worker_rotation))
+      : undefined;
     return {
       id: row.id,
       title: row.title,
@@ -1329,6 +1365,9 @@ export class SeatStore {
         seatLabelPolicy(row.seat_class, stored) ??
         seatLabelPolicy(row.seat_class, [row.seat_class])!,
       rotation: rotation?.success ? rotation.data : { ...DEFAULT_SEAT_ROTATION_POLICY },
+      workerRotation: workerRotation?.success
+        ? workerRotation.data
+        : { ...DEFAULT_SEAT_WORKER_ROTATION_POLICY },
       symposiumProfileId: row.symposium_profile_id || null,
       order: row.sort,
       archivedAt: row.archived_at ?? null,

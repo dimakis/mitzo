@@ -3,6 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  DEFAULT_SEAT_WORKER_ROTATION_POLICY,
+  SeatRotationPolicy,
+  SeatWorkerRotationPolicy,
+} from '@mitzo/protocol';
 import { SeatError, SeatStore } from '../seat-store.js';
 
 // Worker rotation storage (docs/features/worker-rotation.md, slice S2): term
@@ -165,5 +170,64 @@ describe('worker rotations in the seat store', () => {
     ]);
     planWorker('w1', 1);
     expect(planTerm(1).created).toBe(true);
+  });
+});
+
+// Decision 9 (Dimitri, 9 Dec): the operator sets the worker threshold, any
+// whole percentage; default 65; bounds 50–90 (proposed by the CoS).
+describe('worker rotation policy', () => {
+  it('accepts whole percentages from 50 to 90 in auto, manual or off, and nothing else', () => {
+    for (const contextPercent of [50, 60, 65, 70, 85, 90])
+      expect(SeatWorkerRotationPolicy.safeParse({ mode: 'auto', contextPercent }).success).toBe(
+        true,
+      );
+    for (const mode of ['manual', 'off'])
+      expect(SeatWorkerRotationPolicy.safeParse({ mode, contextPercent: 65 }).success).toBe(true);
+    for (const contextPercent of [49, 91, 65.5, '65', null])
+      expect(SeatWorkerRotationPolicy.safeParse({ mode: 'auto', contextPercent }).success).toBe(
+        false,
+      );
+    expect(
+      SeatWorkerRotationPolicy.safeParse({ mode: 'sometimes', contextPercent: 65 }).success,
+    ).toBe(false);
+    // Term rotation cannot be switched off.
+    expect(SeatRotationPolicy.safeParse({ mode: 'off', contextPercent: 65 }).success).toBe(false);
+    expect(DEFAULT_SEAT_WORKER_ROTATION_POLICY).toEqual({ mode: 'auto', contextPercent: 65 });
+  });
+
+  it('follows the default until the operator chooses, and keeps a choice across unrelated edits', () => {
+    expect(store.seat('cos').workerRotation).toEqual(DEFAULT_SEAT_WORKER_ROTATION_POLICY);
+    const chosen = store.updateSeat('cos', {
+      workerRotation: { mode: 'auto', contextPercent: 85 },
+    });
+    expect(chosen.workerRotation).toEqual({ mode: 'auto', contextPercent: 85 });
+    expect(store.updateSeat('cos', { title: 'Renamed' }).workerRotation).toEqual({
+      mode: 'auto',
+      contextPercent: 85,
+    });
+    // Choosing the default itself goes back to following it.
+    store.updateSeat('cos', { workerRotation: DEFAULT_SEAT_WORKER_ROTATION_POLICY });
+    expect(store.seat('cos').workerRotation).toEqual(DEFAULT_SEAT_WORKER_ROTATION_POLICY);
+    const created = store.createSeat({
+      title: 'Workers off',
+      workerRotation: { mode: 'off', contextPercent: 70 },
+    });
+    expect(created.workerRotation).toEqual({ mode: 'off', contextPercent: 70 });
+  });
+
+  it('refuses an out-of-range or fractional threshold, naming the bounds', () => {
+    for (const contextPercent of [49, 91, 65.5])
+      expect(
+        refusal(() =>
+          store.updateSeat('cos', { workerRotation: { mode: 'auto', contextPercent } } as never),
+        ),
+      ).toMatchObject({
+        code: 'seat_invalid',
+        field: 'workerRotation',
+        min: 50,
+        max: 90,
+        message: expect.stringContaining('from 50 to 90'),
+      });
+    expect(store.seat('cos').workerRotation).toEqual(DEFAULT_SEAT_WORKER_ROTATION_POLICY);
   });
 });
