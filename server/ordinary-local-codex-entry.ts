@@ -106,6 +106,16 @@ import { withWorkspaceCheckScope } from './workspace-check-scope.js';
 const unavailable = 'Local Codex entry unavailable';
 const log = createLogger('local-codex-entry');
 
+/** Whether a Local Mac engine is turned on for this host, by the same flags
+ * the capabilities composition uses. Off is an expected absence, not a failure. */
+export function ordinaryLocalEngineEnabled(harness: 'codex' | 'claude-sdk'): boolean {
+  return (
+    (harness === 'codex'
+      ? process.env.MITZO_ORDINARY_LOCAL_CODEX_ENABLED
+      : process.env.MITZO_ORDINARY_LOCAL_VERTEX_ENABLED) === '1'
+  );
+}
+
 /** Pure configured projection. Every dispatch still qualifies the actual host/account. */
 function inventory(
   location: 'local' | 'openshell' = 'local',
