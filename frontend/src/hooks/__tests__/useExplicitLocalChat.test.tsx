@@ -15,10 +15,100 @@ import {
   PROFILE_BUILDER_ID,
   PROFILE_BUILDER_REVISION,
 } from '@mitzo/protocol';
+import { reportReadFailure } from '../../lib/client-diagnostics';
 vi.mock('../../lib/api-fetch', () => ({ apiFetch: vi.fn() }));
+vi.mock('../../lib/client-diagnostics', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../lib/client-diagnostics')>()),
+  reportReadFailure: vi.fn(),
+}));
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  vi.mocked(reportReadFailure).mockClear();
+});
+
+// Incident 169cb61c: the settings read failed only in the phone's console, so
+// the server never learned which step refused. Each failure names its stage.
+it.each([
+  {
+    name: 'an HTTP refusal',
+    meta: () => new Response('{}', { status: 503 }),
+    expected: { stage: 'http', httpStatus: 503 },
+  },
+  {
+    name: 'an identity the ordinary guard refuses',
+    meta: () =>
+      Response.json({
+        ordinaryWorkspaceId: '7d0f3c1e-2b4a-4c8d-9e6f-1a2b3c4d5e6f',
+        repositoryWorkspaceId: 'repo-1',
+        runtimeBinding: {
+          version: 2,
+          account: localInventoryFixture().accounts[0].account,
+          harness: { implementation: 'codex' },
+          execution: { location: 'local', targetId: 'mac', targetRevision: 'r1' },
+        },
+      }),
+    expected: { stage: 'identity' },
+  },
+  {
+    name: 'a body this bundle cannot parse',
+    meta: () => Response.json({ runtimeBinding: { version: 2, private: 'SECRET' } }),
+    expected: { stage: 'schema', errorName: 'ZodError' },
+  },
+  {
+    name: 'a request that never reached the server',
+    meta: () => Promise.reject(new TypeError('Failed to fetch SECRET')),
+    expected: { stage: 'network', errorName: 'TypeError' },
+  },
+  {
+    // A TypeError while handling a received body is a client defect, not network.
+    name: 'a body the hook mishandles',
+    meta: () => Response.json(null),
+    expected: { stage: 'unknown', errorName: 'TypeError' },
+  },
+])('reports $name to the server with its stage and no values', async ({ meta, expected }) => {
+  vi.mocked(apiFetch).mockImplementation(async (path) =>
+    String(path).endsWith('/meta') ? meta() : Response.json(localInventoryFixture()),
+  );
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const { result } = renderHook(() => useExplicitLocalChat('draft', null, 'known-session', true));
+    await waitFor(() => expect(result.current.metadataUnavailable).toBe(true));
+    expect(reportReadFailure).toHaveBeenCalledTimes(1);
+    const report = vi.mocked(reportReadFailure).mock.calls[0][0];
+    expect(report).toMatchObject({
+      read: 'session_metadata',
+      code: 'runtime_session_metadata_unavailable',
+      ...expected,
+    });
+    expect(JSON.stringify(report)).not.toMatch(/SECRET|known-session|7d0f3c1e|repo-1/);
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+it('reports a settings read that outlives its deadline as a timeout', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    vi.mocked(apiFetch).mockImplementation((path) =>
+      String(path).endsWith('/meta')
+        ? new Promise<Response>(() => {})
+        : Promise.resolve(Response.json(localInventoryFixture())),
+    );
+    const { result } = renderHook(() => useExplicitLocalChat('draft', null, 'known-session', true));
+    await act(async () => vi.advanceTimersByTimeAsync(16_000));
+    expect(result.current.metadataUnavailable).toBe(true);
+    expect(reportReadFailure).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(reportReadFailure).mock.calls[0][0]).toMatchObject({
+      read: 'session_metadata',
+      stage: 'timeout',
+      errorName: 'TimeoutError',
+    });
+  } finally {
+    warn.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 it('hydrates late complete defaults into the shared responsive owner after inventory seeded legacy intent', async () => {
@@ -808,10 +898,11 @@ it('reports a sanitized model-settings restore failure without losing its visibl
     await waitFor(() => expect(result.current.metadataUnavailable).toBe(true));
     expect(result.current.reason).toContain('Retry to continue');
     expect(warn).toHaveBeenCalledWith('[mitzo] Conversation settings unavailable', {
+      read: 'session_metadata',
       code: 'runtime_session_metadata_unavailable',
-      stage: 'metadata',
+      stage: 'unknown',
+      errorName: 'Error',
       sessionId: 'failed-chat',
-      cause: 'Error',
     });
     expect(JSON.stringify(warn.mock.calls)).not.toContain('private upstream');
   } finally {

@@ -357,6 +357,7 @@ it('serves stored ledgers through the reader view, so Workers carry live runtime
             title: 'Worker',
             state: 'idle',
             lastActivityAt: 5,
+            context: null,
             telosItemId: null,
             prs: [],
           },

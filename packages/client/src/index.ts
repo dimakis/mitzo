@@ -118,5 +118,19 @@ export { TelosWorkApiClient, TelosWorkApiError } from './telos-work-api.js';
 
 export { OrdinaryWorkspaceApiClient, OrdinaryWorkspaceApiError } from './ordinary-workspace-api.js';
 
+export {
+  GithubRepositoryScopeApiClient,
+  GITHUB_REPOSITORY_PATTERN,
+  parseGithubRepository,
+} from './github-repository-scope-api.js';
+
+export {
+  PrWatchCoverageApiClient,
+  PrWatchCoverageCardSchema,
+  type PrWatchCoverageCard,
+  type PrWatchCoverageDecision,
+  type PrWatchCoverageOutcome,
+} from './pr-watch-coverage-api.js';
+
 // Shared validation for browser persistence of the existing local command outbox.
 export { parseLocalCommandDelivery, localCommandSessionId } from './local-command-delivery.js';

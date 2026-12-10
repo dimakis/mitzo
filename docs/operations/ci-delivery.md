@@ -341,6 +341,11 @@ regression` and `Native Swift tests and builds` keep their aggregation rules.
   protection no longer forces each PR to be validated against the latest main.
   Main runs are never cancelled, and the recovery and cleanup controllers act
   only on PR runs. A red main run is a post-merge regression to fix forward.
+- **Landing turns** still integrate main once. Waiting PRs are not refreshed when
+  main advances, but the PR whose turn it is runs `gh pr update-branch`. It
+  merges only when its final head contains the live main tip and that head's
+  full CI passed. Since 9 December this is also when its macOS owners run (see
+  below).
 
 A ready PR's full run creates its aggregate checks only after its owners finish.
 A draft verdict must never satisfy the required `ci` in that window, so the draft
@@ -354,6 +359,79 @@ run and candidate identity. Do not relabel PR artifacts as accepted-commit
 artifacts. Recovery and landing reconciliation remain separate trusted
 default-branch workflows, and Centaur's App-bound final LGTM is still required.
 The narrow native-helper workflows retain their existing independent triggers.
+
+### macOS jobs run at landing, 9 December 2026
+
+macOS capacity, not Linux, is the merge-train bottleneck. On 9 December twelve PR
+runs were queued, a landing turn's macOS jobs waited over 75 minutes, and main's
+own run waited over an hour. Most of that macOS work validated heads that could
+not land: a waiting PR is behind main, so it gets a new head and a full rerun at
+its landing turn anyway.
+
+The `changes` job now asks whether a PR run is a **landing candidate**:
+
+- its head contains the current default branch (the compare API reports
+  `behind_by: 0`), which is the state after the landing turn's `update-branch`;
+- or the PR carries the `landing` label, read live from the API;
+- if the live PR read fails (labels unknown) or the comparison fails or is
+  malformed, the run counts as landing.
+
+Confirmed drafts skip both reads: every expensive owner is already deselected.
+
+Pushes to main always count as landing. For any other PR run,
+`scripts/ci-selection.mjs` deselects the macOS owners:
+
+- `Native Swift tests and builds (macOS)` (`native`; the required context of the
+  same name without the suffix is its always-running verdict);
+- `Native repository and authorization workflows` (`ordinary-journey`);
+- the three `Telos joined acceptance (macOS n/3)` shards (`ordinary-joined`).
+
+The Linux owners keep their diff-based selection, including the supplemental
+journeys, which follow `ordinary`. The Linux iOS-mode web build in
+`frontend-build` follows `native_build`, the diff-based native selection, so
+iOS-mode build errors still show up before landing. The macOS owners follow
+`native` and `ordinary_macos`. The diff still decides at landing: a prose-only
+PR skips them there too.
+
+**Why the required checks stay honest:**
+
+- The required `Native Swift tests and builds` context comes from
+  `native-validation`, a Linux job that always runs
+  (`scripts/ci-native-gate.mjs`). It succeeds when the successful selector says
+  native is not needed, or when the selected macOS job
+  (`Native Swift tests and builds (macOS)`) succeeded, and fails otherwise. A
+  required check therefore never reports `skipped`: since mgmt#392 the merge
+  gate refuses a skipped required check, so docs-only PRs could not land while
+  the macOS job itself carried the required name.
+- `ci` and `Complete joined acceptance coverage` accept a skip only when the
+  successful selector explicitly deselected that owner. They still reject any
+  other skip, any failure and any unknown selection.
+- The landing contract (`skills/land-pr/SKILL.md` and the landing-turn rule
+  above) requires the final head to contain the live main tip.
+- MGMT's `python -m mgmt_lib.pr_merge_gate` enforces this:
+  - [`read_base_freshness`](https://github.com/dimakis/mgmt/blob/4332f811f2aaa53592253661635ea5a4c03a8066/mgmt_lib/pr_merge_gate.py#L212-L226)
+    compares `{base}...{head}` against the live base branch by name, not a
+    recorded `base.sha`;
+  - [`freshness_blocker`](https://github.com/dimakis/mgmt/blob/4332f811f2aaa53592253661635ea5a4c03a8066/mgmt_lib/pr_merge_gate.py#L92-L125)
+    refuses any `behind_by` other than 0, and fails closed when the comparison
+    is unavailable;
+  - a non-default base is refused unless explicitly allowed
+    ([MGMT #388](https://github.com/dimakis/mgmt/pull/388),
+    [MGMT #385](https://github.com/dimakis/mgmt/pull/385)).
+
+  So every head it merges is a landing candidate, and its CI ran the selected
+  macOS owners.
+
+- Main is not protected by strict up-to-date checks. A manual merge outside the
+  gate could therefore land a pre-landing head on its green `ci`. The post-merge
+  main run, which always includes macOS, then catches any regression. Merges go
+  through the gate.
+
+To get macOS results early (for example, to debug a native change before its
+landing turn), add the `landing` label and use **Re-run all jobs**, which
+re-evaluates `changes`. Labelling alone starts no run. `labeled` is
+deliberately not a trigger: it would cancel an in-flight run for the same head,
+and Centaur's rereview label would also restart CI.
 
 ### Optional self-hosted macOS runner
 
@@ -515,12 +593,51 @@ notifications before the repair and verifies they no longer escape teardown.
 
 ## Review events and durable landing
 
-Review submissions, edits and dismissals run the credential-free
-`Centaur review event` signal. Its completion wakes the default-branch Centaur
-status writer, which reads canonical PRs and reports rather than trusting the
-signal's head, result or artifacts. Scheduled reconciliation is only a fallback;
-GitHub does not guarantee its requested interval. Both workflows must be accepted
-on the default branch before the bridge operates.
+Review submissions, edits and dismissals, and PR opens, pushes and reopens
+targeting `main`, run the credential-free `Centaur review event` signal
+(`pull_request_review` and `pull_request`). Its completion wakes the
+default-branch Centaur status writer. A signal, comment or dispatch reconciles
+only its own PR (a fork signal is matched by head repository and branch),
+re-reading that PR and its reports through the API rather than trusting the
+signal's head, result or artifacts. Only the scheduled fallback, every 30
+minutes, reconciles every open PR. Re-reading every open PR on every event
+exhausted the rate limit of the single App installation shared by every gated
+repository on 9 December 2026 (about 434 reads per run here). Status reads take
+one page. The scheduled run reads every open PR's head, latest 100 reviews and
+comments, and current Centaur status through GraphQL in pages of 25 (its own
+quota, not the REST core quota), re-reading through REST only PRs with more
+reports than that. Report IDs use `fullDatabaseId` (IDs have passed 2^31) and
+compare as strings; GraphQL bot logins regain their `[bot]` suffix so identities
+compare exactly. The snapshot's status is used only when it belongs to the PR's
+head commit, and before any write the status is re-read through REST so a status
+another run wrote after the snapshot still fences the write. Writes always use
+REST. Conditional requests (ETag) are not used: runs are ephemeral, so a cache
+would have to be persisted, and little remains to save. A GitHub rate limit (a
+403/429 with an exhausted quota or `Retry-After`, or a GraphQL `RATE_LIMITED`
+error, which GitHub sends with HTTP 200) produces a structured `core.error`
+diagnostic (`github_rate_limited` with stage, PR, resource, remaining, limit and
+reset). If the limit resets within a minute the PR is retried once after
+waiting; otherwise the run stops instead of hammering the remaining PRs and
+fails naming how many PRs, including the one that hit the limit, were not
+reconciled. Concurrency groups are namespaced: `centaur-status-writer-pr-<number>`,
+`-fork-<head repository>-<branch>`, `-schedule` and `-unresolved`. A newer wake
+replaces only an older wake for the same PR, and no branch name can reach
+another namespace, so no PR event can cancel another PR's wake or the scheduled
+run. Because the schedule and an event run can overlap on one PR, each status
+records in its target URL when its reading started (GitHub's `Date` header on the
+PR read, one clock for every runner). A later reading's status is never
+overwritten by an earlier one, so a deleted or edited report is still picked up;
+within the same second the stricter verdict wins. An unchanged verdict is never
+rewritten (rewrites would spend the shared quota and approach GitHub's
+1000-statuses-per-commit cap), so before publishing `success` the writer re-reads
+the reports and publishes only if the approving report is still the latest and
+unchanged. The scheduled run is best-effort; GitHub can delay it.
+
+The writer does not use `pull_request_target`: GitHub's default Actions policy,
+enforced on 2 December 2026, blocks that event in public repositories, and every
+such run ended in `startup_failure` with no jobs. GitHub does not guarantee the
+scheduled interval. Both workflows must be accepted on the default branch before
+the bridge operates.
 
 The optional `PR landing request` / `PR landing reconciliation` workflows retain
 an explicitly authorized merge independently of the chat agent. Implementation,
