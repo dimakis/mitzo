@@ -757,8 +757,9 @@ jobs:
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs';
           const result = JSON.parse(readFileSync('test-results/home-credential-canary.json', 'utf8'));
-          if (!result.success || result.numPassedTests !== 3 || result.numPendingTests !== 0) {
-            throw new Error('All three home credential canary checks must execute through the real OS sandbox; skips are not qualification');
+          // 3 home-store cases + 3 repository .env cases + 3 directory-rename cases.
+          if (!result.success || result.numPassedTests !== 9 || result.numPendingTests !== 0) {
+            throw new Error(`All nine home credential canary checks must execute through the real OS sandbox (passed ${result.numPassedTests}, pending ${result.numPendingTests}); skips are not qualification`);
           }
           NODE
       - name: Verify Claude repository allocation under ancestor swaps

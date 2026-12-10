@@ -2,7 +2,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { freezeDenyOnlyReadPatterns } from '../repository-read-denials.js';
+import { deniedByReadPattern, freezeDenyOnlyReadPatterns } from '../repository-read-denials.js';
+import { repositoryCredentialFilePatterns } from '../home-credential-stores.js';
 import { captureLocalRepositoryReader } from '../local-repository-native-reader.js';
 import * as sandbox from '../sandboxed-command.js';
 
@@ -32,6 +33,39 @@ it('retains only qualified private-file family denials without broadening read a
     ['/offline/../.env.runtime-*'],
   ])
     expect(() => freezeDenyOnlyReadPatterns(invalid)).toThrow();
+});
+
+it('admits repository credential file patterns and matches only .env files to depth 3', () => {
+  const patterns = repositoryCredentialFilePatterns('/offline/home');
+  expect(freezeDenyOnlyReadPatterns(patterns)).toEqual(patterns);
+  for (const invalid of [
+    ['/offline/home/*/*/*/*/.env'],
+    ['/offline/*/home/.env'],
+    ['/offline/home/*/.envrc'],
+    ['/offline/home/*/.env*'],
+  ])
+    expect(() => freezeDenyOnlyReadPatterns(invalid)).toThrow();
+  const denied = (path: string) => patterns.some((pattern) => deniedByReadPattern(pattern, path));
+  for (const path of [
+    '/offline/home/.env',
+    '/offline/home/projects/centaur/.env',
+    '/offline/home/projects/centaur/.env.local',
+    '/offline/home/projects/centaur-releases/abc/.env',
+    '/offline/home/tools/mitzo/frontend/.env.ios',
+    '/offline/home/projects/centaur/.env/nested',
+  ])
+    expect({ path, denied: denied(path) }).toEqual({ path, denied: true });
+  for (const path of [
+    '/offline/home/projects/centaur/.envrc',
+    '/offline/home/projects/centaur/README.md',
+    '/offline/home/projects/centaur/src/app/.env',
+    '/offline/home/redhat/mgmt/.claude/repository-tasks/t1/.env',
+    '/offline/other/projects/centaur/.env',
+  ])
+    expect({ path, denied: denied(path) }).toEqual({ path, denied: false });
+  // The private-file families keep their prefix semantics.
+  expect(deniedByReadPattern('/offline/.env.runtime-*', '/offline/.env.runtime-a/b')).toBe(true);
+  expect(deniedByReadPattern('/offline/.env.runtime-*', '/offline/.env.example')).toBe(false);
 });
 
 it.skipIf(process.platform !== 'darwin')(
