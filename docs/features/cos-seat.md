@@ -959,10 +959,15 @@ This slice adds its storage and schema; nothing reads them at runtime yet.
   `latestWorkerRotation`, `workerRotationReceipts`.
 - **Policy.** `SeatRecord.workerRotation` (`SeatWorkerRotationPolicy`:
   `auto | manual | off`, a whole 50–90%, default `auto` at 65%; decision 9,
-  Dimitri 9 Dec 2026). Stored in `seats.worker_rotation`; null follows the
-  default, as for the term policy. Set it with `SeatCreateInput` /
-  `SeatUpdateInput` `workerRotation`; an out-of-range or fractional value is
-  refused with `seat_invalid` (`field`, `min`, `max`).
+  Dimitri 9 Dec 2026). The default is its own constant
+  (`SEAT_WORKER_ROTATION_CONTEXT_PERCENT`), so changing the term default never
+  moves it. Stored in `seats.worker_rotation`; null follows the default, as for
+  the term policy. Set it with `SeatCreateInput` / `SeatUpdateInput`
+  `workerRotation`. An out-of-range or fractional value is refused with
+  `seat_invalid` plus `field: 'workerRotation'`, `min: 50` and `max: 90`, both
+  by the store and over HTTP (`seatInvalidBody`, which adds `field` to every
+  schema refusal of the seat routes). Planning a worker rotation on an archived
+  seat is refused with `seat_archived`.
 - **Workers row handover fields.** `branches` (working branches, remote heads,
   and the handover branch with unpushed work), `landing` (the called landing
   turn: PR, `calledAt`, `updateBranchHead`, `rerunsUsed` per head) and

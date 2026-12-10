@@ -5,10 +5,13 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   DEFAULT_SEAT_WORKER_ROTATION_POLICY,
+  SEAT_WORKER_ROTATION_CONTEXT_PERCENT,
   SeatRotationPolicy,
+  SeatUpdateInput,
   SeatWorkerRotationPolicy,
 } from '@mitzo/protocol';
 import { SeatError, SeatStore } from '../seat-store.js';
+import { seatInvalidBody } from '../seat-routes.js';
 
 // Worker rotation storage (docs/features/worker-rotation.md, slice S2): term
 // and worker rotations share seat_rotations but never block or answer for each other.
@@ -120,6 +123,11 @@ describe('worker rotations in the seat store', () => {
     expect(planWorker('w1').created).toBe(true);
   });
 
+  it('refuses to plan a worker rotation on an archived seat (read-only history)', () => {
+    store.archiveSeat('cos');
+    expect(refusal(() => planWorker('w1'))).toMatchObject({ code: 'seat_archived' });
+  });
+
   it('refuses to plan a rotation for a chat that is not a worker of the seat', () => {
     expect(refusal(() => planWorker('term-1'))).toMatchObject({
       code: 'seat_membership_missing',
@@ -140,18 +148,26 @@ describe('worker rotations in the seat store', () => {
     expect(store.workerRotationReceipts('cos').map((r) => r.handoverId)).toEqual(['h-w']);
   });
 
-  it('migrates a store with the seat-wide rotation indexes', () => {
+  it('upgrades a slice 4 store: no subject columns, seat-wide indexes, an open term rotation', () => {
+    const open = planTerm(1).rotation;
     store.close();
     const db = new Database(path);
-    // The slice 4 schema: seat-wide indexes, as databases before this change have them.
+    // Rebuild the slice 4 schema: the columns did not exist and the indexes were seat-wide.
     db.exec(`
-      DROP INDEX IF EXISTS seat_rotations_term_open;
-      DROP INDEX IF EXISTS seat_rotations_term_from;
+      DROP INDEX seat_rotations_term_open;
+      DROP INDEX seat_rotations_term_from;
+      DROP INDEX seat_worker_rotations_open;
+      DROP INDEX seat_worker_rotations_from;
+      ALTER TABLE seat_rotations DROP COLUMN subject_chat_id;
+      ALTER TABLE seat_rotations DROP COLUMN subject;
       CREATE UNIQUE INDEX seat_rotations_open ON seat_rotations(seat_id) WHERE state NOT IN ('completed','superseded');
       CREATE UNIQUE INDEX seat_rotations_from ON seat_rotations(seat_id, from_term) WHERE state <> 'superseded';
     `);
     db.close();
     store = new SeatStore(path, () => ++clock);
+    // The existing row reads as a term rotation and still blocks a second term plan.
+    expect(store.rotation(open.id)).toMatchObject({ subject: 'term', subjectChatId: null });
+    expect(planTerm(1)).toMatchObject({ created: false, rotation: { id: open.id } });
     const names = (
       new Database(path, { readonly: true })
         // Named indexes only (not SQLite's own primary-key index).
@@ -168,8 +184,8 @@ describe('worker rotations in the seat store', () => {
       'seat_worker_rotations_from',
       'seat_worker_rotations_open',
     ]);
-    planWorker('w1', 1);
-    expect(planTerm(1).created).toBe(true);
+    // A worker rotation can open beside the existing term rotation.
+    expect(planWorker('w1', 1).created).toBe(true);
   });
 });
 
@@ -193,6 +209,29 @@ describe('worker rotation policy', () => {
     // Term rotation cannot be switched off.
     expect(SeatRotationPolicy.safeParse({ mode: 'off', contextPercent: 65 }).success).toBe(false);
     expect(DEFAULT_SEAT_WORKER_ROTATION_POLICY).toEqual({ mode: 'auto', contextPercent: 65 });
+    // Its own constant: a change to the term default never moves worker policies.
+    expect(DEFAULT_SEAT_WORKER_ROTATION_POLICY.contextPercent).toBe(
+      SEAT_WORKER_ROTATION_CONTEXT_PERCENT,
+    );
+  });
+
+  it('gives an HTTP client the field and bounds of an invalid worker policy', () => {
+    const update = SeatUpdateInput.safeParse({
+      workerRotation: { mode: 'auto', contextPercent: 95 },
+    });
+    expect(update.success).toBe(false);
+    expect(seatInvalidBody(update.error!)).toMatchObject({
+      status: 'refused',
+      code: 'seat_invalid',
+      field: 'workerRotation',
+      min: 50,
+      max: 90,
+      message: expect.stringContaining('workerRotation.contextPercent'),
+    });
+    // Other fields carry only their name.
+    const title = SeatUpdateInput.safeParse({ title: '' });
+    expect(seatInvalidBody(title.error!)).toMatchObject({ field: 'title' });
+    expect(seatInvalidBody(title.error!)).not.toHaveProperty('min');
   });
 
   it('follows the default until the operator chooses, and keeps a choice across unrelated edits', () => {

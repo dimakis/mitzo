@@ -2414,6 +2414,8 @@ export class SeatStore {
         const open = this.openWorkerRotation(input.chatId);
         if (open) return { rotation: open, created: false };
         const seat = this.seat(input.seatId);
+        // Archiving keeps Workers rows as history, so membership alone would pass.
+        this.assertActive(seat);
         const isWorker = this.ledger(seat.id, 'workers').entries.some(
           (row) => row.key === input.chatId,
         );

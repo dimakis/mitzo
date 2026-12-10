@@ -135,9 +135,12 @@ export const SeatWorkerRotationPolicy = z.strictObject({
   contextPercent: z.number().int().min(50).max(90),
 });
 export type SeatWorkerRotationPolicy = z.infer<typeof SeatWorkerRotationPolicy>;
+/** The worker default (decision 9), separate from the term default: a seat
+ * that never chose follows it, so a term-default change must not move it. */
+export const SEAT_WORKER_ROTATION_CONTEXT_PERCENT = 65;
 export const DEFAULT_SEAT_WORKER_ROTATION_POLICY: SeatWorkerRotationPolicy = {
   mode: 'auto',
-  contextPercent: SEAT_ROTATION_CONTEXT_PERCENT,
+  contextPercent: SEAT_WORKER_ROTATION_CONTEXT_PERCENT,
 };
 
 export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
