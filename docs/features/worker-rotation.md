@@ -655,8 +655,13 @@ stash list`). It cleans, resets, checks out or stashes nothing. The record
      Incident names the remedy, which is to stop the refused successor chat or
      settle its unconfirmed command with the ordinary chat controls, and the
      next tick then completes the give-back and close. The return is never
-     forced. If the workspace has had no writer for 30 minutes, the Incident
-     is updated once to say it needs the operator, and one error is logged.
+     forced. The escalation clock starts at `transfer.returnPending.at`,
+     the time the failed proof was recorded, so a restart computes the same
+     deadline. Thirty minutes after it, the Incident is updated once to say
+     the return needs the operator, and one error is logged. The update
+     records `transfer.returnPending.escalatedAt` in the same write, and a
+     tick that finds it set writes nothing. Like requirement 4, repeats
+     (later ticks or a restart) write nothing.
      This keeps one writer per tree: the
      workspace is never released while its holder might still write, and it is
      never left with a closed chat.
@@ -729,6 +734,10 @@ the same custody operation applies.
   command), custody stays with the unclosed child (`returnPending`), one
   Incident is opened, and a later tick completes the give-back and close
   once the proof holds, including when the rotation is `superseded`;
+- a `returnPending` workspace whose proof still fails 30 minutes after
+  `transfer.returnPending.at` → the Incident is updated exactly once, one
+  error is logged and `escalatedAt` is recorded; later ticks and a restart
+  write nothing more;
 - one restart between each pair of steps 2–4 resumes through the rotation
   only, without a double release or an unowned workspace, and no other owner
   can claim a workspace a rotation holds;
