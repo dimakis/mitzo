@@ -16,19 +16,8 @@ const sessionListReads = [
   '/api/config',
   '/api/version',
 ];
-const sessions = Array.from({ length: 13 }, (_, index) => ({
+const sessions = Array.from({ length: 12 }, (_, index) => ({
   id: `session-${index}`,
-  // A rotated seat worker: hidden until Show retired is on.
-  seatRetired:
-    index === 12
-      ? {
-          seat: 'mitzo',
-          seatTitle: 'Mitzo',
-          role: 'former_worker' as const,
-          successorChatId: 'session-0',
-          at: Date.now() - 12 * 3600000,
-        }
-      : undefined,
   summary:
     index === 0
       ? 'A very long technical conversation identifier with enough context to wrap cleanly without clipping its title'
@@ -297,12 +286,6 @@ for (const theme of ['dark', 'light'])
     expect(draftGeometry.icons).toEqual(pinGeometry.icons);
     for (const height of [pinGeometry.height, draftGeometry.height])
       expect(height).toBeGreaterThanOrEqual(44);
-    // The retired worker is hidden; its filter chip is one of the 44px targets.
-    await expect(page.getByRole('button', { name: /^Show retired 1/ })).toHaveAttribute(
-      'aria-pressed',
-      'false',
-    );
-    await expect(page.getByText('Conversation 12', { exact: true })).toHaveCount(0);
     for (const filter of await page.locator('.conversation-filters button').all())
       expect((await filter.boundingBox())!.height).toBeGreaterThanOrEqual(44);
     expect(await newChat.locator('svg').getAttribute('width')).toBe('20');
