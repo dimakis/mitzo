@@ -635,6 +635,36 @@ or has no workspace. The receipt gains `workspace: {mode: 'transferred' |
 'fresh', workspaceId, reason?}`, and a fresh fallback opens one Incident naming
 the reason. Rotation is never blocked on the workspace.
 
+**Requirements confirmed by term 9 (11 Dec 2026)**, which implement Dimitri's
+adopted decision `rotation-successor-inherits-workspace` (11 Dec 00:38Z):
+
+1. **The predecessor never takes the tree back.** From the stop on, while the
+   rotation or the successor holds custody, nothing restarts the predecessor
+   into the workspace: not the operator reopening the old chat, a resume, a
+   PR Watch wake or a timer. Its workspace acquisition and runtime relaunch
+   refuse with `workspace_transferred`, naming the successor (or the open
+   rotation before the commit). Only the give-back on deferral or supersede
+   returns custody, and the predecessor's read-only guard is unchanged.
+2. **Codex Local Mac successors** adopt the workspace the same way when the
+   Codex launch path can bind an existing repository workspace. Otherwise
+   they fall back explicitly with `workspace.reason: 'runtime_not_supported'`
+   in the receipt and its Incident. A fresh workspace is never chosen
+   silently.
+3. **Crash mid-transfer.** Custody held by a rotation (`transfer` recorded,
+   `conversation_id` cleared) is recoverable only by the rotation's own
+   restart path: no other owner (retention, retirement, preparation,
+   delegation) may claim, retire or remove a workspace in that state.
+   Restart tests cover one restart between each pair of steps 2–4 (released
+   → state recorded, state recorded → adopted, adopted → committed).
+4. **Bounded fallback Incidents.** At most one workspace Incident per
+   rotation (key `worker-workspace-<handover>`, a derived request id per
+   rotation and reason), so a sweep of N rotations cannot flood the Incidents
+   ledger, and repeats write nothing.
+
+**Review.** Because this changes custody in `repository-workspaces.ts`, a
+reviewer from another model family reads the custody move and the
+stopped-owner proof before Centaur.
+
 **Term rotation.** Not in B2. A term's chat rarely holds a task workspace,
 and term rotation uses the seat's own launch path. If terms later need it,
 the same custody operation applies.
@@ -649,8 +679,16 @@ the same custody operation applies.
   workspace → fresh fallback with the reason in the receipt and Incident;
 - deferral or supersede before the commit → custody returns to the
   predecessor;
-- restart at each step (released, adopted, committed) resumes without a
-  double release or an unowned workspace;
+- one restart between each pair of steps 2–4 resumes through the rotation
+  only, without a double release or an unowned workspace, and no other owner
+  can claim a workspace a rotation holds;
+- the operator reopens, a wake or a timer resumes the predecessor while the
+  rotation or successor holds custody → refused (`workspace_transferred`,
+  naming the successor), no relaunch into the tree;
+- a Codex Local Mac successor either adopts the workspace or falls back with
+  `runtime_not_supported` in the receipt and Incident;
+- fallbacks across N rotations write one Incident each, and a repeat writes
+  nothing;
 - the git state record (branch, HEAD, dirty/untracked, stashes) renders in
   the handover, and nothing in the workspace changes.
 
