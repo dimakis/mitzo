@@ -195,7 +195,12 @@ it('publishes discovered choices consistently, scopes refresh, and retains stale
 
 it('bounds a stalled native model read and retains an explicit stale fallback', async () => {
   const f = fixture();
-  f.supportedModels.mockImplementationOnce(() => new Promise(() => {}));
+  let stalled!: () => void;
+  const reachedStall = new Promise<void>((resolve) => (stalled = resolve));
+  f.supportedModels.mockImplementationOnce(() => {
+    stalled();
+    return new Promise(() => {});
+  });
   const profiles = new AccountProfiles(
     [
       {
@@ -210,7 +215,19 @@ it('bounds a stalled native model read and retains an explicit stale fallback', 
     ],
     { modelDiscoveryTimeoutMs: 10 },
   );
-  await profiles.refresh(true);
+  // The deadline starts before custody, workspace and SDK setup. On a real clock a
+  // slow setup could expire it before the read stalls, leaving no query to close.
+  vi.useFakeTimers();
+  try {
+    const refreshed = profiles.refresh(true);
+    await reachedStall;
+    await vi.advanceTimersByTimeAsync(9);
+    expect(f.close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await refreshed;
+  } finally {
+    vi.useRealTimers();
+  }
   expect(f.close).toHaveBeenCalledOnce();
   expect(profiles.catalog()[0]).toMatchObject({
     models: [{ id: 'sonnet' }],

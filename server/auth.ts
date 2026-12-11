@@ -1,5 +1,5 @@
 import { custodianRequestAuthority } from './symposium-custodian-authority.js';
-import type { AuthSession } from './interactive-auth-core.js';
+import type { AuthLifecycleEvent, AuthSession } from './interactive-auth-core.js';
 import type { Request, Response, NextFunction } from 'express';
 import { isValidInternalToken, isValidSignalCallbackToken } from './internal-token.js';
 
@@ -36,7 +36,45 @@ const interactive = createInteractiveAuth({
   secret: process.env.AUTH_SECRET!,
   maxAgeHours: MAX_AGE_HOURS,
   cookieName: COOKIE_NAME,
+  onEvent: logAuthLifecycle,
 });
+
+/** Login lifecycle in the auth log. Every transport and runtime registered on a
+ * login is notified when that login ends, so an ending with any registered
+ * warns: on 9 Dec 2026 at 00:39 an expiry ended many chats' runtimes and the
+ * log had no record of the login. Only a one-way login reference is logged. */
+export function logAuthLifecycle(event: AuthLifecycleEvent): void {
+  if (event.type === 'login_invalidation_relayed') {
+    // Forwarded from the process that owns this login, which logs the cause.
+    log.info('Relayed operator login invalidation applied', {
+      code: 'operator_login_invalidation_relayed',
+      loginRef: event.loginRef,
+      bound: event.bound,
+    });
+    return;
+  }
+  const { type, ...fields } = event;
+  const at = { ...fields, expiresAt: new Date(event.expiresAt).toISOString() };
+  if (type === 'login_created')
+    log[event.otherCurrentLogins === null ? 'warn' : 'info'](
+      event.otherCurrentLogins === null
+        ? 'Operator login created; other current logins unknown'
+        : 'Operator login created',
+      {
+        code: 'operator_login_created',
+        maxAgeHours: MAX_AGE_HOURS,
+        ...at,
+        ...(event.otherCurrentLogins === null
+          ? { countStage: 'revocation_read', countCode: 'auth_revocation_read_failed' }
+          : {}),
+      },
+    );
+  else
+    log[event.bound > 0 ? 'warn' : 'info'](
+      type === 'login_expired' ? 'Operator login expired' : 'Operator login revoked',
+      { code: `operator_${type}`, ...at },
+    );
+}
 export const {
   login,
   verifyPassphrase,
@@ -47,6 +85,7 @@ export const {
   authenticateWs,
   registerAuthSession,
   revokeAuthSession,
+  invalidateRelayedAuthSession,
   revokeOperatorSessions,
   setRevocationStore: setAuthRevocationStore,
   hasPersistentRevocationAuthority,

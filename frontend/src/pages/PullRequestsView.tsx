@@ -4,6 +4,7 @@ import type { PrMonitorStatus } from '@mitzo/protocol';
 import { WorkspacePageHeading } from '../components/WorkspacePageHeading';
 import { UiIcon } from '../components/UiIcon';
 import { PrWatchCard, PrWatchOperations, PrWatchRow } from '../components/PrWatch';
+import { PrWatchCoverageCards } from '../components/PrWatchCoverageCards';
 import { formatAge, useNow, usePrOverviewStatuses } from '../lib/pr-watch-presentation';
 import { refreshPrWatchOverview, usePrWatchRefresh } from '../lib/pr-watch-store';
 
@@ -102,6 +103,7 @@ function PullRequestList() {
         </p>
       )}
       {!overview.data && !overview.error && <p role="status">Loading pull requests…</p>}
+      <PrWatchCoverageCards />
       {groups.map((group) => {
         const rows = visible.filter(group.match);
         if (!rows.length) return null;
