@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readWorkerGitState } from '../worker-workspace-git.js';
@@ -69,6 +69,34 @@ it('records branch, HEAD, ahead/behind, dirty and untracked paths and stashes wi
   // refresh it), and no clean, reset, checkout or stash.
   expect(statSync(join(tree, '.git', 'index')).mtimeMs).toBe(before.index);
   expect(git(tree, 'status', '--porcelain=v2', '--branch')).toBe(before.status);
+});
+
+it('never runs a program the agent-written repository config names (fsmonitor, hooks, filters)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'mitzo-worker-git-'));
+  roots.push(root);
+  const tree = join(root, 'tree');
+  execFileSync('git', ['init', '-q', '-b', 'main', tree], { env });
+  git(tree, 'config', 'user.name', 'Offline');
+  git(tree, 'config', 'user.email', 'offline@example.invalid');
+  writeFileSync(join(tree, 'a.txt'), 'one');
+  git(tree, 'add', 'a.txt');
+  git(tree, 'commit', '-qm', 'base');
+  writeFileSync(join(tree, 'a.txt'), 'edited');
+  const marker = join(root, 'ran');
+  const probe = join(root, 'probe.sh');
+  writeFileSync(probe, `#!/bin/sh\ntouch '${marker}'\ncat\n`, { mode: 0o700 });
+  // fsmonitor and hooks are overridden on every invocation...
+  git(tree, 'config', 'core.fsmonitor', probe);
+  git(tree, 'config', 'core.hooksPath', root);
+  await expect(readWorkerGitState(tree)).resolves.toMatchObject({ dirty: 1 });
+  expect(existsSync(marker)).toBe(false);
+  // ...and a key outside the allowlist (a clean filter) refuses the read.
+  writeFileSync(join(tree, '.gitattributes'), 'a.txt filter=probe\n');
+  git(tree, 'config', 'filter.probe.clean', probe);
+  await expect(readWorkerGitState(tree)).rejects.toMatchObject({
+    code: 'git_config_not_allowlisted',
+  });
+  expect(existsSync(marker)).toBe(false);
 });
 
 it('reports an unreadable tree as an error instead of guessing', async () => {

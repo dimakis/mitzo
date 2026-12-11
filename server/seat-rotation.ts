@@ -235,7 +235,8 @@ export class SeatRotationFailure extends Error {
       | 'launch_blocked'
       | 'launch_stalled'
       | 'seat_snapshot_failed'
-      | 'seat_store_unavailable',
+      | 'seat_store_unavailable'
+      | 'workspace_give_back_pending',
     message: string,
   ) {
     super(message);
@@ -535,6 +536,18 @@ export class SeatRotationService {
    */
   private async runWorkers(seats: SeatRecord[]) {
     this.resolveFlushIncidents();
+    try {
+      // A give-back that failed or was interrupted is retried every tick, so
+      // custody never stays with a rotation that ended or was deferred.
+      for (const rotation of this.ports.seats.workerRotationsAwaitingGiveBack())
+        this.giveBackWorkspace(rotation);
+    } catch (error) {
+      log.error('Worker workspace give-back sweep failed', {
+        stage: 'worker_rotation_workspace',
+        code: 'seat_store_unavailable',
+        err: error,
+      });
+    }
     try {
       for (const rotation of this.ports.seats.openWorkerRotationsAll()) {
         if (this.closed) return;
@@ -1228,6 +1241,20 @@ export class SeatRotationService {
     const seats = this.ports.seats;
     const holder = this.launchKey(rotation);
     let record = seats.workerWorkspace(rotation.id);
+    // An earlier attempt's custody is given back first, never overwritten:
+    // otherwise its holder is forgotten and the tree stays with it.
+    // (A stranded tree stays with the successor that ran; this attempt falls back.)
+    if (
+      record &&
+      record.holder !== holder &&
+      record.step !== 'stranded' &&
+      !this.giveBackWorkspace(rotation)
+    )
+      throw new SeatRotationFailure(
+        'workspace_give_back_pending',
+        `The previous attempt still holds workspace ${record.workspaceId}; it is given back before this attempt.`,
+      );
+    record = seats.workerWorkspace(rotation.id);
     if (!record || record.holder !== holder || record.step === 'returned') {
       // A launch that refused the adoption is never retried with it.
       const decision: SeatWorkerWorkspaceDecision = record?.refused
@@ -1265,7 +1292,12 @@ export class SeatRotationService {
           workspaceId: record.workspaceId,
           err: error,
         });
-        git = { error: 'git_state_unreadable' };
+        git = {
+          error:
+            error instanceof Error && 'code' in error && typeof error.code === 'string'
+              ? error.code
+              : 'git_state_unreadable',
+        };
       }
       record = seats.recordWorkerWorkspace(rotation.id, { ...record, step: 'recorded', git });
     }
@@ -1289,19 +1321,27 @@ export class SeatRotationService {
     );
   }
 
+  /** The last give-back failure logged per rotation (one log per cause). */
+  private readonly giveBackFailed = new Map<string, string>();
+
   /**
    * Give the workspace back to the predecessor when the rotation ends or is
-   * deferred before its commit. A refusal (the successor already ran) or a
-   * failure is logged and reported, never swallowed.
+   * deferred before its commit. Retried every tick until recorded (both the
+   * custody and the event-store return are idempotent), so a failure or a
+   * stop in between never strands the tree. A successor that already ran
+   * keeps it (`stranded`, one Incident). Nothing is swallowed. Returns whether
+   * custody is back with the predecessor.
    */
-  private giveBackWorkspace(rotation: SeatRotation) {
+  private giveBackWorkspace(rotation: SeatRotation): boolean {
     const port = this.ports.workers?.workspace;
     const seats = this.ports.seats;
     const record = seats.workerWorkspace(rotation.id);
-    if (!port || !record || record.mode !== 'transferred' || record.step === 'returned') return;
+    if (!record || record.mode !== 'transferred' || record.step === 'returned') return true;
+    if (!port || record.step === 'stranded') return false;
     try {
       port.giveBack({ holder: record.holder, workspaceId: record.workspaceId! });
       seats.recordWorkerWorkspace(rotation.id, { ...record, step: 'returned' });
+      this.giveBackFailed.delete(rotation.id);
       log.info('Worker workspace given back to its predecessor', {
         stage: 'worker_rotation_workspace',
         code: 'worker_workspace_returned',
@@ -1313,29 +1353,38 @@ export class SeatRotationService {
     } catch (error) {
       const code =
         error instanceof WorkspaceTransferError ? error.code : 'worker_workspace_give_back_failed';
-      log.error('Worker workspace could not be given back', {
-        stage: 'worker_rotation_workspace',
-        code: 'worker_workspace_give_back_failed',
-        cause: code,
-        seatId: rotation.seat,
-        rotationId: rotation.id,
-        chatId: rotation.fromChatId,
-        workspaceId: record.workspaceId,
-        err: error,
-      });
+      // The successor already ran: the tree stays with it, never retried.
+      const stranded = code === 'owner_running';
+      if (this.giveBackFailed.get(rotation.id) !== code)
+        log.error('Worker workspace could not be given back', {
+          stage: 'worker_rotation_workspace',
+          code: 'worker_workspace_give_back_failed',
+          cause: code,
+          retried: !stranded,
+          seatId: rotation.seat,
+          rotationId: rotation.id,
+          chatId: rotation.fromChatId,
+          workspaceId: record.workspaceId,
+          err: error,
+        });
+      this.giveBackFailed.set(rotation.id, code);
+      if (stranded) seats.recordWorkerWorkspace(rotation.id, { ...record, step: 'stranded' });
       this.writeIncident(
         rotation.seat,
         `worker-workspace-${rotation.handoverId}`,
         `${rotation.id}:workspace:give-back:${code}`,
         {
           incident: `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} could not be given back (${code}, handover ${rotation.handoverId})`,
-          action:
-            'Its custody record is unchanged; nothing in the tree was touched. Inspect the rotation before reopening the worker.',
+          action: stranded
+            ? 'Its prepared successor already ran a command, so the tree stays with that successor. Nothing in the tree was touched.'
+            : 'Nothing in the tree was touched. Mitzo retries the give-back every tick; until then the worker cannot take its workspace back.',
           status: 'open',
         },
         'Mitzo worker rotation',
       );
+      return false;
     }
+    return true;
   }
 
   /** Freeze the successor's configuration and handover before its first start. */

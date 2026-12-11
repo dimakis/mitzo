@@ -1978,6 +1978,76 @@ export class RepositoryWorkspaces {
     if (refusal) throw refusal;
   }
   /**
+   * Every refusal of a rotation release that does not need the owner stopped:
+   * the caller runs it before stopping the predecessor, so a fallback leaves
+   * the predecessor as it was. Read-only; the release runs it again.
+   */
+  async preflightRotationRelease(input: {
+    workspaceId: string;
+    fromConversationId: string;
+    holder: string;
+  }): Promise<void> {
+    await this.runOperation(() => this.rotationReleaseCheck(input));
+  }
+  /** The release's refusals in order; the record when this holder already holds it. */
+  private async rotationReleaseCheck(input: {
+    workspaceId: string;
+    fromConversationId: string;
+    holder: string;
+  }): Promise<RepositoryWorkspace> {
+    const { workspaceId: id, fromConversationId: from } = input;
+    if (!this.db.prepare('SELECT 1 FROM repository_workspaces WHERE id=?').get(id))
+      throw new WorkspaceTransferError('no_workspace', 'The predecessor has no repository task');
+    const record = this.getHostRecord(id);
+    const transfer = record.transfer;
+    if (transfer?.holder === input.holder && transfer.phase !== 'returned') return record;
+    if (
+      transfer?.phase === 'held' ||
+      record.state !== 'claimed' ||
+      (record.retirement && record.retirement.disposition !== 'restored') ||
+      record.pendingHostTask ||
+      record.pendingHostTaskDecision
+    )
+      throw new WorkspaceTransferError(
+        'workspace_locked',
+        'The workspace is held by another rotation, or is being retired, restored or prepared',
+      );
+    if (record.conversationId !== from || primaryConversation(record) !== from)
+      throw new WorkspaceTransferError(
+        'another_owner',
+        'The predecessor does not own this workspace',
+      );
+    if (
+      record.sandbox ||
+      !record.hostReservation ||
+      !record.directory ||
+      !record.taskIdentity ||
+      !record.ordinaryPreparation ||
+      record.qualifiedLocalPreparation ||
+      record.preparedRepositoryTransitionAdoption
+    )
+      throw new WorkspaceTransferError(
+        'workspace_unsupported',
+        'Only a Local Mac ordinary repository task can be transferred',
+      );
+    if ((transfer?.formerConversationIds.length ?? 0) >= WORKSPACE_TRANSFER_HISTORY_LIMIT)
+      throw new WorkspaceTransferError(
+        'transfer_limit',
+        'This workspace reached its transfer history limit',
+      );
+    try {
+      await this.assertHostRoot(record.hostReservation);
+      await validateRepositoryTaskCheckout(record.directory, record.taskIdentity);
+    } catch (error) {
+      throw new WorkspaceTransferError(
+        'workspace_damaged',
+        'The workspace is missing or is not its recorded git work tree',
+        { cause: error },
+      );
+    }
+    return record;
+  }
+  /**
    * Step 1 of a worker rotation's workspace transfer: the stopped predecessor
    * releases its claimed task to the rotation (`holder`). One guarded swap
    * clears the UNIQUE live pointer and records `transfer`; the stopped-owner
@@ -1996,56 +2066,10 @@ export class RepositoryWorkspaces {
   }): Promise<RepositoryWorkspace> {
     return this.runOperation(async () => {
       const { workspaceId: id, fromConversationId: from } = input;
-      if (!this.db.prepare('SELECT 1 FROM repository_workspaces WHERE id=?').get(id))
-        throw new WorkspaceTransferError('no_workspace', 'The predecessor has no repository task');
-      const record = this.getHostRecord(id);
+      const record = await this.rotationReleaseCheck(input);
       const transfer = record.transfer;
       if (transfer?.holder === input.holder && transfer.phase !== 'returned') return record;
-      if (
-        transfer?.phase === 'held' ||
-        record.state !== 'claimed' ||
-        (record.retirement && record.retirement.disposition !== 'restored') ||
-        record.pendingHostTask ||
-        record.pendingHostTaskDecision
-      )
-        throw new WorkspaceTransferError(
-          'workspace_locked',
-          'The workspace is held by another rotation, or is being retired, restored or prepared',
-        );
-      if (record.conversationId !== from || primaryConversation(record) !== from)
-        throw new WorkspaceTransferError(
-          'another_owner',
-          'The predecessor does not own this workspace',
-        );
-      if (
-        record.sandbox ||
-        !record.hostReservation ||
-        !record.directory ||
-        !record.taskIdentity ||
-        !record.ordinaryPreparation ||
-        record.qualifiedLocalPreparation ||
-        record.preparedRepositoryTransitionAdoption
-      )
-        throw new WorkspaceTransferError(
-          'workspace_unsupported',
-          'Only a Local Mac ordinary repository task can be transferred',
-        );
       const former = transfer?.formerConversationIds ?? [];
-      if (former.length >= WORKSPACE_TRANSFER_HISTORY_LIMIT)
-        throw new WorkspaceTransferError(
-          'transfer_limit',
-          'This workspace reached its transfer history limit',
-        );
-      try {
-        await this.assertHostRoot(record.hostReservation);
-        await validateRepositoryTaskCheckout(record.directory, record.taskIdentity);
-      } catch (error) {
-        throw new WorkspaceTransferError(
-          'workspace_damaged',
-          'The workspace is missing or is not its recorded git work tree',
-          { cause: error },
-        );
-      }
       const next: RepositoryWorkspace = {
         ...record,
         primaryDisposition: {
@@ -2364,6 +2388,22 @@ export class RepositoryWorkspaces {
         settings,
         agentProfile: selected.agentProfile,
       });
+      // The event store's own holder (the database enforces it at the insert):
+      // refuse here, before custody moves, so a stale adoption falls back.
+      if (current.transfer?.holder === selected.holder)
+        try {
+          events.assertSessionAdoptableFrom(
+            selected.id,
+            current.transfer.fromConversationId,
+            selected.sessionId,
+          );
+        } catch (error) {
+          throw new WorkspaceTransferError(
+            'another_owner',
+            'Another session holds this workspace in the event store',
+            { cause: error },
+          );
+        }
       const adopted = this.adoptForRotation({
         workspaceId: selected.id,
         holder: selected.holder,

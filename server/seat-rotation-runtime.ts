@@ -258,7 +258,11 @@ export function createSeatWorkerWorkspacePorts(deps: {
   } | null;
   workspaces(): Pick<
     RepositoryWorkspaces,
-    'releaseForRotation' | 'returnFromRotation' | 'rotationCustody' | 'get'
+    | 'preflightRotationRelease'
+    | 'releaseForRotation'
+    | 'returnFromRotation'
+    | 'rotationCustody'
+    | 'get'
   >;
   /** A turn or approval is running (the flush observation). */
   busy(chatId: string): boolean;
@@ -291,6 +295,11 @@ export function createSeatWorkerWorkspacePorts(deps: {
           return fresh('runtime_not_supported', workspaceId);
         // Never interrupt a running turn: a busy predecessor keeps its tree.
         if (deps.busy(chatId)) return fresh('owner_running', workspaceId);
+        // Every refusal that needs no stopped owner, before stopping it, so a
+        // fallback leaves the predecessor exactly as it was.
+        await deps
+          .workspaces()
+          .preflightRotationRelease({ workspaceId, fromConversationId: chatId, holder });
         deps.stop(chatId);
         await deps.workspaces().releaseForRotation({
           workspaceId,
@@ -328,8 +337,9 @@ export function createSeatWorkerWorkspacePorts(deps: {
       return deps.gitState(directory);
     },
     giveBack({ holder, workspaceId }) {
-      const held = deps.workspaces().rotationCustody(holder)?.transfer;
-      const child = held?.phase === 'adopted' ? held.toConversationId : null;
+      // The adopted successor, if any. Also when custody was already returned
+      // (a retry after a crash), so its event-store adoption is repaired too.
+      const child = deps.workspaces().rotationCustody(holder)?.transfer?.toConversationId ?? null;
       deps.workspaces().returnFromRotation({
         workspaceId,
         holder,

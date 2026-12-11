@@ -13,6 +13,9 @@ function fixture(
   const order: string[] = [];
   const workspaces = {
     rotationCustody: vi.fn((_holder: string) => undefined as unknown),
+    preflightRotationRelease: vi.fn(async () => {
+      order.push('preflight');
+    }),
     releaseForRotation: vi.fn(
       async (input: { assertStopped(record: unknown): void; holder: string }) => {
         order.push('release');
@@ -55,10 +58,23 @@ describe('the worker workspace port', () => {
   it('stops an idle Local Mac Claude predecessor, then releases under the stopped-owner proof', async () => {
     const f = fixture();
     expect(await f.port.transfer(input)).toEqual({ mode: 'transferred', workspaceId: 'ws-1' });
-    expect(f.order).toEqual(['stop', 'release', 'proof']);
+    expect(f.order).toEqual(['preflight', 'stop', 'release', 'proof']);
     expect(f.workspaces.releaseForRotation).toHaveBeenCalledWith(
       expect.objectContaining({ workspaceId: 'ws-1', fromConversationId: 'w1', holder: 'r-1' }),
     );
+  });
+
+  it('leaves the predecessor untouched when a refusal needs no stopped owner', async () => {
+    const f = fixture();
+    f.workspaces.preflightRotationRelease.mockRejectedValue(
+      new WorkspaceTransferError('workspace_damaged', 'no .git'),
+    );
+    expect(await f.port.transfer(input)).toMatchObject({
+      mode: 'fresh',
+      reason: 'workspace_damaged',
+    });
+    expect(f.deps.stop).not.toHaveBeenCalled();
+    expect(f.workspaces.releaseForRotation).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -121,6 +137,13 @@ describe('the worker workspace port', () => {
     expect(f.workspaces.returnFromRotation.mock.invocationCallOrder.at(-1)).toBeLessThan(
       f.deps.returnAdoption.mock.invocationCallOrder[0]!,
     );
+    // A retry after custody was already returned still repairs the adoption row.
+    f.workspaces.rotationCustody.mockReturnValue({
+      id: 'ws-1',
+      transfer: { phase: 'returned', toConversationId: 'child' },
+    });
+    f.port.giveBack({ holder: 'r-1', workspaceId: 'ws-1' });
+    expect(f.deps.returnAdoption).toHaveBeenCalledTimes(2);
     await f.port.gitState('ws-1');
     expect(f.deps.gitState).toHaveBeenCalledWith('/tasks/repo-ws-1');
   });

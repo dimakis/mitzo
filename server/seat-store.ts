@@ -86,8 +86,9 @@ export interface WorkerWorkspaceRecord {
   /** Why the successor starts fresh (a stable code). */
   reason: string | null;
   /** released: custody moved to the rotation; recorded: git state frozen;
-   * returned: given back before a commit; fallback: never moved. */
-  step: 'released' | 'recorded' | 'returned' | 'fallback';
+   * returned: given back before a commit; fallback: never moved; stranded:
+   * the give-back was refused because the successor already ran (final). */
+  step: 'released' | 'recorded' | 'returned' | 'fallback' | 'stranded';
   git: WorkerGitState | { error: string } | null;
   /** The successor's launch refused the adoption; the next attempt starts fresh. */
   refused?: string;
@@ -3270,6 +3271,23 @@ export class SeatStore {
       { workspace: string | null } | undefined;
     if (!row) throw new SeatError('seat_not_found', 'Rotation not found', { rotationId: id });
     return row.workspace ? (JSON.parse(row.workspace) as WorkerWorkspaceRecord) : null;
+  }
+
+  /**
+   * Worker rotations that ended (superseded) or were deferred while their
+   * rotation still holds, or a successor that ran nothing still holds, the
+   * predecessor's workspace: the give-back is retried until it is recorded.
+   */
+  workerRotationsAwaitingGiveBack(): SeatRotation[] {
+    return (
+      this.db
+        .prepare(
+          `SELECT * FROM seat_rotations WHERE subject='worker' AND state IN ('superseded','deferred')
+            AND json_extract(workspace, '$.mode')='transferred'
+            AND json_extract(workspace, '$.step') NOT IN ('returned','stranded')`,
+        )
+        .all() as RotationRow[]
+    ).map(rotation);
   }
 
   /** Record the workspace step of an uncommitted worker rotation. */

@@ -349,6 +349,75 @@ describe('giving the workspace back', () => {
   });
 });
 
+describe('a give-back that fails or is interrupted', () => {
+  it('is retried every tick after a cancel until custody is back, never forgotten', async () => {
+    const rotation = await flushed();
+    start.mockImplementationOnce(async () => {
+      throw new Error('launch failed');
+    });
+    await service.tick();
+    vi.mocked(custody.port.giveBack).mockImplementationOnce(() => {
+      throw new Error('database is locked');
+    });
+    service.cancelWorkerRotation('cos', 'w1');
+    expect(seats.rotation(rotation.id).state).toBe('superseded');
+    expect(custody.owner).toEqual({ kind: 'rotation', id: rotation.id });
+    expect(seats.workerWorkspace(rotation.id)).toMatchObject({ step: 'recorded' });
+    expect(workspaceIncidents()).toHaveLength(1);
+    // A restart (or the next tick) repairs it.
+    restart();
+    await service.tick();
+    expect(custody.owner).toEqual({ kind: 'chat', id: 'w1' });
+    expect(seats.workerWorkspace(rotation.id)).toMatchObject({ step: 'returned' });
+    await service.tick();
+    expect(custody.port.giveBack).toHaveBeenCalledTimes(2);
+  });
+
+  it('is completed before a deferred rotation transfers again under its next identity', async () => {
+    const rotation = await flushed();
+    start.mockImplementation(async () => {
+      throw new Error('launch failed');
+    });
+    inspect.mockResolvedValue({ childSessionId: null, state: 'resumable' });
+    await service.tick();
+    clock.value += 31 * MIN;
+    // The process stops inside the give-back of the deferral.
+    vi.mocked(custody.port.giveBack).mockImplementationOnce(() => {
+      throw new Error('process died');
+    });
+    await service.tick();
+    expect(seats.rotation(rotation.id).state).toBe('deferred');
+    expect(custody.owner).toEqual({ kind: 'rotation', id: rotation.id });
+    start.mockImplementation(prepares);
+    clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+    await service.tick();
+    report('w1');
+    flushStates.set(derivedUuid(`${rotation.id}:flush:2`), 'settled');
+    await service.tick();
+    expect(custody.returns).toBe(1);
+    expect(custody.releases).toBe(2);
+    expect(custody.owner).toEqual({ kind: 'chat', id: SUCCESSOR });
+    expect(start.mock.calls.at(-1)![0].workspace?.holder).toBe(`${rotation.id}:attempt-2`);
+  });
+
+  it('leaves the tree with a successor that already ran (stranded), reported once and never retried', async () => {
+    const rotation = await flushed();
+    start.mockImplementationOnce(async () => {
+      throw new Error('launch failed');
+    });
+    await service.tick();
+    vi.mocked(custody.port.giveBack).mockImplementation(() => {
+      throw new WorkspaceTransferError('owner_running', 'the successor already ran');
+    });
+    service.cancelWorkerRotation('cos', 'w1');
+    await service.tick();
+    await service.tick();
+    expect(custody.port.giveBack).toHaveBeenCalledTimes(1);
+    expect(seats.workerWorkspace(rotation.id)).toMatchObject({ step: 'stranded' });
+    expect(String(workspaceIncidents()[0]!.data.action)).toContain('already ran');
+  });
+});
+
 describe('a restart between steps resumes through the rotation only', () => {
   it('released → recorded: the git state is recorded after the restart, without a second release', async () => {
     const rotation = await flushed();

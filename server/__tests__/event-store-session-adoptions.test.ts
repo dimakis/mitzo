@@ -150,6 +150,34 @@ it('hands the tree along the chain only from its holder, and a give-back restore
   reopened.close();
 });
 
+it('lets the custody owner check the event-store holder before it moves anything', () => {
+  const { db, path } = upgraded();
+  db.close();
+  const events = new EventStore(path);
+  expect(() => events.assertSessionAdoptableFrom('ws-1', 'session-1', 'succ-a')).not.toThrow();
+  expect(() => events.assertSessionAdoptableFrom('ws-1', 'someone', 'succ-a')).toThrow(
+    /Another ordinary session/,
+  );
+  events.close();
+  const raw = new Database(path);
+  adopt(raw, {
+    operation: 'op-a',
+    session: 'succ-a',
+    holder: 'rotation-1',
+    predecessor: 'session-1',
+  });
+  raw.close();
+  const reopened = new EventStore(path);
+  // The adopting successor itself (a resumed launch) and its holder are accepted...
+  expect(() => reopened.assertSessionAdoptableFrom('ws-1', 'session-1', 'succ-a')).not.toThrow();
+  expect(() => reopened.assertSessionAdoptableFrom('ws-1', 'succ-a', 'succ-b')).not.toThrow();
+  // ...a stale or concurrent holder is refused.
+  expect(() => reopened.assertSessionAdoptableFrom('ws-1', 'session-1', 'succ-b')).toThrow(
+    /Another session adoption/,
+  );
+  reopened.close();
+});
+
 it('refuses an ordinary preparation racing an adoption of the same tree, either way round', () => {
   const { db } = upgraded();
   // Adoption first: no ordinary preparation may then claim the tree.

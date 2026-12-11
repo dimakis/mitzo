@@ -3844,6 +3844,37 @@ export class EventStore {
   }
 
   /**
+   * Read-only twin of the `ordinary_session_adoptions_holder` trigger, for the
+   * custody owner to refuse before it moves anything: whether `successor` may
+   * adopt `workspaceId` from `predecessor` (or already did). Throws when not.
+   */
+  assertSessionAdoptableFrom(workspaceId: string, predecessor: string, successor: string): void {
+    const db = this.db!;
+    const active = db
+      .prepare(
+        "SELECT session_id FROM ordinary_session_adoptions WHERE workspace_id=? AND state='active'",
+      )
+      .get(workspaceId) as { session_id: string } | undefined;
+    if (active) {
+      if (active.session_id === predecessor || active.session_id === successor) return;
+      throw Error('Another session adoption holds this workspace');
+    }
+    if (
+      db
+        .prepare(
+          "SELECT 1 FROM ordinary_session_adoptions WHERE workspace_id=? AND state='released'",
+        )
+        .get(workspaceId)
+    )
+      throw Error('This workspace was handed on without a current holder');
+    const prepared = db
+      .prepare('SELECT session_id FROM ordinary_session_preparations WHERE workspace_id=?')
+      .get(workspaceId) as { session_id: string } | undefined;
+    if (prepared && prepared.session_id !== predecessor)
+      throw Error('Another ordinary session holds this workspace');
+  }
+
+  /**
    * A rotation successor that ran nothing gave its workspace back
    * ("Workspace transfer", step 4): its adoption is returned and the one it
    * replaced (if any) holds the tree again. Idempotent.
