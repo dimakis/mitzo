@@ -7,12 +7,15 @@ import {
   SeatUpdateInput,
   SeatWorkerRetirementPolicy,
 } from '@mitzo/protocol';
+import Database from 'better-sqlite3';
 import { PR_WATCH_AUTHOR, ROTATION_AUTHOR, SeatError, SeatStore } from '../seat-store.js';
+import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
 
 // Worker retirement (term 8 of the Mitzo seat, relaying Dimitri's 10 Dec 2026
 // ask to clear superseded workers from the list): lineage records, the
 // host-only `rotation` author, and the former-worker role.
 let dir: string;
+let path: string;
 let store: SeatStore;
 let clock = 1_000;
 const uuid = () => crypto.randomUUID();
@@ -55,7 +58,8 @@ const retire = (chatId: string, requestId = uuid()) =>
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'seat-worker-retirement-'));
-  store = new SeatStore(join(dir, 'seats.db'), () => ++clock);
+  path = join(dir, 'seats.db');
+  store = new SeatStore(path, () => ++clock);
   store.createSeat({ id: 'cos', title: 'Mitzo', telosItemId: '9023449ff7a06d01' });
   store.startTerm({
     seatId: 'cos',
@@ -68,6 +72,7 @@ beforeEach(() => {
     store.registerWorker({ seatId: 'cos', chatId, role: 'implementer', requestId: uuid() });
 });
 afterEach(() => {
+  installSeatTermGuard(undefined);
   store.close();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -322,5 +327,43 @@ describe('lineage', () => {
     expect(store.workerSuccessor('w1')).toBeNull();
     retire('w1');
     expect(store.workerSuccessor('w1')).toBeNull();
+  });
+
+  it('walks predecessors nearest first and stops at a cycle', () => {
+    // Successions are written by the rotation commit (a later slice); seed them here.
+    const db = new Database(path);
+    const insert = db.prepare(
+      "INSERT INTO seat_worker_lineage VALUES ('cos', ?, ?, NULL, 'rotation', ?)",
+    );
+    insert.run('a', 'b', 1);
+    insert.run('b', 'c', 2);
+    insert.run('c', 'a', 3);
+    db.close();
+    expect(store.workerPredecessors('c')).toEqual(['b', 'a']);
+    expect(store.workerSuccessor('a')).toBe('b');
+  });
+});
+
+describe('retired workers are not live seat chats', () => {
+  beforeEach(() => installSeatTermGuard(store));
+
+  it('an idle-retired worker is an ordinary chat again: writable, and messages reach it unchanged', () => {
+    retire('w1');
+    expect(() => assertSeatTermWritable('w1')).not.toThrow();
+    const send = { operation: 'send', recipientConversationId: 'w1', text: 'hi' };
+    expect(routeSeatSend(send)).toEqual(send);
+    expect(store.routeRecipient('w1')).toBeNull();
+  });
+
+  it('a rotated worker is read-only and names its successor', () => {
+    retire('w1');
+    const db = new Database(path);
+    db.prepare(
+      "UPDATE seat_worker_lineage SET to_chat_id='w9', reason='rotation' WHERE from_chat_id='w1'",
+    ).run();
+    db.close();
+    expect(() => assertSeatTermWritable('w1')).toThrow(
+      'This chat was a Mitzo worker and was rotated. Continue in its successor: /chat/w9',
+    );
   });
 });

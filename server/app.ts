@@ -153,6 +153,7 @@ import {
   waitForReattachedCodexRuntime,
 } from './codex-capacity-reattachment.js';
 import {
+  mergeQueueKey,
   seatLedgerHealth,
   type AccountBinding,
   type ServiceHealthPayload,
@@ -202,6 +203,7 @@ import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
 import { needsYouView } from './seat-needs-you.js';
 import {
+  chatRuntimeState,
   createSeatPrFeed,
   mergeReadyItems,
   withWorkerRuntime,
@@ -215,6 +217,11 @@ import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-r
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import {
+  orphanedPrItems,
+  SeatWorkerRetirementService,
+  type SeatWorkerRetirementPorts,
+} from './seat-worker-retirement.js';
 import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
@@ -6226,14 +6233,39 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
 scheduleSeatFeedSync(5000);
 const seatLedgerView = (seatId: string, ledger: StoredSeatLedgerName) =>
   withWorkerRuntime(seatStore, seatChatRuntime, seatId, seatStore.ledger(seatId, ledger));
+/** Idle worker retirement and orphaned PRs (seat-worker-retirement.ts). */
+const seatRetirementPorts: SeatWorkerRetirementPorts = {
+  seats: seatStore,
+  state: (chatId) => chatRuntimeState(seatChatRuntime, chatId),
+  watches: (chatId) =>
+    eventStore.prMonitor
+      .list('ordinary:user', chatId)
+      .filter((view) => view.subscription.lifecycle === 'watching')
+      .map(({ subscription: { github } }) =>
+        mergeQueueKey(`${github.owner}/${github.name}`, github.pr),
+      ),
+  liveTimers: (chatId) => {
+    const prompts = peekSessionPrompts();
+    // Timers unknown before the prompt queue starts: keep the worker, never guess.
+    if (!prompts) return 1;
+    return prompts
+      .list(chatId)
+      .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status)).length;
+  },
+  changed: () => {
+    sseRegistry.broadcast('seats_changed', {});
+    // A closed worker row or a moved owner changes what the Merge queue feeds.
+    scheduleSeatFeedSync();
+  },
+};
 const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
   needsYouView({
     seatId,
     seats: seatStore,
     inbox: notificationCenter,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
-    seatItems: ({ termChats, workerChats, now }) =>
-      mergeReadyItems({
+    seatItems: ({ termChats, workerChats, now }) => [
+      ...mergeReadyItems({
         seatId,
         seats: seatStore,
         runtime: seatChatRuntime,
@@ -6242,6 +6274,8 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
         workerChats,
         now,
       }),
+      ...orphanedPrItems({ seatId, ports: seatRetirementPorts, now }),
+    ],
     blockedTimers: () => {
       try {
         return peekSessionPrompts()?.resumableTimers() ?? [];
@@ -6325,6 +6359,7 @@ installSeatLedgerRuntime({
 installSeatTermGuard(seatStore);
 // Automatic term rotation starts with the prompt queue it moves check-ins in.
 let seatRotation: SeatRotationService | undefined;
+let seatRetirement: SeatWorkerRetirementService | undefined;
 export function startSeatRotation(prompts: SessionPromptService) {
   if (seatRotation) return seatRotation;
   const runtime = createSeatRotationRuntime({
@@ -6344,11 +6379,16 @@ export function startSeatRotation(prompts: SessionPromptService) {
   prompts.setSeatHooks(runtime.hooks);
   seatRotation = runtime.service;
   seatRotation.start();
+  // Retirement reads timers from the same prompt queue, so it starts with it.
+  seatRetirement = new SeatWorkerRetirementService(seatRetirementPorts);
+  seatRetirement.start();
   return seatRotation;
 }
 export function stopSeatRotation() {
   seatRotation?.close();
   seatRotation = undefined;
+  seatRetirement?.close();
+  seatRetirement = undefined;
 }
 mountObservedRouter(
   app,
