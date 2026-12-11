@@ -428,7 +428,10 @@ export class SeatStore {
       CREATE INDEX IF NOT EXISTS seat_compactions_seat ON seat_compactions(seat_id, id);
       CREATE TABLE IF NOT EXISTS seat_worker_lineage (
         seat_id TEXT NOT NULL REFERENCES seats(id), from_chat_id TEXT PRIMARY KEY,
-        to_chat_id TEXT, rotation_id TEXT, reason TEXT NOT NULL, at INTEGER NOT NULL
+        to_chat_id TEXT, rotation_id TEXT, reason TEXT NOT NULL, at INTEGER NOT NULL,
+        -- The retired row as it was (JSON {data, label}) and a later resume, so an
+        -- idle-retired worker comes back unchanged when it is messaged.
+        row TEXT, resumed_at INTEGER, resumed_by TEXT
       );
       CREATE INDEX IF NOT EXISTS seat_worker_lineage_to ON seat_worker_lineage(to_chat_id);
     `);
@@ -1990,19 +1993,20 @@ export class SeatStore {
         'PR Watch writes only Merge queue rows keyed by their own pull request',
         { seat: input.seatId, ledger },
       );
-    // Rotation closes worker rows and moves Merge queue owners; nothing else.
+    // Rotation closes or reopens Workers rows and moves Merge queue owners;
+    // nothing else (its store methods decide which rows).
     if (
       input.system === ROTATION_AUTHOR &&
       (input.operator ||
         input.chatId !== ROTATION_AUTHOR ||
         !(
-          (ledger === 'workers' && entries.every((entry) => entry.op === 'close')) ||
+          ledger === 'workers' ||
           (ledger === 'merge_queue' && entries.every((entry) => entry.op === 'upsert'))
         ))
     )
       throw new SeatError(
         'ledger_writer_unauthorized',
-        'Rotation closes Workers rows and moves Merge queue owners only',
+        'Rotation writes Workers rows and moves Merge queue owners only',
         { seat: input.seatId, ledger },
       );
     if (new Set(entries.map((entry) => entry.key)).size !== entries.length)
@@ -2356,6 +2360,24 @@ export class SeatStore {
   }
 
   private lineageRow(chatId: string): SeatWorkerRetirement | null {
+    const row = this.workerLineage(chatId);
+    if (!row) return null;
+    return {
+      seat: row.seat,
+      chatId: row.chatId,
+      successorChatId: row.successorChatId,
+      rotationId: row.rotationId,
+      reason: row.reason,
+      at: row.at,
+    };
+  }
+
+  /** The chat's lineage record as stored, with its latest resume (history). */
+  workerLineage(
+    chatId: string,
+  ):
+    | (SeatWorkerRetirement & { resumedAt: number | null; resumedBy: 'user' | 'peer' | null })
+    | null {
     const row = this.db
       .prepare('SELECT * FROM seat_worker_lineage WHERE from_chat_id=?')
       .get(chatId) as
@@ -2366,6 +2388,8 @@ export class SeatStore {
           rotation_id: string | null;
           reason: SeatWorkerRetirementReason;
           at: number;
+          resumed_at: number | null;
+          resumed_by: 'user' | 'peer' | null;
         }
       | undefined;
     return row
@@ -2376,8 +2400,62 @@ export class SeatStore {
           rotationId: row.rotation_id,
           reason: row.reason,
           at: row.at,
+          resumedAt: row.resumed_at,
+          resumedBy: row.resumed_by,
         }
       : null;
+  }
+
+  /**
+   * A worker retired while idle stays resumable: when the operator or a peer
+   * messages it, its Workers row reopens as it was at retirement (reporting to
+   * the current term) and its lineage records the resume. Returns null, and
+   * changes nothing, for a member, a chat that never retired, a rotated
+   * predecessor (its successor continues the work) or an archived seat.
+   */
+  resumeRetiredWorker(input: { chatId: string; by: 'user' | 'peer' }): SeatWorkerRetirement | null {
+    return this.db
+      .transaction(() => {
+        const retirement = this.retiredWorker(input.chatId);
+        if (!retirement || retirement.successorChatId || retirement.reason !== 'idle') return null;
+        const seat = this.seat(retirement.seat);
+        if (seat.archivedAt !== null) return null;
+        const stored = this.db
+          .prepare('SELECT row FROM seat_worker_lineage WHERE from_chat_id=?')
+          .get(input.chatId) as { row: string | null };
+        const snapshot = stored.row
+          ? (JSON.parse(stored.row) as { data: Record<string, unknown>; label?: SeatLabel })
+          : null;
+        this.append({
+          seatId: seat.id,
+          ledger: 'workers',
+          chatId: ROTATION_AUTHOR,
+          system: ROTATION_AUTHOR,
+          expectedRevision: this.ledgerRevisions(seat.id).workers,
+          // One resume per retirement: a repeated message replays it.
+          requestId: derivedRequestId(`worker-resume:${input.chatId}:${retirement.at}`),
+          source: `Worker ${input.chatId} resumed: ${input.by === 'user' ? 'the operator' : 'a peer'} messaged it after its idle retirement`,
+          entries: [
+            {
+              key: input.chatId,
+              ...(snapshot?.label ? { label: snapshot.label } : {}),
+              data: {
+                role: 'worker',
+                owns: [],
+                ...snapshot?.data,
+                chatId: input.chatId,
+                state: 'idle',
+                ...(seat.currentTerm ? { reportsTo: seat.currentTerm.chatId } : {}),
+              },
+            },
+          ],
+        });
+        this.db
+          .prepare('UPDATE seat_worker_lineage SET resumed_at=?, resumed_by=? WHERE from_chat_id=?')
+          .run(this.now(), input.by, input.chatId);
+        return retirement;
+      })
+      .immediate();
   }
 
   /** The chat that continues this worker after a rotation, or null. */
@@ -2430,7 +2508,10 @@ export class SeatStore {
         if (replay && prior?.seat === seat.id)
           return { status: 'replayed' as const, retirement: prior, handedToTerm: [] };
         this.assertActive(seat);
-        if (!this.ledger(seat.id, 'workers').entries.some((row) => row.key === input.chatId))
+        const retiring = this.ledger(seat.id, 'workers').entries.find(
+          (row) => row.key === input.chatId,
+        );
+        if (!retiring)
           throw new SeatError('seat_membership_missing', 'This chat is not a worker of the seat', {
             seat: seat.id,
             chatId: input.chatId,
@@ -2485,12 +2566,20 @@ export class SeatStore {
         });
         this.db
           .prepare(
-            `INSERT INTO seat_worker_lineage (seat_id, from_chat_id, to_chat_id, rotation_id, reason, at)
-             VALUES (?,?,NULL,NULL,?,?)
+            `INSERT INTO seat_worker_lineage
+               (seat_id, from_chat_id, to_chat_id, rotation_id, reason, at, row, resumed_at, resumed_by)
+             VALUES (?,?,NULL,NULL,?,?,?,NULL,NULL)
              ON CONFLICT(from_chat_id) DO UPDATE SET seat_id=excluded.seat_id, to_chat_id=NULL,
-               rotation_id=NULL, reason=excluded.reason, at=excluded.at`,
+               rotation_id=NULL, reason=excluded.reason, at=excluded.at, row=excluded.row,
+               resumed_at=NULL, resumed_by=NULL`,
           )
-          .run(seat.id, input.chatId, input.reason, at);
+          .run(
+            seat.id,
+            input.chatId,
+            input.reason,
+            at,
+            JSON.stringify({ data: retiring.data, label: retiring.label }),
+          );
         return {
           status: 'retired' as const,
           retirement: this.lineageRow(input.chatId)!,

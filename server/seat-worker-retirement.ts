@@ -31,6 +31,10 @@ export interface SeatWorkerRetirementPorts {
   watches(chatId: string): string[];
   /** Active, paused or blocked timers that will prompt the chat. */
   liveTimers(chatId: string): number;
+  /** Chats with an open Needs you item for the operator (approval, question,
+   * Inbox): they wait on a decision. Read once per seat per sweep, and only
+   * when a worker could otherwise retire. */
+  needsYouChats?(seatId: string): ReadonlySet<string>;
   changed?(seatId: string): void;
   now?(): number;
 }
@@ -38,6 +42,13 @@ export interface SeatWorkerRetirementPorts {
 type QueueRow = SeatLedgerEntry<'merge_queue'>;
 const FINISHED = new Set(['merged', 'dropped']);
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+/**
+ * A Workers row whose next step is the operator's ("Dimitri: review mockups
+ * and pick a direction", term 8 of the Mitzo seat, 10 Dec 2026) waits on a
+ * decision, so the worker is never retired. Rows name the operator by role or
+ * by name.
+ */
+const OPERATOR_STEP = /\b(operator|dimitri|user|you)\b/i;
 
 function requestId(seed: string) {
   const hex = createHash('sha256').update(seed).digest('hex');
@@ -134,9 +145,11 @@ export class SeatWorkerRetirementService {
         continue;
       }
       let wrote = false;
+      let waiting: ReadonlySet<string> | undefined;
+      const needsYou = () => (waiting ??= this.ports.needsYouChats?.(seat.id) ?? new Set());
       for (const chatId of rows) {
         try {
-          wrote = this.worker(this.ports.seats.seat(seat.id), chatId) || wrote;
+          wrote = this.worker(this.ports.seats.seat(seat.id), chatId, needsYou) || wrote;
         } catch (error) {
           log.error('Worker retirement failed for one worker', {
             stage: 'worker_retirement',
@@ -152,7 +165,7 @@ export class SeatWorkerRetirementService {
   }
 
   /** Retire, hand over, or keep one worker. True when a ledger changed. */
-  private worker(seat: SeatRecord, chatId: string): boolean {
+  private worker(seat: SeatRecord, chatId: string, needsYou: () => ReadonlySet<string>): boolean {
     const { seats } = this.ports;
     const now = this.now();
     if (seats.openWorkerRotation(chatId)) return false;
@@ -165,6 +178,9 @@ export class SeatWorkerRetirementService {
     if (owned.length) return this.handOver(seat, chatId, now);
     if (this.ports.watches(chatId).length || this.ports.liveTimers(chatId) > 0) return false;
     const row = seats.ledger(seat.id, 'workers').entries.find((entry) => entry.key === chatId);
+    // Waiting on the operator: its next step is theirs, or a request is open.
+    if (row?.data.nextStep && OPERATOR_STEP.test(row.data.nextStep.who)) return false;
+    if (needsYou().has(chatId)) return false;
     const receipt = seats.retireWorker({
       seatId: seat.id,
       chatId,

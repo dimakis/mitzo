@@ -334,7 +334,7 @@ describe('lineage', () => {
     // Successions are written by the rotation commit (a later slice); seed them here.
     const db = new Database(path);
     const insert = db.prepare(
-      "INSERT INTO seat_worker_lineage VALUES ('cos', ?, ?, NULL, 'rotation', ?)",
+      "INSERT INTO seat_worker_lineage (seat_id, from_chat_id, to_chat_id, reason, at) VALUES ('cos', ?, ?, 'rotation', ?)",
     );
     insert.run('a', 'b', 1);
     insert.run('b', 'c', 2);
@@ -376,12 +376,64 @@ describe('the chat list flag', () => {
 describe('retired workers are not live seat chats', () => {
   beforeEach(() => installSeatTermGuard(store));
 
-  it('an idle-retired worker is an ordinary chat again: writable, and messages reach it unchanged', () => {
-    retire('w1');
+  const report = (chatId: string, data: Record<string, unknown>) =>
+    store.append({
+      seatId: 'cos',
+      ledger: 'workers',
+      chatId,
+      expectedRevision: store.ledger('cos', 'workers').revision,
+      requestId: uuid(),
+      source: 'worker report',
+      entries: [{ key: chatId, data: { chatId, role: 'implementer', state: 'idle', ...data } }],
+    });
+  const row = (chatId: string) =>
+    store.ledger('cos', 'workers').entries.find((entry) => entry.key === chatId);
+
+  it('a user send resumes an idle-retired worker: its row reopens as it was, and lineage notes it', () => {
+    report('w1', { task: 'Design mockups', owns: ['mockups'], lastReport: 'Shared v3' });
+    const { retirement } = retire('w1');
     expect(() => assertSeatTermWritable('w1')).not.toThrow();
+    expect(row('w1')?.data).toMatchObject({
+      chatId: 'w1',
+      task: 'Design mockups',
+      owns: ['mockups'],
+      lastReport: 'Shared v3',
+      reportsTo: 'term-1',
+    });
+    expect(row('w1')?.updatedBy).toBe(ROTATION_AUTHOR);
+    expect(store.retiredWorker('w1')).toBeNull();
+    expect(store.chatRole('w1')).toBeNull();
+    expect(store.workerLineage('w1')).toMatchObject({
+      reason: 'idle',
+      at: retirement.at,
+      resumedBy: 'user',
+    });
+    // Resumed: an ordinary worker that can report again, and retire again later.
+    expect(report('w1', { lastReport: 'Back on it' }).status).toBe('appended');
+    expect(retire('w1').status).toBe('retired');
+    expect(store.workerLineage('w1')?.resumedAt).toBeNull();
+  });
+
+  it('a peer message resumes an idle-retired worker and is delivered to it unchanged', () => {
+    retire('w1');
     const send = { operation: 'send', recipientConversationId: 'w1', text: 'hi' };
     expect(routeSeatSend(send)).toEqual(send);
+    expect(row('w1')).toBeDefined();
+    expect(store.workerLineage('w1')?.resumedBy).toBe('peer');
     expect(store.routeRecipient('w1')).toBeNull();
+  });
+
+  it('a resume is a no-op for members, strangers and rotated predecessors', () => {
+    expect(store.resumeRetiredWorker({ chatId: 'w1', by: 'user' })).toBeNull();
+    expect(store.resumeRetiredWorker({ chatId: 'stranger', by: 'user' })).toBeNull();
+    retire('w2');
+    const db = new Database(path);
+    db.prepare(
+      "UPDATE seat_worker_lineage SET to_chat_id='w9', reason='rotation' WHERE from_chat_id='w2'",
+    ).run();
+    db.close();
+    expect(store.resumeRetiredWorker({ chatId: 'w2', by: 'user' })).toBeNull();
+    expect(row('w2')).toBeUndefined();
   });
 
   it('a rotated worker is read-only and names its successor', () => {

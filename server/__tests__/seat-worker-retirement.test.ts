@@ -22,6 +22,7 @@ let clock: { value: number };
 let runtime: Map<string, { state: 'busy' | 'idle' | 'offline'; lastActivityAt: number | null }>;
 let watches: Map<string, string[]>;
 let timers: Map<string, number>;
+let needsYou: Set<string>;
 let changed: ReturnType<typeof vi.fn<(seatId: string) => void>>;
 let service: SeatWorkerRetirementService;
 let ports: SeatWorkerRetirementPorts;
@@ -48,6 +49,7 @@ beforeEach(() => {
   runtime = new Map();
   watches = new Map();
   timers = new Map();
+  needsYou = new Set();
   changed = vi.fn<(seatId: string) => void>();
   ports = {
     seats,
@@ -57,6 +59,7 @@ beforeEach(() => {
     }),
     watches: (chatId) => watches.get(chatId) ?? [],
     liveTimers: (chatId) => timers.get(chatId) ?? 0,
+    needsYouChats: () => needsYou,
     changed,
     now: () => clock.value,
   };
@@ -177,6 +180,78 @@ describe('idle retirement sweep', () => {
     service.sweep();
     expect(retire).toHaveBeenCalledTimes(3);
     expect(workers()).toEqual(['w1']);
+  });
+});
+
+describe('who is never retired', () => {
+  it('never touches the seat term, idle for hours between check-ins', () => {
+    runtime.set('term-1', { state: 'idle', lastActivityAt: clock.value });
+    clock.value += 10 * HOUR;
+    service.sweep();
+    expect(seats.seat('cos').currentTerm?.chatId).toBe('term-1');
+    expect(seats.chatRole('term-1')?.role).toBe('term');
+    expect(seats.retiredWorker('term-1')).toBeNull();
+  });
+
+  it('keeps a worker waiting on the operator, or with an open Needs you item', () => {
+    // Design worker 515598c2 on 10 Dec: idle, no PRs, waiting for a decision.
+    seats.append({
+      seatId: 'cos',
+      ledger: 'workers',
+      chatId: 'w1',
+      expectedRevision: seats.ledger('cos', 'workers').revision,
+      requestId: randomUUID(),
+      source: 'worker report',
+      entries: [
+        {
+          key: 'w1',
+          data: {
+            chatId: 'w1',
+            role: 'Design',
+            state: 'idle',
+            nextStep: { who: 'Dimitri', what: 'review mockups and pick a direction' },
+          },
+        },
+      ],
+    });
+    seats.append({
+      seatId: 'cos',
+      ledger: 'workers',
+      chatId: 'w2',
+      expectedRevision: seats.ledger('cos', 'workers').revision,
+      requestId: randomUUID(),
+      source: 'worker report',
+      entries: [
+        {
+          key: 'w2',
+          data: {
+            chatId: 'w2',
+            role: 'Spec',
+            state: 'idle',
+            nextStep: { who: 'operator', what: 'approve the spec' },
+          },
+        },
+      ],
+    });
+    needsYou.add('w3');
+    clock.value += 3 * HOUR;
+    service.sweep();
+    expect(workers()).toEqual(['w1', 'w2', 'w3']);
+    // Once the decision is made and nothing waits, the next sweep retires them.
+    needsYou.clear();
+    for (const chatId of ['w1', 'w2'])
+      seats.append({
+        seatId: 'cos',
+        ledger: 'workers',
+        chatId,
+        expectedRevision: seats.ledger('cos', 'workers').revision,
+        requestId: randomUUID(),
+        source: 'worker report',
+        entries: [{ key: chatId, data: { chatId, role: 'done', state: 'idle' } }],
+      });
+    clock.value += 3 * HOUR;
+    service.sweep();
+    expect(workers()).toEqual([]);
   });
 });
 

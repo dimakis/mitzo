@@ -6275,6 +6275,14 @@ const seatRetirementPorts: SeatWorkerRetirementPorts = {
       .list(chatId)
       .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status)).length;
   },
+  // Requests waiting on the operator (Inbox approvals, questions, timers to
+  // resume); the seat-derived PR items are about rows, not decisions.
+  needsYouChats: (seatId) =>
+    new Set(
+      seatNeedsYou(seatId, 'seat')
+        .items.filter((item) => item.kind !== 'merge_ready' && item.kind !== 'orphaned_prs')
+        .flatMap((item) => (item.chat ? [item.chat.id] : [])),
+    ),
   changed: () => {
     sseRegistry.broadcast('seats_changed', {});
     // A closed worker row or a moved owner changes what the Merge queue feeds.
