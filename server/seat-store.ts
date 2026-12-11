@@ -126,6 +126,8 @@ export class SeatError extends Error {
 }
 
 export type SeatRole = 'term' | 'former_term' | 'worker';
+/** What brought an idle-retired worker back: it ran a turn, or reported its own row. */
+export type SeatWorkerResumeCause = 'activity' | 'report';
 export type LedgerRevisions = Record<StoredSeatLedgerName, number>;
 
 export interface AppendReceipt {
@@ -2062,8 +2064,7 @@ export class SeatStore {
           };
         }
         const role = this.memberships(input.chatId).find((entry) => entry.seat === seat.id)?.role;
-        const ownReport =
-          role === 'worker' &&
+        const ownShape =
           ledger === 'workers' &&
           entries.every(
             (entry) =>
@@ -2071,8 +2072,19 @@ export class SeatStore {
               entry.key === input.chatId &&
               (entry.data as { chatId: string }).chatId === input.chatId,
           );
+        const retirement = role ? null : this.retiredWorker(input.chatId);
+        const retired = retirement?.seat === seat.id;
+        // A worker retired while idle that reports its own row is at work
+        // again: the report reopens its row (the turn that wrote it was admitted).
+        const resuming =
+          retired &&
+          retirement!.reason === 'idle' &&
+          !retirement!.successorChatId &&
+          ownShape &&
+          !input.operator &&
+          !input.system;
+        const ownReport = (role === 'worker' || resuming) && ownShape;
         if (role !== 'term' && !ownReport && !input.operator && !input.system) {
-          const retired = !role && this.retiredWorker(input.chatId)?.seat === seat.id;
           throw new SeatError(
             'ledger_writer_unauthorized',
             role === 'worker'
@@ -2080,7 +2092,9 @@ export class SeatStore {
               : role === 'former_term'
                 ? 'A former term is read-only history'
                 : retired
-                  ? 'This chat was a worker of the seat and was retired; it is read-only history'
+                  ? retirement!.successorChatId
+                    ? 'This chat was a worker of the seat and was rotated; it is read-only history'
+                    : 'A retired worker may report only its own Workers row, which brings it back'
                   : 'Only the seat term and its workers write ledgers',
             {
               seat: seat.id,
@@ -2304,6 +2318,12 @@ export class SeatStore {
               ('label' in entry && entry.label) || seat.seatClass,
             );
           }
+        if (resuming)
+          this.db
+            .prepare(
+              "UPDATE seat_worker_lineage SET resumed_at=?, resumed_by='report' WHERE from_chat_id=?",
+            )
+            .run(at, input.chatId);
         return {
           status: 'appended',
           seat: seat.id,
@@ -2386,7 +2406,7 @@ export class SeatStore {
   workerLineage(
     chatId: string,
   ):
-    | (SeatWorkerRetirement & { resumedAt: number | null; resumedBy: 'user' | 'peer' | null })
+    | (SeatWorkerRetirement & { resumedAt: number | null; resumedBy: SeatWorkerResumeCause | null })
     | null {
     const row = this.db
       .prepare('SELECT * FROM seat_worker_lineage WHERE from_chat_id=?')
@@ -2399,7 +2419,7 @@ export class SeatStore {
           reason: SeatWorkerRetirementReason;
           at: number;
           resumed_at: number | null;
-          resumed_by: 'user' | 'peer' | null;
+          resumed_by: SeatWorkerResumeCause | null;
         }
       | undefined;
     return row
@@ -2416,14 +2436,30 @@ export class SeatStore {
       : null;
   }
 
+  /** Workers of this seat retired while idle and not back yet (the sweep's resume check). */
+  idleRetiredWorkers(seatId: string): SeatWorkerRetirement[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT from_chat_id FROM seat_worker_lineage WHERE seat_id=? AND reason='idle' AND to_chat_id IS NULL",
+        )
+        .all(seatId) as { from_chat_id: string }[]
+    ).flatMap((row) => this.retiredWorker(row.from_chat_id) ?? []);
+  }
+
   /**
-   * A worker retired while idle stays resumable: when the operator or a peer
-   * messages it, its Workers row reopens as it was at retirement (reporting to
-   * the current term) and its lineage records the resume. Returns null, and
+   * A worker retired while idle stays resumable. Once it is used again (it ran
+   * a turn, seen by the retirement sweep, or it reports its own row), its
+   * Workers row reopens as it was at retirement (reporting to the current
+   * term) and its lineage records the resume. Nothing happens before that, so
+   * a message refused before admission has no seat effect. Returns null, and
    * changes nothing, for a member, a chat that never retired, a rotated
    * predecessor (its successor continues the work) or an archived seat.
    */
-  resumeRetiredWorker(input: { chatId: string; by: 'user' | 'peer' }): SeatWorkerRetirement | null {
+  resumeRetiredWorker(input: {
+    chatId: string;
+    by: SeatWorkerResumeCause;
+  }): SeatWorkerRetirement | null {
     return this.db
       .transaction(() => {
         const retirement = this.retiredWorker(input.chatId);
@@ -2444,7 +2480,7 @@ export class SeatStore {
           expectedRevision: this.ledgerRevisions(seat.id).workers,
           // One resume per retirement: a repeated message replays it.
           requestId: derivedRequestId(`worker-resume:${input.chatId}:${retirement.at}`),
-          source: `Worker ${input.chatId} resumed: ${input.by === 'user' ? 'the operator' : 'a peer'} messaged it after its idle retirement`,
+          source: `Worker ${input.chatId} resumed after its idle retirement: it ${input.by === 'activity' ? 'ran a turn' : 'reported'}`,
           entries: [
             {
               key: input.chatId,

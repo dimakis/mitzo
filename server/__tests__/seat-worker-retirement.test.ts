@@ -3,12 +3,55 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PrMonitorObservation } from '@mitzo/protocol';
 import { PR_WATCH_AUTHOR, ROTATION_AUTHOR, SeatStore } from '../seat-store.js';
+import { createSeatPrFeed } from '../seat-pr-feed.js';
 import {
   orphanedPrItems,
   SeatWorkerRetirementService,
+  waitsOnOperator,
   type SeatWorkerRetirementPorts,
 } from '../seat-worker-retirement.js';
+
+/** A running PR Watch of an open PR, as PR Watch publishes it (seat-pr-feed.test.ts). */
+const watchOf = (chatId: string, pr: number) =>
+  ({
+    compactedEvents: 0,
+    baselinePending: false,
+    failureCount: 0,
+    events: [],
+    outbox: null,
+    refreshState: 'current',
+    diagnostic: null,
+    counters: { observations: 1, distinctEvents: 0, modelTurns: 0 },
+    subscription: {
+      id: `sub-${chatId}-${pr}`,
+      conversationId: chatId,
+      github: { owner: 'dimakis', name: 'mitzo', pr },
+      head: { sha: 'c'.repeat(40), baseSha: 'd'.repeat(40), generation: 1 },
+      watch: { id: '9c6bb0d4-081f-4f55-86f8-60c703452054', revision: 1, expiresAt: null },
+      autoFix: null,
+      merge: null,
+      lifecycle: 'watching',
+      lastSuccessfulRefreshAt: 1,
+    },
+    snapshot: {
+      title: `PR ${pr}`,
+      state: 'open',
+      headSha: 'c'.repeat(40),
+      baseSha: 'd'.repeat(40),
+      complete: true,
+      observedAt: 1,
+      ci: 'pending',
+      review: 'none',
+      verdict: null,
+      centaurIssues: 0,
+      gate: 'pending',
+      mergeable: true,
+      threads: 0,
+      openedAt: 1,
+    },
+  }) as unknown as PrMonitorObservation;
 
 // Worker retirement (term 8 of the Mitzo seat, relaying Dimitri's 10 Dec 2026
 // ask "get rid of superseded sessions from the workers list"). On 10 Dec about
@@ -193,8 +236,26 @@ describe('who is never retired', () => {
     expect(seats.retiredWorker('term-1')).toBeNull();
   });
 
+  it('names the operator only exactly: a role word or a configured name', () => {
+    for (const who of [
+      'operator',
+      'The operator',
+      'user',
+      'you',
+      'Dimitri',
+      'dimitri:',
+      'Dimitri (CoS)',
+    ])
+      expect(waitsOnOperator(who, ['Dimitri'])).toBe(true);
+    for (const who of ['user-research worker', 'your term', 'term', 'w2', 'Dimitri'])
+      expect(waitsOnOperator(who, who === 'Dimitri' ? [] : ['Dimitri'])).toBe(false);
+  });
+
   it('keeps a worker waiting on the operator, or with an open Needs you item', () => {
     // Design worker 515598c2 on 10 Dec: idle, no PRs, waiting for a decision.
+    seats.updateSeat('cos', {
+      workerRetirement: { mode: 'auto', idleMinutes: 120, operatorNames: ['Dimitri'] },
+    });
     seats.append({
       seatId: 'cos',
       ledger: 'workers',
@@ -255,20 +316,79 @@ describe('who is never retired', () => {
   });
 });
 
+describe('coming back after an idle retirement', () => {
+  it('reopens the row once the chat ran a turn after its retirement, under any policy', () => {
+    clock.value += 3 * HOUR;
+    service.sweep();
+    expect(workers()).toEqual([]);
+    const at = seats.retiredWorker('w1')!.at;
+    seats.updateSeat('cos', { workerRetirement: { mode: 'off', idleMinutes: 120 } });
+    changed.mockClear();
+    // A message that never ran a turn changes nothing.
+    runtime.set('w1', { state: 'offline', lastActivityAt: at });
+    service.sweep();
+    expect(workers()).toEqual([]);
+    runtime.set('w1', { state: 'idle', lastActivityAt: at + MIN });
+    service.sweep();
+    expect(workers()).toEqual(['w1']);
+    expect(seats.workerLineage('w1')?.resumedBy).toBe('activity');
+    expect(changed).toHaveBeenCalledWith('cos');
+  });
+
+  it('keeps a worker whose merged rows have no term to go to, without retrying each sweep', () => {
+    queueRow(1637, 'w1', { gate: 'merged', mergedAt: 1 });
+    seats.archiveSeat('cos');
+    seats.unarchiveSeat('cos');
+    const retire = vi.spyOn(seats, 'retireWorker');
+    clock.value += 3 * HOUR;
+    service.sweep();
+    service.sweep();
+    expect(retire.mock.calls.map(([input]) => input.chatId)).not.toContain('w1');
+    expect(workers()).toContain('w1');
+  });
+});
+
 describe('orphaned PRs of an offline worker', () => {
-  it('hands each open row to a live member watching the PR, keeping its hand fields', () => {
+  it('hands each open row to a live worker watching the PR, keeping its hand fields; never the term', () => {
     queueRow(1627, 'w1', { order: 2, note: 'CI flake B' });
     queueRow(1628, 'w1');
     quiet('w1');
     runtime.set('w2', { state: 'idle', lastActivityAt: clock.value + 3 * HOUR });
     watches.set('w2', ['dimakis/mitzo#1627']);
-    // The term watches too, but a worker is preferred.
+    // The term watches both, but would lose a row to the owner's own Watch.
     runtime.set('term-1', { state: 'idle', lastActivityAt: clock.value });
     watches.set('term-1', ['dimakis/mitzo#1627', 'dimakis/mitzo#1628']);
     clock.value += 2 * HOUR;
     service.sweep();
     expect(owner(1627)).toMatchObject({ ownerChatId: 'w2', order: 2, note: 'CI flake B' });
-    expect(owner(1628)).toMatchObject({ ownerChatId: 'term-1' });
+    expect(owner(1628)?.ownerChatId).toBe('w1');
+    expect(items()[0]?.detail).toContain('#1628');
+  });
+
+  it('a hand-over holds through a PR Watch sync while the old owner still watches the PR', () => {
+    const feed = createSeatPrFeed({ seats, now: () => clock.value });
+    const watching = [
+      watchOf('w1', 1627),
+      watchOf('w2', 1627),
+      watchOf('w1', 1628),
+      watchOf('term-1', 1628),
+    ];
+    for (const view of watching) feed.observed(view);
+    expect([owner(1627)?.ownerChatId, owner(1628)?.ownerChatId]).toEqual(['w1', 'w1']);
+    quiet('w1');
+    runtime.set('w2', { state: 'idle', lastActivityAt: clock.value + 3 * HOUR });
+    runtime.set('term-1', { state: 'idle', lastActivityAt: clock.value + 3 * HOUR });
+    watches.set('w2', ['dimakis/mitzo#1627']);
+    watches.set('term-1', ['dimakis/mitzo#1628']);
+    clock.value += 2 * HOUR;
+    service.sweep();
+    const revision = seats.ledger('cos', 'merge_queue').revision;
+    feed.sync(watching);
+    service.sweep();
+    feed.sync(watching);
+    expect([owner(1627)?.ownerChatId, owner(1628)?.ownerChatId]).toEqual(['w2', 'w1']);
+    // No flapping: nothing more was written after the one hand-over.
+    expect(seats.ledger('cos', 'merge_queue').revision).toBe(revision);
   });
 
   it('never re-owns a row to an offline member, and does not act on a live owner', () => {

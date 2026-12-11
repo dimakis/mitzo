@@ -24,7 +24,6 @@ import type { SessionPromptDelivery } from './session-prompt-store.js';
 import type { SessionLaunchAuthority, SessionLaunchPort } from './session-launch-service.js';
 import type { RetainedSessionLaunch } from './session-launch-store.js';
 import { readChatContext } from './chat-context-reading.js';
-import { resumeIfRetired } from './seat-term-guard.js';
 import { readPrMonitorExecution } from './pr-monitor-application.js';
 import { createLogger } from './logger.js';
 
@@ -367,11 +366,7 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
     changed: deps.changed,
   });
   const hooks: SessionPromptSeatHooks = {
-    // A queued message or timer to an idle-retired worker resumes it first.
-    route: (address) => {
-      resumeIfRetired(address, 'peer');
-      return seats.routeRecipient(address);
-    },
+    route: (address) => seats.routeRecipient(address),
     held: (delivery) => seatWorkerHeld(seats, delivery),
     prFollows: (subscriptionId, chatId) =>
       !!events.prMonitor.find('ordinary:user', chatId, subscriptionId),

@@ -875,4 +875,21 @@ describe('Workers runtime and Needs you', () => {
     expect(view.items.map((item) => item.id)).toEqual(['n1']);
     expect(view.unavailable).toEqual(['merge_ready']);
   });
+
+  it('keeps merge-ready items when the orphaned-PR source fails, marking only that one', () => {
+    const ready = { id: 'merge-ready:mitzo:w', kind: 'merge_ready', createdAt: 1 } as never;
+    const view = needsYouView({
+      seatId: 'mitzo',
+      seats: store,
+      inbox: { reconcile: () => undefined, store: { inboxFeed: () => ({ items: [], total: 0 }) } },
+      sessionTitle: () => undefined,
+      seatItems: () => [ready],
+      orphanedItems: () => {
+        throw new Error('PR Watch store unreadable');
+      },
+      now: 10,
+    });
+    expect(view.items.map((item) => item.id)).toEqual(['merge-ready:mitzo:w']);
+    expect(view.unavailable).toEqual(['orphaned_prs']);
+  });
 });
