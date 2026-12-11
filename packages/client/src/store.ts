@@ -25,6 +25,8 @@ import type {
   TransportResetReason,
 } from '@mitzo/protocol';
 import {
+  CHAT_MAX_WS_FRAME_BYTES,
+  chatWsFrameExceedsLimit,
   splitContextPrompt,
   RuntimeFailureSchema,
   runtimeFailureMessage,
@@ -573,6 +575,16 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
   const connection: ChatConnection = options.sseConfig
     ? new SseConnection({ ...options.sseConfig, sessionInterest })
     : new MitzoConnection({ ...options.wsConfig, sessionInterest });
+
+  /**
+   * Only the WebSocket transport is bound by the chat frame cap; SSE and the
+   * reviewed outbox post to REST routes that accept the full command budget.
+   */
+  const exceedsWsFrame = (msg: Record<string, unknown>) =>
+    !options.sseConfig && chatWsFrameExceedsLimit(JSON.stringify(msg));
+  const WS_FRAME_TOO_LARGE_ERROR = `This message is larger than the ${
+    CHAT_MAX_WS_FRAME_BYTES / (1024 * 1024)
+  } MB send limit. Remove some attachments or text and send it again.`;
 
   function retainSessionInterest(id: string) {
     if (!sessionInterests.has(id))
@@ -2015,6 +2027,16 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       };
 
       const msg = buildPayload();
+      const viaReviewedOutbox =
+        !!reviewedOutbox &&
+        msg.sessionId === null &&
+        (!!opts?.launchDraftId || hasReviewedSource(msg));
+      if (!viaReviewedOutbox && exceedsWsFrame(msg)) {
+        pendingOptimisticMessageIds.delete(clientMsgId);
+        set({ sendError: WS_FRAME_TOO_LARGE_ERROR });
+        settleDelivery(clientMsgId, 'failed');
+        return;
+      }
       if (
         opts?.launchDraftId &&
         options.launchDrafts &&
@@ -2116,6 +2138,12 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
       if (opts?.replyToMessageId) msg.replyToMessageId = opts.replyToMessageId;
 
       const reviewed = !!reviewedOutbox && msg.sessionId === null && hasReviewedSource(msg);
+      if (!reviewed && exceedsWsFrame(msg)) {
+        pendingOptimisticMessageIds.delete(clientMsgId);
+        set({ sendError: WS_FRAME_TOO_LARGE_ERROR });
+        settleDelivery(clientMsgId, 'failed');
+        return;
+      }
       const sent = reviewed
         ? reviewedAuthenticated && reviewedOutbox!.enqueue(msg, reviewedSendScope++)
         : connection.send(msg);

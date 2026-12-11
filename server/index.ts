@@ -64,7 +64,8 @@ import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'url';
 import { localHttpBaseUrl, localServerUsesTls } from './local-server-url.js';
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocket } from 'ws';
+import { createChatWebSocketServer, superviseChatSocket } from './chat-websocket.js';
 import { WsTransport } from './ws-transport.js';
 import { authenticateWs, registerAuthSession, setAuthRevocationStore } from './auth.js';
 import {
@@ -450,7 +451,7 @@ const USE_TLS = localServerUsesTls();
 const server = USE_TLS
   ? createHttpsServer({ cert: readFileSync(CERT_PATH), key: readFileSync(KEY_PATH) }, app)
   : createServer(app);
-const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+const wss = createChatWebSocketServer();
 
 // Declared early so broadcast closures can reference it safely (assigned after orchestrator init)
 // eslint-disable-next-line prefer-const
@@ -686,6 +687,11 @@ server.on('upgrade', async (req, socket, head) => {
       releaseTransportConnection(connId, authSession.id);
     });
     log.info('chat connected', { connectionId: connId });
+    superviseChatSocket(ws, socket, {
+      connectionId: connId,
+      intervalMs: HEARTBEAT_INTERVAL_MS,
+      log,
+    });
     routeWsClient(ws, connId);
   });
 });
@@ -792,10 +798,6 @@ function handleChatWsV2(ws: WebSocket, connectionId: string) {
   v2Sockets.add(ws);
   handleHello(connectionId, transport, v2Ctx);
 
-  const heartbeat = setInterval(() => {
-    if (ws.readyState === ws.OPEN) ws.ping();
-  }, HEARTBEAT_INTERVAL_MS);
-
   // Per-connection promise chain ensures FIFO ordering even when individual
   // dispatches are async (e.g. switch_session awaits SDK discovery).
   let dispatchChain = Promise.resolve();
@@ -816,7 +818,6 @@ function handleChatWsV2(ws: WebSocket, connectionId: string) {
   });
 
   ws.on('close', (code, reason) => {
-    clearInterval(heartbeat);
     v2Sockets.delete(ws);
 
     // Snapshot watched sessions before removing the connection — we need to
@@ -851,10 +852,6 @@ function handleChatWsV2(ws: WebSocket, connectionId: string) {
         },
       );
     }
-  });
-
-  ws.on('error', (err) => {
-    log.error('v2 ws error', { connectionId, error: err.message });
   });
 }
 
@@ -1038,12 +1035,6 @@ function handleChatWs(
   // Hydrate task board state
   const taskTree = taskStore.getTree();
   transport.send({ type: 'task_state', tasks: taskTree });
-
-  const heartbeat = setInterval(() => {
-    if (ws.readyState === ws.OPEN) {
-      ws.ping();
-    }
-  }, HEARTBEAT_INTERVAL_MS);
 
   const processMessage = async (raw: Buffer | ArrayBuffer | Buffer[]) => {
     let clientMsgId: string | undefined;
@@ -1384,7 +1375,6 @@ function handleChatWs(
   if (bufferedMsg) processMessage(bufferedMsg);
 
   ws.on('close', (code, reason) => {
-    clearInterval(heartbeat);
     registry.removeObserver(transport);
     transportMap.delete(ws);
     log.info('chat disconnected', { clientId, code, reason: reason?.toString() });
@@ -1405,10 +1395,6 @@ function handleChatWs(
         }
       },
     );
-  });
-
-  ws.on('error', (err) => {
-    log.error('ws error', { clientId, error: err.message });
   });
 }
 
