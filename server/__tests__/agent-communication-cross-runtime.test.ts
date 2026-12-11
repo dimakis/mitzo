@@ -34,6 +34,18 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
   ...(await original<typeof import('@anthropic-ai/claude-agent-sdk')>()),
   query: vi.fn(),
 }));
+/** Observes AgentCommunication's own warnings; every other module logs normally. */
+const communicationWarn = vi.hoisted(() => vi.fn());
+vi.mock('../logger.js', async (original) => {
+  const actual = await original<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) =>
+      module === 'agent-communication'
+        ? { ...actual.createLogger(module), warn: communicationWarn }
+        : actual.createLogger(module),
+  };
+});
 
 const cleanups: Array<() => void> = [];
 const revocations = new EventStore(':memory:');
@@ -41,6 +53,7 @@ setAuthRevocationStore(revocations);
 afterAll(() => revocations.close());
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+  communicationWarn.mockClear();
 });
 
 /** Real operator, session, binding and receipt owners; no SDK/model/host credentials.
@@ -1243,7 +1256,125 @@ it('reports a cold peer as not live instead of steerable and lists live peers fi
       recipientConversationId: 'codex-worker',
       text: 'Do not recover a cold peer.',
     }),
-  ).rejects.toMatchObject({ code: 'recipient_unavailable' });
+  ).rejects.toMatchObject({ code: 'recipient_not_live', stage: 'capability' });
+  expect(f.approve).not.toHaveBeenCalled();
+});
+
+// 9 Dec 2026: one login expired and ended the runtimes of the seat's Claude
+// workers. They vanished from the seat's list and sends were refused as
+// "unavailable to this signed operator", which read as an ownership fault.
+it('lists an owned Claude chat whose runtime ended as not live and names that on send', async () => {
+  // As in the incident, the worker's custody names a different real operator
+  // login than the one now sending: one signed subject owns both.
+  const sender = await signedOperator();
+  const admittingLogin = await signedOperator();
+  expect(admittingLogin.id).not.toBe(sender.id);
+  const f = fixture('codex', sender);
+  const target = f.installClaude();
+  delete target.session.ordinaryRuntimeOwner;
+  vi.spyOn(f.events, 'getOrdinaryLocalVertexCustody').mockImplementation((id) =>
+    id === 'claude-worker' ? ({ authSessionId: admittingLogin.id } as never) : undefined,
+  );
+  const { chats } = (await f.execute({ operation: 'list', offset: 0 })) as {
+    chats: Array<{ conversationId: string; availability: string; capability: unknown }>;
+  };
+  expect(chats.find((chat) => chat.conversationId === 'claude-worker')).toMatchObject({
+    availability: 'unavailable',
+    capability: {
+      runtime: 'claude-sdk',
+      activeDelivery: 'unsupported',
+      idleDelivery: 'unsupported',
+      state: 'unavailable',
+      reason: 'recipient_not_live',
+    },
+  });
+  const refused = f.execute({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: 'claude-worker',
+    text: 'Resume the r17 draft.',
+  });
+  await expect(refused).rejects.toMatchObject({ code: 'recipient_not_live', stage: 'capability' });
+  await expect(refused).rejects.toThrow(/not running.*Nothing was sent.*open it/);
+  expect(f.approve).not.toHaveBeenCalled();
+  expect(target.steer).not.toHaveBeenCalled();
+  expect(target.enqueue).not.toHaveBeenCalled();
+});
+
+it('discloses no cold Claude chat to an actor outside the verified operator registry', async () => {
+  // The fixture's default sender id is not a verified operator login (as an
+  // internal or custodian token would not be). Custody from a real operator
+  // login that is not the sender's proves nothing for it.
+  const otherLogin = await signedOperator();
+  const f = fixture();
+  expect(otherLogin.id).not.toBe(f.auth.id);
+  const target = f.installClaude();
+  delete target.session.ordinaryRuntimeOwner;
+  vi.spyOn(f.events, 'getOrdinaryLocalVertexCustody').mockImplementation((id) =>
+    id === 'claude-worker' ? ({ authSessionId: otherLogin.id } as never) : undefined,
+  );
+  expect(await f.execute({ operation: 'list', offset: 0 })).toMatchObject({
+    chats: expect.not.arrayContaining([
+      expect.objectContaining({ conversationId: 'claude-worker' }),
+    ]),
+  });
+  await expect(
+    f.execute({
+      operation: 'send',
+      requestId: randomUUID(),
+      recipientConversationId: 'claude-worker',
+      text: 'Do not disclose.',
+    }),
+  ).rejects.toMatchObject({ code: 'recipient_unavailable', stage: 'ownership' });
+});
+
+it('contains an unreadable cold Claude custody to that chat and keeps its retained receipts readable', async () => {
+  const f = fixture();
+  const target = f.installClaude();
+  const requestId = randomUUID();
+  const sent = (await f.execute({
+    operation: 'send',
+    requestId,
+    recipientConversationId: 'claude-worker',
+    text: 'Delivered before the runtime ended.',
+  })) as { messageId: string; status: string };
+  expect(sent.status).toBe('delivered');
+  delete target.session.ordinaryRuntimeOwner;
+  // The real store throws this when custody no longer matches the chat.
+  vi.spyOn(f.events, 'getOrdinaryLocalVertexCustody').mockImplementation((id) => {
+    if (id === 'claude-worker') throw Error('Original SDK custody unavailable');
+    return undefined;
+  });
+
+  const { chats } = (await f.execute({ operation: 'list', offset: 0 })) as {
+    chats: Array<{ conversationId: string }>;
+  };
+  expect(chats.map((chat) => chat.conversationId)).toEqual(['codex-worker']);
+  expect(communicationWarn).toHaveBeenCalledWith(expect.stringMatching(/custody unreadable/), {
+    code: 'recipient_custody_unavailable',
+    stage: 'recipient_custody',
+    conversationId: 'claude-worker',
+    errorName: 'Error',
+  });
+  expect(JSON.stringify(communicationWarn.mock.calls)).not.toContain(f.auth.id);
+
+  expect(await f.execute({ operation: 'read', messageId: sent.messageId })).toMatchObject({
+    messageId: sent.messageId,
+    status: 'delivered',
+  });
+  expect(await f.execute({ operation: 'lookup', requestId })).toMatchObject({
+    messageId: sent.messageId,
+    status: 'delivered',
+  });
+  await expect(
+    f.execute({
+      operation: 'send',
+      requestId: randomUUID(),
+      recipientConversationId: 'claude-worker',
+      text: 'Refused with a stage and code.',
+    }),
+  ).rejects.toMatchObject({ code: 'recipient_unavailable', stage: 'ownership' });
+  expect(target.steer).toHaveBeenCalledOnce();
 });
 
 it('keeps a known revoked runtime visible as unavailable and refuses a new send with an explicit authorization diagnostic', async () => {
