@@ -770,6 +770,7 @@ export function createConnectionsRouter(options: {
             if (!isAuthSessionCurrent(auth) || !expiry || expiry <= Date.now())
               throw new Error('Interactive authorization expired');
           },
+          'connections',
         );
         return res.json({ connection: publicConnection(updated) });
       } catch (value) {

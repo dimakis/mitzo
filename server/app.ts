@@ -490,6 +490,7 @@ import {
   getConnectionsRuntime,
   type ConnectionsRuntime,
 } from './connections-runtime.js';
+import { onGithubRepositoryScopeExtended } from './connections-store.js';
 import { getLocalCommit, isUpdateAvailable } from './git-version.js';
 import { requestPerformance, mountObservedRouter } from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
@@ -4134,6 +4135,7 @@ export const prMonitorController = createApplicationPrMonitor({
       'operator',
       input.signal,
       input.assertAuthorized,
+      'pr_watch_coverage',
     );
   },
   coverageNotices: {
@@ -4151,6 +4153,27 @@ export const prMonitorController = createApplicationPrMonitor({
         resolution,
       ),
   },
+});
+// Adding a repository to a read-only GitHub connection bumps its revision:
+// Watches pinned to it follow at once (same process, after the commit). The
+// startup reconcile covers a restart in between.
+onGithubRepositoryScopeExtended((change) => {
+  const result = prMonitorController.reconcileConnectionScope(
+    'scope_extended',
+    change.connectionId,
+  );
+  log.info('PR Watch connection pins reconciled', {
+    stage: 'scope_repin',
+    code: 'pr_watch_scope_reconciled',
+    trigger: 'scope_extended',
+    connectionId: change.connectionId,
+    fromRevision: change.fromRevision,
+    toRevision: change.toRevision,
+    route: change.route,
+    repinned: result.repinned.length,
+    resumed: result.resumed.length,
+    refused: result.refused.length,
+  });
 });
 // v008: a PR the chat's agent publishes or pushes through the managed GitHub
 // publisher is watched automatically. Best effort: failures are logged with a

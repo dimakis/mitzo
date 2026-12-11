@@ -116,6 +116,20 @@ function transition(row: MergeQueueRow): Omit<MergeQueueRow, 'gateLabel'> {
   return rest as Omit<MergeQueueRow, 'gateLabel'>;
 }
 
+/** gateLabel prefix of a row whose owner's Watch went unavailable. */
+export const WATCH_LOST_LABEL_PREFIX = 'PR Watch lost';
+const isWatchLost = (row: MergeQueueRow) =>
+  row.gateLabel?.startsWith(WATCH_LOST_LABEL_PREFIX) ?? false;
+function watchLostLabel(view: PrMonitorObservation): string {
+  const d = view.diagnostic;
+  const why = d ? `${d.code}${d.cause ? `: ${d.cause}` : ''}` : 'unavailable';
+  const head = view.snapshot?.headSha.slice(0, 7);
+  return `${WATCH_LOST_LABEL_PREFIX} (${why}). Not gate-ready until it resumes${head ? `; last evidence at ${head}` : ''}. Check the owner chat's PR Watch.`.slice(
+    0,
+    240,
+  );
+}
+
 const keyOf = (view: PrMonitorObservation) =>
   mergeQueueKey(
     `${view.subscription.github.owner}/${view.subscription.github.name}`,
@@ -190,6 +204,25 @@ export function createSeatPrFeed(deps: {
     }
   }
 
+  function markWatchLost(view: PrMonitorObservation, key: string, chatId: string) {
+    const label = watchLostLabel(view);
+    for (const seat of deps.seats.seats()) {
+      if (seat.archivedAt !== null) continue;
+      write(seat.id, `PR Watch: watch lost (${view.diagnostic?.code ?? 'unavailable'})`, (rows) => {
+        const row = rows.get(key);
+        if (!row || row.data.ownerChatId !== chatId) return [];
+        const data: MergeQueueRow = {
+          ...row.data,
+          gate: row.data.gate === 'ready' ? 'waiting' : row.data.gate,
+          gateReady: false,
+          gateLabel: label,
+        };
+        delete data.readySince;
+        return isDeepStrictEqual(data, row.data) ? [] : [{ key, data }];
+      });
+    }
+  }
+
   /** Chats whose Watch of a PR is running, by row key, with their latest evidence time. */
   const watchers = new Map<string, Map<string, number>>();
   function noteWatcher(view: PrMonitorObservation) {
@@ -245,13 +278,19 @@ export function createSeatPrFeed(deps: {
     const key = keyOf(view);
     const lifecycle = view.subscription.lifecycle;
     noteWatcher(view);
-    // Deleted chat, or a Watch no longer running: the seat has no current
-    // evidence for this owner's PR, so its row closes wherever it is.
-    if (lifecycle === 'removed' || lifecycle === 'paused' || lifecycle === 'unavailable') {
+    // Deleted chat, or a Watch stopped on purpose: its row closes wherever it is.
+    if (lifecycle === 'removed' || lifecycle === 'paused') {
       closeRows(
         lifecycle === 'removed' ? 'PR Watch: owner chat deleted' : 'PR Watch: stopped watching',
         (row) => row.key === key && row.data.ownerChatId === chatId,
       );
+      return;
+    }
+    // The Watch lost its connection, chat or authority: the PR is still open
+    // and still queued. Keep the row and its hand-set fields, but never as
+    // gate-ready on evidence PR Watch can no longer refresh.
+    if (lifecycle === 'unavailable') {
+      markWatchLost(view, key, chatId);
       return;
     }
     const seatId = deps.seats.feedSeat(chatId);
@@ -341,7 +380,13 @@ export function createSeatPrFeed(deps: {
       };
       // Write only on a state transition: the readiness label's wording alone
       // rides along with the next real change rather than adding a revision.
-      if (existing && isDeepStrictEqual(transition(existing.data), transition(data))) return [];
+      // A resumed Watch always clears its watch-lost label.
+      if (
+        existing &&
+        !isWatchLost(existing.data) &&
+        isDeepStrictEqual(transition(existing.data), transition(data))
+      )
+        return [];
       return [{ key, data }];
     });
   }

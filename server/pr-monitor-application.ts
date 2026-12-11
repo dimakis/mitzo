@@ -138,7 +138,26 @@ export function createApplicationPrMonitor(options: {
         throw Error('connection_busy');
       return runtime.store.get(id) ?? undefined;
     },
+    connectionAudit: (id) => options.connections()?.store.audit(id) ?? [],
   });
+  /** Watches stranded by an earlier additive scope change (before this
+   * release, or a restart between the change and its re-pin) resume once the
+   * connection store is available. Retried while a connection is mid-change. */
+  let startupScopeReconciled = false;
+  const reconcileStartupScope = () => {
+    if (startupScopeReconciled || !options.connections()) return;
+    const result = controller.reconcileConnectionScope('startup');
+    startupScopeReconciled = !result.refused.some((r) => r.reason === 'connection_busy');
+    log.info('PR Watch connection pins reconciled', {
+      stage: 'scope_repin',
+      code: 'pr_watch_scope_reconciled',
+      trigger: 'startup',
+      repinned: result.repinned.length,
+      resumed: result.resumed.length,
+      refused: result.refused.length,
+      complete: startupScopeReconciled,
+    });
+  };
   // One operator approval per repository the read-only connection omits.
   const extend = options.extendConnection;
   const coverage = createPrWatchCoverage({
@@ -193,6 +212,17 @@ export function createApplicationPrMonitor(options: {
      * self-throttled) branch scan without letting it delay due observations,
      * then observe what is due. */
     reconcileDue: async () => {
+      try {
+        reconcileStartupScope();
+      } catch (error) {
+        startupScopeReconciled = true; // Logged once; never retried every tick.
+        log.error('PR Watch connection pins could not be reconciled', {
+          stage: 'scope_repin',
+          code: 'pr_watch_scope_reconcile_failed',
+          trigger: 'startup',
+          cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+        });
+      }
       try {
         coverage.sweep();
       } catch (error) {
