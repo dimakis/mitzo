@@ -588,8 +588,7 @@ describe('PR Watch feed', () => {
     worker('mitzo', 'w');
     const feed = createSeatPrFeed({ seats: store });
     feed.observed(observation('w', 1));
-    feed.observed(observation('w', 2));
-    feed.sync([observation('w', 1, {}, 'paused'), observation('w', 2, {}, 'unavailable')]);
+    feed.sync([observation('w', 1, {}, 'paused')]);
     expect(queue('mitzo').entries).toEqual([]);
     expect(store.history('mitzo', 'merge_queue').writes.at(-1)!.source).toBe(
       'PR Watch: stopped watching',
@@ -597,6 +596,116 @@ describe('PR Watch feed', () => {
     const revision = queue('mitzo').revision;
     feed.sync([observation('w', 1, {}, 'paused')]);
     expect(queue('mitzo').revision).toBe(revision);
+  });
+
+  it('keeps a row and its hand-set fields when the Watch is lost, never as gate-ready, until it resumes', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', {
+      order: 3,
+      deploy: 'Deploy 10',
+      note: 'land after #1600',
+      nextStep: { who: 'term', what: 'call the landing' },
+    });
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ gate: 'ready', gateReady: true });
+    // The deploy-9 incident: the connection changed under the Watch.
+    const lost = {
+      ...observation('w', 1, {}, 'unavailable'),
+      refreshState: 'blocked',
+      diagnostic: {
+        code: 'connection_unavailable',
+        cause: 'connection_revision_changed',
+        stage: 'read',
+        nextRefreshAt: null,
+      },
+    } as PrMonitorObservation;
+    feed.observed(lost);
+    const row = queue('mitzo').entries[0]!;
+    expect(row.data).toMatchObject({
+      order: 3,
+      deploy: 'Deploy 10',
+      note: 'land after #1600',
+      nextStep: { who: 'term', what: 'call the landing' },
+      gate: 'waiting',
+      gateReady: false,
+      ownerChatId: 'w',
+    });
+    expect(row.data.readySince).toBeUndefined();
+    expect(row.data.gateLabel).toMatch(
+      /^PR Watch lost \(connection_unavailable: connection_revision_changed\)/,
+    );
+    // A restart replays the same stored state: nothing changes.
+    const revision = queue('mitzo').revision;
+    feed.sync([lost]);
+    expect(queue('mitzo').revision).toBe(revision);
+    // The Watch resumes on the same evidence: the lost label clears.
+    feed.observed(observation('w', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      order: 3,
+      note: 'land after #1600',
+      gate: 'ready',
+      gateReady: true,
+    });
+    expect(queue('mitzo').entries[0]!.data.gateLabel).not.toMatch(/^PR Watch lost/);
+    // A lost Watch still closes on merge evidence from anyone.
+    feed.observed(lost);
+    feed.observed(observation('w', 1, { state: 'merged', mergeCommit: 'e'.repeat(40) }, 'merged'));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ gate: 'merged', order: 3 });
+  });
+
+  const lostObservation = (chatId: string, pr: number) =>
+    ({
+      ...observation(chatId, pr, {}, 'unavailable'),
+      refreshState: 'blocked',
+      diagnostic: {
+        code: 'connection_unavailable',
+        cause: 'connection_revision_changed',
+        stage: 'read',
+        nextRefreshAt: null,
+      },
+    }) as PrMonitorObservation;
+
+  it('never marks a merged row as watch-lost when the owner’s Watch is replayed', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 2 });
+    // Another seat member observed the merge; the row keeps its owner.
+    feed.observed(observation('t', 1, { state: 'merged', mergeCommit: 'e'.repeat(40) }, 'merged'));
+    const merged = queue('mitzo').entries[0]!;
+    expect(merged.data).toMatchObject({ gate: 'merged', ownerChatId: 'w', order: 2 });
+    // The owner's stored unavailable Watch is replayed at startup.
+    const revision = queue('mitzo').revision;
+    feed.sync([lostObservation('w', 1)]);
+    expect(queue('mitzo').revision).toBe(revision);
+    expect(queue('mitzo').entries[0]!.data.gateLabel).toBeUndefined();
+  });
+
+  it('lets a live seat watcher take over a row whose owner lost its Watch, keeping hand-set fields', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 4, note: 'next to land' });
+    feed.observed(lostObservation('w', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', gateReady: false });
+    // The term still watches the PR: its live evidence takes the row over.
+    feed.observed(observation('t', 1));
+    const row = queue('mitzo').entries[0]!.data;
+    expect(row).toMatchObject({
+      ownerChatId: 't',
+      order: 4,
+      note: 'next to land',
+      gate: 'ready',
+      gateReady: true,
+    });
+    expect(row.gateLabel).not.toMatch(/^PR Watch lost/);
+    // The worker's Watch resumes: a worker takes its PR back from the term.
+    feed.observed(observation('w', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', order: 4 });
   });
 
   it('closes a deleted chat’s rows through the real PR Watch store and on deletion', () => {
