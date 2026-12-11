@@ -360,6 +360,7 @@ it('serves stored ledgers through the reader view, so Workers carry live runtime
             context: null,
             telosItemId: null,
             prs: [],
+            predecessors: [],
           },
         },
       }),

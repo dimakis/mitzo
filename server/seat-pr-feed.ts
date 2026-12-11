@@ -470,6 +470,7 @@ export function withWorkerRuntime<L extends StoredSeatLedgerName>(
       context: source.context(chatId),
       telosItemId: entry.data.telosItemId ?? source.session(chatId)?.telosItemId ?? null,
       prs: [...new Set([...owned, ...(entry.data.prs ?? [])])],
+      predecessors: seats.workerPredecessors(chatId),
     };
   }
   return { ...view, runtime };

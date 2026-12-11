@@ -14,6 +14,7 @@ import {
   describeSeatLedgerEntry,
   DEFAULT_SEAT_ROTATION_POLICY,
   DEFAULT_SEAT_WORKER_ROTATION_POLICY,
+  DEFAULT_SEAT_WORKER_RETIREMENT_POLICY,
   DEFAULT_SEAT_SEEDS,
   SEAT_ADDRESS_PREFIX,
   SEAT_ID_PATTERN,
@@ -21,6 +22,9 @@ import {
   SeatRepositories,
   SeatRotationPolicy,
   SeatWorkerRotationPolicy,
+  SeatWorkerRetirementPolicy,
+  type SeatWorkerRetirement,
+  type SeatWorkerRetirementReason,
   type SeatWorkerFlushOutcome,
   type SeatRepository,
   mergeQueueKey,
@@ -91,6 +95,7 @@ export type SeatErrorCode =
   | 'seat_term_missing'
   | 'seat_rotation_conflict'
   | 'worker_rotation_conflict'
+  | 'worker_retire_conflict'
   | 'ledger_label_forbidden'
   | 'seat_label_conflict'
   | 'seat_term_held_elsewhere'
@@ -196,6 +201,11 @@ export function seatIdFromTitle(title: string): string {
   return RESERVED_SEAT_IDS.has(slug) ? `${slug}-seat` : slug;
 }
 const HISTORY_LIMIT = 50;
+/** Stable UUID-shaped id derived from a seed (a sub-write of one request). */
+function derivedRequestId(seed: string) {
+  const hex = createHash('sha256').update(seed).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 /** Author of a change made by the signed-in operator in the Mitzo UI. */
 export const OPERATOR_AUTHOR = 'operator';
 /**
@@ -222,6 +232,13 @@ export const PR_WATCH_FIELDS = [
  * a worker whose chat is gone. Host composition only; it closes, never writes.
  */
 export const LIFECYCLE_AUTHOR = 'lifecycle';
+/**
+ * Author of writes made by worker rotation and retirement (docs/features/worker-rotation.md):
+ * closing a retired worker's row and moving the owner of Merge queue rows it
+ * held. Host composition only (`system: 'rotation'`), never tool input; it
+ * changes nothing else about a Merge queue row.
+ */
+export const ROTATION_AUTHOR = 'rotation';
 /** Compaction outcomes kept per seat for Seat info and health. */
 const COMPACTION_LOG_LIMIT = 50;
 /** One archive revision stays well under Telos's 5 MB artifact limit. */
@@ -245,6 +262,7 @@ interface SeatRow {
   readable_labels: string | null;
   rotation: string | null;
   worker_rotation: string | null;
+  worker_retirement: string | null;
   symposium_profile_id: string | null;
   revision: number;
 }
@@ -408,6 +426,11 @@ export class SeatStore {
         at INTEGER NOT NULL, status TEXT NOT NULL, code TEXT, writes INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS seat_compactions_seat ON seat_compactions(seat_id, id);
+      CREATE TABLE IF NOT EXISTS seat_worker_lineage (
+        seat_id TEXT NOT NULL REFERENCES seats(id), from_chat_id TEXT PRIMARY KEY,
+        to_chat_id TEXT, rotation_id TEXT, reason TEXT NOT NULL, at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS seat_worker_lineage_to ON seat_worker_lineage(to_chat_id);
     `);
     // Backfill durable join history from terms and every workers write so far.
     this.db.exec(
@@ -450,6 +473,8 @@ export class SeatStore {
     add('seat_rotations', 'subject_chat_id', 'TEXT');
     // The worker flush step's record (JSON WorkerFlushRecord); null before it.
     add('seat_rotations', 'flush', 'TEXT');
+    // Worker retirement policy (JSON SeatWorkerRetirementPolicy); null follows the default.
+    add('seats', 'worker_retirement', 'TEXT');
     this.db.exec(`
       DROP INDEX IF EXISTS seat_rotations_open;
       DROP INDEX IF EXISTS seat_rotations_from;
@@ -517,6 +542,20 @@ export class SeatStore {
         { field: 'workerRotation', min: 50, max: 90 },
       );
     return isDeepStrictEqual(parsed.data, DEFAULT_SEAT_WORKER_ROTATION_POLICY)
+      ? null
+      : JSON.stringify(parsed.data);
+  }
+
+  /** The worker_retirement column: null follows the default, as for rotation. */
+  private workerRetirementColumn(input: unknown): string | null {
+    const parsed = SeatWorkerRetirementPolicy.safeParse(input);
+    if (!parsed.success)
+      throw new SeatError(
+        'seat_invalid',
+        'Worker retirement is auto or off, after 30 minutes to 7 days without activity',
+        { field: 'workerRetirement', min: 30, max: 7 * 24 * 60 },
+      );
+    return isDeepStrictEqual(parsed.data, DEFAULT_SEAT_WORKER_RETIREMENT_POLICY)
       ? null
       : JSON.stringify(parsed.data);
   }
@@ -1051,6 +1090,7 @@ export class SeatStore {
     readableLabels?: SeatCreateInput['readableLabels'];
     rotation?: SeatRotationPolicy;
     workerRotation?: SeatWorkerRotationPolicy;
+    workerRetirement?: SeatWorkerRetirementPolicy;
     symposiumProfileId?: string | null;
     charter?: string | null;
     workerCharter?: string | null;
@@ -1062,6 +1102,9 @@ export class SeatStore {
     const rotation = input.rotation ? this.rotationPolicy(input.rotation) : null;
     const workerRotation = input.workerRotation
       ? this.workerRotationColumn(input.workerRotation)
+      : null;
+    const workerRetirement = input.workerRetirement
+      ? this.workerRetirementColumn(input.workerRetirement)
       : null;
     const title = input.title.trim();
     if (!title || title.length > 200)
@@ -1084,8 +1127,8 @@ export class SeatStore {
           .prepare(
             `INSERT OR IGNORE INTO seats (id, title, telos_item_id, created_at, scope, seat_class,
                sort, readable_labels, rotation, symposium_profile_id, charter, worker_charter,
-               repositories, worker_rotation)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+               repositories, worker_rotation, worker_retirement)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           )
           .run(
             id,
@@ -1102,6 +1145,7 @@ export class SeatStore {
             input.workerCharter?.trim() || null,
             JSON.stringify(repositories),
             workerRotation,
+            workerRetirement,
           ).changes;
         if (!created) throw new SeatError('seat_exists', 'Seat already exists', { seat: id });
         return this.seat(id);
@@ -1193,7 +1237,7 @@ export class SeatStore {
           .prepare(
             `UPDATE seats SET title=?, scope=?, seat_class=?, readable_labels=?, rotation=?,
                symposium_profile_id=?, telos_item_id=?, charter=?, worker_charter=?,
-               repositories=?, worker_rotation=?, revision=revision+1 WHERE id=?`,
+               repositories=?, worker_rotation=?, worker_retirement=?, revision=revision+1 WHERE id=?`,
           )
           .run(
             title,
@@ -1228,6 +1272,13 @@ export class SeatStore {
                     worker_rotation: string | null;
                   }
                 ).worker_rotation,
+            input.workerRetirement
+              ? this.workerRetirementColumn(input.workerRetirement)
+              : (
+                  this.db.prepare('SELECT worker_retirement FROM seats WHERE id=?').get(id) as {
+                    worker_retirement: string | null;
+                  }
+                ).worker_retirement,
             id,
           );
         return this.seat(id);
@@ -1394,6 +1445,9 @@ export class SeatStore {
     const workerRotation = row.worker_rotation
       ? SeatWorkerRotationPolicy.safeParse(JSON.parse(row.worker_rotation))
       : undefined;
+    const workerRetirement = row.worker_retirement
+      ? SeatWorkerRetirementPolicy.safeParse(JSON.parse(row.worker_retirement))
+      : undefined;
     return {
       id: row.id,
       title: row.title,
@@ -1407,6 +1461,9 @@ export class SeatStore {
       workerRotation: workerRotation?.success
         ? workerRotation.data
         : { ...DEFAULT_SEAT_WORKER_ROTATION_POLICY },
+      workerRetirement: workerRetirement?.success
+        ? workerRetirement.data
+        : { ...DEFAULT_SEAT_WORKER_RETIREMENT_POLICY },
       symposiumProfileId: row.symposium_profile_id || null,
       order: row.sort,
       archivedAt: row.archived_at ?? null,
@@ -1826,8 +1883,8 @@ export class SeatStore {
     entries: SeatLedgerEntryInput[];
     /** Set only by operator-authenticated routes, never from tool input. */
     operator?: boolean;
-    /** Set only by host composition (PR Watch feed, retention), never from tool input. */
-    system?: typeof PR_WATCH_AUTHOR | typeof LIFECYCLE_AUTHOR;
+    /** Set only by host composition (PR Watch feed, retention, rotation), never from tool input. */
+    system?: typeof PR_WATCH_AUTHOR | typeof LIFECYCLE_AUTHOR | typeof ROTATION_AUTHOR;
   }): AppendReceipt {
     if (input.ledger === 'needs_you')
       throw new SeatError(
@@ -1933,6 +1990,21 @@ export class SeatStore {
         'PR Watch writes only Merge queue rows keyed by their own pull request',
         { seat: input.seatId, ledger },
       );
+    // Rotation closes worker rows and moves Merge queue owners; nothing else.
+    if (
+      input.system === ROTATION_AUTHOR &&
+      (input.operator ||
+        input.chatId !== ROTATION_AUTHOR ||
+        !(
+          (ledger === 'workers' && entries.every((entry) => entry.op === 'close')) ||
+          (ledger === 'merge_queue' && entries.every((entry) => entry.op === 'upsert'))
+        ))
+    )
+      throw new SeatError(
+        'ledger_writer_unauthorized',
+        'Rotation closes Workers rows and moves Merge queue owners only',
+        { seat: input.seatId, ledger },
+      );
     if (new Set(entries.map((entry) => entry.key)).size !== entries.length)
       throw new SeatError('ledger_entry_invalid', 'A write may change each key once', { ledger });
     const fingerprint = createHash('sha256')
@@ -1985,16 +2057,50 @@ export class SeatStore {
               entry.key === input.chatId &&
               (entry.data as { chatId: string }).chatId === input.chatId,
           );
-        if (role !== 'term' && !ownReport && !input.operator && !input.system)
+        if (role !== 'term' && !ownReport && !input.operator && !input.system) {
+          const retired = !role && this.retiredWorker(input.chatId)?.seat === seat.id;
           throw new SeatError(
             'ledger_writer_unauthorized',
             role === 'worker'
               ? 'Workers may append only their own Workers report'
               : role === 'former_term'
                 ? 'A former term is read-only history'
-                : 'Only the seat term and its workers write ledgers',
-            { seat: seat.id, ledger, chatId: input.chatId, role: role ?? null },
+                : retired
+                  ? 'This chat was a worker of the seat and was retired; it is read-only history'
+                  : 'Only the seat term and its workers write ledgers',
+            {
+              seat: seat.id,
+              ledger,
+              chatId: input.chatId,
+              role: role ?? (retired ? 'former_worker' : null),
+            },
           );
+        }
+        // A rotation write moves only the owner of a row the old owner held.
+        if (input.system === ROTATION_AUTHOR && ledger === 'merge_queue')
+          for (const entry of entries) {
+            const stored = this.db
+              .prepare(
+                "SELECT data FROM seat_ledger_rows WHERE seat_id=? AND ledger='merge_queue' AND key=?",
+              )
+              .get(seat.id, entry.key) as { data: string } | undefined;
+            const before = stored ? (JSON.parse(stored.data) as Record<string, unknown>) : null;
+            const after = entry.data as Record<string, unknown>;
+            if (
+              !before ||
+              typeof before.ownerChatId !== 'string' ||
+              typeof after.ownerChatId !== 'string' ||
+              !isDeepStrictEqual(
+                { ...before, ownerChatId: null },
+                JSON.parse(JSON.stringify({ ...after, ownerChatId: null })),
+              )
+            )
+              throw new SeatError(
+                'ledger_writer_unauthorized',
+                'Rotation moves only the owner of an existing Merge queue row',
+                { seat: seat.id, ledger, key: entry.key },
+              );
+          }
         // A term adding worker rows is held to the same class rule as the operator.
         if (ledger === 'workers')
           for (const entry of entries) {
@@ -2207,16 +2313,244 @@ export class SeatStore {
     const live = memberships.find((item) => item.role === 'term');
     if (!live && memberships.some((item) => item.role === 'worker')) return null;
     const entry = live ?? memberships.find((item) => item.role === 'former_term');
-    if (!entry || entry.role === 'worker' || !entry.term) return null;
-    const seat = this.seat(entry.seat);
+    if (entry && entry.role !== 'worker' && entry.term) {
+      const seat = this.seat(entry.seat);
+      return {
+        seat: seat.id,
+        title: seat.title,
+        role: entry.role,
+        term: entry.term,
+        currentTerm: seat.currentTerm?.term ?? null,
+        currentChatId: seat.currentTerm?.chatId ?? null,
+      };
+    }
+    const retirement = this.retiredWorker(chatId);
+    if (!retirement) return null;
+    const seat = this.seat(retirement.seat);
     return {
       seat: seat.id,
       title: seat.title,
-      role: entry.role,
-      term: entry.term,
+      role: 'former_worker',
+      retirement,
       currentTerm: seat.currentTerm?.term ?? null,
       currentChatId: seat.currentTerm?.chatId ?? null,
     };
+  }
+
+  /**
+   * The chat's lineage record while it is retired: it left the seat's Workers
+   * ledger through a rotation or retirement and is no member of that seat
+   * now. A chat registered again is a worker, not retired (its record stays
+   * as history).
+   */
+  retiredWorker(chatId: string): SeatWorkerRetirement | null {
+    const row = this.lineageRow(chatId);
+    if (!row) return null;
+    if (
+      this.memberships(chatId).some(
+        (entry) => entry.seat === row.seat && entry.role !== 'former_term',
+      )
+    )
+      return null;
+    return row;
+  }
+
+  private lineageRow(chatId: string): SeatWorkerRetirement | null {
+    const row = this.db
+      .prepare('SELECT * FROM seat_worker_lineage WHERE from_chat_id=?')
+      .get(chatId) as
+      | {
+          seat_id: string;
+          from_chat_id: string;
+          to_chat_id: string | null;
+          rotation_id: string | null;
+          reason: SeatWorkerRetirementReason;
+          at: number;
+        }
+      | undefined;
+    return row
+      ? {
+          seat: row.seat_id,
+          chatId: row.from_chat_id,
+          successorChatId: row.to_chat_id,
+          rotationId: row.rotation_id,
+          reason: row.reason,
+          at: row.at,
+        }
+      : null;
+  }
+
+  /** The chat that continues this worker after a rotation, or null. */
+  workerSuccessor(chatId: string): string | null {
+    return this.lineageRow(chatId)?.successorChatId ?? null;
+  }
+
+  /** The chats this worker continues, nearest first (cycle-guarded, 20 at most). */
+  workerPredecessors(chatId: string): string[] {
+    const chain: string[] = [];
+    const before = this.db.prepare(
+      'SELECT from_chat_id FROM seat_worker_lineage WHERE to_chat_id=? ORDER BY at DESC LIMIT 1',
+    );
+    let current = chatId;
+    while (chain.length < 20) {
+      const row = before.get(current) as { from_chat_id: string } | undefined;
+      if (!row || row.from_chat_id === chatId || chain.includes(row.from_chat_id)) break;
+      chain.push(row.from_chat_id);
+      current = row.from_chat_id;
+    }
+    return chain;
+  }
+
+  /**
+   * Retire an idle worker (docs/features/worker-rotation.md, retirement): its
+   * row closes and a lineage record without a successor is kept. Refused
+   * (`worker_retire_conflict`) while it owns an open Merge queue row or is
+   * being rotated; merged rows awaiting their deploy pass to the seat's term
+   * with every hand field. Writes are attributed to the `rotation` author. An
+   * exact retry replays.
+   */
+  retireWorker(input: {
+    seatId: string;
+    chatId: string;
+    reason: Extract<SeatWorkerRetirementReason, 'idle'>;
+    requestId: string;
+    source?: string;
+  }): {
+    status: 'retired' | 'replayed';
+    retirement: SeatWorkerRetirement;
+    handedToTerm: string[];
+  } {
+    return this.db
+      .transaction(() => {
+        const seat = this.seat(input.seatId);
+        const replay = this.db
+          .prepare('SELECT 1 FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
+          .get(seat.id, input.requestId);
+        const prior = this.lineageRow(input.chatId);
+        if (replay && prior?.seat === seat.id)
+          return { status: 'replayed' as const, retirement: prior, handedToTerm: [] };
+        this.assertActive(seat);
+        if (!this.ledger(seat.id, 'workers').entries.some((row) => row.key === input.chatId))
+          throw new SeatError('seat_membership_missing', 'This chat is not a worker of the seat', {
+            seat: seat.id,
+            chatId: input.chatId,
+          });
+        const conflict = (message: string, details: Record<string, unknown> = {}) =>
+          new SeatError('worker_retire_conflict', message, {
+            seat: seat.id,
+            chatId: input.chatId,
+            ...details,
+          });
+        if (this.memberships(input.chatId).some((entry) => entry.role === 'term'))
+          throw conflict('This worker holds a seat term');
+        if (this.openWorkerRotation(input.chatId)) throw conflict('This worker is being rotated');
+        const owned = this.ledger(seat.id, 'merge_queue').entries.filter(
+          (row) => row.data.ownerChatId === input.chatId,
+        );
+        const open = owned.filter((row) => !['merged', 'dropped'].includes(row.data.gate));
+        if (open.length)
+          throw conflict('This worker still owns open pull requests', {
+            prs: open.map((row) => row.key),
+          });
+        // Merged rows wait for their deploy (retention closes them then); the
+        // term keeps them so leaving the seat does not close them early.
+        const merged = owned.filter((row) => row.data.gate === 'merged');
+        const term = seat.currentTerm?.chatId;
+        if (merged.length && !term)
+          throw conflict('No term holds the seat to keep its merged pull requests');
+        if (merged.length)
+          this.append({
+            seatId: seat.id,
+            ledger: 'merge_queue',
+            chatId: ROTATION_AUTHOR,
+            system: ROTATION_AUTHOR,
+            expectedRevision: this.ledgerRevisions(seat.id).merge_queue,
+            requestId: derivedRequestId(`${input.requestId}:merge_queue`),
+            source: `Worker ${input.chatId} retired; the term keeps its merged PRs until deploy`,
+            entries: merged.map((row) => ({
+              key: row.key,
+              data: { ...row.data, ownerChatId: term },
+            })),
+          });
+        const at = this.now();
+        this.append({
+          seatId: seat.id,
+          ledger: 'workers',
+          chatId: ROTATION_AUTHOR,
+          system: ROTATION_AUTHOR,
+          expectedRevision: this.ledgerRevisions(seat.id).workers,
+          requestId: input.requestId,
+          source: input.source ?? `Worker ${input.chatId} retired: ${input.reason}`,
+          entries: [{ key: input.chatId, op: 'close' }],
+        });
+        this.db
+          .prepare(
+            `INSERT INTO seat_worker_lineage (seat_id, from_chat_id, to_chat_id, rotation_id, reason, at)
+             VALUES (?,?,NULL,NULL,?,?)
+             ON CONFLICT(from_chat_id) DO UPDATE SET seat_id=excluded.seat_id, to_chat_id=NULL,
+               rotation_id=NULL, reason=excluded.reason, at=excluded.at`,
+          )
+          .run(seat.id, input.chatId, input.reason, at);
+        return {
+          status: 'retired' as const,
+          retirement: this.lineageRow(input.chatId)!,
+          handedToTerm: merged.map((row) => row.key),
+        };
+      })
+      .immediate();
+  }
+
+  /**
+   * Hand Merge queue rows a worker owns to another member of the seat (a
+   * worker or its term), keeping every hand-set field. Used when the owner is
+   * offline past the seat's idle period and a live member watches the PR.
+   */
+  handOverWorkerPrs(input: {
+    seatId: string;
+    fromChatId: string;
+    rows: Array<{ key: string; toChatId: string }>;
+    requestId: string;
+    source: string;
+  }): AppendReceipt {
+    return this.db
+      .transaction(() => {
+        const seat = this.seat(input.seatId);
+        const current = new Map(
+          this.ledger(seat.id, 'merge_queue').entries.map((row) => [row.key, row]),
+        );
+        const entries = input.rows.map(({ key, toChatId }) => {
+          const row = current.get(key);
+          if (!row || row.data.ownerChatId !== input.fromChatId)
+            throw new SeatError(
+              'ledger_writer_unauthorized',
+              'Only rows the worker owns can be handed over',
+              { seat: seat.id, key, chatId: input.fromChatId },
+            );
+          if (
+            !this.memberships(toChatId).some((m) => m.seat === seat.id && m.role !== 'former_term')
+          )
+            throw new SeatError(
+              'seat_membership_missing',
+              'The new owner is not a member of the seat',
+              {
+                seat: seat.id,
+                chatId: toChatId,
+              },
+            );
+          return { key, data: { ...row.data, ownerChatId: toChatId } };
+        });
+        return this.append({
+          seatId: seat.id,
+          ledger: 'merge_queue',
+          chatId: ROTATION_AUTHOR,
+          system: ROTATION_AUTHOR,
+          expectedRevision: this.ledgerRevisions(seat.id).merge_queue,
+          requestId: input.requestId,
+          source: input.source,
+          entries,
+        });
+      })
+      .immediate();
   }
 
   /**
@@ -2236,7 +2570,9 @@ export class SeatStore {
     if (named) seatId = address.slice(SEAT_ADDRESS_PREFIX.length);
     else {
       const role = this.chatRole(address);
-      if (!role || role.role === 'term') return null;
+      // Only a former term forwards to the seat's term; a retired worker is
+      // delivered unchanged (its successor, if any, is reached through lineage).
+      if (role?.role !== 'former_term') return null;
       seatId = role.seat;
     }
     const seat = this.seat(seatId);
