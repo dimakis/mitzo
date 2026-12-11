@@ -221,8 +221,17 @@ export interface SeatWorkerWorkspacePorts {
   /** Return custody to the predecessor before a commit (from the rotation,
    * or from a successor that ran nothing). Idempotent; throws when refused. */
   giveBack(input: { holder: string; workspaceId: string }): void;
-  /** Every workspace a refused successor holds pending its return, by rotation. */
-  pendingReturns(): Array<{ rotationId: string; workspaceId: string }>;
+  /** Every workspace a refused successor holds pending its return, by rotation:
+   * since when (`returnPending.at`) and when it was escalated, if it was. */
+  pendingReturns(): Array<{
+    rotationId: string;
+    workspaceId: string;
+    holder: string;
+    since: number;
+    escalatedAt: number | null;
+  }>;
+  /** Record the one-time escalation on the custody record; false when already recorded. */
+  markReturnEscalated(input: { workspaceId: string; holder: string; at: number }): boolean;
 }
 
 interface FrozenPlan {
@@ -1360,13 +1369,40 @@ export class SeatRotationService {
     record: WorkerWorkspaceRecord,
     reason: string,
   ) {
-    const seats = this.ports.seats;
-    const since = record.pendingSince ?? this.now();
-    if (record.pendingSince === undefined)
-      seats.recordWorkerWorkspace(rotation.id, { ...record, pendingSince: since });
-    if (this.now() - since < WORKER_RETURN_PENDING_ESCALATE_MS) return;
-    const minutes = Math.round((this.now() - since) / 60_000);
-    if (this.giveBackFailed.get(`${rotation.id}:escalated`) === undefined)
+    const port = this.ports.workers?.workspace;
+    if (!port) return;
+    // The custody record is the clock and the marker: a restart computes the
+    // same deadline from `returnPending.at`, and `escalatedAt` ends it.
+    const pending = port
+      .pendingReturns()
+      .find(
+        (entry) => entry.rotationId === rotation.id && entry.workspaceId === record.workspaceId,
+      );
+    if (!pending || pending.escalatedAt !== null) return;
+    if (this.now() - pending.since < WORKER_RETURN_PENDING_ESCALATE_MS) return;
+    const minutes = Math.round(WORKER_RETURN_PENDING_ESCALATE_MS / 60_000);
+    // The Incident lives in the seat ledgers, the marker in the custody record
+    // (two stores): the Incident write is idempotent by request id and comes
+    // first, so a stop in between re-issues the same write and records the
+    // marker; once it is recorded, later ticks and restarts write nothing.
+    this.writeIncident(
+      rotation.seat,
+      `worker-workspace-${rotation.handoverId}`,
+      `${rotation.id}:workspace:return-stuck`,
+      {
+        incident: `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} has had no writer for over ${minutes} min: its refused successor ${record.pendingChild ?? '(unknown chat)'} is still not proven stopped (${reason}, handover ${rotation.handoverId})`,
+        action: `Operator needed: stop the successor chat /chat/${record.pendingChild ?? ''} or settle its unconfirmed command. Mitzo keeps retrying every tick and returns the workspace to ${rotation.fromChatId} as soon as the successor is proven stopped. It never forces the return, because the successor might still write.`,
+        status: 'open',
+      },
+      'Mitzo worker rotation',
+    );
+    if (
+      port.markReturnEscalated({
+        workspaceId: pending.workspaceId,
+        holder: pending.holder,
+        at: this.now(),
+      })
+    )
       log.error('Worker workspace return still pending; operator needed', {
         stage: 'worker_rotation_workspace',
         code: 'worker_workspace_return_stuck',
@@ -1375,20 +1411,8 @@ export class SeatRotationService {
         chatId: rotation.fromChatId,
         successorChatId: record.pendingChild,
         workspaceId: record.workspaceId,
-        pendingMinutes: minutes,
+        pendingSince: pending.since,
       });
-    this.giveBackFailed.set(`${rotation.id}:escalated`, 'worker_workspace_return_stuck');
-    this.writeIncident(
-      rotation.seat,
-      `worker-workspace-${rotation.handoverId}`,
-      `${rotation.id}:workspace:return-stuck`,
-      {
-        incident: `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} has had no writer for ${minutes} min: its refused successor ${record.pendingChild ?? '(unknown chat)'} is still not proven stopped (${reason}, handover ${rotation.handoverId})`,
-        action: `Operator needed: stop the successor chat /chat/${record.pendingChild ?? ''} or settle its unconfirmed command. Mitzo keeps retrying every tick and returns the workspace to ${rotation.fromChatId} as soon as the successor is proven stopped. It never forces the return, because the successor might still write.`,
-        status: 'open',
-      },
-      'Mitzo worker rotation',
-    );
   }
 
   /** The last give-back failure logged per rotation (one log per cause). */
@@ -1487,7 +1511,6 @@ export class SeatRotationService {
     }
     seats.recordWorkerWorkspace(rotation.id, { ...record, step: 'returned' });
     this.giveBackFailed.delete(rotation.id);
-    this.giveBackFailed.delete(`${rotation.id}:escalated`);
     log.info('Worker workspace given back to its predecessor', {
       stage: 'worker_rotation_workspace',
       code: 'worker_workspace_returned',

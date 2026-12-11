@@ -33,8 +33,9 @@ function fixture(
     }),
     markRotationReturnPending: vi.fn(),
     rotationReturnsPending: vi.fn(() => [
-      { workspaceId: 'ws-1', rotationId: 'r-1', holder: 'r-1' },
+      { workspaceId: 'ws-1', rotationId: 'r-1', holder: 'r-1', since: 5, escalatedAt: null },
     ]),
+    markRotationReturnEscalated: vi.fn(() => true),
     get: vi.fn(() => ({ directory: '/tasks/repo-ws-1' })),
   };
   const deps = {
@@ -163,7 +164,15 @@ describe('the worker workspace port', () => {
       expect.objectContaining({ workspaceId: 'ws-1', holder: 'r-1', reason: 'uncertain command' }),
     );
     expect(f.deps.returnAdoption).toHaveBeenCalledTimes(2);
-    expect(f.port.pendingReturns()).toEqual([{ rotationId: 'r-1', workspaceId: 'ws-1' }]);
+    expect(f.port.pendingReturns()).toEqual([
+      { rotationId: 'r-1', workspaceId: 'ws-1', holder: 'r-1', since: 5, escalatedAt: null },
+    ]);
+    expect(f.port.markReturnEscalated({ workspaceId: 'ws-1', holder: 'r-1', at: 9 })).toBe(true);
+    expect(f.workspaces.markRotationReturnEscalated).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      holder: 'r-1',
+      at: 9,
+    });
     await f.port.gitState('ws-1');
     expect(f.deps.gitState).toHaveBeenCalledWith('/tasks/repo-ws-1');
   });

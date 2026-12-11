@@ -780,10 +780,16 @@ the same custody operation applies.
 - A pending return (`returnPending`) is resolved by the operator through
   the ordinary chat controls: stop the refused successor chat or settle its
   unconfirmed command. The Incident names that chat, and the next tick
-  completes the give-back and close. After 30 minutes
-  (`WORKER_RETURN_PENDING_ESCALATE_MS`) the Incident is updated once to say
-  the tree has had no writer that long, and one error is logged. Mitzo never
-  forces the return, because the successor might still write.
+  completes the give-back and close. The escalation clock starts at
+  `transfer.returnPending.at`, so a restart computes the same deadline. After
+  30 minutes (`WORKER_RETURN_PENDING_ESCALATE_MS`) the Incident is updated
+  once to say the tree has had no writer that long, one error is logged, and
+  `returnPending.escalatedAt` is recorded on the custody record. The Incident
+  is written to the seat ledgers and the marker to the custody record, so the
+  two cannot share one write. The Incident write is idempotent by request id
+  and happens first. Once the marker is recorded, later ticks and restarts
+  write nothing. Mitzo never forces the return, because the successor might
+  still write.
 
 ## Delivery plan (small PRs, test-first)
 

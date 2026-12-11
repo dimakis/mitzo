@@ -86,7 +86,13 @@ export const workspaceTransferSchema = z.strictObject({
   /** A refused successor holds the tree but could not be proven stopped: it
    * runs nothing, and the give-back is retried until the proof holds. */
   returnPending: z
-    .strictObject({ reason: z.string().min(1).max(240), at: z.number().int().nonnegative() })
+    .strictObject({
+      reason: z.string().min(1).max(240),
+      /** When the proof first failed: the escalation clock starts here. */
+      at: z.number().int().nonnegative(),
+      /** When the one-time escalation was recorded; later ticks write nothing. */
+      escalatedAt: z.number().int().nonnegative().optional(),
+    })
     .optional(),
   /** When custody returned to the predecessor (phase `returned`). */
   returnedAt: z.number().int().nonnegative().optional(),

@@ -45,6 +45,27 @@ class FakeCustody {
   adoptions = 0;
   returns = 0;
   refusal: SeatWorkerWorkspaceDecision | null = null;
+  /** The custody record's `returnPending` (a refused child not proven stopped). */
+  pending: {
+    rotationId: string;
+    workspaceId: string;
+    holder: string;
+    since: number;
+    escalatedAt: number | null;
+  } | null = null;
+  /** What the port does when the child's proof fails: record returnPending, then refuse. */
+  refuseReturn(holder: string, now: number) {
+    this.pending ??= {
+      rotationId: holder,
+      workspaceId: 'ws-1',
+      holder,
+      since: now,
+      escalatedAt: null,
+    };
+    throw new WorkspaceTransferError('owner_running', 'not stopped', {
+      cause: new Error('uncertain command'),
+    });
+  }
   /** The port: transfer is idempotent per holder, like releaseForRotation. */
   readonly port: SeatWorkerWorkspacePorts = {
     transfer: vi.fn(async ({ holder, chatId }) => {
@@ -58,7 +79,12 @@ class FakeCustody {
       return { mode: 'transferred', workspaceId: 'ws-1' } as const;
     }),
     gitState: vi.fn(async () => GIT),
-    pendingReturns: vi.fn((): Array<{ rotationId: string; workspaceId: string }> => []),
+    pendingReturns: vi.fn(() => (this.pending ? [this.pending] : [])),
+    markReturnEscalated: vi.fn(({ at }: { at: number }) => {
+      if (!this.pending || this.pending.escalatedAt !== null) return false;
+      this.pending.escalatedAt = at;
+      return true;
+    }),
     giveBack: vi.fn(({ holder }) => {
       if (this.owner.kind === 'chat' && this.owner.id === 'w1') return;
       if (this.owner.kind === 'rotation' && this.owner.id !== holder) throw Error('not ours');
@@ -442,12 +468,11 @@ describe('a child that adopted the workspace, then was refused before the commit
   });
 
   it('keeps the tree with the unclosed child while the proof fails (returnPending), then completes', async () => {
-    vi.mocked(custody.port.giveBack).mockImplementation(() => {
-      throw new WorkspaceTransferError('owner_running', 'The successor is not stopped', {
-        cause: new Error('uncertain command'),
-      });
-    });
+    vi.mocked(custody.port.giveBack).mockImplementation(({ holder }) =>
+      custody.refuseReturn(holder, clock.value),
+    );
     const rotation = await adoptedThenRefused();
+    const since = custody.pending!.since;
     await service.tick();
     await service.tick();
     // Custody stays with the child; the child is not closed; one Incident names both.
@@ -468,17 +493,31 @@ describe('a child that adopted the workspace, then was refused before the commit
     );
     // Each tick retakes the proof; once it holds, steps 3-4 complete.
     expect(vi.mocked(custody.port.giveBack).mock.calls.length).toBeGreaterThanOrEqual(3);
-    // Past 30 min with no writer, the Incident escalates to the operator, once.
-    clock.value += 31 * MIN;
+    // The clock is returnPending.at: just before 30 min, nothing escalates...
+    clock.value = since + 30 * MIN - 1;
     await service.tick();
+    expect(custody.pending!.escalatedAt).toBeNull();
+    const before = incidentWrites();
+    // ...at 30 min the Incident is updated exactly once and escalatedAt recorded.
+    clock.value = since + 30 * MIN;
+    await service.tick();
+    expect(incidentWrites()).toBe(before + 1);
+    expect(custody.pending!.escalatedAt).toBe(since + 30 * MIN);
+    expect(custody.port.markReturnEscalated).toHaveBeenCalledTimes(1);
     const escalated = workspaceIncidents();
     expect(escalated).toHaveLength(1);
-    expect(String(escalated[0]!.data.incident)).toMatch(/no writer for 3[01] min/);
+    expect(String(escalated[0]!.data.incident)).toMatch(/no writer for over 30 min/);
     expect(String(escalated[0]!.data.action)).toContain('Operator needed');
+    // Later ticks, and a restart, write nothing more.
     const writes = incidentWrites();
     await service.tick();
+    restart();
+    clock.value += 10 * MIN;
     await service.tick();
     expect(incidentWrites()).toBe(writes);
+    expect(
+      vi.mocked(custody.port.markReturnEscalated).mock.results.filter((r) => r.value),
+    ).toHaveLength(1);
     vi.mocked(custody.port.giveBack).mockImplementation(({ holder }) => {
       if (holder !== rotation.id) throw Error('not ours');
       custody.owner = { kind: 'chat', id: 'w1' };
@@ -490,17 +529,13 @@ describe('a child that adopted the workspace, then was refused before the commit
   });
 
   it('reconciles every pending return the custody owner lists, whatever the rotation state', async () => {
-    vi.mocked(custody.port.giveBack).mockImplementation(() => {
-      throw new WorkspaceTransferError('owner_running', 'not stopped', {
-        cause: new Error('uncertain command'),
-      });
-    });
+    vi.mocked(custody.port.giveBack).mockImplementation(({ holder }) =>
+      custody.refuseReturn(holder, clock.value),
+    );
     const rotation = await adoptedThenRefused();
     // Only the custody owner's scan names it (no rotation-side sweep).
     vi.spyOn(seats, 'workerRotationsAwaitingGiveBack').mockReturnValue([]);
-    vi.mocked(custody.port.pendingReturns).mockReturnValue([
-      { rotationId: rotation.id, workspaceId: 'ws-1' },
-    ]);
+    expect(custody.port.pendingReturns()).toMatchObject([{ rotationId: rotation.id }]);
     vi.mocked(custody.port.giveBack).mockImplementation(() => {
       custody.owner = { kind: 'chat', id: 'w1' };
     });

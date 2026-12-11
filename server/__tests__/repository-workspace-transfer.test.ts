@@ -342,8 +342,18 @@ describe('worker rotation workspace custody', () => {
       returnPending: { reason: 'uncertain command', at: 2_000 },
     });
     expect(f.service.rotationReturnsPending()).toEqual([
-      { workspaceId: f.id, rotationId: HOLDER, holder: HOLDER },
+      { workspaceId: f.id, rotationId: HOLDER, holder: HOLDER, since: 2_000, escalatedAt: null },
     ]);
+    // The one-time escalation is recorded on custody; a repeat writes nothing.
+    expect(
+      f.service.markRotationReturnEscalated({ workspaceId: f.id, holder: HOLDER, at: 9_000 }),
+    ).toBe(true);
+    const marked = f.service.get(f.id);
+    expect(marked.transfer?.returnPending).toMatchObject({ at: 2_000, escalatedAt: 9_000 });
+    expect(
+      f.service.markRotationReturnEscalated({ workspaceId: f.id, holder: HOLDER, at: 9_500 }),
+    ).toBe(false);
+    expect(f.service.get(f.id)).toEqual(marked);
     // Idempotent: the first reason is kept.
     expect(
       f.service.markRotationReturnPending({
@@ -352,7 +362,7 @@ describe('worker rotation workspace custody', () => {
         reason: 'other',
         now: 3_000,
       }).transfer?.returnPending,
-    ).toEqual({ reason: 'uncertain command', at: 2_000 });
+    ).toEqual({ reason: 'uncertain command', at: 2_000, escalatedAt: 9_000 });
     // The child still holds custody but no command is admitted for it...
     expect(f.service.getForConversation(SUCC)?.id).toBe(f.id);
     expect(() => f.service.getHostReservation(f.reservation(SUCC, 'e'.repeat(64)))).toThrow(

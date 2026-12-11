@@ -1971,7 +1971,13 @@ export class RepositoryWorkspaces {
     return rows[0] ? this.getHostRecord(rows[0].id) : undefined;
   }
   /** Every workspace a refused rotation successor still holds pending its return. */
-  rotationReturnsPending(): Array<{ workspaceId: string; rotationId: string; holder: string }> {
+  rotationReturnsPending(): Array<{
+    workspaceId: string;
+    rotationId: string;
+    holder: string;
+    since: number;
+    escalatedAt: number | null;
+  }> {
     this.assertAvailable();
     const rows = this.db
       .prepare(
@@ -1982,9 +1988,57 @@ export class RepositoryWorkspaces {
     return rows.flatMap(({ id }) => {
       const transfer = this.getHostRecord(id).transfer;
       return transfer?.returnPending
-        ? [{ workspaceId: id, rotationId: transfer.rotationId, holder: transfer.holder }]
+        ? [
+            {
+              workspaceId: id,
+              rotationId: transfer.rotationId,
+              holder: transfer.holder,
+              since: transfer.returnPending.at,
+              escalatedAt: transfer.returnPending.escalatedAt ?? null,
+            },
+          ]
         : [];
     });
+  }
+  /**
+   * Record that a pending return was escalated to the operator (once). The
+   * escalation clock is `returnPending.at`, so a restart computes the same
+   * deadline. Returns whether this call recorded it; a repeat writes nothing.
+   */
+  markRotationReturnEscalated(input: { workspaceId: string; holder: string; at: number }): boolean {
+    this.assertAvailable();
+    const id = input.workspaceId;
+    return this.db
+      .transaction(() => {
+        const raw = this.db
+          .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
+          .get(id) as { record: string; conversation_id: string | null } | undefined;
+        if (!raw) throw new WorkspaceTransferError('no_workspace', 'The workspace is unknown');
+        const record = this.getHostRecord(id);
+        const transfer = record.transfer;
+        if (!transfer?.returnPending || transfer.holder !== input.holder)
+          throw new WorkspaceTransferError(
+            'workspace_locked',
+            'No pending return of this rotation',
+          );
+        if (transfer.returnPending.escalatedAt !== undefined) return false;
+        const next: RepositoryWorkspace = {
+          ...record,
+          transfer: workspaceTransferSchema.parse({
+            ...transfer,
+            returnPending: { ...transfer.returnPending, escalatedAt: input.at },
+          }),
+        };
+        const changed = this.db
+          .prepare(
+            'UPDATE repository_workspaces SET record=? WHERE id=? AND record=? AND conversation_id IS ?',
+          )
+          .run(JSON.stringify(next), id, raw.record, raw.conversation_id);
+        if (changed.changes !== 1)
+          throw new WorkspaceTransferError('another_owner', 'Workspace custody changed');
+        return true;
+      })
+      .immediate();
   }
   /** Refuse a former owner of a transferred workspace (`workspace_transferred`). */
   assertNotTransferred(conversationId: string, workspaceId: string): void {
