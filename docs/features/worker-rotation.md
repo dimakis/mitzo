@@ -692,6 +692,28 @@ the same custody operation applies.
 - the git state record (branch, HEAD, dirty/untracked, stashes) renders in
   the handover, and nothing in the workspace changes.
 
+**Implementation notes (B2 code).**
+
+- Custody moves live in `server/repository-workspaces.ts`
+  (`releaseForRotation`, `adoptForRotation`, `returnFromRotation`), each one
+  guarded swap of the UNIQUE live pointer. The record's `transfer` names the
+  holder (the launch identity, `<rotation>` or `<rotation>:attempt-N`) and
+  every former owner (`formerConversationIds`, at most 32). Former owners
+  are refused with `workspace_transferred` and never block the current
+  owner's retirement.
+- Stable fallback reasons: `no_workspace`, `runtime_not_supported`,
+  `openshell`, `owner_running`, `another_owner`, `workspace_damaged`,
+  `workspace_locked`, `workspace_unsupported`, `transfer_limit`,
+  `transfer_unavailable`.
+- The predecessor is stopped only when idle. A predecessor with a running
+  turn keeps its tree (`owner_running`); a turn is never interrupted.
+- The adoption is the successor launch's first step. If it refuses, nothing
+  was prepared, so the rotation is deferred at once; its next attempt starts
+  fresh with that reason.
+- The event store's prepared-session table drops its table-level
+  `UNIQUE(workspace_id)` (a one-time rebuild at startup). Code keeps one
+  prepared session per workspace, except for a rotation adoption.
+
 ## Delivery plan (small PRs, test-first)
 
 1. **(a) Context visibility** (independent, useful alone): `readChatContext`,
