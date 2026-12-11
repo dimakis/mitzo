@@ -575,6 +575,85 @@ browser or live-model journeys.
 Every failure is logged with `stage`, a stable `code`, seat, rotation and chat
 ids, and is visible as an Incident or rotation status; none is swallowed.
 
+## Workspace transfer (part B2, revises decision 5)
+
+**Why.** Dimitri asked, through term 8 of the Mitzo seat on 11 Dec 2026,
+that a successor inherit its predecessor's repository task workspace rather
+than get a new one. Disk was at its floor (Incident `disk-falling-2026-12-10`),
+and each new worker re-attaches checkouts and rebuilds `node_modules`.
+Decision 5 said the opposite: "successors start in a fresh workspace;
+transfer is not planned". This section replaces it. A fresh workspace (B1's
+behaviour) remains the fallback.
+
+**What exists.** A repository workspace is bound to one chat:
+`repository_workspaces.conversation_id` is UNIQUE, and every custody write is
+a guarded compare-and-swap (`server/repository-workspaces.ts`). The session's
+metadata pins its `repositoryWorkspaceId`, which the ordinary owners check
+before admitting a command. The only existing custody transfer moves one
+conversation from its old workspace to a new one. Delegation creates a new
+workspace (new id, own feature branch) from a source. Nothing moves a
+workspace between chats. StartSession's Claude path always allocates a
+workspace derived from the launch allocation id
+(`sessionLaunchRepositoryWorkspaceId`).
+
+**Rule: one writer per tree, always.** The predecessor and the successor never
+both hold the workspace, and no step can leave it held by neither and
+unrecorded:
+
+1. **Stop and release (after the flush, before freeze).** The predecessor is
+   already held (it runs no new turn). Its live runtime is stopped through the
+   ordinary close path, never removal. A new custody operation then moves the
+   workspace from the predecessor to the rotation in one guarded transaction:
+   it records `transfer: {rotationId, fromConversationId, at}` and clears the
+   UNIQUE `conversation_id`. It requires the stopped-owner proof the
+   retirement path already uses: no live runtime, no dispatching or uncertain
+   command, and no admitted turn. Anything else refuses with a named reason.
+2. **Record the git state (read-only).** Mitzo records the current branch,
+   HEAD, upstream ahead/behind, dirty and untracked counts with their first
+   paths, and the stash list (`git status --porcelain=v2 --branch`, `git
+stash list`). It cleans, resets, checks out or stashes nothing. The record
+   is frozen into the handover. The flush's push to `handover/<id>/<branch>`
+   stays as the backup.
+3. **Launch on it.** The launch configuration names the transferred workspace
+   id. The Claude launch path gains one branch: when the rotation holds the
+   workspace, it adopts it (sets the child's `repositoryWorkspaceId` and moves
+   `conversation_id` from the rotation to the child in the same guarded
+   transaction) instead of allocating from the allocation id. That happens
+   before `onPrepared`, so `succeedWorker` commits a successor that already
+   owns the tree.
+4. **Give it back on failure.** If the rotation is deferred or superseded
+   before the commit, custody returns to the predecessor (rotation →
+   predecessor, the same guarded swap) and its runtime may start again. A
+   restart reads `transfer` and resumes from the recorded step. It never
+   releases twice and never leaves a workspace unowned.
+
+**Fallback, never blocking.** Any refusal falls back to B1's fresh workspace:
+the predecessor still owns it (another owner), the directory is missing or not
+a git work tree (damaged), a custody record is locked by retirement,
+restoration or an in-flight preparation, or the predecessor runs on OpenShell
+or has no workspace. The receipt gains `workspace: {mode: 'transferred' |
+'fresh', workspaceId, reason?}`, and a fresh fallback opens one Incident naming
+the reason. Rotation is never blocked on the workspace.
+
+**Term rotation.** Not in B2. A term's chat rarely holds a task workspace,
+and term rotation uses the seat's own launch path. If terms later need it,
+the same custody operation applies.
+
+**Tests (B2, test-first):**
+
+- happy path: the successor owns the same workspace id and directory, and
+  the predecessor owns none;
+- predecessor still running or holding an uncertain command → no release,
+  fresh fallback with that reason;
+- damaged (no `.git`) or locked (retirement lease, preparation in flight)
+  workspace → fresh fallback with the reason in the receipt and Incident;
+- deferral or supersede before the commit → custody returns to the
+  predecessor;
+- restart at each step (released, adopted, committed) resumes without a
+  double release or an unowned workspace;
+- the git state record (branch, HEAD, dirty/untracked, stashes) renders in
+  the handover, and nothing in the workspace changes.
+
 ## Delivery plan (small PRs, test-first)
 
 1. **(a) Context visibility** (independent, useful alone): `readChatContext`,
@@ -632,7 +711,9 @@ Decisions:
 4. **Uncommitted work at flush:** a WIP commit pushed to `handover/<id>`, never
    to a PR branch, so it starts no CI or Centaur cycle. (Extended, and accepted by Dimitri:
    local-only commits go there too; see the provenance note above.)
-5. **Repository workspace:** successors start in a fresh workspace and attach the
+5. **Repository workspace:** _Revised 11 Dec 2026 (see "Workspace transfer"):
+   the successor inherits the predecessor's workspace, with a fresh workspace
+   only as the fallback._ Originally: successors start in a fresh workspace and attach the
    pushed branches. Workspace transfer is not planned.
 6. **Telos assignment:** rotation leaves it with the predecessor and raises a
    Needs you item to reassign it through the reviewed replace-owner flow.
