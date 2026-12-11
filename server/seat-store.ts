@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import Database from 'better-sqlite3';
 import { createLogger } from './logger.js';
+import type { WorkerGitState } from './worker-workspace-git.js';
 import {
   SEAT_CHARTER_MAX_CHARS,
   SEAT_LEDGER_ROW_CAPS,
@@ -70,6 +71,27 @@ export interface WorkerFlushRecord {
   rowRevision: number | null;
   outcome: SeatWorkerFlushOutcome | null;
   settledAt: number | null;
+}
+
+/**
+ * A worker rotation's workspace step (docs/features/worker-rotation.md,
+ * "Workspace transfer"). The repository custody record is the source of
+ * truth; this projection drives the steps and the receipt.
+ */
+export interface WorkerWorkspaceRecord {
+  /** The launch identity (rotation id, or `<id>:attempt-N`) holding custody. */
+  holder: string;
+  mode: 'transferred' | 'fresh';
+  workspaceId: string | null;
+  /** Why the successor starts fresh (a stable code). */
+  reason: string | null;
+  /** released: custody moved to the rotation; recorded: git state frozen;
+   * returned: given back before a commit; fallback: never moved. */
+  step: 'released' | 'recorded' | 'returned' | 'fallback';
+  git: WorkerGitState | { error: string } | null;
+  /** The successor's launch refused the adoption; the next attempt starts fresh. */
+  refused?: string;
+  at: number;
 }
 
 export type SeatErrorCode =
@@ -478,6 +500,8 @@ export class SeatStore {
     add('seat_rotations', 'subject_chat_id', 'TEXT');
     // The worker flush step's record (JSON WorkerFlushRecord); null before it.
     add('seat_rotations', 'flush', 'TEXT');
+    // The worker workspace step's record (JSON WorkerWorkspaceRecord); null before it.
+    add('seat_rotations', 'workspace', 'TEXT');
     // Worker retirement policy (JSON SeatWorkerRetirementPolicy); null follows the default.
     add('seats', 'worker_retirement', 'TEXT');
     this.db.exec(`
@@ -3238,6 +3262,36 @@ export class SeatStore {
     if (successor && successor.updated_at >= registeredAt)
       return { generation: successor.from_term + 1, startedAt: successor.updated_at };
     return { generation: 1, startedAt: registeredAt };
+  }
+
+  /** The workspace step's record for a worker rotation (null before the step ran). */
+  workerWorkspace(id: string): WorkerWorkspaceRecord | null {
+    const row = this.db.prepare('SELECT workspace FROM seat_rotations WHERE id=?').get(id) as
+      { workspace: string | null } | undefined;
+    if (!row) throw new SeatError('seat_not_found', 'Rotation not found', { rotationId: id });
+    return row.workspace ? (JSON.parse(row.workspace) as WorkerWorkspaceRecord) : null;
+  }
+
+  /** Record the workspace step of an uncommitted worker rotation. */
+  recordWorkerWorkspace(id: string, record: WorkerWorkspaceRecord): WorkerWorkspaceRecord {
+    return this.db
+      .transaction(() => {
+        const current = this.rotation(id);
+        if (current.subject !== 'worker' || current.state === 'completed')
+          throw new SeatError(
+            'seat_rotation_conflict',
+            'The rotation is not an open worker rotation',
+            {
+              rotationId: id,
+              state: current.state,
+            },
+          );
+        this.db
+          .prepare('UPDATE seat_rotations SET workspace=?, updated_at=? WHERE id=?')
+          .run(JSON.stringify(record), this.now(), id);
+        return record;
+      })
+      .immediate();
   }
 
   /** The flush step's record for a worker rotation (null before the step ran). */

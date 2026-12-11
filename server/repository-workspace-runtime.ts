@@ -314,9 +314,13 @@ export function readRepositoryWorkspaceForConversation(
       throw new Error('Repository claim ledger is unavailable; preserve the conversation');
     return undefined;
   }
-  const record = getRepositoryWorkspaces(true).getForConversation(conversationId);
-  if (expectedWorkspaceId && record?.id !== expectedWorkspaceId)
+  const workspaces = getRepositoryWorkspaces(true);
+  const record = workspaces.getForConversation(conversationId);
+  if (expectedWorkspaceId && record?.id !== expectedWorkspaceId) {
+    // A worker rotation moved this chat's task to its successor: name it.
+    workspaces.assertNotTransferred(conversationId, expectedWorkspaceId);
     throw new Error('Repository claim ledger is unavailable or changed; preserve the conversation');
+  }
   return record;
 }
 

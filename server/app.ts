@@ -6406,6 +6406,8 @@ export function startSeatRotation(prompts: SessionPromptService) {
     bindOperator: (connectionId, auth) => bindAgentLibraryTransport(connectionId, auth),
     isLoginCurrent: (auth) => hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
     changed: () => sseRegistry.broadcast('seats_changed', {}),
+    // Used only once worker rotation is turned on (it stays off here).
+    repositoryWorkspaces: () => getLocalRepositoryWorkspaces(),
   });
   prompts.setSeatHooks(runtime.hooks);
   seatRotation = runtime.service;

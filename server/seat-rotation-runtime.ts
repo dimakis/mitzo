@@ -19,7 +19,12 @@ import {
   type SeatTermLauncher,
   type SeatTermObservation,
   type SeatWorkerRotationPorts,
+  type SeatWorkerWorkspacePorts,
 } from './seat-rotation.js';
+import type { RepositoryWorkspaces } from './repository-workspaces.js';
+import { WorkspaceTransferError } from './workspace-transfer.js';
+import { readWorkerGitState, type WorkerGitState } from './worker-workspace-git.js';
+import { assertLocalChatStopped } from './repository-task-retirement.js';
 import type { SessionPromptSeatHooks, SessionPromptService } from './session-prompt-service.js';
 import { SessionPromptError, type SessionPromptDelivery } from './session-prompt-store.js';
 import type { SessionLaunchAuthority, SessionLaunchPort } from './session-launch-service.js';
@@ -211,6 +216,125 @@ export function createSeatWorkerRotationPorts(deps: {
   };
 }
 
+/** A prepared successor that ran nothing: no live runtime, no command, no SDK custody. */
+export function assertSuccessorUnused(
+  events: Pick<
+    EventStore,
+    | 'getSession'
+    | 'hasUncertainOrdinaryCommand'
+    | 'getPendingOrdinaryLocalVertexCommandIds'
+    | 'getOrdinaryLocalVertexCustody'
+    | 'getOrdinarySessionPreparationForConversation'
+  >,
+  registry: Pick<SessionRegistry, 'findBySessionId'>,
+  chatId: string,
+) {
+  const phase = events.getSession(chatId)?.executionPhase;
+  if (
+    registry.findBySessionId(chatId) ||
+    (phase && phase !== 'TERMINAL') ||
+    events.hasUncertainOrdinaryCommand(chatId) ||
+    events.getPendingOrdinaryLocalVertexCommandIds(chatId).length ||
+    events.getOrdinaryLocalVertexCustody(chatId) ||
+    events.getOrdinarySessionPreparationForConversation(chatId)?.firstCommandId
+  )
+    throw Error('The successor already ran a command');
+}
+
+/**
+ * Workspace transfer for worker rotations (docs/features/worker-rotation.md,
+ * "Workspace transfer"). Only a Local Mac Claude predecessor with a claimed
+ * repository task transfers; anything else is a fresh fallback with a stable
+ * reason. The predecessor is stopped through the ordinary close path (never
+ * removal) only when it is idle, and the release runs the stopped-owner proof
+ * inside its custody transaction.
+ */
+export function createSeatWorkerWorkspacePorts(deps: {
+  getSession(chatId: string): { repositoryWorkspaceId?: string | null } | undefined;
+  runtimeBinding(chatId: string): {
+    version: number;
+    harness: { implementation: string };
+    execution: { location: string };
+  } | null;
+  workspaces(): Pick<
+    RepositoryWorkspaces,
+    'releaseForRotation' | 'returnFromRotation' | 'rotationCustody' | 'get'
+  >;
+  /** A turn or approval is running (the flush observation). */
+  busy(chatId: string): boolean;
+  /** Abort the live runtime and mark the chat inactive (the ordinary close path). */
+  stop(chatId: string): void;
+  /** The stopped-owner proof (assertLocalChatStopped); throws when not stopped. */
+  assertStopped(chatId: string): void;
+  /** Throws unless a prepared successor ran nothing (no command, runtime or custody). */
+  assertUnused(chatId: string): void;
+  gitState(directory: string): Promise<WorkerGitState>;
+  now?: () => number;
+}): SeatWorkerWorkspacePorts {
+  const fresh = (reason: string, workspaceId: string | null = null) =>
+    ({ mode: 'fresh', workspaceId, reason }) as const;
+  return {
+    async transfer({ rotationId, holder, chatId }) {
+      let workspaceId: string | null = null;
+      try {
+        const held = deps.workspaces().rotationCustody(holder);
+        if (held?.transfer && held.transfer.phase !== 'returned')
+          return { mode: 'transferred', workspaceId: held.id };
+        workspaceId = deps.getSession(chatId)?.repositoryWorkspaceId ?? null;
+        if (!workspaceId) return fresh('no_workspace');
+        const binding = deps.runtimeBinding(chatId);
+        if (binding?.version !== 2) return fresh('runtime_not_supported', workspaceId);
+        if (binding.execution.location !== 'local') return fresh('openshell', workspaceId);
+        if (binding.harness.implementation !== 'claude-sdk')
+          return fresh('runtime_not_supported', workspaceId);
+        // Never interrupt a running turn: a busy predecessor keeps its tree.
+        if (deps.busy(chatId)) return fresh('owner_running', workspaceId);
+        deps.stop(chatId);
+        await deps.workspaces().releaseForRotation({
+          workspaceId,
+          fromConversationId: chatId,
+          holder,
+          rotationId,
+          assertStopped: () => deps.assertStopped(chatId),
+          now: deps.now?.() ?? Date.now(),
+        });
+        log.info('Worker workspace moved to its rotation', {
+          stage: 'worker_rotation_workspace',
+          code: 'worker_workspace_released',
+          rotationId,
+          holder,
+          chatId,
+          workspaceId,
+        });
+        return { mode: 'transferred', workspaceId };
+      } catch (error) {
+        if (error instanceof WorkspaceTransferError) return fresh(error.code, workspaceId);
+        log.error('Worker workspace transfer unavailable; the successor starts fresh', {
+          stage: 'worker_rotation_workspace',
+          code: 'worker_workspace_transfer_unavailable',
+          rotationId,
+          chatId,
+          workspaceId,
+          err: error,
+        });
+        return fresh('transfer_unavailable', workspaceId);
+      }
+    },
+    async gitState(workspaceId) {
+      const directory = deps.workspaces().get(workspaceId).directory;
+      if (!directory) throw Error('The held workspace has no directory');
+      return deps.gitState(directory);
+    },
+    giveBack({ holder, workspaceId }) {
+      deps.workspaces().returnFromRotation({
+        workspaceId,
+        holder,
+        assertChildUnused: (child) => deps.assertUnused(child),
+      });
+    },
+  };
+}
+
 /** Launch the new term through the reviewed StartSession owner, under the
  * seat's operator login. The launch identity derives from the rotation id. */
 export function createSeatTermLauncher(deps: {
@@ -249,6 +373,8 @@ export function createSeatTermLauncher(deps: {
       allocationId: derivedUuid(`seat-rotation:${launch.rotationId}:allocation`),
       commandId: derivedUuid(`seat-rotation:${launch.rotationId}:command`),
       preparationId: null,
+      // Host-only: the successor adopts the repository task its rotation holds.
+      ...(launch.workspace ? { workspaceAdoption: { ...launch.workspace } } : {}),
     };
   };
   async function withAuthority<T>(
@@ -386,6 +512,9 @@ export interface SeatRotationRuntimeDeps {
    * composition turns it on: without it no worker is ever evaluated.
    */
   workerRotation?: boolean;
+  /** The repository task owner a worker's successor inherits its workspace
+   * through ("Workspace transfer"). Absent: successors start fresh. */
+  repositoryWorkspaces?: () => RepositoryWorkspaces;
 }
 
 /** Compose rotation, routing and the check-in gate for the running server. */
@@ -463,34 +592,60 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
     changed: deps.changed,
     ...(deps.workerRotation
       ? {
-          workers: createSeatWorkerRotationPorts({
-            prompts: prompts.store,
-            getSession: (chatId) => events.getSession(chatId) ?? undefined,
-            upsertSession: (meta) => events.upsertSession(meta),
-            prWatches: (chatId) =>
-              events.prMonitor
-                .list('ordinary:user', chatId)
-                .filter((view) => view.subscription.lifecycle === 'watching').length,
-            busy: (chatId) => {
-              try {
-                return observeSeatTerm(events, registry, chatId, 0).busy;
-              } catch (error) {
-                // Unknown: treat as still running, so a flush is never settled by guess.
-                log.warn('Worker turn state unavailable', {
-                  stage: 'worker_rotation_flush',
-                  code: 'worker_turn_state_unavailable',
-                  chatId,
-                  err: error,
-                });
-                return true;
-              }
-            },
-            findLive: (chatId) => {
-              const live = registry.findBySessionId(chatId);
-              return live ? { clientId: live.clientId } : undefined;
-            },
-            abort: (clientId) => registry.abort(clientId),
-          }),
+          workers: {
+            ...createSeatWorkerRotationPorts({
+              prompts: prompts.store,
+              getSession: (chatId) => events.getSession(chatId) ?? undefined,
+              upsertSession: (meta) => events.upsertSession(meta),
+              prWatches: (chatId) =>
+                events.prMonitor
+                  .list('ordinary:user', chatId)
+                  .filter((view) => view.subscription.lifecycle === 'watching').length,
+              busy: (chatId) => {
+                try {
+                  return observeSeatTerm(events, registry, chatId, 0).busy;
+                } catch (error) {
+                  // Unknown: treat as still running, so a flush is never settled by guess.
+                  log.warn('Worker turn state unavailable', {
+                    stage: 'worker_rotation_flush',
+                    code: 'worker_turn_state_unavailable',
+                    chatId,
+                    err: error,
+                  });
+                  return true;
+                }
+              },
+              findLive: (chatId) => {
+                const live = registry.findBySessionId(chatId);
+                return live ? { clientId: live.clientId } : undefined;
+              },
+              abort: (clientId) => registry.abort(clientId),
+            }),
+            ...(deps.repositoryWorkspaces
+              ? {
+                  workspace: createSeatWorkerWorkspacePorts({
+                    getSession: (chatId) => events.getSession(chatId) ?? undefined,
+                    runtimeBinding: (chatId) => events.getSessionRuntimeBinding(chatId) ?? null,
+                    workspaces: deps.repositoryWorkspaces,
+                    busy: (chatId) => observeSeatTerm(events, registry, chatId, 0).busy,
+                    stop: (chatId) => {
+                      const live = registry.findBySessionId(chatId);
+                      if (live) registry.abort(live.clientId);
+                      events.upsertSession({
+                        sessionId: chatId,
+                        isActive: false,
+                        closedBy: 'abandoned',
+                      });
+                    },
+                    assertStopped: (chatId) => {
+                      assertLocalChatStopped(chatId, { events, registry });
+                    },
+                    assertUnused: (chatId) => assertSuccessorUnused(events, registry, chatId),
+                    gitState: readWorkerGitState,
+                  }),
+                }
+              : {}),
+          },
         }
       : {}),
   });
