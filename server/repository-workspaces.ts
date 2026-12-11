@@ -28,6 +28,13 @@ import { assertDiskSpaceForAllocation } from './disk-guard.js';
 import type { WorkspaceLifecycleClaim } from './workspace-lifecycle.js';
 import { CodexToolFailure } from './codex-tool-failure.js';
 import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
+import {
+  WORKSPACE_TRANSFER_HISTORY_LIMIT,
+  WorkspaceTransferError,
+  WorkspaceTransferredError,
+  workspaceTransferSchema,
+  type WorkspaceTransfer,
+} from './workspace-transfer.js';
 import type { LocalRepositoryPreparationObjectData } from './local-repository-preparation-object-data.js';
 import { retainPreparationPackedRefs } from './local-repository-preparation-packed-refs.js';
 import { capturePreparedRepositoryTransition } from './prepared-repository-transition-capture.js';
@@ -163,6 +170,9 @@ export interface RepositoryWorkspace extends GithubRepositoryPreview {
    * the UNIQUE live conversation pointer after an explicit custody transfer. */
   primaryDisposition?: z.infer<typeof primaryDispositionSchema>;
   preparedRepositoryTransitionAdoption?: z.infer<typeof transitionAdoptionSchema>;
+  /** Worker rotation custody (docs/features/worker-rotation.md, "Workspace
+   * transfer"). Written only by the rotation custody moves. */
+  transfer?: WorkspaceTransfer;
   createdAt: number;
   /** Server-derived original preview intent; private correlation, never a grant. */
   previewIntentFingerprint?: string;
@@ -420,6 +430,26 @@ function primaryConversation(record: RepositoryWorkspace): string | null {
   )
     throw Error('Repository primary disposition changed');
   return disposition.currentConversationId;
+}
+/** A former owner of a transferred workspace, refused naming the current holder. */
+function transferRefusal(
+  record: RepositoryWorkspace,
+  conversationId: string,
+): WorkspaceTransferredError | undefined {
+  const transfer = record.transfer;
+  const current = primaryConversation(record);
+  if (!transfer || current === conversationId) return undefined;
+  if (
+    transfer.fromConversationId !== conversationId &&
+    transfer.toConversationId !== conversationId &&
+    !transfer.formerConversationIds.includes(conversationId)
+  )
+    return undefined;
+  return new WorkspaceTransferredError({
+    workspaceId: record.id,
+    successorChatId: transfer.phase === 'held' ? null : current,
+    rotationId: transfer.rotationId,
+  });
 }
 function transitionChildId(facts: PreparedRepositoryTransitionFacts) {
   const previous = immutableTransitionProjections.get(facts);
@@ -986,7 +1016,8 @@ export class RepositoryWorkspaces {
       source.id === id ||
       !(
         (['reserved', 'claimed'].includes(source.state) &&
-          source.conversationId === selected.sourceConversationId) ||
+          source.conversationId === selected.sourceConversationId &&
+          primaryConversation(source) === selected.sourceConversationId) ||
         (source.state === 'ready' &&
           source.conversationId === undefined &&
           source.ordinaryPreparation?.runtimeBinding.execution.location === 'openshell')
@@ -1122,6 +1153,7 @@ export class RepositoryWorkspaces {
       record.id !== expected.id ||
       record.conversationId !== expected.conversationId ||
       !isDeepStrictEqual(record.primaryDisposition, expected.primaryDisposition) ||
+      !isDeepStrictEqual(record.transfer, expected.transfer) ||
       !isDeepStrictEqual(
         record.preparedRepositoryTransitionAdoption,
         expected.preparedRepositoryTransitionAdoption,
@@ -1367,6 +1399,8 @@ export class RepositoryWorkspaces {
         const archived =
           receipt?.state === 'retired' && record.retirement?.disposition !== 'restored';
         const uncertain =
+          // Rotation custody is recoverable only by that rotation's restart.
+          record.transfer?.phase === 'held' ||
           ['preparing', 'claiming'].includes(record.state) ||
           ['materializing', 'uncertain'].includes(record.pendingHostTask?.state ?? '') ||
           (!!record.retirement && !['retired', 'restored'].includes(record.retirement.disposition));
@@ -1917,12 +1951,370 @@ export class RepositoryWorkspaces {
     const record = this.getHostRecord(id);
     const retiring = !!record.retirement && record.retirement.disposition !== 'restored';
     return record.state === 'claimed' &&
+      record.transfer?.phase !== 'held' &&
       !record.sandbox &&
       !!record.taskIdentity &&
       !!record.conversationId &&
       !retiring
       ? record
       : undefined;
+  }
+  /** The workspace a worker rotation's launch identity holds (or held), if any. */
+  rotationCustody(holder: string): RepositoryWorkspace | undefined {
+    this.assertAvailable();
+    const rows = this.db
+      .prepare(
+        "SELECT id FROM repository_workspaces WHERE json_extract(record,'$.transfer.holder')=? LIMIT 2",
+      )
+      .all(holder) as Array<{ id: string }>;
+    if (rows.length > 1) throw Error('Rotation workspace custody is ambiguous');
+    return rows[0] ? this.getHostRecord(rows[0].id) : undefined;
+  }
+  /** Refuse a former owner of a transferred workspace (`workspace_transferred`). */
+  assertNotTransferred(conversationId: string, workspaceId: string): void {
+    this.assertAvailable();
+    if (!this.db.prepare('SELECT 1 FROM repository_workspaces WHERE id=?').get(workspaceId)) return;
+    const refusal = transferRefusal(this.getHostRecord(workspaceId), conversationId);
+    if (refusal) throw refusal;
+  }
+  /**
+   * Step 1 of a worker rotation's workspace transfer: the stopped predecessor
+   * releases its claimed task to the rotation (`holder`). One guarded swap
+   * clears the UNIQUE live pointer and records `transfer`; the stopped-owner
+   * proof runs inside that transaction. Idempotent for the same holder, so a
+   * restart resumes instead of releasing twice. Every refusal is a named
+   * `WorkspaceTransferError` and writes nothing.
+   */
+  async releaseForRotation(input: {
+    workspaceId: string;
+    fromConversationId: string;
+    holder: string;
+    rotationId: string;
+    /** Synchronous stopped-owner proof: no live runtime, no unsettled command. */
+    assertStopped(record: Readonly<RepositoryWorkspace>): void;
+    now: number;
+  }): Promise<RepositoryWorkspace> {
+    return this.runOperation(async () => {
+      const { workspaceId: id, fromConversationId: from } = input;
+      if (!this.db.prepare('SELECT 1 FROM repository_workspaces WHERE id=?').get(id))
+        throw new WorkspaceTransferError('no_workspace', 'The predecessor has no repository task');
+      const record = this.getHostRecord(id);
+      const transfer = record.transfer;
+      if (transfer?.holder === input.holder && transfer.phase !== 'returned') return record;
+      if (
+        transfer?.phase === 'held' ||
+        record.state !== 'claimed' ||
+        (record.retirement && record.retirement.disposition !== 'restored') ||
+        record.pendingHostTask ||
+        record.pendingHostTaskDecision
+      )
+        throw new WorkspaceTransferError(
+          'workspace_locked',
+          'The workspace is held by another rotation, or is being retired, restored or prepared',
+        );
+      if (record.conversationId !== from || primaryConversation(record) !== from)
+        throw new WorkspaceTransferError(
+          'another_owner',
+          'The predecessor does not own this workspace',
+        );
+      if (
+        record.sandbox ||
+        !record.hostReservation ||
+        !record.directory ||
+        !record.taskIdentity ||
+        !record.ordinaryPreparation ||
+        record.qualifiedLocalPreparation ||
+        record.preparedRepositoryTransitionAdoption
+      )
+        throw new WorkspaceTransferError(
+          'workspace_unsupported',
+          'Only a Local Mac ordinary repository task can be transferred',
+        );
+      const former = transfer?.formerConversationIds ?? [];
+      if (former.length >= WORKSPACE_TRANSFER_HISTORY_LIMIT)
+        throw new WorkspaceTransferError(
+          'transfer_limit',
+          'This workspace reached its transfer history limit',
+        );
+      try {
+        await this.assertHostRoot(record.hostReservation);
+        await validateRepositoryTaskCheckout(record.directory, record.taskIdentity);
+      } catch (error) {
+        throw new WorkspaceTransferError(
+          'workspace_damaged',
+          'The workspace is missing or is not its recorded git work tree',
+          { cause: error },
+        );
+      }
+      const next: RepositoryWorkspace = {
+        ...record,
+        primaryDisposition: {
+          version: 1,
+          revision: (record.primaryDisposition?.revision ?? 0) + 1,
+          currentConversationId: null,
+        },
+        transfer: workspaceTransferSchema.parse({
+          version: 1,
+          phase: 'held',
+          holder: input.holder,
+          rotationId: input.rotationId,
+          fromConversationId: from,
+          toConversationId: null,
+          at: input.now,
+          formerConversationIds: former,
+        }),
+      };
+      return this.db
+        .transaction(() => {
+          const raw = this.db
+            .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
+            .get(id) as { record: string; conversation_id: string | null } | undefined;
+          if (
+            !raw ||
+            raw.conversation_id !== from ||
+            !isDeepStrictEqual(JSON.parse(raw.record), record)
+          )
+            throw new WorkspaceTransferError(
+              'another_owner',
+              'The workspace changed while it was being released',
+            );
+          try {
+            input.assertStopped(record);
+          } catch (error) {
+            throw new WorkspaceTransferError(
+              'owner_running',
+              'The predecessor is still running or holds an unsettled command',
+              { cause: error },
+            );
+          }
+          const changed = this.db
+            .prepare(
+              'UPDATE repository_workspaces SET record=?, conversation_id=NULL WHERE id=? AND record=? AND conversation_id=?',
+            )
+            .run(JSON.stringify(next), id, raw.record, from);
+          if (changed.changes !== 1)
+            throw new WorkspaceTransferError('another_owner', 'Workspace custody changed');
+          return next;
+        })
+        .immediate();
+    });
+  }
+  /**
+   * Step 3: the rotation's successor adopts the workspace it holds, in one
+   * guarded swap, before the successor's first command. The successor becomes
+   * the live owner with its own prepared first reservation; what it replaced
+   * is kept so an unused successor can give it back. Idempotent for the same
+   * successor and first command; any other successor is refused.
+   */
+  adoptForRotation(input: {
+    workspaceId: string;
+    holder: string;
+    toConversationId: string;
+    binding: AccountBinding;
+    runtimeBinding: SessionRuntimeBindingV2;
+    commandFingerprint: string;
+  }): RepositoryWorkspace {
+    this.assertAvailable();
+    const { workspaceId: id, toConversationId: to } = input;
+    return this.db
+      .transaction(() => {
+        const raw = this.db
+          .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
+          .get(id) as { record: string; conversation_id: string | null } | undefined;
+        if (!raw) throw new WorkspaceTransferError('no_workspace', 'The workspace is unknown');
+        const record = this.getHostRecord(id);
+        const transfer = record.transfer;
+        if (!transfer || transfer.holder !== input.holder)
+          throw new WorkspaceTransferError(
+            'workspace_locked',
+            'This rotation does not hold the workspace',
+          );
+        if (transfer.phase === 'adopted') {
+          if (
+            transfer.toConversationId === to &&
+            raw.conversation_id === to &&
+            record.ordinaryFirstReservation?.commandFingerprint === input.commandFingerprint
+          )
+            return record;
+          throw new WorkspaceTransferError(
+            'another_owner',
+            'Another successor already adopted this workspace',
+          );
+        }
+        if (
+          transfer.phase !== 'held' ||
+          raw.conversation_id !== null ||
+          primaryConversation(record) !== null ||
+          record.state !== 'claimed' ||
+          (record.retirement && record.retirement.disposition !== 'restored') ||
+          !record.ordinaryPreparation
+        )
+          throw new WorkspaceTransferError(
+            'workspace_locked',
+            'The rotation no longer holds this workspace',
+          );
+        if (to === transfer.fromConversationId)
+          throw new WorkspaceTransferError('another_owner', 'The successor is the predecessor');
+        // Same account; only the model selection may differ, as for delegation.
+        if (!isDeepStrictEqual({ ...record.binding, model: input.binding.model }, input.binding))
+          throw new WorkspaceTransferError(
+            'workspace_unsupported',
+            'The successor runs on another account than the workspace',
+          );
+        if (!isDeepStrictEqual(record.ordinaryPreparation.runtimeBinding, input.runtimeBinding))
+          throw new WorkspaceTransferError(
+            'runtime_not_supported',
+            'The successor runtime is not the workspace runtime',
+          );
+        const firstReservation = {
+          conversationId: to,
+          binding: structuredClone(input.binding),
+          commandFingerprint: input.commandFingerprint,
+        };
+        const next: RepositoryWorkspace = {
+          ...record,
+          binding: structuredClone(input.binding),
+          conversationId: to,
+          ordinaryFirstReservation: firstReservation,
+          primaryDisposition: {
+            version: 1,
+            revision: (record.primaryDisposition?.revision ?? 0) + 1,
+            currentConversationId: to,
+          },
+          transfer: workspaceTransferSchema.parse({
+            ...transfer,
+            phase: 'adopted',
+            toConversationId: to,
+            prior: {
+              binding: record.binding,
+              ...(record.ordinaryFirstReservation
+                ? { firstReservation: record.ordinaryFirstReservation }
+                : {}),
+            },
+            formerConversationIds: [
+              ...new Set([...transfer.formerConversationIds, transfer.fromConversationId]),
+            ],
+          }),
+        };
+        const changed = this.db
+          .prepare(
+            `UPDATE repository_workspaces SET record=?, conversation_id=? WHERE id=? AND record=? AND conversation_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM repository_workspaces WHERE conversation_id=?)
+        AND NOT EXISTS(SELECT 1 FROM ordinary_workspaces WHERE conversation_id=?)`,
+          )
+          .run(JSON.stringify(next), to, id, raw.record, to, to);
+        if (changed.changes !== 1)
+          throw new WorkspaceTransferError(
+            'another_owner',
+            'The successor already owns another workspace',
+          );
+        return next;
+      })
+      .immediate();
+  }
+  /**
+   * Step 4 (failure): give the workspace back to the predecessor when the
+   * rotation is deferred or superseded before its commit. From `held` it is a
+   * plain swap; from `adopted` only after `assertChildUnused` proves the
+   * successor ran nothing, restoring what it replaced. Idempotent.
+   */
+  returnFromRotation(input: {
+    workspaceId: string;
+    holder: string;
+    assertChildUnused(childConversationId: string): void;
+  }): RepositoryWorkspace {
+    this.assertAvailable();
+    const id = input.workspaceId;
+    return this.db
+      .transaction(() => {
+        const raw = this.db
+          .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
+          .get(id) as { record: string; conversation_id: string | null } | undefined;
+        if (!raw) throw new WorkspaceTransferError('no_workspace', 'The workspace is unknown');
+        const record = this.getHostRecord(id);
+        const transfer = record.transfer;
+        if (!transfer || transfer.holder !== input.holder)
+          throw new WorkspaceTransferError(
+            'another_owner',
+            'This rotation does not hold the workspace',
+          );
+        if (transfer.phase === 'returned') return record;
+        const from = transfer.fromConversationId;
+        const disposition = {
+          version: 1 as const,
+          revision: (record.primaryDisposition?.revision ?? 0) + 1,
+          currentConversationId: from,
+        };
+        let next: RepositoryWorkspace;
+        if (transfer.phase === 'held') {
+          if (raw.conversation_id !== null || record.conversationId !== from)
+            throw new WorkspaceTransferError('workspace_locked', 'Workspace custody changed');
+          next = {
+            ...record,
+            primaryDisposition: disposition,
+            transfer: workspaceTransferSchema.parse({ ...transfer, phase: 'returned' }),
+          };
+        } else {
+          const child = transfer.toConversationId;
+          if (!child || raw.conversation_id !== child || !transfer.prior)
+            throw new WorkspaceTransferError('workspace_locked', 'Workspace custody changed');
+          try {
+            input.assertChildUnused(child);
+          } catch (error) {
+            throw new WorkspaceTransferError(
+              'owner_running',
+              'The successor already ran; the workspace stays with it',
+              { cause: error },
+            );
+          }
+          const rest: RepositoryWorkspace = { ...record };
+          delete rest.ordinaryFirstReservation;
+          const { prior, ...kept } = transfer;
+          next = {
+            ...rest,
+            binding: prior.binding,
+            conversationId: from,
+            ...(prior.firstReservation ? { ordinaryFirstReservation: prior.firstReservation } : {}),
+            primaryDisposition: disposition,
+            transfer: workspaceTransferSchema.parse({
+              ...kept,
+              phase: 'returned',
+              formerConversationIds: [
+                ...new Set([
+                  ...transfer.formerConversationIds.filter((chat) => chat !== from),
+                  child,
+                ]),
+              ],
+            }),
+          };
+        }
+        const changed = this.db
+          .prepare(
+            `UPDATE repository_workspaces SET record=?, conversation_id=? WHERE id=? AND record=? AND conversation_id IS ?
+        AND NOT EXISTS(SELECT 1 FROM repository_workspaces WHERE conversation_id=?)
+        AND NOT EXISTS(SELECT 1 FROM ordinary_workspaces WHERE conversation_id=?)`,
+          )
+          .run(JSON.stringify(next), from, id, raw.record, raw.conversation_id, from, from);
+        if (changed.changes !== 1)
+          throw new WorkspaceTransferError(
+            'another_owner',
+            'The predecessor already owns another workspace',
+          );
+        return next;
+      })
+      .immediate();
+  }
+  /** The successor's prepared first command in a workspace it adopted from a rotation. */
+  isRotationAdoptedFirst(input: Omit<HostRepositoryReservationInput, 'signal'>): boolean {
+    const record = this.getHostRecord(input.id);
+    return (
+      record.transfer?.phase === 'adopted' &&
+      record.transfer.toConversationId === input.conversationId &&
+      primaryConversation(record) === input.conversationId &&
+      !!input.commandFingerprint &&
+      record.ordinaryFirstReservation?.conversationId === input.conversationId &&
+      record.ordinaryFirstReservation.commandFingerprint === input.commandFingerprint
+    );
   }
   /** Private live completed-turn composition; no native registration/admission. */
   async capturePreparedRepositoryTransition(
@@ -3240,6 +3632,8 @@ export class RepositoryWorkspaces {
       annotateAuthorityFailure(new Error(message), check);
     if (record.retirement && record.retirement.disposition !== 'restored')
       throw refuse('host_reservation.retired', 'Repository task is archived or retiring');
+    const transferred = transferRefusal(record, expected.conversationId);
+    if (transferred) throw annotateAuthorityFailure(transferred, 'host_reservation.transferred');
     if (primaryConversation(record) !== expected.conversationId)
       throw refuse(
         'host_reservation.custody',

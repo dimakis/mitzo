@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { assertRepositoryTaskRetirement } from '../repository-task-retirement.js';
+import { EventStore } from '../event-store.js';
 import type { RepositoryWorkspace } from '../repository-workspaces.js';
 
 function fixture(implementation = 'codex') {
@@ -74,6 +75,40 @@ it('checks the durable Vertex queue and refuses unknown provider owners', () => 
   expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).toThrow();
   const unknown = fixture('unknown');
   expect(() => assertRepositoryTaskRetirement(unknown.record, unknown.owners as never)).toThrow();
+});
+
+it('does not let chats the workspace was transferred away from block its current owner', () => {
+  const events = new EventStore(':memory:');
+  events.upsertSession({ sessionId: 'successor', cwd: '/tasks/checkout' });
+  events.upsertSession({ sessionId: 'predecessor', cwd: '/tasks/checkout' });
+  expect(() => events.assertNoOtherWorkspaceReferences('successor', '/tasks/checkout')).toThrow(
+    /retains a reference/,
+  );
+  expect(() =>
+    events.assertNoOtherWorkspaceReferences('successor', '/tasks/checkout', ['predecessor']),
+  ).not.toThrow();
+  events.upsertSession({ sessionId: 'unrelated', cwd: '/tasks/checkout/sub' });
+  expect(() =>
+    events.assertNoOtherWorkspaceReferences('successor', '/tasks/checkout', ['predecessor']),
+  ).toThrow(/retains a reference/);
+  events.close();
+  const f = fixture();
+  f.record.transfer = {
+    version: 1,
+    phase: 'adopted',
+    holder: 'rotation',
+    rotationId: 'rotation',
+    fromConversationId: 'predecessor',
+    toConversationId: 'conversation',
+    at: 1,
+    formerConversationIds: ['predecessor'],
+  };
+  assertRepositoryTaskRetirement(f.record, f.owners as never);
+  expect(f.owners.events.assertNoOtherWorkspaceReferences).toHaveBeenCalledWith(
+    'conversation',
+    '/tasks/checkout',
+    ['predecessor'],
+  );
 });
 
 it('protects a stopped owner whose workspace is retained by another conversation', () => {

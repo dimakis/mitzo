@@ -4779,29 +4779,39 @@ export class EventStore {
 
   /** Denial-only retirement fence over every durable peer, including hidden,
    * imported and borrowed-workspace conversations. Do not page through the UI's
-   * session list: an older reference is still an owner until reconciled. */
-  assertNoOtherWorkspaceReferences(sessionId: string, directory: string): void {
+   * session list: an older reference is still an owner until reconciled.
+   * `formerOwners` are chats the workspace's custody record says it was
+   * transferred away from (at most 32); they can never own it again. */
+  assertNoOtherWorkspaceReferences(
+    sessionId: string,
+    directory: string,
+    formerOwners: readonly string[] = [],
+  ): void {
     if (
       !this.db?.open ||
       !sessionId ||
       !isAbsolute(directory) ||
       resolve(directory) !== directory ||
-      directory === sep
+      directory === sep ||
+      formerOwners.length > 32
     )
       throw Error('Workspace reference custody unavailable');
     const prefix = directory + sep;
+    const former = JSON.stringify(formerOwners);
     const peer = this.db
       .prepare(
         `SELECT 1 FROM sessions WHERE session_id != ?
+      AND session_id NOT IN (SELECT value FROM json_each(?))
       AND (cwd = ? OR substr(cwd, 1, length(?)) = ?) LIMIT 1`,
       )
-      .get(sessionId, directory, prefix, prefix);
+      .get(sessionId, former, directory, prefix, prefix);
     const retained = this.db
       .prepare(
         `SELECT 1 FROM events WHERE session_id != ? AND type = 'worktree_opened'
+      AND session_id NOT IN (SELECT value FROM json_each(?))
       AND (json_extract(payload, '$.path') = ? OR substr(json_extract(payload, '$.path'), 1, length(?)) = ?) LIMIT 1`,
       )
-      .get(sessionId, directory, prefix, prefix);
+      .get(sessionId, former, directory, prefix, prefix);
     if (peer || retained) throw Error('Another conversation retains a reference to this workspace');
   }
 
