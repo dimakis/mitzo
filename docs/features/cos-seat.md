@@ -1077,7 +1077,8 @@ idleMinutes: 30..10080}`, default `{auto, 120}`, edited with
   `PATCH /api/seats/:id`. A stored null follows the default.
 - **Sweep** (`SeatWorkerRetirementService`, every 60 s, started with the prompt
   queue). For each worker of an active seat whose policy is `auto`, skipping
-  one that holds a term or is being rotated:
+  one that holds a term anywhere (a term is never retired, however long it
+  sits idle between check-ins) or is being rotated:
   - quiet = now − max(last activity, its generation start), so a fresh
     registration is never retired at once;
   - nothing happens while it runs a turn or before `idleMinutes`;
@@ -1085,6 +1086,10 @@ idleMinutes: 30..10080}`, default `{auto, 120}`, edited with
     member already watching that PR (a worker before the term), keeping
     `order`, `note`, `deploy` and `nextStep` (`SeatStore.handOverWorkerPrs`).
     Rows with no live recipient stay put; nothing is re-owned without one;
+  - a worker waiting on the operator is kept: its `nextStep.who` names the
+    operator (operator, user, you, or the operator's name, as in "Dimitri:
+    review mockups and pick a direction"), or it has an open Needs you item
+    (approval, question, Inbox, blocked timers);
   - otherwise, with no open Merge queue row, no running PR Watch and no live
     timer, `SeatStore.retireWorker` closes its row and records `idle` lineage
     in one transaction. A merged row awaiting its deploy passes to the term,
@@ -1094,11 +1099,17 @@ idleMinutes: 30..10080}`, default `{auto, 120}`, edited with
   worker, quiet past the idle period, whose open PRs no live member watches:
   "Worker offline: N PRs without a live owner", linking the worker chat. It
   clears as soon as the rows move or the worker returns.
-- **Read-only.** A rotated worker (lineage with a successor) refuses user
-  sends: "This chat was a <seat> worker and was rotated. Continue in its
-  successor". An idle-retired worker is an ordinary chat again. A retired
-  worker's Ledger appends are refused (`role: former_worker`). Messages to a
-  retired worker are delivered unchanged; routing to a successor lands with S3b.
+- **Resume, not read-only, after an idle retirement.** A user send, a peer
+  message (AgentCommunication, SendSessionMessage) or a timer to an
+  idle-retired worker resumes it first (`SeatStore.resumeRetiredWorker`): its
+  row reopens as it was at retirement, reporting to the current term, and its
+  lineage records `resumedAt`/`resumedBy`. The message is delivered unchanged.
+  A failed resume is logged (`worker_resume_failed`) and never blocks it.
+- **Read-only after a rotation.** Only a rotated worker (lineage with a
+  successor) refuses user sends: "This chat was a <seat> worker and was
+  rotated. Continue in its successor". A retired worker's Ledger appends are
+  refused (`role: former_worker`) until it resumes. Routing messages to a
+  successor lands with S3b.
 - **Show retired.** `GET /api/sessions` flags `seatRetired` on a former term,
   a rotated worker, or an idle-retired worker not used since its retirement.
   Chats leaves those out unless **Show retired** (a filter chip, shown only
