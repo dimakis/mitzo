@@ -10,6 +10,7 @@ import {
   SEAT_WORKER_ROTATIONS_IN_FLIGHT,
   seatHandoverId,
   STORED_SEAT_LEDGERS,
+  type NeedsYouItem,
   type SeatRecord,
   type SeatWorkerFlushOutcome,
   type SeatRotationPolicy,
@@ -27,7 +28,12 @@ import {
   type SeatStore,
   type WorkerFlushRecord,
 } from './seat-store.js';
-import { buildWorkerFlushPrompt, workerEligibility } from './worker-rotation.js';
+import {
+  buildWorkerFlushPrompt,
+  workerEligibility,
+  workerHoldDeferral,
+} from './worker-rotation.js';
+import { buildWorkerHandover } from './worker-handoff.js';
 import { SeatSnapshotError } from './seat-snapshot.js';
 import { renderSeatHandoff } from './seat-handoff.js';
 import type { AuthSession } from './interactive-auth-core.js';
@@ -167,12 +173,17 @@ export interface SeatWorkerRotationPorts {
     rotationId: string;
     deliveryId: string;
     prompt: string;
+    /** The seat's operator login the prompt is admitted under. */
+    auth: AuthSession;
   }): void;
   flushState(deliveryId: string): SeatWorkerFlushState;
   /** Cancel the flush prompt if it has not started; idempotent, never
    * interrupts a running turn. Used when the flush timed out or the rotation
    * ended, so the prompt cannot run later behind the successor. */
   cancelFlush(deliveryId: string): void;
+  /** Close a prepared successor chat that ran nothing (its rotation was
+   * superseded or deferred) through the ordinary close path, not removal. */
+  closeChat(chatId: string, reason: string): void;
 }
 
 interface FrozenPlan {
@@ -196,6 +207,53 @@ export class SeatRotationFailure extends Error {
     super(message);
     this.name = 'SeatRotationFailure';
   }
+}
+
+/** A held worker is named in Needs you once its hold has lasted this long. */
+export const WORKER_HELD_NEEDS_YOU_MS = 15 * 60_000;
+
+/**
+ * Needs you: one item per worker held for its rotation for 15 min or more
+ * while its successor cannot start (a recorded launch failure, stall or
+ * block), naming the worker, the handover and the cause, with Cancel rotation.
+ * Derived at read time: it clears once the rotation commits, defers or ends.
+ */
+export function heldWorkerItems(input: {
+  seats: SeatStore;
+  seatId: string;
+  now: number;
+}): NeedsYouItem[] {
+  const { seats, seatId, now } = input;
+  return seats.openWorkerRotations(seatId).flatMap((rotation): NeedsYouItem[] => {
+    const hold = seats.workerHold(rotation.fromChatId);
+    if (!hold || !rotation.lastError || now - hold.since < WORKER_HELD_NEEDS_YOU_MS) return [];
+    const cause =
+      rotation.lastError.code === 'launch_in_flight' ? 'launch_stalled' : rotation.lastError.code;
+    return [
+      {
+        id: `worker-held:${seatId}:${rotation.id}`,
+        kind: 'worker_held',
+        title: 'Worker held for its rotation',
+        detail: `Its successor cannot start (${cause}: ${rotation.lastError.message}). Handover ${rotation.handoverId}. The worker runs nothing until the successor commits or you cancel the rotation.`,
+        relation: 'worker',
+        chat: {
+          id: rotation.fromChatId,
+          title: null,
+          href: `/chat/${encodeURIComponent(rotation.fromChatId)}`,
+        },
+        createdAt: hold.since,
+        ageMs: Math.max(0, now - hold.since),
+        expiresAt: null,
+        expiresInMs: null,
+        respond: null,
+        inboxHref: null,
+        cancel: {
+          method: 'POST',
+          path: `/api/seats/${encodeURIComponent(seatId)}/workers/${encodeURIComponent(rotation.fromChatId)}/rotation/cancel`,
+        },
+      },
+    ];
+  });
 }
 
 /** Stable UUID-shaped id derived from a seed (deterministic retries). */
@@ -435,6 +493,7 @@ export class SeatRotationService {
    * seat at once. A seat whose worker policy is `off` is never evaluated.
    */
   private async runWorkers(seats: SeatRecord[]) {
+    this.resolveFlushIncidents();
     try {
       for (const rotation of this.ports.seats.openWorkerRotationsAll()) {
         if (this.closed) return;
@@ -485,6 +544,8 @@ export class SeatRotationService {
             });
             continue;
           }
+          // Nothing is flushed or held for a successor that cannot launch.
+          if (!this.launchable(seat.id, row.key)) continue;
           const rotation = this.planWorker(seat.id, row.key, due.trigger, due.reason);
           if (!rotation) continue;
           inFlight++;
@@ -500,6 +561,125 @@ export class SeatRotationService {
         }
       }
     }
+  }
+
+  /**
+   * A stale or skipped flush opened `worker-rotation-<handover>`; it resolves
+   * at the successor's first write of its own Workers row (it re-derived its
+   * state and reported it).
+   */
+  private resolveFlushIncidents() {
+    const seats = this.ports.seats;
+    let awaiting: SeatRotation[];
+    try {
+      awaiting = seats.workerRotationsAwaitingReport();
+    } catch (error) {
+      log.error('Worker flush Incidents could not be read', {
+        stage: 'worker_rotation_flush',
+        code: 'seat_store_unavailable',
+        err: error,
+      });
+      return;
+    }
+    for (const rotation of awaiting) {
+      try {
+        const successor = rotation.newChatId;
+        const row = seats
+          .ledger(rotation.seat, 'workers')
+          .entries.find((entry) => entry.key === successor);
+        if (!successor || row?.updatedBy !== successor) continue;
+        this.writeIncident(
+          rotation.seat,
+          `worker-rotation-${rotation.handoverId}`,
+          `${rotation.id}:flush:resolved`,
+          {
+            incident: `Worker ${rotation.fromChatId} rotated without a confirmed handover (handover ${rotation.handoverId})`,
+            action: `Its successor ${successor} reported its own row.`,
+            status: 'resolved',
+          },
+          'Mitzo worker rotation',
+        );
+        seats.recordRotationMoves(rotation.id, { flushResolved: true });
+        this.ports.changed?.(rotation.seat);
+      } catch (error) {
+        log.error('Worker flush Incident could not be resolved', {
+          stage: 'worker_rotation_flush',
+          code: 'worker_flush_incident_failed',
+          seatId: rotation.seat,
+          rotationId: rotation.id,
+          err: error,
+        });
+      }
+    }
+  }
+
+  /**
+   * Whether a due worker's successor could launch now: an operator login for
+   * the seat and a reusable configuration (Local Mac ordinary chat with an
+   * agent profile). Checked before planning, so a worker on an unsupported
+   * route is never flushed or held for nothing. A refusal opens one Incident
+   * per worker and cause (its request id is derived, so repeats write
+   * nothing); it resolves once the worker can launch.
+   */
+  private launchable(seatId: string, chatId: string): boolean {
+    const key = `worker-rotation-unavailable-${chatId}`.slice(0, 160);
+    let failure: SeatRotationFailure | null = null;
+    if (!this.ports.authority(seatId, [chatId]))
+      failure = new SeatRotationFailure(
+        'login_required',
+        'No current operator login for this seat. Sign in to Mitzo so the worker can rotate.',
+      );
+    else
+      try {
+        this.ports.launcher.configure(chatId);
+      } catch (error) {
+        failure = new SeatRotationFailure(
+          'launch_unavailable',
+          error instanceof Error ? error.message : 'The worker configuration cannot be reused.',
+        );
+      }
+    const existing = this.ports.seats
+      .ledger(seatId, 'incidents')
+      .entries.find((row) => row.key === key);
+    const open = existing && existing.data.status !== 'resolved' ? existing : undefined;
+    if (!failure) {
+      if (open)
+        this.writeIncident(
+          seatId,
+          key,
+          `${seatId}:${chatId}:unavailable:resolved:${open.revision}`,
+          {
+            incident: `Worker ${chatId} can rotate again`,
+            action: 'Its successor can be launched now.',
+            status: 'resolved',
+          },
+          'Mitzo worker rotation',
+        );
+      return true;
+    }
+    // Already reported for this cause: nothing to write or log again.
+    if (open && String(open.data.cause ?? '').startsWith(failure.code)) return false;
+    log.warn('Worker rotation cannot launch a successor; not rotating', {
+      stage: 'worker_rotation_preflight',
+      code: failure.code,
+      seatId,
+      chatId,
+    });
+    this.writeIncident(
+      seatId,
+      key,
+      // A new episode after a resolution gets its own request id.
+      `${seatId}:${chatId}:unavailable:${failure.code}:${existing?.revision ?? 0}`,
+      {
+        incident: `Worker ${chatId} is due to rotate but its successor cannot launch`,
+        cause: `${failure.code}: ${failure.message}`,
+        action:
+          'No flush prompt was sent and the worker is not held. Rotation starts once a successor can launch.',
+        status: 'open',
+      },
+      'Mitzo worker rotation',
+    );
+    return false;
   }
 
   /** Due state for one worker row, or null when it is not eligible or not observable. */
@@ -573,16 +753,25 @@ export class SeatRotationService {
   }
 
   /**
-   * One worker rotation step. S3a covers the flush; `planned` and later
-   * (freeze, launch, commit) follow with the successor commit (S3b), so a
-   * planned worker rotation waits here, its worker still held.
+   * One worker rotation step: the flush (or, after a deferral, a new flush
+   * attempt), then the successor's launch, commit and moves
+   * (`launchWorker`). A rotation whose seat was archived is superseded.
    */
   private async stepWorker(rotation: SeatRotation) {
     const seats = this.ports.seats;
     try {
       const seat = seats.seat(rotation.seat);
-      if (seat.archivedAt !== null) return this.supersedeWorker(rotation, 'seat_archived');
-      if (rotation.state === 'flushing') this.flush(rotation, seat);
+      if (seat.archivedAt !== null)
+        return this.supersedeWorker(
+          rotation,
+          'seat_archived',
+          'The seat was archived during the worker rotation.',
+        );
+      if (rotation.state === 'deferred') this.reflush(rotation, seat);
+      else if (rotation.state === 'flushing') this.flush(rotation, seat);
+      // The flush settled (now or earlier): the successor launches.
+      if (['planned', 'launching', 'worker_committed'].includes(seats.rotation(rotation.id).state))
+        return this.launchWorker(rotation.id);
     } catch (error) {
       const code = error instanceof SeatError ? error.code : 'worker_rotation_step_failed';
       const delay =
@@ -627,51 +816,8 @@ export class SeatRotationService {
     const workers = this.ports.workers!;
     const chatId = rotation.fromChatId;
     const row = () => seats.ledger(seat.id, 'workers').entries.find((r) => r.key === chatId);
-    let record = seats.workerFlush(rotation.id);
-    if (!record) {
-      const deliveryId = derivedUuid(`${rotation.id}:flush:1`);
-      record = seats.recordWorkerFlush(rotation.id, {
-        attempt: 1,
-        deliveryId,
-        requestedAt: this.now(),
-        rowRevision: row()?.revision ?? null,
-      });
-      try {
-        workers.deliverFlush({
-          seatId: seat.id,
-          chatId,
-          rotationId: rotation.id,
-          deliveryId,
-          prompt: buildWorkerFlushPrompt({
-            seatTitle: seat.title,
-            role: row()?.data.role ?? 'worker',
-            handoverId: rotation.handoverId,
-            reason: rotation.reason,
-            landing: row()?.data.landing,
-          }),
-        });
-      } catch (error) {
-        log.warn('Worker flush prompt refused; rotating without it', {
-          stage: 'worker_rotation_flush',
-          code: 'worker_flush_refused',
-          seatId: seat.id,
-          rotationId: rotation.id,
-          chatId,
-          err: error,
-        });
-        return this.settleFlush(rotation, record, 'skipped', 'The worker could not run a turn.');
-      }
-      log.info('Worker flush prompt enqueued', {
-        stage: 'worker_rotation_flush',
-        code: 'worker_flush_requested',
-        seatId: seat.id,
-        rotationId: rotation.id,
-        chatId,
-        deliveryId,
-      });
-      this.ports.changed?.(seat.id);
-      return;
-    }
+    const record = seats.workerFlush(rotation.id);
+    if (!record) return this.startFlush(rotation, seat, 1);
     if (record.outcome) return this.settleFlush(rotation, record, record.outcome, null);
     const state = workers.flushState(record.deliveryId);
     switch (state) {
@@ -715,6 +861,81 @@ export class SeatRotationService {
           );
         }
     }
+  }
+
+  /** After a deferral: flush again under a new attempt (a new delivery id). */
+  private reflush(rotation: SeatRotation, seat: SeatRecord) {
+    const attempt = (this.ports.seats.workerFlush(rotation.id)?.attempt ?? 0) + 1;
+    const flushing = this.ports.seats.updateRotation(rotation.id, 'deferred', {
+      state: 'flushing',
+      nextAttemptAt: null,
+    });
+    log.info('Deferred worker rotation flushes again', {
+      stage: 'worker_rotation_flush',
+      code: 'worker_rotation_reflush',
+      seatId: seat.id,
+      rotationId: rotation.id,
+      chatId: rotation.fromChatId,
+      attempt,
+    });
+    this.startFlush(flushing, seat, attempt);
+  }
+
+  /**
+   * Record a flush attempt (from then on the worker is held) and enqueue its
+   * one host prompt under a delivery id derived from the rotation and attempt.
+   * A refused prompt, or no operator login, settles the flush as skipped.
+   */
+  private startFlush(rotation: SeatRotation, seat: SeatRecord, attempt: number) {
+    const seats = this.ports.seats;
+    const workers = this.ports.workers!;
+    const chatId = rotation.fromChatId;
+    const row = () => seats.ledger(seat.id, 'workers').entries.find((r) => r.key === chatId);
+    const deliveryId = derivedUuid(`${rotation.id}:flush:${attempt}`);
+    const record = seats.recordWorkerFlush(rotation.id, {
+      attempt,
+      deliveryId,
+      requestedAt: this.now(),
+      rowRevision: row()?.revision ?? null,
+    });
+    const auth = this.ports.authority(seat.id, [chatId]);
+    try {
+      if (!auth) throw new Error('No current operator login for this seat.');
+      workers.deliverFlush({
+        seatId: seat.id,
+        chatId,
+        rotationId: rotation.id,
+        deliveryId,
+        auth,
+        prompt: buildWorkerFlushPrompt({
+          seatTitle: seat.title,
+          role: row()?.data.role ?? 'worker',
+          handoverId: rotation.handoverId,
+          reason: rotation.reason,
+          landing: row()?.data.landing,
+        }),
+      });
+    } catch (error) {
+      log.warn('Worker flush prompt refused; rotating without it', {
+        stage: 'worker_rotation_flush',
+        code: 'worker_flush_refused',
+        seatId: seat.id,
+        rotationId: rotation.id,
+        chatId,
+        err: error,
+      });
+      return this.settleFlush(rotation, record, 'skipped', 'The worker could not run a turn.');
+    }
+    log.info('Worker flush prompt enqueued', {
+      stage: 'worker_rotation_flush',
+      code: 'worker_flush_requested',
+      seatId: seat.id,
+      rotationId: rotation.id,
+      chatId,
+      deliveryId,
+      attempt,
+    });
+    this.ports.changed?.(seat.id);
   }
 
   /** Cancel a flush prompt that has not started (idempotent; a running turn is
@@ -770,13 +991,14 @@ export class SeatRotationService {
     this.ports.changed?.(rotation.seat);
   }
 
-  private supersedeWorker(rotation: SeatRotation, code: string) {
+  /** End a worker rotation for good; its hold is released at once. Never retried. */
+  private supersedeWorker(rotation: SeatRotation, code: string, message: string) {
     // Released: an unstarted flush prompt must not run after the rotation ended.
     const record = this.ports.seats.workerFlush(rotation.id);
     if (record && !record.outcome) this.cancelFlush(rotation, record);
-    this.ports.seats.updateRotation(rotation.id, rotation.state, {
+    this.ports.seats.updateRotation(rotation.id, this.ports.seats.rotation(rotation.id).state, {
       state: 'superseded',
-      lastError: { code, message: 'The seat was archived during the worker rotation.' },
+      lastError: { code, message },
       nextAttemptAt: null,
     });
     log.warn('Worker rotation superseded', {
@@ -788,6 +1010,385 @@ export class SeatRotationService {
       reason: code,
     });
     this.ports.changed?.(rotation.seat);
+  }
+
+  /**
+   * The successor's launch, mirroring the term's (`step`): freeze the handover
+   * and configuration, start through the reviewed launcher (which calls
+   * `onPrepared`, committing the successor, before its first command), then
+   * finish. A launch not running in this process (a failure or a restart) is
+   * inspected, never relaunched blindly. The predecessor stays the worker,
+   * held, until the commit.
+   */
+  private async launchWorker(rotationId: string) {
+    const seats = this.ports.seats;
+    try {
+      let rotation = seats.rotation(rotationId);
+      if (rotation.nextAttemptAt !== null && rotation.nextAttemptAt > this.now()) return;
+      const seat = seats.seat(rotation.seat);
+      if (
+        (rotation.state === 'planned' || rotation.state === 'launching') &&
+        !seats.ledger(seat.id, 'workers').entries.some((row) => row.key === rotation.fromChatId)
+      )
+        return this.supersedeWorker(
+          rotation,
+          'worker_rotation_conflict',
+          'The worker left the seat before its successor started.',
+        );
+      const auth = this.ports.authority(
+        rotation.seat,
+        rotation.newChatId ? [rotation.fromChatId, rotation.newChatId] : [rotation.fromChatId],
+      );
+      if (!auth)
+        throw new SeatRotationFailure(
+          'login_required',
+          'No current operator login for this seat. Sign in to Mitzo; the worker stays held until then.',
+        );
+      if (rotation.state === 'planned') {
+        const frozen = this.freezeWorker(rotation, seat);
+        rotation = seats.updateRotation(rotation.id, 'planned', {
+          state: 'launching',
+          attempt: true,
+        });
+        await this.ports.launcher.start(this.launch(rotation, frozen, auth));
+        return this.finishWorker(rotation.id, 'admitted');
+      }
+      rotation = seats.updateRotation(rotation.id, rotation.state, { attempt: true });
+      const frozen = seats.rotationPlan<FrozenPlan>(rotation.id).plan;
+      const seen = await this.ports.launcher.inspect(this.launch(rotation, frozen, auth));
+      const child = seen.childSessionId ?? rotation.newChatId;
+      switch (seen.state) {
+        case 'accepted':
+        case 'admitted':
+        case 'admission_failed':
+          if (!child)
+            throw new SeatRotationFailure(
+              'launch_failed',
+              'The handover command exists but its chat is unknown.',
+            );
+          this.preparedWorker(rotation.id, child);
+          return this.finishWorker(
+            rotation.id,
+            seen.state === 'admission_failed' ? 'failed' : seen.state,
+          );
+        case 'in_flight':
+          return this.waitInFlight(rotation);
+        case 'resumable':
+          // The launcher's own proof that nothing was admitted: past the hold
+          // limit the predecessor is released instead of resuming.
+          if (this.holdExpired(rotation, 'resumable'))
+            return this.deferWorker(rotation, 'launch_resumable', child);
+          await this.ports.launcher.resume(this.launch(seats.rotation(rotation.id), frozen, auth));
+          return this.finishWorker(rotation.id, 'admitted');
+        default:
+          throw new SeatRotationFailure(
+            'launch_blocked',
+            seen.reason ?? 'The launch owner refused to resume the successor chat.',
+          );
+      }
+    } catch (error) {
+      this.failWorker(rotationId, error);
+    }
+  }
+
+  /** Freeze the successor's configuration and handover before its first start. */
+  private freezeWorker(rotation: SeatRotation, seat: SeatRecord): FrozenPlan {
+    const seats = this.ports.seats;
+    const existing = seats.rotationPlan<FrozenPlan>(rotation.id).plan;
+    if (existing.prompt && existing.title && existing.config !== undefined) return existing;
+    let config: unknown;
+    try {
+      config = this.ports.launcher.configure(rotation.fromChatId);
+    } catch (error) {
+      throw Object.assign(
+        new SeatRotationFailure(
+          'launch_unavailable',
+          error instanceof Error ? error.message : 'The worker configuration cannot be reused.',
+        ),
+        { cause: error },
+      );
+    }
+    const row = seats.ledger(seat.id, 'workers').entries.find((r) => r.key === rotation.fromChatId);
+    if (!row)
+      throw new SeatRotationFailure(
+        'launch_failed',
+        'The worker row is missing; nothing to hand over.',
+      );
+    const { prompt, title } = buildWorkerHandover({
+      seatTitle: seat.title,
+      seatId: seat.id,
+      rotationId: rotation.id,
+      trigger: rotation.trigger,
+      reason: rotation.reason,
+      row,
+      flush: seats.workerFlush(rotation.id)?.outcome ?? 'skipped',
+      queue: seats.ledger(seat.id, 'merge_queue').entries,
+      now: this.now(),
+    });
+    const frozen = { config, prompt, title };
+    seats.updateRotationPlan(rotation.id, frozen);
+    return frozen;
+  }
+
+  /**
+   * The prepared successor exists and has run nothing: commit it
+   * (`SeatStore.succeedWorker`), then move PR Watch, timers and queued
+   * messages. Synchronous, before the successor's first command. A rotation
+   * that was deferred or superseded meanwhile refuses: the chat is closed and
+   * listed in the Incident, and the throw keeps its first command from being
+   * dispatched. A commit refused because who the worker is changed supersedes
+   * the rotation for good. Idempotent once committed (a resume replays moves).
+   */
+  private preparedWorker(rotationId: string, childSessionId: string) {
+    const seats = this.ports.seats;
+    let rotation = seats.rotation(rotationId);
+    if (rotation.state === 'deferred' || rotation.state === 'superseded') {
+      this.closePrepared(rotation, childSessionId);
+      throw new SeatRotationFailure(
+        'launch_failed',
+        `This rotation was ${rotation.state} before its successor started; the prepared chat ran nothing and was closed.`,
+      );
+    }
+    if (rotation.state === 'launching') {
+      try {
+        seats.succeedWorker({ rotationId, successorChatId: childSessionId });
+      } catch (error) {
+        if (error instanceof SeatError && error.code === 'worker_rotation_conflict') {
+          this.supersedeWorker(rotation, 'worker_rotation_conflict', error.message);
+          this.closePrepared(seats.rotation(rotationId), childSessionId);
+        }
+        throw error;
+      }
+      log.info('Worker successor committed', {
+        stage: 'worker_rotation_commit',
+        code: 'worker_successor_committed',
+        seatId: rotation.seat,
+        rotationId,
+        from: rotation.fromChatId,
+        to: childSessionId,
+      });
+      this.ports.changed?.(rotation.seat);
+      rotation = seats.rotation(rotationId);
+    }
+    if (
+      !['worker_committed', 'completed'].includes(rotation.state) ||
+      rotation.newChatId !== childSessionId
+    )
+      return;
+    try {
+      this.move(rotation, childSessionId);
+    } catch (error) {
+      log.warn('Worker check-ins not moved yet; retrying at completion', {
+        stage: 'worker_rotation_move',
+        code: 'worker_rotation_move_deferred',
+        seatId: rotation.seat,
+        rotationId,
+        err: error,
+      });
+    }
+  }
+
+  /** Close a prepared successor that ran nothing, and list it in the rotation's Incident. */
+  private closePrepared(rotation: SeatRotation, chatId: string) {
+    try {
+      this.ports.workers!.closeChat(
+        chatId,
+        `worker rotation ${rotation.handoverId} ${rotation.state}`,
+      );
+    } catch (error) {
+      log.error('Prepared successor chat could not be closed', {
+        stage: 'worker_rotation_commit',
+        code: 'worker_successor_close_failed',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        chatId,
+        err: error,
+      });
+    }
+    this.writeIncident(
+      rotation.seat,
+      `worker-rotation-${rotation.handoverId}`,
+      `${rotation.id}:closed:${chatId}`,
+      {
+        incident: `Worker rotation ${rotation.state} (handover ${rotation.handoverId}); its prepared chat ${chatId} ran nothing and was closed`,
+        ...(rotation.lastError
+          ? { cause: `${rotation.lastError.code}: ${rotation.lastError.message}` }
+          : {}),
+        action: `Worker ${rotation.fromChatId} is unchanged.`,
+        status: 'open',
+      },
+      'Mitzo worker rotation',
+    );
+  }
+
+  /** The successor is committed and its handover reached it: record the receipt. */
+  private finishWorker(rotationId: string, handover: SeatRotationReceipt['handover']) {
+    const seats = this.ports.seats;
+    const rotation = seats.rotation(rotationId);
+    if (rotation.state !== 'worker_committed' || !rotation.newChatId)
+      throw new SeatRotationFailure(
+        'launch_failed',
+        'The successor finished starting without being committed as the worker.',
+      );
+    this.move(rotation, rotation.newChatId);
+    const { moves } = seats.rotationPlan(rotation.id);
+    const flush = seats.workerFlush(rotation.id)?.outcome ?? 'skipped';
+    const role =
+      seats.ledger(rotation.seat, 'workers').entries.find((row) => row.key === rotation.newChatId)
+        ?.data.role ?? 'worker';
+    const receipt: SeatRotationReceipt = {
+      handoverId: rotation.handoverId,
+      rotationId: rotation.id,
+      seat: rotation.seat,
+      subject: 'worker',
+      fromTerm: rotation.fromTerm,
+      toTerm: rotation.fromTerm + 1,
+      fromChatId: rotation.fromChatId,
+      toChatId: rotation.newChatId,
+      trigger: rotation.trigger,
+      reason: rotation.reason,
+      startedAt: rotation.createdAt,
+      completedAt: this.now(),
+      ledgerRevisions: null,
+      snapshot: null,
+      handover,
+      moves,
+      worker: { fromChatId: rotation.fromChatId, toChatId: rotation.newChatId, role, flush },
+    };
+    seats.updateRotation(rotation.id, 'worker_committed', {
+      state: 'completed',
+      receipt,
+      lastError: null,
+      nextAttemptAt: null,
+    });
+    if (rotation.lastError && rotation.lastError.code !== 'launch_in_flight')
+      this.incident(rotation, null);
+    if (handover === 'failed')
+      this.writeIncident(
+        rotation.seat,
+        `seat-handover-${rotation.handoverId}`,
+        `${rotation.id}:handover-failed`,
+        {
+          incident: `Worker ${rotation.newChatId} took over, but its handover message failed (handover ${rotation.handoverId})`,
+          action: `Open the successor chat and retry its first message. Its Workers row and check-ins are already in place.`,
+          status: 'open',
+        },
+        'Mitzo worker rotation',
+      );
+    log.info('Worker rotation completed', {
+      stage: 'worker_rotation_complete',
+      code: 'worker_rotation_completed',
+      seatId: rotation.seat,
+      rotationId: rotation.id,
+      handoverId: rotation.handoverId,
+      from: rotation.fromChatId,
+      to: rotation.newChatId,
+      handover,
+      flush,
+      prWatchPending: moves.prPendingSince !== null && moves.prPendingSince !== undefined,
+    });
+    this.ports.changed?.(rotation.seat);
+  }
+
+  /**
+   * Whether the hold may end without a successor (docs/features/worker-rotation.md,
+   * "Hold from flush to commit"): past 30 min, and only with proof that no
+   * successor can still appear (no start ran, or `inspect` said resumable).
+   */
+  private holdExpired(rotation: SeatRotation, inspection?: SeatTermLaunchInspection['state']) {
+    const heldSince = this.ports.seats.workerFlush(rotation.id)?.requestedAt ?? rotation.createdAt;
+    return (
+      workerHoldDeferral({
+        heldSince,
+        now: this.now(),
+        launch: { started: rotation.state !== 'planned', inspection },
+      }) === 'defer'
+    );
+  }
+
+  /**
+   * Release the held predecessor: the frozen plan is discarded, held
+   * deliveries run in the predecessor in their original order (they were
+   * never moved), and one Incident says why. The next retry flushes again
+   * under a new attempt and re-freezes.
+   */
+  private deferWorker(rotation: SeatRotation, code: string, child: string | null = null) {
+    const seats = this.ports.seats;
+    const delay =
+      SEAT_ROTATION_RETRY_DELAYS_MS[
+        Math.min(Math.max(rotation.attempts - 1, 0), SEAT_ROTATION_RETRY_DELAYS_MS.length - 1)
+      ]!;
+    const deferred = seats.deferWorkerRotation(rotation.id, {
+      lastError: {
+        code,
+        message: 'The successor could not start; the worker was released and rotates later.',
+      },
+      nextAttemptAt: this.now() + delay,
+    });
+    if (child) this.closePrepared(deferred, child);
+    this.writeIncident(
+      rotation.seat,
+      `worker-rotation-deferred-${rotation.handoverId}`,
+      `${rotation.id}:deferred:${rotation.attempts}`,
+      {
+        incident: `Worker ${rotation.fromChatId} rotation deferred: ${code} (handover ${rotation.handoverId})`,
+        action: `The worker was released after 30 min on hold. Mitzo flushes it again at ${new Date(this.now() + delay).toISOString()}.`,
+        status: 'open',
+      },
+      'Mitzo worker rotation',
+    );
+    log.warn('Worker rotation deferred; the worker is released', {
+      stage: 'worker_rotation_hold',
+      code: 'worker_rotation_deferred',
+      cause: code,
+      seatId: rotation.seat,
+      rotationId: rotation.id,
+      chatId: rotation.fromChatId,
+    });
+    this.ports.changed?.(rotation.seat);
+  }
+
+  /** A failed launch step: deferred only with proof, otherwise the term's retry path. */
+  private failWorker(rotationId: string, error: unknown) {
+    let rotation: SeatRotation;
+    try {
+      rotation = this.ports.seats.rotation(rotationId);
+      // Still planned: no start ever ran, so nothing can still commit.
+      if (rotation.state === 'planned' && this.holdExpired(rotation))
+        return this.deferWorker(
+          rotation,
+          error instanceof SeatRotationFailure ? error.code : 'launch_failed',
+        );
+    } catch (readError) {
+      log.error('Worker rotation hold check failed', {
+        stage: 'worker_rotation_hold',
+        code: 'seat_store_unavailable',
+        rotationId,
+        err: readError,
+      });
+    }
+    this.fail(rotationId, error);
+  }
+
+  /**
+   * The operator's Cancel rotation: supersedes the worker's open rotation and
+   * releases its hold at once. A committed rotation (the successor is already
+   * the worker) cannot be cancelled.
+   */
+  cancelWorkerRotation(seatId: string, chatId: string): SeatRotation {
+    const seats = this.ports.seats;
+    const open = seats.openWorkerRotation(chatId);
+    if (!open || open.seat !== seatId)
+      throw new SeatError('seat_not_found', 'This worker has no open rotation', {
+        seat: seatId,
+        chatId,
+      });
+    if (open.state === 'worker_committed' || open.state === 'completed')
+      throw new SeatError('seat_rotation_conflict', 'Its successor already took over', {
+        rotationId: open.id,
+      });
+    this.supersedeWorker(open, 'cancelled_by_operator', 'Cancelled by the operator.');
+    return seats.rotation(open.id);
   }
 
   /** First time a former term's PR Watch could not move, per old chat. */
@@ -1171,6 +1772,20 @@ export class SeatRotationService {
   private launch(rotation: SeatRotation, frozen: FrozenPlan, auth: AuthSession): SeatTermLaunch {
     if (!frozen.prompt || !frozen.title || frozen.config === undefined)
       throw new SeatRotationFailure('launch_unavailable', 'The rotation plan was not retained.');
+    if (rotation.subject === 'worker') {
+      // A deferred rotation flushes and launches again under a new identity:
+      // the earlier attempt's launch provably admitted nothing.
+      const attempt = this.ports.seats.workerFlush(rotation.id)?.attempt ?? 1;
+      return {
+        rotationId: attempt > 1 ? `${rotation.id}:attempt-${attempt}` : rotation.id,
+        childSessionId: rotation.newChatId,
+        config: frozen.config,
+        prompt: frozen.prompt,
+        title: frozen.title,
+        auth,
+        onPrepared: (child) => this.preparedWorker(rotation.id, child),
+      };
+    }
     return {
       rotationId: rotation.id,
       childSessionId: rotation.newChatId,
@@ -1298,7 +1913,11 @@ export class SeatRotationService {
   private retryPrWatch(rotation: SeatRotation) {
     const seats = this.ports.seats;
     try {
-      const to = seats.seat(rotation.seat).currentTerm?.chatId;
+      // A worker's subscriptions follow its lineage to the newest successor.
+      const to =
+        rotation.subject === 'worker'
+          ? (seats.routeRecipient(rotation.fromChatId)?.chatId ?? rotation.newChatId)
+          : seats.seat(rotation.seat).currentTerm?.chatId;
       if (!to) return;
       const { moves } = seats.rotationPlan(rotation.id);
       const since = moves.prPendingSince ?? this.now();
@@ -1488,10 +2107,35 @@ export class SeatRotationService {
     failure: { code: string; message: string; nextAttemptAt: number } | null,
   ) {
     const committed = rotation.state === 'term_committed';
+    const seed = `${rotation.id}:incident:${failure ? `${rotation.attempts}:${failure.code}` : 'resolved'}`;
+    if (rotation.subject === 'worker') {
+      const after = failure ? new Date(failure.nextAttemptAt).toISOString() : '';
+      return this.writeIncident(
+        rotation.seat,
+        `seat-rotation-${rotation.handoverId}`,
+        seed,
+        failure
+          ? {
+              incident: `Worker successor failed · retrying (handover ${rotation.handoverId})`,
+              cause: `${failure.code}: ${failure.message}`,
+              action:
+                rotation.state === 'worker_committed'
+                  ? `The successor ${rotation.newChatId} is already the worker; Mitzo retries finishing its start at ${after}.`
+                  : `Mitzo retries at ${after}. Worker ${rotation.fromChatId} stays the worker, held, until its successor commits.`,
+              status: 'open',
+            }
+          : {
+              incident: `Worker successor failed · resolved (handover ${rotation.handoverId})`,
+              action: 'The successor started on a later attempt.',
+              status: 'resolved',
+            },
+        'Mitzo worker rotation',
+      );
+    }
     this.writeIncident(
       rotation.seat,
       `seat-rotation-${rotation.handoverId}`,
-      `${rotation.id}:incident:${failure ? `${rotation.attempts}:${failure.code}` : 'resolved'}`,
+      seed,
       failure
         ? {
             incident: `New term failed · retrying (handover ${rotation.handoverId})`,

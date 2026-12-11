@@ -618,8 +618,18 @@ export interface NeedsYouItem {
    * merge_ready: gate-ready merge-queue PRs whose owner chat is offline or idle.
    * orphaned_prs: open PRs owned by a worker offline past the seat's idle
    *   period, with no live member watching them to take them over.
+   * worker_held: a worker held for its rotation for 15 min or more while its
+   *   successor cannot start; `cancel` ends the rotation and releases it.
    */
-  kind: 'approval' | 'question' | 'inbox' | 'resume' | 'disk' | 'merge_ready' | 'orphaned_prs';
+  kind:
+    | 'approval'
+    | 'question'
+    | 'inbox'
+    | 'resume'
+    | 'disk'
+    | 'merge_ready'
+    | 'orphaned_prs'
+    | 'worker_held';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -655,6 +665,8 @@ export interface NeedsYouItem {
   };
   /** kind `disk` only: the live reading and the page showing what can be reclaimed. */
   disk?: { freeBytes: number; floorBytes: number; href: string };
+  /** kind `worker_held` only: POST `path` (operator) to cancel the rotation. */
+  cancel?: { method: 'POST'; path: string };
   /**
    * kind `question` only: its live card expired before anyone answered it.
    * Answer it in the chat; it stays here until dismissed in Inbox.
@@ -670,7 +682,7 @@ export interface NeedsYouView {
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
-  unavailable?: Array<'merge_ready' | 'orphaned_prs'>;
+  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;
@@ -1033,6 +1045,8 @@ export interface SeatRotationMoves {
   prPendingSince?: number | null;
   /** An Incident is open for a PR Watch move that stayed pending. */
   prIncident?: boolean;
+  /** Worker rotations: the flush Incident was resolved by the successor's first report. */
+  flushResolved?: boolean;
 }
 export interface SeatRotationReceipt {
   /** Handover id shown in the new chat: h-<first 8 hex of the rotation id>. */
@@ -1053,6 +1067,16 @@ export interface SeatRotationReceipt {
    * admitted (its turn is the chat's own), or recorded with a failure. */
   handover: 'accepted' | 'admitted' | 'failed';
   moves: SeatRotationMoves;
+  /** Absent on term receipts recorded before worker rotation. */
+  subject?: 'term' | 'worker';
+  /** Worker rotations: who handed over to whom, and how the flush went.
+   * fromTerm/toTerm then hold the worker generations. */
+  worker?: {
+    fromChatId: string;
+    toChatId: string;
+    role: string;
+    flush: SeatWorkerFlushOutcome;
+  };
 }
 /** What a rotation replaces: the seat's term, or one registered worker chat. */
 export type SeatRotationSubject = 'term' | 'worker';

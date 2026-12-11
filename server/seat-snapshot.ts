@@ -57,6 +57,7 @@ function needsYouCounts(view: NeedsYouView) {
     disk: 0,
     merge_ready: 0,
     orphaned_prs: 0,
+    worker_held: 0,
   };
   const byRelation = { seat: 0, worker: 0, unlinked: 0 };
   for (const item of view.items) {

@@ -3003,6 +3003,7 @@ export class SeatStore {
           prPendingSince:
             add.prPendingSince !== undefined ? add.prPendingSince : (moves.prPendingSince ?? null),
           prIncident: add.prIncident ?? moves.prIncident ?? false,
+          ...((add.flushResolved ?? moves.flushResolved) ? { flushResolved: true } : {}),
         };
         this.db
           .prepare('UPDATE seat_rotations SET moves=?, updated_at=? WHERE id=?')
@@ -3032,12 +3033,54 @@ export class SeatStore {
     return row ? rotation(row) : null;
   }
 
-  /** Completed term rotations whose PR Watch has not bound the new term yet. */
+  /**
+   * Completed worker rotations whose flush was not fresh and whose Incident
+   * the successor's first report has not resolved yet.
+   */
+  workerRotationsAwaitingReport(): SeatRotation[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM seat_rotations WHERE subject='worker' AND state='completed' AND json_extract(flush, '$.outcome') IN ('stale','skipped') AND coalesce(json_extract(moves, '$.flushResolved'), 0) = 0",
+        )
+        .all() as RotationRow[]
+    ).map(rotation);
+  }
+
+  /**
+   * Defer an open worker rotation (its hold ends): the frozen plan and any
+   * prepared chat are discarded, and the next attempt starts from flushing.
+   */
+  deferWorkerRotation(
+    id: string,
+    patch: { lastError: { code: string; message: string }; nextAttemptAt: number },
+  ): SeatRotation {
+    return this.db
+      .transaction(() => {
+        const current = this.rotation(id);
+        if (current.subject !== 'worker' || !['planned', 'launching'].includes(current.state))
+          throw new SeatError('seat_rotation_conflict', 'The rotation cannot be deferred now', {
+            rotationId: id,
+            state: current.state,
+          });
+        const at = this.now();
+        this.db
+          .prepare(
+            `UPDATE seat_rotations SET state='deferred', plan='{}', new_chat_id=NULL,
+               last_error=?, next_attempt_at=?, updated_at=? WHERE id=?`,
+          )
+          .run(JSON.stringify({ ...patch.lastError, at }), patch.nextAttemptAt, at, id);
+        return this.rotation(id);
+      })
+      .immediate();
+  }
+
+  /** Completed rotations (term or worker) whose PR Watch has not bound the new chat yet. */
   prWatchPendingRotations(): SeatRotation[] {
     return (
       this.db
         .prepare(
-          "SELECT * FROM seat_rotations WHERE subject='term' AND state='completed' AND json_extract(moves, '$.prPendingSince') IS NOT NULL",
+          "SELECT * FROM seat_rotations WHERE state='completed' AND json_extract(moves, '$.prPendingSince') IS NOT NULL",
         )
         .all() as RotationRow[]
     ).map(rotation);
