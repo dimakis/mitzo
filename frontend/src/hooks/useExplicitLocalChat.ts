@@ -24,6 +24,59 @@ import {
   type SessionRuntimeBinding,
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
+import { reportReadFailure, type ReadFailureStage } from '../lib/client-diagnostics';
+
+/** A settings read the hook itself refused, with the step that refused it. */
+class MetadataReadError extends Error {
+  constructor(
+    readonly stage: 'http' | 'identity' | 'network',
+    readonly httpStatus?: number,
+    cause?: unknown,
+  ) {
+    super(
+      stage === 'http'
+        ? `Metadata unavailable (${httpStatus})`
+        : stage === 'network'
+          ? 'Metadata request failed'
+          : 'Ordinary conversation identity unavailable',
+      { cause },
+    );
+    this.name = 'MetadataReadError';
+  }
+}
+
+/** Classify a failed settings read without its values: identifiers, response
+ * fields and messages stay on the device. */
+function metadataReadFailure(cause: unknown) {
+  // A tagged request failure reports the class of its original error.
+  const origin =
+    cause instanceof MetadataReadError && cause.stage === 'network' ? cause.cause : cause;
+  // DOMException (the deadline's TimeoutError) is not an Error subclass in
+  // every runtime: read its name directly.
+  const name = (origin as { name?: unknown } | null | undefined)?.name;
+  const errorName = typeof name === 'string' && /^[\w$.]{1,64}$/.test(name) ? name : 'UnknownError';
+  let stage: ReadFailureStage = 'unknown';
+  if (cause instanceof MetadataReadError) stage = cause.stage;
+  else if (cause instanceof z.ZodError) stage = 'schema';
+  else if (errorName === 'TimeoutError') stage = 'timeout';
+  return {
+    read: 'session_metadata',
+    code: 'runtime_session_metadata_unavailable',
+    stage,
+    errorName,
+    ...(cause instanceof MetadataReadError && cause.httpStatus !== undefined
+      ? { httpStatus: cause.httpStatus }
+      : {}),
+    ...(cause instanceof z.ZodError
+      ? {
+          issues: cause.issues.slice(0, 10).map((issue) => ({
+            code: String(issue.code).slice(0, 120),
+            path: issue.path.map(String).join('.').slice(0, 120),
+          })),
+        }
+      : {}),
+  };
+}
 import {
   nextSessionStartupReadDelay,
   sessionStartupReadWindow,
@@ -321,12 +374,13 @@ export function useExplicitLocalChat(
         cause,
       });
       setMetadataLoadingForSession(null);
+      const report = metadataReadFailure(cause);
       console.warn('[mitzo] Conversation settings unavailable', {
-        code: 'runtime_session_metadata_unavailable',
-        stage: 'metadata',
+        ...report,
         sessionId,
-        cause: cause instanceof Error ? cause.name : 'UnknownError',
       });
+      // The device console is not observable from the server: send the step.
+      reportReadFailure(report);
     };
     // Cover both response headers and the body. Abort alone may never settle a
     // suspended WebView fetch; publish the existing retry state at the deadline.
@@ -342,7 +396,13 @@ export function useExplicitLocalChat(
             signal: controller.signal,
           },
           shareMount ? 'session-metadata-mount' : undefined,
-        ),
+        ).catch((cause: unknown) => {
+          // Only the request itself is a network failure; a TypeError while
+          // handling the body is a client defect and must not be blamed on it.
+          throw cause instanceof TypeError
+            ? new MetadataReadError('network', undefined, cause)
+            : cause;
+        }),
       )
       .then(async (response) => {
         if (controller.signal.aborted || scope.current.sessionId !== sessionId) return;
@@ -361,7 +421,7 @@ export function useExplicitLocalChat(
           );
           return;
         }
-        if (!response.ok) throw Error(`Metadata unavailable (${response.status})`);
+        if (!response.ok) throw new MetadataReadError('http', response.status);
         const body = await response.json();
         if (controller.signal.aborted || scope.current.sessionId !== sessionId) return;
         metadataStartup.current.settled = true;
@@ -394,7 +454,7 @@ export function useExplicitLocalChat(
               : ordinaryWorkspaceId !== undefined &&
                 ['openai', 'openai-codex'].includes(parsed.account.provider)))
         )
-          throw Error('Ordinary conversation identity unavailable');
+          throw new MetadataReadError('identity');
         const repository = RepositoryContextSchema.safeParse(body.repositoryContext);
         setMeta({
           sessionId,

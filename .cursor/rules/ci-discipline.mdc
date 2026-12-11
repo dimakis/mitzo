@@ -21,7 +21,7 @@ If `git push` output contains "Bypassed rule violations," you did it wrong. Stop
 
 1. **Before merge**, verify required CI for the current combined candidate. Newer PR commits supersede older runs; batch known fixes instead of waiting for obsolete runs.
 2. **If CI fails**, fix it on the branch before merging. Do not merge with red CI.
-3. **All selected required checks must pass.** The core pipeline retains typecheck, tests and build even if lint/format fails. Browser/native skips are valid only under `scripts/ci-selection.mjs` and its required aggregation gate; incomplete or unknown diffs run all dependent jobs.
+3. **All selected required checks must pass.** The core pipeline retains typecheck, tests and build even if lint/format fails. Browser/native skips are valid only under `scripts/ci-selection.mjs` and its required aggregation gate; incomplete or unknown diffs run all dependent jobs. macOS owners run only for a landing candidate (head contains main, `landing` label, or a push to main), so expect them to skip before a PR's landing turn (`docs/operations/ci-delivery.md`).
 4. **Pre-commit hooks are not a substitute for CI.** Local hooks only check staged files of specific types. CI checks everything.
 
 ## After Pushing a Branch

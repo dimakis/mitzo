@@ -641,14 +641,27 @@ it('keeps SDK input and ACK receipts correlated across separately authenticated 
   await expect(f.execute({ operation: 'list', offset: 0 })).rejects.toThrow();
 });
 
-it('shows an owned live Claude worker with an explicit delivery capability instead of silently omitting it', async () => {
+it('shows an owned live Claude worker with an explicit delivery capability, context use and compactions instead of silently omitting it', async () => {
   const f = fixture();
+  f.events.append('claude-worker', 'token_update', {
+    agentContext: 136_000,
+    tokenLimits: {
+      model: 'claude-opus-5-5',
+      source: 'runtime',
+      stale: false,
+      contextWindow: 200_000,
+      checkedAt: 1,
+    },
+  });
+  f.events.append('claude-worker', 'context_compaction', { id: 'c1', phase: 'completed' });
+  f.events.append('claude-worker', 'context_compaction', { id: 'c2', phase: 'compacting' });
   const result = await f.execute({ operation: 'list', offset: 0 });
   expect(result).toMatchObject({
     chats: expect.arrayContaining([
       expect.objectContaining({
         conversationId: 'claude-worker',
         capability: expect.objectContaining({ runtime: 'claude-sdk' }),
+        context: { percent: 68, compactions: 1 },
       }),
     ]),
   });
