@@ -287,6 +287,19 @@ describe('succeedWorker', () => {
   });
 });
 
+describe("the successor's generation", () => {
+  it('starts at the commit; later writes to the rotation do not move it', () => {
+    const rotation = launching();
+    succeed(rotation.id);
+    const started = store.workerGeneration('cos', 'w1-next');
+    clock += 600_000;
+    store.recordRotationMoves(rotation.id, { prPendingSince: clock, flushResolved: true });
+    store.updateRotation(rotation.id, 'worker_committed', { state: 'completed' });
+    expect(store.workerGeneration('cos', 'w1-next')).toEqual(started);
+    expect(started.generation).toBe(2);
+  });
+});
+
 describe('routing to a rotated worker', () => {
   it('forwards to the live end of the lineage, and stops at a cycle', () => {
     succeed(launching().id);

@@ -41,6 +41,8 @@ let deliverFlush: ReturnType<
 let ports: SeatRotationPorts;
 let service: SeatRotationService;
 let successor: string;
+/** w1 compacted since the observation's start time. */
+let compacted: boolean;
 
 /** The launcher prepares `successor` and hands it to onPrepared before dispatch. */
 const prepares = async (launch: SeatTermLaunch) => launch.onPrepared(successor);
@@ -66,6 +68,7 @@ beforeEach(() => {
   flushStates = new Map();
   authority = auth;
   successor = 'w1-next';
+  compacted = false;
   configure = vi.fn(() => ({ account: 'same' }));
   start = vi.fn(prepares);
   inspect = vi.fn();
@@ -91,7 +94,7 @@ beforeEach(() => {
     // Only w1 is due; the term never is.
     observe: (chatId) => ({
       context: chatId === 'w1' ? 0.9 : 0.2,
-      compacted: false,
+      compacted: chatId === 'w1' && compacted,
       busy: false,
       stuckSince: null,
     }),
@@ -294,17 +297,117 @@ describe('the hold and its deferral', () => {
     expect(seats.workerHold('w1')).not.toBeNull();
   });
 
-  it('Cancel rotation supersedes it and releases the hold at once', async () => {
+  it('Cancel rotation supersedes it, releases the hold, and the same trigger does not re-plan it', async () => {
     const rotation = await flushed();
     start.mockRejectedValue(new Error('lost'));
     await service.tick();
     service.cancelWorkerRotation('cos', 'w1');
     expect(seats.rotation(rotation.id).state).toBe('superseded');
     expect(seats.workerHold('w1')).toBeNull();
+    // Still at 90% context: the next ticks leave it alone.
+    clock.value += HOUR;
+    await service.tick();
+    await service.tick();
+    expect(seats.latestWorkerRotation('w1')?.id).toBe(rotation.id);
+    expect(seats.workerHold('w1')).toBeNull();
+    // A new compaction after the cancel is a new reason to rotate.
+    compacted = true;
+    await service.tick();
+    expect(seats.latestWorkerRotation('w1')?.id).not.toBe(rotation.id);
+  });
+
+  it('re-flushes a deferred rotation only for a worker that can launch, backing off', async () => {
+    const rotation = await flushed();
+    configure.mockImplementation(() => {
+      throw new Error('account removed');
+    });
+    await service.tick();
+    clock.value += 31 * MIN;
+    await service.tick();
+    const deferred = seats.rotation(rotation.id);
+    expect(deferred.state).toBe('deferred');
+    const first = deferred.nextAttemptAt! - clock.value;
+    expect(first).toBeGreaterThanOrEqual(2 * MIN);
+    // Still unlaunchable at the retry: no new flush prompt, no hold, no shorter wait.
+    const prompts = deliverFlush.mock.calls.length;
+    clock.value = deferred.nextAttemptAt!;
+    await service.tick();
+    expect(deliverFlush.mock.calls.length).toBe(prompts);
+    expect(seats.workerHold('w1')).toBeNull();
+    expect(seats.rotation(rotation.id)).toMatchObject({ state: 'deferred' });
+    expect(seats.rotation(rotation.id).nextAttemptAt! - clock.value).toBeGreaterThanOrEqual(first);
+    // No longer due when it could retry: the rotation ends instead.
+    configure.mockImplementation(() => ({ account: 'same' }));
+    ports.observe = () => ({ context: 0.2, compacted: false, busy: false, stuckSince: null });
+    clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+    await service.tick();
+    expect(seats.rotation(rotation.id)).toMatchObject({
+      state: 'superseded',
+      lastError: { code: 'worker_rotation_not_due' },
+    });
+    expect(
+      incidents().find((row) => row.key === `worker-rotation-deferred-${rotation.handoverId}`)?.data
+        .status,
+    ).toBe('resolved');
+  });
+
+  it('names no held worker for a re-flush still in progress after a deferral', async () => {
+    const rotation = await flushed();
+    configure.mockImplementation(() => {
+      throw new Error('account removed');
+    });
+    await service.tick();
+    clock.value += 31 * MIN;
+    await service.tick();
+    configure.mockImplementation(() => ({ account: 'same' }));
+    clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+    await service.tick();
+    expect(seats.rotation(rotation.id)).toMatchObject({ state: 'flushing', lastError: null });
+    clock.value += 16 * MIN;
+    expect(heldWorkerItems({ seats, seatId: 'cos', now: clock.value })).toEqual([]);
+  });
+
+  it('resolves the deferral Incident when the next attempt commits', async () => {
+    const rotation = await flushed();
+    configure.mockImplementation(() => {
+      throw new Error('account removed');
+    });
+    await service.tick();
+    clock.value += 31 * MIN;
+    await service.tick();
+    configure.mockImplementation(() => ({ account: 'same' }));
+    clock.value = seats.rotation(rotation.id).nextAttemptAt!;
+    await service.tick();
+    flushStates.set(derivedUuid(`${rotation.id}:flush:2`), 'settled');
+    report('w1', { lastReport: 'flushed again' });
+    await service.tick();
+    expect(seats.rotation(rotation.id).state).toBe('completed');
+    // The second attempt launched under its own identity.
+    expect(start.mock.calls.at(-1)![0].rotationId).toBe(`${rotation.id}:attempt-2`);
+    expect(
+      incidents().find((row) => row.key === `worker-rotation-deferred-${rotation.handoverId}`)?.data
+        .status,
+    ).toBe('resolved');
   });
 });
 
 describe('onPrepared and the commit', () => {
+  it('resumes, never defers, a committed rotation whose launch is resumable past 30 min', async () => {
+    // The launcher prepared (committed) the successor, then failed before dispatch.
+    start.mockImplementation(async (launch) => {
+      launch.onPrepared(successor);
+      throw new Error('dispatch lost');
+    });
+    const rotation = await flushed();
+    await service.tick();
+    expect(seats.rotation(rotation.id).state).toBe('worker_committed');
+    inspect.mockResolvedValue({ childSessionId: 'w1-next', state: 'resumable' });
+    clock.value += 45 * MIN;
+    await service.tick();
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(seats.rotation(rotation.id)).toMatchObject({ state: 'completed', newChatId: 'w1-next' });
+  });
+
   it('a repeated onPrepared on a committed rotation replays: moves again, nothing refused', async () => {
     let captured: SeatTermLaunch | undefined;
     start.mockImplementation(async (launch) => {

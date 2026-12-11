@@ -3205,9 +3205,15 @@ export class SeatStore {
    * already-compacted worker at once. Later reports do not restart it.
    */
   workerGeneration(seatId: string, chatId: string): { generation: number; startedAt: number } {
+    // The commit time is the lineage record's, which later writes to the
+    // rotation (PR Watch retries, Incident flags) never move.
     const successor = this.db
       .prepare(
-        "SELECT from_term, updated_at FROM seat_rotations WHERE subject='worker' AND seat_id=? AND new_chat_id=? AND state NOT IN ('superseded','deferred','flushing','planned','launching') ORDER BY updated_at DESC LIMIT 1",
+        `SELECT r.from_term, l.at AS updated_at FROM seat_worker_lineage l
+           JOIN seat_rotations r ON r.id = l.rotation_id
+          WHERE l.seat_id=? AND l.to_chat_id=? AND r.subject='worker'
+            AND r.state IN ('worker_committed','completed')
+          ORDER BY l.at DESC LIMIT 1`,
       )
       .get(seatId, chatId) as { from_term: number; updated_at: number } | undefined;
     // Durable state only: ledger compaction prunes the write history.

@@ -29,6 +29,14 @@ function line(value: string, max = 160) {
 }
 const quote = (value: string, max = 160) => JSON.stringify(line(value, max));
 const short = (sha: string) => sha.slice(0, 12);
+/**
+ * Branch names are agent-written: only a conservative git ref name (no
+ * whitespace, quotes, `$`, `;`, backticks, `..`, or a leading `-`) is put into
+ * a command; anything else is quoted as data for the successor to check.
+ */
+const SAFE_REF = /^(?!-)(?!.*\.\.)(?!.*\/\/)[A-Za-z0-9._/-]{1,200}$/;
+const safeRef = (name: string) =>
+  SAFE_REF.test(name) && !/(\.lock|\/|\.)$/.test(name) && !name.startsWith('/');
 
 export function buildWorkerHandover(input: {
   seatTitle: string;
@@ -70,7 +78,7 @@ export function buildWorkerHandover(input: {
   };
   const landing = data.landing;
   const reruns = landing?.rerunsUsed?.length
-    ? landing.rerunsUsed.map((run) => `${line(run.job, 80)} on ${short(run.head)}`).join(', ')
+    ? landing.rerunsUsed.map((run) => `${quote(run.job, 80)} on ${short(run.head)}`).join(', ')
     : 'none';
   const prompt = [
     `Worker rotation · ${role} · ${TRIGGER_LABEL[input.trigger]} · handover ${handover}`,
@@ -87,9 +95,17 @@ export function buildWorkerHandover(input: {
     '## Before you act',
     ...(data.branches?.length
       ? data.branches.flatMap((branch) => [
-          `- \`git ls-remote https://github.com/${branch.repo} ${branch.branch}\`: expect ${short(branch.head)}.${
+          `- ${
+            safeRef(branch.branch)
+              ? `\`git ls-remote https://github.com/${branch.repo} ${branch.branch}\``
+              : `Branch ${quote(branch.branch, 200)} of ${branch.repo} (not a plain git ref name: check it by hand)`
+          }: expect ${short(branch.head)}.${
             branch.handoverBranch
-              ? ` Handover branch \`${branch.handoverBranch}\`${branch.handoverHead ? ` (expect ${short(branch.handoverHead)})` : ''}: review its commits before moving any onto the PR branch.`
+              ? ` Handover branch ${
+                  safeRef(branch.handoverBranch)
+                    ? `\`${branch.handoverBranch}\``
+                    : quote(branch.handoverBranch, 240)
+                }${branch.handoverHead ? ` (expect ${short(branch.handoverHead)})` : ''}: review its commits before moving any onto the PR branch.`
               : ''
           }`,
         ])
@@ -100,7 +116,7 @@ export function buildWorkerHandover(input: {
     '## Task',
     `- Role: ${quote(data.role, 120)}`,
     ...(data.task ? [`- Task: ${quote(data.task, 240)}`] : []),
-    ...(data.telosItemId ? [`- Telos item: ${data.telosItemId}`] : []),
+    ...(data.telosItemId ? [`- Telos item: ${quote(data.telosItemId, 200)}`] : []),
     '',
     '## PRs',
     ...(prs.length ? prs.slice(0, 10).map(prLine) : ['- none recorded']),
