@@ -658,10 +658,14 @@ stash list`). It cleans, resets, checks out or stashes nothing. The record
      forced. The escalation clock starts at `transfer.returnPending.at`,
      the time the failed proof was recorded, so a restart computes the same
      deadline. Thirty minutes after it, the Incident is updated once to say
-     the return needs the operator, and one error is logged. The update
-     records `transfer.returnPending.escalatedAt` in the same write, and a
-     tick that finds it set writes nothing. Like requirement 4, repeats
-     (later ticks or a restart) write nothing.
+     the return needs the operator, and one error is logged. The Incident
+     (seat ledgers) and the custody record (repository workspaces) are
+     separate stores, so the order is: update the Incident first, idempotent
+     by its derived request id, then record `transfer.returnPending.escalatedAt`
+     on the custody record. A stop between the two only re-issues the same
+     deduplicated Incident write. A tick or restart that finds `escalatedAt`
+     set writes nothing and logs nothing, so, as in requirement 4, repeats
+     write nothing.
      This keeps one writer per tree: the
      workspace is never released while its holder might still write, and it is
      never left with a closed chat.
