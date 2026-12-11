@@ -44,6 +44,7 @@ function fixture(
     stop: vi.fn(() => order.push('stop')),
     assertStopped: vi.fn(() => order.push('proof')),
     assertUnused: vi.fn(),
+    returnAdoption: vi.fn(),
     gitState: vi.fn(async () => ({}) as never),
   };
   return { deps, workspaces, order, port: createSeatWorkerWorkspacePorts(deps) };
@@ -108,6 +109,18 @@ describe('the worker workspace port', () => {
     const f = fixture();
     f.port.giveBack({ holder: 'r-1', workspaceId: 'ws-1' });
     expect(f.deps.assertUnused).toHaveBeenCalledWith('child');
+    // From the rotation (never adopted): no event-store adoption to return.
+    expect(f.deps.returnAdoption).not.toHaveBeenCalled();
+    // From an adopted successor: custody first, then its adoption row.
+    f.workspaces.rotationCustody.mockReturnValue({
+      id: 'ws-1',
+      transfer: { phase: 'adopted', toConversationId: 'child' },
+    });
+    f.port.giveBack({ holder: 'r-1', workspaceId: 'ws-1' });
+    expect(f.deps.returnAdoption).toHaveBeenCalledWith('child');
+    expect(f.workspaces.returnFromRotation.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      f.deps.returnAdoption.mock.invocationCallOrder[0]!,
+    );
     await f.port.gitState('ws-1');
     expect(f.deps.gitState).toHaveBeenCalledWith('/tasks/repo-ws-1');
   });

@@ -712,11 +712,20 @@ the same custody operation applies.
   fresh with that reason.
 - The successor's prepared session is stored in a new, additive table,
   `ordinary_session_adoptions`. `ordinary_session_preparations` and its
-  `UNIQUE(workspace_id)` are unchanged. The schema enforces the adoption
-  invariants: `UNIQUE(workspace_id, rotation_holder)`, a CHECK that ties each
-  row to its own receipt, and triggers that keep operation and session ids
-  disjoint between the two tables. Earlier releases ignore the new table, so
-  a rollback needs no migration (term 9, 11 Dec 2026).
+  `UNIQUE(workspace_id)` are unchanged. The schema enforces exclusivity:
+  - a partial unique index allows at most one `active` adoption per
+    workspace, across all launches;
+  - a trigger admits an adoption only from the workspace's current holder.
+    That is its active adoption, which the new row releases in the same
+    transaction, or, before any adoption, its ordinary preparation;
+  - a trigger refuses an ordinary preparation of a workspace that an
+    adoption holds or has moved on;
+  - `UNIQUE(workspace_id, rotation_holder)`, CHECKs that bind each row to its
+    receipt, and triggers that keep ids disjoint between the two tables.
+
+  A give-back marks the successor's adoption `returned` and makes its
+  predecessor's adoption `active` again. Earlier releases ignore the new
+  table, so a rollback needs no migration (term 9, 11 Dec 2026).
 
 ## Delivery plan (small PRs, test-first)
 

@@ -340,5 +340,5 @@ it('starts a rotation successor in the predecessor’s repository task through t
         settings: receipt.settings,
       },
     ),
-  ).toThrow(/UNIQUE constraint failed: ordinary_session_preparations\.workspace_id/);
+  ).toThrow(/ordinary_session_preparations\.workspace_id|workspace is adopted/);
 }, 30_000);

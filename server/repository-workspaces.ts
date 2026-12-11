@@ -2394,7 +2394,12 @@ export class RepositoryWorkspaces {
           preparationFingerprint,
           settings,
         },
-        { rotationAdoption: { holder: selected.holder } },
+        {
+          rotationAdoption: {
+            holder: selected.holder,
+            predecessorSessionId: adopted.transfer!.fromConversationId,
+          },
+        },
       );
       return {
         receipt,

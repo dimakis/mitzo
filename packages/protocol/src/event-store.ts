@@ -816,7 +816,7 @@ export class EventStore {
     /** Only a worker rotation's adoption (the repository custody owner has
      * already moved the workspace to this session) prepares a further session
      * on a workspace, recorded under its rotation launch identity. */
-    options: { rotationAdoption?: { holder: string } } = {},
+    options: { rotationAdoption?: { holder: string; predecessorSessionId: string } } = {},
   ): OrdinarySessionPreparationReceipt {
     const receipt = OrdinarySessionPreparationReceiptSchema.parse({
       version: 1,
@@ -859,20 +859,32 @@ export class EventStore {
       this.createSessionWithRuntimeBinding(meta, receipt.settings.binding);
       // The schema refuses a second ordinary preparation of a workspace
       // (UNIQUE workspace_id) and a second adoption by one rotation launch.
-      if (options.rotationAdoption)
+      if (options.rotationAdoption) {
+        // The predecessor's own adoption (if it got the tree that way) is
+        // handed on by this insert; the holder trigger admits nothing else.
+        this.db!.prepare(
+          `UPDATE ordinary_session_adoptions SET state='released', released_by=?
+            WHERE workspace_id=? AND session_id=? AND state='active'`,
+        ).run(
+          receipt.allocationOperationId,
+          receipt.workspaceId,
+          options.rotationAdoption.predecessorSessionId,
+        );
         this.db!.prepare(
           `INSERT INTO ordinary_session_adoptions
-            (operation_id, session_id, workspace_id, rotation_holder, receipt, metadata)
-            VALUES (?,?,?,?,?,?)`,
+            (operation_id, session_id, workspace_id, rotation_holder, predecessor_session_id,
+              receipt, metadata)
+            VALUES (?,?,?,?,?,?,?)`,
         ).run(
           receipt.allocationOperationId,
           receipt.sessionId,
           receipt.workspaceId,
           options.rotationAdoption.holder,
+          options.rotationAdoption.predecessorSessionId,
           JSON.stringify(receipt),
           JSON.stringify(meta),
         );
-      else
+      } else
         this.db!.prepare('INSERT INTO ordinary_session_preparations VALUES (?,?,?,?,?)').run(
           receipt.allocationOperationId,
           receipt.sessionId,
@@ -3778,30 +3790,80 @@ export class EventStore {
    * (docs/features/worker-rotation.md, "Workspace transfer"). Its prepared
    * session lives here, never in `ordinary_session_preparations`, whose
    * UNIQUE(workspace_id) keeps enforcing one ordinary preparation per
-   * workspace. The schema enforces the adoption's own invariants: one adoption
-   * per workspace and rotation launch identity, each row bound to its receipt,
-   * and operation/session identities disjoint from ordinary preparations.
-   * Additive only: earlier releases ignore this table and its triggers.
+   * workspace. The schema enforces the adoption invariants:
+   * - exclusivity: at most one `active` adoption per workspace across all
+   *   launches (partial unique index), and one per workspace and launch;
+   * - custody chain: a new adoption is admitted only from the workspace's
+   *   current holder (its active adoption, released by this insert in the
+   *   same transaction, or, before any adoption moved it on, its ordinary
+   *   preparation), and no ordinary preparation is admitted for a workspace
+   *   an adoption holds or moved on;
+   * - each row is bound to its receipt; operation and session identities are
+   *   disjoint from ordinary preparations.
+   * States: active (holds the tree), released (handed on to `released_by`),
+   * returned (given back unused; its predecessor's row is active again).
+   * Additive only: earlier releases ignore this table; its triggers only refuse.
    */
   private createSessionAdoptions(db: Database.Database): void {
     db.exec(`CREATE TABLE IF NOT EXISTS ordinary_session_adoptions (
       operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL,
       rotation_holder TEXT NOT NULL CHECK (length(rotation_holder) BETWEEN 1 AND 200),
+      predecessor_session_id TEXT NOT NULL CHECK (predecessor_session_id <> session_id),
+      state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','released','returned')),
+      released_by TEXT CHECK ((state = 'released') = (released_by IS NOT NULL)),
       receipt TEXT NOT NULL, metadata TEXT NOT NULL,
       UNIQUE (workspace_id, rotation_holder),
       CHECK (json_extract(receipt, '$.allocationOperationId') = operation_id
         AND json_extract(receipt, '$.sessionId') = session_id
         AND json_extract(receipt, '$.workspaceId') = workspace_id));
+    CREATE UNIQUE INDEX IF NOT EXISTS ordinary_session_adoptions_active
+      ON ordinary_session_adoptions(workspace_id) WHERE state = 'active';
     CREATE TRIGGER IF NOT EXISTS ordinary_session_adoptions_disjoint
       BEFORE INSERT ON ordinary_session_adoptions
       WHEN EXISTS (SELECT 1 FROM ordinary_session_preparations
         WHERE operation_id = NEW.operation_id OR session_id = NEW.session_id)
       BEGIN SELECT RAISE(ABORT, 'ordinary session adoption identity is already prepared'); END;
+    CREATE TRIGGER IF NOT EXISTS ordinary_session_adoptions_holder
+      BEFORE INSERT ON ordinary_session_adoptions
+      WHEN NEW.state <> 'active' OR NOT (
+        EXISTS (SELECT 1 FROM ordinary_session_adoptions a
+          WHERE a.workspace_id = NEW.workspace_id AND a.session_id = NEW.predecessor_session_id
+            AND a.state = 'released' AND a.released_by = NEW.operation_id)
+        OR (
+          NOT EXISTS (SELECT 1 FROM ordinary_session_adoptions a
+            WHERE a.workspace_id = NEW.workspace_id AND a.state IN ('active','released'))
+          AND NOT EXISTS (SELECT 1 FROM ordinary_session_preparations p
+            WHERE p.workspace_id = NEW.workspace_id AND p.session_id <> NEW.predecessor_session_id)))
+      BEGIN SELECT RAISE(ABORT, 'ordinary session adoption is not from the workspace holder'); END;
     CREATE TRIGGER IF NOT EXISTS ordinary_session_preparations_disjoint
       BEFORE INSERT ON ordinary_session_preparations
       WHEN EXISTS (SELECT 1 FROM ordinary_session_adoptions
-        WHERE operation_id = NEW.operation_id OR session_id = NEW.session_id)
-      BEGIN SELECT RAISE(ABORT, 'ordinary session preparation identity is already adopted'); END;`);
+        WHERE operation_id = NEW.operation_id OR session_id = NEW.session_id
+          OR (workspace_id = NEW.workspace_id AND state IN ('active','released')))
+      BEGIN SELECT RAISE(ABORT, 'ordinary session preparation identity or workspace is adopted'); END;`);
+  }
+
+  /**
+   * A rotation successor that ran nothing gave its workspace back
+   * ("Workspace transfer", step 4): its adoption is returned and the one it
+   * replaced (if any) holds the tree again. Idempotent.
+   */
+  returnSessionAdoption(sessionId: string): void {
+    this.db!.transaction(() => {
+      const row = this.db!.prepare(
+        'SELECT operation_id, state FROM ordinary_session_adoptions WHERE session_id=?',
+      ).get(sessionId) as { operation_id: string; state: string } | undefined;
+      if (!row) throw Error('Ordinary session adoption is unknown');
+      if (row.state === 'returned') return;
+      if (row.state !== 'active') throw Error('Ordinary session adoption was handed on');
+      this.db!.prepare(
+        "UPDATE ordinary_session_adoptions SET state='returned' WHERE operation_id=? AND state='active'",
+      ).run(row.operation_id);
+      this.db!.prepare(
+        `UPDATE ordinary_session_adoptions SET state='active', released_by=NULL
+          WHERE released_by=? AND state='released'`,
+      ).run(row.operation_id);
+    }).immediate();
   }
 
   /** One prepared-session row by operation or session id, ordinary or adopted. */

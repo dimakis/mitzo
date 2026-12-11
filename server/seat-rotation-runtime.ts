@@ -268,6 +268,8 @@ export function createSeatWorkerWorkspacePorts(deps: {
   assertStopped(chatId: string): void;
   /** Throws unless a prepared successor ran nothing (no command, runtime or custody). */
   assertUnused(chatId: string): void;
+  /** Return a given-back successor's prepared-session adoption (if it was recorded). */
+  returnAdoption(chatId: string): void;
   gitState(directory: string): Promise<WorkerGitState>;
   now?: () => number;
 }): SeatWorkerWorkspacePorts {
@@ -326,11 +328,16 @@ export function createSeatWorkerWorkspacePorts(deps: {
       return deps.gitState(directory);
     },
     giveBack({ holder, workspaceId }) {
+      const held = deps.workspaces().rotationCustody(holder)?.transfer;
+      const child = held?.phase === 'adopted' ? held.toConversationId : null;
       deps.workspaces().returnFromRotation({
         workspaceId,
         holder,
-        assertChildUnused: (child) => deps.assertUnused(child),
+        assertChildUnused: (chatId) => deps.assertUnused(chatId),
       });
+      // Custody first: a crash here leaves the event store's adoption active,
+      // which refuses any other adoption of the tree (fail closed).
+      if (child) deps.returnAdoption(child);
     },
   };
 }
@@ -641,6 +648,12 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
                       assertLocalChatStopped(chatId, { events, registry });
                     },
                     assertUnused: (chatId) => assertSuccessorUnused(events, registry, chatId),
+                    returnAdoption: (chatId) => {
+                      // Absent when the launch stopped between the custody
+                      // move and its prepared receipt: nothing to return.
+                      if (events.getOrdinarySessionPreparationForConversation(chatId))
+                        events.returnSessionAdoption(chatId);
+                    },
                     gitState: readWorkerGitState,
                   }),
                 }
