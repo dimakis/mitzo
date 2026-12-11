@@ -30,6 +30,12 @@ export interface MitzoNotification {
   resolution: NotificationResolution | null;
   resolvedAt: number | null;
   archivedAt?: number | null;
+  /**
+   * A question whose live card expired (or was lost at restart) before anyone
+   * answered it. It grants nothing and cannot be answered here, but it stays in
+   * Needs you, pointing at its chat, until the operator dismisses (archives) it.
+   */
+  unanswered?: true;
   inbox?: {
     agent: string;
     tags: string[];

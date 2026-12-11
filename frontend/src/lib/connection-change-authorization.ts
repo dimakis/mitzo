@@ -6,6 +6,9 @@ export type PendingConnectionChange = {
   description: string;
   success: string;
   apply: (csrf: string) => Promise<unknown>;
+  /** The control that asked, so its retained notice is shown beside it
+   * (absent: the account assignments, the original gated control). */
+  area?: 'github-repositories';
 };
 
 export type ConnectionAuthorizationState = {

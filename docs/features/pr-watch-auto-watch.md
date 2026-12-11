@@ -24,6 +24,19 @@ _reading_ PR status. Acting (Auto-fix, merge) keeps its own authority.
    connection is valid.
 4. **Stop is one tap**: an authenticated same-origin request with no recent
    reauthorisation (unchanged from #1432).
+5. **Controls name the action, not the state** (9 Dec 2026). A switch reading
+   "On" was taken for "turn on" and stopped an expired Watch. The Watch state
+   is plain text; its buttons say "Watch this PR", "Renew watch" or "Stop
+   watching". A standing Watch whose issuer login no longer admits wakes is
+   **Expired**, needs you, and offers a primary one-tap **Renew watch** on the
+   PR page and its Links & access row. The application reports
+   `watchOwnerCurrent` with the same `isLoginCurrent` check delivery uses
+   (expired _or revoked_, for example by logout), plus `watchOwnerExpiresAt`;
+   older servers fall back to a wake blocked with `authority_expired`. Only
+   wakes lapse: GitHub is still observed, so freshness keeps its own state.
+   Renewal re-issues the standing authority under the current login (the
+   ordinary Watch route); it never stops the Watch. Controls are disabled
+   while a change for that PR is queued.
 
 ## Authority contract (shared with #1493 and #1495)
 
@@ -94,3 +107,35 @@ quota owner (`discoverBranch`, at most 3 lookups per scan).
   (`connection_unavailable` or `connection_ambiguous`). Discovery logs one
   warning per repository and retries every 30 minutes, so adding the
   repository to the connection takes effect without a new push.
+- **Repository coverage approval.** When exactly one read-only connection is
+  assigned to the chat's account and only its repository scope is missing
+  (`repository_not_in_connection_scope`, typically a repository created from a
+  chat), discovery asks `server/pr-watch-coverage.ts` for one operator
+  approval card per repository (retained in `pr_watch_coverage`, a Needs you
+  notice, and listed in All pull requests and the chat's Links & access).
+  Approving requires the same recent-reauthorization step-up (passphrase
+  capability, re-checked inside the mutation) as Connections' own scope
+  change; declining needs none. It adds exactly that repository to the
+  connection recorded on the card through the audited additive Connections
+  operation (`addGithubRepository`; no credential, identity, network policy or
+  base-branch change) and retries the repository's branches on the next scan.
+  The card names every effect: PR Watch reads the repository, and chats on the
+  connection's accounts can acquire (check out) it, because the connection's
+  repository scope is shared by both. It does not grant publication:
+  `github.publish-pr` keeps its own per-repository approval. A declined card is
+  not raised again (the remedy is Connections). An unanswered card expires
+  after 24 hours and a new push asks again. A connection whose id, verified
+  identity or name changed since the card was raised fails the card rather
+  than extending it; a later scope addition alone (revision advanced) does
+  not. Decline and expiry are refused while an approval is being applied.
+  A momentarily unknown chat account or connection keeps the card pending with
+  an explicit refusal. Settled outcomes are retired once the repository is
+  covered (for example after adding it in Connections) and are listed for at
+  most 7 days. Every outcome is logged with a stable code and shown by PrStatus
+  (`notWatched.reason`, `remedy`, `approval`). No or several connections are
+  not fixable by one approval and raise no card; PrStatus names them
+  (`connection_unavailable`, `connection_ambiguous`), and reports
+  `coverage_unknown` when the calling chat has no retained account. Only a
+  busy read-only GitHub connection that could serve the chat's account delays
+  lookups; a lookup refused as transient for over 10 minutes is logged once
+  (`pr_watch_lookup_stalled`).

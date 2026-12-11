@@ -176,6 +176,45 @@ it('is a view of Inbox: resolving or expiring the Inbox item removes it, and not
   });
 });
 
+it('keeps an expired question as an unanswered item, after live requests, until dismissed', () => {
+  approval(
+    'ask',
+    'worker-a',
+    {
+      toolName: 'AskUserQuestion',
+      toolInput: '',
+      expiresAt: NOW - 1,
+      questions: [
+        {
+          id: 'q',
+          header: 'Chats',
+          question: 'What do you look for first in Chats?',
+          options: [],
+          multiSelect: false,
+        },
+      ],
+    },
+    NOW - 600_000,
+  );
+  approval('live', 'e109a6fa', { expiresAt: NOW + 60_000 });
+  let result = view('seat');
+  expect(result.items.map((item) => item.id)).toEqual(['permission:ask']);
+  expect(view().items.map((item) => item.id)).toEqual(['permission:live', 'permission:ask']);
+  expect(result.items[0]).toMatchObject({
+    kind: 'question',
+    unanswered: true,
+    detail: 'What do you look for first in Chats?',
+    relation: 'worker',
+    chat: { id: 'worker-a', title: 'Slice 2 worker', href: '/chat/worker-a' },
+    expiresAt: null,
+    expiresInMs: null,
+    respond: null,
+  });
+  notifications.archive('permission:ask', NOW);
+  result = view('seat');
+  expect(result.count).toBe(0);
+});
+
 const blockedTimer = (id: string, sessionId: string, updatedAt = NOW - 120_000) => ({
   id,
   sessionId,

@@ -10,6 +10,7 @@ import {
   type SeatLedgerEntryData,
   type SeatLedgerView,
   type SeatWorkerRuntime,
+  type ChatContextReading,
   type SessionActivity,
   type StoredSeatLedgerName,
 } from '@mitzo/protocol';
@@ -115,6 +116,20 @@ function transition(row: MergeQueueRow): Omit<MergeQueueRow, 'gateLabel'> {
   return rest as Omit<MergeQueueRow, 'gateLabel'>;
 }
 
+/** gateLabel prefix of a row whose owner's Watch went unavailable. */
+export const WATCH_LOST_LABEL_PREFIX = 'PR Watch lost';
+const isWatchLost = (row: MergeQueueRow) =>
+  row.gateLabel?.startsWith(WATCH_LOST_LABEL_PREFIX) ?? false;
+function watchLostLabel(view: PrMonitorObservation): string {
+  const d = view.diagnostic;
+  const why = d ? `${d.code}${d.cause ? `: ${d.cause}` : ''}` : 'unavailable';
+  const head = view.snapshot?.headSha.slice(0, 7);
+  return `${WATCH_LOST_LABEL_PREFIX} (${why}). Not gate-ready until it resumes${head ? `; last evidence at ${head}` : ''}. Check the owner chat's PR Watch.`.slice(
+    0,
+    240,
+  );
+}
+
 const keyOf = (view: PrMonitorObservation) =>
   mergeQueueKey(
     `${view.subscription.github.owner}/${view.subscription.github.name}`,
@@ -189,17 +204,95 @@ export function createSeatPrFeed(deps: {
     }
   }
 
+  function markWatchLost(view: PrMonitorObservation, key: string, chatId: string) {
+    const label = watchLostLabel(view);
+    for (const seat of deps.seats.seats()) {
+      if (seat.archivedAt !== null) continue;
+      write(seat.id, `PR Watch: watch lost (${view.diagnostic?.code ?? 'unavailable'})`, (rows) => {
+        const row = rows.get(key);
+        if (!row || row.data.ownerChatId !== chatId) return [];
+        // A finished PR needs no Watch: a merged or closed row is final.
+        if (row.data.gate === 'merged' || row.data.gate === 'dropped') return [];
+        const data: MergeQueueRow = {
+          ...row.data,
+          gate: row.data.gate === 'ready' ? 'waiting' : row.data.gate,
+          gateReady: false,
+          gateLabel: label,
+        };
+        delete data.readySince;
+        return isDeepStrictEqual(data, row.data) ? [] : [{ key, data }];
+      });
+    }
+  }
+
+  /** Chats whose Watch of a PR is running, by row key, with their latest evidence time. */
+  const watchers = new Map<string, Map<string, number>>();
+  function noteWatcher(view: PrMonitorObservation) {
+    const key = keyOf(view);
+    const chatId = view.subscription.conversationId;
+    const chats = watchers.get(key) ?? new Map<string, number>();
+    if (view.subscription.lifecycle === 'watching' && view.snapshot)
+      chats.set(chatId, view.snapshot.observedAt);
+    else chats.delete(chatId);
+    if (chats.size) watchers.set(key, chats);
+    else watchers.delete(key);
+  }
+
+  /**
+   * A retired owner (a chat in no seat any more, such as a worker retired by
+   * hand) passes each row it owns to a member of that seat whose Watch of the
+   * PR is running: a worker before the term, then the most recent evidence.
+   * The row keeps every hand-set field (order, note, deploy, nextStep). A row
+   * with no such member is left for the caller to close. A chat that moved to
+   * another seat is not retired: its PRs move with it (one queue per PR).
+   */
+  function handOverRetired(rowKey: (key: string) => boolean, owner?: string) {
+    for (const seat of deps.seats.seats()) {
+      if (seat.archivedAt !== null) continue;
+      const term = seat.currentTerm?.chatId;
+      write(
+        seat.id,
+        'PR Watch: owner chat left the seat; handed to the member watching it',
+        (rows) =>
+          [...rows.values()].flatMap((row) => {
+            const from = row.data.ownerChatId;
+            if (!from || (owner && from !== owner) || !rowKey(row.key)) return [];
+            if (deps.seats.feedSeat(from) !== null) return [];
+            // A former term still feeds its seat but holds no role: never a candidate.
+            const candidates = [...(watchers.get(row.key) ?? [])].filter(
+              ([chat]) =>
+                chat !== from &&
+                deps.seats.feedSeat(chat) === seat.id &&
+                deps.seats.chatRole(chat)?.role !== 'former_term',
+            );
+            candidates.sort(
+              ([a, at], [b, bt]) => Number(a === term) - Number(b === term) || bt - at,
+            );
+            const to = candidates[0]?.[0];
+            return to ? [{ key: row.key, data: { ...row.data, ownerChatId: to } }] : [];
+          }),
+      );
+    }
+  }
+
   function apply(view: PrMonitorObservation): void {
     const chatId = view.subscription.conversationId;
     const key = keyOf(view);
     const lifecycle = view.subscription.lifecycle;
-    // Deleted chat, or a Watch no longer running: the seat has no current
-    // evidence for this owner's PR, so its row closes wherever it is.
-    if (lifecycle === 'removed' || lifecycle === 'paused' || lifecycle === 'unavailable') {
+    noteWatcher(view);
+    // Deleted chat, or a Watch stopped on purpose: its row closes wherever it is.
+    if (lifecycle === 'removed' || lifecycle === 'paused') {
       closeRows(
         lifecycle === 'removed' ? 'PR Watch: owner chat deleted' : 'PR Watch: stopped watching',
         (row) => row.key === key && row.data.ownerChatId === chatId,
       );
+      return;
+    }
+    // The Watch lost its connection, chat or authority: the PR is still open
+    // and still queued. Keep the row and its hand-set fields, but never as
+    // gate-ready on evidence PR Watch can no longer refresh.
+    if (lifecycle === 'unavailable') {
+      markWatchLost(view, key, chatId);
       return;
     }
     const seatId = deps.seats.feedSeat(chatId);
@@ -217,7 +310,9 @@ export function createSeatPrFeed(deps: {
         code: 'seat_feed_ambiguous',
         chatId,
       });
-    // A chat that moved seats takes its PRs with it.
+    // A retired chat's rows pass to a member watching the PR; a chat that moved
+    // seats takes its PRs with it.
+    if (!seatId) handOverRetired((rowKey) => rowKey === key, chatId);
     closeRows(
       'PR Watch: owner chat left the seat',
       (row) => row.key === key && row.data.ownerChatId === chatId,
@@ -265,7 +360,17 @@ export function createSeatPrFeed(deps: {
       // A former term's rows pass to whoever now watches the PR in the seat (the
       // new term after a rotation), with their hand-set fields.
       const ownerRetired = !!owner && deps.seats.chatRole(owner)?.role === 'former_term';
-      if (owner && owner !== chatId && !ownerRetired && deps.seats.feedSeat(owner) === seatId) {
+      // An owner whose Watch was lost has no current evidence: a member still
+      // watching the PR takes the row over, keeping its hand-set fields, until
+      // the owner's Watch resumes (a worker then takes it back from the term).
+      const ownerLost = !!existing && isWatchLost(existing.data);
+      if (
+        owner &&
+        owner !== chatId &&
+        !ownerRetired &&
+        !ownerLost &&
+        deps.seats.feedSeat(owner) === seatId
+      ) {
         const term = deps.seats.seat(seatId).currentTerm?.chatId;
         if (!(owner === term && deps.seats.memberships(chatId).some((m) => m.role === 'worker')))
           return [];
@@ -287,7 +392,13 @@ export function createSeatPrFeed(deps: {
       };
       // Write only on a state transition: the readiness label's wording alone
       // rides along with the next real change rather than adding a revision.
-      if (existing && isDeepStrictEqual(transition(existing.data), transition(data))) return [];
+      // A resumed Watch always clears its watch-lost label.
+      if (
+        existing &&
+        !isWatchLost(existing.data) &&
+        isDeepStrictEqual(transition(existing.data), transition(data))
+      )
+        return [];
       return [{ key, data }];
     });
   }
@@ -312,6 +423,11 @@ export function createSeatPrFeed(deps: {
      * Watches without publishing, so the published hook never sees it.
      */
     chatDeleted(chatId: string): void {
+      // Its Watches ended unpublished: it is no successor for anyone's rows.
+      for (const [key, chats] of watchers) {
+        chats.delete(chatId);
+        if (!chats.size) watchers.delete(key);
+      }
       try {
         closeRows('PR Watch: owner chat deleted', (row) => row.data.ownerChatId === chatId);
       } catch (error) {
@@ -331,7 +447,23 @@ export function createSeatPrFeed(deps: {
      * running Watches), so a row closed by hand never returns from a stopped one.
      */
     sync(views: Iterable<PrMonitorObservation>): void {
-      for (const view of views) this.observed(view);
+      const all = [...views];
+      // Rebuild the running-Watch index from the stored subscriptions, so a
+      // Watch that ended without publishing (deleted or stopped chat) drops out,
+      // and know every running Watch before replaying: a retired owner replayed
+      // before its successor then hands its rows over instead of closing them.
+      watchers.clear();
+      for (const view of all) noteWatcher(view);
+      try {
+        handOverRetired(() => true);
+      } catch (error) {
+        log.error('Merge queue hand-over of retired owners failed', {
+          stage: 'seat_feed_sync',
+          code: error instanceof SeatError ? error.code : 'seat_feed_failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      for (const view of all) this.observed(view);
       try {
         closeRows(
           'PR Watch: owner chat left the seat',
@@ -356,6 +488,8 @@ export interface SeatChatRuntimeSource {
     chatId: string,
   ):
     { title: string | null; telosItemId: string | null; lastActivityAt: number | null } | undefined;
+  /** Context use and compactions (readChatContext); null when unknown. */
+  context(chatId: string): ChatContextReading | null;
 }
 export function chatRuntimeState(
   source: SeatChatRuntimeSource,
@@ -390,8 +524,10 @@ export function withWorkerRuntime<L extends StoredSeatLedgerName>(
     runtime[chatId] = {
       chatId,
       ...chatRuntimeState(source, chatId),
+      context: source.context(chatId),
       telosItemId: entry.data.telosItemId ?? source.session(chatId)?.telosItemId ?? null,
       prs: [...new Set([...owned, ...(entry.data.prs ?? [])])],
+      predecessors: seats.workerPredecessors(chatId),
     };
   }
   return { ...view, runtime };

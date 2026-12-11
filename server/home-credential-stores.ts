@@ -1,5 +1,6 @@
+import { readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 
 export type HomeCredentialStoreKind = 'directory' | 'file';
 
@@ -135,6 +136,101 @@ export function operatorCredentialStoreRoots(home: string = homedir()): string[]
       codexPrivateDirectory(),
     ]),
   ];
+}
+
+/**
+ * Deepest level below $HOME at which repository credential files are denied:
+ * 3 covers `~/projects/centaur/.env`, `~/projects/centaur-releases/<id>/.env`
+ * and `~/tools/mitzo/frontend/.env`. Task checkouts live deeper (for example
+ * `~/<repo>/.claude/repository-tasks/<id>` or `~/.local/share/mitzo/ordinary-
+ * tasks/<id>`), so their own files stay readable.
+ */
+export const REPOSITORY_CREDENTIAL_FILE_DEPTH = 3;
+
+/**
+ * Read-deny globs for `.env` and `.env.*` files in the operator's repositories
+ * under $HOME (incident centaur-pat-readable-from-sandboxes: another
+ * repository's .env held a GitHub token). Each `*` is one whole path segment,
+ * so the patterns match `<home>/.env`, `<home>/a/.env`, ... down to
+ * REPOSITORY_CREDENTIAL_FILE_DEPTH segments; `.envrc` and other names do not
+ * match. They apply regardless of the chat's workspace: a chat rooted in a
+ * repository cannot read that repository's credential file either. Templates
+ * such as `.env.example` are denied too; a deny glob has no exceptions.
+ * `home` must be canonical and free of glob characters.
+ */
+export function repositoryCredentialFilePatterns(home: string): string[] {
+  if (!isAbsolute(home) || /[\\*?[\]{}]/.test(home))
+    throw Error('Repository credential patterns need a literal absolute home');
+  const patterns: string[] = [];
+  for (let depth = 0; depth <= REPOSITORY_CREDENTIAL_FILE_DEPTH; depth++) {
+    const base = join(home, ...Array<string>(depth).fill('*'));
+    patterns.push(join(base, '.env'), join(base, '.env.*'));
+  }
+  return patterns;
+}
+
+/** Bounds for workspaceRepositoryCredentialFiles. Past either, the scan stops
+ * and reports itself incomplete; the files found so far are still returned. */
+export const MAX_WORKSPACE_CREDENTIAL_FILES = 128;
+export const MAX_WORKSPACE_CREDENTIAL_DIRECTORIES = 2048;
+const isRepositoryCredentialName = (name: string) => name === '.env' || name.startsWith('.env.');
+const UNREADABLE_DIRECTORY = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM']);
+
+/**
+ * Existing files matched by repositoryCredentialFilePatterns inside a launch's
+ * workspace (canonical). A glob deny only stops the sandbox renaming the
+ * pattern's static base (`home`) and its ancestors, so inside a writable
+ * workspace an agent could otherwise rename a parent (`mv frontend a/b/`) to
+ * move a file below the pattern depth and read it. Denying these files as
+ * literal paths as well makes the sandbox protect their parent directories
+ * (the vnodes only; sibling rm/mv keep working).
+ *
+ * Only a workspace at most REPOSITORY_CREDENTIAL_FILE_DEPTH below `home` can
+ * hold matches, so deep task checkouts cost nothing; a depth-2 repository costs
+ * one listing per top-level directory. Model account and other credential-store
+ * subtrees (`skip`) are not repositories and are never walked; unlistable
+ * directories are skipped. An unusually shallow workspace (`~`, `~/projects`)
+ * can exceed the bounds: the scan then stops with complete: false and the
+ * caller reports that rename protection is partial. The read denial itself
+ * never depends on this scan.
+ */
+export function workspaceRepositoryCredentialFiles(
+  home: string,
+  workspace: string,
+  skip: (directory: string) => boolean = () => false,
+): { files: string[]; complete: boolean } {
+  const files = new Set<string>();
+  let directories = 0;
+  let complete = true;
+  const walk = (directory: string, depth: number) => {
+    if (!complete || skip(directory)) return;
+    if (++directories > MAX_WORKSPACE_CREDENTIAL_DIRECTORIES) {
+      complete = false;
+      return;
+    }
+    let entries;
+    try {
+      entries = readdirSync(directory, { withFileTypes: true });
+    } catch (error) {
+      if (UNREADABLE_DIRECTORY.has((error as NodeJS.ErrnoException).code ?? '')) return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!complete) return;
+      const path = join(directory, entry.name);
+      if (isRepositoryCredentialName(entry.name)) {
+        if (files.size >= MAX_WORKSPACE_CREDENTIAL_FILES) complete = false;
+        else files.add(path);
+      } else if (entry.isDirectory() && depth < REPOSITORY_CREDENTIAL_FILE_DEPTH)
+        walk(path, depth + 1);
+    }
+  };
+  const below = relative(home, workspace);
+  if (below !== '..' && !below.startsWith(`..${sep}`) && !isAbsolute(below)) {
+    const depth = below === '' ? 0 : below.split(sep).length;
+    if (depth <= REPOSITORY_CREDENTIAL_FILE_DEPTH) walk(workspace, depth);
+  }
+  return { files: [...files].sort(), complete };
 }
 
 /** True when `path` is one of `roots` or lies inside one. Callers pass

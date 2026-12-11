@@ -148,6 +148,24 @@ function fail(res: Parameters<RequestHandler>[1], error: unknown, stage: string,
 }
 
 /**
+ * The 400 body for a seat input that fails its schema: the first issue as the
+ * message, its top-level `field`, and for a worker rotation policy the bounds
+ * the editor shows (the same details the store's own refusal carries).
+ */
+export function seatInvalidBody(error: z.ZodError) {
+  const issue = error.issues[0];
+  const field = typeof issue?.path[0] === 'string' ? issue.path[0] : undefined;
+  return {
+    status: 'refused' as const,
+    code: 'seat_invalid' as const,
+    message: issue ? `${issue.path.join('.') || 'body'}: ${issue.message}` : 'Invalid seat',
+    ...(field ? { field } : {}),
+    ...(field === 'workerRotation' ? { min: 50, max: 90 } : {}),
+    ...(field === 'workerRetirement' ? { min: 30, max: 7 * 24 * 60 } : {}),
+  };
+}
+
+/**
  * UI API for the Chief of Staff seat. Reads are projections; Needs you is
  * always derived from Inbox at request time. Ledger writes go through the agent
  * Ledger tool so author/term attribution stays with the writing chat.
@@ -217,13 +235,7 @@ export function seatRouter(deps: SeatRouteDeps) {
     }
   };
   const invalid = (res: Parameters<RequestHandler>[1], error: z.ZodError) =>
-    res.status(400).json({
-      status: 'refused',
-      code: 'seat_invalid',
-      message: error.issues[0]
-        ? `${error.issues[0].path.join('.') || 'body'}: ${error.issues[0].message}`
-        : 'Invalid seat',
-    });
+    res.status(400).json(seatInvalidBody(error));
   /** Active seats in order; `?include=archived` adds archived seats after them. */
   router.get('/', (req, res) => {
     try {
@@ -592,6 +604,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         status: rotation?.status(id) ?? null,
         available: !!rotation,
         receipts: deps.seats.rotationReceipts(id),
+        workerReceipts: deps.seats.workerRotationReceipts(id),
         checkIns: deps.seats.checkInCounts(id),
       });
     } catch (error) {
@@ -612,6 +625,23 @@ export function seatRouter(deps: SeatRouteDeps) {
       res.status(202).json(rotation.startNow(id, login));
     } catch (error) {
       fail(res, error, 'seat_rotation_start', id);
+    }
+  });
+  /** Cancel rotation (Needs you, worker held): supersedes the worker's open
+   * rotation and releases its hold at once. Operator only; never automatic. */
+  router.post('/:id/workers/:chatId/rotation/cancel', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const chatId = String(req.params.chatId ?? '');
+    const rotation = deps.rotation?.();
+    if (!rotation)
+      return res.status(503).json({ status: 'failed', code: 'seat_rotation_unavailable' });
+    if (!operatorLogin(res))
+      return res.status(403).json({ status: 'refused', code: 'operator_login_required' });
+    try {
+      res.json(rotation.cancelWorkerRotation(id, chatId));
+      deps.changed?.(id);
+    } catch (error) {
+      fail(res, error, 'worker_rotation_cancel', id);
     }
   });
   router.post('/:id/snapshot', (req, res) => {
