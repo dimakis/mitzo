@@ -637,8 +637,9 @@ stash list`). It cleans, resets, checks out or stashes nothing. The record
      (1) stop the child's runtime through the ordinary close path; (2) take
      the stopped-owner proof; (3) give custody back to the predecessor; (4)
      only then mark the child closed and report it in the Incident. A
-     superseded rotation is never retried, so it cannot rely on a later
-     retry to return the tree.
+     superseded rotation is never retried (no new launch or flush), so the
+     give-back cannot wait for a rotation retry; the `returnPending`
+     reconciliation below is not a rotation retry and covers it.
 
      **If the proof fails** (for example an uncertain command, or a runtime
      that does not stop), custody is not moved and the child is not closed.
@@ -646,8 +647,11 @@ stash list`). It cleans, resets, checks out or stashes nothing. The record
      with the failing reason. One Incident (key `worker-workspace-<handover>`)
      names the child, the predecessor and the reason. The predecessor stays
      refused with `workspace_transferred`, naming the child. Each rotation tick
-     retakes the proof and completes steps 3–4 once it holds; the child runs no
-     command meanwhile (its first command is refused). The operator can also
+     scans every workspace with `transfer.returnPending`, whatever its
+     rotation's state (including `superseded` and `deferred`). It retakes the
+     proof and, once the proof holds, completes the give-back and close,
+     (3)–(4) of the order above. The child runs no command meanwhile (its
+     first command is refused). The operator can also
      resolve it from the Incident. This keeps one writer per tree: the
      workspace is never released while its holder might still write, and it is
      never left with a closed chat.
@@ -718,8 +722,8 @@ the same custody operation applies.
   the predecessor is not left blocked with `workspace_transferred`. The order
   is stop, proof, give-back, close; if the proof fails (an uncertain
   command), custody stays with the unclosed child (`returnPending`), one
-  Incident is opened, and a later tick completes the give-back once the proof
-  holds;
+  Incident is opened, and a later tick completes the give-back and close
+  once the proof holds, including when the rotation is `superseded`;
 - one restart between each pair of steps 2–4 resumes through the rotation
   only, without a double release or an unowned workspace, and no other owner
   can claim a workspace a rotation holds;
