@@ -50,9 +50,10 @@ Goals, in delivery order:
   uncertain, and against double successors.
 
 Non-goals: rotating chats that are not registered workers of a seat; moving a
-Telos canonical worker assignment (decision 6); transferring a
-repository task workspace between chats (decision 5); OpenShell Claude workers (no
-supported launch route).
+Telos canonical worker assignment (decision 6); OpenShell Claude workers (no
+supported launch route). Transferring the repository task workspace to the
+successor was a non-goal until decision 5 was revised on 11 Dec 2026; it is now
+in scope as part B2 (see "Workspace transfer").
 
 ## Design summary: one rotation machine, two subjects
 
@@ -548,7 +549,7 @@ browser or live-model journeys.
 | Timer, queued message or peer send to the predecessor in the hold    | Timer and queued deliveries held and moved at commit; AgentCommunication send refused `recipient_rotating`; user send refused with the banner text                                                                                                                                                                                                         | prompt-queue hold + guard units                  |
 | Launch keeps failing before admission                                | Deferred only with proof: no `start` ever ran, or `inspect` returns `resumable`. After 30 min of hold: hold released (`deferred`), held deliveries go to the predecessor in order, plan discarded; next retry re-flushes and re-freezes; no chat created                                                                                                   | service, fake clock                              |
 | Launch `in_flight` or `blocked` after 30 min                         | Never deferred (`blocked` proves nothing): hold stays until commit or Cancel rotation. `in_flight`: `waitInFlight` (stalled Incident at 15 min, never relaunched); a late `onPrepared` commits the same frozen plan. `blocked`: `launch_blocked` failure path (Incident, retry backoff). Both: one Needs you item naming the held worker at 15 min of hold | service, fake clock                              |
-| `onPrepared` called again (resume) or after deferral                 | Already committed: idempotent, replays only the moves, and the handover is dispatched. `deferred` or `superseded`: refused before the chat's first command; the chat ran nothing, is closed and listed in the Incident                                                                                                                                     | service                                          |
+| `onPrepared` called again (resume) or after deferral                 | Already committed: idempotent, replays only the moves, and the handover is dispatched. `deferred` or `superseded`: refused before the chat's first command; the chat ran nothing, is closed and listed in the Incident. A workspace it adopted returns to the predecessor first (Workspace transfer, step 4)                                               | service                                          |
 | Term rotation open while a worker rotation is open (and the reverse) | Term-scoped reads filter `subject='term'`: neither blocks, reuses or reports the other; a worker generation equal to the term number never matches the term's `prior`                                                                                                                                                                                      | store + service                                  |
 | Term or operator edits the predecessor row during the hold           | Not a conflict: `succeedWorker` copies the row as of commit                                                                                                                                                                                                                                                                                                | store                                            |
 | Flush would push to a PR branch (landing set or not)                 | Never: local work goes to `handover/<id>/<branch>`; the PR head and `landing` stay valid                                                                                                                                                                                                                                                                   | flush prompt render                              |
@@ -561,7 +562,7 @@ browser or live-model journeys.
 | Restart during any step                                              | Resumes from the stored state; launcher `inspect` decides; never relaunches blindly (unchanged term logic)                                                                                                                                                                                                                                                 | existing restart tests, parameterized by subject |
 | Two triggers / two ticks / tap + trigger                             | One open rotation per worker chat (unique index); the second reuses it                                                                                                                                                                                                                                                                                     | store: index                                     |
 | Double successor (two rotations of one predecessor)                  | `UNIQUE(from_chat_id)` on non-superseded worker rotations, and lineage primary key; the second insert fails and is superseded                                                                                                                                                                                                                              | store: both indexes                              |
-| Operator removes the worker or registers a successor by hand         | `succeedWorker` refuses (`worker_rotation_conflict`): rotation `superseded`, never retried; the prepared chat ran nothing, is closed and reported                                                                                                                                                                                                          | store + service                                  |
+| Operator removes the worker or registers a successor by hand         | `succeedWorker` refuses (`worker_rotation_conflict`): rotation `superseded`, never retried; the prepared chat ran nothing, is closed and reported. A workspace it adopted returns to the predecessor first (Workspace transfer, step 4)                                                                                                                    | store + service                                  |
 | CoS (term) rotates while a worker rotates                            | Successor's `reportsTo` is read at commit; routing to the old term already forwards                                                                                                                                                                                                                                                                        | store                                            |
 | Predecessor row closed → merge-queue rows closed by reconciliation   | Prevented: `ownerChatId` re-owned in the same transaction as the row close. Replays 9 Dec 13:03Z: no row closes, hand fields kept                                                                                                                                                                                                                          | store + feed reconciliation                      |
 | Hand takeover, predecessor row closed (no rotation)                  | Feed fallback hands each row to the lineage successor or a member watching the PR; closes only when nobody watches it. Replays 13:03Z without a rotation                                                                                                                                                                                                   | feed reconciliation                              |
@@ -574,6 +575,185 @@ browser or live-model journeys.
 
 Every failure is logged with `stage`, a stable `code`, seat, rotation and chat
 ids, and is visible as an Incident or rotation status; none is swallowed.
+
+## Workspace transfer (part B2, revises decision 5)
+
+**Why.** Dimitri asked, through term 8 of the Mitzo seat on 11 Dec 2026,
+that a successor inherit its predecessor's repository task workspace rather
+than get a new one. Disk was at its floor (Incident `disk-falling-2026-12-10`),
+and each new worker re-attaches checkouts and rebuilds `node_modules`.
+Decision 5 said the opposite: "successors start in a fresh workspace;
+transfer is not planned". This section replaces it. A fresh workspace (B1's
+behaviour) remains the fallback.
+
+**What exists.** A repository workspace is bound to one chat:
+`repository_workspaces.conversation_id` is UNIQUE, and every custody write is
+a guarded compare-and-swap (`server/repository-workspaces.ts`). The session's
+metadata pins its `repositoryWorkspaceId`, which the ordinary owners check
+before admitting a command. The only existing custody transfer moves one
+conversation from its old workspace to a new one. Delegation creates a new
+workspace (new id, own feature branch) from a source. Nothing moves a
+workspace between chats. StartSession's Claude path always allocates a
+workspace derived from the launch allocation id
+(`sessionLaunchRepositoryWorkspaceId`).
+
+**Rule: one writer per tree, always.** The predecessor and the successor never
+both hold the workspace, and no step can leave it held by neither and
+unrecorded:
+
+1. **Stop and release (after the flush, before freeze).** The predecessor is
+   already held (it runs no new turn). Its live runtime is stopped through the
+   ordinary close path, never removal. A new custody operation then moves the
+   workspace from the predecessor to the rotation in one guarded transaction:
+   it records `transfer: {rotationId, fromConversationId, at}` and clears the
+   UNIQUE `conversation_id`. It requires the stopped-owner proof the
+   retirement path already uses: no live runtime, no dispatching or uncertain
+   command, and no admitted turn. Anything else refuses with a named reason.
+2. **Record the git state (read-only).** Mitzo records the current branch,
+   HEAD, upstream ahead/behind, dirty and untracked counts with their first
+   paths, and the stash list (`git status --porcelain=v2 --branch`, `git
+stash list`). It cleans, resets, checks out or stashes nothing. The record
+   is frozen into the handover. The flush's push to `handover/<id>/<branch>`
+   stays as the backup.
+3. **Launch on it.** The launch configuration names the transferred workspace
+   id. The Claude launch path gains one branch: when the rotation holds the
+   workspace, it adopts it (sets the child's `repositoryWorkspaceId` and moves
+   `conversation_id` from the rotation to the child in the same guarded
+   transaction) instead of allocating from the allocation id. That happens
+   before `onPrepared`, so `succeedWorker` commits a successor that already
+   owns the tree.
+4. **Give it back on failure.** Whenever the rotation ends without a commit,
+   custody returns to the predecessor from whichever side holds it, through
+   the same guarded swap, and the predecessor's runtime may start again:
+   - **rotation → predecessor:** the rotation is deferred or superseded before
+     a child adopted the workspace;
+   - **child → predecessor:** a child adopted it (step 3), but its
+     `onPrepared` is refused because the rotation is already `deferred` or
+     `superseded`, or `succeedWorker` refuses (`worker_rotation_conflict`).
+     The swap matches on the child's `conversation_id` and runs only with the
+     child proven stopped: the stopped-owner proof of step 1 (no live
+     runtime, no dispatching or uncertain command, no admitted turn), and
+     its first command never admitted. The refusal path runs in this order:
+     (1) stop the child's runtime through the ordinary close path; (2) take
+     the stopped-owner proof; (3) give custody back to the predecessor; (4)
+     only then mark the child closed and report it in the Incident. A
+     superseded rotation is never retried (no new launch or flush), so the
+     give-back cannot wait for a rotation retry; the `returnPending`
+     reconciliation below is not a rotation retry and covers it.
+
+     **If the proof fails** (for example an uncertain command, or a runtime
+     that does not stop), custody is not moved and the child is not closed.
+     The workspace stays held by the child, recorded as `transfer.returnPending`
+     with the failing reason. One Incident (key `worker-workspace-<handover>`)
+     names the child, the predecessor and the reason. The predecessor stays
+     refused with `workspace_transferred`, naming the child. Each rotation tick
+     scans every workspace with `transfer.returnPending`, whatever its
+     rotation's state (including `superseded` and `deferred`). It retakes the
+     proof and, once the proof holds, completes the give-back and close,
+     (3)–(4) of the order above. The child runs no command meanwhile (its
+     first command is refused). There is no separate operator action: the
+     Incident names the remedy, which is to stop the refused successor chat or
+     settle its unconfirmed command with the ordinary chat controls, and the
+     next tick then completes the give-back and close. The return is never
+     forced. The escalation clock starts at `transfer.returnPending.at`,
+     the time the failed proof was recorded, so a restart computes the same
+     deadline. Thirty minutes after it, the Incident is updated once to say
+     the return needs the operator, and one error is logged. The Incident
+     (seat ledgers) and the custody record (repository workspaces) are
+     separate stores, so the order is: update the Incident first, idempotent
+     by its derived request id, then record `transfer.returnPending.escalatedAt`
+     on the custody record. A stop between the two only re-issues the same
+     deduplicated Incident write. A tick or restart that finds `escalatedAt`
+     set writes nothing and logs nothing, so, as in requirement 4, repeats
+     write nothing.
+     This keeps one writer per tree: the
+     workspace is never released while its holder might still write, and it is
+     never left with a closed chat.
+
+   `transfer` records each step, including `returnedAt`. A restart reads it
+   and resumes from the recorded step, including an interrupted give-back. It
+   never releases twice, never returns custody twice, and never leaves a
+   workspace unowned or held by a closed, never-committed chat.
+
+**Fallback, never blocking.** Any refusal falls back to B1's fresh workspace:
+the predecessor still owns it (another owner), the directory is missing or not
+a git work tree (damaged), a custody record is locked by retirement,
+restoration or an in-flight preparation, or the predecessor runs on OpenShell
+or has no workspace. The receipt gains `workspace: {mode: 'transferred' |
+'fresh', workspaceId, reason?}`, and a fresh fallback opens one Incident naming
+the reason. Rotation is never blocked on the workspace.
+
+**Requirements confirmed by term 9 (11 Dec 2026)**, which implement Dimitri's
+adopted decision `rotation-successor-inherits-workspace` (11 Dec 00:38Z):
+
+1. **The predecessor never takes the tree back.** From the stop on, while the
+   rotation or the successor holds custody, nothing restarts the predecessor
+   into the workspace: not the operator reopening the old chat, a resume, a
+   PR Watch wake or a timer. Its workspace acquisition and runtime relaunch
+   refuse with `workspace_transferred`, naming the successor (or the open
+   rotation before the commit). Only the give-back of step 4 (from the
+   rotation, or from a refused, stopped child) returns custody, and the
+   predecessor's read-only guard is unchanged.
+2. **Codex Local Mac successors** adopt the workspace the same way when the
+   Codex launch path can bind an existing repository workspace. Otherwise
+   they fall back explicitly with `workspace.reason: 'runtime_not_supported'`
+   in the receipt and its Incident. A fresh workspace is never chosen
+   silently.
+3. **Crash mid-transfer.** Custody held by a rotation (`transfer` recorded,
+   `conversation_id` cleared) is recoverable only by the rotation's own
+   restart path: no other owner (retention, retirement, preparation,
+   delegation) may claim, retire or remove a workspace in that state.
+   Restart tests cover one restart between each pair of steps 2–4 (released
+   → state recorded, state recorded → adopted, adopted → committed), and
+   in the adopted → refused path (adopted, then `onPrepared` refused, then the
+   child → predecessor give-back).
+4. **Bounded fallback Incidents.** At most one workspace Incident per
+   rotation (key `worker-workspace-<handover>`, a derived request id per
+   rotation and reason), so a sweep of N rotations cannot flood the Incidents
+   ledger, and repeats write nothing.
+
+**Review.** Because this changes custody in `repository-workspaces.ts`, a
+reviewer from another model family reads the custody move and the
+stopped-owner proof before Centaur.
+
+**Term rotation.** Not in B2. A term's chat rarely holds a task workspace,
+and term rotation uses the seat's own launch path. If terms later need it,
+the same custody operation applies.
+
+**Tests (B2, test-first):**
+
+- happy path: the successor owns the same workspace id and directory, and
+  the predecessor owns none;
+- predecessor still running or holding an uncertain command → no release,
+  fresh fallback with that reason;
+- damaged (no `.git`) or locked (retirement lease, preparation in flight)
+  workspace → fresh fallback with the reason in the receipt and Incident;
+- deferral or supersede before the commit → custody returns to the
+  predecessor;
+- a child that adopted the workspace, then has its `onPrepared` refused
+  (rotation `deferred` or `superseded`) or hits a `succeedWorker` conflict →
+  after the child is proven stopped, custody returns child → predecessor, and
+  the predecessor is not left blocked with `workspace_transferred`. The order
+  is stop, proof, give-back, close; if the proof fails (an uncertain
+  command), custody stays with the unclosed child (`returnPending`), one
+  Incident is opened, and a later tick completes the give-back and close
+  once the proof holds, including when the rotation is `superseded`;
+- a `returnPending` workspace whose proof still fails 30 minutes after
+  `transfer.returnPending.at` → the Incident is updated exactly once, one
+  error is logged and `escalatedAt` is recorded; later ticks and a restart
+  write nothing more;
+- one restart between each pair of steps 2–4 resumes through the rotation
+  only, without a double release or an unowned workspace, and no other owner
+  can claim a workspace a rotation holds;
+- the operator reopens, a wake or a timer resumes the predecessor while the
+  rotation or successor holds custody → refused (`workspace_transferred`,
+  naming the successor), no relaunch into the tree;
+- a Codex Local Mac successor either adopts the workspace or falls back with
+  `runtime_not_supported` in the receipt and Incident;
+- fallbacks across N rotations write one Incident each, and a repeat writes
+  nothing;
+- the git state record (branch, HEAD, dirty/untracked, stashes) renders in
+  the handover, and nothing in the workspace changes.
 
 ## Delivery plan (small PRs, test-first)
 
@@ -632,7 +812,9 @@ Decisions:
 4. **Uncommitted work at flush:** a WIP commit pushed to `handover/<id>`, never
    to a PR branch, so it starts no CI or Centaur cycle. (Extended, and accepted by Dimitri:
    local-only commits go there too; see the provenance note above.)
-5. **Repository workspace:** successors start in a fresh workspace and attach the
+5. **Repository workspace:** _Revised 11 Dec 2026 (see "Workspace transfer"):
+   the successor inherits the predecessor's workspace, with a fresh workspace
+   only as the fallback._ Originally: successors start in a fresh workspace and attach the
    pushed branches. Workspace transfer is not planned.
 6. **Telos assignment:** rotation leaves it with the predecessor and raises a
    Needs you item to reassign it through the reviewed replace-owner flow.
