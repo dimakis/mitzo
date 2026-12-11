@@ -2617,7 +2617,10 @@ export class SeatStore {
              VALUES (?,?,NULL,NULL,?,?,?,NULL,NULL)
              ON CONFLICT(from_chat_id) DO UPDATE SET seat_id=excluded.seat_id, to_chat_id=NULL,
                rotation_id=NULL, reason=excluded.reason, at=excluded.at, row=excluded.row,
-               resumed_at=NULL, resumed_by=NULL`,
+               resumed_at=NULL, resumed_by=NULL
+             -- A rotation record (it has a successor) is kept: the chat stays a
+             -- former worker that routes to its successor (CEN-A32AFC47D46F).
+             WHERE seat_worker_lineage.to_chat_id IS NULL`,
           )
           .run(
             seat.id,
