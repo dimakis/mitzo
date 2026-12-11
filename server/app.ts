@@ -38,7 +38,7 @@ import {
   isAuthSessionCurrent,
   isAuthenticatedOperatorSessionId,
 } from './auth.js';
-import { createApplicationPrMonitor } from './pr-monitor-application.js';
+import { createApplicationPrMonitor, installPrWatchScopeRepin } from './pr-monitor-application.js';
 import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
 import { setPrStatusSource } from './pr-status-tool.js';
 import {
@@ -4134,6 +4134,7 @@ export const prMonitorController = createApplicationPrMonitor({
       'operator',
       input.signal,
       input.assertAuthorized,
+      'pr_watch_coverage',
     );
   },
   coverageNotices: {
@@ -4152,6 +4153,8 @@ export const prMonitorController = createApplicationPrMonitor({
       ),
   },
 });
+// Watches pinned to a read-only GitHub connection follow an added repository.
+installPrWatchScopeRepin(prMonitorController);
 // v008: a PR the chat's agent publishes or pushes through the managed GitHub
 // publisher is watched automatically. Best effort: failures are logged with a
 // structured diagnostic and never change the publication result.
