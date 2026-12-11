@@ -814,9 +814,9 @@ export class EventStore {
       delegationAttemptId?: string;
     },
     /** Only a worker rotation's adoption (the repository custody owner has
-     * already moved the workspace to this session) may prepare a second
-     * session on a workspace. */
-    options: { rotationAdoption?: boolean } = {},
+     * already moved the workspace to this session) prepares a further session
+     * on a workspace, recorded under its rotation launch identity. */
+    options: { rotationAdoption?: { holder: string } } = {},
   ): OrdinarySessionPreparationReceipt {
     const receipt = OrdinarySessionPreparationReceiptSchema.parse({
       version: 1,
@@ -856,30 +856,37 @@ export class EventStore {
         throw Error('Prepared ordinary allocation requires fresh permission');
       if (this.getSession(meta.sessionId) || this.getSendCommand(input.allocationOperationId))
         throw Error('Prepared ordinary allocation requires a new identity');
-      if (
-        !options.rotationAdoption &&
-        this.db!.prepare('SELECT 1 FROM ordinary_session_preparations WHERE workspace_id=?').get(
-          receipt.workspaceId,
-        )
-      )
-        throw Error('Prepared ordinary workspace already has a session');
       this.createSessionWithRuntimeBinding(meta, receipt.settings.binding);
-      this.db!.prepare('INSERT INTO ordinary_session_preparations VALUES (?,?,?,?,?)').run(
-        receipt.allocationOperationId,
-        receipt.sessionId,
-        receipt.workspaceId,
-        JSON.stringify(receipt),
-        JSON.stringify(meta),
-      );
+      // The schema refuses a second ordinary preparation of a workspace
+      // (UNIQUE workspace_id) and a second adoption by one rotation launch.
+      if (options.rotationAdoption)
+        this.db!.prepare(
+          `INSERT INTO ordinary_session_adoptions
+            (operation_id, session_id, workspace_id, rotation_holder, receipt, metadata)
+            VALUES (?,?,?,?,?,?)`,
+        ).run(
+          receipt.allocationOperationId,
+          receipt.sessionId,
+          receipt.workspaceId,
+          options.rotationAdoption.holder,
+          JSON.stringify(receipt),
+          JSON.stringify(meta),
+        );
+      else
+        this.db!.prepare('INSERT INTO ordinary_session_preparations VALUES (?,?,?,?,?)').run(
+          receipt.allocationOperationId,
+          receipt.sessionId,
+          receipt.workspaceId,
+          JSON.stringify(receipt),
+          JSON.stringify(meta),
+        );
       return receipt;
     }).immediate();
   }
   getOrdinarySessionPreparation(
     operationId: string,
   ): OrdinarySessionPreparationReceipt | undefined {
-    const row = this.db!.prepare(
-      'SELECT receipt FROM ordinary_session_preparations WHERE operation_id=?',
-    ).get(operationId) as { receipt: string } | undefined;
+    const row = this.preparedSessionRow('operation_id', operationId);
     if (!row) return undefined;
     const raw = JSON.parse(row.receipt);
     if (raw?.version === 2) {
@@ -892,9 +899,7 @@ export class EventStore {
     receipt: OrdinarySessionPreparationReceipt,
     meta: SessionUpsert,
   ) {
-    const row = this.db!.prepare(
-      'SELECT metadata FROM ordinary_session_preparations WHERE operation_id=?',
-    ).get(receipt.allocationOperationId) as { metadata: string } | undefined;
+    const row = this.preparedSessionRow('operation_id', receipt.allocationOperationId);
     const saved = row && (JSON.parse(row.metadata) as SessionUpsert | undefined);
     const session = this.getSession(receipt.sessionId);
     const snapshot = (value: SessionUpsert) => ({
@@ -967,9 +972,12 @@ export class EventStore {
             : 'openshell',
         operationId,
       );
-      this.db!.prepare(
-        'UPDATE ordinary_session_preparations SET receipt=? WHERE operation_id=?',
-      ).run(JSON.stringify({ ...receipt, firstCommandId: input.clientMsgId }), operationId);
+      const table = this.preparedSessionRow('operation_id', operationId)!.table;
+      const changed = this.db!.prepare(`UPDATE ${table} SET receipt=? WHERE operation_id=?`).run(
+        JSON.stringify({ ...receipt, firstCommandId: input.clientMsgId }),
+        operationId,
+      );
+      if (changed.changes !== 1) throw Error('Prepared ordinary receipt changed');
       return admitted;
     }).immediate();
   }
@@ -2688,31 +2696,17 @@ export class EventStore {
    * It does not infer a binding or select an attached client. */
   /** Retained operation identity only; consumers still verify current authority. */
   getOrdinarySessionPreparationForConversation(sessionId: string) {
-    const row = this.db!.prepare(
-      'SELECT operation_id FROM ordinary_session_preparations WHERE session_id=?',
-    ).get(sessionId) as { operation_id: string } | undefined;
+    const row = this.preparedSessionRow('session_id', sessionId);
     return row ? this.getOrdinarySessionPreparation(row.operation_id) : undefined;
   }
   getOrdinaryConversationSettings(id: string): CollaborationSettings | undefined {
     if (this.getSession(id)?.ordinaryWorkspaceId) return undefined;
-    const db = this.db!;
     const admission = this.getLatestOrdinaryCommandAdmission(id);
     if (!admission) {
-      const row = db
-        .prepare('SELECT operation_id FROM ordinary_session_preparations WHERE session_id=?')
-        .get(id) as { operation_id: string } | undefined;
+      const row = this.preparedSessionRow('session_id', id);
       const prepared = row && this.getOrdinarySessionPreparation(row.operation_id);
       if (!prepared || prepared.firstCommandId !== null) return undefined;
-      this.assertPreparedOrdinaryMetadata(
-        prepared,
-        JSON.parse(
-          (
-            db
-              .prepare('SELECT metadata FROM ordinary_session_preparations WHERE operation_id=?')
-              .get(row!.operation_id) as { metadata: string }
-          ).metadata,
-        ),
-      );
+      this.assertPreparedOrdinaryMetadata(prepared, JSON.parse(row!.metadata));
       return prepared.settings;
     }
     const binding = this.getSessionRuntimeBinding(id);
@@ -3386,9 +3380,9 @@ export class EventStore {
         hasSession: (id) => !!this.getSession(id),
       });
       db.exec(`CREATE TABLE IF NOT EXISTS ordinary_session_preparations (
-      operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL,
+      operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL UNIQUE,
       receipt TEXT NOT NULL, metadata TEXT NOT NULL);`);
-      this.migrateSessionPreparationWorkspaces(db);
+      this.createSessionAdoptions(db);
 
       this.migratePromptTracking(db);
       this.migrateUsageTracking(db);
@@ -3497,9 +3491,7 @@ export class EventStore {
         allocation: (operationId) => {
           const prepared = this.getOrdinarySessionPreparation(operationId);
           if (prepared) {
-            const row = db
-              .prepare('SELECT metadata FROM ordinary_session_preparations WHERE operation_id=?')
-              .get(operationId) as { metadata: string };
+            const row = this.preparedSessionRow('operation_id', operationId)!;
             this.assertPreparedOrdinaryMetadata(prepared, JSON.parse(row.metadata));
             return {
               kind: 'prepared',
@@ -3781,44 +3773,49 @@ export class EventStore {
     }
   }
 
-  /** Scaffolding — column + mapping wired up, callers added when session lifecycle overhaul lands. */
   /**
    * A worker rotation's successor adopts its predecessor's repository task
-   * (docs/features/worker-rotation.md, "Workspace transfer"), so one workspace
-   * can have a prepared session per successive owner. The table-level UNIQUE
-   * on workspace_id moves into `prepareOrdinarySession`, which still allows
-   * only one per workspace unless the caller is that adoption.
+   * (docs/features/worker-rotation.md, "Workspace transfer"). Its prepared
+   * session lives here, never in `ordinary_session_preparations`, whose
+   * UNIQUE(workspace_id) keeps enforcing one ordinary preparation per
+   * workspace. The schema enforces the adoption's own invariants: one adoption
+   * per workspace and rotation launch identity, each row bound to its receipt,
+   * and operation/session identities disjoint from ordinary preparations.
+   * Additive only: earlier releases ignore this table and its triggers.
    */
-  private migrateSessionPreparationWorkspaces(db: Database.Database): void {
-    const indexes = db
-      .prepare("PRAGMA index_list('ordinary_session_preparations')")
-      .all() as Array<{ name: string; unique: number }>;
-    const uniqueWorkspace = indexes.some(
-      (index) =>
-        index.unique === 1 &&
-        (
-          db.prepare(`PRAGMA index_info('${index.name.replaceAll("'", "''")}')`).all() as Array<{
-            name: string;
-          }>
-        ).every((column) => column.name === 'workspace_id'),
-    );
-    if (uniqueWorkspace)
-      db.transaction(() => {
-        db.exec(`CREATE TABLE ordinary_session_preparations_v2 (
-          operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL,
-          receipt TEXT NOT NULL, metadata TEXT NOT NULL);
-        INSERT INTO ordinary_session_preparations_v2 (operation_id, session_id, workspace_id, receipt, metadata)
-          SELECT operation_id, session_id, workspace_id, receipt, metadata FROM ordinary_session_preparations;
-        DROP TABLE ordinary_session_preparations;
-        ALTER TABLE ordinary_session_preparations_v2 RENAME TO ordinary_session_preparations;`);
-      }).immediate();
-    db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_ordinary_session_preparations_workspace ON ordinary_session_preparations(workspace_id)',
-    );
-    if (uniqueWorkspace)
-      this.log.info('migrated ordinary_session_preparations: workspace_id unique in code');
+  private createSessionAdoptions(db: Database.Database): void {
+    db.exec(`CREATE TABLE IF NOT EXISTS ordinary_session_adoptions (
+      operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL,
+      rotation_holder TEXT NOT NULL CHECK (length(rotation_holder) BETWEEN 1 AND 200),
+      receipt TEXT NOT NULL, metadata TEXT NOT NULL,
+      UNIQUE (workspace_id, rotation_holder),
+      CHECK (json_extract(receipt, '$.allocationOperationId') = operation_id
+        AND json_extract(receipt, '$.sessionId') = session_id
+        AND json_extract(receipt, '$.workspaceId') = workspace_id));
+    CREATE TRIGGER IF NOT EXISTS ordinary_session_adoptions_disjoint
+      BEFORE INSERT ON ordinary_session_adoptions
+      WHEN EXISTS (SELECT 1 FROM ordinary_session_preparations
+        WHERE operation_id = NEW.operation_id OR session_id = NEW.session_id)
+      BEGIN SELECT RAISE(ABORT, 'ordinary session adoption identity is already prepared'); END;
+    CREATE TRIGGER IF NOT EXISTS ordinary_session_preparations_disjoint
+      BEFORE INSERT ON ordinary_session_preparations
+      WHEN EXISTS (SELECT 1 FROM ordinary_session_adoptions
+        WHERE operation_id = NEW.operation_id OR session_id = NEW.session_id)
+      BEGIN SELECT RAISE(ABORT, 'ordinary session preparation identity is already adopted'); END;`);
   }
 
+  /** One prepared-session row by operation or session id, ordinary or adopted. */
+  private preparedSessionRow(by: 'operation_id' | 'session_id', value: string) {
+    for (const table of ['ordinary_session_preparations', 'ordinary_session_adoptions'] as const) {
+      const row = this.db!.prepare(
+        `SELECT operation_id, receipt, metadata FROM ${table} WHERE ${by}=?`,
+      ).get(value) as { operation_id: string; receipt: string; metadata: string } | undefined;
+      if (row) return { ...row, table };
+    }
+    return undefined;
+  }
+
+  /** Scaffolding — column + mapping wired up, callers added when session lifecycle overhaul lands. */
   private migrateCloseTracking(db: Database.Database): void {
     const columns = db.prepare("PRAGMA table_info('sessions')").all() as Array<{ name: string }>;
     const columnNames = new Set(columns.map((c) => c.name));

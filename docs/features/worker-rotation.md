@@ -710,9 +710,13 @@ the same custody operation applies.
 - The adoption is the successor launch's first step. If it refuses, nothing
   was prepared, so the rotation is deferred at once; its next attempt starts
   fresh with that reason.
-- The event store's prepared-session table drops its table-level
-  `UNIQUE(workspace_id)` (a one-time rebuild at startup). Code keeps one
-  prepared session per workspace, except for a rotation adoption.
+- The successor's prepared session is stored in a new, additive table,
+  `ordinary_session_adoptions`. `ordinary_session_preparations` and its
+  `UNIQUE(workspace_id)` are unchanged. The schema enforces the adoption
+  invariants: `UNIQUE(workspace_id, rotation_holder)`, a CHECK that ties each
+  row to its own receipt, and triggers that keep operation and session ids
+  disjoint between the two tables. Earlier releases ignore the new table, so
+  a rollback needs no migration (term 9, 11 Dec 2026).
 
 ## Delivery plan (small PRs, test-first)
 

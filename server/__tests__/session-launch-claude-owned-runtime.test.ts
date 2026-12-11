@@ -314,7 +314,12 @@ it('starts a rotation successor in the predecessor’s repository task through t
   expect(() => x.f.workspace.assertNotTransferred(predecessor, workspaceId)).toThrow(
     /workspace_transferred/,
   );
-  // Only a rotation adoption may prepare another session on the workspace.
+  // The successor's prepared session is an adoption row; an ordinary second
+  // preparation of the workspace is refused by the schema.
+  expect(x.chat.eventStore.getOrdinarySessionPreparationForConversation(successor)).toMatchObject({
+    sessionId: successor,
+    workspaceId,
+  });
   const meta = x.chat.eventStore.getSession(successor)!;
   const receipt = x.chat.eventStore.getOrdinarySessionPreparation(allocationId)!;
   expect(() =>
@@ -335,5 +340,5 @@ it('starts a rotation successor in the predecessor’s repository task through t
         settings: receipt.settings,
       },
     ),
-  ).toThrow(/already has a session/);
+  ).toThrow(/UNIQUE constraint failed: ordinary_session_preparations\.workspace_id/);
 }, 30_000);

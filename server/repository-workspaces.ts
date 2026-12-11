@@ -2394,7 +2394,7 @@ export class RepositoryWorkspaces {
           preparationFingerprint,
           settings,
         },
-        { rotationAdoption: true },
+        { rotationAdoption: { holder: selected.holder } },
       );
       return {
         receipt,
