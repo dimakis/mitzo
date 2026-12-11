@@ -19,6 +19,7 @@ export type AgentMessageApprovalRefusal =
   | 'ask_mode'
   | 'skill_policy'
   | 'worktree_policy'
+  | 'session_takeover'
   | 'operator_denied'
   | 'input_rewritten'
   | 'approval_cancelled'
@@ -58,12 +59,14 @@ export function agentMessageApprovalRefusal(
       ? 'input_rewritten'
       : permission.denialCause === 'ask_mode' ||
           permission.denialCause === 'skill_policy' ||
-          permission.denialCause === 'worktree_policy'
+          permission.denialCause === 'worktree_policy' ||
+          permission.denialCause === 'session_takeover'
         ? permission.denialCause
-        : permission.decisionClassification === 'user_reject'
-          ? 'operator_denied'
-          : permission.failure?.code === 'cancelled'
-            ? 'approval_cancelled'
+        : // Cancellation is not a decision, even when a path also marks it rejected.
+          permission.failure?.code === 'cancelled'
+          ? 'approval_cancelled'
+          : permission.decisionClassification === 'user_reject'
+            ? 'operator_denied'
             : 'policy_refused';
   const detail =
     reason === 'input_rewritten'

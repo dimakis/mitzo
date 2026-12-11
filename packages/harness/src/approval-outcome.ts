@@ -9,11 +9,14 @@ import {
 export const PERMISSION_EXPIRED_MESSAGE = APPROVAL_TIMEOUT_MESSAGE;
 
 /**
- * Stable cause of a policy refusal decided before any card: the chat's Ask
- * ceiling, an active skill's tool restriction, or the session workspace guard.
- * Callers that wrap the decision can report it instead of a generic denial.
+ * Stable cause of a refusal the operator did not decide on the card: the
+ * chat's Ask ceiling, an active skill's tool restriction, the session
+ * workspace guard, or another device taking the session over while the card
+ * was pending. Callers that wrap the decision can report it instead of a
+ * generic denial.
  */
-export type PermissionDenialCause = 'ask_mode' | 'skill_policy' | 'worktree_policy';
+export type PermissionDenialCause =
+  'ask_mode' | 'skill_policy' | 'worktree_policy' | 'session_takeover';
 
 export type ApprovalPermissionResult = PermissionResult & {
   failure?: ToolFailure;

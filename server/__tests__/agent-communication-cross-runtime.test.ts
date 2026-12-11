@@ -1,6 +1,7 @@
 import { afterAll, afterEach, expect, it, vi } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { SessionRegistry, resolvePending } from '@mitzo/harness';
+import { toolFailure } from '@mitzo/protocol';
 import { createAgentMessageApprover } from '../agent-communication-permission.js';
 import { EventStore } from '../event-store.js';
 import { bindAgentLibraryTransport } from '../agent-library-transport.js';
@@ -1078,6 +1079,36 @@ it.each([
     },
     'worktree_policy',
     /\(worktree_policy\): Write outside the session worktree blocked$/,
+  ],
+  [
+    {
+      behavior: 'deny',
+      message: 'Tool approval cancelled because the operation was aborted',
+      failure: toolFailure('cancelled', 'approval', 'not_started'),
+    },
+    'approval_cancelled',
+    /\(approval_cancelled\): Tool approval cancelled/,
+  ],
+  [
+    {
+      // A cancellation that a path also marks rejected is still not a decision.
+      behavior: 'deny',
+      message: 'Cancelled',
+      decisionClassification: 'user_reject',
+      failure: toolFailure('cancelled', 'approval', 'not_started'),
+    },
+    'approval_cancelled',
+    /\(approval_cancelled\)/,
+  ],
+  [
+    {
+      behavior: 'deny',
+      message: 'Session taken over by another device',
+      decisionClassification: 'user_reject',
+      denialCause: 'session_takeover',
+    },
+    'session_takeover',
+    /\(session_takeover\): Session taken over by another device$/,
   ],
   [
     { behavior: 'deny', message: 'Session mode changed during approval; re-evaluating.' },

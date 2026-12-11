@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   SessionRegistry,
   buildPermissionHandler,
+  denyPendingBySession,
   onPermissionAudit,
   resolvePending,
   type PermissionAuditEvent,
@@ -174,6 +175,21 @@ describe('AgentCommunication send', () => {
       stage: 'approval',
       reason: 'operator_denied',
       message: 'The exact peer message was not approved (operator_denied): User denied',
+    });
+  });
+
+  it('names a card withdrawn by a session takeover, not as an operator denial', async () => {
+    const f = fixture('agent');
+    const pending = f.approve(f.input, new AbortController().signal);
+    await vi.waitFor(() => expect(f.cards()).toHaveLength(1));
+    expect(denyPendingBySession('sender')).toBe(1);
+    const decision = await pending;
+    expect(decision).toMatchObject({ behavior: 'deny', denialCause: 'session_takeover' });
+    expect(agentMessageApprovalRefusal(decision, f.input)).toMatchObject({
+      code: 'approval_denied',
+      reason: 'session_takeover',
+      message:
+        'The exact peer message was not approved (session_takeover): Session taken over by another device',
     });
   });
 
