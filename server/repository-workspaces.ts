@@ -2304,6 +2304,111 @@ export class RepositoryWorkspaces {
       })
       .immediate();
   }
+  /**
+   * A worker rotation's successor session on the workspace its rotation holds
+   * (docs/features/worker-rotation.md, "Workspace transfer", step 3): the
+   * same durable application session and prepared receipt as
+   * `prepareOrdinarySession`, but adopting the claimed task instead of
+   * reserving a new one. Idempotent for the same allocation; no command runs.
+   */
+  async prepareRotationAdoptedSession(
+    input: {
+      allocationOperationId: string;
+      holder: string;
+      id: string;
+      sessionId: string;
+      binding: AccountBinding;
+      settings: CollaborationSettings;
+      agentProfile: AgentLibraryVersion;
+      signal: AbortSignal;
+    },
+    events: EventStore,
+  ) {
+    return this.runOperation(async () => {
+      const selected = structuredClone({ ...input, signal: undefined });
+      reservationReference.parse(selected.allocationOperationId);
+      reservationReference.parse(selected.sessionId);
+      const settings = OrdinarySilentPreparationSelectionSchema.parse(selected.settings);
+      const profile = AgentLibraryVersionSchema.parse(selected.agentProfile);
+      if (
+        settings.repositoryWorkspaceId !== selected.id ||
+        settings.binding.execution.location !== 'local' ||
+        settings.binding.harness.implementation !== 'claude-sdk' ||
+        selected.binding.model !== settings.selection.model ||
+        profile.definition.contextRecipe !== undefined ||
+        profile.contentHash !== contextDigest(profile.definition) ||
+        !isDeepStrictEqual(
+          {
+            profileId: profile.profileId,
+            revision: profile.revision,
+            ...(profile.kind ? { kind: profile.kind } : {}),
+          },
+          settings.selection.agent,
+        )
+      )
+        throw new WorkspaceTransferError(
+          'runtime_not_supported',
+          'Only a Local Mac Claude successor can adopt a repository task',
+        );
+      const signal = input.signal;
+      const current = this.get(selected.id);
+      const taskRoot = current.hostReservation?.taskRoot;
+      if (!taskRoot || !current.directory)
+        throw new WorkspaceTransferError('workspace_damaged', 'The workspace has no task root');
+      const preparationFingerprint = ordinaryPreparationFingerprint({
+        allocationOperationId: selected.allocationOperationId,
+        adoptedFrom: selected.holder,
+        id: selected.id,
+        binding: selected.binding,
+        taskRoot,
+        settings,
+        agentProfile: selected.agentProfile,
+      });
+      const adopted = this.adoptForRotation({
+        workspaceId: selected.id,
+        holder: selected.holder,
+        toConversationId: selected.sessionId,
+        binding: selected.binding,
+        runtimeBinding: settings.binding,
+        commandFingerprint: preparationFingerprint,
+      });
+      // The adopted tree must still be the recorded checkout under current authority.
+      await this.authorizeHostRecord(adopted, selected.binding, signal);
+      await this.assertHostRoot(adopted.hostReservation!);
+      await validateRepositoryTaskCheckout(adopted.directory!, adopted.taskIdentity!);
+      this.assertUnchangedHostRecord(adopted);
+      signal.throwIfAborted();
+      const receipt = events.prepareOrdinarySession(
+        {
+          sessionId: selected.sessionId,
+          repositoryWorkspaceId: selected.id,
+          cwd: adopted.directory!,
+          accountBinding: selected.binding,
+          agentProfile: selected.agentProfile,
+          selectedModel: settings.selection.model,
+          reasoningEffort: settings.selection.thinking,
+          mode: settings.selection.permission.mode,
+        },
+        {
+          allocationOperationId: selected.allocationOperationId,
+          preparationFingerprint,
+          settings,
+        },
+        { rotationAdoption: true },
+      );
+      return {
+        receipt,
+        reservation: {
+          id: selected.id,
+          binding: selected.binding,
+          conversationId: selected.sessionId,
+          taskRoot,
+          runtimeBinding: settings.binding,
+          commandFingerprint: preparationFingerprint,
+        },
+      };
+    });
+  }
   /** The successor's prepared first command in a workspace it adopted from a rotation. */
   isRotationAdoptedFirst(input: Omit<HostRepositoryReservationInput, 'signal'>): boolean {
     const record = this.getHostRecord(input.id);

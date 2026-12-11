@@ -405,6 +405,15 @@ export class OrdinaryLocalVertexOwnedRuntime {
       throw unavailable();
     profiles.validateModelSelection(original, request.selection.model, request.selection.thinking);
     const descriptor = this.owners.workspace.getHostReservation(this.owners.reservation);
+    // A worker rotation's successor starts in the claimed task it adopted
+    // (docs/features/worker-rotation.md, "Workspace transfer"): its own prepared
+    // first command, bound to that adoption, is the only first command admitted
+    // into an already claimed workspace without a prior admission receipt.
+    const adoptedFirst =
+      !continuation &&
+      !!this.owners.preparationOperationId &&
+      descriptor.state === 'claimed' &&
+      this.owners.workspace.isRotationAdoptedFirst(this.owners.reservation);
     let startWithoutHistory = false;
     if (resume) {
       const previous = this.owners.eventStore.getSession(this.owners.reservation.conversationId);
@@ -433,7 +442,7 @@ export class OrdinaryLocalVertexOwnedRuntime {
       ));
       assertAdmissionCurrent();
       this.credentialAuthority();
-    } else if (!continuation && descriptor.state === 'claimed') {
+    } else if (!continuation && descriptor.state === 'claimed' && !adoptedFirst) {
       const receipt = this.owners.eventStore.getOrdinaryLocalVertexCommandAdmission(
         request.clientMsgId,
       );
@@ -571,7 +580,7 @@ export class OrdinaryLocalVertexOwnedRuntime {
     )(meta, admittedRequest, {
       prepareWorkspace: async (expected) => {
         assertAdmissionCurrent();
-        if (continuation) {
+        if (continuation || adoptedFirst) {
           await this.owners.workspace.validateHostTask(meta.sessionId, expected.workspace.cwd);
           workspace = this.owners.workspace.getForConversation(meta.sessionId);
         } else

@@ -813,6 +813,10 @@ export class EventStore {
       settings: CollaborationSettings;
       delegationAttemptId?: string;
     },
+    /** Only a worker rotation's adoption (the repository custody owner has
+     * already moved the workspace to this session) may prepare a second
+     * session on a workspace. */
+    options: { rotationAdoption?: boolean } = {},
   ): OrdinarySessionPreparationReceipt {
     const receipt = OrdinarySessionPreparationReceiptSchema.parse({
       version: 1,
@@ -852,6 +856,13 @@ export class EventStore {
         throw Error('Prepared ordinary allocation requires fresh permission');
       if (this.getSession(meta.sessionId) || this.getSendCommand(input.allocationOperationId))
         throw Error('Prepared ordinary allocation requires a new identity');
+      if (
+        !options.rotationAdoption &&
+        this.db!.prepare('SELECT 1 FROM ordinary_session_preparations WHERE workspace_id=?').get(
+          receipt.workspaceId,
+        )
+      )
+        throw Error('Prepared ordinary workspace already has a session');
       this.createSessionWithRuntimeBinding(meta, receipt.settings.binding);
       this.db!.prepare('INSERT INTO ordinary_session_preparations VALUES (?,?,?,?,?)').run(
         receipt.allocationOperationId,
@@ -3375,8 +3386,9 @@ export class EventStore {
         hasSession: (id) => !!this.getSession(id),
       });
       db.exec(`CREATE TABLE IF NOT EXISTS ordinary_session_preparations (
-      operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL UNIQUE,
+      operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL,
       receipt TEXT NOT NULL, metadata TEXT NOT NULL);`);
+      this.migrateSessionPreparationWorkspaces(db);
 
       this.migratePromptTracking(db);
       this.migrateUsageTracking(db);
@@ -3770,6 +3782,43 @@ export class EventStore {
   }
 
   /** Scaffolding — column + mapping wired up, callers added when session lifecycle overhaul lands. */
+  /**
+   * A worker rotation's successor adopts its predecessor's repository task
+   * (docs/features/worker-rotation.md, "Workspace transfer"), so one workspace
+   * can have a prepared session per successive owner. The table-level UNIQUE
+   * on workspace_id moves into `prepareOrdinarySession`, which still allows
+   * only one per workspace unless the caller is that adoption.
+   */
+  private migrateSessionPreparationWorkspaces(db: Database.Database): void {
+    const indexes = db
+      .prepare("PRAGMA index_list('ordinary_session_preparations')")
+      .all() as Array<{ name: string; unique: number }>;
+    const uniqueWorkspace = indexes.some(
+      (index) =>
+        index.unique === 1 &&
+        (
+          db.prepare(`PRAGMA index_info('${index.name.replaceAll("'", "''")}')`).all() as Array<{
+            name: string;
+          }>
+        ).every((column) => column.name === 'workspace_id'),
+    );
+    if (uniqueWorkspace)
+      db.transaction(() => {
+        db.exec(`CREATE TABLE ordinary_session_preparations_v2 (
+          operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL,
+          receipt TEXT NOT NULL, metadata TEXT NOT NULL);
+        INSERT INTO ordinary_session_preparations_v2 (operation_id, session_id, workspace_id, receipt, metadata)
+          SELECT operation_id, session_id, workspace_id, receipt, metadata FROM ordinary_session_preparations;
+        DROP TABLE ordinary_session_preparations;
+        ALTER TABLE ordinary_session_preparations_v2 RENAME TO ordinary_session_preparations;`);
+      }).immediate();
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_ordinary_session_preparations_workspace ON ordinary_session_preparations(workspace_id)',
+    );
+    if (uniqueWorkspace)
+      this.log.info('migrated ordinary_session_preparations: workspace_id unique in code');
+  }
+
   private migrateCloseTracking(db: Database.Database): void {
     const columns = db.prepare("PRAGMA table_info('sessions')").all() as Array<{ name: string }>;
     const columnNames = new Set(columns.map((c) => c.name));
