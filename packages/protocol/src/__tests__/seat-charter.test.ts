@@ -208,6 +208,26 @@ describe('seat charters', () => {
     }
   });
 
+  // Dimitri, 11 Dec 2026: "make sure that ... any chief of staff is not a switchboard going forward".
+  it('tells every term and worker that the seat is not a switchboard', () => {
+    const terms = [
+      ...Object.entries(DEFAULT_SEAT_CHARTERS),
+      ['generic', resolveSeatCharter({ id: 'garden', title: 'Garden', scope: 'garden' }).text],
+    ];
+    for (const [seat, text] of [...terms, ['worker', DEFAULT_WORKER_CHARTER]]) {
+      expect(text, seat).toContain('Not a switchboard');
+      expect(text, seat).toContain('directly with AgentCommunication');
+      expect(text, seat).toContain('only verdicts, results, blockers and decisions');
+    }
+    for (const [seat, text] of terms) {
+      expect(text, seat).toContain('never restate or relay findings between chats');
+      expect(text, seat).toContain('Report to Dimitri in batches, not per event');
+      expect(text, seat).toContain('the chat IDs of the peers it needs');
+    }
+    for (const text of [...Object.values(DEFAULT_SEAT_CHARTERS), DEFAULT_WORKER_CHARTER])
+      expect(text.length).toBeLessThanOrEqual(SEAT_CHARTER_MAX_CHARS);
+  });
+
   it('accepts a replacement or null and refuses empty or oversized text', () => {
     expect(SeatUpdateInput.parse({ charter: ' x ', workerCharter: null })).toEqual({
       charter: 'x',
