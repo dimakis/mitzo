@@ -582,7 +582,9 @@ export class SeatRotationService {
     const latest = this.ports.seats.latestWorkerRotation(chatId);
     if (latest?.state !== 'superseded' || latest.lastError?.code !== 'cancelled_by_operator')
       return false;
-    if (latest.fromTerm !== this.ports.seats.workerGeneration(seatId, chatId).generation)
+    // A generation that started after the cancelled rotation (a rotation or a
+    // new registration) is not suppressed: compare times, not numbers.
+    if (latest.createdAt < this.ports.seats.workerGeneration(seatId, chatId).startedAt)
       return false;
     return !this.observe(chatId, latest.updatedAt)?.compacted;
   }
@@ -927,9 +929,12 @@ export class SeatRotationService {
       mode: seat.workerRotation.mode,
       contextPercent: seat.workerRotation.contextPercent,
     });
-    if (!due?.trigger)
+    // No longer eligible, or not due at all: the rotation ends.
+    if (!due || (!due.trigger && !due.waiting))
       return end('worker_rotation_not_due', 'The worker was no longer due to rotate.');
-    if (!this.launchable(seat.id, rotation.fromChatId)) {
+    // Still due but waiting (a running turn, a called landing, too young),
+    // or its successor cannot launch yet: stay deferred and check again later.
+    if (!due.trigger || !this.launchable(seat.id, rotation.fromChatId)) {
       const counted = seats.updateRotation(rotation.id, 'deferred', { attempt: true });
       seats.updateRotation(rotation.id, 'deferred', {
         nextAttemptAt: this.now() + this.deferralDelay(counted),

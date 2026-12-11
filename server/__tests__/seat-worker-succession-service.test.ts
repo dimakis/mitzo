@@ -316,6 +316,56 @@ describe('the hold and its deferral', () => {
     expect(seats.latestWorkerRotation('w1')?.id).not.toBe(rotation.id);
   });
 
+  it('a cancel does not suppress the worker once it is registered again', async () => {
+    const rotation = await flushed();
+    start.mockRejectedValue(new Error('lost'));
+    await service.tick();
+    service.cancelWorkerRotation('cos', 'w1');
+    seats.removeWorker({ seatId: 'cos', chatId: 'w1', requestId: randomUUID() });
+    clock.value += MIN;
+    seats.registerWorker({
+      seatId: 'cos',
+      chatId: 'w1',
+      role: 'Land #1518',
+      requestId: randomUUID(),
+    });
+    // A new generation 1, past its minimum age: due again without a compaction.
+    clock.value += HOUR;
+    await service.tick();
+    expect(seats.latestWorkerRotation('w1')?.id).not.toBe(rotation.id);
+  });
+
+  it('keeps a deferred rotation deferred while the worker is only busy at the retry', async () => {
+    const rotation = await flushed();
+    configure.mockImplementation(() => {
+      throw new Error('account removed');
+    });
+    await service.tick();
+    clock.value += 31 * MIN;
+    await service.tick();
+    configure.mockImplementation(() => ({ account: 'same' }));
+    // Its released deliveries run: still at 90% context, but busy.
+    const observe = ports.observe;
+    ports.observe = (chatId, since) => ({ ...observe(chatId, since), busy: chatId === 'w1' });
+    const first = seats.rotation(rotation.id);
+    clock.value = first.nextAttemptAt!;
+    await service.tick();
+    const waiting = seats.rotation(rotation.id);
+    expect(waiting.state).toBe('deferred');
+    expect(waiting.nextAttemptAt!).toBeGreaterThan(clock.value);
+    expect(waiting.attempts).toBeGreaterThan(first.attempts);
+    expect(
+      incidents().find((row) => row.key === `worker-rotation-deferred-${rotation.handoverId}`)?.data
+        .status,
+    ).toBe('open');
+    // Idle again at the next check: it flushes again under attempt 2.
+    ports.observe = observe;
+    clock.value = waiting.nextAttemptAt!;
+    await service.tick();
+    expect(seats.rotation(rotation.id).state).toBe('flushing');
+    expect(seats.workerFlush(rotation.id)?.attempt).toBe(2);
+  });
+
   it('re-flushes a deferred rotation only for a worker that can launch, backing off', async () => {
     const rotation = await flushed();
     configure.mockImplementation(() => {
