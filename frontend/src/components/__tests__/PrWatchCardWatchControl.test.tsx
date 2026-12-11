@@ -132,6 +132,67 @@ it('disables an expired row’s Renew while a change for that PR is queued (no d
   snapshot.current = null;
 });
 
+/** A Watch the server stopped because its GitHub connection went unavailable. */
+const connectionLost = (cause?: string) => {
+  const p = prProjectionFixture();
+  p.subscription.lifecycle = 'unavailable';
+  p.diagnostic = {
+    code: 'connection_unavailable',
+    stage: 'read',
+    nextRefreshAt: null,
+    ...(cause ? { cause } : {}),
+  };
+  return p;
+};
+
+it('keeps Stop for a Watch whose connection changed, without a Renew that cannot work', () => {
+  const p = connectionLost('connection_revision_changed');
+  renderCard(p);
+  const group = watchGroup();
+  expect(within(group).getByText('Connection changed')).toBeTruthy();
+  expect(within(group).queryByRole('button', { name: 'Renew watch' })).toBeNull();
+  fireEvent.click(within(group).getByRole('button', { name: 'Stop watching' }));
+  expect(stopWatch).toHaveBeenCalledWith(p);
+});
+
+it('keeps Renew and Stop for a Watch whose connection was unavailable without a known cause', () => {
+  const p = connectionLost();
+  renderCard(p);
+  const group = watchGroup();
+  expect(within(group).getByText('Connection unavailable')).toBeTruthy();
+  fireEvent.click(within(group).getByRole('button', { name: 'Renew watch' }));
+  expect(startWatch).toHaveBeenCalledWith(p);
+  fireEvent.click(within(group).getByRole('button', { name: 'Stop watching' }));
+  expect(stopWatch).toHaveBeenCalledWith(p);
+});
+
+it('offers Stop on the chat list row of a Watch that lost its connection', () => {
+  const lost = connectionLost('connection_revision_changed');
+  snapshot.current = {
+    inventories: {
+      'chat-1': {
+        data: {
+          executionAvailable: true,
+          executionDigest: 'd'.repeat(64),
+          subscriptions: [lost],
+        },
+        loading: false,
+        error: null,
+      },
+    },
+    overview: {},
+    operations: [],
+  };
+  render(
+    <MemoryRouter>
+      <PrWatchSection sessionId="chat-1" />
+    </MemoryRouter>,
+  );
+  expect(screen.queryByRole('button', { name: 'Renew watch for dimakis/mitzo#1432' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Stop watching dimakis/mitzo#1432' })).toBeTruthy();
+  snapshot.current = null;
+});
+
 it('offers Watch this PR when not watching', () => {
   const p = prProjectionFixture({ watch: 'off' });
   renderCard(p);

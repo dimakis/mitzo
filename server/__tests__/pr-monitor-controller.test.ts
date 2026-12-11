@@ -17,6 +17,26 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+/** PR Watch warnings, recorded while still written through the real logger. */
+const prMonitorWarn = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      if (module !== 'pr-monitor') return logger;
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          prMonitorWarn.calls.push({ message, ...ctx });
+          logger.warn(message, ctx);
+        },
+      };
+    },
+  };
+});
+
 const connectionId = '9c6bb0d4-081f-4f55-86f8-60c703452053';
 const head = 'a'.repeat(40),
   base = 'b'.repeat(40);
@@ -127,11 +147,14 @@ async function fixture(
       eligibleAuthors: ['owner'],
       ownerLogin: (conversationId) => (conversationId === 'chat' && ownerKnown ? login : undefined),
       connectionIds: () => connectionIds,
+      connectionAudit: () => audit,
       ...extra,
     });
   const secondConnectionId = randomUUID();
   let ownerKnown = true;
   let connectionIds = [connectionId];
+  /** The connection's audit trail, as ConnectionStore.audit returns it. */
+  const audit: Array<{ revision: number; operation: string; outcome: string }> = [];
   let controller = makeController();
   const input = {
     requestId: 'register',
@@ -177,6 +200,25 @@ async function fixture(
     },
     forgetOwner: () => {
       ownerKnown = false;
+    },
+    /** extendGithubRepositories: one repository added, revision + 1, audited. */
+    addRepository: (repository: string) => {
+      const repositories = connection.publicConfig.allowedRepositories as string[];
+      connection = {
+        ...connection,
+        revision: connection.revision + 1,
+        publicConfig: { allowedRepositories: [...repositories, repository] },
+      };
+      audit.push({
+        revision: connection.revision,
+        operation: 'github_repository',
+        outcome: 'added',
+      });
+    },
+    /** Any other audited change (assignment, rotation, re-verification). */
+    changeConnection: (operation: string, outcome = 'success') => {
+      connection = { ...connection, revision: connection.revision + 1 };
+      audit.push({ revision: connection.revision, operation, outcome });
     },
     setConnectionIds: (ids: string[]) => {
       connectionIds = ids;
@@ -1008,5 +1050,220 @@ it('attaches the queue-owned wake receipt to list and registration projections, 
   const absent = f.controller.list(f.login, 'chat')[0]!;
   expect(absent).not.toHaveProperty('delivery');
   expect(absent.counters).not.toHaveProperty('wakes');
+  await f.controller.close();
+});
+
+/** Several chats watching the same PR through one connection (revision 1). */
+async function watchedInChats(f: Awaited<ReturnType<typeof fixture>>, chats: string[]) {
+  const ids: Array<[string, string]> = [];
+  for (const chat of chats) {
+    f.store.upsertSession({ sessionId: chat });
+    const registered = await f.controller.register(f.login, chat, {
+      ...f.input,
+      requestId: `register-${chat}`,
+    });
+    ids.push([chat, registered.projection.subscription.id]);
+  }
+  return ids;
+}
+/** Observe every due subscription (the store hands out two per tick). */
+async function observeAll(f: Awaited<ReturnType<typeof fixture>>, rounds = 3) {
+  for (let i = 0; i < rounds; i++) await f.controller.reconcileDue();
+}
+it('keeps every Watch on a connection live when a repository is added to it, and Renew still works', async () => {
+  // The observer keeps the Date.now it was built with: mock it first.
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const ids = await watchedInChats(f, ['chat', 'chat2', 'chat3']);
+  await observeAll(f);
+  // The deploy-9 incident: one repository added to the shared connection.
+  f.addRepository('owner/other');
+  const result = f.controller.reconcileConnectionScope('scope_extended', connectionId);
+  expect(result.repinned.sort()).toEqual(ids.map(([, id]) => id).sort());
+  expect(result.refused).toEqual([]);
+  expect(result.resumed).toEqual([]);
+  for (const [chat, id] of ids) {
+    const view = f.store.prMonitor.read('ordinary:user', chat, id);
+    expect(view.subscription).toMatchObject({
+      lifecycle: 'watching',
+      github: { identityRevision: '2' },
+      watch: { revision: 2 },
+    });
+    expect(f.store.prMonitor.authority(id, 'pr-watch')).toMatchObject({
+      revision: 2,
+      revokedAt: null,
+      expiresAt: null,
+      scope: { connectionId, connectionRevision: '2' },
+    });
+  }
+  // Observation continues on the new revision.
+  now += 20 * 60_000;
+  f.read.mockClear();
+  await observeAll(f);
+  expect(f.read).toHaveBeenCalled();
+  for (const [chat, id] of ids)
+    expect(f.store.prMonitor.read('ordinary:user', chat, id)).toMatchObject({
+      refreshState: 'current',
+      diagnostic: null,
+      subscription: { lifecycle: 'watching' },
+    });
+  // Renew is admitted under the current connection (no scope_changed).
+  const [chat, id] = ids[0]!;
+  const s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  expect(
+    f.controller.consent.startStanding(f.login, {
+      requestId: 'renew-after-add',
+      conversationId: chat,
+      subscriptionId: id,
+      expectedRevision: s.revision,
+      expectedAuthorityRevision: s.watch!.revision,
+      grantedBy: 'operator',
+    }),
+  ).toMatchObject({ revision: 3, scope: { connectionRevision: '2' } });
+  // Idempotent: nothing left to re-pin.
+  expect(f.controller.reconcileConnectionScope('scope_extended', connectionId)).toEqual({
+    repinned: [],
+    resumed: [],
+    refused: [],
+  });
+  await f.controller.close();
+});
+it('resumes a Watch stranded by an earlier repository addition at startup', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  // Added before this release (no re-pin): the next observation strands it.
+  f.addRepository('owner/other');
+  f.addRepository('owner/third');
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  const stranded = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(stranded.subscription.lifecycle).toBe('unavailable');
+  expect(stranded.diagnostic).toMatchObject({
+    code: 'connection_unavailable',
+    cause: 'connection_revision_changed',
+  });
+  // The UI names the cause instead of offering a Renew that cannot work, and
+  // keeps Stop so the operator can still revoke the Watch.
+  const lost = describePrMonitor(f.controller.cachedOverview(() => true)[0]!.projection, now);
+  expect(lost.watch).toMatchObject({ state: 'unavailable', label: 'Connection changed' });
+  expect(lost.watchAction.kind).toBe('stop');
+  expect(lost.needsYouReason).toContain('Connections');
+  const result = f.controller.reconcileConnectionScope('startup');
+  expect(result).toEqual({ repinned: [id], resumed: [id], refused: [] });
+  expect(f.store.prMonitor.read('ordinary:user', chat, id)).toMatchObject({
+    diagnostic: null,
+    failureCount: 0,
+    subscription: { lifecycle: 'watching', github: { identityRevision: '3' } },
+  });
+  f.read.mockClear();
+  await observeAll(f, 1);
+  expect(f.read).toHaveBeenCalled();
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).refreshState).toBe('current');
+  await f.controller.close();
+});
+it('still refuses a Watch whose connection changed by more than an added repository', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  f.addRepository('owner/other');
+  f.changeConnection('assign');
+  const refused = f.controller.reconcileConnectionScope('startup');
+  expect(refused).toEqual({
+    repinned: [],
+    resumed: [],
+    refused: [{ subscriptionId: id, connectionId, reason: 'non_additive_change' }],
+  });
+  // A repeated reconcile (a startup retry) reports the same refusal once.
+  const refusalWarnings = () =>
+    prMonitorWarn.calls.filter(
+      (c) => c.code === 'pr_watch_scope_repin_refused' && c.subscriptionId === id,
+    );
+  expect(refusalWarnings()).toHaveLength(1);
+  expect(f.controller.reconcileConnectionScope('startup').refused).toHaveLength(1);
+  expect(refusalWarnings()).toHaveLength(1);
+  // An unaudited revision (a gap in the trail) is refused too.
+  const g = await fixture();
+  const [[gChat, gId]] = (await watchedInChats(g, ['chat'])) as [[string, string]];
+  g.setScope(['owner/repo', 'owner/other']);
+  expect(g.controller.reconcileConnectionScope('startup').refused).toEqual([
+    { subscriptionId: gId, connectionId, reason: 'non_additive_change' },
+  ]);
+  expect(
+    g.store.prMonitor.read('ordinary:user', gChat, gId).subscription.github.identityRevision,
+  ).toBe('1');
+  await g.controller.close();
+  // The original strict check stands: observation stops and Renew is refused.
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  const view = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(view.subscription).toMatchObject({
+    lifecycle: 'unavailable',
+    github: { identityRevision: '1' },
+  });
+  expect(() =>
+    f.controller.consent.startStanding(f.login, {
+      requestId: 'renew-after-change',
+      conversationId: chat,
+      subscriptionId: id,
+      expectedRevision: view.subscription.revision,
+      expectedAuthorityRevision: view.subscription.watch!.revision,
+      grantedBy: 'operator',
+    }),
+  ).toThrow('connection_unavailable');
+  expect(f.store.prMonitor.authority(id, 'pr-watch')!.scope.connectionRevision).toBe('1');
+  // Stop stays available: the UI offers it, and revocation needs no connection.
+  expect(
+    describePrMonitor(f.controller.cachedOverview(() => true)[0]!.projection, now),
+  ).toMatchObject({ watch: { label: 'Connection changed' }, watchAction: { kind: 'stop' } });
+  f.controller.consent.revoke(f.login, {
+    requestId: 'stop-after-change',
+    conversationId: chat,
+    subscriptionId: id,
+    expectedRevision: view.subscription.revision,
+    expectedAuthorityRevision: view.subscription.watch!.revision,
+  });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')!.revokedAt).not.toBeNull();
+  await f.controller.close();
+});
+it('re-pins a stopped Watch without resuming it, so Watch this PR works after a repository is added', async () => {
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  let s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  f.controller.consent.revoke(f.login, {
+    requestId: 'stop',
+    conversationId: chat,
+    subscriptionId: id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: s.watch!.revision,
+  });
+  f.addRepository('owner/other');
+  expect(f.controller.reconcileConnectionScope('scope_extended', connectionId)).toEqual({
+    repinned: [id],
+    resumed: [],
+    refused: [],
+  });
+  s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  expect(s).toMatchObject({ lifecycle: 'paused', github: { identityRevision: '2' } });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toMatchObject({
+    revokedAt: expect.any(Number),
+    scope: { connectionRevision: '2' },
+  });
+  expect(
+    f.controller.consent.startStanding(f.login, {
+      requestId: 'watch-again',
+      conversationId: chat,
+      subscriptionId: id,
+      expectedRevision: s.revision,
+      expectedAuthorityRevision: s.watch!.revision,
+      grantedBy: 'operator',
+    }),
+  ).toMatchObject({ revokedAt: null, scope: { connectionRevision: '2' } });
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe('watching');
   await f.controller.close();
 });
