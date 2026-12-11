@@ -204,6 +204,28 @@ describe('retireWorker', () => {
     expect(retire('w1').status).toBe('retired');
   });
 
+  it('never overwrites a rotation record when a rotated chat, registered again, retires idle', () => {
+    retire('w1');
+    // Successions are written by the rotation commit (a later slice); seed one here.
+    const db = new Database(path);
+    db.prepare(
+      "UPDATE seat_worker_lineage SET to_chat_id='w9', rotation_id='rot-1', reason='rotation' WHERE from_chat_id='w1'",
+    ).run();
+    db.close();
+    store.registerWorker({ seatId: 'cos', chatId: 'w1', role: 'implementer', requestId: uuid() });
+    expect(retire('w1').status).toBe('retired');
+    expect(store.workerLineage('w1')).toMatchObject({
+      successorChatId: 'w9',
+      rotationId: 'rot-1',
+      reason: 'rotation',
+    });
+    expect(store.workerSuccessor('w1')).toBe('w9');
+    expect(store.chatRole('w1')).toMatchObject({
+      role: 'former_worker',
+      retirement: { successorChatId: 'w9' },
+    });
+  });
+
   it('a rotated worker can no longer append its row, with a reason that names its rotation', () => {
     retire('w1');
     // Successions are written by the rotation commit (a later slice); seed one here.

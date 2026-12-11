@@ -371,6 +371,37 @@ function authorityControl(
   };
 }
 
+/** Diagnostic cause: the connection changed after the Watch pinned it, by
+ * more than an added repository (those are re-pinned by the server). */
+export const PR_MONITOR_CONNECTION_REVISION_CHANGED = 'connection_revision_changed';
+function connectionLostControl(
+  diagnostic: PrMonitorProjectionView['diagnostic'],
+  expiresAt: number | null,
+): PrAuthorityControl {
+  return diagnostic?.cause === PR_MONITOR_CONNECTION_REVISION_CHANGED
+    ? {
+        state: 'unavailable',
+        label: 'Connection changed',
+        detail:
+          'Watch stopped reading: its GitHub connection changed after this Watch started (not just an added repository), so Renew cannot resume it. Review the change in Connections, or stop watching.',
+        expiresAt,
+      }
+    : {
+        state: 'unavailable',
+        label: 'Connection unavailable',
+        detail:
+          'Watch stopped reading: its GitHub connection was unavailable. If it is back, Renew resumes the Watch; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
+        expiresAt,
+      };
+}
+/** Stop always stays possible (revocation needs no connection). Renew is
+ * offered only when no recorded cause rules it out. */
+function connectionLostAction(diagnostic: PrMonitorProjectionView['diagnostic']): PrWatchAction {
+  return diagnostic?.cause === PR_MONITOR_CONNECTION_REVISION_CHANGED
+    ? watchAction('on')
+    : watchAction('expired');
+}
+
 export function describePrMonitor(view: PrMonitorProjectionView, now: number): PrMonitorStatus {
   const s = view.subscription;
   const snap = view.snapshot;
@@ -395,7 +426,7 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
       view.watchOwnerExpiresAt == null &&
       view.delivery?.state === 'blocked' &&
       view.delivery.reason === 'authority_expired');
-  const watch = authorityControl(
+  const authority = authorityControl(
     s.watch,
     now,
     'watch',
@@ -404,6 +435,15 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     paused && view.watchRevokedAt == null,
     ownerLapsed,
   );
+  // A Watch that lost its GitHub connection is neither on nor expired:
+  // Renew cannot fix it, so say what happened instead of "Expired".
+  const connectionLost =
+    s.lifecycle === 'unavailable' &&
+    diagnostic?.code === 'connection_unavailable' &&
+    (authority.state === 'on' || authority.state === 'expired');
+  const watch: PrAuthorityControl = connectionLost
+    ? connectionLostControl(diagnostic, authority.expiresAt)
+    : authority;
   const autoFix = authorityControl(s.autoFix, now, 'autoFix', false);
 
   // Retained evidence is always labelled with its age by the renderer and is
@@ -507,7 +547,7 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   let needsYouReason: string | null = null;
   if (!closed && !stopped) {
     if (freshness.state === 'dependency') needsYouReason = freshness.detail;
-    else if (watch.state === 'expired') needsYouReason = watch.detail;
+    else if (watch.state === 'expired' || connectionLost) needsYouReason = watch.detail;
     else if (delivery?.alert) needsYouReason = delivery.label;
     else if (mergeWhenReady.state === 'disarmed') needsYouReason = mergeWhenReady.detail;
     else if (verdict === 'human_decision' && freshness.state === 'current')
@@ -609,7 +649,7 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     }),
     freshness,
     watch,
-    watchAction: watchAction(watch.state),
+    watchAction: connectionLost ? connectionLostAction(diagnostic) : watchAction(watch.state),
     autoFix,
     mergeWhenReady,
     delivery,
