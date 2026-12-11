@@ -161,6 +161,7 @@ export function seatInvalidBody(error: z.ZodError) {
     message: issue ? `${issue.path.join('.') || 'body'}: ${issue.message}` : 'Invalid seat',
     ...(field ? { field } : {}),
     ...(field === 'workerRotation' ? { min: 50, max: 90 } : {}),
+    ...(field === 'workerRetirement' ? { min: 30, max: 7 * 24 * 60 } : {}),
   };
 }
 

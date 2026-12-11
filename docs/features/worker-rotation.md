@@ -590,7 +590,12 @@ ids, and is visible as an Incident or rotation status; none is swallowed.
 3. **Worker rotation in the service:** triggers, flush, hold, `buildWorkerHandover`,
    `succeedWorker`, moves, receipts, failure tests above.
 4. **Retirement:** routing through lineage, read-only guard, `seatRetired` list
-   filter (retired workers and former terms), runtime close.
+   filter (retired workers and former terms), runtime close. The lineage
+   table, the `rotation` author, the read-only guard and the `seatRetired`
+   filter landed early, with idle retirement and orphaned-PR hand-over (term 8
+   relaying Dimitri, 10 Dec 2026); see "Worker retirement, orphaned PRs and
+   Show retired" in [cos-seat.md](cos-seat.md). Routing through lineage and
+   the runtime close remain.
 5. **UI and activation:** Workers meters, Seat info lineage and the Worker
    rotation editor (mode and threshold, with the bounds and the warning above
    80%), the manual Rotate action and Needs you items (manual rotation, Telos
