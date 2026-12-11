@@ -217,6 +217,7 @@ import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-r
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import { sessionSeatRetired } from './seat-retired-chats.js';
 import {
   orphanedPrItems,
   SeatWorkerRetirementService,
@@ -3754,6 +3755,27 @@ mountObservedRouter(
   }),
 );
 
+/** Reported once until it recovers: the list is still served, unflagged. */
+let seatRetiredUnavailable = false;
+/** Former seat terms and retired workers, for the chat list's Show retired filter. */
+function listedSeatRetired(chatId: string, lastActivityAt: number | null) {
+  try {
+    const seatRetired = sessionSeatRetired(seatStore, chatId, lastActivityAt);
+    seatRetiredUnavailable = false;
+    return seatRetired ? { seatRetired } : {};
+  } catch (error) {
+    if (!seatRetiredUnavailable)
+      log.warn('Seat retirement unavailable for the chat list; listing chats unflagged', {
+        stage: 'session_list',
+        code: 'seat_retired_unavailable',
+        chatId,
+        err: error,
+      });
+    seatRetiredUnavailable = true;
+    return {};
+  }
+}
+
 app.get('/api/sessions', async (req, res) => {
   const offset = Math.max(0, parseInt(req.query.offset as string) || 0);
   const limit = Math.min(Math.max(1, parseInt(req.query.limit as string) || 20), 100);
@@ -3814,6 +3836,7 @@ app.get('/api/sessions', async (req, res) => {
             readSessionModelSelection(eventStore, s.id),
           ),
           numTurns: meta?.numTurns,
+          ...listedSeatRetired(s.id, meta ? (meta.lastSpeakerAt ?? meta.lastStateChange) : null),
           ...sessionRuntimeIdentity(eventStore, meta),
           closedBy: meta?.closedBy ?? undefined,
           ...sessionConversationNavigation(

@@ -10,6 +10,7 @@ import {
 import Database from 'better-sqlite3';
 import { PR_WATCH_AUTHOR, ROTATION_AUTHOR, SeatError, SeatStore } from '../seat-store.js';
 import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
+import { sessionSeatRetired } from '../seat-retired-chats.js';
 
 // Worker retirement (term 8 of the Mitzo seat, relaying Dimitri's 10 Dec 2026
 // ask to clear superseded workers from the list): lineage records, the
@@ -341,6 +342,34 @@ describe('lineage', () => {
     db.close();
     expect(store.workerPredecessors('c')).toEqual(['b', 'a']);
     expect(store.workerSuccessor('a')).toBe('b');
+  });
+});
+
+describe('the chat list flag', () => {
+  it('marks former terms and retired workers, not current members or a reused idle chat', () => {
+    expect(sessionSeatRetired(store, 'w1', null)).toBeUndefined();
+    expect(sessionSeatRetired(store, 'term-1', null)).toBeUndefined();
+    const { retirement } = retire('w1');
+    expect(sessionSeatRetired(store, 'w1', retirement.at - 1)).toEqual({
+      seat: 'cos',
+      seatTitle: 'Mitzo',
+      role: 'former_worker',
+      successorChatId: null,
+      at: retirement.at,
+    });
+    expect(sessionSeatRetired(store, 'w1', retirement.at + 1)).toBeUndefined();
+    store.startTerm({
+      seatId: 'cos',
+      chatId: 'term-2',
+      reason: 'rotated',
+      expectedTerm: 1,
+      requestId: uuid(),
+    });
+    expect(sessionSeatRetired(store, 'term-1', null)).toMatchObject({
+      role: 'former_term',
+      successorChatId: 'term-2',
+    });
+    expect(sessionSeatRetired(store, 'stranger', null)).toBeUndefined();
   });
 });
 

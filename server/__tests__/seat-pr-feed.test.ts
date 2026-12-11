@@ -740,6 +740,7 @@ describe('Workers runtime and Needs you', () => {
         context: contextReading,
         telosItemId: 'slice-1',
         prs: ['dimakis/mitzo#1'],
+        predecessors: [],
       },
       idle: {
         chatId: 'idle',
@@ -749,6 +750,7 @@ describe('Workers runtime and Needs you', () => {
         context: contextReading,
         telosItemId: 'slice-1',
         prs: [],
+        predecessors: [],
       },
       gone: {
         chatId: 'gone',
@@ -758,6 +760,7 @@ describe('Workers runtime and Needs you', () => {
         context: null,
         telosItemId: 'slice-1',
         prs: ['dimakis/mitzo#2'],
+        predecessors: [],
       },
     });
   });
