@@ -651,8 +651,13 @@ stash list`). It cleans, resets, checks out or stashes nothing. The record
      rotation's state (including `superseded` and `deferred`). It retakes the
      proof and, once the proof holds, completes the give-back and close,
      (3)–(4) of the order above. The child runs no command meanwhile (its
-     first command is refused). The operator can also
-     resolve it from the Incident. This keeps one writer per tree: the
+     first command is refused). There is no separate operator action: the
+     Incident names the remedy, which is to stop the refused successor chat or
+     settle its unconfirmed command with the ordinary chat controls, and the
+     next tick then completes the give-back and close. The return is never
+     forced. If the workspace has had no writer for 30 minutes, the Incident
+     is updated once to say it needs the operator, and one error is logged.
+     This keeps one writer per tree: the
      workspace is never released while its holder might still write, and it is
      never left with a closed chat.
 
