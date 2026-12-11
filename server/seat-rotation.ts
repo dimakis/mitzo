@@ -219,6 +219,8 @@ export interface SeatWorkerWorkspacePorts {
   /** Return custody to the predecessor before a commit (from the rotation,
    * or from a successor that ran nothing). Idempotent; throws when refused. */
   giveBack(input: { holder: string; workspaceId: string }): void;
+  /** Every workspace a refused successor holds pending its return, by rotation. */
+  pendingReturns(): Array<{ rotationId: string; workspaceId: string }>;
 }
 
 interface FrozenPlan {
@@ -541,9 +543,29 @@ export class SeatRotationService {
     this.resolveFlushIncidents();
     try {
       // A give-back that failed or was interrupted is retried every tick, so
-      // custody never stays with a rotation that ended or was deferred.
-      for (const rotation of this.ports.seats.workerRotationsAwaitingGiveBack())
-        this.giveBackWorkspace(rotation);
+      // custody never stays with a rotation that ended or was deferred. Every
+      // workspace a refused child still holds (`returnPending`) is reconciled
+      // too, whatever its rotation's state. This is no rotation retry: no
+      // launch or flush runs, only the proof, give-back and close.
+      const seats = this.ports.seats;
+      const due = new Map(seats.workerRotationsAwaitingGiveBack().map((r) => [r.id, r]));
+      for (const pending of this.ports.workers?.workspace?.pendingReturns() ?? []) {
+        if (due.has(pending.rotationId)) continue;
+        try {
+          due.set(pending.rotationId, seats.rotation(pending.rotationId));
+        } catch (error) {
+          if (!this.giveBackFailed.has(pending.rotationId))
+            log.error('A pending workspace return has no rotation record', {
+              stage: 'worker_rotation_workspace',
+              code: 'worker_workspace_return_orphaned',
+              rotationId: pending.rotationId,
+              workspaceId: pending.workspaceId,
+              err: error,
+            });
+          this.giveBackFailed.set(pending.rotationId, 'worker_workspace_return_orphaned');
+        }
+      }
+      for (const rotation of due.values()) this.giveBackWorkspace(rotation);
     } catch (error) {
       log.error('Worker workspace give-back sweep failed', {
         stage: 'worker_rotation_workspace',

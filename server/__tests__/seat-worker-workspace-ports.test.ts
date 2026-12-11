@@ -32,6 +32,9 @@ function fixture(
       return {};
     }),
     markRotationReturnPending: vi.fn(),
+    rotationReturnsPending: vi.fn(() => [
+      { workspaceId: 'ws-1', rotationId: 'r-1', holder: 'r-1' },
+    ]),
     get: vi.fn(() => ({ directory: '/tasks/repo-ws-1' })),
   };
   const deps = {
@@ -160,6 +163,7 @@ describe('the worker workspace port', () => {
       expect.objectContaining({ workspaceId: 'ws-1', holder: 'r-1', reason: 'uncertain command' }),
     );
     expect(f.deps.returnAdoption).toHaveBeenCalledTimes(2);
+    expect(f.port.pendingReturns()).toEqual([{ rotationId: 'r-1', workspaceId: 'ws-1' }]);
     await f.port.gitState('ws-1');
     expect(f.deps.gitState).toHaveBeenCalledWith('/tasks/repo-ws-1');
   });

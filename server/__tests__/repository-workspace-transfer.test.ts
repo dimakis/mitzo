@@ -341,6 +341,9 @@ describe('worker rotation workspace custody', () => {
       phase: 'adopted',
       returnPending: { reason: 'uncertain command', at: 2_000 },
     });
+    expect(f.service.rotationReturnsPending()).toEqual([
+      { workspaceId: f.id, rotationId: HOLDER, holder: HOLDER },
+    ]);
     // Idempotent: the first reason is kept.
     expect(
       f.service.markRotationReturnPending({
@@ -368,6 +371,7 @@ describe('worker rotation workspace custody', () => {
     });
     expect(returned.transfer).toMatchObject({ phase: 'returned', returnedAt: 4_000 });
     expect(returned.transfer?.returnPending).toBeUndefined();
+    expect(f.service.rotationReturnsPending()).toEqual([]);
     expect(f.service.getForConversation(PRED)?.id).toBe(f.id);
     // Only an adopted successor of this rotation can hold a pending return.
     expect(() =>

@@ -1970,6 +1970,22 @@ export class RepositoryWorkspaces {
     if (rows.length > 1) throw Error('Rotation workspace custody is ambiguous');
     return rows[0] ? this.getHostRecord(rows[0].id) : undefined;
   }
+  /** Every workspace a refused rotation successor still holds pending its return. */
+  rotationReturnsPending(): Array<{ workspaceId: string; rotationId: string; holder: string }> {
+    this.assertAvailable();
+    const rows = this.db
+      .prepare(
+        "SELECT id FROM repository_workspaces WHERE json_extract(record,'$.transfer.returnPending') IS NOT NULL LIMIT 1001",
+      )
+      .all() as Array<{ id: string }>;
+    if (rows.length > 1000) throw Error('Pending rotation returns exceed their bounded limit');
+    return rows.flatMap(({ id }) => {
+      const transfer = this.getHostRecord(id).transfer;
+      return transfer?.returnPending
+        ? [{ workspaceId: id, rotationId: transfer.rotationId, holder: transfer.holder }]
+        : [];
+    });
+  }
   /** Refuse a former owner of a transferred workspace (`workspace_transferred`). */
   assertNotTransferred(conversationId: string, workspaceId: string): void {
     this.assertAvailable();

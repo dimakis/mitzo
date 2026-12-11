@@ -268,6 +268,7 @@ export function createSeatWorkerWorkspacePorts(deps: {
     | 'releaseForRotation'
     | 'returnFromRotation'
     | 'markRotationReturnPending'
+    | 'rotationReturnsPending'
     | 'rotationCustody'
     | 'get'
   >;
@@ -342,6 +343,12 @@ export function createSeatWorkerWorkspacePorts(deps: {
       const directory = deps.workspaces().get(workspaceId).directory;
       if (!directory) throw Error('The held workspace has no directory');
       return deps.gitState(directory);
+    },
+    pendingReturns() {
+      return deps
+        .workspaces()
+        .rotationReturnsPending()
+        .map(({ rotationId, workspaceId }) => ({ rotationId, workspaceId }));
     },
     giveBack({ holder, workspaceId }) {
       // The adopted successor, if any. Also when custody was already returned

@@ -58,6 +58,7 @@ class FakeCustody {
       return { mode: 'transferred', workspaceId: 'ws-1' } as const;
     }),
     gitState: vi.fn(async () => GIT),
+    pendingReturns: vi.fn((): Array<{ rotationId: string; workspaceId: string }> => []),
     giveBack: vi.fn(({ holder }) => {
       if (this.owner.kind === 'chat' && this.owner.id === 'w1') return;
       if (this.owner.kind === 'rotation' && this.owner.id !== holder) throw Error('not ours');
@@ -471,6 +472,29 @@ describe('a child that adopted the workspace, then was refused before the commit
     expect(custody.owner).toEqual({ kind: 'chat', id: 'w1' });
     expect(closeChat).toHaveBeenCalledWith(SUCCESSOR, expect.any(String));
     expect(seats.workerWorkspace(rotation.id)).toMatchObject({ step: 'returned' });
+  });
+
+  it('reconciles every pending return the custody owner lists, whatever the rotation state', async () => {
+    vi.mocked(custody.port.giveBack).mockImplementation(() => {
+      throw new WorkspaceTransferError('owner_running', 'not stopped', {
+        cause: new Error('uncertain command'),
+      });
+    });
+    const rotation = await adoptedThenRefused();
+    // Only the custody owner's scan names it (no rotation-side sweep).
+    vi.spyOn(seats, 'workerRotationsAwaitingGiveBack').mockReturnValue([]);
+    vi.mocked(custody.port.pendingReturns).mockReturnValue([
+      { rotationId: rotation.id, workspaceId: 'ws-1' },
+    ]);
+    vi.mocked(custody.port.giveBack).mockImplementation(() => {
+      custody.owner = { kind: 'chat', id: 'w1' };
+    });
+    await service.tick();
+    expect(custody.owner).toEqual({ kind: 'chat', id: 'w1' });
+    expect(closeChat).toHaveBeenCalledWith(SUCCESSOR, expect.any(String));
+    // No rotation retry: nothing launched or flushed again.
+    expect(start).toHaveBeenCalledTimes(1);
+    expect(seats.rotation(rotation.id).state).toBe('superseded');
   });
 
   it('adopted → refused: a restart before the give-back completes it through the rotation', async () => {
