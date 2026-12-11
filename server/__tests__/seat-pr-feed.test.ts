@@ -303,6 +303,20 @@ describe('PR Watch feed', () => {
     expect(store.feedSeat('term-1')).toBeNull();
   });
 
+  it('counts only current terms and registered workers of active seats as members', () => {
+    term('mitzo', 'term-1');
+    worker('mitzo', 'w');
+    expect(store.isActiveMember('term-1')).toBe(true);
+    expect(store.isActiveMember('w')).toBe(true);
+    expect(store.isActiveMember('ordinary')).toBe(false);
+    term('mitzo', 'term-2', 1);
+    expect(store.isActiveMember('term-1')).toBe(false);
+    expect(store.isActiveMember('term-2')).toBe(true);
+    store.archiveSeat('mitzo');
+    expect(store.isActiveMember('term-2')).toBe(false);
+    expect(store.isActiveMember('w')).toBe(false);
+  });
+
   it('keeps readySince while the PR stays ready and clears it when it is not', () => {
     worker('mitzo', 'w');
     let now = 10;

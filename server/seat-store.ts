@@ -912,6 +912,16 @@ export class SeatStore {
       );
   }
 
+  /** Whether this chat is the current term or a registered worker of an
+   * active (not archived) seat. Former terms are history, not members. */
+  isActiveMember(chatId: string): boolean {
+    return this.memberships(chatId).some(
+      (entry) =>
+        (entry.role === 'term' || entry.role === 'worker') &&
+        this.seat(entry.seat).archivedAt === null,
+    );
+  }
+
   /** The seat whose Merge queue receives this chat's PRs: the seat it holds
    * the current term of, else the one seat it works for. */
   feedSeat(chatId: string): string | null {

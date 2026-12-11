@@ -4,7 +4,7 @@ import { createLogger } from './logger.js';
 const log = createLogger('seat-term-guard');
 type GuardStore = Pick<
   SeatStore,
-  'chatRole' | 'routeRecipient' | 'workerHold' | 'resumeRetiredWorker'
+  'chatRole' | 'routeRecipient' | 'workerHold' | 'isActiveMember' | 'resumeRetiredWorker'
 >;
 let seats: GuardStore | undefined;
 
@@ -129,6 +129,25 @@ export class SeatTermReadOnlyError extends Error {
   ) {
     super(message);
     this.name = 'SeatTermReadOnlyError';
+  }
+}
+
+/**
+ * Whether a chat is the current term or a registered worker of an active seat.
+ * An unreadable seat store is logged and treated as not a member, so ordinary
+ * chats keep their behavior.
+ */
+export function isActiveSeatMember(chatId: string): boolean {
+  try {
+    return seats?.isActiveMember(chatId) ?? false;
+  } catch (error) {
+    log.warn('Seat membership unavailable; treating the chat as ordinary', {
+      stage: 'seat_membership',
+      code: 'seat_store_unavailable',
+      chatId,
+      err: error,
+    });
+    return false;
   }
 }
 
