@@ -211,6 +211,8 @@ export function createSeatPrFeed(deps: {
       write(seat.id, `PR Watch: watch lost (${view.diagnostic?.code ?? 'unavailable'})`, (rows) => {
         const row = rows.get(key);
         if (!row || row.data.ownerChatId !== chatId) return [];
+        // A finished PR needs no Watch: a merged or closed row is final.
+        if (row.data.gate === 'merged' || row.data.gate === 'dropped') return [];
         const data: MergeQueueRow = {
           ...row.data,
           gate: row.data.gate === 'ready' ? 'waiting' : row.data.gate,
@@ -358,7 +360,17 @@ export function createSeatPrFeed(deps: {
       // A former term's rows pass to whoever now watches the PR in the seat (the
       // new term after a rotation), with their hand-set fields.
       const ownerRetired = !!owner && deps.seats.chatRole(owner)?.role === 'former_term';
-      if (owner && owner !== chatId && !ownerRetired && deps.seats.feedSeat(owner) === seatId) {
+      // An owner whose Watch was lost has no current evidence: a member still
+      // watching the PR takes the row over, keeping its hand-set fields, until
+      // the owner's Watch resumes (a worker then takes it back from the term).
+      const ownerLost = !!existing && isWatchLost(existing.data);
+      if (
+        owner &&
+        owner !== chatId &&
+        !ownerRetired &&
+        !ownerLost &&
+        deps.seats.feedSeat(owner) === seatId
+      ) {
         const term = deps.seats.seat(seatId).currentTerm?.chatId;
         if (!(owner === term && deps.seats.memberships(chatId).some((m) => m.role === 'worker')))
           return [];

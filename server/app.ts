@@ -38,7 +38,7 @@ import {
   isAuthSessionCurrent,
   isAuthenticatedOperatorSessionId,
 } from './auth.js';
-import { createApplicationPrMonitor } from './pr-monitor-application.js';
+import { createApplicationPrMonitor, installPrWatchScopeRepin } from './pr-monitor-application.js';
 import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
 import { setPrStatusSource } from './pr-status-tool.js';
 import {
@@ -490,7 +490,6 @@ import {
   getConnectionsRuntime,
   type ConnectionsRuntime,
 } from './connections-runtime.js';
-import { onGithubRepositoryScopeExtended } from './connections-store.js';
 import { getLocalCommit, isUpdateAvailable } from './git-version.js';
 import { requestPerformance, mountObservedRouter } from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
@@ -4154,27 +4153,8 @@ export const prMonitorController = createApplicationPrMonitor({
       ),
   },
 });
-// Adding a repository to a read-only GitHub connection bumps its revision:
-// Watches pinned to it follow at once (same process, after the commit). The
-// startup reconcile covers a restart in between.
-onGithubRepositoryScopeExtended((change) => {
-  const result = prMonitorController.reconcileConnectionScope(
-    'scope_extended',
-    change.connectionId,
-  );
-  log.info('PR Watch connection pins reconciled', {
-    stage: 'scope_repin',
-    code: 'pr_watch_scope_reconciled',
-    trigger: 'scope_extended',
-    connectionId: change.connectionId,
-    fromRevision: change.fromRevision,
-    toRevision: change.toRevision,
-    route: change.route,
-    repinned: result.repinned.length,
-    resumed: result.resumed.length,
-    refused: result.refused.length,
-  });
-});
+// Watches pinned to a read-only GitHub connection follow an added repository.
+installPrWatchScopeRepin(prMonitorController);
 // v008: a PR the chat's agent publishes or pushes through the managed GitHub
 // publisher is watched automatically. Best effort: failures are logged with a
 // structured diagnostic and never change the publication result.

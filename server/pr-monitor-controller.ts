@@ -102,7 +102,7 @@ export type PrMonitorScopeTrigger = 'scope_extended' | 'startup';
 export type PrMonitorScopeReconcile = {
   repinned: string[];
   resumed: string[];
-  refused: Array<{ subscriptionId: string; reason: string }>;
+  refused: Array<{ subscriptionId: string; connectionId: string; reason: string }>;
 };
 type GrantedBy = 'agent-publish' | 'operator';
 /** Application-owned registration/observation only. No browser attachment, model
@@ -666,6 +666,9 @@ export function createPrMonitorController(options: Options) {
    * (or a gap in the audit trail) stays refused. Runs after each addition and
    * once at startup, which also resumes Watches already stranded by one.
    */
+  /** Refusals already logged, by subscription, pin, reason and target revision:
+   * a retried reconcile (a busy connection at startup) never repeats them. */
+  const reportedRefusals = new Set<string>();
   function reconcileConnectionScope(
     trigger: PrMonitorScopeTrigger,
     connectionId?: string,
@@ -675,8 +678,20 @@ export function createPrMonitorController(options: Options) {
     if (closed || !audit) return result;
     const store = options.eventStore.prMonitor;
     for (const pin of store.connectionPins(connectionId)) {
-      const refuse = (reason: string, detail: Record<string, unknown> = {}) => {
-        result.refused.push({ subscriptionId: pin.subscriptionId, reason });
+      const refuse = (reason: string, detail: { currentRevision?: number } = {}) => {
+        result.refused.push({
+          subscriptionId: pin.subscriptionId,
+          connectionId: pin.connectionId,
+          reason,
+        });
+        const reported = [
+          pin.subscriptionId,
+          pin.identityRevision,
+          reason,
+          detail.currentRevision ?? '',
+        ].join('|');
+        if (reportedRefusals.has(reported)) return;
+        reportedRefusals.add(reported);
         log.warn('PR Watch was not re-pinned to its changed connection', {
           stage: 'scope_repin',
           code: 'pr_watch_scope_repin_refused',
@@ -755,6 +770,9 @@ export function createPrMonitorController(options: Options) {
       });
       if (!applied) continue;
       result.repinned.push(pin.subscriptionId);
+      // Its earlier refusals no longer apply; a new one is reported afresh.
+      for (const reported of reportedRefusals)
+        if (reported.startsWith(`${pin.subscriptionId}|`)) reportedRefusals.delete(reported);
       if (applied.resumed) result.resumed.push(pin.subscriptionId);
       log.info('PR Watch followed an added repository on its connection', {
         stage: 'scope_repin',

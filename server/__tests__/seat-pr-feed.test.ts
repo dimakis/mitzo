@@ -641,6 +641,59 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').entries[0]!.data).toMatchObject({ gate: 'merged', order: 3 });
   });
 
+  const lostObservation = (chatId: string, pr: number) =>
+    ({
+      ...observation(chatId, pr, {}, 'unavailable'),
+      refreshState: 'blocked',
+      diagnostic: {
+        code: 'connection_unavailable',
+        cause: 'connection_revision_changed',
+        stage: 'read',
+        nextRefreshAt: null,
+      },
+    }) as PrMonitorObservation;
+
+  it('never marks a merged row as watch-lost when the owner’s Watch is replayed', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 2 });
+    // Another seat member observed the merge; the row keeps its owner.
+    feed.observed(observation('t', 1, { state: 'merged', mergeCommit: 'e'.repeat(40) }, 'merged'));
+    const merged = queue('mitzo').entries[0]!;
+    expect(merged.data).toMatchObject({ gate: 'merged', ownerChatId: 'w', order: 2 });
+    // The owner's stored unavailable Watch is replayed at startup.
+    const revision = queue('mitzo').revision;
+    feed.sync([lostObservation('w', 1)]);
+    expect(queue('mitzo').revision).toBe(revision);
+    expect(queue('mitzo').entries[0]!.data.gateLabel).toBeUndefined();
+  });
+
+  it('lets a live seat watcher take over a row whose owner lost its Watch, keeping hand-set fields', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 4, note: 'next to land' });
+    feed.observed(lostObservation('w', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', gateReady: false });
+    // The term still watches the PR: its live evidence takes the row over.
+    feed.observed(observation('t', 1));
+    const row = queue('mitzo').entries[0]!.data;
+    expect(row).toMatchObject({
+      ownerChatId: 't',
+      order: 4,
+      note: 'next to land',
+      gate: 'ready',
+      gateReady: true,
+    });
+    expect(row.gateLabel).not.toMatch(/^PR Watch lost/);
+    // The worker's Watch resumes: a worker takes its PR back from the term.
+    feed.observed(observation('w', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', order: 4 });
+  });
+
   it('closes a deleted chat’s rows through the real PR Watch store and on deletion', () => {
     worker('mitzo', 'w');
     const events = new EventStore(':memory:');

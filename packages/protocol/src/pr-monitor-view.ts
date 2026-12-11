@@ -383,16 +383,23 @@ function connectionLostControl(
         state: 'unavailable',
         label: 'Connection changed',
         detail:
-          'Watch stopped reading: its GitHub connection changed after this Watch started (not just an added repository), so Renew cannot resume it. Review the change in Connections.',
+          'Watch stopped reading: its GitHub connection changed after this Watch started (not just an added repository), so Renew cannot resume it. Review the change in Connections, or stop watching.',
         expiresAt,
       }
     : {
         state: 'unavailable',
         label: 'Connection unavailable',
         detail:
-          'Watch stopped reading: its GitHub connection was revoked, archived or reassigned, or no longer covers this repository. Review it in Connections.',
+          'Watch stopped reading: its GitHub connection was unavailable. If it is back, Renew resumes the Watch; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
         expiresAt,
       };
+}
+/** Stop always stays possible (revocation needs no connection). Renew is
+ * offered only when no recorded cause rules it out. */
+function connectionLostAction(diagnostic: PrMonitorProjectionView['diagnostic']): PrWatchAction {
+  return diagnostic?.cause === PR_MONITOR_CONNECTION_REVISION_CHANGED
+    ? watchAction('on')
+    : watchAction('expired');
 }
 
 export function describePrMonitor(view: PrMonitorProjectionView, now: number): PrMonitorStatus {
@@ -642,7 +649,7 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     }),
     freshness,
     watch,
-    watchAction: watchAction(watch.state),
+    watchAction: connectionLost ? connectionLostAction(diagnostic) : watchAction(watch.state),
     autoFix,
     mergeWhenReady,
     delivery,
