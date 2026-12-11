@@ -997,6 +997,8 @@ export type SeatWorkerFlushOutcome = 'fresh' | 'stale' | 'skipped';
  * planned: handover built, nothing created yet.
  * launching: the new chat is being prepared (its launch identity is retained).
  * term_committed: the new chat holds the seat; check-ins may not have moved yet.
+ * worker_committed (workers only): the successor is the worker (row, lineage and
+ *   Merge queue owners moved in one transaction); moves may not have landed yet.
  * completed: check-ins, PR Watch and routing follow the new term.
  * superseded: another term took the seat first; this rotation holds nothing.
  */
@@ -1006,6 +1008,7 @@ export const SeatRotationState = z.enum([
   'planned',
   'launching',
   'term_committed',
+  'worker_committed',
   'completed',
   'superseded',
 ]);

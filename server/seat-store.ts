@@ -2458,6 +2458,32 @@ export class SeatStore {
       .immediate();
   }
 
+  /**
+   * The newest successor of a rotated worker (cycle-guarded, 20 hops at most),
+   * or null when it has none. A cycle or an over-long chain is logged and
+   * resolves to null, so the message is delivered to the original address.
+   */
+  private lineageEnd(chatId: string): string | null {
+    const seen = new Set([chatId]);
+    let current = this.workerSuccessor(chatId);
+    if (!current) return null;
+    for (let hops = 1; ; hops++) {
+      const next = this.workerSuccessor(current);
+      if (!next) return current;
+      if (seen.has(next) || hops >= 20) {
+        repositoryLog.warn('Worker lineage is cyclic or too long; delivering unchanged', {
+          stage: 'seat_route',
+          code: 'worker_lineage_unroutable',
+          chatId,
+          hops,
+        });
+        return null;
+      }
+      seen.add(current);
+      current = next;
+    }
+  }
+
   /** The chat that continues this worker after a rotation, or null. */
   workerSuccessor(chatId: string): string | null {
     return this.lineageRow(chatId)?.successorChatId ?? null;
@@ -2590,6 +2616,131 @@ export class SeatStore {
   }
 
   /**
+   * Commit a worker rotation (docs/features/worker-rotation.md, "Commit:
+   * SeatStore.succeedWorker"), in one transaction, synchronously before the
+   * successor's first command: the successor's Workers row (the predecessor's
+   * as of now, reporting to the seat's current term), the predecessor's row
+   * closed, lineage, and every Merge queue row it owned re-owned with its hand
+   * fields. Written by the `rotation` author under the rotation's request id.
+   *
+   * Refused with `worker_rotation_conflict`, writing nothing, only when who
+   * the worker is changed: the predecessor is no worker of the seat any more,
+   * it already has a successor, or the successor is already a seat member.
+   * An exact repeat (a launcher resume calling onPrepared again) replays.
+   */
+  succeedWorker(input: { rotationId: string; successorChatId: string }): {
+    status: 'committed' | 'replayed';
+    rotation: SeatRotation;
+  } {
+    return this.db
+      .transaction(() => {
+        const rotation = this.rotation(input.rotationId);
+        const { seat: seatId, fromChatId: from } = rotation;
+        const to = input.successorChatId;
+        if (
+          rotation.subject === 'worker' &&
+          ['worker_committed', 'completed'].includes(rotation.state) &&
+          rotation.newChatId === to
+        )
+          return { status: 'replayed' as const, rotation };
+        if (rotation.subject !== 'worker' || rotation.state !== 'launching')
+          throw new SeatError('seat_rotation_conflict', 'The rotation is not launching', {
+            rotationId: rotation.id,
+            state: rotation.state,
+          });
+        const seat = this.seat(seatId);
+        this.assertActive(seat);
+        const conflict = (message: string) =>
+          new SeatError('worker_rotation_conflict', message, {
+            seat: seat.id,
+            chatId: from,
+            rotationId: rotation.id,
+          });
+        const predecessor = this.ledger(seat.id, 'workers').entries.find((row) => row.key === from);
+        if (!predecessor) throw conflict('The worker left the seat before its successor started');
+        if (this.workerSuccessor(from)) throw conflict('This worker already has a successor');
+        if (this.memberships(to).some((entry) => entry.role !== 'former_term'))
+          throw conflict('The successor chat is already a seat member');
+        // The commit's request id (term_request_id holds it for workers).
+        const requestId = this.rotationPlan(rotation.id).termRequestId;
+        const kept = predecessor.data;
+        this.append({
+          seatId: seat.id,
+          ledger: 'workers',
+          chatId: ROTATION_AUTHOR,
+          system: ROTATION_AUTHOR,
+          expectedRevision: this.ledgerRevisions(seat.id).workers,
+          requestId,
+          source: `Worker rotation ${rotation.handoverId}: ${from} → ${to}`,
+          entries: [
+            {
+              key: to,
+              ...(predecessor.label ? { label: predecessor.label } : {}),
+              data: {
+                chatId: to,
+                role: kept.role,
+                owns: kept.owns,
+                ...(kept.task !== undefined ? { task: kept.task } : {}),
+                ...(kept.telosItemId !== undefined ? { telosItemId: kept.telosItemId } : {}),
+                ...(kept.prs !== undefined ? { prs: kept.prs } : {}),
+                ...(kept.nextStep !== undefined ? { nextStep: kept.nextStep } : {}),
+                ...(kept.branches !== undefined ? { branches: kept.branches } : {}),
+                ...(kept.landing !== undefined ? { landing: kept.landing } : {}),
+                ...(kept.openFindings !== undefined ? { openFindings: kept.openFindings } : {}),
+                state: 'busy',
+                ...(seat.currentTerm ? { reportsTo: seat.currentTerm.chatId } : {}),
+                lastReport: `Successor of ${from} (handover ${rotation.handoverId})`,
+              },
+            },
+            { key: from, op: 'close' },
+          ],
+        });
+        // Re-owned with the row close, so membership reconciliation never
+        // closes them (9 Dec 13:03Z: seven rows lost their hand fields).
+        const owned = this.ledger(seat.id, 'merge_queue').entries.filter(
+          (row) => row.data.ownerChatId === from,
+        );
+        if (owned.length)
+          this.append({
+            seatId: seat.id,
+            ledger: 'merge_queue',
+            chatId: ROTATION_AUTHOR,
+            system: ROTATION_AUTHOR,
+            expectedRevision: this.ledgerRevisions(seat.id).merge_queue,
+            requestId: derivedRequestId(`${requestId}:merge_queue`),
+            source: `Worker rotation ${rotation.handoverId}: PRs follow ${to}`,
+            entries: owned.map((row) => ({ key: row.key, data: { ...row.data, ownerChatId: to } })),
+          });
+        this.db
+          .prepare(
+            `INSERT INTO seat_worker_lineage
+               (seat_id, from_chat_id, to_chat_id, rotation_id, reason, at, row, resumed_at, resumed_by)
+             VALUES (?,?,?,?,'rotation',?,?,NULL,NULL)
+             ON CONFLICT(from_chat_id) DO UPDATE SET seat_id=excluded.seat_id,
+               to_chat_id=excluded.to_chat_id, rotation_id=excluded.rotation_id,
+               reason='rotation', at=excluded.at, row=excluded.row, resumed_at=NULL, resumed_by=NULL
+             WHERE seat_worker_lineage.to_chat_id IS NULL`,
+          )
+          .run(
+            seat.id,
+            from,
+            to,
+            rotation.id,
+            this.now(),
+            JSON.stringify({ data: predecessor.data, label: predecessor.label }),
+          );
+        return {
+          status: 'committed' as const,
+          rotation: this.updateRotation(rotation.id, 'launching', {
+            state: 'worker_committed',
+            newChatId: to,
+          }),
+        };
+      })
+      .immediate();
+  }
+
+  /**
    * Hand Merge queue rows a worker owns to another member of the seat (a
    * worker or its term), keeping every hand-set field. Used when the owner is
    * offline past the seat's idle period and a live member watches the PR.
@@ -2659,8 +2810,20 @@ export class SeatStore {
     if (named) seatId = address.slice(SEAT_ADDRESS_PREFIX.length);
     else {
       const role = this.chatRole(address);
-      // Only a former term forwards to the seat's term; a retired worker is
-      // delivered unchanged (its successor, if any, is reached through lineage).
+      // A rotated worker forwards to the live end of its lineage; one retired
+      // while idle has no successor and is delivered unchanged.
+      if (role?.role === 'former_worker') {
+        const end = this.lineageEnd(address);
+        return end
+          ? {
+              seat: role.seat,
+              term: role.currentTerm ?? 0,
+              chatId: end,
+              forwardedFrom: address,
+            }
+          : null;
+      }
+      // A former term forwards to the seat's term.
       if (role?.role !== 'former_term') return null;
       seatId = role.seat;
     }
