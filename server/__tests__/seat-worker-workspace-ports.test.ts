@@ -24,9 +24,14 @@ function fixture(
       },
     ),
     returnFromRotation: vi.fn((input: { assertChildUnused(child: string): void }) => {
-      input.assertChildUnused('child');
+      try {
+        input.assertChildUnused('child');
+      } catch (error) {
+        throw new WorkspaceTransferError('owner_running', 'not stopped', { cause: error });
+      }
       return {};
     }),
+    markRotationReturnPending: vi.fn(),
     get: vi.fn(() => ({ directory: '/tasks/repo-ws-1' })),
   };
   const deps = {
@@ -143,6 +148,17 @@ describe('the worker workspace port', () => {
       transfer: { phase: 'returned', toConversationId: 'child' },
     });
     f.port.giveBack({ holder: 'r-1', workspaceId: 'ws-1' });
+    expect(f.deps.returnAdoption).toHaveBeenCalledTimes(2);
+    // A child that is not proven stopped keeps the tree as a pending return.
+    f.deps.assertUnused.mockImplementation(() => {
+      throw new Error('uncertain command');
+    });
+    expect(() => f.port.giveBack({ holder: 'r-1', workspaceId: 'ws-1' })).toThrow(
+      WorkspaceTransferError,
+    );
+    expect(f.workspaces.markRotationReturnPending).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: 'ws-1', holder: 'r-1', reason: 'uncertain command' }),
+    );
     expect(f.deps.returnAdoption).toHaveBeenCalledTimes(2);
     await f.port.gitState('ws-1');
     expect(f.deps.gitState).toHaveBeenCalledWith('/tasks/repo-ws-1');

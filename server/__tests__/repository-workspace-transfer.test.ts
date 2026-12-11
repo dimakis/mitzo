@@ -326,4 +326,57 @@ describe('worker rotation workspace custody', () => {
       successorChatId: PRED,
     });
   });
+
+  it('keeps a pending return with the refused child, which runs nothing, until the give-back completes', async () => {
+    const f = await claimedTask();
+    await f.release();
+    f.adopt();
+    const pending = f.service.markRotationReturnPending({
+      workspaceId: f.id,
+      holder: HOLDER,
+      reason: 'uncertain command',
+      now: 2_000,
+    });
+    expect(pending.transfer).toMatchObject({
+      phase: 'adopted',
+      returnPending: { reason: 'uncertain command', at: 2_000 },
+    });
+    // Idempotent: the first reason is kept.
+    expect(
+      f.service.markRotationReturnPending({
+        workspaceId: f.id,
+        holder: HOLDER,
+        reason: 'other',
+        now: 3_000,
+      }).transfer?.returnPending,
+    ).toEqual({ reason: 'uncertain command', at: 2_000 });
+    // The child still holds custody but no command is admitted for it...
+    expect(f.service.getForConversation(SUCC)?.id).toBe(f.id);
+    expect(() => f.service.getHostReservation(f.reservation(SUCC, 'e'.repeat(64)))).toThrow(
+      /workspace_return_pending/,
+    );
+    // ...and the predecessor stays refused, naming the child.
+    expect(refusal(() => f.service.getHostReservation(f.reservation(PRED)))).toMatchObject({
+      code: 'workspace_transferred',
+      successorChatId: SUCC,
+    });
+    const returned = f.service.returnFromRotation({
+      workspaceId: f.id,
+      holder: HOLDER,
+      assertChildUnused: () => {},
+      now: 4_000,
+    });
+    expect(returned.transfer).toMatchObject({ phase: 'returned', returnedAt: 4_000 });
+    expect(returned.transfer?.returnPending).toBeUndefined();
+    expect(f.service.getForConversation(PRED)?.id).toBe(f.id);
+    // Only an adopted successor of this rotation can hold a pending return.
+    expect(() =>
+      f.service.markRotationReturnPending({
+        workspaceId: f.id,
+        holder: HOLDER,
+        reason: 'late',
+        now: 5_000,
+      }),
+    ).toThrow(WorkspaceTransferError);
+  });
 });

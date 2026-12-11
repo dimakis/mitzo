@@ -86,9 +86,10 @@ export interface WorkerWorkspaceRecord {
   /** Why the successor starts fresh (a stable code). */
   reason: string | null;
   /** released: custody moved to the rotation; recorded: git state frozen;
-   * returned: given back before a commit; fallback: never moved; stranded:
-   * the give-back was refused because the successor already ran (final). */
-  step: 'released' | 'recorded' | 'returned' | 'fallback' | 'stranded';
+   * returned: given back before a commit; fallback: never moved. */
+  step: 'released' | 'recorded' | 'returned' | 'fallback';
+  /** A prepared child refused before the commit: closed only once custody returned. */
+  pendingChild?: string;
   git: WorkerGitState | { error: string } | null;
   /** The successor's launch refused the adoption; the next attempt starts fresh. */
   refused?: string;
@@ -3284,7 +3285,7 @@ export class SeatStore {
         .prepare(
           `SELECT * FROM seat_rotations WHERE subject='worker' AND state IN ('superseded','deferred')
             AND json_extract(workspace, '$.mode')='transferred'
-            AND json_extract(workspace, '$.step') NOT IN ('returned','stranded')`,
+            AND json_extract(workspace, '$.step')<>'returned'`,
         )
         .all() as RotationRow[]
     ).map(rotation);

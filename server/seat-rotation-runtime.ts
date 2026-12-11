@@ -201,6 +201,12 @@ export function createSeatWorkerRotationPorts(deps: {
         'The worker rotation no longer needs this flush prompt.',
       );
     },
+    stopChat(chatId) {
+      // Step 1 of a refused successor's give-back: its runtime only. The chat
+      // is marked closed (closeChat) only after custody returned.
+      const live = deps.findLive(chatId);
+      if (live) deps.abort(live.clientId);
+    },
     closeChat(chatId, reason) {
       const live = deps.findLive(chatId);
       if (live) deps.abort(live.clientId);
@@ -261,6 +267,7 @@ export function createSeatWorkerWorkspacePorts(deps: {
     | 'preflightRotationRelease'
     | 'releaseForRotation'
     | 'returnFromRotation'
+    | 'markRotationReturnPending'
     | 'rotationCustody'
     | 'get'
   >;
@@ -340,11 +347,27 @@ export function createSeatWorkerWorkspacePorts(deps: {
       // The adopted successor, if any. Also when custody was already returned
       // (a retry after a crash), so its event-store adoption is repaired too.
       const child = deps.workspaces().rotationCustody(holder)?.transfer?.toConversationId ?? null;
-      deps.workspaces().returnFromRotation({
-        workspaceId,
-        holder,
-        assertChildUnused: (chatId) => deps.assertUnused(chatId),
-      });
+      const now = deps.now?.() ?? Date.now();
+      try {
+        deps.workspaces().returnFromRotation({
+          workspaceId,
+          holder,
+          assertChildUnused: (chatId) => deps.assertUnused(chatId),
+          now,
+        });
+      } catch (error) {
+        // The refused successor is not proven stopped: it keeps the tree,
+        // runs nothing, and the give-back is retried (Workspace transfer, step 4).
+        if (error instanceof WorkspaceTransferError && error.code === 'owner_running')
+          deps.workspaces().markRotationReturnPending({
+            workspaceId,
+            holder,
+            reason:
+              error.cause instanceof Error ? error.cause.message : 'The successor is not stopped',
+            now,
+          });
+        throw error;
+      }
       // Custody first: a crash here leaves the event store's adoption active,
       // which refuses any other adoption of the tree (fail closed).
       if (child) deps.returnAdoption(child);

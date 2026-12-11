@@ -87,6 +87,7 @@ let inspect: ReturnType<
 >;
 let resume: ReturnType<typeof vi.fn<(launch: SeatTermLaunch) => Promise<void>>>;
 let closeChat: ReturnType<typeof vi.fn<(chatId: string, reason: string) => void>>;
+let stopChat: ReturnType<typeof vi.fn<(chatId: string) => void>>;
 let ports: SeatRotationPorts;
 let service: SeatRotationService;
 const SUCCESSOR = 'w1-next';
@@ -120,6 +121,7 @@ beforeEach(() => {
   inspect = vi.fn();
   resume = vi.fn(prepares);
   closeChat = vi.fn();
+  stopChat = vi.fn();
   ports = {
     seats,
     launcher: { configure: vi.fn(() => ({ account: 'same' })), start, inspect, resume },
@@ -143,6 +145,7 @@ beforeEach(() => {
       flushState: (id) => flushStates.get(id) ?? 'absent',
       cancelFlush: vi.fn(),
       closeChat,
+      stopChat,
       workspace: custody.port,
     },
     now: () => clock.value,
@@ -399,22 +402,89 @@ describe('a give-back that fails or is interrupted', () => {
     expect(custody.owner).toEqual({ kind: 'chat', id: SUCCESSOR });
     expect(start.mock.calls.at(-1)![0].workspace?.holder).toBe(`${rotation.id}:attempt-2`);
   });
+});
 
-  it('leaves the tree with a successor that already ran (stranded), reported once and never retried', async () => {
+describe('a child that adopted the workspace, then was refused before the commit', () => {
+  /** The launch adopts; then the term removes the worker, so the commit
+   * refuses (worker_rotation_conflict) and the rotation is superseded. */
+  const adoptedThenRefused = async () => {
     const rotation = await flushed();
-    start.mockImplementationOnce(async () => {
-      throw new Error('launch failed');
+    start.mockImplementationOnce(async (launch) => {
+      custody.adopt(launch, SUCCESSOR);
+      seats.append({
+        seatId: 'cos',
+        ledger: 'workers',
+        chatId: 'term-1',
+        expectedRevision: seats.ledger('cos', 'workers').revision,
+        requestId: randomUUID(),
+        source: 'term removes the worker',
+        entries: [{ key: 'w1', op: 'close' }],
+      });
+      launch.onPrepared(SUCCESSOR);
     });
     await service.tick();
+    return rotation;
+  };
+
+  it('stops the child, gives the tree back, and only then closes the child', async () => {
+    const rotation = await adoptedThenRefused();
+    expect(seats.rotation(rotation.id).state).toBe('superseded');
+    expect(custody.owner).toEqual({ kind: 'chat', id: 'w1' });
+    expect(seats.workerWorkspace(rotation.id)).toMatchObject({ step: 'returned' });
+    const stop = stopChat.mock.invocationCallOrder.at(-1)!;
+    const giveBack = vi.mocked(custody.port.giveBack).mock.invocationCallOrder.at(-1)!;
+    const close = closeChat.mock.invocationCallOrder.at(-1)!;
+    expect(stopChat).toHaveBeenCalledWith(SUCCESSOR);
+    expect(closeChat).toHaveBeenCalledWith(SUCCESSOR, expect.any(String));
+    expect(stop).toBeLessThan(giveBack);
+    expect(giveBack).toBeLessThan(close);
+  });
+
+  it('keeps the tree with the unclosed child while the proof fails (returnPending), then completes', async () => {
     vi.mocked(custody.port.giveBack).mockImplementation(() => {
-      throw new WorkspaceTransferError('owner_running', 'the successor already ran');
+      throw new WorkspaceTransferError('owner_running', 'The successor is not stopped', {
+        cause: new Error('uncertain command'),
+      });
     });
-    service.cancelWorkerRotation('cos', 'w1');
+    const rotation = await adoptedThenRefused();
     await service.tick();
     await service.tick();
-    expect(custody.port.giveBack).toHaveBeenCalledTimes(1);
-    expect(seats.workerWorkspace(rotation.id)).toMatchObject({ step: 'stranded' });
-    expect(String(workspaceIncidents()[0]!.data.action)).toContain('already ran');
+    // Custody stays with the child; the child is not closed; one Incident names both.
+    expect(custody.owner).toEqual({ kind: 'chat', id: SUCCESSOR });
+    expect(closeChat).not.toHaveBeenCalled();
+    expect(seats.workerWorkspace(rotation.id)).toMatchObject({
+      step: 'recorded',
+      pendingChild: SUCCESSOR,
+    });
+    const incidents = workspaceIncidents();
+    expect(incidents).toHaveLength(1);
+    expect(String(incidents[0]!.data.incident)).toContain(SUCCESSOR);
+    expect(String(incidents[0]!.data.incident)).toContain('uncertain command');
+    expect(String(incidents[0]!.data.action)).toContain('w1');
+    // Each tick retakes the proof; once it holds, steps 3-4 complete.
+    expect(vi.mocked(custody.port.giveBack).mock.calls.length).toBeGreaterThanOrEqual(3);
+    vi.mocked(custody.port.giveBack).mockImplementation(({ holder }) => {
+      if (holder !== rotation.id) throw Error('not ours');
+      custody.owner = { kind: 'chat', id: 'w1' };
+    });
+    await service.tick();
+    expect(custody.owner).toEqual({ kind: 'chat', id: 'w1' });
+    expect(closeChat).toHaveBeenCalledWith(SUCCESSOR, expect.any(String));
+    expect(seats.workerWorkspace(rotation.id)).toMatchObject({ step: 'returned' });
+  });
+
+  it('adopted → refused: a restart before the give-back completes it through the rotation', async () => {
+    vi.mocked(custody.port.giveBack).mockImplementationOnce(() => {
+      throw new Error('process died');
+    });
+    const rotation = await adoptedThenRefused();
+    expect(custody.owner).toEqual({ kind: 'chat', id: SUCCESSOR });
+    expect(closeChat).not.toHaveBeenCalled();
+    restart();
+    await service.tick();
+    expect(custody.owner).toEqual({ kind: 'chat', id: 'w1' });
+    expect(closeChat).toHaveBeenCalledTimes(1);
+    expect(seats.workerWorkspace(rotation.id)).toMatchObject({ step: 'returned' });
   });
 });
 

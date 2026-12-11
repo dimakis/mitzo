@@ -83,6 +83,13 @@ export const workspaceTransferSchema = z.strictObject({
         .optional(),
     })
     .optional(),
+  /** A refused successor holds the tree but could not be proven stopped: it
+   * runs nothing, and the give-back is retried until the proof holds. */
+  returnPending: z
+    .strictObject({ reason: z.string().min(1).max(240), at: z.number().int().nonnegative() })
+    .optional(),
+  /** When custody returned to the predecessor (phase `returned`). */
+  returnedAt: z.number().int().nonnegative().optional(),
   /** Chats that held this tree before: their retained references (session
    * cwd) never block the current owner's retirement, and each is refused
    * with `workspace_transferred`. */

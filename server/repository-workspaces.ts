@@ -2246,9 +2246,11 @@ export class RepositoryWorkspaces {
     workspaceId: string;
     holder: string;
     assertChildUnused(childConversationId: string): void;
+    now?: number;
   }): RepositoryWorkspace {
     this.assertAvailable();
     const id = input.workspaceId;
+    const returnedAt = input.now ?? Date.now();
     return this.db
       .transaction(() => {
         const raw = this.db
@@ -2276,7 +2278,7 @@ export class RepositoryWorkspaces {
           next = {
             ...record,
             primaryDisposition: disposition,
-            transfer: workspaceTransferSchema.parse({ ...transfer, phase: 'returned' }),
+            transfer: workspaceTransferSchema.parse({ ...transfer, phase: 'returned', returnedAt }),
           };
         } else {
           const child = transfer.toConversationId;
@@ -2294,6 +2296,7 @@ export class RepositoryWorkspaces {
           const rest: RepositoryWorkspace = { ...record };
           delete rest.ordinaryFirstReservation;
           const { prior, ...kept } = transfer;
+          delete kept.returnPending;
           next = {
             ...rest,
             binding: prior.binding,
@@ -2303,6 +2306,7 @@ export class RepositoryWorkspaces {
             transfer: workspaceTransferSchema.parse({
               ...kept,
               phase: 'returned',
+              returnedAt,
               formerConversationIds: [
                 ...new Set([
                   ...transfer.formerConversationIds.filter((chat) => chat !== from),
@@ -2324,6 +2328,57 @@ export class RepositoryWorkspaces {
             'another_owner',
             'The predecessor already owns another workspace',
           );
+        return next;
+      })
+      .immediate();
+  }
+  /**
+   * Step 4 when the refused successor cannot be proven stopped: custody stays
+   * with it, recorded as `returnPending` with the reason, and the successor's
+   * admission is refused meanwhile so it writes nothing. The give-back is
+   * retried until the proof holds. Idempotent (the first reason is kept).
+   */
+  markRotationReturnPending(input: {
+    workspaceId: string;
+    holder: string;
+    reason: string;
+    now: number;
+  }): RepositoryWorkspace {
+    this.assertAvailable();
+    const id = input.workspaceId;
+    return this.db
+      .transaction(() => {
+        const raw = this.db
+          .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
+          .get(id) as { record: string; conversation_id: string | null } | undefined;
+        if (!raw) throw new WorkspaceTransferError('no_workspace', 'The workspace is unknown');
+        const record = this.getHostRecord(id);
+        const transfer = record.transfer;
+        if (
+          !transfer ||
+          transfer.holder !== input.holder ||
+          transfer.phase !== 'adopted' ||
+          raw.conversation_id !== transfer.toConversationId
+        )
+          throw new WorkspaceTransferError(
+            'workspace_locked',
+            'Only an adopted successor of this rotation can hold a pending return',
+          );
+        if (transfer.returnPending) return record;
+        const next: RepositoryWorkspace = {
+          ...record,
+          transfer: workspaceTransferSchema.parse({
+            ...transfer,
+            returnPending: { reason: input.reason.slice(0, 240), at: input.now },
+          }),
+        };
+        const changed = this.db
+          .prepare(
+            'UPDATE repository_workspaces SET record=? WHERE id=? AND record=? AND conversation_id=?',
+          )
+          .run(JSON.stringify(next), id, raw.record, raw.conversation_id);
+        if (changed.changes !== 1)
+          throw new WorkspaceTransferError('another_owner', 'Workspace custody changed');
         return next;
       })
       .immediate();
@@ -3784,6 +3839,16 @@ export class RepositoryWorkspaces {
       throw refuse('host_reservation.retired', 'Repository task is archived or retiring');
     const transferred = transferRefusal(record, expected.conversationId);
     if (transferred) throw annotateAuthorityFailure(transferred, 'host_reservation.transferred');
+    // A refused successor that still holds the tree until it is proven
+    // stopped runs nothing: its custody is only waiting to return.
+    if (
+      record.transfer?.returnPending &&
+      record.transfer.toConversationId === expected.conversationId
+    )
+      throw refuse(
+        'host_reservation.return_pending',
+        'workspace_return_pending: this chat was refused as a rotation successor; its workspace returns to the predecessor',
+      );
     if (primaryConversation(record) !== expected.conversationId)
       throw refuse(
         'host_reservation.custody',
