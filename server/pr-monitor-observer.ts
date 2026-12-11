@@ -11,7 +11,11 @@ import type {
 import { GITHUB_READ_BACKGROUND_BURST, type EventStore } from './event-store.js';
 import { createLogger } from './logger.js';
 import { prMonitorAuthors, type PrMonitorAuthorPolicy } from './pr-monitor-author-policy.js';
-import { incomplete, prMonitorIncompleteCause } from './pr-monitor-incomplete.js';
+import {
+  incomplete,
+  knownFailureCause,
+  prMonitorIncompleteCause,
+} from './pr-monitor-incomplete.js';
 const log = createLogger('pr-monitor');
 
 const ref = z.string().min(1).max(200);
@@ -654,7 +658,7 @@ export class PrMonitorObserver {
               known ?? 'incomplete',
               known?.endsWith('unavailable') ? null : 60000,
               known
-                ? {}
+                ? knownFailureCause(error)
                 : {
                     cause: 'unclassified',
                     ...prMonitorIncompleteCause(error),

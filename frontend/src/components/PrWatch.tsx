@@ -724,7 +724,8 @@ export function PrWatchSection({
       )}
       {sorted.map((status) => {
         const projection = byKey.get(status.key)!;
-        const canStop = ['on', 'paused', 'expired'].includes(status.watch.state);
+        // Follows the Watch action, so a Watch that lost its connection keeps Stop.
+        const canStop = status.watchAction.kind === 'stop' || status.watchAction.kind === 'renew';
         return (
           <div key={status.key}>
             <PrWatchRow
