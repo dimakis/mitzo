@@ -633,10 +633,24 @@ stash list`). It cleans, resets, checks out or stashes nothing. The record
      The swap matches on the child's `conversation_id` and runs only with the
      child proven stopped: the stopped-owner proof of step 1 (no live
      runtime, no dispatching or uncertain command, no admitted turn), and
-     its first command never admitted. The refusal path performs the
-     give-back before it closes the child and reports it in the Incident. A
+     its first command never admitted. The refusal path runs in this order:
+     (1) stop the child's runtime through the ordinary close path; (2) take
+     the stopped-owner proof; (3) give custody back to the predecessor; (4)
+     only then mark the child closed and report it in the Incident. A
      superseded rotation is never retried, so it cannot rely on a later
      retry to return the tree.
+
+     **If the proof fails** (for example an uncertain command, or a runtime
+     that does not stop), custody is not moved and the child is not closed.
+     The workspace stays held by the child, recorded as `transfer.returnPending`
+     with the failing reason. One Incident (key `worker-workspace-<handover>`)
+     names the child, the predecessor and the reason. The predecessor stays
+     refused with `workspace_transferred`, naming the child. Each rotation tick
+     retakes the proof and completes steps 3–4 once it holds; the child runs no
+     command meanwhile (its first command is refused). The operator can also
+     resolve it from the Incident. This keeps one writer per tree: the
+     workspace is never released while its holder might still write, and it is
+     never left with a closed chat.
 
    `transfer` records each step, including `returnedAt`. A restart reads it
    and resumes from the recorded step, including an interrupted give-back. It
@@ -701,7 +715,11 @@ the same custody operation applies.
 - a child that adopted the workspace, then has its `onPrepared` refused
   (rotation `deferred` or `superseded`) or hits a `succeedWorker` conflict →
   after the child is proven stopped, custody returns child → predecessor, and
-  the predecessor is not left blocked with `workspace_transferred`;
+  the predecessor is not left blocked with `workspace_transferred`. The order
+  is stop, proof, give-back, close; if the proof fails (an uncertain
+  command), custody stays with the unclosed child (`returnPending`), one
+  Incident is opened, and a later tick completes the give-back once the proof
+  holds;
 - one restart between each pair of steps 2–4 resumes through the rotation
   only, without a double release or an unowned workspace, and no other owner
   can claim a workspace a rotation holds;
