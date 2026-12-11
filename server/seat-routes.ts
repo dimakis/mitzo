@@ -604,6 +604,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         status: rotation?.status(id) ?? null,
         available: !!rotation,
         receipts: deps.seats.rotationReceipts(id),
+        workerReceipts: deps.seats.workerRotationReceipts(id),
         checkIns: deps.seats.checkInCounts(id),
       });
     } catch (error) {
@@ -624,6 +625,23 @@ export function seatRouter(deps: SeatRouteDeps) {
       res.status(202).json(rotation.startNow(id, login));
     } catch (error) {
       fail(res, error, 'seat_rotation_start', id);
+    }
+  });
+  /** Cancel rotation (Needs you, worker held): supersedes the worker's open
+   * rotation and releases its hold at once. Operator only; never automatic. */
+  router.post('/:id/workers/:chatId/rotation/cancel', (req, res) => {
+    const { id } = seatParams.parse(req.params);
+    const chatId = String(req.params.chatId ?? '');
+    const rotation = deps.rotation?.();
+    if (!rotation)
+      return res.status(503).json({ status: 'failed', code: 'seat_rotation_unavailable' });
+    if (!operatorLogin(res))
+      return res.status(403).json({ status: 'refused', code: 'operator_login_required' });
+    try {
+      res.json(rotation.cancelWorkerRotation(id, chatId));
+      deps.changed?.(id);
+    } catch (error) {
+      fail(res, error, 'worker_rotation_cancel', id);
     }
   });
   router.post('/:id/snapshot', (req, res) => {

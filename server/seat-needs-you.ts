@@ -159,6 +159,9 @@ export function needsYouView(input: {
    * watches (seat-worker-retirement.ts); a separate source, so a failure here
    * never hides merge-ready items. */
   orphanedItems?: (now: number) => NeedsYouItem[];
+  /** Workers held 15 min or more for a rotation whose successor cannot start
+   * (seat-rotation.ts heldWorkerItems); its own source, like orphanedItems. */
+  heldItems?: (now: number) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -195,6 +198,17 @@ export function needsYouView(input: {
     log.error('Orphaned-PR items unavailable for Needs you', {
       stage: 'needs_you',
       code: 'orphaned_prs_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  try {
+    seatItems = seatItems.concat(input.heldItems?.(now) ?? []);
+  } catch (error) {
+    unavailable.push('worker_held');
+    log.error('Held-worker items unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'worker_held_unavailable',
       seatId: input.seatId,
       error: error instanceof Error ? error.message : String(error),
     });

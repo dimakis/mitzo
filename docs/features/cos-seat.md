@@ -1053,6 +1053,58 @@ production.
   `resumable`.
 - **Archived seat.** Open worker rotations of an archived seat are superseded.
 
+## Worker rotation: successor, commit and receipt (S3b, part B1)
+
+The worker subject now runs past the flush, still inert: composition passes
+`workerRotation: true` to `createSeatRotationRuntime` only in the activation
+commit, and without it no worker is evaluated. The successor starts in a
+fresh workspace. Transferring the predecessor's workspace is part B2, which
+reverses decision 5 and adds a custody operation.
+
+- **Preflight before any flush.** A due worker is planned only when its
+  successor could launch: an operator login for the seat and a reusable
+  configuration (`launcher.configure`). Otherwise nothing is flushed or held,
+  and one Incident per worker and cause (`worker-rotation-unavailable-<chat>`:
+  `login_required` or `launch_unavailable`) stays open until it can launch.
+- **Launch.** After the flush, `buildWorkerHandover` (server/worker-handoff.ts)
+  is frozen with the configuration, and the term launcher starts the
+  successor, titled `<seat> worker · <role>`. A launch not running in this
+  process is inspected, never relaunched blindly (`accepted`/`admitted`
+  commit and finish; `in_flight` waits, stalled after 15 min; `resumable`
+  resumes; `blocked` takes the failure path). Failures retry 1, 2, 5, 10, 15,
+  then every 30 min, with the predecessor still the worker, held.
+- **Commit.** `onPrepared` calls `SeatStore.succeedWorker` before the first
+  command: in one transaction the successor gets the predecessor's row as of
+  now (`reportsTo` = the current term, `state: busy`, `lastReport: Successor
+of <pred> (handover h-…)`), the predecessor's row closes, rotation lineage
+  is recorded and its Merge queue rows are re-owned with their hand fields
+  (state `worker_committed`). It refuses (`worker_rotation_conflict`) only if
+  the worker left, already has a successor, or the successor is already a
+  member; the rotation is then superseded for good and the prepared chat is
+  closed and listed in the Incident. A deferred or superseded rotation refuses
+  its prepared chat the same way. A repeated `onPrepared` replays.
+- **Moves and receipt.** PR Watch, timers and queued messages move to the
+  successor; a pending PR Watch bind is retried each tick, with an Incident
+  after 30 min. The receipt adds `subject: 'worker'` and `worker: {fromChatId,
+toChatId, role, flush}`, and `GET /api/seats/:id/rotation` lists
+  `workerReceipts`. Messages to the predecessor reach the live end of its
+  lineage (cycle-guarded, 20 hops); its user sends are refused with the
+  successor link. A stale or skipped flush's Incident resolves at the
+  successor's first own row write.
+- **Hold release.** After 30 min on hold, a rotation is deferred only with
+  proof that no successor can appear: it failed before any start, or
+  `inspect` says `resumable`. Deferral discards the plan, releases the worker
+  (held deliveries run in it in their original order) and opens one Incident;
+  the retry flushes again under a new attempt (delivery id and launch
+  identity). `in_flight` and `blocked` never defer. After 15 min on hold with
+  a recorded launch error, a `worker_held` Needs you item names the worker
+  with Cancel rotation (`POST /api/seats/:id/workers/:chatId/rotation/cancel`,
+  operator only), which supersedes it and releases the hold.
+- **Production port.** The flush prompt is a host-only `rotation` delivery in
+  the session prompt queue whose id is the rotation's delivery id; it is
+  never moved with the worker's check-ins. A prepared successor that ran
+  nothing is closed by stopping its runtime and marking it `abandoned`.
+
 ## Worker retirement, orphaned PRs and Show retired
 
 Term 8 of the Mitzo seat relayed Dimitri's 10 Dec 2026 ask to "get rid of

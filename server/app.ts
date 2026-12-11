@@ -225,7 +225,7 @@ import {
 } from './seat-worker-retirement.js';
 import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
-import type { SeatRotationService } from './seat-rotation.js';
+import { heldWorkerItems, type SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
 import { installSeatLedgerRuntime } from './session-ledger-tools.js';
 import { unifiedInboxRouter } from './unified-inbox-routes.js';
@@ -6309,6 +6309,7 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
         now,
       }),
     orphanedItems: (now) => orphanedPrItems({ seatId, ports: seatRetirementPorts, now }),
+    heldItems: (now) => heldWorkerItems({ seats: seatStore, seatId, now }),
     blockedTimers: () => {
       try {
         return peekSessionPrompts()?.resumableTimers() ?? [];
