@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { AgentCommunicationError } from './agent-message-runtime.js';
 import {
   buildPermissionHandler,
   effectivePermissionMode,
@@ -10,6 +12,70 @@ import {
   ordinaryOperatorOwnsConversation,
   ordinaryOperatorsShareIdentity,
 } from './ordinary-operator-identity.js';
+
+/** Why an exact peer message was not approved. Stable codes for the tool
+ * result and the structured log; who may send is unchanged. */
+export type AgentMessageApprovalRefusal =
+  | 'ask_mode'
+  | 'skill_policy'
+  | 'worktree_policy'
+  | 'operator_denied'
+  | 'input_rewritten'
+  | 'approval_cancelled'
+  | 'policy_refused';
+
+const REFUSAL_TEXT_MAX = 300;
+/** Host-authored refusal text, made single-line and bounded. */
+function safeRefusalText(message: unknown): string | undefined {
+  if (typeof message !== 'string') return undefined;
+  // Control characters become spaces, then whitespace collapses to one line.
+  const text = [...message]
+    .map((char) => (char.charCodeAt(0) < 0x20 || char === '\u007f' ? ' ' : char))
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) return undefined;
+  return text.length > REFUSAL_TEXT_MAX ? `${text.slice(0, REFUSAL_TEXT_MAX - 1)}…` : text;
+}
+
+/** The refusal for a decision that does not approve exactly `input`, or
+ * undefined when it does. The harness's own reason text is carried, bounded. */
+export function agentMessageApprovalRefusal(
+  permission: {
+    behavior: string;
+    updatedInput?: unknown;
+    message?: string;
+    decisionClassification?: unknown;
+    denialCause?: unknown;
+    failure?: { code?: unknown };
+  },
+  input: unknown,
+): AgentCommunicationError | undefined {
+  if (permission.behavior === 'allow' && isDeepStrictEqual(permission.updatedInput, input))
+    return undefined;
+  const reason: AgentMessageApprovalRefusal =
+    permission.behavior === 'allow'
+      ? 'input_rewritten'
+      : permission.denialCause === 'ask_mode' ||
+          permission.denialCause === 'skill_policy' ||
+          permission.denialCause === 'worktree_policy'
+        ? permission.denialCause
+        : permission.decisionClassification === 'user_reject'
+          ? 'operator_denied'
+          : permission.failure?.code === 'cancelled'
+            ? 'approval_cancelled'
+            : 'policy_refused';
+  const detail =
+    reason === 'input_rewritten'
+      ? 'The approval changed the message input; only the exact message can be sent.'
+      : safeRefusalText(permission.message);
+  return new AgentCommunicationError(
+    'approval_denied',
+    'approval',
+    `The exact peer message was not approved (${reason})${detail ? `: ${detail}` : '.'}`,
+    { reason },
+  );
+}
 
 const grantKey = (operator: string, conversation: string) =>
   `agent-communication:${operator}:${conversation}`;

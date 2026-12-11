@@ -2,10 +2,17 @@ import { retainCallbackOutcome, copyCallbackOutcome } from './turn-callbacks.js'
 import { z } from 'zod';
 import { waitForChange } from './wait-for-change.js';
 import { routeSeatSend, SeatWorkerRotatingError } from './seat-term-guard.js';
-import { isDeepStrictEqual } from 'node:util';
-import { AgentMessageSendSchema, agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
+import {
+  AgentMessageSendSchema,
+  agentMessagePrompt,
+  type AgentMessage,
+  type ToolFailure,
+} from '@mitzo/protocol';
+import { agentMessageApprovalRefusal } from './agent-communication-permission.js';
+
 import {
   checkSkillPolicy,
+  effectivePermissionMode,
   throwIfApprovalExpired,
   expiredApprovalToolResult,
   type ManagedSession,
@@ -232,6 +239,9 @@ interface Owners {
     behavior: string;
     updatedInput?: unknown;
     message?: string;
+    decisionClassification?: unknown;
+    denialCause?: unknown;
+    failure?: ToolFailure;
     assertCurrent?(): void;
   }>;
   /** The installed native owner starts its existing queue; never acknowledges
@@ -666,15 +676,20 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'The recipient has no current live owner. Open it explicitly before sending a new message.',
           );
         assertSupported(input.recipientConversationId);
+        // Ask is a read-only ceiling: a send is refused without a card, so name
+        // that instead of a generic denial. Agent and Auto decide as before.
+        if (effectivePermissionMode(owners.session) === 'ask')
+          throw new AgentCommunicationError(
+            'sender_ask_mode',
+            'approval',
+            'This chat is in Ask mode, which only allows read-only tools. Ask the operator to switch it to Agent or Auto to send peer messages.',
+            { reason: 'ask_mode' },
+          );
         const permission = await owners.approve(input, signal);
         current();
         throwIfApprovalExpired(permission);
-        if (permission.behavior !== 'allow' || !isDeepStrictEqual(permission.updatedInput, input))
-          throw new AgentCommunicationError(
-            'approval_denied',
-            'approval',
-            'The exact peer message was not approved.',
-          );
+        const refusal = agentMessageApprovalRefusal(permission, input);
+        if (refusal) throw refusal;
         await owners.assertRuntimeCurrent();
         current();
         permission.assertCurrent?.();

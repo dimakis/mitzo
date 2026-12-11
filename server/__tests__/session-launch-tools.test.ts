@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionLaunchTools } from '../session-launch-tools.js';
+import { installSeatTermGuard } from '../seat-term-guard.js';
 
 vi.mock('../agent-library-transport.js', () => ({
   captureAgentLibraryAuthorization: () => ({ auth: { id: 'login' }, assertCurrent: vi.fn() }),
@@ -407,5 +408,66 @@ describe('StartSession proposal tool', () => {
       f.tools.execute(input, new AbortController().signal, { turnId: 'turn', callId: 'call' }),
     ).rejects.toThrow('revoked');
     expect(f.store.propose).not.toHaveBeenCalled();
+  });
+});
+
+// Dimitri, 10 Dec 2026: "Every CoS should start every agent in auto mode."
+describe('seat-proposed sessions default to Auto', () => {
+  const isActiveMember = vi.fn<(chatId: string) => boolean>();
+  beforeEach(() => {
+    isActiveMember.mockReset();
+    installSeatTermGuard({ isActiveMember } as never);
+  });
+  afterEach(() => installSeatTermGuard(undefined));
+  const unset = { requestId: input.requestId, title: input.title, prompt: input.prompt };
+  const call = { turnId: 'turn', callId: 'call' };
+  const proposedMode = (f: ReturnType<typeof fixture>) =>
+    f.store.propose.mock.calls.at(-1)![0].configuration.mode;
+
+  it('defaults a seat member StartSession proposal without a mode to auto', async () => {
+    isActiveMember.mockReturnValue(true);
+    const f = fixture();
+    await f.tools.execute(unset, new AbortController().signal, call);
+    expect(isActiveMember).toHaveBeenCalledWith('source');
+    expect(proposedMode(f)).toBe('auto');
+  });
+
+  it('defaults a seat member TelosCreateSession proposal without a mode to auto', async () => {
+    isActiveMember.mockReturnValue(true);
+    const f = fixture();
+    await f.tools.execute(
+      { ...unset, itemId: 'selected-slice', expectedRevision: 'a'.repeat(64) },
+      new AbortController().signal,
+      call,
+      'TelosCreateSession',
+    );
+    expect(proposedMode(f)).toBe('auto');
+  });
+
+  it('keeps a mode the seat member chose', async () => {
+    isActiveMember.mockReturnValue(true);
+    const f = fixture();
+    await f.tools.execute(
+      { ...unset, overrides: { mode: 'agent' } },
+      new AbortController().signal,
+      call,
+    );
+    expect(proposedMode(f)).toBe('agent');
+  });
+
+  it('keeps the saved default for ordinary chats', async () => {
+    isActiveMember.mockReturnValue(false);
+    const f = fixture();
+    await f.tools.execute(unset, new AbortController().signal, call);
+    expect(proposedMode(f)).toBe('agent');
+  });
+
+  it('keeps the saved default when seat membership cannot be read', async () => {
+    isActiveMember.mockImplementation(() => {
+      throw Error('seat store closed');
+    });
+    const f = fixture();
+    await f.tools.execute(unset, new AbortController().signal, call);
+    expect(proposedMode(f)).toBe('agent');
   });
 });

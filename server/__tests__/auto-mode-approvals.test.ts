@@ -8,7 +8,10 @@ import {
   type PermissionAuditEvent,
 } from '@mitzo/harness';
 import type { MitzoMode } from '@mitzo/protocol';
-import { createAgentMessageApprover } from '../agent-communication-permission.js';
+import {
+  agentMessageApprovalRefusal,
+  createAgentMessageApprover,
+} from '../agent-communication-permission.js';
 import { decideTelosApproval } from '../telos-approval-policy.js';
 import { EventStore } from '../event-store.js';
 import { decideWithModeAdmission } from '../mode-admission.js';
@@ -162,14 +165,28 @@ describe('AgentCommunication send', () => {
     await vi.waitFor(() => expect(f.cards()).toHaveLength(1));
     expect(f.cards()[0]).toMatchObject({ title: 'Allow agent messages?' });
     resolvePending(String(f.cards()[0].permId), 'deny');
-    expect((await pending).behavior).toBe('deny');
+    const decision = await pending;
+    expect(decision.behavior).toBe('deny');
     expect(audits.filter((event) => event.phase === 'policy')).toEqual([]);
+    // The operator's card denial is named, not hidden behind a generic refusal.
+    expect(agentMessageApprovalRefusal(decision, f.input)).toMatchObject({
+      code: 'approval_denied',
+      stage: 'approval',
+      reason: 'operator_denied',
+      message: 'The exact peer message was not approved (operator_denied): User denied',
+    });
   });
 
-  it('Ask mode still denies a send without a card', async () => {
+  it('Ask mode still denies a send without a card, naming the Ask ceiling', async () => {
     const f = fixture('ask');
-    expect((await f.approve(f.input, new AbortController().signal)).behavior).toBe('deny');
+    const decision = await f.approve(f.input, new AbortController().signal);
+    expect(decision).toMatchObject({ behavior: 'deny', denialCause: 'ask_mode' });
     expect(f.cards()).toHaveLength(0);
+    expect(agentMessageApprovalRefusal(decision, f.input)).toMatchObject({
+      code: 'approval_denied',
+      reason: 'ask_mode',
+      message: expect.stringContaining('Ask mode only allows read-only tools'),
+    });
   });
 });
 

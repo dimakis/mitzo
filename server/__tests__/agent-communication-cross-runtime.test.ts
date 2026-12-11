@@ -1039,6 +1039,95 @@ it('refuses denied approval before reserving or dispatching cross-runtime input'
   expect(f.events.agentCommunication.inbox('claude-worker').messages).toEqual([]);
   expect(adapter.steer).not.toHaveBeenCalled();
 });
+
+// 10 Dec 2026: a sender's denied sends returned only "not approved", with no
+// card, hiding that the chat was in Ask mode. Each refusal now names its cause.
+it.each([
+  [
+    { behavior: 'deny', message: 'User denied', decisionClassification: 'user_reject' },
+    'operator_denied',
+    /\(operator_denied\): User denied$/,
+  ],
+  [
+    {
+      behavior: 'deny',
+      message: 'Tool not allowed by active skill policy',
+      denialCause: 'skill_policy',
+    },
+    'skill_policy',
+    /active skill policy/,
+  ],
+  [
+    {
+      behavior: 'deny',
+      message: 'Write outside the session worktree\n\u0007blocked',
+      denialCause: 'worktree_policy',
+    },
+    'worktree_policy',
+    /\(worktree_policy\): Write outside the session worktree blocked$/,
+  ],
+  [
+    { behavior: 'deny', message: 'Session mode changed during approval; re-evaluating.' },
+    'policy_refused',
+    /Session mode changed/,
+  ],
+] as const)(
+  'names the approval refusal cause (%#: %s) without reserving input',
+  async (decision, reason, message) => {
+    const f = fixture();
+    const adapter = f.installClaude();
+    f.approve.mockImplementation(async (input) => ({ ...decision, updatedInput: input }));
+    await expect(
+      f.execute({
+        operation: 'send',
+        requestId: randomUUID(),
+        recipientConversationId: 'claude-worker',
+        text: 'Not approved.',
+      }),
+    ).rejects.toMatchObject({ code: 'approval_denied', stage: 'approval', reason, message });
+    expect(f.events.agentCommunication.inbox('claude-worker').messages).toEqual([]);
+    expect(adapter.steer).not.toHaveBeenCalled();
+  },
+);
+
+it('names an approval that rewrote the exact message input', async () => {
+  const f = fixture();
+  const adapter = f.installClaude();
+  f.approve.mockImplementation(async (input) => ({
+    behavior: 'allow',
+    updatedInput: { ...input, text: 'Rewritten.' },
+  }));
+  await expect(
+    f.execute({
+      operation: 'send',
+      requestId: randomUUID(),
+      recipientConversationId: 'claude-worker',
+      text: 'Original.',
+    }),
+  ).rejects.toMatchObject({ code: 'approval_denied', reason: 'input_rewritten' });
+  expect(adapter.steer).not.toHaveBeenCalled();
+});
+
+it('refuses an Ask-mode sender before asking, with its own code', async () => {
+  const f = fixture();
+  const adapter = f.installClaude();
+  f.registry.get('operator:orchestrator')!.mode = 'ask';
+  await expect(
+    f.execute({
+      operation: 'send',
+      requestId: randomUUID(),
+      recipientConversationId: 'claude-worker',
+      text: 'From Ask mode.',
+    }),
+  ).rejects.toMatchObject({ code: 'sender_ask_mode', stage: 'approval', reason: 'ask_mode' });
+  expect(f.approve).not.toHaveBeenCalled();
+  expect(f.events.agentCommunication.inbox('claude-worker').messages).toEqual([]);
+  expect(adapter.steer).not.toHaveBeenCalled();
+  // Reads stay available in Ask mode.
+  await expect(f.execute({ operation: 'inbox', after: 0 })).resolves.toMatchObject({
+    messages: [],
+  });
+});
 it.each([
   ['claude-worker', 1],
   ['codex-worker', 0],

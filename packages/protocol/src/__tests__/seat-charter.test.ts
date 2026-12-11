@@ -193,6 +193,21 @@ describe('seat charters', () => {
       expect(mitzo).toContain(rule);
   });
 
+  // Dimitri, 10 Dec 2026: "Every CoS should start every agent in auto mode."
+  it('tells every term and worker to propose agents in Auto with scope in the brief', () => {
+    const charters = [
+      ...Object.entries(DEFAULT_SEAT_CHARTERS),
+      ['generic', resolveSeatCharter({ id: 'garden', title: 'Garden', scope: 'garden' }).text],
+      ['worker', DEFAULT_WORKER_CHARTER],
+    ];
+    for (const [seat, text] of charters) {
+      expect(text, seat).toContain('mode "auto"');
+      expect(text, seat).toContain('reviewers included');
+      expect(text, seat).toContain('scope limits');
+      expect(text, seat).toContain('in the brief, not the mode');
+    }
+  });
+
   it('accepts a replacement or null and refuses empty or oversized text', () => {
     expect(SeatUpdateInput.parse({ charter: ' x ', workerCharter: null })).toEqual({
       charter: 'x',
