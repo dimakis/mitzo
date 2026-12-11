@@ -6295,8 +6295,8 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
     seats: seatStore,
     inbox: notificationCenter,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
-    seatItems: ({ termChats, workerChats, now }) => [
-      ...mergeReadyItems({
+    seatItems: ({ termChats, workerChats, now }) =>
+      mergeReadyItems({
         seatId,
         seats: seatStore,
         runtime: seatChatRuntime,
@@ -6305,8 +6305,7 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
         workerChats,
         now,
       }),
-      ...orphanedPrItems({ seatId, ports: seatRetirementPorts, now }),
-    ],
+    orphanedItems: (now) => orphanedPrItems({ seatId, ports: seatRetirementPorts, now }),
     blockedTimers: () => {
       try {
         return peekSessionPrompts()?.resumableTimers() ?? [];

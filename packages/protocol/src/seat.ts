@@ -160,6 +160,12 @@ export const SeatWorkerRetirementPolicy = z.strictObject({
     .int()
     .min(30)
     .max(7 * 24 * 60),
+  /**
+   * Names the operator goes by in Workers rows (for example a first name). A
+   * worker whose `nextStep.who` is exactly one of these, or "operator",
+   * "user" or "you", waits on the operator and is never retired.
+   */
+  operatorNames: z.array(z.string().trim().min(1).max(80)).max(10).optional(),
 });
 export type SeatWorkerRetirementPolicy = z.infer<typeof SeatWorkerRetirementPolicy>;
 export const DEFAULT_SEAT_WORKER_RETIREMENT_POLICY: SeatWorkerRetirementPolicy = {
@@ -664,7 +670,7 @@ export interface NeedsYouView {
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
-  unavailable?: Array<'merge_ready'>;
+  unavailable?: Array<'merge_ready' | 'orphaned_prs'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;

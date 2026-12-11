@@ -15,9 +15,11 @@ const log = createLogger('seat-worker-retirement');
  *   no running PR Watch), has no live timer, is not being rotated and has been
  *   quiet for the idle period: its row closes with a lineage record;
  * - for an offline worker quiet that long that still owns open Merge queue
- *   rows, hands each row to a live member already watching the PR (a worker
- *   before the term). Rows with no live recipient stay put and are named in
- *   one Needs you item (`orphanedPrItems`); nothing moves without a recipient.
+ *   rows, hands each row to a live worker already watching the PR. Rows with
+ *   no live recipient stay put and are named in one Needs you item
+ *   (`orphanedPrItems`); nothing moves without a recipient;
+ * - under any policy, reopens the row of an idle-retired worker that ran a
+ *   turn since its retirement (`resumeUsed`).
  */
 export interface SeatWorkerRetirementPorts {
   seats: SeatStore;
@@ -42,13 +44,27 @@ export interface SeatWorkerRetirementPorts {
 type QueueRow = SeatLedgerEntry<'merge_queue'>;
 const FINISHED = new Set(['merged', 'dropped']);
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+/** Role words a Workers row uses for the operator in `nextStep.who`. */
+const OPERATOR_ROLES = ['operator', 'the operator', 'user', 'the user', 'you'];
 /**
- * A Workers row whose next step is the operator's ("Dimitri: review mockups
- * and pick a direction", term 8 of the Mitzo seat, 10 Dec 2026) waits on a
- * decision, so the worker is never retired. Rows name the operator by role or
- * by name.
+ * A Workers row whose next step is the operator's (term 8 of the Mitzo seat,
+ * 10 Dec 2026: a design worker idle with "nextStep: <operator>: review mockups
+ * and pick a direction") waits on a decision, so the worker is never retired.
+ * `who` must name the operator exactly: a role word or one of the seat's
+ * configured `operatorNames`, ignoring case, a trailing parenthetical and
+ * punctuation. A `who` that merely contains such a word ("user-research
+ * worker") does not count.
  */
-const OPERATOR_STEP = /\b(operator|dimitri|user|you)\b/i;
+export function waitsOnOperator(who: string, operatorNames: readonly string[] = []): boolean {
+  const name = who
+    .replace(/\(.*\)\s*$/, '')
+    .replace(/[\s:.,;!?]+$/, '')
+    .trim()
+    .toLowerCase();
+  return [...OPERATOR_ROLES, ...operatorNames.map((entry) => entry.trim().toLowerCase())].includes(
+    name,
+  );
+}
 
 function requestId(seed: string) {
   const hex = createHash('sha256').update(seed).digest('hex');
@@ -62,20 +78,23 @@ function quietFor(ports: SeatWorkerRetirementPorts, seatId: string, chatId: stri
   return { live, quiet: now - Math.max(live.lastActivityAt ?? 0, started) };
 }
 
-/** The live member that should take a row: one already watching its PR, a worker first. */
+/**
+ * The live worker that should take a row: one already watching its PR. Never
+ * the term: the PR Watch feed lets a worker take a row back from the term, so
+ * the offline owner's own still-running Watch would reclaim it on the next
+ * sync and the hand-over would flap. Rows only the term watches are named in
+ * Needs you instead.
+ */
 function liveRecipient(
   ports: SeatWorkerRetirementPorts,
   seat: SeatRecord,
   from: string,
   row: QueueRow,
 ): string | null {
-  const members = [
-    ...ports.seats
-      .ledger(seat.id, 'workers')
-      .entries.map((entry) => entry.key)
-      .filter((chatId) => chatId !== from),
-    ...(seat.currentTerm && seat.currentTerm.chatId !== from ? [seat.currentTerm.chatId] : []),
-  ];
+  const members = ports.seats
+    .ledger(seat.id, 'workers')
+    .entries.map((entry) => entry.key)
+    .filter((chatId) => chatId !== from);
   return (
     members.find(
       (chatId) =>
@@ -131,7 +150,10 @@ export class SeatWorkerRetirementService {
       return;
     }
     for (const seat of seats) {
-      if (this.closed || seat.workerRetirement.mode !== 'auto') continue;
+      if (this.closed) return;
+      // Under any policy: a retired worker that is used again comes back.
+      if (this.resumeUsed(seat)) this.ports.changed?.(seat.id);
+      if (seat.workerRetirement.mode !== 'auto') continue;
       let rows: string[];
       try {
         rows = this.ports.seats.ledger(seat.id, 'workers').entries.map((row) => row.key);
@@ -150,18 +172,73 @@ export class SeatWorkerRetirementService {
       for (const chatId of rows) {
         try {
           wrote = this.worker(this.ports.seats.seat(seat.id), chatId, needsYou) || wrote;
+          this.failed.delete(chatId);
         } catch (error) {
-          log.error('Worker retirement failed for one worker', {
+          this.reportOnce(chatId, 'Worker retirement failed for one worker', error, {
             stage: 'worker_retirement',
-            code: error instanceof SeatError ? error.code : 'worker_retirement_failed',
             seatId: seat.id,
-            chatId,
-            err: error,
           });
         }
       }
       if (wrote) this.ports.changed?.(seat.id);
     }
+  }
+
+  /** Last failure code per chat: a persistent condition is logged once until it changes. */
+  private readonly failed = new Map<string, string>();
+  private reportOnce(
+    chatId: string,
+    message: string,
+    error: unknown,
+    fields: { stage: string; seatId: string },
+  ) {
+    const code = error instanceof SeatError ? error.code : 'worker_retirement_failed';
+    if (this.failed.get(chatId) === code) return;
+    this.failed.set(chatId, code);
+    log.error(message, { ...fields, code, chatId, err: error });
+  }
+
+  /**
+   * Idle-retired workers of this seat that ran a turn after their retirement
+   * are back at work: their rows reopen (SeatStore.resumeRetiredWorker). Only
+   * observed activity counts, so a message refused before admission changes
+   * nothing. True when a row reopened.
+   */
+  private resumeUsed(seat: SeatRecord): boolean {
+    let retired: ReturnType<SeatStore['idleRetiredWorkers']>;
+    try {
+      retired = this.ports.seats.idleRetiredWorkers(seat.id);
+    } catch (error) {
+      this.reportOnce(`resume:${seat.id}`, 'Worker resume check failed', error, {
+        stage: 'worker_resume',
+        seatId: seat.id,
+      });
+      return false;
+    }
+    let resumed = false;
+    for (const retirement of retired) {
+      try {
+        const live = this.ports.state(retirement.chatId);
+        if (live.state !== 'busy' && (live.lastActivityAt ?? 0) <= retirement.at) continue;
+        if (!this.ports.seats.resumeRetiredWorker({ chatId: retirement.chatId, by: 'activity' }))
+          continue;
+        resumed = true;
+        this.failed.delete(retirement.chatId);
+        log.info('Idle-retired worker resumed', {
+          stage: 'worker_resume',
+          code: 'worker_resumed',
+          seatId: seat.id,
+          chatId: retirement.chatId,
+          by: 'activity',
+        });
+      } catch (error) {
+        this.reportOnce(retirement.chatId, 'Idle-retired worker could not be resumed', error, {
+          stage: 'worker_resume',
+          seatId: seat.id,
+        });
+      }
+    }
+    return resumed;
   }
 
   /** Retire, hand over, or keep one worker. True when a ledger changed. */
@@ -179,8 +256,21 @@ export class SeatWorkerRetirementService {
     if (this.ports.watches(chatId).length || this.ports.liveTimers(chatId) > 0) return false;
     const row = seats.ledger(seat.id, 'workers').entries.find((entry) => entry.key === chatId);
     // Waiting on the operator: its next step is theirs, or a request is open.
-    if (row?.data.nextStep && OPERATOR_STEP.test(row.data.nextStep.who)) return false;
+    if (
+      row?.data.nextStep &&
+      waitsOnOperator(row.data.nextStep.who, seat.workerRetirement.operatorNames)
+    )
+      return false;
     if (needsYou().has(chatId)) return false;
+    // Merged rows pass to the term at retirement; with no term they keep the
+    // worker until one holds the seat (retireWorker would refuse each sweep).
+    if (
+      !seat.currentTerm &&
+      seats
+        .ledger(seat.id, 'merge_queue')
+        .entries.some((entry) => entry.data.ownerChatId === chatId && entry.data.gate === 'merged')
+    )
+      return false;
     const receipt = seats.retireWorker({
       seatId: seat.id,
       chatId,
