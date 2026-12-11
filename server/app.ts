@@ -153,6 +153,7 @@ import {
   waitForReattachedCodexRuntime,
 } from './codex-capacity-reattachment.js';
 import {
+  mergeQueueKey,
   seatLedgerHealth,
   type AccountBinding,
   type ServiceHealthPayload,
@@ -202,6 +203,7 @@ import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
 import { needsYouView } from './seat-needs-you.js';
 import {
+  chatRuntimeState,
   createSeatPrFeed,
   mergeReadyItems,
   withWorkerRuntime,
@@ -215,6 +217,12 @@ import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-r
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import { sessionSeatRetired } from './seat-retired-chats.js';
+import {
+  orphanedPrItems,
+  SeatWorkerRetirementService,
+  type SeatWorkerRetirementPorts,
+} from './seat-worker-retirement.js';
 import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
 import type { SeatRotationService } from './seat-rotation.js';
@@ -3747,6 +3755,27 @@ mountObservedRouter(
   }),
 );
 
+/** Reported once until it recovers: the list is still served, unflagged. */
+let seatRetiredUnavailable = false;
+/** Former seat terms and retired workers, for the chat list's Show retired filter. */
+function listedSeatRetired(chatId: string, lastActivityAt: number | null) {
+  try {
+    const seatRetired = sessionSeatRetired(seatStore, chatId, lastActivityAt);
+    seatRetiredUnavailable = false;
+    return seatRetired ? { seatRetired } : {};
+  } catch (error) {
+    if (!seatRetiredUnavailable)
+      log.warn('Seat retirement unavailable for the chat list; listing chats unflagged', {
+        stage: 'session_list',
+        code: 'seat_retired_unavailable',
+        chatId,
+        err: error,
+      });
+    seatRetiredUnavailable = true;
+    return {};
+  }
+}
+
 app.get('/api/sessions', async (req, res) => {
   const offset = Math.max(0, parseInt(req.query.offset as string) || 0);
   const limit = Math.min(Math.max(1, parseInt(req.query.limit as string) || 20), 100);
@@ -3807,6 +3836,7 @@ app.get('/api/sessions', async (req, res) => {
             readSessionModelSelection(eventStore, s.id),
           ),
           numTurns: meta?.numTurns,
+          ...listedSeatRetired(s.id, meta ? (meta.lastSpeakerAt ?? meta.lastStateChange) : null),
           ...sessionRuntimeIdentity(eventStore, meta),
           closedBy: meta?.closedBy ?? undefined,
           ...sessionConversationNavigation(
@@ -6229,6 +6259,39 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
 scheduleSeatFeedSync(5000);
 const seatLedgerView = (seatId: string, ledger: StoredSeatLedgerName) =>
   withWorkerRuntime(seatStore, seatChatRuntime, seatId, seatStore.ledger(seatId, ledger));
+/** Idle worker retirement and orphaned PRs (seat-worker-retirement.ts). */
+const seatRetirementPorts: SeatWorkerRetirementPorts = {
+  seats: seatStore,
+  state: (chatId) => chatRuntimeState(seatChatRuntime, chatId),
+  watches: (chatId) =>
+    eventStore.prMonitor
+      .list('ordinary:user', chatId)
+      .filter((view) => view.subscription.lifecycle === 'watching')
+      .map(({ subscription: { github } }) =>
+        mergeQueueKey(`${github.owner}/${github.name}`, github.pr),
+      ),
+  liveTimers: (chatId) => {
+    const prompts = peekSessionPrompts();
+    // Timers unknown before the prompt queue starts: keep the worker, never guess.
+    if (!prompts) return 1;
+    return prompts
+      .list(chatId)
+      .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status)).length;
+  },
+  // Requests waiting on the operator (Inbox approvals, questions, timers to
+  // resume); the seat-derived PR items are about rows, not decisions.
+  needsYouChats: (seatId) =>
+    new Set(
+      seatNeedsYou(seatId, 'seat')
+        .items.filter((item) => item.kind !== 'merge_ready' && item.kind !== 'orphaned_prs')
+        .flatMap((item) => (item.chat ? [item.chat.id] : [])),
+    ),
+  changed: () => {
+    sseRegistry.broadcast('seats_changed', {});
+    // A closed worker row or a moved owner changes what the Merge queue feeds.
+    scheduleSeatFeedSync();
+  },
+};
 const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
   needsYouView({
     seatId,
@@ -6245,6 +6308,7 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
         workerChats,
         now,
       }),
+    orphanedItems: (now) => orphanedPrItems({ seatId, ports: seatRetirementPorts, now }),
     blockedTimers: () => {
       try {
         return peekSessionPrompts()?.resumableTimers() ?? [];
@@ -6328,6 +6392,7 @@ installSeatLedgerRuntime({
 installSeatTermGuard(seatStore);
 // Automatic term rotation starts with the prompt queue it moves check-ins in.
 let seatRotation: SeatRotationService | undefined;
+let seatRetirement: SeatWorkerRetirementService | undefined;
 export function startSeatRotation(prompts: SessionPromptService) {
   if (seatRotation) return seatRotation;
   const runtime = createSeatRotationRuntime({
@@ -6347,11 +6412,16 @@ export function startSeatRotation(prompts: SessionPromptService) {
   prompts.setSeatHooks(runtime.hooks);
   seatRotation = runtime.service;
   seatRotation.start();
+  // Retirement reads timers from the same prompt queue, so it starts with it.
+  seatRetirement = new SeatWorkerRetirementService(seatRetirementPorts);
+  seatRetirement.start();
   return seatRotation;
 }
 export function stopSeatRotation() {
   seatRotation?.close();
   seatRotation = undefined;
+  seatRetirement?.close();
+  seatRetirement = undefined;
 }
 mountObservedRouter(
   app,

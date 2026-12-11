@@ -1053,6 +1053,80 @@ production.
   `resumable`.
 - **Archived seat.** Open worker rotations of an archived seat are superseded.
 
+## Worker retirement, orphaned PRs and Show retired
+
+Term 8 of the Mitzo seat relayed Dimitri's 10 Dec 2026 ask to "get rid of
+superseded sessions from the workers list": that evening about ten offline or
+finished workers were closed by hand, and about twelve offline workers still
+owned open PRs (one with seven, one with four). This lands ahead of the
+successor commit (S3b) and uses the same lineage.
+
+- **Lineage.** `seat_worker_lineage(seat_id, from_chat_id PRIMARY KEY,
+to_chat_id, rotation_id, reason, at)`. `reason` is `rotation` (a successor,
+  written by the S3b commit) or `idle` (no successor). While the chat is no
+  member of that seat, `SeatStore.chatRole` reports `former_worker` with the
+  record; a chat registered again is a worker, and its record stays as
+  history. `workerSuccessor` and `workerPredecessors` (nearest first, at most
+  20, cycle-guarded) project it; each Workers runtime read carries
+  `predecessors`.
+- **`rotation` author.** A host-only ledger author, like `pr-watch` and
+  `lifecycle`: it closes Workers rows and moves the `ownerChatId` of an
+  existing Merge queue row, changing nothing else. Tool input cannot claim it.
+- **Policy.** `SeatRecord.workerRetirement`, `{mode: 'auto' | 'off',
+idleMinutes: 30..10080, operatorNames?: string[]}`, default `{auto, 120}`,
+  edited with `PATCH /api/seats/:id`. A stored null follows the default.
+  `operatorNames` are the names the operator goes by in Workers rows.
+- **Sweep** (`SeatWorkerRetirementService`, every 60 s, started with the prompt
+  queue). For each worker of an active seat whose policy is `auto`, skipping
+  one that holds a term anywhere (a term is never retired, however long it
+  sits idle between check-ins) or is being rotated:
+  - quiet = now − max(last activity, its generation start), so a fresh
+    registration is never retired at once;
+  - nothing happens while it runs a turn or before `idleMinutes`;
+  - an **offline** owner of open Merge queue rows hands each row to a live
+    worker already watching that PR, keeping `order`, `note`, `deploy` and
+    `nextStep` (`SeatStore.handOverWorkerPrs`). Never to the term: the feed
+    lets a worker take a row back from the term, so the old owner's own
+    running Watch would reclaim it and the hand-over would flap. Rows with no
+    live worker recipient stay put; nothing is re-owned without one;
+  - a worker waiting on the operator is kept: its `nextStep.who` is exactly
+    "operator", "user", "you" or one of the seat's `operatorNames` (ignoring
+    case, a trailing parenthetical and punctuation; a `who` that merely
+    contains such a word does not count), or it has an open Needs you item
+    (approval, question, Inbox, blocked timers);
+  - a worker whose merged rows have no term to pass to is kept until a term
+    holds the seat;
+  - otherwise, with no open Merge queue row, no running PR Watch and no live
+    timer, `SeatStore.retireWorker` closes its row and records `idle` lineage
+    in one transaction. A merged row awaiting its deploy passes to the term,
+    so leaving the seat never closes it early. Each worker is handled on its
+    own; a failure is logged once per worker and code until it changes, and
+    the sweep goes on.
+- **Needs you.** `orphanedPrItems` derives one `orphaned_prs` item per offline
+  worker, quiet past the idle period, whose open PRs no live worker watches:
+  "Worker offline: N PRs without a live owner", linking the worker chat. It
+  clears as soon as the rows move or the worker returns. It is its own Needs
+  you source: a failure marks only `orphaned_prs` unavailable
+  (`orphaned_prs_unavailable`) and never hides merge-ready items.
+- **Resume, not read-only, after an idle retirement.** Messages to an
+  idle-retired worker are delivered unchanged and change nothing by
+  themselves, so a send refused before admission has no seat effect. Once it
+  is used again its row reopens as it was at retirement, reporting to the
+  current term, and its lineage records `resumedAt` and `resumedBy`:
+  `activity` when the sweep (under any policy) sees a turn after the
+  retirement, `report` when the worker appends its own row, which that write
+  reopens itself.
+- **Read-only after a rotation.** Only a rotated worker (lineage with a
+  successor) refuses user sends: "This chat was a <seat> worker and was
+  rotated. Continue in its successor". Its Ledger appends are refused (`role:
+former_worker`), as are an idle-retired worker's writes other than its own
+  row. Routing messages to a successor lands with S3b.
+- **Show retired.** `GET /api/sessions` flags `seatRetired` on a former term,
+  a rotated worker, or an idle-retired worker not used since its retirement.
+  Chats leaves those out unless **Show retired** (a filter chip, shown only
+  when there are any) is on. Pins and live chats stay visible. This is not the
+  removal path (`isHidden`): the chats stay readable and searchable.
+
 ## Not in this slice
 
 Account-class enforcement and confidential grants (see Labels), and settling a

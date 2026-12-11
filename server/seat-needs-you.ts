@@ -155,6 +155,10 @@ export function needsYouView(input: {
     workerChats: ReadonlySet<string>;
     now: number;
   }) => NeedsYouItem[];
+  /** Workers offline past the idle period whose open PRs no live worker
+   * watches (seat-worker-retirement.ts); a separate source, so a failure here
+   * never hides merge-ready items. */
+  orphanedItems?: (now: number) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -180,6 +184,17 @@ export function needsYouView(input: {
     log.error('Merge-ready items unavailable for Needs you', {
       stage: 'needs_you',
       code: 'merge_ready_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  try {
+    seatItems = seatItems.concat(input.orphanedItems?.(now) ?? []);
+  } catch (error) {
+    unavailable.push('orphaned_prs');
+    log.error('Orphaned-PR items unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'orphaned_prs_unavailable',
       seatId: input.seatId,
       error: error instanceof Error ? error.message : String(error),
     });

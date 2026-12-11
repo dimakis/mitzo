@@ -144,6 +144,17 @@ export function assertSeatTermWritable(chatId: string) {
     });
     return;
   }
+  // A rotated worker is read-only: its successor continues the work. A worker
+  // retired while idle has no successor: it is an ordinary chat, and becomes
+  // a worker again once it runs a turn or reports (the retirement sweep).
+  if (role?.role === 'former_worker') {
+    const successor = role.retirement.successorChatId;
+    if (!successor) return;
+    throw new SeatTermReadOnlyError(
+      `This chat was a ${role.title} worker and was rotated. Continue in its successor: /chat/${successor}`,
+      successor,
+    );
+  }
   if (role?.role !== 'former_term') return;
   throw new SeatTermReadOnlyError(
     role.currentChatId
