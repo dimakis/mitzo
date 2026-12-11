@@ -502,7 +502,10 @@ function reportStoppedTurn(pending: PendingSdkSettlement, notices: StoredEvent[]
     observer.stopped({
       sessionId: pending.ended.sessionId,
       commandId: pending.ended.commandId,
-      cause: typeof turn?.reason === 'string' ? turn.reason : 'runtime_ended',
+      // A delivery-unknown settlement writes no turn notice: its cause is the
+      // ended turn's own (an expired or ended login), never a guess.
+      cause:
+        typeof turn?.reason === 'string' ? turn.reason : (pending.ended.cause ?? 'runtime_ended'),
       uncertainOperations: Array.isArray(turn?.uncertainOperations)
         ? turn.uncertainOperations.length
         : undefined,

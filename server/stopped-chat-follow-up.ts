@@ -49,8 +49,9 @@ export interface StoppedChatFollowUpDeps {
 }
 
 /** Wording per settled cause. Only live settlement (attemptSdkSettlement) calls
- * this follow-up, and it currently settles every ended turn as runtime_ended;
- * the other entries name causes it may distinguish later. Startup recovery
+ * this follow-up. It passes the ended turn's cause (#1609): operator_login_expired
+ * or operator_signed_out when the operator login ended the runtime, otherwise
+ * runtime_ended, including for an input whose delivery is unknown. Startup recovery
  * (recoverAfterRestart, settleInterruptedTurn(..., 'server_restart')) does not
  * call it yet, so server_restart is deliberately absent: wiring startup
  * recovery to this follow-up is the next slice. */

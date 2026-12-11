@@ -385,6 +385,39 @@ it('settles, delivers its notice and dispatches the next message when the observ
   );
 });
 
+// Centaur CEN-EB5F3EF1C9C3: with #1609, an expired login names the cause even
+// when the input was pushed but never echoed (delivery unknown, no turn
+// notice). Needs you must say the same as the chat's own notice, never
+// "stopped unexpectedly".
+it('tells the observer the expired login when an unacknowledged input ends', async () => {
+  const x = await ownedClaudeChat();
+  const observer = { stopped: vi.fn(), resumed: vi.fn() };
+  x.chat.setTurnInterruptionObserver(observer);
+  cleanups.push(() => x.chat.setTurnInterruptionObserver(undefined));
+  const peer = await x.firstTurn();
+  await vi.waitFor(() => expect(peer.inputs).toHaveLength(1));
+  // The owner's login expired: the runtime ends before the CLI echoes the input.
+  const owner = x.chat.registry.findBySessionId(x.sessionId)!.session.ordinaryRuntimeOwner!;
+  vi.spyOn(owner, 'authorityFailure').mockReturnValue('auth_expired');
+  peer.crash();
+
+  await x.settled();
+  expect(x.notices()).toEqual([
+    expect.objectContaining({
+      restartCommandId: x.f.request.clientMsgId,
+      restartSettlement: 'unknown',
+    }),
+  ]);
+  await vi.waitFor(() => expect(observer.stopped).toHaveBeenCalledOnce());
+  expect(observer.stopped).toHaveBeenCalledWith(
+    expect.objectContaining({
+      sessionId: x.sessionId,
+      commandId: x.f.request.clientMsgId,
+      cause: 'operator_login_expired',
+    }),
+  );
+});
+
 // The chat's own notice says this input never reached the agent: nothing
 // stopped mid-turn, so nothing is raised in Needs you and nobody is woken.
 it('tells the observer nothing when settlement proves the input never reached the CLI', async () => {
