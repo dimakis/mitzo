@@ -47,6 +47,8 @@ const log = createLogger('seat-rotation');
 export const SEAT_LAUNCH_IN_FLIGHT_LIMIT_MS = 15 * 60_000;
 /** PR Watch may wait this long for the new term before an Incident is opened. */
 export const SEAT_PR_WATCH_MOVE_GRACE_MS = 30 * 60_000;
+/** A refused successor's pending workspace return escalates to the operator after this. */
+export const WORKER_RETURN_PENDING_ESCALATE_MS = 30 * 60_000;
 
 /** What Mitzo can observe about the term chat, without reading its transcript. */
 export interface SeatTermObservation {
@@ -1346,6 +1348,49 @@ export class SeatRotationService {
     );
   }
 
+  /**
+   * A pending return whose proof has not held for WORKER_RETURN_PENDING_ESCALATE_MS
+   * is escalated once: the Incident says the tree has had no writer that long and
+   * needs the operator, and one error is logged. Retries continue; nothing is
+   * forced (one writer per tree: the tree is never released to a holder that
+   * might still write).
+   */
+  private escalateReturnPending(
+    rotation: SeatRotation,
+    record: WorkerWorkspaceRecord,
+    reason: string,
+  ) {
+    const seats = this.ports.seats;
+    const since = record.pendingSince ?? this.now();
+    if (record.pendingSince === undefined)
+      seats.recordWorkerWorkspace(rotation.id, { ...record, pendingSince: since });
+    if (this.now() - since < WORKER_RETURN_PENDING_ESCALATE_MS) return;
+    const minutes = Math.round((this.now() - since) / 60_000);
+    if (this.giveBackFailed.get(`${rotation.id}:escalated`) === undefined)
+      log.error('Worker workspace return still pending; operator needed', {
+        stage: 'worker_rotation_workspace',
+        code: 'worker_workspace_return_stuck',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        chatId: rotation.fromChatId,
+        successorChatId: record.pendingChild,
+        workspaceId: record.workspaceId,
+        pendingMinutes: minutes,
+      });
+    this.giveBackFailed.set(`${rotation.id}:escalated`, 'worker_workspace_return_stuck');
+    this.writeIncident(
+      rotation.seat,
+      `worker-workspace-${rotation.handoverId}`,
+      `${rotation.id}:workspace:return-stuck`,
+      {
+        incident: `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} has had no writer for ${minutes} min: its refused successor ${record.pendingChild ?? '(unknown chat)'} is still not proven stopped (${reason}, handover ${rotation.handoverId})`,
+        action: `Operator needed: stop the successor chat /chat/${record.pendingChild ?? ''} or settle its unconfirmed command. Mitzo keeps retrying every tick and returns the workspace to ${rotation.fromChatId} as soon as the successor is proven stopped. It never forces the return, because the successor might still write.`,
+        status: 'open',
+      },
+      'Mitzo worker rotation',
+    );
+  }
+
   /** The last give-back failure logged per rotation (one log per cause). */
   private readonly giveBackFailed = new Map<string, string>();
 
@@ -1431,16 +1476,18 @@ export class SeatRotationService {
             ? `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} is still held by its refused successor ${record.pendingChild ?? '(unknown chat)'}: ${reason} (handover ${rotation.handoverId})`
             : `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} could not be given back (${code}, handover ${rotation.handoverId})`,
           action: pending
-            ? `The successor runs nothing and is not closed. Mitzo returns the workspace to ${rotation.fromChatId} once the successor is proven stopped (retried every tick); until then ${rotation.fromChatId} is refused with workspace_transferred. Nothing in the tree was touched.`
+            ? `To resolve: stop the successor chat /chat/${record.pendingChild ?? ''} or settle its unconfirmed command with the ordinary chat controls; the next tick then returns the workspace to ${rotation.fromChatId} and closes the successor. Until then the successor runs nothing and ${rotation.fromChatId} is refused with workspace_transferred, so nothing writes to the tree.`
             : 'Nothing in the tree was touched. Mitzo retries the give-back every tick; until then the worker cannot take its workspace back.',
           status: 'open',
         },
         'Mitzo worker rotation',
       );
+      if (pending) this.escalateReturnPending(rotation, record, reason);
       return false;
     }
     seats.recordWorkerWorkspace(rotation.id, { ...record, step: 'returned' });
     this.giveBackFailed.delete(rotation.id);
+    this.giveBackFailed.delete(`${rotation.id}:escalated`);
     log.info('Worker workspace given back to its predecessor', {
       stage: 'worker_rotation_workspace',
       code: 'worker_workspace_returned',

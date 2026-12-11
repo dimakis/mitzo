@@ -90,6 +90,8 @@ export interface WorkerWorkspaceRecord {
   step: 'released' | 'recorded' | 'returned' | 'fallback';
   /** A prepared child refused before the commit: closed only once custody returned. */
   pendingChild?: string;
+  /** When the child's stopped-owner proof first failed (the return is pending). */
+  pendingSince?: number;
   git: WorkerGitState | { error: string } | null;
   /** The successor's launch refused the adoption; the next attempt starts fresh. */
   refused?: string;

@@ -462,8 +462,23 @@ describe('a child that adopted the workspace, then was refused before the commit
     expect(String(incidents[0]!.data.incident)).toContain(SUCCESSOR);
     expect(String(incidents[0]!.data.incident)).toContain('uncertain command');
     expect(String(incidents[0]!.data.action)).toContain('w1');
+    // The Incident names the concrete remedy, not an action that does not exist.
+    expect(String(incidents[0]!.data.action)).toContain(
+      `stop the successor chat /chat/${SUCCESSOR}`,
+    );
     // Each tick retakes the proof; once it holds, steps 3-4 complete.
     expect(vi.mocked(custody.port.giveBack).mock.calls.length).toBeGreaterThanOrEqual(3);
+    // Past 30 min with no writer, the Incident escalates to the operator, once.
+    clock.value += 31 * MIN;
+    await service.tick();
+    const escalated = workspaceIncidents();
+    expect(escalated).toHaveLength(1);
+    expect(String(escalated[0]!.data.incident)).toMatch(/no writer for 3[01] min/);
+    expect(String(escalated[0]!.data.action)).toContain('Operator needed');
+    const writes = incidentWrites();
+    await service.tick();
+    await service.tick();
+    expect(incidentWrites()).toBe(writes);
     vi.mocked(custody.port.giveBack).mockImplementation(({ holder }) => {
       if (holder !== rotation.id) throw Error('not ours');
       custody.owner = { kind: 'chat', id: 'w1' };

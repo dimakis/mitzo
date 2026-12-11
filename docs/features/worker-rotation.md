@@ -772,6 +772,14 @@ the same custody operation applies.
   predecessor's adoption `active` again. Earlier releases ignore the new
   table, so a rollback needs no migration (term 9, 11 Dec 2026).
 
+- A pending return (`returnPending`) is resolved by the operator through
+  the ordinary chat controls: stop the refused successor chat or settle its
+  unconfirmed command. The Incident names that chat, and the next tick
+  completes the give-back and close. After 30 minutes
+  (`WORKER_RETURN_PENDING_ESCALATE_MS`) the Incident is updated once to say
+  the tree has had no writer that long, and one error is logged. Mitzo never
+  forces the return, because the successor might still write.
+
 ## Delivery plan (small PRs, test-first)
 
 1. **(a) Context visibility** (independent, useful alone): `readChatContext`,
