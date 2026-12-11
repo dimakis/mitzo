@@ -205,9 +205,13 @@ export function needsYouView(input: {
   }
   const items = pending
     .filter(
-      (item) => item.resolvedAt === null && (item.expiresAt === undefined || item.expiresAt > now),
+      (item) =>
+        item.unanswered ||
+        (item.resolvedAt === null && (item.expiresAt === undefined || item.expiresAt > now)),
     )
     .map((item): NeedsYouItem => {
+      // An unanswered question no longer has a deadline: it waits for the operator.
+      const expiresAt = item.unanswered ? undefined : item.expiresAt;
       const sessionId = item.sessionId;
       const relation = !sessionId
         ? 'unlinked'
@@ -231,12 +235,13 @@ export function needsYouView(input: {
           : null,
         createdAt: item.createdAt,
         ageMs: Math.max(0, now - item.createdAt),
-        expiresAt: item.expiresAt ?? null,
-        expiresInMs: item.expiresAt === undefined ? null : Math.max(0, item.expiresAt - now),
+        expiresAt: expiresAt ?? null,
+        expiresInMs: expiresAt === undefined ? null : Math.max(0, expiresAt - now),
         respond: inPlaceDecisions(item),
         inboxHref: item.inboxFilename
           ? `/inbox?item=${encodeURIComponent(item.inboxFilename)}`
           : null,
+        ...(item.unanswered ? { unanswered: true as const } : {}),
       };
     })
     .concat(

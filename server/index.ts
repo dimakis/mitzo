@@ -10,6 +10,7 @@ import { createDeploymentRouter } from './deployment-routes.js';
 import { getLocalCommit } from './git-version.js';
 import {
   assertQueueOperator,
+  notificationCenter,
   prMonitorController,
   startSeatRotation,
   stopSeatRotation,
@@ -63,7 +64,8 @@ import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'url';
 import { localHttpBaseUrl, localServerUsesTls } from './local-server-url.js';
-import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocket } from 'ws';
+import { createChatWebSocketServer, superviseChatSocket } from './chat-websocket.js';
 import { WsTransport } from './ws-transport.js';
 import { authenticateWs, registerAuthSession, setAuthRevocationStore } from './auth.js';
 import {
@@ -95,11 +97,6 @@ import {
   getLocalRepositoryWorkspaces,
   getRepositoryWorkspaces,
 } from './repository-workspace-runtime.js';
-import {
-  inventoryWorkspaceLifecycle,
-  summarizeWorkspaceLifecycleInventory,
-  type WorkspaceLifecycleClaim,
-} from './workspace-lifecycle.js';
 import { setDiskStatusProviders, startDiskUsageMonitor } from './disk-guard.js';
 import { resolveRetentionPolicy, startDiskRetention } from './disk-retention.js';
 import {
@@ -196,7 +193,12 @@ import {
   resolveWorktreeCleanupPolicy,
   startupRepositoryMaintenanceEnabled,
 } from './development-isolation.js';
-import { runWorktreeCleanupForRepos } from './repository-maintenance.js';
+import {
+  collectSessionWorkspaceClaims,
+  dedupeRepoEntriesByPath,
+  reportWorkspaceLifecycleInventory,
+  runWorktreeCleanupForRepos,
+} from './repository-maintenance.js';
 import { contextFromTraceparent } from './trace-context.js';
 import { mountApplicationChatTransport } from './chat-rest-handler.js';
 import { initializeSessionPrompts, closeSessionPrompts } from './session-prompt-runtime.js';
@@ -449,7 +451,7 @@ const USE_TLS = localServerUsesTls();
 const server = USE_TLS
   ? createHttpsServer({ cert: readFileSync(CERT_PATH), key: readFileSync(KEY_PATH) }, app)
   : createServer(app);
-const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
+const wss = createChatWebSocketServer();
 
 // Declared early so broadcast closures can reference it safely (assigned after orchestrator init)
 // eslint-disable-next-line prefer-const
@@ -685,6 +687,11 @@ server.on('upgrade', async (req, socket, head) => {
       releaseTransportConnection(connId, authSession.id);
     });
     log.info('chat connected', { connectionId: connId });
+    superviseChatSocket(ws, socket, {
+      connectionId: connId,
+      intervalMs: HEARTBEAT_INTERVAL_MS,
+      log,
+    });
     routeWsClient(ws, connId);
   });
 });
@@ -791,10 +798,6 @@ function handleChatWsV2(ws: WebSocket, connectionId: string) {
   v2Sockets.add(ws);
   handleHello(connectionId, transport, v2Ctx);
 
-  const heartbeat = setInterval(() => {
-    if (ws.readyState === ws.OPEN) ws.ping();
-  }, HEARTBEAT_INTERVAL_MS);
-
   // Per-connection promise chain ensures FIFO ordering even when individual
   // dispatches are async (e.g. switch_session awaits SDK discovery).
   let dispatchChain = Promise.resolve();
@@ -815,7 +818,6 @@ function handleChatWsV2(ws: WebSocket, connectionId: string) {
   });
 
   ws.on('close', (code, reason) => {
-    clearInterval(heartbeat);
     v2Sockets.delete(ws);
 
     // Snapshot watched sessions before removing the connection — we need to
@@ -850,10 +852,6 @@ function handleChatWsV2(ws: WebSocket, connectionId: string) {
         },
       );
     }
-  });
-
-  ws.on('error', (err) => {
-    log.error('v2 ws error', { connectionId, error: err.message });
   });
 }
 
@@ -1037,12 +1035,6 @@ function handleChatWs(
   // Hydrate task board state
   const taskTree = taskStore.getTree();
   transport.send({ type: 'task_state', tasks: taskTree });
-
-  const heartbeat = setInterval(() => {
-    if (ws.readyState === ws.OPEN) {
-      ws.ping();
-    }
-  }, HEARTBEAT_INTERVAL_MS);
 
   const processMessage = async (raw: Buffer | ArrayBuffer | Buffer[]) => {
     let clientMsgId: string | undefined;
@@ -1383,7 +1375,6 @@ function handleChatWs(
   if (bufferedMsg) processMessage(bufferedMsg);
 
   ws.on('close', (code, reason) => {
-    clearInterval(heartbeat);
     registry.removeObserver(transport);
     transportMap.delete(ws);
     log.info('chat disconnected', { clientId, code, reason: reason?.toString() });
@@ -1404,10 +1395,6 @@ function handleChatWs(
         }
       },
     );
-  });
-
-  ws.on('error', (err) => {
-    log.error('ws error', { clientId, error: err.message });
   });
 }
 
@@ -1463,6 +1450,9 @@ async function shutdown(signal: string) {
   // End live turns before cleanup that can wait for minutes: launchd kills the
   // server after its exit timeout, and a killed server cannot stop the detached
   // CLI process groups. Startup recovery then ends each cut turn recoverably.
+  // Shutdown aborts must not read as the operator cancelling pending questions:
+  // startup reconciles them as expired, so they stay unanswered in Needs you.
+  notificationCenter.releasePermissionLifecycle();
   const interruptedTurns = registry.abortOrdinaryRuntimeOwners();
   if (interruptedTurns) log.info('Live turns interrupted for shutdown', { interruptedTurns });
   await terminalPlanAdviserHost?.close();
@@ -1596,61 +1586,42 @@ checkPort(PORT).then(async (inUse) => {
       return ids;
     }
 
+    // A repository configured under two labels (e.g. primary and its named entry)
+    // must be scanned once by cleanup, inventory roots and worktree counting.
+    const scanEntries = dedupeRepoEntriesByPath(repoEntries);
+
     const cleanupPolicy = resolveWorktreeCleanupPolicy();
     log.info('worktree cleanup policy', { policy: cleanupPolicy });
     const repositoryState = join(codexPrivateDirectory(), 'repository-sources');
     const repositoryStoreAvailable = () => existsSync(join(repositoryState, 'workspaces.db'));
     /** Owner claims for every known allocation, shared by the inventory log and
-     * the disk retention sweep. */
-    const collectLifecycleClaims = (sessionLimit: number) => {
-      const claims: WorkspaceLifecycleClaim[] = repositoryStoreAvailable()
-        ? getRepositoryWorkspaces(true).lifecycleClaims()
-        : [];
-      const byPath = new Map(claims.map((claim) => [claim.directory, claim]));
+     * the disk retention sweep. The per-session lookups are synchronous SQLite
+     * reads, so the collector yields to the event loop between batches. */
+    const collectLifecycleClaims = async (sessionLimit: number) => {
       const sessions = eventStore.listSessions(sessionLimit + 1);
-      for (const session of sessions.slice(0, sessionLimit)) {
-        const paths = new Set(
-          [
-            session.cwd,
-            ...repoEntries.map(([label]) =>
-              eventStore.getLatestWorktreePath(session.sessionId, label),
-            ),
-          ].filter((path): path is string => !!path),
-        );
-        for (const directory of paths) {
-          const known = byPath.get(directory);
-          if (known) {
-            known.resumeReferences = [...new Set([...known.resumeReferences, session.sessionId])];
-            known.activeCommands = Math.max(known.activeCommands, session.isActive ? 1 : 0);
-          } else {
-            const claim: WorkspaceLifecycleClaim = {
-              id: session.sessionId,
-              directory,
-              ownership: session.conversationSource === 'external_import' ? 'external' : 'unknown',
-              state: session.isActive ? 'active' : 'resumable',
-              activeCommands: session.isActive ? 1 : 0,
-              queuedCommands: 0,
-              resumeReferences: [session.sessionId],
-              leaseState: 'unknown',
-            };
-            claims.push(claim);
-            byPath.set(directory, claim);
-          }
-        }
-      }
+      // Worktree records are keyed by label, so every configured label is looked up
+      // even when two labels name the same physical repository.
+      const claims = await collectSessionWorkspaceClaims({
+        claims: repositoryStoreAvailable() ? getRepositoryWorkspaces(true).lifecycleClaims() : [],
+        sessions: sessions.slice(0, sessionLimit),
+        repoLabels: repoEntries.map(([label]) => label),
+        latestWorktreePath: (sessionId, label) =>
+          eventStore.getLatestWorktreePath(sessionId, label),
+      });
       return { claims, truncated: sessions.length > sessionLimit };
     };
     const runWorktreeCleanup = runWorktreeCleanupForRepos({
-      repoEntries,
+      repoEntries: scanEntries,
       inboxDir,
       cleanupPolicy,
       collectActiveWtIds,
       cleanup: cleanupStaleWorktrees,
       inventory: async () => {
-        const { claims, truncated } = collectLifecycleClaims(2000);
-        const result = await inventoryWorkspaceLifecycle({
+        const correlationStarted = performance.now();
+        const { claims, truncated } = await collectLifecycleClaims(2000);
+        await reportWorkspaceLifecycleInventory({
           roots: [
-            ...repoEntries.flatMap(([, path]) =>
+            ...scanEntries.flatMap(([, path]) =>
               ['.claude/worktrees', '.cursor/worktrees', '.claude/repository-tasks'].map((layout) =>
                 join(path, layout),
               ),
@@ -1660,9 +1631,10 @@ checkPort(PORT).then(async (inUse) => {
             join(repositoryState, 'archives'),
           ],
           claims,
+          sessionsTruncated: truncated,
+          correlationMs: performance.now() - correlationStarted,
+          log: (message, fields) => log.info(message, fields),
         });
-        if (truncated) result.truncated = true;
-        log.info('workspace lifecycle inventory', summarizeWorkspaceLifecycleInventory(result));
       },
       onError: (label, phase, err) => {
         log.warn(`${phase} worktree cleanup failed for ${label}`, {
@@ -1762,7 +1734,7 @@ checkPort(PORT).then(async (inUse) => {
       snapshotRoot: retentionSnapshots,
       collectTargets: async () => {
         mkdirSync(retentionSnapshots, { recursive: true, mode: 0o700 });
-        const { claims, truncated } = collectLifecycleClaims(20000);
+        const { claims, truncated } = await collectLifecycleClaims(20000);
         const targets = await collectRetentionTargets({
           roots: retentionRoots,
           claims,
@@ -1808,7 +1780,7 @@ checkPort(PORT).then(async (inUse) => {
     // --- Worktree observability ---
 
     // Log worktree inventory at startup
-    for (const [label, repoPath] of repoEntries) {
+    for (const [label, repoPath] of scanEntries) {
       const count = countWorktrees(repoPath);
       if (count > 0) {
         log.info('worktree inventory', { repo: label, count });

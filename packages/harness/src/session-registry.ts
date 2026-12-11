@@ -95,6 +95,10 @@ export interface ManagedSession {
       signal: AbortSignal,
       assertPermissionCurrent?: () => void,
     ): Promise<{ dispatched: boolean }>;
+    /** Synchronous, effect-free readiness for a peer message: null when it
+     * could be delivered now, else the stable refusal code. `idle` adds the
+     * entry conditions of a new admission; a busy recipient is steered. */
+    agentMessageAdmissionBlocker?(options: { idle: boolean }): string | null;
     retryInitial(command: unknown): Promise<{ dispatched: boolean }>;
     close(): void;
   };

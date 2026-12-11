@@ -11,6 +11,10 @@ import {
   readPushedBranches,
   type PrBranchDiscoveryPorts,
 } from './pr-monitor-branch-discovery.js';
+import { createPrWatchCoverage, type PrWatchCoveragePorts } from './pr-watch-coverage.js';
+import { createLogger } from './logger.js';
+
+const log = createLogger('pr-monitor');
 
 class PrMonitorTransient extends Error {}
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -92,6 +96,12 @@ export function createApplicationPrMonitor(options: {
   operatorSession?(id: string): ReturnType<NonNullable<ControllerOptions['ownerLogin']>>;
   /** Pushed-branch reader for a chat directory (tests substitute git). */
   pushedBranches?: PrBranchDiscoveryPorts['pushedBranches'];
+  /** Add one repository to a read-only GitHub connection (the audited
+   * additive Connections operation). Absent: approval cards are not raised. */
+  extendConnection?: PrWatchCoveragePorts['extend'];
+  /** Approval card notices (Needs you, push). */
+  coverageNotices?: PrWatchCoveragePorts['notify'];
+  now?(): number;
 }) {
   const execution = (id: string) =>
     readPrMonitorExecution(options.eventStore, options.registry, options.accounts(), id);
@@ -104,11 +114,16 @@ export function createApplicationPrMonitor(options: {
       const id = session?.ordinaryRuntimeOwner?.authSessionId ?? session?.ownedLocalAuthSessionId;
       return id ? options.operatorSession?.(id) : undefined;
     },
+    // Only read-only GitHub connections are PR Watch candidates.
     connectionIds: () =>
       options
         .connections()
         ?.store.list('operator')
+        .filter((c) => c.templateId === 'github-readonly' && c.archivedAt === null)
         .map((c) => c.id) ?? [],
+    connectionUnfenced: (id) => options.connections()?.store.get(id) ?? undefined,
+    conversationAccountId: (id) =>
+      options.eventStore.getSessionRuntimeBinding(id)?.account.accountId,
     execution,
     connection: (id) => {
       const runtime = options.connections();
@@ -123,6 +138,20 @@ export function createApplicationPrMonitor(options: {
         throw Error('connection_busy');
       return runtime.store.get(id) ?? undefined;
     },
+  });
+  // One operator approval per repository the read-only connection omits.
+  const extend = options.extendConnection;
+  const coverage = createPrWatchCoverage({
+    store: options.eventStore.prWatchCoverage,
+    coverage: (conversationId, repository) =>
+      controller.repositoryCoverage(conversationId, repository),
+    extend: (input) => {
+      if (!extend) throw Error('connections_unavailable');
+      return extend(input);
+    },
+    notify: options.coverageNotices,
+    covered: (repository) => discovery.retryRepository(repository),
+    now: options.now,
   });
   // Route-agnostic auto-Watch for branches the chat pushed natively (git/gh,
   // TaskExecution) as well as through the managed publisher.
@@ -143,14 +172,36 @@ export function createApplicationPrMonitor(options: {
     watched: (id, repository) => controller.watchedRepository(id, repository),
     refreshSoon: (id, subscriptionId) => controller.refreshSoon(id, subscriptionId),
     discover: (input) => controller.discoverBranch(input),
+    ...(extend
+      ? {
+          requestCoverage: (input: {
+            conversationId: string;
+            repository: string;
+            headSha: string;
+          }) => void coverage.request(input),
+        }
+      : {}),
+    covered: (repository) => coverage.satisfied(repository),
+    ...(options.now ? { now: options.now } : {}),
   });
   const observe = controller.reconcileDue;
   const closeController = controller.close;
   return Object.assign(controller, {
     discovery,
-    /** One passive tick: start a (coalesced, self-throttled) branch scan without
-     * letting it delay due observations, then observe what is due. */
+    coverage,
+    /** One passive tick: expire overdue approval cards, start a (coalesced,
+     * self-throttled) branch scan without letting it delay due observations,
+     * then observe what is due. */
     reconcileDue: async () => {
+      try {
+        coverage.sweep();
+      } catch (error) {
+        log.warn('PR Watch approval sweep failed', {
+          stage: 'coverage',
+          code: 'pr_watch_coverage_sweep_failed',
+          cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+        });
+      }
       void discovery.tick();
       await observe();
     },

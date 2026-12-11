@@ -25,6 +25,7 @@ import type {
   ManagedConnection,
 } from '../types/connections';
 import type { PendingConnectionChange } from '../lib/connection-change-authorization';
+import { GithubRepositoryScope } from './GithubRepositoryScope';
 /** The gate keeps the tapped change when it opens identity confirmation. */
 type RequireReauthorization = (request?: PendingConnectionChange | true) => boolean;
 
@@ -343,7 +344,7 @@ export function ConnectionCard({
               </label>
             );
           })}
-          {pendingChange && (
+          {pendingChange && !pendingChange.area && (
             <p className="connections-notice" role="status">
               {pendingChange.description}.{' '}
               {onConfirmIdentity ? (
@@ -357,6 +358,15 @@ export function ConnectionCard({
             </p>
           )}
         </fieldset>
+        <GithubRepositoryScope
+          connection={connection}
+          csrf={csrf}
+          busy={busy}
+          requireReauthorization={requireReauthorization}
+          onAction={onAction}
+          pendingChange={pendingChange?.area === 'github-repositories' ? pendingChange : null}
+          onConfirmIdentity={onConfirmIdentity}
+        />
         <CapabilityGrants
           connection={connection}
           references={connection.capabilityTemplates ?? template?.capabilityTemplates ?? []}

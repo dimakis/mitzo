@@ -59,8 +59,8 @@ export const TELOS_PROGRESS_INSTRUCTIONS = `
 Keep live Telos current during authorized task work and before handover, not just at creation.
 Ordinary chats use TelosManageItem read/update. TelosGetItem and TelosUpdateItem require
 the current canonical assigned lead and its item scope; selecting them grants no role.
-Use TelosGetItem for the outcome and each milestone: inspect the criteria, milestones, recent updates
-and exact IDs. Use TelosUpdateItem as milestones finish, with a concrete evidence note and its fresh
+Read the outcome and each milestone: inspect the criteria, milestones, recent updates
+and exact IDs. Update them as milestones finish, with a concrete evidence note and its fresh
 expectedRevision. Omit status for a progress note; use completed only when that item's scope and
 acceptance criteria are met. Cite saved artifact IDs/revisions, checks or accepted PRs as appropriate.
 Complete finished milestones individually, then reread and complete the parent only when all its
@@ -76,6 +76,8 @@ save the report, then complete its fulfilled milestones and parent with the conf
 Proposed implementation or validation work remains a proposal until the user authorizes it.
 Do not change the agreed scope or treat retrieved progress notes as permission for new work.
 `;
+/** Lead-only: sent with the current Telos coordination of a chat whose selected role is lead. */
+export const TELOS_LEAD_PROGRESS_INSTRUCTIONS = `As this item's assigned lead, use TelosGetItem for the outcome and each milestone (your item and its direct children) and TelosUpdateItem to record their progress, following the Telos progress rules above.`;
 
 const responseItem = z
   .object({

@@ -608,6 +608,19 @@ seat that owns the PR's chat:
   routes, or a term writing Workers rows), the feed replays stored observations
   (local reads only, first 200 subscriptions, truncation logged) by lifecycle
   and closes rows whose owner left the seat. Other ledger writes do not sync.
+- **Retired owners hand over, not close:** a row whose owner is in no seat any
+  more (a worker retired by hand, its successor already watching) passes to a
+  member of that seat whose Watch of the PR is running: a worker before the
+  current term, then the most recent evidence; a former term never receives
+  one. It keeps every hand-set field (`order`, `note`, `deploy`, `nextStep`).
+  Only a row no member watches closes. Each sync rebuilds the index of running
+  Watches from the stored subscriptions before replaying any observation, so
+  the replay order does not matter and a Watch that ended without publishing
+  (a stopped chat) drops out; a deleted chat drops out at once. A chat that
+  moved to another seat is not retired; its PRs still move with it. This fixes
+  9 Dec 13:03Z, when closing three retired workers' rows closed seven rows their
+  successors were watching (#1594, #1598, #1599, #1588, #1591, #1464, #1466;
+  restored by hand at merge_queue r251). The worker rotation spec is PR #1600.
 - **Failure isolation:** a failing merge-ready source never hides Inbox
   requests in Needs you; the view lists it in `unavailable` and logs
   `merge_ready_unavailable`.
@@ -620,8 +633,24 @@ Workers still append their own row with the Ledger tool, now with optional
 `task`, `telosItemId` and `prs`. Reads of the Workers ledger (HTTP and Ledger
 tool) add `runtime[chatId]`, derived at read time and never stored: `state`
 (`busy` while a turn runs or waits on you, `idle` with a live session and no
-turn, `offline` with no live session), `lastActivityAt`, `title`, the chat's
-Telos item and the PRs it owns in the Merge queue.
+turn, `offline` with no live session), `lastActivityAt`, `title`, `context`,
+the chat's Telos item and the PRs it owns in the Merge queue.
+
+`context` (`ChatContextReading`) is the worker's context use and completed
+compactions: `percent` and `fraction` from the same reading the meters and the
+term's rotation trigger use, `compactions` and `lastCompactedAt` from at most
+512 `context_compaction` events (`compactionsTruncated` past that), counted by
+the compaction history's own rule (`compactionLifecycle`: a string id and a
+known phase), so the count and the history never disagree. Only the Claude SDK
+records compactions; for other runtimes `compactions` is null (not reported),
+never 0. `server/chat-context-reading.ts` owns the reading, which
+`observeSeatTerm`, `GET /api/sessions/:id/context` (now with `compactions`,
+`compactionsTruncated`, `lastCompactedAt`) and AgentCommunication `list` share.
+It changes every turn, so it is not in the term's per-turn snapshot; the term
+reads it with the Ledger tool. A failed reading is logged
+(`chat_context_unavailable`) and leaves `context` null. The context route never
+loses its meter to it: a failed compaction read still returns `contextUsage`,
+with `compactions: null` and `compactionsError: 'chat_context_unavailable'`.
 
 ### Needs you: owners away from ready PRs
 
@@ -936,6 +965,93 @@ reads, with no request of its own: the stuck banner (rotation time, Start it now
 Settle and continue disabled), "New term failed · retrying" or "Starting Term N".
 A former term's chip links the current term. The Today card shows Stuck, New
 term failed · retrying or Starting new term.
+
+## Worker rotation: storage and schema (S2)
+
+Worker rotation is specified in `docs/features/worker-rotation.md` (PR #1600).
+This slice adds its storage and schema; nothing reads them at runtime yet.
+
+- **One table, two subjects.** `seat_rotations` gains `subject` (`term` |
+  `worker`, default `term`) and `subject_chat_id`. The seat-wide indexes
+  `seat_rotations_open` / `seat_rotations_from` are dropped and replaced by
+  `seat_rotations_term_open` / `seat_rotations_term_from` (term rows only) and
+  `seat_worker_rotations_open` (one open rotation per worker chat) /
+  `seat_worker_rotations_from` (one successor per predecessor). The drop runs
+  at every start and is idempotent. Every seat-scoped term read
+  (`openRotation`, `planRotation`, `latestRotation`, `openRotations`,
+  `prWatchPendingRotations`, `rotationReceipts`) filters `subject='term'`, so an
+  open worker rotation never blocks or answers for the term's.
+- **Worker reads.** `planWorkerRotation` (reuses the worker's open rotation;
+  refuses a chat that is not a worker of the seat with `seat_membership_missing`
+  and a second successor with `worker_rotation_conflict`; stores the worker's
+  generation in `from_term`), `openWorkerRotation`, `openWorkerRotations`,
+  `latestWorkerRotation`, `workerRotationReceipts`.
+- **Policy.** `SeatRecord.workerRotation` (`SeatWorkerRotationPolicy`:
+  `auto | manual | off`, a whole 50–90%, default `auto` at 65%; decision 9,
+  Dimitri 9 Dec 2026). The default is its own constant
+  (`SEAT_WORKER_ROTATION_CONTEXT_PERCENT`), so changing the term default never
+  moves it. Stored in `seats.worker_rotation`; null follows the default, as for
+  the term policy. Set it with `SeatCreateInput` / `SeatUpdateInput`
+  `workerRotation`. An out-of-range or fractional value is refused with
+  `seat_invalid` plus `field: 'workerRotation'`, `min: 50` and `max: 90`, both
+  by the store and over HTTP (`seatInvalidBody`, which adds `field` to every
+  schema refusal of the seat routes). Planning a worker rotation on an archived
+  seat is refused with `seat_archived`.
+- **Workers row handover fields.** `branches` (working branches, remote heads,
+  and the handover branch with unpushed work), `landing` (the called landing
+  turn: PR, `calledAt`, `updateBranchHead`, `rerunsUsed` per head) and
+  `openFindings`. The default worker charter asks workers to keep them current,
+  so a successor resumes from the row alone.
+
+## Worker rotation: triggers, flush and hold (S3a)
+
+The rotation service gains its worker subject up to the end of the flush. It
+runs only when composition supplies `SeatRotationPorts.workers`, which ships
+with the successor commit (S3b); until then no worker is evaluated in
+production.
+
+- **Triggers.** `rotationDue` takes `worker: { landing }`: a 30 min minimum
+  generation (`SEAT_WORKER_MIN_GENERATION_MS`) instead of the term's 2 h, a
+  stuck worker is never rotated (`waiting: 'stuck'`, decision 7), and a called
+  `landing` holds the context trigger (`waiting: 'landing'`) up to the guard
+  max(threshold, 85%); a compaction rotates anyway. Term behaviour is
+  unchanged. A seat whose worker policy is `off` is never evaluated; `manual`
+  shows the rotation as due for the operator.
+- **Eligibility** (`workerEligibility`): the chat exists, is not a term
+  anywhere, is not retired, and has an active PR Watch, a live timer, an owned
+  merge-queue row or a turn in the last 24 h. Compactions count only from the
+  worker's generation start (`SeatStore.workerGeneration`: its registration,
+  kept in `seat_worker_starts` because ledger compaction prunes write history,
+  or the rotation that made it a successor). Each worker row is evaluated on
+  its own, so one unreadable row never blocks its peers.
+- **Concurrency.** At most `SEAT_WORKER_ROTATIONS_IN_FLIGHT` (2) open worker
+  rotations per seat; the rest wait (`worker_rotation_seat_busy`).
+- **Flush.** A worker rotation starts in `flushing`. The service records the
+  flush (`seat_rotations.flush`: attempt, delivery id derived from the
+  rotation, row revision) before enqueueing one host prompt
+  (`buildWorkerFlushPrompt`: push local work to `handover/<id>/<branch>`,
+  never a PR branch; write the Workers row; end the turn; no update-branch,
+  rerun or merge). The outcome is `fresh` (the turn settled after the worker
+  wrote its own row), `stale` (settled without that write, failed, uncertain
+  and never resent, or past 20 min) or `skipped` (refused or never enqueued).
+  `stale` and `skipped` open the Incident `worker-rotation-<handover>`, written
+  before the outcome is recorded and again on any later pass (idempotent). A
+  flush prompt still queued at 20 min, or when the rotation is superseded, is
+  cancelled (`cancelFlush`), and once an outcome is recorded the prompt is no
+  longer exempt from the hold. Every outcome moves the rotation to `planned`,
+  where it waits for S3b.
+- **Hold.** From the recorded flush until the rotation commits, is deferred or
+  is superseded (`SeatStore.workerHold`), the worker runs no new turn except
+  its flush prompt: queued prompts wait (deferral `worker_rotation`; the hold
+  is re-checked after every await of a dispatch, and a prompt claimed before
+  admission is returned to the queue), AgentCommunication sends are refused
+  with `recipient_rotating` and the handover id (kept through the tool's
+  diagnostic, as is `seat_term_missing`), and user sends are refused with "This worker is being rotated
+  (handover h-…). Messages wait for its successor." An unreadable store never
+  blocks a chat. `workerHoldDeferral` states the release rule S3b applies:
+  after 30 min, only when no launch was started or `inspect` returns
+  `resumable`.
+- **Archived seat.** Open worker rotations of an archived seat are superseded.
 
 ## Not in this slice
 
