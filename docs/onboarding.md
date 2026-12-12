@@ -515,6 +515,18 @@ npm run open:ios
 npm run deploy:ios
 ```
 
+### The app keeps its own web build
+
+The iOS app runs the web assets bundled into its TestFlight build. Deploying
+the server does not update it. (A browser tab reloads to the current release
+on its own.) When the app's build is an ancestor of the server's release
+commit (`GET /api/version/client?sha=…`, using the server's Git checkout), the
+phone's Today and other collection pages show **App update available**. The
+notice names the installed and current builds and points to the iOS TestFlight
+operator action (`scripts/operator-actions/ios-testflight.sh`). A build Git
+can't place (unknown, newer or diverged) shows nothing. Chats never show the
+notice.
+
 ### Xcode setup
 
 1. Open `frontend/ios/App/App.xcodeproj` in Xcode

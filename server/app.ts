@@ -500,7 +500,7 @@ import {
   getConnectionsRuntime,
   type ConnectionsRuntime,
 } from './connections-runtime.js';
-import { getLocalCommit, isUpdateAvailable } from './git-version.js';
+import { clientBuildStatus, getLocalCommit, isUpdateAvailable } from './git-version.js';
 import { requestPerformance, mountObservedRouter } from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
 import {
@@ -1084,6 +1084,12 @@ app.get('/api/version', (_req, res) =>
 app.post('/api/version/check', authMiddleware, async (_req, res) => {
   await runUpdateCheck();
   res.json({ updateAvailable });
+});
+
+// The iOS app asks whether its bundled build is older than this release.
+app.get('/api/version/client', authMiddleware, async (req, res) => {
+  const client = typeof req.query.sha === 'string' ? req.query.sha : '';
+  res.json({ status: await clientBuildStatus(client, startupCommit), server: startupCommit });
 });
 
 app.post('/api/permission/:permId/respond', (req, res) => {

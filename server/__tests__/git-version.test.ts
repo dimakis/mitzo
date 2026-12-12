@@ -1,9 +1,23 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('child_process', () => ({ execFileSync: vi.fn(), execFile: vi.fn() }));
+const logged = vi.hoisted(() => ({ warn: [] as unknown[][] }));
+vi.mock('../logger.js', () => ({
+  createLogger: () => ({
+    warn: (...args: unknown[]) => logged.warn.push(args),
+    info: () => {},
+    error: () => {},
+    debug: () => {},
+  }),
+}));
 
 import { execFile, execFileSync } from 'child_process';
-import { getLocalCommit, getRemoteCommit, isUpdateAvailable } from '../git-version.js';
+import {
+  clientBuildStatus,
+  getLocalCommit,
+  getRemoteCommit,
+  isUpdateAvailable,
+} from '../git-version.js';
 
 const mockExec = vi.mocked(execFile);
 const mockSync = vi.mocked(execFileSync);
@@ -93,5 +107,63 @@ describe('isUpdateAvailable', () => {
     result('');
     result('abc1234\n');
     expect(await isUpdateAvailable()).toBe(false);
+  });
+});
+
+describe('clientBuildStatus', () => {
+  const release = '7b1b01f2a1c3d4e5f60718293a4b5c6d7e8f9012';
+  it('calls an ancestor of the release behind, using merge-base --is-ancestor', async () => {
+    const run = vi.fn(async () => '');
+    expect(await clientBuildStatus('6c34e38e', release, run)).toBe('behind');
+    expect(run).toHaveBeenCalledWith(['merge-base', '--is-ancestor', '6c34e38e', release]);
+  });
+  it('treats the release itself (full or short) as current without Git', async () => {
+    const run = vi.fn(async () => '');
+    expect(await clientBuildStatus(release, release, run)).toBe('current');
+    expect(await clientBuildStatus('7b1b01f2', release, run)).toBe('current');
+    expect(run).not.toHaveBeenCalled();
+  });
+  const exit = (code: number | string, signal?: string) =>
+    Object.assign(new Error(`git failed: ${code}`), { code, signal });
+  it('is unknown, and stays cached, when Git answers that it cannot place the build', async () => {
+    logged.warn = [];
+    const run = vi.fn(async (args: string[]) => {
+      throw exit(args[2] === 'aaaaaaaa' ? 1 : 128);
+    });
+    expect(await clientBuildStatus('aaaaaaaa', release, run)).toBe('unknown');
+    expect(await clientBuildStatus('aaaaaaaa', release, run)).toBe('unknown');
+    expect(await clientBuildStatus('bbbbbbbb', release, run)).toBe('unknown');
+    expect(await clientBuildStatus('unknown', release, run)).toBe('unknown');
+    expect(await clientBuildStatus('--help', release, run)).toBe('unknown');
+    expect(await clientBuildStatus('6c34e38e', null, run)).toBe('unknown');
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(logged.warn).toEqual([]);
+  });
+  it('reports a Git failure that is not an answer and retries it on the next read', async () => {
+    logged.warn = [];
+    const run = vi
+      .fn<(args: string[]) => Promise<string>>()
+      .mockRejectedValueOnce(exit(null as unknown as number, 'SIGTERM'))
+      .mockRejectedValueOnce(exit('ENOENT'))
+      .mockResolvedValueOnce('');
+    expect(await clientBuildStatus('cccccccc', release, run)).toBe('unknown');
+    expect(await clientBuildStatus('cccccccc', release, run)).toBe('unknown');
+    expect(await clientBuildStatus('cccccccc', release, run)).toBe('behind');
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(logged.warn).toHaveLength(2);
+    expect(logged.warn[0][1]).toMatchObject({
+      code: 'client_build_status_git_failed',
+      stage: 'merge_base_is_ancestor',
+      clientBuild: 'cccccccc',
+      serverBuild: release,
+      signal: 'SIGTERM',
+    });
+    expect(logged.warn[1][1]).toMatchObject({ errorCode: 'ENOENT' });
+  });
+  it('asks Git once per build and release', async () => {
+    const run = vi.fn(async () => '');
+    await clientBuildStatus('5a5a5a5a', release, run);
+    await clientBuildStatus('5a5a5a5a', release, run);
+    expect(run).toHaveBeenCalledTimes(1);
   });
 });
