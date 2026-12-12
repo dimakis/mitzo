@@ -271,6 +271,7 @@ it.each([
         'client',
         expect.objectContaining({ is_error: false }),
         'input-1',
+        { toolsStarted: false },
       );
       expect(inputErrors).toEqual([]);
     } finally {

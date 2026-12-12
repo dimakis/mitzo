@@ -292,6 +292,7 @@ it.each([true, false])(
       'client',
       expect.objectContaining({ num_turns: 1 }),
       echoed ? submitted.uuid : undefined,
+      { toolsStarted: false },
     );
     expect(f.requests).toHaveLength(echoed ? 2 : 1);
     expect(f.owner.activeCommandId()).toBe(echoed ? 'second' : 'first');

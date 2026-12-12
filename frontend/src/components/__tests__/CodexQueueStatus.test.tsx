@@ -1569,3 +1569,54 @@ it('offers explicit reconciliation when the original completion owner observed s
     vi.mocked(apiFetch).mock.calls.every(([path]) => !String(path).includes('/continue')),
   ).toBe(true);
 });
+
+const usageRefusal = (overrides: Record<string, unknown>) =>
+  vi.mocked(apiFetch).mockImplementation(async (path) =>
+    String(path).endsWith('/codex-queue')
+      ? commands([])
+      : meta({
+          ...idleQueue,
+          paused: true,
+          failed: 1,
+          retryable: true,
+          retrySourceCommandId: 'usage-refused',
+          retryReason: 'usage_limit',
+          ...overrides,
+        }),
+  );
+
+it('names a usage-limit refusal and holds Retry until the reset without a repeat warning', async () => {
+  usageRefusal({
+    requiresRetryConfirmation: false,
+    retryAvailableAt: Date.now() + 2 * 60 * 60 * 1000,
+  });
+  render(<CodexQueueStatus sessionId="usage-limit" />);
+  const button = await screen.findByRole('button', { name: 'Retry after reset' });
+  expect(button).toHaveProperty('disabled', true);
+  expect(screen.getByText(/^Usage limit reached\. Resets .+\. Your message was kept/)).toBeTruthy();
+  expect(screen.queryByText(/repeat tool actions/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Retry despite possible repeats' })).toBeNull();
+});
+
+it('offers Retry once the reported usage reset has passed', async () => {
+  usageRefusal({ requiresRetryConfirmation: false, retryAvailableAt: Date.now() - 1000 });
+  render(<CodexQueueStatus sessionId="usage-limit-reset" />);
+  expect(await screen.findByRole('button', { name: 'Retry saved turn' })).toHaveProperty(
+    'disabled',
+    false,
+  );
+  expect(screen.getByText(/Usage limit should have reset/)).toBeTruthy();
+});
+
+it('keeps the repeat warning when tools ran before the usage-limit refusal', async () => {
+  usageRefusal({ requiresRetryConfirmation: true });
+  render(<CodexQueueStatus sessionId="usage-limit-tools" />);
+  expect(
+    await screen.findByRole('button', { name: 'Retry despite possible repeats' }),
+  ).toHaveProperty('disabled', false);
+  expect(
+    screen.getByText(
+      'Usage limit reached. Reset time unknown. Your message was kept; retry after the reset. Tools already ran in this turn, so a retry may repeat them.',
+    ),
+  ).toBeTruthy();
+});

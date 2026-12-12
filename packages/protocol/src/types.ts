@@ -20,12 +20,25 @@ export type AgentDefinitionSource = 'contexgin' | 'local' | 'fallback';
 export type ProviderFailureCategory =
   | 'overloaded'
   | 'rate_limited'
+  /** The account's subscription usage, credits or quota are used up until a reset. */
+  | 'usage_exhausted'
   | 'timeout'
   | 'transport'
   | 'policy'
   | 'context'
   | 'authentication'
   | 'unknown';
+
+/** Reviewed provider limit windows. Unknown native values are never persisted. */
+export type ProviderUsageLimitType =
+  | 'five_hour'
+  | 'seven_day'
+  | 'seven_day_opus'
+  | 'seven_day_sonnet'
+  | 'seven_day_overage_included'
+  | 'overage'
+  | 'credits'
+  | 'spend_limit';
 
 /** Sanitized provider failure data that is safe to persist and replay. */
 export interface ProviderFailure {
@@ -37,6 +50,12 @@ export interface ProviderFailure {
   attempt: number;
   correlationId: string;
   retryAfterMs?: number;
+  /** usage_exhausted: provider-reported reset (epoch milliseconds), when known. */
+  resetsAt?: number;
+  /** usage_exhausted: which reviewed limit window was reached, when known. */
+  limitType?: ProviderUsageLimitType;
+  /** usage_exhausted: the operator's own label for the refusing account. */
+  accountLabel?: string;
   message: string;
 }
 

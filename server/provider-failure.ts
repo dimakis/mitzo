@@ -1,6 +1,22 @@
-import type { ProviderFailure, ProviderFailureCategory } from '@mitzo/protocol';
+import type {
+  ProviderFailure,
+  ProviderFailureCategory,
+  ProviderUsageLimitType,
+} from '@mitzo/protocol';
 
 const MAX_RETRY_AFTER_SECONDS = 300;
+const MAX_TIMESTAMP_MS = 8_640_000_000_000;
+const MAX_ACCOUNT_LABEL_LENGTH = 120;
+const USAGE_LIMIT_TYPES = new Set<ProviderUsageLimitType>([
+  'five_hour',
+  'seven_day',
+  'seven_day_opus',
+  'seven_day_sonnet',
+  'seven_day_overage_included',
+  'overage',
+  'credits',
+  'spend_limit',
+]);
 const PROJECT_ACCESS_CODE = 'not_authorized_invalid_project';
 const PROJECT_ACCESS_MESSAGE =
   'The selected account’s project is unavailable or archived. Check its project configuration before starting a new turn.';
@@ -41,6 +57,8 @@ const PUBLIC_MESSAGES: Record<ProviderFailureCategory, string> = {
     'The provider is temporarily unavailable or busy. Wait before trying a new turn. Inspect saved work before retrying.',
   rate_limited:
     'The provider is limiting requests. Wait for the limit to reset. Inspect saved work before retrying.',
+  usage_exhausted:
+    'Usage limit reached on the selected account. Reset time unknown. Your message was kept; retry after the reset or choose another account.',
   timeout:
     'The provider request timed out. Its outcome may be unknown; inspect saved work before continuing.',
   transport: 'The provider connection ended before the turn completed. This turn is saved.',
@@ -118,9 +136,13 @@ function nativeFailure(
     server_overloaded: { category: 'overloaded', code: 'server_overloaded' },
     contextWindowExceeded: { category: 'context', code: 'context_window_exceeded' },
     context_window_exceeded: { category: 'context', code: 'context_window_exceeded' },
-    usageLimitExceeded: { category: 'rate_limited', code: 'usage_limit_exceeded', permanent: true },
+    usageLimitExceeded: {
+      category: 'usage_exhausted',
+      code: 'usage_limit_exceeded',
+      permanent: true,
+    },
     usage_limit_exceeded: {
-      category: 'rate_limited',
+      category: 'usage_exhausted',
       code: 'usage_limit_exceeded',
       permanent: true,
     },
@@ -208,9 +230,70 @@ function categoryFor(text: string, status?: number): ProviderFailureCategory {
   return 'unknown';
 }
 
+/** The operator's own account label, bounded to one plain line. */
+export function sanitizedAccountLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  // eslint-disable-next-line no-control-regex
+  const label = value.replace(/[\u0000-\u001f\u007f\s]+/g, ' ').trim();
+  if (!label) return undefined;
+  return label.length > MAX_ACCOUNT_LABEL_LENGTH
+    ? `${label.slice(0, MAX_ACCOUNT_LABEL_LENGTH - 1)}…`
+    : label;
+}
+
+/** A provider-reported reset instant in epoch milliseconds, when plausible. */
+export function sanitizedResetsAt(value: unknown): number | undefined {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= MAX_TIMESTAMP_MS
+    ? value
+    : undefined;
+}
+
+export function sanitizedUsageLimitType(value: unknown): ProviderUsageLimitType | undefined {
+  return typeof value === 'string' && USAGE_LIMIT_TYPES.has(value as ProviderUsageLimitType)
+    ? (value as ProviderUsageLimitType)
+    : undefined;
+}
+
+/** Host-local wall time with its zone, e.g. "Thu 10 Dec, 04:00 GMT". */
+export function formatUsageReset(resetsAt: number, timeZone?: string): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'short',
+    ...(timeZone ? { timeZone } : {}),
+  })
+    .format(new Date(resetsAt))
+    .replace(/^(\w{3}),? /, '$1 ')
+    .replace(/ at /, ', ');
+}
+
+/** Usage exhaustion names the account and reset; it never repeats upstream text. */
+export function usageExhaustedMessage(
+  failure: { accountLabel?: unknown; resetsAt?: unknown },
+  options?: { timeZone?: string },
+): string {
+  const account = sanitizedAccountLabel(failure.accountLabel) ?? 'the selected account';
+  const resetsAt = sanitizedResetsAt(failure.resetsAt);
+  const reset = resetsAt
+    ? `Resets ${formatUsageReset(resetsAt, options?.timeZone)}.`
+    : 'Reset time unknown.';
+  return `Usage limit reached on ${account}. ${reset} Your message was kept; retry after the reset or choose another account.`;
+}
+
 /** Render persisted failure metadata from reviewed messages, never upstream text. */
-export function publicProviderFailureMessage(value: unknown): string {
+export function publicProviderFailureMessage(
+  value: unknown,
+  options?: { timeZone?: string },
+): string {
   const failure = record(value);
+  if (failure?.category === 'usage_exhausted') return usageExhaustedMessage(failure, options);
   if (failure?.category === 'authentication' && failure.code === PROJECT_ACCESS_CODE)
     return PROJECT_ACCESS_MESSAGE;
   if (
@@ -230,9 +313,41 @@ export function publicProviderFailureMessage(value: unknown): string {
     : PUBLIC_MESSAGES.unknown;
 }
 
+/** Usage exhaustion recognized by an adapter from reviewed native fields. */
+export function usageExhaustedFailure(context: {
+  correlationId: string;
+  attempt?: number;
+  code?: string;
+  accountLabel?: unknown;
+  resetsAt?: unknown;
+  limitType?: unknown;
+}): ProviderFailure {
+  const accountLabel = sanitizedAccountLabel(context.accountLabel);
+  const resetsAt = sanitizedResetsAt(context.resetsAt);
+  const limitType = sanitizedUsageLimitType(context.limitType);
+  const failure = {
+    category: 'usage_exhausted' as const,
+    ...(context.code && /^[a-z][a-z0-9_]{0,63}$/.test(context.code) ? { code: context.code } : {}),
+    retryable: false,
+    ambiguous: false,
+    attempt: Math.max(1, Math.trunc(context.attempt ?? 1)),
+    correlationId: context.correlationId,
+    ...(resetsAt ? { resetsAt } : {}),
+    ...(limitType ? { limitType } : {}),
+    ...(accountLabel ? { accountLabel } : {}),
+  };
+  return { ...failure, message: publicProviderFailureMessage(failure) };
+}
+
+function limitTypeForCode(code: string | undefined): ProviderUsageLimitType | undefined {
+  if (code === 'insufficient_quota' || code === 'credit_balance_exhausted') return 'credits';
+  if (code && /spend_limit|organization_usage_limit/.test(code)) return 'spend_limit';
+  return undefined;
+}
+
 export function classifyProviderFailure(
   value: unknown,
-  context: { correlationId: string; attempt?: number },
+  context: { correlationId: string; attempt?: number; accountLabel?: unknown },
 ): ProviderFailure {
   const text = diagnosticText(value);
   const native = nativeFailure(value);
@@ -240,15 +355,29 @@ export function classifyProviderFailure(
     !native || native.category === 'authentication' ? projectAccessCode(value) : undefined;
   const code = projectCode ?? native?.code ?? sanitizedCode(value);
   const codedCategory = code ? categoryFor(code) : 'unknown';
-  const category =
-    native?.category ??
-    (codedCategory !== 'unknown' ? codedCategory : categoryFor(text, httpStatus(value)));
   const permanentLimit =
     native?.permanent === true ||
     (!!code && NON_RETRYABLE_LIMIT_CODES.has(code)) ||
     /(?:insufficient[_ -]?quota|quota (?:exhausted|exceeded)|spend[_ -]?limit|usage[_ -]?limit|credit balance)/i.test(
       text,
     );
+  const nativeOrInferred =
+    native?.category ??
+    (codedCategory !== 'unknown' ? codedCategory : categoryFor(text, httpStatus(value)));
+  // A permanent account quota, credit or spend limit is usage exhaustion. A
+  // per-session budget stays a request limit: another turn elsewhere can run.
+  if (
+    nativeOrInferred === 'usage_exhausted' ||
+    (nativeOrInferred === 'rate_limited' && permanentLimit && code !== 'session_budget_exceeded')
+  )
+    return usageExhaustedFailure({
+      correlationId: context.correlationId,
+      attempt: context.attempt,
+      code,
+      accountLabel: context.accountLabel,
+      limitType: limitTypeForCode(code),
+    });
+  const category = nativeOrInferred;
   const retryable =
     category === 'overloaded' ||
     category === 'timeout' ||
@@ -284,6 +413,8 @@ export function providerFailureTelemetry(failure: ProviderFailure) {
     providerFailureAttempt: failure.attempt,
     providerFailureCorrelationId: failure.correlationId,
     ...(failure.retryAfterMs ? { providerFailureRetryAfterMs: failure.retryAfterMs } : {}),
+    ...(failure.resetsAt ? { providerFailureResetsAt: failure.resetsAt } : {}),
+    ...(failure.limitType ? { providerFailureLimitType: failure.limitType } : {}),
   };
 }
 

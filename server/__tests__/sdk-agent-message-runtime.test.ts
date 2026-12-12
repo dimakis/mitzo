@@ -858,6 +858,7 @@ it('passes peer replay through the SDK adapter and real query consumer without c
     'operator:worker',
     expect.objectContaining({ is_error: false }),
     'original-input',
+    { toolsStarted: false },
   );
   expect(f.events.agentCommunication.read('sender', f.message.messageId).status).toBe('delivered');
   expect(f.push).toHaveBeenCalledOnce();
@@ -995,6 +996,7 @@ it.each([false, true])(
       'operator:worker',
       expect.objectContaining({ is_error: false }),
       input.uuid,
+      { toolsStarted: false },
     );
     expect(f.events.agentCommunication.read('sender', f.message.messageId).status).toBe(
       'delivered',

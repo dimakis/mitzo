@@ -88,6 +88,7 @@ import {
 } from './ordinary-local-vertex-sdk-query.js';
 import { LocalVertexClaudeFirstCommandSchema } from '@mitzo/protocol';
 import type { OrdinaryLocalVertexCommandOwner } from './ordinary-local-vertex-command-owner.js';
+import { ordinarySdkTurnRefusal } from './ordinary-sdk-turn-evidence.js';
 import type { OrdinarySdkQueryControl } from './ordinary-local-vertex-sdk-query.js';
 import { SdkAgentMessageRuntime } from './sdk-agent-message-runtime.js';
 import { watchAgentMessageTranscript } from './agent-message-transcript.js';
@@ -4119,7 +4120,7 @@ async function _startChatInner(
           if (active) markFallbackCloseoutInputObserved(active, inputUuid);
           liveOrdinarySdkOwner?.inputObserved(inputUuid);
         },
-        onResult: async (cId, result, inputUuid) => {
+        onResult: async (cId, result, inputUuid, evidence) => {
           const active = registry.get(cId);
           if (active)
             finishFallbackCloseout(
@@ -4131,6 +4132,7 @@ async function _startChatInner(
             try {
               await liveOrdinarySdkOwner.resultObserved(inputUuid, result.is_error === true, {
                 dispatchSuccessor: false,
+                refusal: ordinarySdkTurnRefusal(result, evidence),
               });
             } catch (err) {
               log.error('Original SDK result authority unavailable', {

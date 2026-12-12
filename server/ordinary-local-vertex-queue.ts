@@ -3,10 +3,7 @@ import type { EventStore } from './event-store.js';
 import type { AuthSession } from './auth.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  observedOrdinarySdkOutcome,
-  readOrdinarySdkTurnDiagnostic,
-} from './ordinary-sdk-turn-evidence.js';
+import { readOrdinarySdkTurnDiagnostic } from './ordinary-sdk-turn-evidence.js';
 import type { OrdinarySessionPromptPort } from './session-prompt-dispatch.js';
 
 /** One explicit retry intent per immutable source. The existing send ledger
@@ -38,10 +35,15 @@ export function readOwnedVertexRetrySource(
   )
     return;
   const terminal = events.getExecutionTerminalReason(execution.token);
-  const settledFailure =
-    !command.error &&
-    terminal === 'failed' &&
-    observedOrdinarySdkOutcome(events, sessionId, sourceCommandId) === 'failed';
+  const diagnostic =
+    !command.error && terminal === 'failed'
+      ? readOrdinarySdkTurnDiagnostic(events, sessionId, sourceCommandId)
+      : undefined;
+  const settledFailure = diagnostic?.sdkOutcome === 'failed';
+  const refusal = settledFailure ? diagnostic?.refusal : undefined;
+  // A provider usage refusal that arrived before any top-level tool call began
+  // cannot repeat an effect of this turn, so it needs no repeat confirmation.
+  const refusedBeforeEffects = refusal?.category === 'usage_exhausted' && !refusal.toolsStarted;
   const unsent =
     terminal === 'abandoned' &&
     command.error === 'Cancelled before SDK dispatch' &&
@@ -57,7 +59,15 @@ export function readOwnedVertexRetrySource(
     )
       return;
   }
-  return { sourceCommandId, childId, admission, command, requiresConfirmation: settledFailure };
+  return {
+    sourceCommandId,
+    childId,
+    admission,
+    command,
+    settledFailure,
+    requiresConfirmation: settledFailure && !refusedBeforeEffects,
+    ...(refusal ? { refusal } : {}),
+  };
 }
 
 export async function retryOwnedVertexFailedTurn(
@@ -123,7 +133,7 @@ export async function retryOwnedVertexFailedTurn(
       },
     ),
   });
-  const { pending } = source.requiresConfirmation
+  const { pending } = source.settledFailure
     ? events.withOrdinaryDerivedCommandContext(sessionId, sourceCommandId, dispatch)
     : events.withOrdinaryUnsentSdkRetryContext(sessionId, sourceCommandId, dispatch);
   await pending;
@@ -159,6 +169,8 @@ export function readOwnedVertexQueue(events: EventStore, sessionId: string, conn
       ? {
           retrySourceCommandId: retry.sourceCommandId,
           requiresRetryConfirmation: retry.requiresConfirmation,
+          ...(retry.refusal ? { retryReason: 'usage_limit' as const } : {}),
+          ...(retry.refusal?.resetsAt ? { retryAvailableAt: retry.refusal.resetsAt } : {}),
         }
       : {}),
     model: selection?.model ?? meta.accountBinding.model,
