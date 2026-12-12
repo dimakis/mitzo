@@ -6,7 +6,11 @@ import type {
   PermissionRequest,
 } from '@mitzo/protocol';
 import { hasPending, onPermissionLifecycle } from './permissions.js';
-import { NotificationStore } from './notification-store.js';
+import {
+  NotificationStore,
+  isStoppedChatNotificationId,
+  stoppedChatNotificationId,
+} from './notification-store.js';
 import { createLogger } from './logger.js';
 import { registerPermissionNotificationOwner } from '@mitzo/harness';
 import * as ntfy from './notify.js';
@@ -144,13 +148,16 @@ export class NotificationCenter {
       if (this.released) return;
       if (event.type === 'requested') this.permission(event.request);
       else {
-        store.resolvePermission(event.permId, event.resolution);
+        store.resolvePermission(event.permId, event.resolution, Date.now(), {
+          cancelled: event.cancelled === true,
+        });
         log.info('Approval notification resolved', {
           stage: 'notification_resolution',
           code: 'approval_notification_resolved',
           notificationId: `permission:${event.permId}`,
           permId: event.permId,
           resolution: event.resolution,
+          ...(event.cancelled ? { cancelled: true } : {}),
         });
         // Persist authority immediately, but keep feed scans and notification
         // delivery off the approval response stack. Concurrent resolutions need
@@ -240,6 +247,17 @@ export class NotificationCenter {
       }),
     );
   }
+  /**
+   * Graceful shutdown: stop observing approval lifecycle before sessions are
+   * aborted. Shutdown aborts are reported as cancellations, which would read as
+   * the operator stopping each pending question. Left unresolved here, they are
+   * reconciled as expired at the next startup, so a question stays unanswered
+   * in Needs you. Idempotent; close() still releases everything.
+   */
+  releasePermissionLifecycle(): void {
+    this.unsubscribe();
+    this.unsubscribe = () => {};
+  }
   close(): void {
     clearInterval(this.timer);
     clearInterval(this.inboxSweep);
@@ -296,6 +314,36 @@ export class NotificationCenter {
       expiresAt,
     });
   }
+  /** A chat stopped mid-turn: it needs the operator to continue (Needs you,
+   * pushed regardless of the completion preference). */
+  stoppedChat({
+    commandId,
+    ...input
+  }: {
+    sessionId: string;
+    commandId: string;
+    relatedSessionId?: string;
+    title: string;
+    body: string;
+  }): void {
+    this.publish({
+      ...input,
+      id: stoppedChatNotificationId(input.sessionId, commandId),
+      kind: 'session',
+      inbox: {
+        agent: 'mitzo',
+        tags: ['stopped-chat'],
+        category: 'alert',
+        severity: 'warning',
+        needsAttention: true,
+        status: 'open',
+      },
+    });
+  }
+  resolveStoppedChat(sessionId: string): void {
+    this.assertAvailable();
+    if (this.store.resolveStoppedChat(sessionId)) this.changed();
+  }
   /** A chat asks to become a CoS seat's term or worker (Ledger request_binding). */
   seatBindingRequest(input: {
     requestId: string;
@@ -314,6 +362,31 @@ export class NotificationCenter {
       sessionId: input.sessionId,
     });
   }
+  /** PR Watch asks to add a pushed repository to the read-only GitHub connection. */
+  prWatchCoverageRequest(input: {
+    requestId: string;
+    sessionId: string;
+    repository: string;
+    expiresAt: number;
+  }): void {
+    this.publish({
+      id: `pr-watch-coverage:${input.requestId}`,
+      kind: 'approval',
+      title: `Add ${input.repository} to the read-only GitHub connection?`,
+      body: 'PR Watch could then read its pull requests, and chats on that connection could check it out. Decide in All pull requests or this chat’s Links & access; nothing changes until you do.',
+      sessionId: input.sessionId,
+      expiresAt: input.expiresAt,
+    });
+  }
+  resolvePrWatchCoverageRequest(
+    sessionId: string,
+    requestId: string,
+    resolution: 'allowed' | 'denied' | 'expired',
+  ): void {
+    this.assertAvailable();
+    if (this.store.resolveSessionNotice(`pr-watch-coverage:${requestId}`, sessionId, resolution))
+      this.changed();
+  }
   resolveSeatBindingRequest(
     sessionId: string,
     requestId: string,
@@ -322,6 +395,11 @@ export class NotificationCenter {
     this.assertAvailable();
     if (this.store.resolveSessionNotice(`seat-binding:${requestId}`, sessionId, resolution))
       this.changed();
+  }
+  /** An archived or deleted chat's unanswered questions leave Needs you. */
+  clearUnanswered(sessionId?: string): void {
+    this.assertAvailable();
+    if (this.store.clearUnanswered(sessionId)) this.changed();
   }
   resolveSeatAccessRequest(
     sessionId: string,
@@ -401,8 +479,12 @@ export class NotificationCenter {
       delivery: { configured: this.deps.configured(), registeredDevices: this.deps.devices() },
     };
   }
+  /** Per-kind push preference. Quiet hours apply to every push at delivery. */
   private enabled(item: MitzoNotification): boolean {
     const prefs = this.store.preferences();
+    // A stopped chat is not a turn completion: it is often the only signal
+    // that work halted, so the completion preference never silences it.
+    if (isStoppedChatNotificationId(item.id)) return true;
     return item.kind === 'approval'
       ? prefs.approvals
       : item.kind === 'question'
@@ -606,6 +688,17 @@ export function recordTurnFailureNotification(
   } catch (err) {
     log.warn('could not record failure notification', { error: String(err) });
   }
+}
+
+/** Throws when notifications are unavailable, so the caller reports it. */
+export function recordStoppedChatNotification(
+  input: Parameters<NotificationCenter['stoppedChat']>[0],
+): void {
+  if (!current) throw Error('Notifications unavailable');
+  current.stoppedChat(input);
+}
+export function resolveStoppedChatNotification(sessionId: string): void {
+  current?.resolveStoppedChat(sessionId);
 }
 
 export function recordSeatAccessNotification(

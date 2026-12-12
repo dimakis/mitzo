@@ -102,6 +102,8 @@ export const PrMonitorProjectionWireSchema = z
     }),
     delivery: PrMonitorDeliveryViewSchema.nullable().optional(),
     watchRevokedAt: timestamp.nullable().optional(),
+    watchOwnerExpiresAt: timestamp.nullable().optional(),
+    watchOwnerCurrent: z.boolean().optional(),
   })
   .superRefine((value, ctx) => {
     if (value.events.some((event) => event.subscriptionId !== value.subscription.id))
@@ -172,6 +174,10 @@ export type PrMergeControl = {
   label: string;
   detail: string;
 };
+export type PrWatchAction = {
+  kind: 'start' | 'renew' | 'stop' | 'none';
+  label: string;
+};
 export type PrMonitorStatus = {
   key: string;
   reference: string;
@@ -195,6 +201,8 @@ export type PrMonitorStatus = {
   gateReady: { ready: boolean; label: string };
   freshness: PrFreshness;
   watch: PrAuthorityControl;
+  /** The Watch control's action (start, renew or stop), labelled as an action. */
+  watchAction: PrWatchAction;
   autoFix: PrAuthorityControl;
   mergeWhenReady: PrMergeControl;
   delivery: { state: string; label: string; alert: boolean } | null;
@@ -292,6 +300,8 @@ function authorityControl(
   revoking: boolean,
   revoked = false,
   paused = false,
+  /** The login a standing Watch wakes the chat under has ended. */
+  ownerLapsed = false,
 ): PrAuthorityControl {
   if (revoking)
     return {
@@ -305,7 +315,7 @@ function authorityControl(
       ? {
           state: 'off',
           label: 'Off',
-          detail: 'Not watching. Tap Watch to read GitHub status for this PR.',
+          detail: 'Not watching. Watch this PR to read its GitHub status.',
           expiresAt: null,
         }
       : {
@@ -319,7 +329,7 @@ function authorityControl(
     return {
       state: 'revoked',
       label: 'Stopped',
-      detail: 'Stopped. Status is no longer read. Tap Watch to resume.',
+      detail: 'Stopped. Status is no longer read. Watch this PR to resume.',
       expiresAt: null,
     };
   // Standing v008 Watch authorities carry no expiry (expiresAt null).
@@ -338,8 +348,16 @@ function authorityControl(
       label: 'Expired',
       detail:
         kind === 'watch'
-          ? 'Watch ended with its GitHub connection or chat. Tap Watch to resume.'
+          ? 'Watch ended with its GitHub connection or chat. Renew watch to resume.'
           : 'Auto-fix authority expired.',
+      expiresAt,
+    };
+  if (kind === 'watch' && ownerLapsed)
+    return {
+      state: 'expired',
+      label: 'Expired',
+      detail:
+        'Watch expired: the sign-in it wakes this chat under has ended, so CI and review wakes are blocked. Renew watch to resume them.',
       expiresAt,
     };
   return {
@@ -351,6 +369,37 @@ function authorityControl(
         : 'Reruns known-flaky jobs within its bounded authority.',
     expiresAt,
   };
+}
+
+/** Diagnostic cause: the connection changed after the Watch pinned it, by
+ * more than an added repository (those are re-pinned by the server). */
+export const PR_MONITOR_CONNECTION_REVISION_CHANGED = 'connection_revision_changed';
+function connectionLostControl(
+  diagnostic: PrMonitorProjectionView['diagnostic'],
+  expiresAt: number | null,
+): PrAuthorityControl {
+  return diagnostic?.cause === PR_MONITOR_CONNECTION_REVISION_CHANGED
+    ? {
+        state: 'unavailable',
+        label: 'Connection changed',
+        detail:
+          'Watch stopped reading: its GitHub connection changed after this Watch started (not just an added repository), so Renew cannot resume it. Review the change in Connections, or stop watching.',
+        expiresAt,
+      }
+    : {
+        state: 'unavailable',
+        label: 'Connection unavailable',
+        detail:
+          'Watch stopped reading: its GitHub connection was unavailable. If it is back, Renew resumes the Watch; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
+        expiresAt,
+      };
+}
+/** Stop always stays possible (revocation needs no connection). Renew is
+ * offered only when no recorded cause rules it out. */
+function connectionLostAction(diagnostic: PrMonitorProjectionView['diagnostic']): PrWatchAction {
+  return diagnostic?.cause === PR_MONITOR_CONNECTION_REVISION_CHANGED
+    ? watchAction('on')
+    : watchAction('expired');
 }
 
 export function describePrMonitor(view: PrMonitorProjectionView, now: number): PrMonitorStatus {
@@ -366,22 +415,50 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   // authority reference; only the authority's own revokedAt tells them apart.
   // Servers without watchRevokedAt are treated as paused, never as revoked.
   const paused = s.lifecycle === 'paused';
-  const watch = authorityControl(
+  // Wakes are admitted only while the Watch's owner login is current: not
+  // expired and not revoked (logout, passphrase or secret rotation). The
+  // server reports that with the delivery owner's own check; its expiry time
+  // also lapses between reads. Older servers only say so in a blocked wake.
+  const ownerLapsed =
+    view.watchOwnerCurrent === false ||
+    (view.watchOwnerExpiresAt != null && view.watchOwnerExpiresAt <= now) ||
+    (view.watchOwnerCurrent === undefined &&
+      view.watchOwnerExpiresAt == null &&
+      view.delivery?.state === 'blocked' &&
+      view.delivery.reason === 'authority_expired');
+  const authority = authorityControl(
     s.watch,
     now,
     'watch',
     Boolean(view.revocationPending),
     paused && view.watchRevokedAt != null,
     paused && view.watchRevokedAt == null,
+    ownerLapsed,
   );
+  // A Watch that lost its GitHub connection is neither on nor expired:
+  // Renew cannot fix it, so say what happened instead of "Expired".
+  const connectionLost =
+    s.lifecycle === 'unavailable' &&
+    diagnostic?.code === 'connection_unavailable' &&
+    (authority.state === 'on' || authority.state === 'expired');
+  const watch: PrAuthorityControl = connectionLost
+    ? connectionLostControl(diagnostic, authority.expiresAt)
+    : authority;
   const autoFix = authorityControl(s.autoFix, now, 'autoFix', false);
 
   // Retained evidence is always labelled with its age by the renderer and is
   // never presented as current unless the last refresh is complete and recent.
   // Watch-owned states come first, so a pending Stop, an expired Watch or a
   // paused chat never renders as a failing "Blocked" dependency.
+  // Only a standing Watch (reference without an expiry) is still observed
+  // after its owner login lapses: consent keeps reading GitHub, so its
+  // evidence keeps its own freshness. A legacy bounded Watch stops being
+  // observed when its login is revoked, so it falls back to retained evidence.
+  const observing =
+    watch.state === 'on' ||
+    (watch.state === 'expired' && ownerLapsed && s.watch?.expiresAt === null);
   let freshness: PrFreshness;
-  if (watch.state !== 'on')
+  if (!observing)
     freshness =
       s.lastSuccessfulRefreshAt === null
         ? { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: watch.detail }
@@ -470,7 +547,7 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
   let needsYouReason: string | null = null;
   if (!closed && !stopped) {
     if (freshness.state === 'dependency') needsYouReason = freshness.detail;
-    else if (watch.state === 'expired') needsYouReason = watch.detail;
+    else if (watch.state === 'expired' || connectionLost) needsYouReason = watch.detail;
     else if (delivery?.alert) needsYouReason = delivery.label;
     else if (mergeWhenReady.state === 'disarmed') needsYouReason = mergeWhenReady.detail;
     else if (verdict === 'human_decision' && freshness.state === 'current')
@@ -572,10 +649,30 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     }),
     freshness,
     watch,
+    watchAction: connectionLost ? connectionLostAction(diagnostic) : watchAction(watch.state),
     autoFix,
     mergeWhenReady,
     delivery,
   };
+}
+
+/** What tapping the Watch control does, named as the action (never the state,
+ * which a user reads as "turn on"). Expired renews; only "Stop watching" stops. */
+export function watchAction(state: PrAuthorityControl['state']): PrWatchAction {
+  switch (state) {
+    case 'expired':
+      return { kind: 'renew', label: 'Renew watch' };
+    case 'on':
+    case 'paused':
+      return { kind: 'stop', label: 'Stop watching' };
+    case 'revoking':
+      return { kind: 'none', label: 'Stopping…' };
+    case 'off':
+    case 'revoked':
+      return { kind: 'start', label: 'Watch this PR' };
+    case 'unavailable':
+      return { kind: 'none', label: 'Not available' };
+  }
 }
 
 function ciLabel(

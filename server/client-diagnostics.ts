@@ -63,6 +63,13 @@ const ClientEvent = z.discriminatedUnion('kind', [
     reason: z.enum(TRANSPORT_RESET_REASONS),
     watchedSessions: z.number().int().nonnegative().max(1000),
   }),
+  // The native app couldn't learn whether its bundled build is behind the release.
+  z.strictObject({
+    kind: z.literal('build_status_unavailable'),
+    ...ClientContext,
+    reason: z.enum(['http', 'network', 'invalid']),
+    httpStatus: z.number().int().min(100).max(599).nullable(),
+  }),
   // A successful server response this client's schemas rejected: usually release skew.
   z.strictObject({
     kind: z.literal('response_invalid'),
@@ -82,6 +89,21 @@ const ClientEvent = z.discriminatedUnion('kind', [
       .max(10),
     clientBundle: bundle,
     serverBundle: bundle,
+  }),
+  // A required read the client could not complete (settings, inventory),
+  // named by a stable read identifier: never a route or identifier.
+  z.strictObject({
+    kind: z.literal('read_failed'),
+    ...ClientContext,
+    read: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/),
+    code: z.string().regex(/^[a-z][a-z0-9_]{0,79}$/),
+    stage: z.enum(['timeout', 'network', 'http', 'identity', 'schema', 'unknown']),
+    errorName: z.string().regex(/^[\w$.]{1,64}$/),
+    httpStatus: z.number().int().min(100).max(599).optional(),
+    issues: z
+      .array(z.strictObject({ code: issueText, path: issueText }))
+      .max(10)
+      .optional(),
   }),
 ]);
 
@@ -144,6 +166,24 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
         serverBundle: event.serverBundle,
         bundleSkew:
           !!event.clientBundle && !!event.serverBundle && event.clientBundle !== event.serverBundle,
+        ...context,
+      });
+    else if (event.kind === 'build_status_unavailable')
+      log.warn('Client could not read its app update status', {
+        code: 'native_build_status_unavailable',
+        reason: event.reason,
+        httpStatus: event.httpStatus,
+        ...context,
+      });
+    else if (event.kind === 'read_failed')
+      log.warn('Client could not complete a required read', {
+        code: 'client_read_failed',
+        readCode: event.code,
+        read: event.read,
+        stage: event.stage,
+        errorName: event.errorName,
+        ...(event.httpStatus !== undefined ? { httpStatus: event.httpStatus } : {}),
+        ...(event.issues ? { issues: event.issues } : {}),
         ...context,
       });
     else

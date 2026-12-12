@@ -357,8 +357,10 @@ it('serves stored ledgers through the reader view, so Workers carry live runtime
             title: 'Worker',
             state: 'idle',
             lastActivityAt: 5,
+            context: null,
             telosItemId: null,
             prs: [],
+            predecessors: [],
           },
         },
       }),
@@ -495,6 +497,10 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
   const rotation = {
     status: vi.fn(() => status),
     startNow: vi.fn((seatId: string) => ({ id: 'rotation-1', seat: seatId, state: 'planned' })),
+    cancelWorkerRotation: vi.fn((_seatId: string, chatId: string) => ({
+      id: `rotation-${chatId}`,
+      state: 'superseded',
+    })),
     tick: vi.fn(async () => undefined),
   };
   const rotating = express();
@@ -556,6 +562,7 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
     status,
     available: true,
     receipts: [],
+    workerReceipts: [],
     checkIns: { delivered: 0, skipped: 0 },
   });
   expect(read.headers['cache-control']).toBe('no-store');
@@ -567,6 +574,17 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
   });
   const refused = await request(rotating).post('/api/seats/x/rotate').send({}).expect(409);
   expect(refused.body).toMatchObject({ status: 'refused', code: 'seat_term_missing' });
+  // Cancel rotation (Needs you, worker held) under the operator login.
+  const cancelled = await request(rotating)
+    .post('/api/seats/cos/workers/w1/rotation/cancel')
+    .send({})
+    .expect(200);
+  expect(cancelled.body).toEqual({ id: 'rotation-w1', state: 'superseded' });
+  expect(rotation.cancelWorkerRotation).toHaveBeenCalledWith('cos', 'w1');
+  rotation.cancelWorkerRotation.mockImplementationOnce(() => {
+    throw new SeatError('seat_not_found', 'This worker has no open rotation', { seat: 'cos' });
+  });
+  await request(rotating).post('/api/seats/cos/workers/w2/rotation/cancel').send({}).expect(404);
 });
 
 it('reports rotation unavailable until the prompt queue starts', async () => {

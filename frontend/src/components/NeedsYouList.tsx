@@ -77,11 +77,18 @@ function Row({
               {' · '}
               {needsYouType(entry)} · {formatAge(entry.createdAt, now)}
             </small>
-            {entry.expiresAt !== undefined && (
+            {entry.expiresAt !== undefined ? (
               <small className="needs-you-expiry">
                 <UiIcon name="clock" size={16} />
                 {formatExpiry(entry.expiresAt, now)}
               </small>
+            ) : (
+              entry.unanswered && (
+                <small className="needs-you-expiry">
+                  <UiIcon name="clock" size={16} />
+                  Unanswered · its card expired
+                </small>
+              )
             )}
           </span>
           <span className="needs-you-chevron" aria-hidden="true">
@@ -128,19 +135,25 @@ function Row({
           ) : (
             <div className="needs-you-elsewhere">
               <p className="workspace-muted">
-                {expired
-                  ? 'This request has expired. Its chat shows what happened next.'
-                  : entry.kind === 'merge_ready'
-                    ? 'These PRs pass every check PR Watch can see on their head. Their owner chat is not working on them: open it to merge through the exact-head gate, or hand the PRs to another worker.'
-                    : entry.kind === 'disk'
-                      ? 'Free space is below the floor, so Mitzo refuses new chats, workspaces and sub-agents. Disk retention reclaims idle workspaces automatically; the Disk page shows what is using space and what can be reclaimed.'
-                      : entry.kind === 'resume'
-                        ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
-                        : entry.respond
-                          ? 'Open the chat to review the full request.'
-                          : entry.kind === 'inbox'
-                            ? 'Review this in Inbox.'
-                            : 'This request is answered in its own chat.'}
+                {entry.unanswered
+                  ? 'This question expired before anyone answered it. Answer it in its chat. Dismiss it in Inbox once it no longer matters.'
+                  : expired
+                    ? 'This request has expired. Its chat shows what happened next.'
+                    : entry.kind === 'merge_ready'
+                      ? 'These PRs pass every check PR Watch can see on their head. Their owner chat is not working on them: open it to merge through the exact-head gate, or hand the PRs to another worker.'
+                      : entry.kind === 'worker_held'
+                        ? 'This worker is held while Mitzo starts its successor, and the successor cannot start. The worker runs nothing until the successor takes over or the rotation is cancelled.'
+                        : entry.kind === 'orphaned_prs'
+                          ? 'This worker has been offline past the seat’s idle period and no live member watches these PRs, so Mitzo did not move them. Open the worker to continue, or ask the seat term to hand them to another worker.'
+                          : entry.kind === 'disk'
+                            ? 'Free space is below the floor, so Mitzo refuses new chats, workspaces and sub-agents. Disk retention reclaims idle workspaces automatically; the Disk page shows what is using space and what can be reclaimed.'
+                            : entry.kind === 'resume'
+                              ? 'Mitzo retried these timers for about an hour and stopped. Resume sends nothing now: each timer runs at its next interval. Timers whose last check is uncertain are not included; check those in their chat.'
+                              : entry.respond
+                                ? 'Open the chat to review the full request.'
+                                : entry.kind === 'inbox'
+                                  ? 'Review this in Inbox.'
+                                  : 'This request is answered in its own chat.'}
               </p>
               <Link className="home-secondary" to={entry.target}>
                 {entry.targetLabel}

@@ -14,6 +14,23 @@ export class PrMonitorIncomplete extends Error {
 
 export const incomplete = (cause: string, field?: string) => new PrMonitorIncomplete(cause, field);
 
+/** A known diagnostic code (the Error message) with a stable machine cause,
+ * so a retained diagnostic can say why, e.g. connection_unavailable because
+ * the connection moved to a revision this Watch is not pinned to. */
+export class PrMonitorKnownFailure extends Error {
+  constructor(
+    code: string,
+    readonly diagnosticCause: string,
+  ) {
+    super(code);
+  }
+}
+export { PR_MONITOR_CONNECTION_REVISION_CHANGED } from '@mitzo/protocol';
+export const knownFailureCause = (error: unknown): { cause?: string } =>
+  error instanceof PrMonitorKnownFailure && PR_MONITOR_CAUSE_PATTERN.test(error.diagnosticCause)
+    ? { cause: error.diagnosticCause }
+    : {};
+
 /** Stable cause/field for any failure that ends in "incomplete". A schema
  * mismatch reports the first failing path, never the received value. */
 export function prMonitorIncompleteCause(error: unknown): { cause?: string; field?: string } {

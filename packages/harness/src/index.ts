@@ -34,7 +34,7 @@ export {
   expiredApprovalToolResult,
   PERMISSION_EXPIRED_MESSAGE,
 } from './approval-outcome.js';
-export type { ApprovalPermissionResult } from './approval-outcome.js';
+export type { ApprovalPermissionResult, PermissionDenialCause } from './approval-outcome.js';
 export {
   githubReadCommandRepository,
   githubCommandConsentDescription,

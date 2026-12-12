@@ -48,7 +48,13 @@ it('admits expensive owners only after complete preflight, retaining conditional
           'frontend-build': { result: 'success' },
           changes: {
             result: 'success',
-            outputs: { browser: 'true', native: 'true', prepared: 'true', ordinary: 'true' },
+            outputs: {
+              browser: 'true',
+              native: 'true',
+              prepared: 'true',
+              ordinary: 'true',
+              ordinary_macos: 'true',
+            },
           },
         }),
         name,
@@ -59,7 +65,13 @@ it('admits expensive owners only after complete preflight, retaining conditional
       'frontend-build': { result: 'success' },
       changes: {
         result: 'success',
-        outputs: { browser: 'true', native: 'true', prepared: 'true', ordinary: 'true' },
+        outputs: {
+          browser: 'true',
+          native: 'true',
+          prepared: 'true',
+          ordinary: 'true',
+          ordinary_macos: 'true',
+        },
       },
     };
     expect(enabled(job.if, needs), name).toBe(true);
@@ -69,6 +81,7 @@ it('admits expensive owners only after complete preflight, retaining conditional
       native: 'false',
       prepared: 'false',
       ordinary: 'false',
+      ordinary_macos: 'false',
     };
     expect(enabled(job.if, needs), name).toBe(
       ![
@@ -82,6 +95,30 @@ it('admits expensive owners only after complete preflight, retaining conditional
       ].includes(name),
     );
   }
+});
+it('defers only the macOS ordinary owners before landing', () => {
+  const needs = {
+    preflight: { result: 'success' },
+    'frontend-build': { result: 'success' },
+    changes: {
+      result: 'success',
+      outputs: {
+        browser: 'true',
+        native: 'false',
+        prepared: 'true',
+        ordinary: 'true',
+        ordinary_macos: 'false',
+      },
+    },
+  };
+  expect(enabled(jobs['ordinary-journey'].if, needs)).toBe(false);
+  expect(enabled(jobs['ordinary-joined'].if, needs)).toBe(false);
+  expect(enabled(jobs.native.if, needs)).toBe(false);
+  expect(enabled(jobs['ordinary-supplemental'].if, needs)).toBe(true);
+  // A failed selector still runs everything.
+  expect(enabled(jobs['ordinary-joined'].if, { ...needs, changes: { result: 'failure' } })).toBe(
+    true,
+  );
 });
 it('exposes every independent compiler and source-pin failure before rejecting the candidate', () => {
   const steps = jobs.preflight?.steps.filter((step) => step.id?.startsWith('preflight-')) ?? [];
@@ -166,7 +203,13 @@ it('admits independent checks after preflight and asset consumers only after bot
       'frontend-build': { result },
       changes: {
         result: 'success',
-        outputs: { browser: 'true', native: 'true', prepared: 'true', ordinary: 'true' },
+        outputs: {
+          browser: 'true',
+          native: 'true',
+          prepared: 'true',
+          ordinary: 'true',
+          ordinary_macos: 'true',
+        },
       },
     };
     for (const name of early) {

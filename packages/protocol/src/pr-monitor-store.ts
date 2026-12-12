@@ -201,6 +201,7 @@ export class PrMonitorStore {
   }
   projection(operatorId: string, conversationId: string, id: string): PrMonitorProjection {
     const view = this.read(operatorId, conversationId, id);
+    const watch = view.subscription.watch ? this.authority(id, 'pr-watch') : null;
     const byId = new Map(view.events.map((event) => [event.id, event]));
     const events = boundedEvents(
       view.outbox ? view.outbox.eventIds.map((id) => byId.get(id)!) : [...view.events].reverse(),
@@ -213,9 +214,10 @@ export class PrMonitorStore {
       revocationPending: this.pendingWatchRevocation(id),
       // Stop and a stopped chat both leave the row paused; consumers need the
       // Watch authority's own revocation to tell them apart.
-      watchRevokedAt: view.subscription.watch
-        ? (this.authority(id, 'pr-watch')?.revokedAt ?? null)
-        : null,
+      watchRevokedAt: view.subscription.watch ? (watch?.revokedAt ?? null) : null,
+      // A standing Watch has no expiry of its own; wakes are admitted under
+      // its issuer login, so that login's expiry is when the Watch lapses.
+      watchOwnerExpiresAt: view.subscription.watch ? (watch?.issuer.authExpiresAt ?? null) : null,
     };
   }
   pendingWatchRevocation(id: string): PrMonitorProjection['revocationPending'] {
@@ -696,6 +698,115 @@ export class PrMonitorStore {
       this.save(view);
       return view;
     });
+  }
+  /** Renewable subscriptions (not removed or merged) of one GitHub
+   * connection, or of every connection: id, owner chat and pinned revision. */
+  connectionPins(connectionId?: string): Array<{
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    connectionId: string;
+    identityRevision: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT operator_id, conversation_id, id,
+                json_extract(data,'$.subscription.github.connectionId') connection_id,
+                json_extract(data,'$.subscription.github.identityRevision') identity_revision
+         FROM pr_monitor_subscriptions
+         WHERE json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})
+           AND (? IS NULL OR json_extract(data,'$.subscription.github.connectionId')=?)
+         ORDER BY id`,
+      )
+      .all(connectionId ?? null, connectionId ?? null) as Array<{
+      operator_id: string;
+      conversation_id: string;
+      id: string;
+      connection_id: string;
+      identity_revision: string;
+    }>;
+    return rows.map((r) => ({
+      operatorId: r.operator_id,
+      conversationId: r.conversation_id,
+      subscriptionId: r.id,
+      connectionId: r.connection_id,
+      identityRevision: String(r.identity_revision),
+    }));
+  }
+  /**
+   * Move one subscription from connection revision `from` to `to`. Callers
+   * prove the change between them was additive only (a repository added to
+   * the same read-only connection), so identity, principal, gateway and
+   * account assignment are unchanged; this owner only applies it atomically:
+   * the subscription pin, and the scope of its current Watch authority (new
+   * authority revision, same id, issuer and expiry). Auto-fix authority is
+   * command consent and is never carried. A Watch that went unavailable on
+   * the old revision resumes observation when its authority is still live.
+   * Idempotent: a subscription no longer pinned to `from` is left alone.
+   */
+  repinConnectionRevision(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    connectionId: string;
+    from: string;
+    to: string;
+    now: number;
+  }): { resumed: boolean } | null {
+    return this.db.transaction(() => {
+      const view = this.find(input.operatorId, input.conversationId, input.subscriptionId);
+      if (!view) return null;
+      const s = view.subscription;
+      if (
+        s.github.connectionId !== input.connectionId ||
+        s.github.identityRevision !== input.from ||
+        input.from === input.to ||
+        s.lifecycle === 'removed' ||
+        s.lifecycle === 'merged' ||
+        // A Stop in progress completes against its recorded authority revision.
+        this.pendingWatchRevocation(s.id)
+      )
+        return null;
+      s.github.identityRevision = input.to;
+      const watch = this.authority(s.id, 'pr-watch');
+      let live = false;
+      if (
+        watch &&
+        s.watch?.id === watch.id &&
+        s.watch.revision === watch.revision &&
+        watch.scope.connectionId === input.connectionId &&
+        watch.scope.connectionRevision === input.from
+      ) {
+        const next = PrMonitorAuthoritySchema.parse({
+          ...watch,
+          revision: watch.revision + 1,
+          scope: { ...watch.scope, connectionRevision: input.to },
+        });
+        this.db
+          .prepare('UPDATE pr_monitor_authorities SET data=? WHERE id=?')
+          .run(JSON.stringify(next), next.id);
+        s.watch = { id: next.id, revision: next.revision, expiresAt: next.expiresAt };
+        live = next.revokedAt === null && (next.expiresAt === null || next.expiresAt > input.now);
+      }
+      let resumed = false;
+      if (
+        s.lifecycle === 'unavailable' &&
+        view.diagnostic?.code === 'connection_unavailable' &&
+        live
+      ) {
+        s.lifecycle = 'watching';
+        s.nextRefreshAt = input.now;
+        view.refreshState = 'stale';
+        view.diagnostic = null;
+        view.failureCount = 0;
+        resumed = true;
+      }
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      return { resumed };
+    })();
   }
   /**
    * Chief of Staff seat rotation: the seat's PR subscriptions follow it from

@@ -38,7 +38,7 @@ import {
   isAuthSessionCurrent,
   isAuthenticatedOperatorSessionId,
 } from './auth.js';
-import { createApplicationPrMonitor } from './pr-monitor-application.js';
+import { createApplicationPrMonitor, installPrWatchScopeRepin } from './pr-monitor-application.js';
 import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
 import { setPrStatusSource } from './pr-status-tool.js';
 import {
@@ -153,6 +153,7 @@ import {
   waitForReattachedCodexRuntime,
 } from './codex-capacity-reattachment.js';
 import {
+  mergeQueueKey,
   seatLedgerHealth,
   type AccountBinding,
   type ServiceHealthPayload,
@@ -198,10 +199,13 @@ import { createBackupRouter } from './backup/router.js';
 import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
+import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
+import { launchRequester } from './session-launch-store.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
 import { needsYouView } from './seat-needs-you.js';
 import {
+  chatRuntimeState,
   createSeatPrFeed,
   mergeReadyItems,
   withWorkerRuntime,
@@ -215,8 +219,15 @@ import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-r
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
+import { sessionSeatRetired } from './seat-retired-chats.js';
+import {
+  orphanedPrItems,
+  SeatWorkerRetirementService,
+  type SeatWorkerRetirementPorts,
+} from './seat-worker-retirement.js';
+import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
-import type { SeatRotationService } from './seat-rotation.js';
+import { heldWorkerItems, type SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
 import { installSeatLedgerRuntime } from './session-ledger-tools.js';
 import { unifiedInboxRouter } from './unified-inbox-routes.js';
@@ -489,7 +500,7 @@ import {
   getConnectionsRuntime,
   type ConnectionsRuntime,
 } from './connections-runtime.js';
-import { getLocalCommit, isUpdateAvailable } from './git-version.js';
+import { clientBuildStatus, getLocalCommit, isUpdateAvailable } from './git-version.js';
 import { requestPerformance, mountObservedRouter } from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
 import {
@@ -1017,6 +1028,21 @@ export const notificationCenter = new NotificationCenter(
 const inboxRouter = unifiedInboxRouter(notificationCenter, () => getRepoConfig().resolvedInboxPath);
 setNotificationCenter(notificationCenter);
 if (process.env.NODE_ENV !== 'test') notificationCenter.start();
+/** An archived or deleted chat (all chats without an ID) no longer waits on the
+ * operator. The chat is already removed: a failure here leaves stale Needs you
+ * rows the operator can dismiss, so report it rather than fail the removal. */
+function clearUnansweredQuestions(sessionId?: string): void {
+  try {
+    notificationCenter.clearUnanswered(sessionId);
+  } catch (error) {
+    log.warn('Unanswered questions not cleared for a removed chat', {
+      stage: 'notification_unanswered_clear',
+      code: 'unanswered_clear_failed',
+      sessionId,
+      errorType: error instanceof Error ? error.name : 'non-Error',
+    });
+  }
+}
 
 export function setUpdateBroadcast(fn: () => void) {
   onUpdateAvailable = fn;
@@ -1058,6 +1084,12 @@ app.get('/api/version', (_req, res) =>
 app.post('/api/version/check', authMiddleware, async (_req, res) => {
   await runUpdateCheck();
   res.json({ updateAvailable });
+});
+
+// The iOS app asks whether its bundled build is older than this release.
+app.get('/api/version/client', authMiddleware, async (req, res) => {
+  const client = typeof req.query.sha === 'string' ? req.query.sha : '';
+  res.json({ status: await clientBuildStatus(client, startupCommit), server: startupCommit });
 });
 
 app.post('/api/permission/:permId/respond', (req, res) => {
@@ -1456,6 +1488,15 @@ const sessionLaunchController = initializeSessionLaunches(
       prepareSettings: prepareTelosSessionSettings,
     }),
 );
+// A live turn that stops reaches Needs you and, while a login is current, the
+// chat whose StartSession proposal started it (9 Dec 2026, 00:39 incident).
+// The server entry installs it on chat.ts; dependencies resolve lazily.
+export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
+  launches: () => sessionLaunchController.launches.store,
+  sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
+  currentLogin: (id) => authenticatedOperatorSession(id),
+  prompts: () => getSessionPrompts().store,
+});
 app.use(
   createTelosSessionProposalRouter({
     controller: sessionLaunchController,
@@ -3731,6 +3772,27 @@ mountObservedRouter(
   }),
 );
 
+/** Reported once until it recovers: the list is still served, unflagged. */
+let seatRetiredUnavailable = false;
+/** Former seat terms and retired workers, for the chat list's Show retired filter. */
+function listedSeatRetired(chatId: string, lastActivityAt: number | null) {
+  try {
+    const seatRetired = sessionSeatRetired(seatStore, chatId, lastActivityAt);
+    seatRetiredUnavailable = false;
+    return seatRetired ? { seatRetired } : {};
+  } catch (error) {
+    if (!seatRetiredUnavailable)
+      log.warn('Seat retirement unavailable for the chat list; listing chats unflagged', {
+        stage: 'session_list',
+        code: 'seat_retired_unavailable',
+        chatId,
+        err: error,
+      });
+    seatRetiredUnavailable = true;
+    return {};
+  }
+}
+
 app.get('/api/sessions', async (req, res) => {
   const offset = Math.max(0, parseInt(req.query.offset as string) || 0);
   const limit = Math.min(Math.max(1, parseInt(req.query.limit as string) || 20), 100);
@@ -3791,15 +3853,13 @@ app.get('/api/sessions', async (req, res) => {
             readSessionModelSelection(eventStore, s.id),
           ),
           numTurns: meta?.numTurns,
+          ...listedSeatRetired(s.id, meta ? (meta.lastSpeakerAt ?? meta.lastStateChange) : null),
           ...sessionRuntimeIdentity(eventStore, meta),
           closedBy: meta?.closedBy ?? undefined,
           ...sessionConversationNavigation(
             eventStore,
             s.id,
-            () =>
-              sessionLaunchController.launches.store
-                .forSession(s.id, 'user')
-                .find((record) => record.childSessionId === s.id)?.sourceSessionId,
+            () => launchRequester(sessionLaunchController.launches.store, s.id),
             readWork,
           ),
         };
@@ -3846,11 +3906,17 @@ app.get('/api/sessions/:id/context', (req, res) => {
     res.status(404).json({ error: 'Session not found' });
     return;
   }
-  const { contextUsage } = sessionListMetadata(
-    meta,
-    eventStore.getLatestEvent(meta.sessionId, 'token_update'),
+  res.json(
+    sessionContextResponse(eventStore, meta, (error) =>
+      // The meter is still served; only the compaction fields are unavailable.
+      log.warn('Session compaction count unavailable', {
+        stage: 'session_context',
+        code: 'chat_context_unavailable',
+        sessionId: meta.sessionId,
+        err: error,
+      }),
+    ),
   );
-  res.json({ sessionId: meta.sessionId, contextUsage: contextUsage ?? null });
 });
 
 app.get(
@@ -4059,7 +4125,10 @@ mountObservedRouter(
           !!process.env.MITZO_OPENSHELL_SANDBOX_NAME || process.env.MITZO_OPENSHELL_ENABLED === '1',
       });
     },
-    hide: hideSession,
+    hide: (id) => {
+      hideSession(id);
+      clearUnansweredQuestions(id);
+    },
     changed: (id) => {
       // An archived or deleted worker chat leaves its seat's Workers ledger.
       scheduleSeatRetention();
@@ -4097,7 +4166,39 @@ export const prMonitorController = createApplicationPrMonitor({
   operatorSession: (id) => authenticatedOperatorSession(id),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
+  // One approval card per pushed repository the read-only connection omits;
+  // approval uses the audited additive Connections scope operation.
+  extendConnection: async (input) => {
+    const runtime = getConnectionsRuntime();
+    if (!runtime) throw Error('connections_unavailable');
+    await runtime.service.addGithubRepository(
+      input.connectionId,
+      input.connectionRevision,
+      input.repository,
+      'operator',
+      input.signal,
+      input.assertAuthorized,
+      'pr_watch_coverage',
+    );
+  },
+  coverageNotices: {
+    requested: (request) =>
+      notificationCenter.prWatchCoverageRequest({
+        requestId: request.id,
+        sessionId: request.conversationId,
+        repository: request.repository,
+        expiresAt: request.expiresAt,
+      }),
+    resolved: (request, resolution) =>
+      notificationCenter.resolvePrWatchCoverageRequest(
+        request.conversationId,
+        request.id,
+        resolution,
+      ),
+  },
 });
+// Watches pinned to a read-only GitHub connection follow an added repository.
+installPrWatchScopeRepin(prMonitorController);
 // v008: a PR the chat's agent publishes or pushes through the managed GitHub
 // publisher is watched automatically. Best effort: failures are logged with a
 // structured diagnostic and never change the publication result.
@@ -4141,6 +4242,10 @@ setPrStatusSource({
       ...row,
       title: prMonitorSessionTitle(row.conversationId) ?? null,
     })),
+  coverage: (caller, repository) => ({
+    coverage: prMonitorController.repositoryCoverage(caller, repository)?.state,
+    request: prMonitorController.coverage.forRepository(repository),
+  }),
 });
 mountObservedRouter(
   app,
@@ -4159,8 +4264,10 @@ mountObservedRouter(
   operatorAuthMiddleware,
   createPrMonitorOverviewRouter({
     monitor: prMonitorController,
+    coverage: prMonitorController.coverage,
     hasSession: prMonitorVisibleSession,
     title: prMonitorSessionTitle,
+    isLoginCurrent: (session) => isAuthSessionCurrent(session),
   }),
 );
 mountObservedRouter(
@@ -5048,6 +5155,7 @@ app.delete('/api/sessions', (_req, res) => {
     });
   }
   hideAllSessions();
+  clearUnansweredQuestions();
   clearPublicationControllerSessionGrants(registry);
   overviewEmitter?.scheduleBroadcast();
   sseRegistry.broadcast('sessions_changed', {});
@@ -6069,6 +6177,20 @@ const seatChatRuntime: SeatChatRuntimeSource = {
         }
       : undefined;
   },
+  context: (chatId) => {
+    try {
+      return readChatContext(eventStore, chatId);
+    } catch (error) {
+      // The Workers ledger stays readable; this worker's context reads as unknown.
+      log.warn('Worker context reading unavailable', {
+        stage: 'seat_worker_runtime',
+        code: 'chat_context_unavailable',
+        chatId,
+        err: error,
+      });
+      return null;
+    }
+  },
 };
 // The owner's Watch for this PR is running and its evidence is recent.
 const seatWatchCurrent = (ownerChatId: string, repo: string, pr: number) => {
@@ -6151,6 +6273,39 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
 scheduleSeatFeedSync(5000);
 const seatLedgerView = (seatId: string, ledger: StoredSeatLedgerName) =>
   withWorkerRuntime(seatStore, seatChatRuntime, seatId, seatStore.ledger(seatId, ledger));
+/** Idle worker retirement and orphaned PRs (seat-worker-retirement.ts). */
+const seatRetirementPorts: SeatWorkerRetirementPorts = {
+  seats: seatStore,
+  state: (chatId) => chatRuntimeState(seatChatRuntime, chatId),
+  watches: (chatId) =>
+    eventStore.prMonitor
+      .list('ordinary:user', chatId)
+      .filter((view) => view.subscription.lifecycle === 'watching')
+      .map(({ subscription: { github } }) =>
+        mergeQueueKey(`${github.owner}/${github.name}`, github.pr),
+      ),
+  liveTimers: (chatId) => {
+    const prompts = peekSessionPrompts();
+    // Timers unknown before the prompt queue starts: keep the worker, never guess.
+    if (!prompts) return 1;
+    return prompts
+      .list(chatId)
+      .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status)).length;
+  },
+  // Requests waiting on the operator (Inbox approvals, questions, timers to
+  // resume); the seat-derived PR items are about rows, not decisions.
+  needsYouChats: (seatId) =>
+    new Set(
+      seatNeedsYou(seatId, 'seat')
+        .items.filter((item) => item.kind !== 'merge_ready' && item.kind !== 'orphaned_prs')
+        .flatMap((item) => (item.chat ? [item.chat.id] : [])),
+    ),
+  changed: () => {
+    sseRegistry.broadcast('seats_changed', {});
+    // A closed worker row or a moved owner changes what the Merge queue feeds.
+    scheduleSeatFeedSync();
+  },
+};
 const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
   needsYouView({
     seatId,
@@ -6167,6 +6322,8 @@ const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
         workerChats,
         now,
       }),
+    orphanedItems: (now) => orphanedPrItems({ seatId, ports: seatRetirementPorts, now }),
+    heldItems: (now) => heldWorkerItems({ seats: seatStore, seatId, now }),
     blockedTimers: () => {
       try {
         return peekSessionPrompts()?.resumableTimers() ?? [];
@@ -6250,6 +6407,7 @@ installSeatLedgerRuntime({
 installSeatTermGuard(seatStore);
 // Automatic term rotation starts with the prompt queue it moves check-ins in.
 let seatRotation: SeatRotationService | undefined;
+let seatRetirement: SeatWorkerRetirementService | undefined;
 export function startSeatRotation(prompts: SessionPromptService) {
   if (seatRotation) return seatRotation;
   const runtime = createSeatRotationRuntime({
@@ -6269,11 +6427,16 @@ export function startSeatRotation(prompts: SessionPromptService) {
   prompts.setSeatHooks(runtime.hooks);
   seatRotation = runtime.service;
   seatRotation.start();
+  // Retirement reads timers from the same prompt queue, so it starts with it.
+  seatRetirement = new SeatWorkerRetirementService(seatRetirementPorts);
+  seatRetirement.start();
   return seatRotation;
 }
 export function stopSeatRotation() {
   seatRotation?.close();
   seatRotation = undefined;
+  seatRetirement?.close();
+  seatRetirement = undefined;
 }
 mountObservedRouter(
   app,
