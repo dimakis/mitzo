@@ -755,6 +755,55 @@ the same custody operation applies.
 - the git state record (branch, HEAD, dirty/untracked, stashes) renders in
   the handover, and nothing in the workspace changes.
 
+**Implementation notes (B2 code).**
+
+- Custody moves live in `server/repository-workspaces.ts`
+  (`releaseForRotation`, `adoptForRotation`, `returnFromRotation`), each one
+  guarded swap of the UNIQUE live pointer. The record's `transfer` names the
+  holder (the launch identity, `<rotation>` or `<rotation>:attempt-N`) and
+  every former owner (`formerConversationIds`, at most 32). Former owners
+  are refused with `workspace_transferred` and never block the current
+  owner's retirement.
+- Stable fallback reasons: `no_workspace`, `runtime_not_supported`,
+  `openshell`, `owner_running`, `another_owner`, `workspace_damaged`,
+  `workspace_locked`, `workspace_unsupported`, `transfer_limit`,
+  `transfer_unavailable`.
+- The predecessor is stopped only when idle. A predecessor with a running
+  turn keeps its tree (`owner_running`); a turn is never interrupted.
+- The adoption is the successor launch's first step. If it refuses, nothing
+  was prepared, so the rotation is deferred at once; its next attempt starts
+  fresh with that reason.
+- The successor's prepared session is stored in a new, additive table,
+  `ordinary_session_adoptions`. `ordinary_session_preparations` and its
+  `UNIQUE(workspace_id)` are unchanged. The schema enforces exclusivity:
+  - a partial unique index allows at most one `active` adoption per
+    workspace, across all launches;
+  - a trigger admits an adoption only from the workspace's current holder.
+    That is its active adoption, which the new row releases in the same
+    transaction, or, before any adoption, its ordinary preparation;
+  - a trigger refuses an ordinary preparation of a workspace that an
+    adoption holds or has moved on;
+  - `UNIQUE(workspace_id, rotation_holder)`, CHECKs that bind each row to its
+    receipt, and triggers that keep ids disjoint between the two tables.
+
+  A give-back marks the successor's adoption `returned` and makes its
+  predecessor's adoption `active` again. Earlier releases ignore the new
+  table, so a rollback needs no migration (term 9, 11 Dec 2026).
+
+- A pending return (`returnPending`) is resolved by the operator through
+  the ordinary chat controls: stop the refused successor chat or settle its
+  unconfirmed command. The Incident names that chat, and the next tick
+  completes the give-back and close. The escalation clock starts at
+  `transfer.returnPending.at`, so a restart computes the same deadline. After
+  30 minutes (`WORKER_RETURN_PENDING_ESCALATE_MS`) the Incident is updated
+  once to say the tree has had no writer that long, one error is logged, and
+  `returnPending.escalatedAt` is recorded on the custody record. The Incident
+  is written to the seat ledgers and the marker to the custody record, so the
+  two cannot share one write. The Incident write is idempotent by request id
+  and happens first. Once the marker is recorded, later ticks and restarts
+  write nothing. Mitzo never forces the return, because the successor might
+  still write.
+
 ## Delivery plan (small PRs, test-first)
 
 1. **(a) Context visibility** (independent, useful alone): `readChatContext`,

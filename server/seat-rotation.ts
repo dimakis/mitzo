@@ -27,7 +27,10 @@ import {
   type LedgerRevisions,
   type SeatStore,
   type WorkerFlushRecord,
+  type WorkerWorkspaceRecord,
 } from './seat-store.js';
+import type { WorkerGitState } from './worker-workspace-git.js';
+import { WorkspaceTransferError } from './workspace-transfer.js';
 import {
   buildWorkerFlushPrompt,
   workerEligibility,
@@ -44,6 +47,8 @@ const log = createLogger('seat-rotation');
 export const SEAT_LAUNCH_IN_FLIGHT_LIMIT_MS = 15 * 60_000;
 /** PR Watch may wait this long for the new term before an Incident is opened. */
 export const SEAT_PR_WATCH_MOVE_GRACE_MS = 30 * 60_000;
+/** A refused successor's pending workspace return escalates to the operator after this. */
+export const WORKER_RETURN_PENDING_ESCALATE_MS = 30 * 60_000;
 
 /** What Mitzo can observe about the term chat, without reading its transcript. */
 export interface SeatTermObservation {
@@ -101,6 +106,8 @@ export interface SeatTermLaunch<Config = unknown> {
   title: string;
   auth: AuthSession;
   onPrepared(childSessionId: string): void;
+  /** Worker rotations: the repository task the successor adopts before `onPrepared`. */
+  workspace?: { workspaceId: string; holder: string };
 }
 
 export interface SeatRotationPorts {
@@ -184,12 +191,55 @@ export interface SeatWorkerRotationPorts {
   /** Close a prepared successor chat that ran nothing (its rotation was
    * superseded or deferred) through the ordinary close path, not removal. */
   closeChat(chatId: string, reason: string): void;
+  /** Stop a prepared successor's live runtime without marking the chat closed
+   * (the first step of giving back a workspace it adopted). Absent: no-op. */
+  stopChat?(chatId: string): void;
+  /** Workspace transfer (docs/features/worker-rotation.md, "Workspace
+   * transfer"). Absent: successors start in a fresh workspace, unrecorded. */
+  workspace?: SeatWorkerWorkspacePorts;
+}
+
+/** Where the successor will work: the transferred workspace, or fresh and why. */
+export type SeatWorkerWorkspaceDecision =
+  | { mode: 'transferred'; workspaceId: string }
+  | { mode: 'fresh'; workspaceId: string | null; reason: string };
+
+export interface SeatWorkerWorkspacePorts {
+  /**
+   * Stop the held predecessor through the ordinary close path and move its
+   * repository task to the rotation (`holder`) under the stopped-owner proof,
+   * or say why the successor starts fresh. Idempotent per holder. Never
+   * throws for a refusal: a refusal is a `fresh` decision with its reason.
+   */
+  transfer(input: {
+    rotationId: string;
+    holder: string;
+    chatId: string;
+  }): Promise<SeatWorkerWorkspaceDecision>;
+  /** The held workspace's git state, read-only. Throws when unreadable. */
+  gitState(workspaceId: string): Promise<WorkerGitState>;
+  /** Return custody to the predecessor before a commit (from the rotation,
+   * or from a successor that ran nothing). Idempotent; throws when refused. */
+  giveBack(input: { holder: string; workspaceId: string }): void;
+  /** Every workspace a refused successor holds pending its return, by rotation:
+   * since when (`returnPending.at`) and when it was escalated, if it was. */
+  pendingReturns(): Array<{
+    rotationId: string;
+    workspaceId: string;
+    holder: string;
+    since: number;
+    escalatedAt: number | null;
+  }>;
+  /** Record the one-time escalation on the custody record; false when already recorded. */
+  markReturnEscalated(input: { workspaceId: string; holder: string; at: number }): boolean;
 }
 
 interface FrozenPlan {
   config?: unknown;
   prompt?: string;
   title?: string;
+  /** The workspace the successor adopts (worker rotations); null: fresh. */
+  workspace?: { workspaceId: string; holder: string } | null;
 }
 
 export class SeatRotationFailure extends Error {
@@ -201,7 +251,8 @@ export class SeatRotationFailure extends Error {
       | 'launch_blocked'
       | 'launch_stalled'
       | 'seat_snapshot_failed'
-      | 'seat_store_unavailable',
+      | 'seat_store_unavailable'
+      | 'workspace_give_back_pending',
     message: string,
   ) {
     super(message);
@@ -501,6 +552,38 @@ export class SeatRotationService {
    */
   private async runWorkers(seats: SeatRecord[]) {
     this.resolveFlushIncidents();
+    try {
+      // A give-back that failed or was interrupted is retried every tick, so
+      // custody never stays with a rotation that ended or was deferred. Every
+      // workspace a refused child still holds (`returnPending`) is reconciled
+      // too, whatever its rotation's state. This is no rotation retry: no
+      // launch or flush runs, only the proof, give-back and close.
+      const seats = this.ports.seats;
+      const due = new Map(seats.workerRotationsAwaitingGiveBack().map((r) => [r.id, r]));
+      for (const pending of this.ports.workers?.workspace?.pendingReturns() ?? []) {
+        if (due.has(pending.rotationId)) continue;
+        try {
+          due.set(pending.rotationId, seats.rotation(pending.rotationId));
+        } catch (error) {
+          if (!this.giveBackFailed.has(pending.rotationId))
+            log.error('A pending workspace return has no rotation record', {
+              stage: 'worker_rotation_workspace',
+              code: 'worker_workspace_return_orphaned',
+              rotationId: pending.rotationId,
+              workspaceId: pending.workspaceId,
+              err: error,
+            });
+          this.giveBackFailed.set(pending.rotationId, 'worker_workspace_return_orphaned');
+        }
+      }
+      for (const rotation of due.values()) this.giveBackWorkspace(rotation);
+    } catch (error) {
+      log.error('Worker workspace give-back sweep failed', {
+        stage: 'worker_rotation_workspace',
+        code: 'seat_store_unavailable',
+        err: error,
+      });
+    }
     try {
       for (const rotation of this.ports.seats.openWorkerRotationsAll()) {
         if (this.closed) return;
@@ -1075,15 +1158,23 @@ export class SeatRotationService {
   }
 
   /** End a worker rotation for good; its hold is released at once. Never retried. */
-  private supersedeWorker(rotation: SeatRotation, code: string, message: string) {
+  private supersedeWorker(
+    rotation: SeatRotation,
+    code: string,
+    message: string,
+    child: string | null = null,
+  ) {
     // Released: an unstarted flush prompt must not run after the rotation ended.
     const record = this.ports.seats.workerFlush(rotation.id);
     if (record && !record.outcome) this.cancelFlush(rotation, record);
-    this.ports.seats.updateRotation(rotation.id, this.ports.seats.rotation(rotation.id).state, {
-      state: 'superseded',
-      lastError: { code, message },
-      nextAttemptAt: null,
-    });
+    const superseded = this.ports.seats.updateRotation(
+      rotation.id,
+      this.ports.seats.rotation(rotation.id).state,
+      { state: 'superseded', lastError: { code, message }, nextAttemptAt: null },
+    );
+    // Before any commit: its workspace returns to the worker it never left,
+    // and a prepared child is closed only after that.
+    this.endWithoutCommit(superseded, child);
     this.resolveDeferral(rotation, `The rotation ended: ${message}`);
     log.warn('Worker rotation superseded', {
       stage: 'worker_rotation_step',
@@ -1129,7 +1220,8 @@ export class SeatRotationService {
           'No current operator login for this seat. Sign in to Mitzo; the worker stays held until then.',
         );
       if (rotation.state === 'planned') {
-        const frozen = this.freezeWorker(rotation, seat);
+        const workspace = await this.transferWorkspace(rotation);
+        const frozen = this.freezeWorker(rotation, seat, workspace);
         rotation = seats.updateRotation(rotation.id, 'planned', {
           state: 'launching',
           attempt: true,
@@ -1176,8 +1268,268 @@ export class SeatRotationService {
     }
   }
 
+  /**
+   * The workspace step, after the flush and before the freeze
+   * (docs/features/worker-rotation.md, "Workspace transfer"): the predecessor
+   * is stopped and its repository task moves to this rotation's launch
+   * identity, then its git state is recorded read-only. Any refusal means a
+   * fresh workspace with the reason, and at most one Incident per rotation.
+   * Each step is recorded, so a restart resumes from it and never releases
+   * twice (the custody move is idempotent per holder).
+   */
+  private async transferWorkspace(rotation: SeatRotation): Promise<WorkerWorkspaceRecord | null> {
+    const port = this.ports.workers?.workspace;
+    if (!port) return null;
+    const seats = this.ports.seats;
+    const holder = this.launchKey(rotation);
+    let record = seats.workerWorkspace(rotation.id);
+    // An earlier attempt's custody is given back first, never overwritten:
+    // otherwise its holder is forgotten and the tree stays with it.
+    if (record && record.holder !== holder && !this.giveBackWorkspace(rotation))
+      throw new SeatRotationFailure(
+        'workspace_give_back_pending',
+        `The previous attempt still holds workspace ${record.workspaceId}; it is given back before this attempt.`,
+      );
+    record = seats.workerWorkspace(rotation.id);
+    if (!record || record.holder !== holder || record.step === 'returned') {
+      // A launch that refused the adoption is never retried with it.
+      const decision: SeatWorkerWorkspaceDecision = record?.refused
+        ? { mode: 'fresh', workspaceId: record.workspaceId, reason: record.refused }
+        : await port.transfer({ rotationId: rotation.id, holder, chatId: rotation.fromChatId });
+      record = seats.recordWorkerWorkspace(rotation.id, {
+        holder,
+        mode: decision.mode,
+        workspaceId: decision.workspaceId,
+        reason: decision.mode === 'fresh' ? decision.reason : null,
+        step: decision.mode === 'transferred' ? 'released' : 'fallback',
+        git: null,
+        ...(record?.refused ? { refused: record.refused } : {}),
+        at: this.now(),
+      });
+      log.info('Worker workspace decided', {
+        stage: 'worker_rotation_workspace',
+        code: decision.mode === 'transferred' ? 'worker_workspace_held' : 'worker_workspace_fresh',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        chatId: rotation.fromChatId,
+        workspaceId: decision.workspaceId,
+        reason: decision.mode === 'fresh' ? decision.reason : undefined,
+      });
+    }
+    if (record.mode === 'transferred' && record.step === 'released') {
+      let git: WorkerGitState | { error: string };
+      try {
+        git = await port.gitState(record.workspaceId!);
+      } catch (error) {
+        log.warn('Worker workspace git state unreadable; the handover says so', {
+          stage: 'worker_rotation_workspace',
+          code: 'worker_workspace_git_unreadable',
+          rotationId: rotation.id,
+          workspaceId: record.workspaceId,
+          err: error,
+        });
+        git = {
+          error:
+            error instanceof Error && 'code' in error && typeof error.code === 'string'
+              ? error.code
+              : 'git_state_unreadable',
+        };
+      }
+      record = seats.recordWorkerWorkspace(rotation.id, { ...record, step: 'recorded', git });
+    }
+    if (record.mode === 'fresh') this.workspaceIncident(rotation, record.reason ?? 'unknown');
+    return record;
+  }
+
+  /** One Incident per rotation for a fresh fallback; a repeat writes nothing. */
+  private workspaceIncident(rotation: SeatRotation, reason: string) {
+    this.writeIncident(
+      rotation.seat,
+      `worker-workspace-${rotation.handoverId}`,
+      `${rotation.id}:workspace:${reason}`,
+      {
+        incident: `Worker ${rotation.fromChatId}'s successor starts in a fresh workspace: ${reason} (handover ${rotation.handoverId})`,
+        action:
+          'The predecessor’s checkout stays on disk untouched; its successor attaches the pushed branches.',
+        status: 'open',
+      },
+      'Mitzo worker rotation',
+    );
+  }
+
+  /**
+   * A pending return whose proof has not held for WORKER_RETURN_PENDING_ESCALATE_MS
+   * is escalated once: the Incident says the tree has had no writer that long and
+   * needs the operator, and one error is logged. Retries continue; nothing is
+   * forced (one writer per tree: the tree is never released to a holder that
+   * might still write).
+   */
+  private escalateReturnPending(
+    rotation: SeatRotation,
+    record: WorkerWorkspaceRecord,
+    reason: string,
+  ) {
+    const port = this.ports.workers?.workspace;
+    if (!port) return;
+    // The custody record is the clock and the marker: a restart computes the
+    // same deadline from `returnPending.at`, and `escalatedAt` ends it.
+    const pending = port
+      .pendingReturns()
+      .find(
+        (entry) => entry.rotationId === rotation.id && entry.workspaceId === record.workspaceId,
+      );
+    if (!pending || pending.escalatedAt !== null) return;
+    if (this.now() - pending.since < WORKER_RETURN_PENDING_ESCALATE_MS) return;
+    const minutes = Math.round(WORKER_RETURN_PENDING_ESCALATE_MS / 60_000);
+    // The Incident lives in the seat ledgers, the marker in the custody record
+    // (two stores): the Incident write is idempotent by request id and comes
+    // first, so a stop in between re-issues the same write and records the
+    // marker; once it is recorded, later ticks and restarts write nothing.
+    this.writeIncident(
+      rotation.seat,
+      `worker-workspace-${rotation.handoverId}`,
+      `${rotation.id}:workspace:return-stuck`,
+      {
+        incident: `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} has had no writer for over ${minutes} min: its refused successor ${record.pendingChild ?? '(unknown chat)'} is still not proven stopped (${reason}, handover ${rotation.handoverId})`,
+        action: `Operator needed: stop the successor chat /chat/${record.pendingChild ?? ''} or settle its unconfirmed command. Mitzo keeps retrying every tick and returns the workspace to ${rotation.fromChatId} as soon as the successor is proven stopped. It never forces the return, because the successor might still write.`,
+        status: 'open',
+      },
+      'Mitzo worker rotation',
+    );
+    if (
+      port.markReturnEscalated({
+        workspaceId: pending.workspaceId,
+        holder: pending.holder,
+        at: this.now(),
+      })
+    )
+      log.error('Worker workspace return still pending; operator needed', {
+        stage: 'worker_rotation_workspace',
+        code: 'worker_workspace_return_stuck',
+        seatId: rotation.seat,
+        rotationId: rotation.id,
+        chatId: rotation.fromChatId,
+        successorChatId: record.pendingChild,
+        workspaceId: record.workspaceId,
+        pendingSince: pending.since,
+      });
+  }
+
+  /** The last give-back failure logged per rotation (one log per cause). */
+  private readonly giveBackFailed = new Map<string, string>();
+
+  /**
+   * Workspace transfer, step 4, for a rotation that ends without a commit
+   * (deferred, superseded, or a refused `onPrepared`), in the spec's order:
+   * (1) stop the prepared child's runtime (not yet marked closed); (2) take
+   * the stopped-owner proof and (3) give custody back to the predecessor
+   * (`giveBackWorkspace`); (4) only then mark the child closed and list it in
+   * the Incident. While the proof fails, the child stays unclosed and holds
+   * the tree (`returnPending`), running nothing; every tick retries.
+   */
+  private endWithoutCommit(rotation: SeatRotation, child: string | null) {
+    const seats = this.ports.seats;
+    const record = seats.workerWorkspace(rotation.id);
+    const holds = record?.mode === 'transferred' && record.step !== 'returned';
+    if (!holds) {
+      if (child) this.closePrepared(rotation, child);
+      return;
+    }
+    if (child) {
+      try {
+        this.ports.workers?.stopChat?.(child);
+      } catch (error) {
+        // The proof below decides; a runtime that did not stop keeps the tree.
+        log.error('Prepared successor runtime could not be stopped', {
+          stage: 'worker_rotation_workspace',
+          code: 'worker_successor_stop_failed',
+          seatId: rotation.seat,
+          rotationId: rotation.id,
+          chatId: child,
+          err: error,
+        });
+      }
+      if (record.pendingChild !== child)
+        seats.recordWorkerWorkspace(rotation.id, { ...record, pendingChild: child });
+    }
+    this.giveBackWorkspace(rotation);
+  }
+
+  /**
+   * Give the workspace back to the predecessor before a commit, then close
+   * the prepared child that held it, if any. Retried every tick until
+   * recorded (custody and event-store returns are idempotent), so a failure
+   * or a stop in between never strands the tree. A child that cannot be
+   * proven stopped keeps it as `returnPending` (one Incident) until the proof
+   * holds. Nothing is swallowed. Returns whether custody is back with the
+   * predecessor.
+   */
+  private giveBackWorkspace(rotation: SeatRotation): boolean {
+    const port = this.ports.workers?.workspace;
+    const seats = this.ports.seats;
+    const record = seats.workerWorkspace(rotation.id);
+    if (!record || record.mode !== 'transferred' || record.step === 'returned') return true;
+    if (!port) return false;
+    try {
+      port.giveBack({ holder: record.holder, workspaceId: record.workspaceId! });
+    } catch (error) {
+      const code =
+        error instanceof WorkspaceTransferError ? error.code : 'worker_workspace_give_back_failed';
+      const pending = code === 'owner_running';
+      if (this.giveBackFailed.get(rotation.id) !== code)
+        log.error('Worker workspace could not be given back yet; retrying every tick', {
+          stage: 'worker_rotation_workspace',
+          code: pending ? 'worker_workspace_return_pending' : 'worker_workspace_give_back_failed',
+          cause: code,
+          seatId: rotation.seat,
+          rotationId: rotation.id,
+          chatId: rotation.fromChatId,
+          successorChatId: record.pendingChild,
+          workspaceId: record.workspaceId,
+          err: error,
+        });
+      this.giveBackFailed.set(rotation.id, code);
+      const reason =
+        error instanceof Error && error.cause instanceof Error ? error.cause.message : code;
+      this.writeIncident(
+        rotation.seat,
+        `worker-workspace-${rotation.handoverId}`,
+        `${rotation.id}:workspace:give-back:${code}`,
+        {
+          incident: pending
+            ? `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} is still held by its refused successor ${record.pendingChild ?? '(unknown chat)'}: ${reason} (handover ${rotation.handoverId})`
+            : `Worker ${rotation.fromChatId}'s workspace ${record.workspaceId} could not be given back (${code}, handover ${rotation.handoverId})`,
+          action: pending
+            ? `To resolve: stop the successor chat /chat/${record.pendingChild ?? ''} or settle its unconfirmed command with the ordinary chat controls; the next tick then returns the workspace to ${rotation.fromChatId} and closes the successor. Until then the successor runs nothing and ${rotation.fromChatId} is refused with workspace_transferred, so nothing writes to the tree.`
+            : 'Nothing in the tree was touched. Mitzo retries the give-back every tick; until then the worker cannot take its workspace back.',
+          status: 'open',
+        },
+        'Mitzo worker rotation',
+      );
+      if (pending) this.escalateReturnPending(rotation, record, reason);
+      return false;
+    }
+    seats.recordWorkerWorkspace(rotation.id, { ...record, step: 'returned' });
+    this.giveBackFailed.delete(rotation.id);
+    log.info('Worker workspace given back to its predecessor', {
+      stage: 'worker_rotation_workspace',
+      code: 'worker_workspace_returned',
+      seatId: rotation.seat,
+      rotationId: rotation.id,
+      chatId: rotation.fromChatId,
+      workspaceId: record.workspaceId,
+    });
+    // Step 4: the child that held it is marked closed only now.
+    if (record.pendingChild) this.closePrepared(seats.rotation(rotation.id), record.pendingChild);
+    return true;
+  }
+
   /** Freeze the successor's configuration and handover before its first start. */
-  private freezeWorker(rotation: SeatRotation, seat: SeatRecord): FrozenPlan {
+  private freezeWorker(
+    rotation: SeatRotation,
+    seat: SeatRecord,
+    workspace: WorkerWorkspaceRecord | null = null,
+  ): FrozenPlan {
     const seats = this.ports.seats;
     const existing = seats.rotationPlan<FrozenPlan>(rotation.id).plan;
     if (existing.prompt && existing.title && existing.config !== undefined) return existing;
@@ -1209,10 +1561,25 @@ export class SeatRotationService {
       flush: seats.workerFlush(rotation.id)?.outcome ?? 'skipped',
       queue: seats.ledger(seat.id, 'merge_queue').entries,
       now: this.now(),
+      workspace,
     });
-    const frozen = { config, prompt, title };
+    const frozen = {
+      config,
+      prompt,
+      title,
+      workspace:
+        workspace?.mode === 'transferred'
+          ? { workspaceId: workspace.workspaceId!, holder: workspace.holder }
+          : null,
+    };
     seats.updateRotationPlan(rotation.id, frozen);
     return frozen;
+  }
+
+  /** A worker launch's identity: a deferred rotation launches again under a new one. */
+  private launchKey(rotation: SeatRotation) {
+    const attempt = this.ports.seats.workerFlush(rotation.id)?.attempt ?? 1;
+    return attempt > 1 ? `${rotation.id}:attempt-${attempt}` : rotation.id;
   }
 
   /**
@@ -1228,10 +1595,12 @@ export class SeatRotationService {
     const seats = this.ports.seats;
     let rotation = seats.rotation(rotationId);
     if (rotation.state === 'deferred' || rotation.state === 'superseded') {
-      this.closePrepared(rotation, childSessionId);
+      // A workspace the child adopted returns to the predecessor first; the
+      // child is closed after that (Workspace transfer, step 4).
+      this.endWithoutCommit(rotation, childSessionId);
       throw new SeatRotationFailure(
         'launch_failed',
-        `This rotation was ${rotation.state} before its successor started; the prepared chat ran nothing and was closed.`,
+        `This rotation was ${rotation.state} before its successor started; the prepared chat ran nothing and is closed once any workspace it adopted is back with its predecessor.`,
       );
     }
     if (rotation.state === 'launching') {
@@ -1239,8 +1608,7 @@ export class SeatRotationService {
         seats.succeedWorker({ rotationId, successorChatId: childSessionId });
       } catch (error) {
         if (error instanceof SeatError && error.code === 'worker_rotation_conflict') {
-          this.supersedeWorker(rotation, 'worker_rotation_conflict', error.message);
-          this.closePrepared(seats.rotation(rotationId), childSessionId);
+          this.supersedeWorker(rotation, 'worker_rotation_conflict', error.message, childSessionId);
         }
         throw error;
       }
@@ -1318,6 +1686,7 @@ export class SeatRotationService {
     this.move(rotation, rotation.newChatId);
     const { moves } = seats.rotationPlan(rotation.id);
     const flush = seats.workerFlush(rotation.id)?.outcome ?? 'skipped';
+    const workspace = seats.workerWorkspace(rotation.id);
     const role =
       seats.ledger(rotation.seat, 'workers').entries.find((row) => row.key === rotation.newChatId)
         ?.data.role ?? 'worker';
@@ -1339,6 +1708,15 @@ export class SeatRotationService {
       handover,
       moves,
       worker: { fromChatId: rotation.fromChatId, toChatId: rotation.newChatId, role, flush },
+      ...(workspace
+        ? {
+            workspace: {
+              mode: workspace.mode,
+              workspaceId: workspace.workspaceId,
+              ...(workspace.reason ? { reason: workspace.reason } : {}),
+            },
+          }
+        : {}),
     };
     seats.updateRotation(rotation.id, 'worker_committed', {
       state: 'completed',
@@ -1408,14 +1786,19 @@ export class SeatRotationService {
       },
       nextAttemptAt: this.now() + delay,
     });
-    if (child) this.closePrepared(deferred, child);
+    // Stop the prepared chat (if any), give the workspace back, then close it.
+    this.endWithoutCommit(deferred, child);
+    const retryAt = new Date(this.now() + delay).toISOString();
     this.writeIncident(
       rotation.seat,
       `worker-rotation-deferred-${rotation.handoverId}`,
       `${rotation.id}:deferred:${rotation.attempts}`,
       {
         incident: `Worker ${rotation.fromChatId} rotation deferred: ${code} (handover ${rotation.handoverId})`,
-        action: `The worker was released after 30 min on hold. Mitzo flushes it again at ${new Date(this.now() + delay).toISOString()}.`,
+        action:
+          code === 'workspace_adoption_refused'
+            ? `Its successor could not adopt the workspace, so nothing started and the worker was released. Mitzo flushes it again at ${retryAt}; that successor starts in a fresh workspace.`
+            : `The worker was released after 30 min on hold. Mitzo flushes it again at ${retryAt}.`,
         status: 'open',
       },
       'Mitzo worker rotation',
@@ -1456,6 +1839,23 @@ export class SeatRotationService {
     let rotation: SeatRotation;
     try {
       rotation = this.ports.seats.rotation(rotationId);
+      // The successor's launch refused to adopt the workspace before preparing
+      // anything (the adoption is its first step): nothing can commit, so the
+      // worker is released now and its next attempt starts fresh.
+      if (error instanceof WorkspaceTransferError && rotation.state === 'launching') {
+        const record = this.ports.seats.workerWorkspace(rotation.id);
+        if (record)
+          this.ports.seats.recordWorkerWorkspace(rotation.id, { ...record, refused: error.code });
+        log.warn('Worker successor refused the workspace adoption', {
+          stage: 'worker_rotation_workspace',
+          code: 'worker_workspace_adoption_refused',
+          cause: error.code,
+          seatId: rotation.seat,
+          rotationId,
+          err: error,
+        });
+        return this.deferWorker(rotation, 'workspace_adoption_refused');
+      }
       // Still planned: no start ever ran, so nothing can still commit.
       if (rotation.state === 'planned' && this.holdExpired(rotation))
         return this.deferWorker(
@@ -1881,15 +2281,21 @@ export class SeatRotationService {
     if (rotation.subject === 'worker') {
       // A deferred rotation flushes and launches again under a new identity:
       // the earlier attempt's launch provably admitted nothing.
-      const attempt = this.ports.seats.workerFlush(rotation.id)?.attempt ?? 1;
+      const rotationId = this.launchKey(rotation);
+      if (frozen.workspace && frozen.workspace.holder !== rotationId)
+        throw new SeatRotationFailure(
+          'launch_unavailable',
+          'The frozen workspace belongs to another launch attempt.',
+        );
       return {
-        rotationId: attempt > 1 ? `${rotation.id}:attempt-${attempt}` : rotation.id,
+        rotationId,
         childSessionId: rotation.newChatId,
         config: frozen.config,
         prompt: frozen.prompt,
         title: frozen.title,
         auth,
         onPrepared: (child) => this.preparedWorker(rotation.id, child),
+        ...(frozen.workspace ? { workspace: frozen.workspace } : {}),
       };
     }
     return {

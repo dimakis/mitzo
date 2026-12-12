@@ -78,6 +78,35 @@ const ALLOWED_CONFIG = [
   /^diff\.(algorithm|renames|colormoved|mnemonicprefix|noprefix|renamelimit|submodule)$/,
 ];
 
+/**
+ * Repository-local (and per-worktree) config keys outside the allowlist: keys
+ * through which even a read-only Git command could run a program (filters,
+ * textconv, includes, credential helpers, ...). Reading the config runs
+ * nothing. Callers refuse the repository when `unsafe` is non-empty or it has
+ * submodules, and run Git only with `safeGitArgs` and `safeGitEnv`.
+ */
+export async function gitConfigReview(
+  directory: string,
+): Promise<{ unsafe: string[]; submodules: boolean }> {
+  const configKeys = new Set(
+    (
+      await git(directory, ['config', '--local', '--list', '--name-only'], { allowExit: [1] })
+    ).stdout
+      .split('\n')
+      .filter(Boolean)
+      .map((key) => key.toLowerCase()),
+  );
+  if (configKeys.has('extensions.worktreeconfig'))
+    for (const key of (
+      await git(directory, ['config', '--worktree', '--list', '--name-only'], { allowExit: [1] })
+    ).stdout.split('\n'))
+      if (key) configKeys.add(key.toLowerCase());
+  return {
+    unsafe: [...configKeys].filter((key) => !ALLOWED_CONFIG.some((pattern) => pattern.test(key))),
+    submodules: [...configKeys].some((key) => key.startsWith('submodule.')),
+  };
+}
+
 /** The subset of `paths` (relative to `repository`) that Git ignores. Tracked
  * paths are never reported, even when an ignore pattern matches them. */
 export async function gitIgnoredDirectories(
@@ -97,6 +126,19 @@ export function isPublishedRemoteUrl(url: string): boolean {
   return /^(https?|ssh|git):\/\/[^/]/i.test(url) || /^[\w.-]+@[\w.-]+:[^/]/.test(url);
 }
 
+/** Environment for Git on an untrusted task tree (no system config, prompts,
+ * lazy fetches or inherited repository overrides). */
+export function safeGitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return gitEnv(extra);
+}
+/** Arguments before every Git command on an untrusted task tree. */
+export const safeGitArgs: readonly string[] = [
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.fsmonitor=false',
+  '--no-pager',
+];
 function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -112,7 +154,7 @@ function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   if (!extra.GIT_INDEX_FILE) delete env.GIT_INDEX_FILE;
   return env;
 }
-const SAFE = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '--no-pager'];
+const SAFE = safeGitArgs;
 
 function git(
   cwd: string,
@@ -335,23 +377,8 @@ export async function inspectGitWorkspace(
   if (kind === 'linked' && (await exists(join(gitDir, 'locked'))))
     return refusal(base, 'worktree_locked', 'Locked worktrees are retained');
 
-  const configKeys = new Set(
-    (
-      await git(directory, ['config', '--local', '--list', '--name-only'], { allowExit: [1] })
-    ).stdout
-      .split('\n')
-      .filter(Boolean)
-      .map((key) => key.toLowerCase()),
-  );
-  if (configKeys.has('extensions.worktreeconfig'))
-    for (const key of (
-      await git(directory, ['config', '--worktree', '--list', '--name-only'], { allowExit: [1] })
-    ).stdout.split('\n'))
-      if (key) configKeys.add(key.toLowerCase());
-  const unsafe = [...configKeys].filter(
-    (key) => !ALLOWED_CONFIG.some((pattern) => pattern.test(key)),
-  );
-  if (unsafe.length || [...configKeys].some((key) => key.startsWith('submodule.')))
+  const { unsafe, submodules } = await gitConfigReview(directory);
+  if (unsafe.length || submodules)
     return refusal(
       { ...base, kind, gitDirectory: gitDir, commonDirectory: commonDir },
       unsafe.length ? 'git_config_not_allowlisted' : 'submodules_unsupported',

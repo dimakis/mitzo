@@ -5,6 +5,7 @@ import {
   type SeatRotationTrigger,
   type SeatWorkerFlushOutcome,
 } from '@mitzo/protocol';
+import type { WorkerWorkspaceRecord } from './seat-store.js';
 
 /**
  * The successor's first message after a worker rotation
@@ -38,6 +39,40 @@ const SAFE_REF = /^(?!-)(?!.*\.\.)(?!.*\/\/)[A-Za-z0-9._/-]{1,200}$/;
 const safeRef = (name: string) =>
   SAFE_REF.test(name) && !/(\.lock|\/|\.)$/.test(name) && !name.startsWith('/');
 
+/** The Workspace section: the inherited tree as the predecessor left it, or why it is fresh. */
+function workspaceLines(
+  workspace: Pick<WorkerWorkspaceRecord, 'mode' | 'workspaceId' | 'reason' | 'git'>,
+): string[] {
+  if (workspace.mode === 'fresh')
+    return [
+      '## Workspace',
+      `- A fresh workspace (reason: \`${workspace.reason ?? 'unknown'}\`). The predecessor’s checkout stays on disk untouched; its pushed handover branches carry its local work.`,
+    ];
+  const git = workspace.git;
+  const list = (paths: string[], count: number) =>
+    paths.length
+      ? ` (${paths.map((path) => quote(path, 120)).join(', ')}${count > paths.length ? `, +${count - paths.length} more` : ''})`
+      : '';
+  return [
+    '## Workspace',
+    `- You continue in your predecessor’s repository task workspace \`${workspace.workspaceId}\`. It moved to you as it was: nothing was cleaned, reset, checked out or stashed.`,
+    ...(!git || 'error' in git
+      ? [
+          `- Its git state could not be recorded (${git ? quote(git.error, 80) : 'not read'}). Run \`git status\` and \`git stash list\` before changing anything.`,
+        ]
+      : [
+          `- Branch ${git.branch ? quote(git.branch, 120) : '(detached)'} at ${git.head ? short(git.head) : '(no commit)'}${
+            git.upstream
+              ? `, upstream ${quote(git.upstream, 120)}: ahead ${git.ahead ?? '?'}, behind ${git.behind ?? '?'}`
+              : ', no upstream'
+          }.`,
+          `- Uncommitted changes: ${git.dirty}${list(git.dirtyPaths, git.dirty)}. Untracked: ${git.untracked}${list(git.untrackedPaths, git.untracked)}.`,
+          `- Stashes: ${git.stashes}${list(git.stashEntries, git.stashes)}.`,
+        ]),
+    '- Review this state before changing it. A handover branch from the flush, if any, is a backup of the same work.',
+  ];
+}
+
 export function buildWorkerHandover(input: {
   seatTitle: string;
   seatId: string;
@@ -50,8 +85,11 @@ export function buildWorkerHandover(input: {
   /** The seat's Merge queue rows (PR Watch evidence plus the term's hand fields). */
   queue: SeatLedgerEntry<'merge_queue'>[];
   now: number;
+  /** Where the successor works; absent when the workspace transfer is not wired. */
+  workspace?: Pick<WorkerWorkspaceRecord, 'mode' | 'workspaceId' | 'reason' | 'git'> | null;
 }): { prompt: string; title: string } {
   const { row } = input;
+  const workspace = input.workspace ?? null;
   const data = row.data;
   const handover = seatHandoverId(input.rotationId);
   const role = line(data.role, 80);
@@ -110,9 +148,12 @@ export function buildWorkerHandover(input: {
           }`,
         ])
       : ['- No branches recorded: find the working branches from the PRs below.']),
-    '- Attach each working branch with AttachRepositoryCheckout (a fresh workspace; the predecessor’s checkout stays on disk untouched). Report any head mismatch to the term.',
+    workspace?.mode === 'transferred'
+      ? '- Your working tree is your predecessor’s (see Workspace). Attach other branches with AttachRepositoryCheckout only if you need them. Report any head mismatch to the term.'
+      : '- Attach each working branch with AttachRepositoryCheckout (a fresh workspace; the predecessor’s checkout stays on disk untouched). Report any head mismatch to the term.',
     '- Read PrStatus for each PR before acting on it.',
     '',
+    ...(workspace ? [...workspaceLines(workspace), ''] : []),
     '## Task',
     `- Role: ${quote(data.role, 120)}`,
     ...(data.task ? [`- Task: ${quote(data.task, 240)}`] : []),

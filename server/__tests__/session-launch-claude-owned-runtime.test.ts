@@ -255,3 +255,90 @@ it('recovers an interrupted Claude startup on its original repository preparatio
   await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
   expect(x.calls).toHaveLength(1);
 }, 30_000);
+
+it('starts a rotation successor in the predecessor’s repository task through the real launch path', async () => {
+  const x = await claudeLaunchFixture();
+  const { proposal, edits } = x.propose('Predecessor work.');
+  const created = await x.service.approve(
+    proposal.proposalId,
+    'user',
+    edits,
+    proposal.revision,
+    x.authority,
+  );
+  const predecessor = created.childSessionId!;
+  await vi.waitFor(() => expect(x.inputs).toHaveLength(1));
+  const workspaceId = x.runtime.sessionLaunchRepositoryWorkspaceId(created.allocationId!);
+  const directory = x.f.workspace.getForConversation(predecessor)!.directory!;
+  // The rotation stops the predecessor (proved by its own owner in production)
+  // and takes custody; then the successor's launch adopts it.
+  await x.f.workspace.releaseForRotation({
+    workspaceId,
+    fromConversationId: predecessor,
+    holder: 'rotation-integration',
+    rotationId: 'rotation-integration',
+    assertStopped: () => {},
+    now: Date.now(),
+  });
+  const allocationId = randomUUID();
+  const record = {
+    ...created,
+    proposalId: randomUUID(),
+    requestId: randomUUID(),
+    sourceSessionId: 'seat-rotation:rotation-integration',
+    prompt: 'Successor handover.',
+    state: 'starting' as const,
+    childSessionId: null,
+    allocationId,
+    commandId: randomUUID(),
+    preparationId: null,
+    workspaceAdoption: { workspaceId, holder: 'rotation-integration' },
+  };
+  const prepared: string[] = [];
+  await x.port.start(record, x.authority, (child) => prepared.push(child));
+  const successor = x.runtime.sessionLaunchAdoptedSessionId(allocationId);
+  expect(prepared).toEqual([successor]);
+  // One writer: the successor owns the same workspace id and tree.
+  expect(x.f.workspace.getForConversation(successor)).toMatchObject({ id: workspaceId, directory });
+  expect(x.f.workspace.getForConversation(predecessor)).toBeUndefined();
+  expect(x.chat.eventStore.getSession(successor)).toMatchObject({
+    repositoryWorkspaceId: workspaceId,
+    cwd: directory,
+  });
+  // Its first command reaches its own SDK query in the inherited directory.
+  await vi.waitFor(() => expect(x.inputs).toHaveLength(2));
+  expect(x.calls).toHaveLength(2);
+  expect(x.calls[1]!.cwd).toBe(directory);
+  expect(JSON.stringify(x.inputs[1])).toContain('Successor handover.');
+  // The predecessor can no longer take the tree back.
+  expect(() => x.f.workspace.assertNotTransferred(predecessor, workspaceId)).toThrow(
+    /workspace_transferred/,
+  );
+  // The successor's prepared session is an adoption row; an ordinary second
+  // preparation of the workspace is refused by the schema.
+  expect(x.chat.eventStore.getOrdinarySessionPreparationForConversation(successor)).toMatchObject({
+    sessionId: successor,
+    workspaceId,
+  });
+  const meta = x.chat.eventStore.getSession(successor)!;
+  const receipt = x.chat.eventStore.getOrdinarySessionPreparation(allocationId)!;
+  expect(() =>
+    x.chat.eventStore.prepareOrdinarySession(
+      {
+        sessionId: randomUUID(),
+        repositoryWorkspaceId: workspaceId,
+        cwd: directory,
+        accountBinding: meta.accountBinding,
+        agentProfile: meta.agentProfile,
+        selectedModel: meta.selectedModel,
+        reasoningEffort: meta.reasoningEffort,
+        mode: meta.mode,
+      },
+      {
+        allocationOperationId: randomUUID(),
+        preparationFingerprint: receipt.preparationFingerprint,
+        settings: receipt.settings,
+      },
+    ),
+  ).toThrow(/ordinary_session_preparations\.workspace_id|workspace is adopted/);
+}, 30_000);

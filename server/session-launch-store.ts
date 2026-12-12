@@ -39,6 +39,10 @@ export type RetainedSessionLaunch = SessionLaunchRecord & {
   preparationId: string | null;
   telosReviewOwner?: string;
   telosSetup?: TelosOrdinaryWorkReviewedRoleSetupInput;
+  /** Host-only: a worker rotation's successor adopts the repository task its
+   * rotation holds (`holder`) instead of a new one. Set only by the seat
+   * rotation launcher, never from a proposal; never persisted or public. */
+  workspaceAdoption?: { workspaceId: string; holder: string };
 };
 export function publicSessionLaunchRecord(record: RetainedSessionLaunch): SessionLaunchRecord {
   const publicRecord: Partial<RetainedSessionLaunch> = { ...record };
@@ -46,6 +50,7 @@ export function publicSessionLaunchRecord(record: RetainedSessionLaunch): Sessio
   delete publicRecord.commandId;
   delete publicRecord.preparationId;
   delete publicRecord.telosReviewOwner;
+  delete publicRecord.workspaceAdoption;
   delete publicRecord.telosSetup;
   return SessionLaunchRecordSchema.parse(publicRecord);
 }

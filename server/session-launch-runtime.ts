@@ -12,6 +12,7 @@ import { SessionLaunchError, type RetainedSessionLaunch } from './session-launch
 import type { EventStore } from './event-store.js';
 import { assertSessionLaunchTools } from './session-launch-tools-selection.js';
 import { nativeStartupSessionId } from './ordinary-repository-startup.js';
+import { WorkspaceTransferError } from './workspace-transfer.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('session-launch-runtime');
@@ -414,6 +415,10 @@ export async function prepareTelosSessionSettings(
 export function sessionLaunchRepositoryWorkspaceId(allocationId: string) {
   return nativeStartupSessionId(`session-launch-repository:${allocationId}`);
 }
+/** The successor chat of a worker rotation that adopts its rotation's repository task. */
+export function sessionLaunchAdoptedSessionId(allocationId: string) {
+  return nativeStartupSessionId(`session-launch-adopted:${allocationId}`);
+}
 type QualifiedLaunch = Awaited<ReturnType<typeof qualifySessionLaunchConfig>>;
 interface PreparedLaunchChild {
   sessionId: string;
@@ -431,6 +436,7 @@ async function prepareClaudeLaunchChild(
   selected: QualifiedLaunch,
   authority: SessionLaunchAuthority,
 ): Promise<PreparedLaunchChild> {
+  if (record.workspaceAdoption) return prepareAdoptedClaudeLaunchChild(record, selected, authority);
   const allocationId = record.allocationId!;
   const { eventStore, BASE_REPO } = await import('./chat.js');
   const { getLocalRepositoryWorkspaces } = await import('./repository-workspace-runtime.js');
@@ -512,6 +518,61 @@ async function prepareClaudeLaunchChild(
     },
   };
 }
+/**
+ * A worker rotation's successor on the repository task its rotation holds
+ * (docs/features/worker-rotation.md, "Workspace transfer", step 3). The
+ * custody moves from the rotation to this child in one guarded swap before
+ * `onPrepared`, so the rotation's commit hands over a successor that already
+ * owns the tree. A retry or recovery adopts idempotently under the same
+ * derived identity; a refusal is a `WorkspaceTransferError` and prepares nothing.
+ */
+async function prepareAdoptedClaudeLaunchChild(
+  record: RetainedSessionLaunch,
+  selected: QualifiedLaunch,
+  authority: SessionLaunchAuthority,
+): Promise<PreparedLaunchChild> {
+  const allocationId = record.allocationId!;
+  const adoption = record.workspaceAdoption!;
+  const { eventStore } = await import('./chat.js');
+  const { getLocalRepositoryWorkspaces } = await import('./repository-workspace-runtime.js');
+  const sessionId = sessionLaunchAdoptedSessionId(allocationId);
+  if (record.childSessionId && record.childSessionId !== sessionId)
+    throw new SessionLaunchError('Original workspace identity changed.');
+  const settings = {
+    binding: selected.runtimeBinding,
+    selection: selected.selection,
+    repositoryWorkspaceId: adoption.workspaceId,
+  };
+  const { receipt, reservation } =
+    await getLocalRepositoryWorkspaces().prepareRotationAdoptedSession(
+      {
+        allocationOperationId: allocationId,
+        holder: adoption.holder,
+        id: adoption.workspaceId,
+        sessionId,
+        binding: selected.binding,
+        settings,
+        agentProfile: selected.profile,
+        signal: authority.signal,
+      },
+      eventStore,
+    );
+  authority.assertCurrent();
+  authority.signal.throwIfAborted();
+  if (
+    receipt.sessionId !== sessionId ||
+    receipt.workspaceId !== adoption.workspaceId ||
+    !isDeepStrictEqual(receipt.settings, settings) ||
+    (receipt.firstCommandId !== null && receipt.firstCommandId !== record.commandId)
+  )
+    throw new SessionLaunchError('Original approved workspace settings changed.');
+  return {
+    sessionId,
+    preparationId: adoption.workspaceId,
+    workspaceKind: 'repository',
+    reservation,
+  };
+}
 export function createSessionLaunchPort(): SessionLaunchPort {
   const qualify = qualifySessionLaunchConfig;
   async function assertResumeAbsent(
@@ -534,7 +595,9 @@ export function createSessionLaunchPort(): SessionLaunchPort {
         );
       if (
         preparation &&
-        (preparation.workspaceId !== sessionLaunchRepositoryWorkspaceId(record.allocationId) ||
+        (preparation.workspaceId !==
+          (record.workspaceAdoption?.workspaceId ??
+            sessionLaunchRepositoryWorkspaceId(record.allocationId)) ||
           (record.childSessionId && record.childSessionId !== preparation.sessionId))
       )
         throw new SessionLaunchError('Original workspace identity changed.');
@@ -588,6 +651,13 @@ export function createSessionLaunchPort(): SessionLaunchPort {
     const { eventStore } = await import('./chat.js');
     if (selected.runtime.harness !== launchHarnessFor(record.configuration))
       throw new SessionLaunchError('The selected child runtime changed. Review it again.');
+    // The Codex launch path cannot bind an existing repository task yet: say so,
+    // never silently allocate a fresh workspace for an adoption.
+    if (record.workspaceAdoption && selected.runtime.harness !== 'claude-sdk')
+      throw new WorkspaceTransferError(
+        'runtime_not_supported',
+        'A Codex successor cannot adopt a repository task workspace yet.',
+      );
     const retainedClaudeChild =
       selected.runtime.harness === 'claude-sdk'
         ? (record.childSessionId ??

@@ -813,6 +813,10 @@ export class EventStore {
       settings: CollaborationSettings;
       delegationAttemptId?: string;
     },
+    /** Only a worker rotation's adoption (the repository custody owner has
+     * already moved the workspace to this session) prepares a further session
+     * on a workspace, recorded under its rotation launch identity. */
+    options: { rotationAdoption?: { holder: string; predecessorSessionId: string } } = {},
   ): OrdinarySessionPreparationReceipt {
     const receipt = OrdinarySessionPreparationReceiptSchema.parse({
       version: 1,
@@ -853,22 +857,48 @@ export class EventStore {
       if (this.getSession(meta.sessionId) || this.getSendCommand(input.allocationOperationId))
         throw Error('Prepared ordinary allocation requires a new identity');
       this.createSessionWithRuntimeBinding(meta, receipt.settings.binding);
-      this.db!.prepare('INSERT INTO ordinary_session_preparations VALUES (?,?,?,?,?)').run(
-        receipt.allocationOperationId,
-        receipt.sessionId,
-        receipt.workspaceId,
-        JSON.stringify(receipt),
-        JSON.stringify(meta),
-      );
+      // The schema refuses a second ordinary preparation of a workspace
+      // (UNIQUE workspace_id) and a second adoption by one rotation launch.
+      if (options.rotationAdoption) {
+        // The predecessor's own adoption (if it got the tree that way) is
+        // handed on by this insert; the holder trigger admits nothing else.
+        this.db!.prepare(
+          `UPDATE ordinary_session_adoptions SET state='released', released_by=?
+            WHERE workspace_id=? AND session_id=? AND state='active'`,
+        ).run(
+          receipt.allocationOperationId,
+          receipt.workspaceId,
+          options.rotationAdoption.predecessorSessionId,
+        );
+        this.db!.prepare(
+          `INSERT INTO ordinary_session_adoptions
+            (operation_id, session_id, workspace_id, rotation_holder, predecessor_session_id,
+              receipt, metadata)
+            VALUES (?,?,?,?,?,?,?)`,
+        ).run(
+          receipt.allocationOperationId,
+          receipt.sessionId,
+          receipt.workspaceId,
+          options.rotationAdoption.holder,
+          options.rotationAdoption.predecessorSessionId,
+          JSON.stringify(receipt),
+          JSON.stringify(meta),
+        );
+      } else
+        this.db!.prepare('INSERT INTO ordinary_session_preparations VALUES (?,?,?,?,?)').run(
+          receipt.allocationOperationId,
+          receipt.sessionId,
+          receipt.workspaceId,
+          JSON.stringify(receipt),
+          JSON.stringify(meta),
+        );
       return receipt;
     }).immediate();
   }
   getOrdinarySessionPreparation(
     operationId: string,
   ): OrdinarySessionPreparationReceipt | undefined {
-    const row = this.db!.prepare(
-      'SELECT receipt FROM ordinary_session_preparations WHERE operation_id=?',
-    ).get(operationId) as { receipt: string } | undefined;
+    const row = this.preparedSessionRow('operation_id', operationId);
     if (!row) return undefined;
     const raw = JSON.parse(row.receipt);
     if (raw?.version === 2) {
@@ -881,9 +911,7 @@ export class EventStore {
     receipt: OrdinarySessionPreparationReceipt,
     meta: SessionUpsert,
   ) {
-    const row = this.db!.prepare(
-      'SELECT metadata FROM ordinary_session_preparations WHERE operation_id=?',
-    ).get(receipt.allocationOperationId) as { metadata: string } | undefined;
+    const row = this.preparedSessionRow('operation_id', receipt.allocationOperationId);
     const saved = row && (JSON.parse(row.metadata) as SessionUpsert | undefined);
     const session = this.getSession(receipt.sessionId);
     const snapshot = (value: SessionUpsert) => ({
@@ -956,9 +984,12 @@ export class EventStore {
             : 'openshell',
         operationId,
       );
-      this.db!.prepare(
-        'UPDATE ordinary_session_preparations SET receipt=? WHERE operation_id=?',
-      ).run(JSON.stringify({ ...receipt, firstCommandId: input.clientMsgId }), operationId);
+      const table = this.preparedSessionRow('operation_id', operationId)!.table;
+      const changed = this.db!.prepare(`UPDATE ${table} SET receipt=? WHERE operation_id=?`).run(
+        JSON.stringify({ ...receipt, firstCommandId: input.clientMsgId }),
+        operationId,
+      );
+      if (changed.changes !== 1) throw Error('Prepared ordinary receipt changed');
       return admitted;
     }).immediate();
   }
@@ -2677,31 +2708,17 @@ export class EventStore {
    * It does not infer a binding or select an attached client. */
   /** Retained operation identity only; consumers still verify current authority. */
   getOrdinarySessionPreparationForConversation(sessionId: string) {
-    const row = this.db!.prepare(
-      'SELECT operation_id FROM ordinary_session_preparations WHERE session_id=?',
-    ).get(sessionId) as { operation_id: string } | undefined;
+    const row = this.preparedSessionRow('session_id', sessionId);
     return row ? this.getOrdinarySessionPreparation(row.operation_id) : undefined;
   }
   getOrdinaryConversationSettings(id: string): CollaborationSettings | undefined {
     if (this.getSession(id)?.ordinaryWorkspaceId) return undefined;
-    const db = this.db!;
     const admission = this.getLatestOrdinaryCommandAdmission(id);
     if (!admission) {
-      const row = db
-        .prepare('SELECT operation_id FROM ordinary_session_preparations WHERE session_id=?')
-        .get(id) as { operation_id: string } | undefined;
+      const row = this.preparedSessionRow('session_id', id);
       const prepared = row && this.getOrdinarySessionPreparation(row.operation_id);
       if (!prepared || prepared.firstCommandId !== null) return undefined;
-      this.assertPreparedOrdinaryMetadata(
-        prepared,
-        JSON.parse(
-          (
-            db
-              .prepare('SELECT metadata FROM ordinary_session_preparations WHERE operation_id=?')
-              .get(row!.operation_id) as { metadata: string }
-          ).metadata,
-        ),
-      );
+      this.assertPreparedOrdinaryMetadata(prepared, JSON.parse(row!.metadata));
       return prepared.settings;
     }
     const binding = this.getSessionRuntimeBinding(id);
@@ -3377,6 +3394,7 @@ export class EventStore {
       db.exec(`CREATE TABLE IF NOT EXISTS ordinary_session_preparations (
       operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL UNIQUE,
       receipt TEXT NOT NULL, metadata TEXT NOT NULL);`);
+      this.createSessionAdoptions(db);
 
       this.migratePromptTracking(db);
       this.migrateUsageTracking(db);
@@ -3485,9 +3503,7 @@ export class EventStore {
         allocation: (operationId) => {
           const prepared = this.getOrdinarySessionPreparation(operationId);
           if (prepared) {
-            const row = db
-              .prepare('SELECT metadata FROM ordinary_session_preparations WHERE operation_id=?')
-              .get(operationId) as { metadata: string };
+            const row = this.preparedSessionRow('operation_id', operationId)!;
             this.assertPreparedOrdinaryMetadata(prepared, JSON.parse(row.metadata));
             return {
               kind: 'prepared',
@@ -3767,6 +3783,129 @@ export class EventStore {
       db.exec('ALTER TABLE sessions ADD COLUMN wt_id TEXT');
       this.log.info('migrated sessions table: added wt_id');
     }
+  }
+
+  /**
+   * A worker rotation's successor adopts its predecessor's repository task
+   * (docs/features/worker-rotation.md, "Workspace transfer"). Its prepared
+   * session lives here, never in `ordinary_session_preparations`, whose
+   * UNIQUE(workspace_id) keeps enforcing one ordinary preparation per
+   * workspace. The schema enforces the adoption invariants:
+   * - exclusivity: at most one `active` adoption per workspace across all
+   *   launches (partial unique index), and one per workspace and launch;
+   * - custody chain: a new adoption is admitted only from the workspace's
+   *   current holder (its active adoption, released by this insert in the
+   *   same transaction, or, before any adoption moved it on, its ordinary
+   *   preparation), and no ordinary preparation is admitted for a workspace
+   *   an adoption holds or moved on;
+   * - each row is bound to its receipt; operation and session identities are
+   *   disjoint from ordinary preparations.
+   * States: active (holds the tree), released (handed on to `released_by`),
+   * returned (given back unused; its predecessor's row is active again).
+   * Additive only: earlier releases ignore this table; its triggers only refuse.
+   */
+  private createSessionAdoptions(db: Database.Database): void {
+    db.exec(`CREATE TABLE IF NOT EXISTS ordinary_session_adoptions (
+      operation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, workspace_id TEXT NOT NULL,
+      rotation_holder TEXT NOT NULL CHECK (length(rotation_holder) BETWEEN 1 AND 200),
+      predecessor_session_id TEXT NOT NULL CHECK (predecessor_session_id <> session_id),
+      state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','released','returned')),
+      released_by TEXT CHECK ((state = 'released') = (released_by IS NOT NULL)),
+      receipt TEXT NOT NULL, metadata TEXT NOT NULL,
+      UNIQUE (workspace_id, rotation_holder),
+      CHECK (json_extract(receipt, '$.allocationOperationId') = operation_id
+        AND json_extract(receipt, '$.sessionId') = session_id
+        AND json_extract(receipt, '$.workspaceId') = workspace_id));
+    CREATE UNIQUE INDEX IF NOT EXISTS ordinary_session_adoptions_active
+      ON ordinary_session_adoptions(workspace_id) WHERE state = 'active';
+    CREATE TRIGGER IF NOT EXISTS ordinary_session_adoptions_disjoint
+      BEFORE INSERT ON ordinary_session_adoptions
+      WHEN EXISTS (SELECT 1 FROM ordinary_session_preparations
+        WHERE operation_id = NEW.operation_id OR session_id = NEW.session_id)
+      BEGIN SELECT RAISE(ABORT, 'ordinary session adoption identity is already prepared'); END;
+    CREATE TRIGGER IF NOT EXISTS ordinary_session_adoptions_holder
+      BEFORE INSERT ON ordinary_session_adoptions
+      WHEN NEW.state <> 'active' OR NOT (
+        EXISTS (SELECT 1 FROM ordinary_session_adoptions a
+          WHERE a.workspace_id = NEW.workspace_id AND a.session_id = NEW.predecessor_session_id
+            AND a.state = 'released' AND a.released_by = NEW.operation_id)
+        OR (
+          NOT EXISTS (SELECT 1 FROM ordinary_session_adoptions a
+            WHERE a.workspace_id = NEW.workspace_id AND a.state IN ('active','released'))
+          AND NOT EXISTS (SELECT 1 FROM ordinary_session_preparations p
+            WHERE p.workspace_id = NEW.workspace_id AND p.session_id <> NEW.predecessor_session_id)))
+      BEGIN SELECT RAISE(ABORT, 'ordinary session adoption is not from the workspace holder'); END;
+    CREATE TRIGGER IF NOT EXISTS ordinary_session_preparations_disjoint
+      BEFORE INSERT ON ordinary_session_preparations
+      WHEN EXISTS (SELECT 1 FROM ordinary_session_adoptions
+        WHERE operation_id = NEW.operation_id OR session_id = NEW.session_id
+          OR (workspace_id = NEW.workspace_id AND state IN ('active','released')))
+      BEGIN SELECT RAISE(ABORT, 'ordinary session preparation identity or workspace is adopted'); END;`);
+  }
+
+  /**
+   * Read-only twin of the `ordinary_session_adoptions_holder` trigger, for the
+   * custody owner to refuse before it moves anything: whether `successor` may
+   * adopt `workspaceId` from `predecessor` (or already did). Throws when not.
+   */
+  assertSessionAdoptableFrom(workspaceId: string, predecessor: string, successor: string): void {
+    const db = this.db!;
+    const active = db
+      .prepare(
+        "SELECT session_id FROM ordinary_session_adoptions WHERE workspace_id=? AND state='active'",
+      )
+      .get(workspaceId) as { session_id: string } | undefined;
+    if (active) {
+      if (active.session_id === predecessor || active.session_id === successor) return;
+      throw Error('Another session adoption holds this workspace');
+    }
+    if (
+      db
+        .prepare(
+          "SELECT 1 FROM ordinary_session_adoptions WHERE workspace_id=? AND state='released'",
+        )
+        .get(workspaceId)
+    )
+      throw Error('This workspace was handed on without a current holder');
+    const prepared = db
+      .prepare('SELECT session_id FROM ordinary_session_preparations WHERE workspace_id=?')
+      .get(workspaceId) as { session_id: string } | undefined;
+    if (prepared && prepared.session_id !== predecessor)
+      throw Error('Another ordinary session holds this workspace');
+  }
+
+  /**
+   * A rotation successor that ran nothing gave its workspace back
+   * ("Workspace transfer", step 4): its adoption is returned and the one it
+   * replaced (if any) holds the tree again. Idempotent.
+   */
+  returnSessionAdoption(sessionId: string): void {
+    this.db!.transaction(() => {
+      const row = this.db!.prepare(
+        'SELECT operation_id, state FROM ordinary_session_adoptions WHERE session_id=?',
+      ).get(sessionId) as { operation_id: string; state: string } | undefined;
+      if (!row) throw Error('Ordinary session adoption is unknown');
+      if (row.state === 'returned') return;
+      if (row.state !== 'active') throw Error('Ordinary session adoption was handed on');
+      this.db!.prepare(
+        "UPDATE ordinary_session_adoptions SET state='returned' WHERE operation_id=? AND state='active'",
+      ).run(row.operation_id);
+      this.db!.prepare(
+        `UPDATE ordinary_session_adoptions SET state='active', released_by=NULL
+          WHERE released_by=? AND state='released'`,
+      ).run(row.operation_id);
+    }).immediate();
+  }
+
+  /** One prepared-session row by operation or session id, ordinary or adopted. */
+  private preparedSessionRow(by: 'operation_id' | 'session_id', value: string) {
+    for (const table of ['ordinary_session_preparations', 'ordinary_session_adoptions'] as const) {
+      const row = this.db!.prepare(
+        `SELECT operation_id, receipt, metadata FROM ${table} WHERE ${by}=?`,
+      ).get(value) as { operation_id: string; receipt: string; metadata: string } | undefined;
+      if (row) return { ...row, table };
+    }
+    return undefined;
   }
 
   /** Scaffolding — column + mapping wired up, callers added when session lifecycle overhaul lands. */
@@ -4779,29 +4918,39 @@ export class EventStore {
 
   /** Denial-only retirement fence over every durable peer, including hidden,
    * imported and borrowed-workspace conversations. Do not page through the UI's
-   * session list: an older reference is still an owner until reconciled. */
-  assertNoOtherWorkspaceReferences(sessionId: string, directory: string): void {
+   * session list: an older reference is still an owner until reconciled.
+   * `formerOwners` are chats the workspace's custody record says it was
+   * transferred away from (at most 32); they can never own it again. */
+  assertNoOtherWorkspaceReferences(
+    sessionId: string,
+    directory: string,
+    formerOwners: readonly string[] = [],
+  ): void {
     if (
       !this.db?.open ||
       !sessionId ||
       !isAbsolute(directory) ||
       resolve(directory) !== directory ||
-      directory === sep
+      directory === sep ||
+      formerOwners.length > 32
     )
       throw Error('Workspace reference custody unavailable');
     const prefix = directory + sep;
+    const former = JSON.stringify(formerOwners);
     const peer = this.db
       .prepare(
         `SELECT 1 FROM sessions WHERE session_id != ?
+      AND session_id NOT IN (SELECT value FROM json_each(?))
       AND (cwd = ? OR substr(cwd, 1, length(?)) = ?) LIMIT 1`,
       )
-      .get(sessionId, directory, prefix, prefix);
+      .get(sessionId, former, directory, prefix, prefix);
     const retained = this.db
       .prepare(
         `SELECT 1 FROM events WHERE session_id != ? AND type = 'worktree_opened'
+      AND session_id NOT IN (SELECT value FROM json_each(?))
       AND (json_extract(payload, '$.path') = ? OR substr(json_extract(payload, '$.path'), 1, length(?)) = ?) LIMIT 1`,
       )
-      .get(sessionId, directory, prefix, prefix);
+      .get(sessionId, former, directory, prefix, prefix);
     if (peer || retained) throw Error('Another conversation retains a reference to this workspace');
   }
 

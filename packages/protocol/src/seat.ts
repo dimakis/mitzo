@@ -1077,6 +1077,19 @@ export interface SeatRotationReceipt {
     role: string;
     flush: SeatWorkerFlushOutcome;
   };
+  /** Worker rotations: where the successor works. Absent when the workspace
+   * transfer is not wired (successors then start fresh, as before). */
+  workspace?: SeatWorkerWorkspaceReceipt;
+}
+/**
+ * A worker successor inherits its predecessor's repository task workspace
+ * (`transferred`), or starts in a fresh one with the recorded reason
+ * (docs/features/worker-rotation.md, "Workspace transfer").
+ */
+export interface SeatWorkerWorkspaceReceipt {
+  mode: 'transferred' | 'fresh';
+  workspaceId: string | null;
+  reason?: string;
 }
 /** What a rotation replaces: the seat's term, or one registered worker chat. */
 export type SeatRotationSubject = 'term' | 'worker';

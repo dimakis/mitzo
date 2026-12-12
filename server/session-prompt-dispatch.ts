@@ -21,6 +21,7 @@ import type { CodexConversationStore } from './codex-conversation-store.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { assertOrdinaryContributorControlAllowed } from './ordinary-contributor-execution.js';
 import { createLogger } from './logger.js';
+import { WorkspaceTransferredError } from './workspace-transfer.js';
 import { isOperatorCommandId } from './operator-command-id.js';
 
 const log = createLogger('session-prompts');
@@ -339,6 +340,16 @@ export function createSessionPromptPort(
       ? workspaces.getOrdinaryWorkspaces(true).getOrdinaryWorkspace(admission.workspace.workspaceId)
       : workspaces.getRepositoryWorkspaces(true).get(admission.workspace.workspaceId);
     const sandboxRepository = !ordinary && binding.execution.location === 'openshell';
+    // A worker whose repository task moved to its rotation's successor never
+    // takes it back: say so, and never retry (docs/features/worker-rotation.md).
+    if (!ordinary && workspace)
+      try {
+        workspaces.getRepositoryWorkspaces(true).assertNotTransferred(meta.sessionId, workspace.id);
+      } catch (error) {
+        if (error instanceof WorkspaceTransferredError)
+          throw new SessionPromptError(error.message, 409, false);
+        throw error;
+      }
     if (
       !workspace ||
       workspace.conversationId !== meta.sessionId ||
