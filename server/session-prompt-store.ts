@@ -52,6 +52,10 @@ export interface SessionPromptDelivery {
   recipientSessionId: string;
   text: string;
   workId: string | null;
+  /** 'mitzo': Mitzo wrote this agent delivery about `senderSessionId` (for
+   * example a chat it started that stopped). That chat did not send it, and
+   * the recipient is not invited to reply to it. */
+  attribution?: 'mitzo';
   /** 'blocked' is only recorded for PR wakes refused before admission. */
   state: 'pending' | 'dispatching' | 'accepted' | 'failed' | 'uncertain' | 'cancelled' | 'blocked';
   error: string | null;
@@ -445,10 +449,30 @@ export class SessionPromptStore {
     senderSessionId: string,
     now = Date.now(),
   ): SessionPromptDelivery {
+    return this.queueMessage(raw, auth, senderSessionId, undefined, now);
+  }
+  /** A Mitzo notice to another chat about `aboutSessionId`, queued and
+   * delivered like an agent message but attributed to Mitzo, not that chat. */
+  notice(
+    raw: unknown,
+    auth: AuthSession,
+    aboutSessionId: string,
+    now = Date.now(),
+  ): SessionPromptDelivery {
+    return this.queueMessage(raw, auth, aboutSessionId, 'mitzo', now);
+  }
+  private queueMessage(
+    raw: unknown,
+    auth: AuthSession,
+    senderSessionId: string,
+    attribution: SessionPromptDelivery['attribution'],
+    now: number,
+  ): SessionPromptDelivery {
     const input = SessionMessageSendSchema.parse(raw);
     if (input.sessionId === senderSessionId)
       throw new SessionPromptError('Select another session.', 422);
-    return this.request(input.requestId, ['message', input, senderSessionId], () => {
+    const operation = attribution ? 'notice' : 'message';
+    return this.request(input.requestId, [operation, input, senderSessionId], () => {
       this.assertSessionOpen(input.sessionId);
       this.assertSessionOpen(senderSessionId);
       const id = randomUUID();
@@ -463,6 +487,7 @@ export class SessionPromptStore {
         recipientSessionId: input.sessionId,
         text: input.text,
         workId: input.workId ?? null,
+        ...(attribution ? { attribution } : {}),
         state: 'pending',
         error: null,
         createdAt: now,

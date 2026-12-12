@@ -2359,6 +2359,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../openshell-warm-pool-runtime.ts',
   '../openshell-warm-pool.ts',
   '../operation-observation.ts',
+  '../operator-command-id.ts',
   '../operator-http-authority.ts',
   '../ordinary-codex-agent-context.ts',
   '../ordinary-codex-agent-profile.ts',

@@ -826,6 +826,34 @@ describe('central notification delivery', () => {
     center.close();
     store.close();
   });
+  // A stopped chat is often the only signal that work halted (9 Dec 2026).
+  it('pushes a stopped chat with completion pushes off, still honoring quiet hours', async () => {
+    const { store, center, push } = setup();
+    store.setPreferences({
+      completion: 'off',
+      quietHours: true,
+      quietStart: '00:00',
+      quietEnd: '00:00',
+    });
+    center.stoppedChat({
+      sessionId: 's1',
+      commandId: 'c1',
+      title: 'r17 author stopped',
+      body: 'It stopped mid-turn.',
+    });
+    center.turnComplete('s1', 80, 'Done', 'Tests', true);
+    await center.flush();
+    expect(push).not.toHaveBeenCalled();
+    store.setPreferences({ quietHours: false });
+    await center.flush();
+    expect(push).toHaveBeenCalledOnce();
+    expect(push.mock.calls[0][0]).toMatchObject({
+      category: 'SESSION_UPDATE',
+      data: { notificationId: 'stopped:s1:c1', sessionId: 's1' },
+    });
+    center.close();
+    store.close();
+  });
   it('delivers an account failure as a failed request and honors notification preferences', async () => {
     const { store, center, push } = setup();
     const explanation = 'The selected account’s project is unavailable or archived.';
