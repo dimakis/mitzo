@@ -448,6 +448,80 @@ function notifyTurnStart(clientId: string): void {
   _onSessionChange?.(clientId, 'turn_start');
 }
 
+/** A command's input was queued, so a turn starts for that command. Unlike a
+ * provider message start (notifyTurnStart from the query loop), this names
+ * the command, so the observer can tell the operator's message from automated
+ * ones. */
+function notifyCommandTurnStart(clientId: string, commandId: string): void {
+  notifyTurnStart(clientId);
+  const observer = _turnInterruptionObserver;
+  const sessionId = registry.get(clientId)?.sessionId;
+  if (!observer || !sessionId) return;
+  // The command's input is already queued: an observer failure is reported
+  // here and never fails that command.
+  try {
+    observer.resumed(sessionId, commandId);
+  } catch (err) {
+    log.warn('Stopped chat resume follow-up failed', {
+      code: 'stopped_chat_resume_failed',
+      stage: 'turn_start',
+      sessionId,
+      commandId,
+      err,
+    });
+  }
+}
+
+/** Told when a live owned turn is settled as interrupted, and when a chat
+ * starts a turn for a command (operator or automated; the observer decides).
+ * Observer failures are logged here and never affect settlement or dispatch. */
+export interface TurnInterruptionObserver {
+  stopped(turn: StoppedTurn): void;
+  resumed(sessionId: string, commandId: string): void;
+}
+let _turnInterruptionObserver: TurnInterruptionObserver | undefined;
+export function setTurnInterruptionObserver(observer: TurnInterruptionObserver | undefined): void {
+  _turnInterruptionObserver = observer;
+}
+
+/** Report a settled interruption from the notices settlement just wrote. */
+function reportStoppedTurn(pending: PendingSdkSettlement, notices: StoredEvent[]): void {
+  const observer = _turnInterruptionObserver;
+  if (!observer) return;
+  const payloads = notices
+    .filter((notice) => notice.type === 'error')
+    .map((notice) => notice.payload as Record<string, unknown>);
+  const turn = payloads.find((payload) => payload.interruption)?.interruption as
+    { reason?: unknown; uncertainOperations?: unknown[] } | undefined;
+  // Only an interrupted turn, or an input whose delivery is unknown (settled
+  // with a command notice only), may have done work. A not_delivered
+  // settlement proved the CLI never received the input, and the chat's own
+  // notice says so: nothing stopped mid-turn and nobody needs to be told.
+  if (!turn && !payloads.some((payload) => payload.restartSettlement === 'unknown')) return;
+  try {
+    observer.stopped({
+      sessionId: pending.ended.sessionId,
+      commandId: pending.ended.commandId,
+      // A delivery-unknown settlement writes no turn notice: its cause is the
+      // ended turn's own (an expired or ended login), never a guess.
+      cause:
+        typeof turn?.reason === 'string' ? turn.reason : (pending.ended.cause ?? 'runtime_ended'),
+      uncertainOperations: Array.isArray(turn?.uncertainOperations)
+        ? turn.uncertainOperations.length
+        : undefined,
+      authSessionId: pending.authSessionId,
+    });
+  } catch (err) {
+    log.warn('Stopped turn follow-up failed', {
+      code: 'stopped_chat_follow_up_failed',
+      stage: 'runtime_end_settlement',
+      sessionId: pending.ended.sessionId,
+      commandId: pending.ended.commandId,
+      err,
+    });
+  }
+}
+
 function notifyTurnEnd(clientId: string): void {
   _onSessionChange?.(clientId, 'turn_end');
 }
@@ -498,6 +572,8 @@ import { admitCloseout, type CloseoutAdmission } from './closeout-admission.js';
 import type { ProviderAttemptToken } from '@mitzo/protocol';
 import { getAccountUseStore } from './account-use-store.js';
 import { settleEndedOrdinarySdkTurn } from './restart-interruption.js';
+import type { StoredEvent } from '@mitzo/protocol';
+import type { StoppedTurn } from './stopped-chat-follow-up.js';
 import { buildClientCapabilitiesPrompt } from '@mitzo/protocol';
 import { sessionLearningGuidance, parseSessionLearningPolicy } from '@mitzo/protocol';
 
@@ -3987,7 +4063,7 @@ async function _startChatInner(
         yield message;
       }
     };
-    if (!options.reattachOnly) notifyTurnStart(clientId);
+    if (!options.reattachOnly) notifyCommandTurnStart(clientId, initialMessageId);
     await runQueryLoop(
       sdkContextEvents(),
       clientId,
@@ -4415,17 +4491,20 @@ export const ordinarySdkSettlementRetry = {
 /** Settle the retained turn and deliver its notices. Returns the failure, if any. */
 function attemptSdkSettlement(pending: PendingSdkSettlement): SessionRuntimeError | undefined {
   const { ended, deliver } = pending;
+  let notices: StoredEvent[];
   try {
-    for (const notice of settleEndedOrdinarySdkTurn(eventStore, ended))
+    notices = settleEndedOrdinarySdkTurn(eventStore, ended);
+    for (const notice of notices)
       deliver({
         ...notice.payload,
         seq: notice.seq,
         prevSessionSeq: eventStore.getSessionPredecessorSeq(ended.sessionId, notice.seq),
       });
-    return undefined;
   } catch (err) {
     return new SessionRuntimeError('recovery_unavailable', { cause: err });
   }
+  reportStoppedTurn(pending, notices);
+  return undefined;
 }
 
 /** One retry of a retained settlement. A successor runtime, or a turn that is
@@ -6301,7 +6380,7 @@ export async function sendToChat(
             responses ? images : undefined,
           ),
         );
-        notifyTurnStart(clientId);
+        notifyCommandTurnStart(clientId, messageId);
       } catch (error) {
         failPreparedProviderCommand(error);
       }

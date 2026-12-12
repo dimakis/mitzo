@@ -199,6 +199,8 @@ import { createBackupRouter } from './backup/router.js';
 import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
+import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
+import { launchRequester } from './session-launch-store.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
 import { needsYouView } from './seat-needs-you.js';
@@ -1480,6 +1482,15 @@ const sessionLaunchController = initializeSessionLaunches(
       prepareSettings: prepareTelosSessionSettings,
     }),
 );
+// A live turn that stops reaches Needs you and, while a login is current, the
+// chat whose StartSession proposal started it (9 Dec 2026, 00:39 incident).
+// The server entry installs it on chat.ts; dependencies resolve lazily.
+export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
+  launches: () => sessionLaunchController.launches.store,
+  sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
+  currentLogin: (id) => authenticatedOperatorSession(id),
+  prompts: () => getSessionPrompts().store,
+});
 app.use(
   createTelosSessionProposalRouter({
     controller: sessionLaunchController,
@@ -3842,10 +3853,7 @@ app.get('/api/sessions', async (req, res) => {
           ...sessionConversationNavigation(
             eventStore,
             s.id,
-            () =>
-              sessionLaunchController.launches.store
-                .forSession(s.id, 'user')
-                .find((record) => record.childSessionId === s.id)?.sourceSessionId,
+            () => launchRequester(sessionLaunchController.launches.store, s.id),
             readWork,
           ),
         };
