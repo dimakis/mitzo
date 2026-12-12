@@ -16,9 +16,12 @@ export const clientBuild = {
 
 const MAX_ERROR_REPORTS = 10;
 const MAX_TRANSPORT_RESET_REPORTS = 20;
+const MAX_READ_FAILURE_REPORTS = 10;
 let errorReports = 0;
 let transportResetReports = 0;
+let readFailureReports = 0;
 const reported = new Set<string>();
+const reportedReadFailures = new Set<string>();
 let installed = false;
 let buildStatusReported = false;
 
@@ -26,7 +29,9 @@ let buildStatusReported = false;
 export function _resetForTest(): void {
   errorReports = 0;
   transportResetReports = 0;
+  readFailureReports = 0;
   reported.clear();
+  reportedReadFailures.clear();
   installed = false;
   buildStatusReported = false;
 }
@@ -56,36 +61,48 @@ function context() {
 
 function send(
   event: {
-    kind: 'boot' | 'error' | 'response_invalid' | 'transport_reset' | 'build_status_unavailable';
+    kind:
+      | 'boot'
+      | 'error'
+      | 'response_invalid'
+      | 'transport_reset'
+      | 'read_failed'
+      | 'build_status_unavailable';
   } & Record<string, unknown>,
 ): void {
-  const token = getStoredAuthToken();
-  fetch(`${getApiBaseUrl()}/api/telemetry/client/events`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify(event),
-    credentials: 'include',
-    keepalive: true,
-  }).then(
-    (response) => {
-      // A rejected report (invalid, rate limited) is as undelivered as a network failure.
-      if (!response.ok)
-        console.warn('[mitzo] Client diagnostic not delivered', {
-          code: 'client_diagnostic_rejected',
-          kind: event.kind,
-          status: response.status,
-        });
-    },
-    () => {
+  const undelivered = () =>
+    console.warn('[mitzo] Client diagnostic not delivered', {
+      code: 'client_diagnostic_send_failed',
+      kind: event.kind,
+    });
+  let sending: Promise<Response>;
+  // A diagnostic must never break the failure path that reports it: a
+  // synchronous throw (token read, URL, serialization) is an undelivered report.
+  try {
+    const token = getStoredAuthToken();
+    sending = fetch(`${getApiBaseUrl()}/api/telemetry/client/events`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(event),
+      credentials: 'include',
+      keepalive: true,
+    });
+  } catch {
+    undelivered();
+    return;
+  }
+  sending.then((response) => {
+    // A rejected report (invalid, rate limited) is as undelivered as a network failure.
+    if (!response.ok)
       console.warn('[mitzo] Client diagnostic not delivered', {
-        code: 'client_diagnostic_send_failed',
+        code: 'client_diagnostic_rejected',
         kind: event.kind,
+        status: response.status,
       });
-    },
-  );
+  }, undelivered);
 }
 
 /**
@@ -138,6 +155,26 @@ export function reportResponseInvalid(report: {
   serverBundle: string | null;
 }): void {
   send({ kind: 'response_invalid', ...context(), ...report });
+}
+
+export type ReadFailureStage = 'timeout' | 'network' | 'http' | 'identity' | 'schema' | 'unknown';
+
+/** A required read the client could not complete: a stable read name, stage
+ * and structure only (never identifiers, values or messages). Its own bounded,
+ * deduplicated budget: repeated Retry cannot crowd out error reports. */
+export function reportReadFailure(report: {
+  read: string;
+  code: string;
+  stage: ReadFailureStage;
+  errorName: string;
+  httpStatus?: number;
+  issues?: Array<{ code: string; path: string }>;
+}): void {
+  const key = [report.read, report.stage, report.httpStatus ?? '', report.errorName].join('|');
+  if (reportedReadFailures.has(key) || readFailureReports >= MAX_READ_FAILURE_REPORTS) return;
+  reportedReadFailures.add(key);
+  readFailureReports += 1;
+  send({ kind: 'read_failed', ...context(), ...report });
 }
 
 export function reportClientError(source: ClientErrorSource, error: unknown): void {

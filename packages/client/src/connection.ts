@@ -6,6 +6,7 @@
  * reconnect with per-session seq replay, and pending send queue.
  */
 
+import { chatWsFrameExceedsLimit } from '@mitzo/protocol';
 import type { WebSocketLike } from './ws-connection.js';
 import { WS_READY_STATE } from './types.js';
 import { AppliedDelivery } from './applied-delivery.js';
@@ -135,6 +136,10 @@ export class MitzoConnection {
         delete msg.historyCursor;
     }
     const payload = JSON.stringify(msg);
+    // The server closes an oversize frame with 1009, which would drop the
+    // command and every queued send behind a reconnect. Refuse it here; the
+    // store reports a specific error before reaching this safety net.
+    if (chatWsFrameExceedsLimit(payload)) return false;
     if (this._connected && this.ws?.readyState === WS_READY_STATE.OPEN) {
       this.ws.send(payload);
       return true;

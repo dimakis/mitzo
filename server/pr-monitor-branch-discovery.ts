@@ -42,6 +42,11 @@ export type PrBranchDiscoveryPorts = {
     branch: string;
     headSha?: string;
   }): Promise<{ found: boolean; registered: { pr: number; started: boolean }[] }>;
+  /** The single read-only connection omits this repository: raise (at most)
+   * one operator approval card to add it. Optional (tests, older wiring). */
+  requestCoverage?(input: { conversationId: string; repository: string; headSha: string }): void;
+  /** A lookup for this repository succeeded (its coverage exists). */
+  covered?(repository: string): void;
   now?(): number;
 };
 
@@ -60,7 +65,13 @@ const NUDGE_SPACING_MS = 60_000;
 /** Transient refusals (turn in flight, connection change) retry soon without
  * consuming an attempt. */
 const TRANSIENT = new Set(['conversation_busy', 'connection_busy', 'quota_delayed']);
-const NOT_WATCHABLE = new Set(['connection_unavailable', 'connection_ambiguous']);
+/** Transient refusals lasting longer than this are reported once per entry. */
+export const PR_DISCOVERY_STALL_MS = 600_000;
+const NOT_WATCHABLE = new Set([
+  'connection_unavailable',
+  'connection_ambiguous',
+  'repository_not_in_connection_scope',
+]);
 /** A repository no single read-only connection covers is retried this often,
  * so adding it to the connection takes effect without a new push. */
 export const PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS = 1_800_000;
@@ -78,7 +89,14 @@ type Entry = {
   attempts: number;
   nextLookupAt: number;
   committedAt: number;
+  /** This head already asked the operator for repository coverage. */
+  coverageRequested?: boolean;
+  /** First transient refusal of the current run of them, and whether a stall
+   * longer than PR_DISCOVERY_STALL_MS was reported. */
+  transientSince?: number;
+  stallReported?: boolean;
 };
+const repositoryOf = (key: string) => (JSON.parse(key) as string[])[1];
 
 /** Route-agnostic PR Watch registration. Chats push and open PRs natively, so
  * the managed publisher's hook alone never sees them. This scanner notices a
@@ -183,6 +201,17 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
             ...(b.localOnly ? { headSha: b.headSha } : {}),
           });
           notWatchable.delete(b.repository.toLowerCase());
+          entry.transientSince = undefined;
+          try {
+            ports.covered?.(b.repository);
+          } catch (error) {
+            log.warn('PR Watch coverage state could not be settled', {
+              stage: 'discover',
+              code: 'pr_watch_coverage_settle_failed',
+              repository: b.repository,
+              cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+            });
+          }
           if (result.registered.length)
             log.info('PR Watch registered for a pushed branch', {
               stage: 'discover',
@@ -203,14 +232,55 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
               : 'discovery_failed';
           if (TRANSIENT.has(code)) {
             entry.nextLookupAt = at + PR_DISCOVERY_SCAN_MS;
+            // Retried quietly, but a refusal that never clears (for example a
+            // stuck connection change) is reported once, not hidden.
+            entry.transientSince ??= at;
+            if (!entry.stallReported && at - entry.transientSince >= PR_DISCOVERY_STALL_MS) {
+              entry.stallReported = true;
+              log.warn('PR Watch lookup has been refused as transient for too long', {
+                stage: 'discover',
+                code: 'pr_watch_lookup_stalled',
+                cause: code,
+                conversationId: chat.conversationId,
+                repository: b.repository,
+                sinceMs: at - entry.transientSince,
+              });
+            }
             continue;
           }
+          entry.transientSince = undefined;
           // No single read-only connection covers this repository. PRs there stay
           // unwatched until the operator adds it, so say so once per repository
           // (a warning: this silently left mgmt PRs unwatched) and retry slowly
           // without consuming attempts, so a connection change takes effect.
           if (NOT_WATCHABLE.has(code)) {
             entry.nextLookupAt = at + PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS;
+            // One operator approval can add it: ask once for this pushed head
+            // (the coverage owner keeps a single card per repository).
+            if (code === 'repository_not_in_connection_scope' && !entry.coverageRequested) {
+              try {
+                ports.requestCoverage?.({
+                  conversationId: chat.conversationId,
+                  repository: b.repository,
+                  headSha: b.headSha,
+                });
+                entry.coverageRequested = true;
+              } catch (error) {
+                // A connection change in progress: ask again at the next lookup.
+                if (error instanceof Error && TRANSIENT.has(error.message)) {
+                  entry.nextLookupAt = at + PR_DISCOVERY_SCAN_MS;
+                  continue;
+                }
+                entry.coverageRequested = true;
+                log.error('PR Watch approval card could not be raised', {
+                  stage: 'discover',
+                  code: 'pr_watch_coverage_request_failed',
+                  conversationId: chat.conversationId,
+                  repository: b.repository,
+                  cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+                });
+              }
+            }
             const repository = b.repository.toLowerCase();
             if (!notWatchable.has(repository)) {
               notWatchable.add(repository);
@@ -219,7 +289,10 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
                 code,
                 conversationId: chat.conversationId,
                 repository: b.repository,
-                remedy: 'Add the repository to exactly one read-only GitHub connection',
+                remedy:
+                  code === 'repository_not_in_connection_scope'
+                    ? 'Approve the PR Watch card, or add the repository to the read-only GitHub connection'
+                    : 'Assign exactly one read-only GitHub connection to the chat account',
               });
             }
             continue;
@@ -256,6 +329,19 @@ export function createPrBranchDiscovery(ports: PrBranchDiscoveryPorts) {
           running = undefined;
         });
       return running;
+    },
+    /** Coverage for this repository was just granted: look its pending
+     * branches up on the next tick instead of after the slow retry. */
+    retryRepository(repository: string) {
+      const target = repository.toLowerCase();
+      let due = false;
+      for (const [key, entry] of entries)
+        if (!entry.resolved && repositoryOf(key) === target) {
+          entry.nextLookupAt = -Infinity;
+          due = true;
+        }
+      notWatchable.delete(target);
+      if (due) lastScan = -Infinity;
     },
     async close() {
       closed = true;

@@ -78,6 +78,16 @@ function canonical(value: unknown): unknown {
     );
   return value;
 }
+/** The source of the operator-approved launch that created `sessionId`: the
+ * requesting chat, or a `seat-rotation:<id>` source for a seat rotation. */
+export function launchRequester(
+  store: Pick<SessionLaunchStore, 'forSession'>,
+  sessionId: string,
+): string | undefined {
+  return store.forSession(sessionId, 'user').find((record) => record.childSessionId === sessionId)
+    ?.sourceSessionId;
+}
+
 /** Private request ledger shares the ordinary EventStore's backup lifetime.
  * It records intent and parentage; ordinary command receipts own execution. */
 export class SessionLaunchStore {

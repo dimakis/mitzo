@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CodexLifecycleTransport } from '../codex-app-server-client.js';
 import type { FrozenHostCodexBootstrapLease } from '../frozen-host-codex-bootstrap.js';
 import { OwnedCodexLifecycleBridge } from '../owned-codex-lifecycle-bridge.js';
+import { HostToolAdmissionDeadline } from '../host-tool-admission-deadline.js';
 import { createCodexNativeApprovalHandler } from '../codex-native-approvals.js';
 import { SessionRegistry } from '../session-registry.js';
 import { resolvePending } from '../permissions.js';
@@ -17,6 +18,28 @@ import { setSkillPolicy } from '@mitzo/harness';
 import { SessionRuntimeError, findSessionRuntimeError } from '../session-runtime-error.js';
 import { retainedRuntimeFailure } from '../runtime-failure-diagnostics.js';
 import { codexLifecycleDiagnostic } from '../codex-lifecycle-failure.js';
+// Records warnings and errors per module while forwarding them unchanged.
+const logged = vi.hoisted(() => ({ entries: [] as Array<[string, string, string, unknown]> }));
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          logged.entries.push([module, 'warn', message, ctx]);
+          logger.warn(message, ctx);
+        },
+        error: (message: string, ctx?: Record<string, unknown>) => {
+          logged.entries.push([module, 'error', message, ctx]);
+          logger.error(message, ctx);
+        },
+      };
+    },
+  };
+});
 
 it('preserves a failed host callback cause and stage through physical retirement', async () => {
   const f = nativeTransportFixture();
@@ -443,7 +466,7 @@ describe('owned Codex lifecycle bridge', () => {
     expect(f.lease.assertCurrent).not.toHaveBeenCalled();
     expect(f.owner.onRequest).toHaveBeenCalledOnce();
   });
-  it('bounds stalled admission and cannot dispatch after its deadline', async () => {
+  it('refuses only the tool call whose admission exceeds its bound and keeps the turn alive', async () => {
     vi.useFakeTimers();
     const f = fixture();
     let release!: () => void;
@@ -455,27 +478,144 @@ describe('owned Codex lifecycle bridge', () => {
     );
     const bridge = new OwnedCodexLifecycleBridge(() => f.lease, { admissionTimeoutMs: 100 });
     bridge.attach(f.owner);
-    const pending = expect(
-      bridge.lifecycle.onRequest('item/tool/call', {}, new AbortController().signal),
-    ).rejects.toThrow('Owned Codex lifecycle unavailable');
+    const refused = bridge.lifecycle
+      .onRequest('item/tool/call', {}, new AbortController().signal)
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
     try {
       await vi.advanceTimersByTimeAsync(100);
-      await pending;
-      expect(f.lease.assertToolCurrent).toHaveBeenCalledWith(expect.any(AbortSignal));
-      expect(vi.mocked(f.lease.assertToolCurrent!).mock.calls[0][0].aborted).toBe(true);
-      expect(f.owner.onClose).toHaveBeenCalledWith(
-        expect.objectContaining({
-          category: 'timeout',
-          diagnostic: { reason: 'host_tool_admission_timeout' },
-        }),
-      );
+      const error = await refused;
+      // Retryable, agent-visible refusal with a server-generated reference.
+      expect(error).toBeInstanceOf(CodexHostToolRequestError);
+      expect(error).toMatchObject({
+        category: 'tool_admission_timeout',
+        diagnosticId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      });
+      // The in-flight admission work was cancelled with the deadline reason.
+      const admissionSignal = vi.mocked(f.lease.assertToolCurrent!).mock.calls[0][0] as AbortSignal;
+      expect(admissionSignal.aborted).toBe(true);
+      expect(admissionSignal.reason).toBeInstanceOf(HostToolAdmissionDeadline);
+      // Neither the transport nor the lease was closed.
+      expect(f.owner.onClose).not.toHaveBeenCalled();
+      expect(f.lease.close).not.toHaveBeenCalled();
       release();
       await Promise.resolve();
       expect(f.owner.onRequest).not.toHaveBeenCalled();
-      expect(f.lease.close).toHaveBeenCalledOnce();
+      // The same turn's next tool call is admitted and dispatched normally.
+      vi.mocked(f.lease.assertToolCurrent!).mockImplementation(async () => {});
+      await bridge.lifecycle.onRequest('item/tool/call', {}, new AbortController().signal);
+      expect(f.owner.onRequest).toHaveBeenCalledOnce();
+      expect(f.owner.onClose).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
+  });
+  // Pins today's behaviour (unchanged from main): an approval or question whose
+  // admission overruns closes the transport. The owned conversation then
+  // retains the command as ambiguous until the next message reconciles it; the
+  // handler never sees the request, so the user never sees the approval.
+  it.each([
+    'item/commandExecution/requestApproval',
+    'item/fileChange/requestApproval',
+    'item/permissions/requestApproval',
+    'item/tool/requestUserInput',
+  ])('keeps the transport closure for %s whose admission exceeds its bound', async (method) => {
+    vi.useFakeTimers();
+    const f = fixture();
+    f.lease.assertToolCurrent = vi.fn(
+      (signal: AbortSignal) =>
+        new Promise<void>((_, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+        ),
+    );
+    const bridge = new OwnedCodexLifecycleBridge(() => f.lease, { admissionTimeoutMs: 100 });
+    bridge.attach(f.owner);
+    const request = bridge.lifecycle.onRequest(method, {}, new AbortController().signal).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    try {
+      await vi.advanceTimersByTimeAsync(100);
+      const error = await request;
+      expect(error).not.toBeInstanceOf(CodexHostToolRequestError);
+      expect(f.owner.onClose).toHaveBeenCalledOnce();
+      expect(vi.mocked(f.owner.onClose).mock.calls[0][0]).toMatchObject({
+        category: 'timeout',
+        diagnostic: { reason: 'host_tool_admission_timeout' },
+      });
+      expect(f.lease.close).toHaveBeenCalledOnce();
+      expect(f.owner.onRequest).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tells the agent to stop after consecutive refused admissions, and resets on success', async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    let slow = true;
+    f.lease.assertToolCurrent = vi.fn((signal: AbortSignal) =>
+      slow
+        ? new Promise<void>((_, reject) =>
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true }),
+          )
+        : Promise.resolve(),
+    );
+    const bridge = new OwnedCodexLifecycleBridge(() => f.lease, { admissionTimeoutMs: 100 });
+    bridge.attach(f.owner);
+    const refusal = async () => {
+      const pending = bridge.lifecycle
+        .onRequest('item/tool/call', {}, new AbortController().signal)
+        .then(
+          () => undefined,
+          (error: unknown) => error as CodexHostToolRequestError,
+        );
+      await vi.advanceTimersByTimeAsync(100);
+      return pending;
+    };
+    try {
+      const before = logged.entries.length;
+      expect((await refusal())!.category).toBe('tool_admission_timeout');
+      expect((await refusal())!.category).toBe('tool_admission_timeout');
+      const third = (await refusal())!;
+      expect(third.category).toBe('tool_admission_exhausted');
+      expect(logged.entries.slice(before)).toContainEqual([
+        'owned-codex-lifecycle-bridge',
+        'error',
+        expect.any(String),
+        {
+          code: 'host_tool_admission_exhausted',
+          diagnosticId: third.diagnosticId,
+          consecutiveRefusals: 3,
+        },
+      ]);
+      // Still a refusal of that call only: the turn and transport survive.
+      expect(f.owner.onClose).not.toHaveBeenCalled();
+      expect(f.lease.close).not.toHaveBeenCalled();
+      // A completed admission resets the policy.
+      slow = false;
+      await bridge.lifecycle.onRequest('item/tool/call', {}, new AbortController().signal);
+      expect(f.owner.onRequest).toHaveBeenCalledOnce();
+      slow = true;
+      expect((await refusal())!.category).toBe('tool_admission_timeout');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps closing the transport when the admission fails for any other reason', async () => {
+    const f = fixture();
+    f.lease.assertToolCurrent = vi.fn(async () => {
+      throw Error('topology changed');
+    });
+    f.bridge.attach(f.owner);
+    await expect(
+      f.bridge.lifecycle.onRequest('item/tool/call', {}, new AbortController().signal),
+    ).rejects.toThrow('Owned Codex lifecycle unavailable');
+    expect(f.lease.close).toHaveBeenCalledOnce();
+    expect(f.owner.onRequest).not.toHaveBeenCalled();
   });
   it('hands the existing preflight client to exactly one owner without initializing or launching it', () => {
     const f = fixture();

@@ -987,6 +987,12 @@ describe('observeSeatTerm', () => {
         ...meta,
       }),
       getLatestEvent: (_id: string, type: string) => (extra[type] as unknown) ?? null,
+      // Newest first, like the store.
+      getEventsOfType: (_id: string, type: string) => [
+        ...((extra[`${type}:history`] as unknown[]) ?? []),
+        ...(extra[type] ? [extra[type]] : []),
+      ],
+      getSessionRuntimeBinding: () => null,
       hasUncertainOrdinaryCommand: () => false,
     }) as unknown as EventStore;
   const live = { findBySessionId: () => ({}) } as never;
@@ -1031,9 +1037,34 @@ describe('observeSeatTerm', () => {
     ).toMatchObject({ stuckSince: 7 });
   });
   it('counts only compactions since the term started', () => {
-    const compaction = { context_compaction: { createdAt: 100, payload: { phase: 'completed' } } };
+    const compaction = {
+      context_compaction: {
+        type: 'context_compaction',
+        createdAt: 100,
+        payload: { id: 'a', phase: 'completed' },
+      },
+    };
     expect(observeSeatTerm(events({}, compaction), live, 'c', 50).compacted).toBe(true);
     expect(observeSeatTerm(events({}, compaction), live, 'c', 150).compacted).toBe(false);
+  });
+  it('counts a completed compaction even when a newer one is still running', () => {
+    const history = {
+      'context_compaction:history': [
+        {
+          type: 'context_compaction',
+          seq: 2,
+          createdAt: 120,
+          payload: { id: 'b', phase: 'compacting' },
+        },
+        {
+          type: 'context_compaction',
+          seq: 1,
+          createdAt: 100,
+          payload: { id: 'a', phase: 'completed' },
+        },
+      ],
+    };
+    expect(observeSeatTerm(events({}, history), live, 'c', 50).compacted).toBe(true);
   });
 });
 

@@ -38,6 +38,25 @@ vi.mock('../hook-bridge.js', async (original) => ({
   ...(await original<object>()),
   loadProjectHooks: vi.fn(),
 }));
+// The real chat logger, observed: a contained follow-up failure is still logged.
+const chatWarnings = vi.hoisted(() => vi.fn());
+vi.mock('../logger.js', async (original) => {
+  const actual = await original<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      if (module !== 'chat') return logger;
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          chatWarnings(message, ctx);
+          logger.warn(message, ctx);
+        },
+      };
+    },
+  };
+});
 
 // Each case builds a real repository workspace and owned SDK route; bound it
 // like the sibling owned-runtime suites rather than the 5s default.
@@ -64,7 +83,8 @@ type Peer = {
   crash(): void;
 };
 
-async function ownedClaudeChat() {
+/** `holdInput`: the CLI process never reads its input, so no input is yielded. */
+async function ownedClaudeChat({ holdInput = false } = {}) {
   const { ownedVertexRuntimeFixture } = await import('./fixtures/owned-local-vertex-runtime.js');
   const f = await ownedVertexRuntimeFixture(cleanups, { chatRoute: true });
   vi.stubEnv('WORKTREE_ENABLED', 'false');
@@ -103,10 +123,11 @@ async function ownedClaudeChat() {
     peers.push(peer);
     if (typeof request.prompt === 'string') throw Error('Expected guarded SDK input');
     const input = request.prompt[Symbol.asyncIterator]();
-    void (async () => {
-      for (let next = await input.next(); !next.done; next = await input.next())
-        peer.inputs.push(next.value);
-    })().catch(() => events.close());
+    if (!holdInput)
+      void (async () => {
+        for (let next = await input.next(); !next.done; next = await input.next())
+          peer.inputs.push(next.value);
+      })().catch(() => events.close());
     const native = sdkQueryPeer(
       request,
       (async function* () {
@@ -240,6 +261,8 @@ async function ownedClaudeChat() {
     chat,
     sessionId,
     sent,
+    peers,
+    start,
     firstTurn,
     acknowledge,
     toolCall,
@@ -285,6 +308,140 @@ it.each([
     await x.nextMessageDispatches();
   },
 );
+
+// 9 Dec 2026: stopped chats told nobody but themselves for 13 hours.
+it('tells the follow-up observer about a stopped turn once, and again when the chat resumes', async () => {
+  const x = await ownedClaudeChat();
+  const observer = { stopped: vi.fn(), resumed: vi.fn() };
+  x.chat.setTurnInterruptionObserver(observer);
+  cleanups.push(() => x.chat.setTurnInterruptionObserver(undefined));
+  const peer = await x.firstTurn();
+  x.acknowledge(peer);
+  x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
+  peer.crash();
+
+  await x.settled();
+  await vi.waitFor(() => expect(observer.stopped).toHaveBeenCalledOnce());
+  expect(observer.stopped).toHaveBeenCalledWith({
+    sessionId: x.sessionId,
+    commandId: x.f.request.clientMsgId,
+    cause: 'runtime_ended',
+    uncertainOperations: 1,
+    authSessionId: x.f.auth.id,
+  });
+  // Each turn start names its command, so the observer can tell the operator's
+  // next message from an automated one.
+  await x.nextMessageDispatches();
+  await vi.waitFor(() => expect(observer.resumed).toHaveBeenCalledWith(x.sessionId, 'next'));
+  expect(observer.stopped).toHaveBeenCalledOnce();
+});
+
+it('settles, delivers its notice and dispatches the next message when the observer throws', async () => {
+  const x = await ownedClaudeChat();
+  const observer = {
+    stopped: vi.fn(() => {
+      throw Error('observer failed');
+    }),
+    resumed: vi.fn(() => {
+      throw Error('observer failed');
+    }),
+  };
+  x.chat.setTurnInterruptionObserver(observer);
+  cleanups.push(() => x.chat.setTurnInterruptionObserver(undefined));
+  const peer = await x.firstTurn();
+  x.acknowledge(peer);
+  x.toolCall(peer, 'toolu_bash', 'Bash', { command: 'npm test' });
+  peer.crash();
+
+  await x.settled();
+  await vi.waitFor(() => expect(observer.stopped).toHaveBeenCalledOnce());
+  // Settlement wrote and delivered its notice despite the throwing observer...
+  expect(x.notices()).toEqual([
+    expect.objectContaining({ interruption: expect.objectContaining({ reason: 'runtime_ended' }) }),
+  ]);
+  expect(x.sent).toHaveBeenCalledWith(
+    expect.objectContaining({ type: 'error', interruption: expect.anything() }),
+  );
+  // ...and the failure is reported with the stopped command's identity.
+  expect(chatWarnings).toHaveBeenCalledWith(
+    'Stopped turn follow-up failed',
+    expect.objectContaining({
+      code: 'stopped_chat_follow_up_failed',
+      stage: 'runtime_end_settlement',
+      sessionId: x.sessionId,
+      commandId: x.f.request.clientMsgId,
+    }),
+  );
+  // A throwing turn-start observer never fails the command it was told about.
+  await x.nextMessageDispatches();
+  expect(chatWarnings).toHaveBeenCalledWith(
+    'Stopped chat resume follow-up failed',
+    expect.objectContaining({
+      code: 'stopped_chat_resume_failed',
+      stage: 'turn_start',
+      sessionId: x.sessionId,
+      commandId: 'next',
+    }),
+  );
+});
+
+// Centaur CEN-EB5F3EF1C9C3: with #1609, an expired login names the cause even
+// when the input was pushed but never echoed (delivery unknown, no turn
+// notice). Needs you must say the same as the chat's own notice, never
+// "stopped unexpectedly".
+it('tells the observer the expired login when an unacknowledged input ends', async () => {
+  const x = await ownedClaudeChat();
+  const observer = { stopped: vi.fn(), resumed: vi.fn() };
+  x.chat.setTurnInterruptionObserver(observer);
+  cleanups.push(() => x.chat.setTurnInterruptionObserver(undefined));
+  const peer = await x.firstTurn();
+  await vi.waitFor(() => expect(peer.inputs).toHaveLength(1));
+  // The owner's login expired: the runtime ends before the CLI echoes the input.
+  const owner = x.chat.registry.findBySessionId(x.sessionId)!.session.ordinaryRuntimeOwner!;
+  vi.spyOn(owner, 'authorityFailure').mockReturnValue('auth_expired');
+  peer.crash();
+
+  await x.settled();
+  expect(x.notices()).toEqual([
+    expect.objectContaining({
+      restartCommandId: x.f.request.clientMsgId,
+      restartSettlement: 'unknown',
+    }),
+  ]);
+  await vi.waitFor(() => expect(observer.stopped).toHaveBeenCalledOnce());
+  expect(observer.stopped).toHaveBeenCalledWith(
+    expect.objectContaining({
+      sessionId: x.sessionId,
+      commandId: x.f.request.clientMsgId,
+      cause: 'operator_login_expired',
+    }),
+  );
+});
+
+// The chat's own notice says this input never reached the agent: nothing
+// stopped mid-turn, so nothing is raised in Needs you and nobody is woken.
+it('tells the observer nothing when settlement proves the input never reached the CLI', async () => {
+  const x = await ownedClaudeChat({ holdInput: true });
+  const observer = { stopped: vi.fn(), resumed: vi.fn() };
+  x.chat.setTurnInterruptionObserver(observer);
+  cleanups.push(() => x.chat.setTurnInterruptionObserver(undefined));
+  await expect(x.start(x.f.request.clientMsgId)).resolves.toMatchObject({ dispatched: true });
+  await vi.waitFor(() => expect(x.peers).toHaveLength(1), { timeout: 10_000 });
+  x.peers[0]!.crash();
+
+  await vi.waitFor(
+    () =>
+      expect(x.notices()).toEqual([
+        expect.objectContaining({
+          restartCommandId: x.f.request.clientMsgId,
+          restartSettlement: 'not_delivered',
+        }),
+      ]),
+    { timeout: 10_000 },
+  );
+  expect(x.peers[0]!.inputs).toEqual([]);
+  expect(observer.stopped).not.toHaveBeenCalled();
+});
 
 it('settles a turn interrupted while built-in Agent sub-agents are running', async () => {
   const x = await ownedClaudeChat();
@@ -355,6 +512,107 @@ it('settles a turn whose owner aborted on a result identity failure', async () =
   ]);
   expect(x.restoredText()).toMatch(/agent stopped while this message was being delivered/);
   await x.nextMessageDispatches();
+});
+
+// 9 Dec 2026, 00:39: one operator login expired and the owned runtimes holding
+// it stopped. Thirty chats stopped together, each saying only "The agent
+// stopped unexpectedly", so nobody could tell the login was the cause.
+it('names a sign-out that stopped a running turn instead of an unexplained stop', async () => {
+  const x = await ownedClaudeChat();
+  const peer = await x.firstTurn();
+  x.acknowledge(peer);
+  x.toolCall(peer, 'toolu_edit', 'Edit', { file_path: 'README.md' });
+  const auth = await import('../auth.js');
+  await vi.waitFor(() =>
+    expect(JSON.stringify(x.store.getSessionEvents(x.sessionId))).toContain('toolu_edit'),
+  );
+  // The operator signs out while Edit is running: no result ever arrives.
+  auth.revokeAuthSession(x.f.auth);
+
+  await x.settled();
+  expect(x.notices()).toEqual([
+    expect.objectContaining({
+      interruption: {
+        reason: 'operator_signed_out',
+        commandId: x.f.request.clientMsgId,
+        uncertainOperations: [
+          expect.objectContaining({ toolUseId: 'toolu_edit', toolName: 'Edit' }),
+        ],
+      },
+      error: expect.stringMatching(
+        /^This turn stopped because the Mitzo sign-in this chat was running under was signed out\. Nothing was re-run\..*Edit/,
+      ),
+    }),
+  ]);
+  // Settlement checks only this chat, so the notice claims nothing about others.
+  expect(x.notices()[0]!.error).not.toMatch(/unexpectedly|every chat/i);
+  // The live client and a reopened chat both see the named cause.
+  expect(x.sent).toHaveBeenCalledWith(
+    expect.objectContaining({
+      type: 'error',
+      interruption: expect.objectContaining({ reason: 'operator_signed_out' }),
+    }),
+  );
+  expect(x.restoredText()).toMatch(/sign-in this chat was running under was signed out/);
+  expect(x.store.getSession(x.sessionId)?.executionTerminalReason).toBe('interrupted');
+});
+
+it('names an expired login apart from a sign-out and never fails settlement on it', async () => {
+  const warned: Array<[string, Record<string, unknown>]> = [];
+  vi.doMock('../logger.js', async (original) => {
+    const actual = await original<typeof import('../logger.js')>();
+    return {
+      ...actual,
+      createLogger(module: string) {
+        const log = actual.createLogger(module);
+        if (module !== 'chat') return log;
+        return {
+          ...log,
+          warn: (msg: string, ctx: Record<string, unknown>) => warned.push([msg, ctx]),
+        };
+      },
+    };
+  });
+  cleanups.push(() => vi.doUnmock('../logger.js'));
+  const { endedTurnCause } = await import('../chat.js');
+  const { interruptionMessage } = await import('../restart-interruption.js');
+  const turn = { sessionId: 'session-1', commandId: 'command-1' };
+  expect(endedTurnCause({ authorityFailure: () => 'auth_expired' }, turn)).toBe(
+    'operator_login_expired',
+  );
+  expect(endedTurnCause({ authorityFailure: () => 'auth_revoked' }, turn)).toBe(
+    'operator_signed_out',
+  );
+  // Any other end, an owner without the accessor, or none at all: unchanged.
+  expect(endedTurnCause({ authorityFailure: () => undefined }, turn)).toBe('runtime_ended');
+  expect(endedTurnCause({}, turn)).toBe('runtime_ended');
+  expect(endedTurnCause(undefined, turn)).toBe('runtime_ended');
+  expect(warned).toEqual([]);
+  // A classification that throws falls back rather than blocking settlement,
+  // and the warning names the chat and command it concerns.
+  expect(
+    endedTurnCause(
+      {
+        authorityFailure: () => {
+          throw Error('owner disposed');
+        },
+      },
+      turn,
+    ),
+  ).toBe('runtime_ended');
+  expect(warned).toEqual([
+    [
+      'Interruption cause classification failed',
+      expect.objectContaining({
+        code: 'ordinary_sdk_interruption_cause_unavailable',
+        sessionId: 'session-1',
+        commandId: 'command-1',
+      }),
+    ],
+  ]);
+  expect(interruptionMessage('operator_login_expired', [])).toBe(
+    'This turn stopped because the Mitzo sign-in this chat was running under expired. Nothing was re-run. No tool call was in progress. Send a message to continue.',
+  );
 });
 
 it('settles a turn whose owner failed to record its input acknowledgement', async () => {
