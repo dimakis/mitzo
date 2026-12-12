@@ -361,6 +361,8 @@ export interface CodexConversationOptions {
   /** Initial trusted selected target policy. Its named profiles are installed
    * once; per-command workspace roots remain owned by the admission authority. */
   nativeExecution?: CodexNativeExecutionPolicy;
+  /** Extra variables for native shell commands (for example the gws broker socket). */
+  nativeShellEnvironment?: Readonly<Record<string, string>>;
   /** Host operator's own gh login, resolved fresh for each native thread
    * start/resume. Codex's macOS sandbox cannot reach the Keychain where gh
    * keeps it, so it is set only on native command environments, sent over the
@@ -2368,10 +2370,14 @@ export class CodexConversation {
           : {}),
       };
       const hostGithub = this.opts.nativeExecution ? this.opts.hostGithubCredential?.() : undefined;
+      // Applied after Codex's inherited-variable filtering, which otherwise
+      // drops *TOKEN* names; the sandbox profile and network fence still apply.
+      // The gws broker and host GitHub variables use disjoint names.
+      const shellEnvironment: Record<string, string> = {
+        ...(this.opts.nativeExecution ? this.opts.nativeShellEnvironment : undefined),
+      };
       if (hostGithub) {
-        // Applied after Codex's inherited-variable filtering, which otherwise
-        // drops *TOKEN* names; the sandbox profile and network fence still apply.
-        const environment = hostGithubCommandEnvironment(hostGithub);
+        Object.assign(shellEnvironment, hostGithubCommandEnvironment(hostGithub));
         // The shared read front only when this profile can read but not write it.
         const policy = this.opts.nativeExecution!;
         const reads = githubReadAgentLaunch();
@@ -2384,9 +2390,10 @@ export class CodexConversation {
             temporaryRoots: policy.temporaryAccess === 'runtime' ? [tmpdir(), '/tmp'] : [],
           })
         )
-          Object.assign(environment, reads.environment(process.env.PATH));
-        config['shell_environment_policy.set'] = environment;
+          Object.assign(shellEnvironment, reads.environment(process.env.PATH));
       }
+      if (Object.keys(shellEnvironment).length)
+        config['shell_environment_policy.set'] = shellEnvironment;
       return {
         ...config,
         ...(this.disableWebSearch ? { web_search: 'disabled' } : {}),
