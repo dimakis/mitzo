@@ -7,6 +7,7 @@ import { inspectLocalRepositoryGitMetadata } from './local-repository-git-inspec
 import { freezePendingHostTaskData } from './pending-host-task.js';
 import { restoredRepositoryTaskIdentity } from './repository-workspace-restoration.js';
 import { readLocalRepositoryBaseReference } from './local-repository-base.js';
+import { tallyPhysicalWorkspaceCheck } from './workspace-check-tally.js';
 
 const unavailable = () => Error('Qualified repository task custody unavailable');
 const equal = (actual: { dev: string; ino: string }, expected: { dev: number; ino: number }) =>
@@ -252,20 +253,22 @@ export class PreparedRepositoryWorkspaceOwner {
   async validate(cwd: string, signal = new AbortController().signal): Promise<void> {
     signal.throwIfAborted();
     const record = this.currentTask(cwd);
-    const checked: unknown = await Reflect.apply(this.#physical, this.owners, [
-      signal,
-      async (access) => {
-        signal.throwIfAborted();
-        this.assertCurrentSync(cwd);
-        await assertPreparedRepositoryTaskTopology(
-          access,
-          record.taskIdentity!,
-          record.qualifiedLocalPreparation!.allocationFacts.source.gitDirectory,
-        );
-        signal.throwIfAborted();
-        this.assertCurrentSync(cwd);
-      },
-    ]);
+    const checked: unknown = await tallyPhysicalWorkspaceCheck(() =>
+      Reflect.apply(this.#physical, this.owners, [
+        signal,
+        async (access) => {
+          signal.throwIfAborted();
+          this.assertCurrentSync(cwd);
+          await assertPreparedRepositoryTaskTopology(
+            access,
+            record.taskIdentity!,
+            record.qualifiedLocalPreparation!.allocationFacts.source.gitDirectory,
+          );
+          signal.throwIfAborted();
+          this.assertCurrentSync(cwd);
+        },
+      ]),
+    );
     if (checked !== undefined) throw unavailable();
     signal.throwIfAborted();
     this.assertCurrentSync(cwd);

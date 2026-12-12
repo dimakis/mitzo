@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { onPermissionWaitSettled } from '@mitzo/harness';
+import { tallyWorkspaceCheckOutcome } from './workspace-check-tally.js';
 
 /**
  * Request-scoped reuse of one owner's workspace check (approved by the
@@ -36,6 +37,9 @@ import { onPermissionWaitSettled } from '@mitzo/harness';
 class WorkspaceCheckScope {
   closed = false;
   readonly owners = new WeakMap<object, Map<string, WorkspaceCheckEntry>>();
+  /** Diagnosis only: target (cwd + record) of each success, so a repeat whose
+   * reuse a mutation voided can be counted. Never consulted for reuse. */
+  readonly succeeded = new WeakMap<object, Set<string>>();
 }
 interface WorkspaceCheckEntry {
   readonly promise: Promise<void>;
@@ -112,15 +116,25 @@ export async function reuseWorkspaceCheck(
   check: () => Promise<void>,
 ): Promise<void> {
   const scope = storage.getStore();
-  if (!scope || scope.closed) return check();
+  if (!scope || scope.closed) {
+    tallyWorkspaceCheckOutcome('unscoped');
+    return check();
+  }
   const started = mutationStamp();
-  const key = `${started}\u0000${cwd}\u0000${recordDigest(record)}`;
+  const target = `${cwd}\u0000${recordDigest(record)}`;
+  const key = `${started}\u0000${target}`;
   let entries = scope.owners.get(owner);
   if (!entries) scope.owners.set(owner, (entries = new Map()));
+  let succeeded = scope.succeeded.get(owner);
+  if (!succeeded) scope.succeeded.set(owner, (succeeded = new Set()));
   const existing = entries.get(key);
+  if (!existing && succeeded.has(target)) tallyWorkspaceCheckOutcome('voided');
   if (existing) {
     try {
-      return await abandonOnAbort(existing.promise, signal);
+      await abandonOnAbort(existing.promise, signal);
+      // Counted only once satisfied: a fallback below is a physical check.
+      tallyWorkspaceCheckOutcome('reused');
+      return;
     } catch (error) {
       // Another caller's cancellation is not this caller's result.
       if (signal.aborted || !existing.signal.aborted) throw error;
@@ -132,6 +146,7 @@ export async function reuseWorkspaceCheck(
   owned.set(key, { promise, signal });
   try {
     await promise;
+    succeeded.add(target);
     // A mutation while the check ran, or a closed scope, voids reuse.
     if (mutationStamp() !== started || scope.closed) owned.delete(key);
   } catch (error) {
