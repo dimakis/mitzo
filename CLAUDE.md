@@ -20,6 +20,7 @@ npm run build        # Production build (frontend into frontend/dist)
 npm run build:all    # Build server + frontend
 npm start            # Run built server (node dist/index.js)
 npm run deploy       # Build all + restart launchd service
+npm run install:ios  # Build iOS app + install on a paired device over the network (needs frontend/.env.ios)
 
 npm run lint         # ESLint (server + frontend + shared packages)
 npm run lint:fix     # ESLint with auto-fix
