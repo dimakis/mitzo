@@ -5,6 +5,7 @@ import '@xterm/xterm/css/xterm.css';
 import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
 import { UiIcon } from './UiIcon';
 import { readTerminalStream } from '../lib/terminal-stream';
+import { isTerminalReport } from '../lib/terminal-reports';
 import { ctrlSequence } from '@mitzo/protocol';
 import {
   TERMINAL_INPUT_BACKLOGGED,
@@ -228,7 +229,11 @@ export const TerminalConsole = forwardRef<
     surface.addEventListener('touchend', endTouch, true);
     surface.addEventListener('touchcancel', endTouch, true);
     surface.addEventListener('wheel', wheel, { capture: true, passive: false });
+    // Snapshots replay retained raw output. Its old Device Attributes and
+    // status queries are parsed again; their replies are not user input.
+    let replaying = 0;
     const input = term.onData((typed) => {
+      if (replaying && isTerminalReport(typed)) return;
       let data = typed;
       if (callbacks.current.ctrlLatched) {
         const control = ctrlSequence(typed);
@@ -309,7 +314,12 @@ export const TerminalConsole = forwardRef<
             if (disposed || controller.signal.aborted) break;
             if (event.type === 'snapshot') {
               term.reset();
-              term.write(event.data);
+              // xterm parses asynchronously; the callback marks the end of
+              // this snapshot, so later live output is answered normally.
+              replaying++;
+              term.write(event.data, () => {
+                replaying--;
+              });
               seq = event.seq;
               status('connected');
               attempts = 0;
