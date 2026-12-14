@@ -357,7 +357,7 @@ function authorityControl(
       state: 'expired',
       label: 'Expired',
       detail:
-        'Watch expired: the sign-in it wakes this chat under has ended, so CI and review wakes are blocked. Renew watch to resume them.',
+        'Watch expired: the sign-in it wakes this chat under has ended, so CI and review wakes are blocked. It renews by itself under your current Mitzo sign-in; if you are signed out, sign in (or Renew watch) to resume them.',
       expiresAt,
     };
   return {
@@ -390,7 +390,7 @@ function connectionLostControl(
         state: 'unavailable',
         label: 'Connection unavailable',
         detail:
-          'Watch stopped reading: its GitHub connection was unavailable. If it is back, Renew resumes the Watch; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
+          'Watch paused reading: its GitHub connection was unavailable. It resumes by itself when the same connection is back (checked again after a growing delay of up to 30 minutes); if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
         expiresAt,
       };
 }

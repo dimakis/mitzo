@@ -196,6 +196,18 @@ it('resolves the agent-publish owner login only while it is current and unrevoke
   expect(f.auth.authenticatedOperatorSession(f.login.id)).toBeUndefined();
   clock.mockRestore();
 });
+it('names the newest current operator login for Watch renewal, never a revoked or expired one', async () => {
+  const f = await fixture();
+  expect(f.auth.newestOperatorSession()).toEqual({
+    id: f.login.id,
+    expiresAt: f.login.expiresAt,
+  });
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(f.login.expiresAt + 1);
+  expect(f.auth.newestOperatorSession()).toBeUndefined();
+  clock.mockRestore();
+  f.store.revokeAuthSession(f.login);
+  expect(f.auth.newestOperatorSession()).toBeUndefined();
+});
 it('stops standing Watch in one step and resumes it with bumped revisions', async () => {
   const f = await fixture();
   const grant = f.consent.startStanding(f.login, {

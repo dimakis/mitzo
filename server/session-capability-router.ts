@@ -164,10 +164,20 @@ export function createSessionCapabilityRouter(options: {
               code: 'watch_login_unavailable',
               error: 'Sign in again to start Watch.',
             });
+          // Name the actual refusal (scope_changed, revocation_pending,
+          // revision_conflict, ...) instead of reporting every failure as a
+          // scope change; only a stable code-shaped message is logged.
+          const cause =
+            error instanceof Error && /^[a-z_]{1,64}$/.test(error.message)
+              ? error.message
+              : 'unclassified';
           log.warn('Standing Watch start was not confirmed', {
             stage: 'start',
             code: 'watch_scope_changed',
+            cause,
+            errorName: error instanceof Error ? error.constructor.name : typeof error,
             conversationId: req.params.id,
+            subscriptionId: req.params.subscriptionId,
           });
           return res.status(409).json({
             code: 'watch_scope_changed',

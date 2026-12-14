@@ -17,10 +17,11 @@ _reading_ PR status. Acting (Auto-fix, merge) keeps its own authority.
    actionable events only, at most 3 wakes per conversation per rolling hour.
    Stop, a PR merge or close, chat removal and connection loss all end it.
    Delivery and the cap are owned by the wake-up slice (#1493).
-3. **No new admission identity.** A standing authority carries the owning
-   chat's operator login, so wakes are admitted under that login exactly as
-   scheduled timers are. While that login is lapsed, wakes block and ask the
-   operator to sign in. Observation (reads and evidence) continues while the
+3. **No new admission identity.** A standing authority carries a current login
+   of the operator, so wakes are admitted under that login exactly as
+   scheduled timers are. When that login ends, the Watch renews by itself
+   (see "Self-renewal" below); wakes block only while the operator has no
+   current login at all. Observation (reads and evidence) continues while the
    connection is valid.
 4. **Stop is one tap**: an authenticated same-origin request with no recent
    reauthorisation (unchanged from #1432).
@@ -37,6 +38,40 @@ _reading_ PR status. Acting (Auto-fix, merge) keeps its own authority.
    Renewal re-issues the standing authority under the current login (the
    ordinary Watch route); it never stops the Watch. Controls are disabled
    while a change for that PR is queued.
+
+## Self-renewal (14 Dec 2026)
+
+Dimitri, 14 Dec 2026 (relayed by the Mitzo seat term): "I shouldn't have to go
+manually approve to rewatch anything; agents should be able to do that". Open
+dimakis/mitzo Watches showed **Expired** for days: logins end after a fixed
+age, and a standing Watch kept the login it started under, so wakes stayed
+blocked until the operator pressed Renew on each PR. A connection outage parked
+a Watch (`lifecycle: unavailable`) with no next check, so it never resumed by
+itself either.
+
+`PrMonitorController.renewWatches()` runs on every passive tick, and for one PR
+when its chat publishes or pushes it again (`autoRegister`). It never reads
+GitHub and never widens authority:
+
+- **Lapsed login**: a live Watch whose issuer login is no longer current is
+  re-issued under the chat's own current login, else the operator's newest
+  current login (`newestOperatorSession`: same verified `user` subject, any
+  device). Same authority id, scope and grant; a new authority revision, so
+  wakes blocked meanwhile are collected again. Evidence and baseline are kept.
+  With no current login it waits and logs `pr_watch_renew_waiting` once.
+- **Legacy time-boxed Watch** past its expiry on an open PR becomes the
+  standing Watch (`grantedBy: operator`, no expiry), as every Watch is since
+  v008.
+- **Parked connection**: a `connection_unavailable` failure schedules the next
+  check with the observer's backoff (1, 2, 4 … up to 30 minutes, shown as
+  `nextRefreshAt`). When it is due and the same connection is usable again,
+  the Watch resumes (`pr_watch_connection_resumed`).
+
+Both require the Watch's recorded scope to equal its live connection (same
+connection, revision, principal, repository and PR). A stopped Watch, a Stop in
+progress, a finished PR and a connection changed by more than an added
+repository (#1640 re-pins those) stay the operator's. Adding a repository to a
+connection still needs the operator's approval card.
 
 ## Authority contract (shared with #1493 and #1495)
 

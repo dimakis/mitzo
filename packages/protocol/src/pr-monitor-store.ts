@@ -681,13 +681,16 @@ export class PrMonitorStore {
                 : 'partial';
       view.subscription.lastAttemptAt = now;
       view.failureCount++;
+      const backoff = now + Math.min(1800000, 60000 * 2 ** Math.min(5, view.failureCount - 1));
+      // A lost connection parks the Watch (lifecycle unavailable), but never
+      // without a next check: the controller's renewal pass resumes it at this
+      // time once the same connection is usable again (renewWatches).
       view.subscription.nextRefreshAt =
         diagnostic.nextRefreshAt === null
-          ? null
-          : Math.max(
-              diagnostic.nextRefreshAt,
-              now + Math.min(1800000, 60000 * 2 ** Math.min(5, view.failureCount - 1)),
-            );
+          ? diagnostic.code === 'connection_unavailable'
+            ? backoff
+            : null
+          : Math.max(diagnostic.nextRefreshAt, backoff);
       view.diagnostic.nextRefreshAt = view.subscription.nextRefreshAt;
       if (diagnostic.code.endsWith('unavailable')) view.subscription.lifecycle = 'unavailable';
       if (diagnostic.code === 'retention_limit') {
@@ -806,6 +809,133 @@ export class PrMonitorStore {
       this.save(view);
       this.leases.invalidate(s.id);
       return { resumed };
+    })();
+  }
+  /**
+   * Renew a live Watch under a current login of the same operator, so wakes
+   * resume after the login it was issued under ended. The caller proves the
+   * Watch's scope still equals its live connection; this owner applies the
+   * change atomically and refuses anything else:
+   *
+   * - same authority id, scope and grant (`grantedBy`, `grantedAt`); a new
+   *   authority revision with the new login, so wakes blocked while the old
+   *   login was lapsed are collected again (never a new baseline: evidence and
+   *   pending events are kept);
+   * - a legacy time-boxed (ordinary) Watch becomes the standing read-only Watch
+   *   every Watch has been since v008 (`grantedBy: operator`, no expiry);
+   * - a stopped (revoked) Watch, a Stop in progress, a terminal or closed
+   *   subscription, or a stale authority revision is left alone (null).
+   *
+   * A Watch the observer parked only because its time-boxed authority expired
+   * resumes observation.
+   */
+  rebindWatchOwner(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    expectedAuthorityRevision: number;
+    owner: { id: string; expiresAt: number };
+    now: number;
+  }): { resumed: boolean } | null {
+    return this.db.transaction(() => {
+      const view = this.find(input.operatorId, input.conversationId, input.subscriptionId);
+      if (!view) return null;
+      const s = view.subscription;
+      const watch = this.authority(s.id, 'pr-watch');
+      if (
+        !watch ||
+        watch.revision !== input.expectedAuthorityRevision ||
+        watch.revokedAt !== null ||
+        s.watch?.id !== watch.id ||
+        s.watch.revision !== watch.revision ||
+        ['removed', 'merged', 'closed'].includes(s.lifecycle) ||
+        this.pendingWatchRevocation(s.id) ||
+        input.owner.expiresAt <= input.now
+      )
+        return null;
+      const issuer: PrMonitorAuthority['issuer'] =
+        watch.issuer.realm === 'standing'
+          ? {
+              ...watch.issuer,
+              authSessionId: input.owner.id,
+              authExpiresAt: input.owner.expiresAt,
+            }
+          : {
+              realm: 'standing',
+              subject: 'pr-owner-chat',
+              grantedBy: 'operator',
+              grantedAt: input.now,
+              authSessionId: input.owner.id,
+              authExpiresAt: input.owner.expiresAt,
+            };
+      const next = PrMonitorAuthoritySchema.parse({
+        ...watch,
+        revision: watch.revision + 1,
+        issuer,
+        expiresAt: null,
+      });
+      this.db
+        .prepare('UPDATE pr_monitor_authorities SET data=? WHERE id=?')
+        .run(JSON.stringify(next), next.id);
+      s.watch = { id: next.id, revision: next.revision, expiresAt: next.expiresAt };
+      let resumed = false;
+      if (s.lifecycle === 'unavailable' && view.diagnostic?.code === 'authority_unavailable') {
+        s.lifecycle = 'watching';
+        s.nextRefreshAt = input.now;
+        view.refreshState = 'stale';
+        view.diagnostic = null;
+        resumed = true;
+      }
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      return { resumed };
+    })();
+  }
+  /**
+   * Resume observation of a Watch the observer parked because its connection
+   * was unavailable, once its recovery check is due (bounded backoff from
+   * `fail`) and the caller has proved the Watch's scope equals the live
+   * connection again. `failureCount` is kept, so a connection that fails again
+   * backs off further; a complete observation resets it. Null when nothing
+   * qualifies (not parked on the connection, not due, stopped, or terminal).
+   */
+  resumeParkedConnection(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    expectedRevision: number;
+    now: number;
+  }): true | null {
+    return this.db.transaction(() => {
+      const view = this.find(input.operatorId, input.conversationId, input.subscriptionId);
+      if (!view) return null;
+      const s = view.subscription;
+      const watch = this.authority(s.id, 'pr-watch');
+      if (
+        s.revision !== input.expectedRevision ||
+        s.lifecycle !== 'unavailable' ||
+        view.diagnostic?.code !== 'connection_unavailable' ||
+        s.nextRefreshAt === null ||
+        s.nextRefreshAt > input.now ||
+        !watch ||
+        watch.revokedAt !== null ||
+        (watch.expiresAt !== null && watch.expiresAt <= input.now) ||
+        s.watch?.id !== watch.id ||
+        s.watch.revision !== watch.revision ||
+        this.pendingWatchRevocation(s.id)
+      )
+        return null;
+      s.lifecycle = 'watching';
+      s.nextRefreshAt = input.now;
+      view.refreshState = 'stale';
+      view.diagnostic = null;
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      return true;
     })();
   }
   /**
