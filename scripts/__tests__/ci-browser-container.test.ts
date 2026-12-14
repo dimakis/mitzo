@@ -1,5 +1,13 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -302,13 +310,21 @@ it('discards a cached archive whose loaded ID does not match, then pulls the pin
 it('pulls on a cache miss and, on main, saves the pulled image by its ID', () => {
   const { root, env } = fixture(cachingDocker);
   const cache = cached(root, null);
+  const output = join(root, 'github-output');
   const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
-    env: { ...env, CI_BROWSER_IMAGE_CACHE: cache, CI_BROWSER_IMAGE_SAVE: '1' },
+    env: {
+      ...env,
+      CI_BROWSER_IMAGE_CACHE: cache,
+      CI_BROWSER_IMAGE_SAVE: '1',
+      GITHUB_OUTPUT: output,
+    },
     encoding: 'utf8',
   });
   expect(result.status).toBe(0);
   expect(result.stderr).toContain('CI_BROWSER_IMAGE_CACHE_MISS');
   expect(result.stderr).toContain('CI_BROWSER_IMAGE_CACHE_SAVED: sha256:pulled');
+  // The cache save step runs only when an archive was written.
+  expect(readFileSync(output, 'utf8')).toBe('saved=true\n');
   expect(trace(env)).toContain(`save -o ${join(cache, 'image.tar')} sha256:pulled`);
   expect(readFileSync(join(cache, 'image.id'), 'utf8').trim()).toBe('sha256:pulled');
   // A pull request run (no save flag) pulls without writing an archive.
@@ -318,6 +334,29 @@ it('pulls on a cache miss and, on main, saves the pulled image by its ID', () =>
     env: { ...prEnv, CI_BROWSER_IMAGE_CACHE: prCache },
   });
   expect(trace(prEnv).some((line) => line.startsWith('save '))).toBe(false);
+});
+
+it('reports no archive and leaves no cache directory when saving on main fails', () => {
+  // An empty directory would be cached under the immutable key and disable the cache.
+  const { root, env } = fixture(
+    cachingDocker.replace('save) echo archive > "$3" ;;', 'save) exit 1 ;;'),
+  );
+  const cache = join(root, 'ci-browser-image');
+  const output = join(root, 'github-output');
+  writeFileSync(output, '');
+  const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
+    env: {
+      ...env,
+      CI_BROWSER_IMAGE_CACHE: cache,
+      CI_BROWSER_IMAGE_SAVE: '1',
+      GITHUB_OUTPUT: output,
+    },
+    encoding: 'utf8',
+  });
+  expect(result.status).toBe(0);
+  expect(result.stderr).toContain('CI_BROWSER_IMAGE_CACHE_SAVE_FAILED');
+  expect(readFileSync(output, 'utf8')).toBe('');
+  expect(existsSync(cache)).toBe(false);
 });
 
 it('keys the image cache on the pinned digest and architecture', () => {

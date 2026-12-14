@@ -248,8 +248,10 @@ load_cached_image() {
   rm -f "$archive" "$image_cache/image.id"
   return 1
 }
-# On main, after a successful pull, save the pinned image for later runs. A
-# failed save leaves nothing to cache; the pull itself already succeeded.
+# On main, after a successful pull, save the pinned image for later runs and
+# tell the workflow (saved=true) so only a real archive is cached: the key is
+# immutable, so caching an empty directory would disable the cache. A failed
+# save leaves no directory behind; the pull itself already succeeded.
 save_cached_image() {
   local id
   [[ -n $image_cache && ${CI_BROWSER_IMAGE_SAVE:-} == 1 ]] || return 0
@@ -258,8 +260,9 @@ save_cached_image() {
     docker_client save -o "$image_cache/image.tar" "$id"; then
     printf '%s\n' "$id" >"$image_cache/image.id"
     echo "CI_BROWSER_IMAGE_CACHE_SAVED: $id for $image" >&2
+    if [[ -n ${GITHUB_OUTPUT:-} ]]; then echo 'saved=true' >>"$GITHUB_OUTPUT"; fi
   else
-    rm -f "$image_cache/image.tar" "$image_cache/image.id"
+    rm -rf "$image_cache"
     echo "CI_BROWSER_IMAGE_CACHE_SAVE_FAILED: $image stays uncached; this run pulled it" >&2
   fi
 }
