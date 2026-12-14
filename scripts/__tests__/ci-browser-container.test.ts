@@ -95,7 +95,7 @@ it('fails the job after three failed pulls without starting the browser containe
 
 /**
  * Pull watch timing for tests: progress is polled every 0.1 s, a stall is
- * 0.3 s without progress. Production defaults are 1 s, 120 s and a 420 s
+ * 0.3 s without progress. Production defaults are 1 s, 120 s and a 780 s
  * overall deadline.
  *
  * These tests measure real elapsed time across stall windows with real
@@ -231,6 +231,102 @@ it(
   },
   PULL_WATCH_TIMEOUT_MS,
 );
+
+// Fake Docker for the image cache: `load` reports $LOADED_ID, `image inspect`
+// reports the pulled image's ID, `save -o <path>` writes the archive.
+const cachingDocker =
+  `echo "$*" >> "$TRACE"\n` +
+  `case "$1" in\n` +
+  `  load) echo "Loaded image ID: $LOADED_ID" ;;\n` +
+  `  image) echo sha256:pulled ;;\n` +
+  `  save) echo archive > "$3" ;;\n` +
+  `esac\nexit 0\n`;
+function cached(root: string, recordedId: string | null) {
+  const cache = join(root, 'ci-browser-image');
+  mkdirSync(cache);
+  if (recordedId) {
+    writeFileSync(join(cache, 'image.tar'), 'archive');
+    writeFileSync(join(cache, 'image.id'), `${recordedId}\n`);
+  }
+  return cache;
+}
+const trace = (env: { TRACE: string }) => readFileSync(env.TRACE, 'utf8').trim().split('\n');
+const lastRun = (env: { TRACE: string }) =>
+  trace(env)
+    .filter((line) => line.startsWith('run '))
+    .at(-1);
+
+it('runs the cached image when its loaded ID matches the one recorded from the pinned pull', () => {
+  const { root, env } = fixture(cachingDocker);
+  const cache = cached(root, 'sha256:recorded');
+  const prepare = spawnSync('bash', [script, '--prepare', 'webkit'], {
+    env: { ...env, CI_BROWSER_IMAGE_CACHE: cache, LOADED_ID: 'sha256:recorded' },
+    encoding: 'utf8',
+  });
+  expect(prepare.status).toBe(0);
+  expect(prepare.stderr).toContain('CI_BROWSER_IMAGE_CACHE_HIT: loaded sha256:recorded');
+  expect(trace(env).some((line) => line.startsWith('pull '))).toBe(false);
+  expect(lastRun(env)).toMatch(/^run .* sha256:recorded node -e/);
+  // Later container runs in the job use the verified image ID too.
+  const later = spawnSync('bash', [script, 'node', 'test.js'], { env, encoding: 'utf8' });
+  expect(later.status).toBe(0);
+  expect(lastRun(env)).toMatch(/^run .* sha256:recorded node test\.js$/);
+});
+
+it('discards a cached archive whose loaded ID does not match, then pulls the pin', () => {
+  const { root, env } = fixture(cachingDocker);
+  const cache = cached(root, 'sha256:recorded');
+  const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
+    env: { ...env, CI_BROWSER_IMAGE_CACHE: cache, LOADED_ID: 'sha256:other' },
+    encoding: 'utf8',
+  });
+  expect(result.status).toBe(0);
+  expect(result.stderr).toContain(
+    'CI_BROWSER_IMAGE_CACHE_MISMATCH: the archive for mcr.microsoft.com/playwright',
+  );
+  expect(result.stderr).toContain("loaded 'sha256:other'");
+  const calls = trace(env);
+  expect(calls).toContain('rmi --force sha256:other');
+  expect(
+    calls.some((line) =>
+      /^pull mcr\.microsoft\.com\/playwright:.+@sha256:[0-9a-f]{64}$/.test(line),
+    ),
+  ).toBe(true);
+  expect(lastRun(env)).toMatch(
+    /^run .* mcr\.microsoft\.com\/playwright:.+@sha256:[0-9a-f]{64} node -e/,
+  );
+  // The rejected archive is gone, so nothing passes it on.
+  expect(() => readFileSync(join(cache, 'image.tar'))).toThrow();
+});
+
+it('pulls on a cache miss and, on main, saves the pulled image by its ID', () => {
+  const { root, env } = fixture(cachingDocker);
+  const cache = cached(root, null);
+  const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
+    env: { ...env, CI_BROWSER_IMAGE_CACHE: cache, CI_BROWSER_IMAGE_SAVE: '1' },
+    encoding: 'utf8',
+  });
+  expect(result.status).toBe(0);
+  expect(result.stderr).toContain('CI_BROWSER_IMAGE_CACHE_MISS');
+  expect(result.stderr).toContain('CI_BROWSER_IMAGE_CACHE_SAVED: sha256:pulled');
+  expect(trace(env)).toContain(`save -o ${join(cache, 'image.tar')} sha256:pulled`);
+  expect(readFileSync(join(cache, 'image.id'), 'utf8').trim()).toBe('sha256:pulled');
+  // A pull request run (no save flag) pulls without writing an archive.
+  const { root: other, env: prEnv } = fixture(cachingDocker);
+  const prCache = cached(other, null);
+  spawnSync('bash', [script, '--prepare', 'webkit'], {
+    env: { ...prEnv, CI_BROWSER_IMAGE_CACHE: prCache },
+  });
+  expect(trace(prEnv).some((line) => line.startsWith('save '))).toBe(false);
+});
+
+it('keys the image cache on the pinned digest and architecture', () => {
+  const { env } = fixture('exit 1\n');
+  const result = spawnSync('bash', [script, '--image-cache-key'], { env, encoding: 'utf8' });
+  expect(result.status).toBe(0);
+  expect(result.stdout.trim()).toMatch(/^key=ci-browser-image-[0-9a-f]{64}-[a-z0-9_]+-v1$/);
+  expect(readFileSync(script, 'utf8')).toContain(result.stdout.trim().slice(21, 85));
+});
 
 it('ends the default pull budget before the browser step timeout', () => {
   const source = readFileSync(script, 'utf8');

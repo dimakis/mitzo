@@ -239,7 +239,7 @@ jobs:
     name: Browser interaction tests
     runs-on: ubuntu-24.04
     # Pin the supported browser host; retain room for cold setup and diagnostics.
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     steps:
@@ -250,7 +250,7 @@ jobs:
         with:
           node-version: ${{ env.MITZO_CI_NODE_VERSION }}
       - uses: ./.github/actions/ci-playwright
-        timeout-minutes: 8
+        timeout-minutes: 15
         with:
           browsers: webkit chromium
       - run: bash scripts/ci-browser-container.sh node scripts/ci-browser-run.mjs test:browser
@@ -291,7 +291,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.browser == 'true') }}
     name: Offline layouts (${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
@@ -366,7 +366,7 @@ jobs:
           python3 scripts/ci-build-output.py restore server "$RUNNER_TEMP/ci-compiled/ci-server.zip"
           python3 scripts/ci-build-output.py restore frontend "$RUNNER_TEMP/ci-compiled/ci-frontend.zip"
       - uses: ./.github/actions/ci-playwright
-        timeout-minutes: 8
+        timeout-minutes: 15
         with:
           browsers: ${{ matrix.browser }}
       - name: Verify shared theme and mobile layouts without a backend
@@ -957,7 +957,7 @@ jobs:
     name: Telos joined acceptance (macOS ${{ matrix.shard }}/3)
     # Opt-in operator runner for same-repository PRs only; main and forks stay hosted.
     runs-on: ${{ vars.MITZO_MACOS_SELF_HOSTED == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","macOS","ARM64","mitzo-ci"]') || 'macos-26' }}
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
@@ -1017,7 +1017,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.ordinary == 'true') }}
     name: Telos supplemental owner journeys (Linux ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
