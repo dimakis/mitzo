@@ -172,7 +172,7 @@ it(
     clients.push(stalledPid);
     expect(result.status).toBe(0);
     expect(result.stderr).toContain(
-      'CI_BROWSER_IMAGE_PULL_STALLED: attempt 1 made no progress for 0.3s',
+      'CI_BROWSER_IMAGE_PULL_STALLED: attempt 1 made no progress for 0.3s (received 0 MiB in',
     );
     expect(result.stderr.match(/CI_BROWSER_IMAGE_PULL_RETRY/g)).toHaveLength(1);
     expect(readFileSync(env.TRACE, 'utf8').trim().split('\n').at(-1)).toBe('run');
@@ -200,11 +200,34 @@ it(
     clients.push(Number(readFileSync(`${env.TRACE}.pid`, 'utf8').trim()));
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('CI_BROWSER_IMAGE_PULL_TIMEOUT: pull deadline of 0.6s reached');
+    // Evidence for tuning stall detection on hosted runners: what arrived meanwhile.
+    // (The count itself is timing-dependent here; byte counting is proven above.)
+    expect(result.stderr).toMatch(/TIMEOUT: .* received \d+ MiB in \d+(\.\d+)?s of attempt 1/);
     expect(result.stderr).toContain('CI_BROWSER_IMAGE_PULL_FAILED');
     expect(result.stderr).not.toContain('CI_BROWSER_IMAGE_PULL_RETRY');
     // Ends near the 0.6 s deadline, not after the pull's 90 s of progress.
     expect(Date.now() - startedAt).toBeLessThan(5_000);
     expect(() => readFileSync(env.TRACE, 'utf8')).toThrow();
+  },
+  PULL_WATCH_TIMEOUT_MS,
+);
+
+it(
+  'honours a pull that finished during the last poll before the deadline',
+  () => {
+    // The poll is longer than the deadline, so the first check finds both the
+    // deadline reached and the pull already done: the pull's real result wins.
+    const { root, env } = fixture(
+      `if [ "$1" = pull ]; then echo "pull" >> "$TRACE"; sleep 0.1; exit 0; fi\n` +
+        `echo "$1" >> "$TRACE"\n`,
+    );
+    const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
+      env: { ...env, ...watch(root, '0.3'), CI_BROWSER_PULL_POLL_SECONDS: '0.5' },
+      encoding: 'utf8',
+    });
+    expect(result.stderr).not.toMatch(/CI_BROWSER_IMAGE_PULL_(TIMEOUT|FAILED|STALLED)/);
+    expect(result.status).toBe(0);
+    expect(readFileSync(env.TRACE, 'utf8').trim().split('\n')).toEqual(['pull', 'run']);
   },
   PULL_WATCH_TIMEOUT_MS,
 );

@@ -122,23 +122,31 @@ show_pull_output() {
 }
 # 0 pulled, 1 failed by itself, 2 stalled, 3 out of time.
 watch_pull() {
-  local log="$RUNNER_TEMP/$name-pull.log" progress last idle_ms=0 status=0 shown=0
+  local log="$RUNNER_TEMP/$name-pull.log" progress last first_mib idle_ms=0 attempt_ms=0 status=0 shown=0
   : >"$log"
   # Backgrounded, as run_container does, so cancellation is handled at once.
   docker pull "$image" >>"$log" 2>&1 &
   docker_client_pid=$!
   last=$(pull_progress "$log")
+  first_mib=${last#* }
   while kill -0 "$docker_client_pid" 2>/dev/null; do
     sleep "$poll" &
     wait $!
     spent_ms=$((spent_ms + poll_ms))
+    attempt_ms=$((attempt_ms + poll_ms))
     idle_ms=$((idle_ms + poll_ms))
     progress=$(pull_progress "$log")
     show_pull_output "$log" "${progress%% *}"
+    # A pull that ended during this poll keeps its own result, even at the deadline.
+    kill -0 "$docker_client_pid" 2>/dev/null || break
     if [[ $progress != "$last" ]]; then
       last=$progress
       idle_ms=0
     fi
+    # Evidence for the diagnostic: what arrived during this attempt. Unrelated
+    # traffic on the runner also counts, so this shows whether stall detection
+    # can fire on hosted runners.
+    pull_evidence="received $((${progress#* } - first_mib)) MiB in $(awk -v ms="$attempt_ms" 'BEGIN { printf "%g", ms / 1000 }')s of attempt $attempt"
     if ((spent_ms >= deadline_ms || SECONDS - started >= deadline_s)); then
       retire_pull
       show_pull_output "$log" all
@@ -156,7 +164,7 @@ watch_pull() {
   ((status == 0)) || return 1
 }
 pull_image() {
-  local attempt delay status started=$SECONDS spent_ms=0
+  local attempt delay status started=$SECONDS spent_ms=0 pull_evidence=''
   local poll=${CI_BROWSER_PULL_POLL_SECONDS:-1} stall=${CI_BROWSER_PULL_STALL_SECONDS:-120}
   local deadline=${CI_BROWSER_PULL_DEADLINE_SECONDS:-420} backoff=${CI_BROWSER_PULL_BACKOFF_SECONDS:-15}
   local poll_ms stall_ms deadline_ms deadline_s
@@ -171,9 +179,9 @@ pull_image() {
     watch_pull || status=$?
     case $status in
       0) return 0 ;;
-      2) echo "CI_BROWSER_IMAGE_PULL_STALLED: attempt $attempt made no progress for ${stall}s" >&2 ;;
+      2) echo "CI_BROWSER_IMAGE_PULL_STALLED: attempt $attempt made no progress for ${stall}s ($pull_evidence)" >&2 ;;
       3)
-        echo "CI_BROWSER_IMAGE_PULL_TIMEOUT: pull deadline of ${deadline}s reached during attempt $attempt" >&2
+        echo "CI_BROWSER_IMAGE_PULL_TIMEOUT: pull deadline of ${deadline}s reached during attempt $attempt; $pull_evidence" >&2
         break
         ;;
     esac
