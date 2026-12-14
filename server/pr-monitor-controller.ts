@@ -4,10 +4,11 @@ import { z } from 'zod';
 import type {
   PrMonitorDeliveryReceipt,
   PrMonitorProjection,
+  PrMonitorRenewalReason,
   PrMonitorSubscription,
 } from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
-import type { AuthSession } from './interactive-auth-core.js';
+import { authLoginRef, type AuthSession } from './interactive-auth-core.js';
 import type { Connection } from './connections-store.js';
 import type { GitHubReadResponse } from './github-read-response.js';
 import { githubMonitorPullSchema } from './pr-monitor-github.js';
@@ -474,7 +475,7 @@ export function createPrMonitorController(options: Options) {
       // whose login ended, or that its connection parked, renews now (the same
       // pass the scheduler runs each tick), never with new scope.
       if (s.watch !== null || s.lifecycle !== 'paused') {
-        if (s.watch !== null) renewWatches(s.id);
+        if (s.watch !== null) renewWatches(s.id, true);
         return { subscriptionId: s.id, started: false };
       }
       const owner = options.ownerLogin?.(input.conversationId);
@@ -816,21 +817,30 @@ export function createPrMonitorController(options: Options) {
    *
    * - A Watch whose login has ended (expiry, logout on that device, secret
    *   rotation) is renewed under a current login of the same operator: the
-   *   chat's own login, else the newest current one. A legacy time-boxed Watch
-   *   past its expiry becomes the standing read-only Watch (v008).
+   *   chat's own login, else the newest current one.
    * - A Watch parked because its connection was unavailable resumes when its
-   *   bounded backoff is due and the same connection is usable again.
+   *   bounded backoff is due and the same connection is usable again; while it
+   *   is not, the next check moves forward on the same backoff. Automatic
+   *   resumption stops after PR_MONITOR_AUTO_RESUME_LIMIT failed observations.
    *
-   * Both require the Watch's recorded scope to equal its live connection (same
-   * connection, revision, principal, repository and PR), so nothing gains
-   * authority: a revoked, reassigned or otherwise changed connection, or a
-   * repository no longer in scope, stays the operator's (Connections). A
-   * stopped Watch stays stopped. No GitHub read happens here.
+   * `activity` (the chat's agent published or pushed the PR again, the same
+   * trigger that starts a standing Watch on a new PR) also converts a legacy
+   * time-boxed Watch into the standing Watch, and resumes a parked Watch once
+   * regardless of its schedule. The passive tick never extends the operator's
+   * time-boxed consent.
+   *
+   * Every change requires the Watch's recorded scope to equal its live
+   * connection (same connection, revision, principal, repository and PR), so
+   * nothing gains scope: a revoked, reassigned or otherwise changed connection,
+   * or a repository no longer in scope, stays the operator's (Connections). A
+   * stopped Watch stays stopped. No GitHub read happens here; a resumed
+   * Watch's next observation reads through the shared quota owner.
    */
   function renewWatch(
     pin: { operatorId: string; conversationId: string; subscriptionId: string },
     now: number,
     result: PrMonitorRenewal,
+    activity: boolean,
   ) {
     const store = options.eventStore.prMonitor;
     const view = store.find(pin.operatorId, pin.conversationId, pin.subscriptionId);
@@ -846,6 +856,9 @@ export function createPrMonitorController(options: Options) {
       store.pendingWatchRevocation(s.id)
     )
       return; // Not a live Watch: Stop and Watch this PR are the operator's.
+    // A legacy time-boxed Watch is the operator's bounded consent: only the
+    // chat's own PR activity turns it into a standing Watch.
+    if (authority.issuer.realm !== 'standing' && !activity) return;
     const lapsed =
       !options.auth.isLoginCurrent({
         id: authority.issuer.authSessionId,
@@ -855,8 +868,7 @@ export function createPrMonitorController(options: Options) {
     const parked =
       s.lifecycle === 'unavailable' &&
       view.diagnostic?.code === 'connection_unavailable' &&
-      s.nextRefreshAt !== null &&
-      s.nextRefreshAt <= now;
+      (activity || (s.nextRefreshAt !== null && s.nextRefreshAt <= now));
     if (!lapsed && !parked) {
       reportedWaits.delete(s.id);
       return;
@@ -877,26 +889,59 @@ export function createPrMonitorController(options: Options) {
         connectionId: s.github.connectionId,
       });
     };
+    /** Still unusable: a parked Watch's next check moves forward (or, for a
+     * changed connection, is no longer scheduled), so it is never shown as
+     * due when nothing will run. */
+    const unusable = (
+      reason: 'connection_busy' | 'connection_unavailable',
+      revisionChanged: boolean,
+      cause?: string,
+    ) => {
+      if (parked)
+        store.deferParkedConnection({
+          operatorId: s.operatorId,
+          conversationId: s.conversationId,
+          subscriptionId: s.id,
+          now,
+          revisionChanged,
+        });
+      wait(reason, cause);
+    };
     let live: ReturnType<typeof scope>;
     try {
       live = scope(s);
     } catch (error) {
       const busy = error instanceof Error && error.message === 'connection_busy';
-      return wait(
+      const cause = error instanceof PrMonitorKnownFailure ? error.diagnosticCause : undefined;
+      return unusable(
         busy ? 'connection_busy' : 'connection_unavailable',
-        error instanceof PrMonitorKnownFailure ? error.diagnosticCause : undefined,
+        cause === PR_MONITOR_CONNECTION_REVISION_CHANGED,
+        cause,
       );
     }
-    if (!isDeepStrictEqual(live, authority.scope)) return wait('connection_unavailable');
+    // The Watch was granted for a different connection revision than its
+    // subscription now pins: that change is the operator's.
+    if (!isDeepStrictEqual(live, authority.scope))
+      return unusable('connection_unavailable', true, PR_MONITOR_CONNECTION_REVISION_CHANGED);
     let resumed = false;
     if (lapsed) {
+      // Only a current, authenticated operator login: the verified `user`
+      // subject of this signing realm (isInteractive is the auth owner's own
+      // registry of such logins). Never another subject or a bare session ID.
       const owner = [options.ownerLogin?.(s.conversationId), options.operatorLogin?.()].find(
         (login): login is AuthSession =>
           !!login &&
           options.auth.hasPersistentRevocationAuthority() &&
-          options.auth.isLoginCurrent(login),
+          options.auth.isLoginCurrent(login) &&
+          options.auth.isInteractive(login.id),
       );
       if (!owner) return wait('owner_login_unavailable');
+      const reason: PrMonitorRenewalReason =
+        authority.issuer.realm !== 'standing'
+          ? 'legacy_time_box_expired'
+          : authority.issuer.authExpiresAt <= now
+            ? 'login_expired'
+            : 'login_revoked';
       const rebound = store.rebindWatchOwner({
         operatorId: s.operatorId,
         conversationId: s.conversationId,
@@ -904,15 +949,25 @@ export function createPrMonitorController(options: Options) {
         expectedAuthorityRevision: authority.revision,
         owner,
         now,
+        reason,
+        trigger: activity ? 'agent_activity' : 'tick',
+        ...(activity ? { legacyGrantedBy: 'agent-publish' as const } : {}),
       });
       if (!rebound) return;
       result.rebound.push(s.id);
       resumed = rebound.resumed;
+      // Login references (hashed, never the session IDs themselves).
       log.info('PR Watch renewed under a current operator login', {
         stage: 'renew',
         code: 'pr_watch_renewed',
-        legacyExpiry: authority.issuer.realm === 'ordinary',
+        reason,
+        trigger: activity ? 'agent_activity' : 'tick',
+        fromLoginRef: authLoginRef(rebound.previous.issuer.authSessionId),
+        toLoginRef: authLoginRef(owner.id),
         ownChatLogin: owner.id === options.ownerLogin?.(s.conversationId)?.id,
+        authorityId: rebound.next.id,
+        fromRevision: rebound.previous.revision,
+        toRevision: rebound.next.revision,
         resumed,
         subscriptionId: s.id,
         conversationId: s.conversationId,
@@ -928,30 +983,37 @@ export function createPrMonitorController(options: Options) {
           subscriptionId: s.id,
           expectedRevision: current.subscription.revision,
           now,
+          activity,
         })
       ) {
         resumed = true;
-        log.info('PR Watch resumed: its connection is usable again', {
+        // Reported once per outage; repeated retries of a failing read are
+        // already reported by the observer's own failure log.
+        const resumedLog = {
           stage: 'renew',
           code: 'pr_watch_connection_resumed',
           failureCount: view.failureCount,
+          activity,
           subscriptionId: s.id,
           conversationId: s.conversationId,
           connectionId: s.github.connectionId,
-        });
+        };
+        if (view.failureCount <= 1 || activity)
+          log.info('PR Watch resumed: its connection is usable again', resumedLog);
+        else log.debug('PR Watch resumed again after a failed observation', resumedLog);
       }
     }
     if (resumed) result.resumed.push(s.id);
     reportedWaits.delete(s.id);
   }
-  function renewWatches(subscriptionId?: string): PrMonitorRenewal {
+  function renewWatches(subscriptionId?: string, activity = false): PrMonitorRenewal {
     const result: PrMonitorRenewal = { rebound: [], resumed: [], waiting: [] };
     if (closed) return result;
     const now = Date.now();
     for (const pin of options.eventStore.prMonitor.connectionPins()) {
       if (subscriptionId && pin.subscriptionId !== subscriptionId) continue;
       try {
-        renewWatch(pin, now, result);
+        renewWatch(pin, now, result, activity);
       } catch (error) {
         // One Watch's failure never stops the others; it retries next tick.
         result.waiting.push({ subscriptionId: pin.subscriptionId, reason: 'renew_failed' });

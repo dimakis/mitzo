@@ -50,28 +50,49 @@ a Watch (`lifecycle: unavailable`) with no next check, so it never resumed by
 itself either.
 
 `PrMonitorController.renewWatches()` runs on every passive tick, and for one PR
-when its chat publishes or pushes it again (`autoRegister`). It never reads
-GitHub and never widens authority:
+when its chat publishes or pushes it again (`autoRegister`, "agent activity").
+The pass itself never reads GitHub and never widens scope:
 
-- **Lapsed login**: a live Watch whose issuer login is no longer current is
-  re-issued under the chat's own current login, else the operator's newest
-  current login (`newestOperatorSession`: same verified `user` subject, any
-  device). Same authority id, scope and grant; a new authority revision, so
-  wakes blocked meanwhile are collected again. Evidence and baseline are kept.
-  With no current login it waits and logs `pr_watch_renew_waiting` once.
-- **Legacy time-boxed Watch** past its expiry on an open PR becomes the
-  standing Watch (`grantedBy: operator`, no expiry), as every Watch is since
-  v008.
+- **Lapsed login**: a live standing Watch whose issuer login is no longer
+  current is re-issued under the chat's own current login, else the
+  operator's newest current login (`newestOperatorSession`). Either must be a
+  current authenticated operator login: the verified `user` subject of this
+  signing realm, never another subject or a bare session ID. Same authority
+  id, scope and grant; a new authority revision, so wakes blocked meanwhile
+  are collected again. Evidence and baseline are kept. With no current login
+  it waits and logs `pr_watch_renew_waiting` once.
+- **Audit**: every renewal writes a durable `pr_monitor_authority_audit` record
+  in the same transaction (the Watch, authority revisions, both issuers with
+  their logins, the reason `login_expired` | `login_revoked` |
+  `legacy_time_box_expired` and the trigger `tick` | `agent_activity`), and
+  logs `pr_watch_renewed` with hashed login references (`authLoginRef`).
+- **Legacy time-boxed Watch** (pre-v008, at most 8 hours) is the operator's
+  explicitly bounded consent. The passive tick never extends it. Agent
+  activity on that PR (the trigger that starts a standing Watch on any new PR)
+  converts it into the standing Watch (`grantedBy: agent-publish`).
 - **Parked connection**: a `connection_unavailable` failure schedules the next
-  check with the observer's backoff (1, 2, 4 … up to 30 minutes, shown as
-  `nextRefreshAt`). When it is due and the same connection is usable again,
-  the Watch resumes (`pr_watch_connection_resumed`).
+  check with the observer's backoff (1, 2, 4, 8, 16, then 30 minutes, shown as
+  `nextRefreshAt`). When it is due and the same connection is usable again, the
+  Watch resumes (`pr_watch_connection_resumed`); while it is not, the next
+  check moves forward, so a Watch is never shown as due when nothing will run.
+  A resumed Watch's observation reads GitHub through the shared quota owner,
+  so after `PR_MONITOR_AUTO_RESUME_LIMIT` (8) consecutive failed observations
+  no further check is scheduled. The operator's Renew, or agent activity on
+  the PR, resumes it once.
 
-Both require the Watch's recorded scope to equal its live connection (same
-connection, revision, principal, repository and PR). A stopped Watch, a Stop in
-progress, a finished PR and a connection changed by more than an added
-repository (#1640 re-pins those) stay the operator's. Adding a repository to a
-connection still needs the operator's approval card.
+Every change requires the Watch's recorded scope to equal its live connection
+(same connection, revision, principal, repository and PR). A connection changed
+by more than an added repository gets no next check and records
+`connection_revision_changed`, so the view says Renew cannot resume it (#1640
+re-pins additive changes). A stopped Watch, a Stop in progress and a finished PR
+stay the operator's. Adding a repository to a connection still needs the
+operator's approval card.
+
+Decision: Dimitri approved the newest-login fallback on 14 Dec 2026 at 17:10Z
+(seat decision `pr-watch-rewatch-no-approval`, relayed by the Mitzo seat term).
+His conditions: the same `user` subject only, every renewal audited and logged
+with the Watch, both logins and the reason, and a cross-family review of the
+authority re-pin and backoff before the Centaur review.
 
 ## Authority contract (shared with #1493 and #1495)
 
