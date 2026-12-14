@@ -18,9 +18,11 @@ export function inboxSource(source: string) {
   return names[source] || source.replaceAll('_', ' ');
 }
 export function inboxNeedsYou(item: MitzoNotification) {
+  if (item.archivedAt != null) return false;
+  // A question whose card expired unanswered waits until it is dismissed.
+  if (item.unanswered) return true;
   return (
     item.resolvedAt === null &&
-    item.archivedAt == null &&
     (item.expiresAt === undefined || item.expiresAt > Date.now()) &&
     (item.kind === 'approval' || item.kind === 'question' || !!item.inbox?.needsAttention)
   );

@@ -101,9 +101,20 @@ import { nativeStartupSessionId, reserveRepositoryStartup } from './ordinary-rep
 import { liveTransportAuthSessionId } from './transport-auth-ownership.js';
 import type { SessionSseRegistry } from './session-sse-registry.js';
 import type { V2HandlerContext } from './ws-handler-v2.js';
+import { withWorkspaceCheckScope } from './workspace-check-scope.js';
 
 const unavailable = 'Local Codex entry unavailable';
 const log = createLogger('local-codex-entry');
+
+/** Whether a Local Mac engine is turned on for this host, by the same flags
+ * the capabilities composition uses. Off is an expected absence, not a failure. */
+export function ordinaryLocalEngineEnabled(harness: 'codex' | 'claude-sdk'): boolean {
+  return (
+    (harness === 'codex'
+      ? process.env.MITZO_ORDINARY_LOCAL_CODEX_ENABLED
+      : process.env.MITZO_ORDINARY_LOCAL_VERTEX_ENABLED) === '1'
+  );
+}
 
 /** Pure configured projection. Every dispatch still qualifies the actual host/account. */
 function inventory(
@@ -1614,8 +1625,12 @@ function createOwnedCodexEntryRouter(
       const parent = typeof header === 'string' ? contextFromTraceparent(header) : context.active();
       const span = startCommandTimingSpan('codex.command.http', req.body?.clientMsgId, parent);
       try {
-        return await context.with(span ? trace.setSpan(parent, span) : parent, () =>
-          execute(req, res, next),
+        // One command request is one workspace-check scope. Work it detaches
+        // (an early start) outlives the scope and therefore checks afresh.
+        return await withWorkspaceCheckScope(() =>
+          context.with(span ? trace.setSpan(parent, span) : parent, () =>
+            Promise.resolve(execute(req, res, next)),
+          ),
         );
       } finally {
         finishCommandTimingSpan(span, res.statusCode);

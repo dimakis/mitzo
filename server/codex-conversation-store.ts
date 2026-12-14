@@ -60,6 +60,7 @@ const HostBundleUpgrade = z.strictObject({
 });
 import type { OpenShellRuntime, OpenShellAccountRoute } from './openshell-runtime.js';
 import { validateOpenShellCliEnvironment } from './openshell-cli-environment.js';
+import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 import type { PersistedWebSearchGrant, WebSearchGrant } from './web-search-policy.js';
 import {
   normalizeCodexToolResult,
@@ -3796,55 +3797,76 @@ export class CodexConversationStore {
       }
     }
     if (childCalls.some((call) => !ownedExecution || !call.intrinsicRead))
-      throw Error('Terminal child host effects require original owned read authority');
-    if (
-      calls.length !== receipts.length ||
-      calls.some((call) => {
-        const receipt = byId.get(call.callId);
-        const evidence = (): RetainedNativeEffectEvidence => ({
-          target,
-          execution: originalExecution!,
-          custody: originalCustody!,
-          diagnostic: this.commandLifecycle(id, binding, target.commandId).diagnostic,
-          callId: call.callId,
-          requestHash: call.requestHash,
-          effectOutcome: receipt!.result_effect_outcome,
-          contentItems: receipt!.result_content_items,
-        });
-        return (
-          !receipt ||
-          receipt.turn_id !== target.turnId ||
-          receipt.tool_name !== call.toolName ||
-          receipt.request_hash !== call.requestHash ||
-          receipt.result_content === null ||
-          receipt.result_is_error !== Number(call.isError) ||
-          !(
-            receipt.result_effect_outcome === 'settled' ||
-            (receipt.result_effect_outcome === null && !call.isError) ||
-            (call.readOnly &&
-              ownedExecution &&
-              (receipt.result_effect_outcome === null || call.intrinsicRead)) ||
-            (call.toolName === 'TaskExecution' &&
-              ownedExecution &&
-              hasRetainedTaskExecutionResult(
-                id,
-                binding,
-                this.read(id, binding).cwd,
-                call.arguments,
-                { content: receipt.result_content, isError: call.isError },
-                evidence,
-              )) ||
-            (ownedExecution &&
-              observeHostResult?.(
-                call,
-                { content: receipt.result_content, isError: call.isError },
-                evidence,
-              ) === true)
-          )
-        );
-      })
-    )
-      throw Error('Native terminal host effects lack matching settled receipts');
+      throw annotateAuthorityFailure(
+        Error('Terminal child host effects require original owned read authority'),
+        'recovery.host_receipt.child_call',
+      );
+    // Explicitly typed so each refusal narrows the receipt fields that follow.
+    const refuse: (condition: string) => never = (condition) => {
+      throw annotateAuthorityFailure(
+        Error('Native terminal host effects lack matching settled receipts'),
+        `recovery.host_receipt.${condition}`,
+      );
+    };
+    // Call ids are unique: observation refuses a duplicated item identity.
+    const callIds = new Set(calls.map((call) => call.callId));
+    // Every receipt must belong to an observed call of the exact turn.
+    if (receipts.some((receipt) => !callIds.has(receipt.call_id))) refuse('receipt_without_call');
+    for (const call of calls) {
+      const receipt = byId.get(call.callId);
+      if (!receipt) {
+        // Host execution claims its codex_tools row (claimTool) before the
+        // executor is entered, and rows are never deleted. A call without one
+        // was refused before execution, e.g. a host tool admission timeout
+        // that closed the transport. Codex records it as a failed call; that
+        // known refusal is settled with no host effect. An unclaimed call that
+        // Codex reports as successful contradicts the ledger and still refuses.
+        if (!call.isError) refuse('unclaimed_success');
+        continue;
+      }
+      const evidence = (): RetainedNativeEffectEvidence => ({
+        target,
+        execution: originalExecution!,
+        custody: originalCustody!,
+        diagnostic: this.commandLifecycle(id, binding, target.commandId).diagnostic,
+        callId: call.callId,
+        requestHash: call.requestHash,
+        effectOutcome: receipt.result_effect_outcome,
+        contentItems: receipt.result_content_items,
+      });
+      if (
+        receipt.turn_id !== target.turnId ||
+        receipt.tool_name !== call.toolName ||
+        receipt.request_hash !== call.requestHash
+      )
+        refuse('identity');
+      if (receipt.result_content === null) refuse('result_missing');
+      if (receipt.result_is_error !== Number(call.isError)) refuse('error_mismatch');
+      if (!(
+        receipt.result_effect_outcome === 'settled' ||
+        (receipt.result_effect_outcome === null && !call.isError) ||
+        (call.readOnly &&
+          ownedExecution &&
+          (receipt.result_effect_outcome === null || call.intrinsicRead)) ||
+        (call.toolName === 'TaskExecution' &&
+          ownedExecution &&
+          hasRetainedTaskExecutionResult(
+            id,
+            binding,
+            this.read(id, binding).cwd,
+            call.arguments,
+            { content: receipt.result_content, isError: call.isError },
+            evidence,
+          )) ||
+        (ownedExecution &&
+          observeHostResult?.(
+            call,
+            { content: receipt.result_content, isError: call.isError },
+            evidence,
+          ) === true)
+      ))
+        refuse(ownedExecution ? 'effect_unsettled' : 'effect_unsettled_without_owned_execution');
+    }
     return createHash('sha256').update(JSON.stringify(receipts)).digest('hex');
   }
 

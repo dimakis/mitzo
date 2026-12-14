@@ -29,6 +29,7 @@ import {
   saveChatDraft,
   deleteChatDraft,
   chatDraftRichSignature,
+  getSessionChatDraft,
 } from '../lib/chat-drafts';
 
 const KEY_PREFIX = 'mitzo-draft-';
@@ -100,6 +101,24 @@ function readDraft(key: string, initialText?: string, scoped = false): string {
     return chatStorage.getItem(key) ?? initialText ?? '';
   } catch {
     return initialText ?? '';
+  }
+}
+
+/**
+ * Appends text after an existing conversation's unsent draft, in whichever store
+ * its composer reads (a bound rich draft or the conversation's plain draft).
+ * Keeps the text out of URLs and history. Returns false when storage refuses it.
+ */
+export function appendConversationDraftText(sessionId: string, text: string): boolean {
+  const join = (existing: string) =>
+    existing.trimEnd() ? `${existing.trimEnd()}\n\n${text}` : text;
+  try {
+    const rich = getSessionChatDraft(sessionId);
+    if (rich) return saveChatDraft({ ...rich, text: join(rich.text) });
+    const key = draftKey(sessionId);
+    return saveDraft(key, join(readDraft(key)));
+  } catch {
+    return false;
   }
 }
 

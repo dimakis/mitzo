@@ -215,6 +215,23 @@ export interface PermissionHandlerOptions {
   assertCurrentSync?(): void;
 }
 
+const permissionWaitSettledListeners = new Set<() => void>();
+/**
+ * Observe every human permission wait settling, whatever its outcome
+ * (approved, denied, expired or cancelled). Hosts use it to void state that
+ * must not survive a wait of unbounded length, such as a request-scoped
+ * workspace check. Listeners must be synchronous and must not throw: a
+ * throwing listener fails that decision visibly rather than being ignored.
+ * Returns the unsubscribe function.
+ */
+export function onPermissionWaitSettled(listener: () => void): () => void {
+  permissionWaitSettledListeners.add(listener);
+  return () => permissionWaitSettledListeners.delete(listener);
+}
+function notifyPermissionWaitSettled(): void {
+  for (const listener of [...permissionWaitSettledListeners]) listener();
+}
+
 export function buildPermissionHandler(
   clientId: string,
   registry: SessionRegistry,
@@ -541,7 +558,11 @@ export function buildPermissionHandler(
     // skill's allowed-tools list must be denied even if shouldAutoAllow
     // would normally permit it.
     if (!opts.controlPlane && checkSkillPolicy(registry, clientId, toolName) === 'deny') {
-      return { behavior: 'deny', message: 'Tool not allowed by active skill policy' };
+      return {
+        behavior: 'deny',
+        message: 'Tool not allowed by active skill policy',
+        denialCause: 'skill_policy',
+      };
     }
 
     let questions: UserQuestion[] | undefined = opts.questions;
@@ -568,7 +589,7 @@ export function buildPermissionHandler(
       !onDecision;
     // Ask is a harness-enforced ceiling, including cached grants and providers
     // without a native read-only mode. Check before any on-demand worktree write.
-    const askDenial = (): PermissionResult | undefined =>
+    const askDenial = (): ApprovalPermissionResult | undefined =>
       !nativeApproval &&
       !questions &&
       effectivePermissionMode(session) === 'ask' &&
@@ -578,6 +599,7 @@ export function buildPermissionHandler(
             behavior: 'deny',
             message:
               'Ask mode only allows read-only tools. Switch to Agent or Auto to make changes.',
+            denialCause: 'ask_mode',
           }
         : undefined;
     const deniedByMode = askDenial();
@@ -589,7 +611,7 @@ export function buildPermissionHandler(
       outOfRootHint: handlerOpts?.outOfRootHint,
     });
     if (worktreeViolation) {
-      return { behavior: 'deny', message: worktreeViolation };
+      return { behavior: 'deny', message: worktreeViolation, denialCause: 'worktree_policy' };
     }
 
     // The mode may have changed while the worktree check was awaiting I/O.
@@ -728,7 +750,7 @@ export function buildPermissionHandler(
       let notificationTimer: ReturnType<typeof setTimeout> | undefined;
       let timeout: ReturnType<typeof setTimeout> | undefined = undefined;
       // Shared pre/post-observer fence; callbacks cannot make a checked allow stale.
-      const revalidateAllow = (result: PermissionResult): PermissionResult => {
+      const revalidateAllow = (result: ApprovalPermissionResult): ApprovalPermissionResult => {
         try {
           if (result.behavior !== 'allow') return result;
           const refusal = authorityRefusal();
@@ -741,7 +763,11 @@ export function buildPermissionHandler(
             return { behavior: 'deny', message: 'Session permissions changed; retry the tool' };
           if (modeDenial) return modeDenial;
           if (!opts.controlPlane && checkSkillPolicy(registry, activeClient, toolName) === 'deny')
-            return { behavior: 'deny', message: 'Tool not allowed by active skill policy' };
+            return {
+              behavior: 'deny',
+              message: 'Tool not allowed by active skill policy',
+              denialCause: 'skill_policy',
+            };
           if (request.expiresAt! <= Date.now()) return expiredApprovalResult();
           if (onDecision) {
             try {
@@ -984,7 +1010,7 @@ export function buildPermissionHandler(
       for (const transport of registry.getPermissionTransports(session))
         transportSend(transport, event);
     });
-    return withToolGuardPhase('approval', () => pending);
+    return withToolGuardPhase('approval', () => pending.finally(notifyPermissionWaitSettled));
   };
   return async (...args: Parameters<typeof decide>): Promise<ApprovalPermissionResult> => {
     const sessionId = registry.get(clientId)?.sessionId;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { terminalProcessSpec, safeTerminalEnvironment } from '../terminal-backend.js';
+import { normalizeTerminalCapture } from '../terminal-output-text.js';
 import type { TerminalRecord } from '../terminal-service.js';
 const record: TerminalRecord = {
   id: 'term-01234567-1234-1234-1234-123456789abc',
@@ -166,4 +167,35 @@ it('uses fixed tmux history commands with bounded counts and an exact owned sess
     '#{pane_in_mode}',
   );
   expect(() => terminalProcessSpec(record, 'mitzo-test', 'scroll', undefined, {}, 101)).toThrow();
+});
+
+it('captures joined plain pane text with history from the exact owned session only', () => {
+  const spec = terminalProcessSpec(record, 'mitzo-test', 'capture');
+  expect(spec.command).toBe('tmux');
+  expect(spec.args).toEqual([
+    '-L',
+    'mitzo-test',
+    '-f',
+    '/dev/null',
+    'capture-pane',
+    '-p',
+    '-J',
+    '-S',
+    '-',
+    '-t',
+    `=${record.id}:`,
+  ]);
+  // Escape sequences are never requested, so captured text cannot replay terminal controls.
+  expect(spec.args).not.toContain('-e');
+});
+
+it('normalizes captured text for copying and keeps the newest whole lines when oversized', () => {
+  expect(
+    normalizeTerminalCapture(
+      '❯ ls   \r\nREADME.md\u001b[0m  \n\u001b]8;;https://x.test/a+b\u0007link\n\n\n',
+    ),
+  ).toEqual({ text: '❯ ls\nREADME.md\nlink', truncated: false });
+  const capped = normalizeTerminalCapture('first line\nsecond line\nthird', 16);
+  expect(capped).toEqual({ text: 'third', truncated: true });
+  expect(normalizeTerminalCapture('')).toEqual({ text: '', truncated: false });
 });

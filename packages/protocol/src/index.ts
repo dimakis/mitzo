@@ -300,6 +300,8 @@ export {
 export type { TerminalInfo, TerminalEvent } from './terminal.js';
 
 export { isReviewableTerminalCommand } from './terminal.js';
+export { ctrlSequence, terminalKeySequence } from './terminal-keys.js';
+export type { TerminalKey, TerminalKeyModes } from './terminal-keys.js';
 
 export type {
   HomePin,
@@ -461,6 +463,7 @@ export * from './session-control-support.js';
 export * from './message-retraction.js';
 export * from './pr-monitor.js';
 export * from './pr-monitor-view.js';
+export * from './pr-watch-coverage.js';
 export * from './seat.js';
 export * from './context-usage.js';
 export * from './seat-charter.js';

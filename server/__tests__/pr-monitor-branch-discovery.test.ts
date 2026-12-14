@@ -11,6 +11,7 @@ import {
   PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS,
   PR_DISCOVERY_RETRY_MS,
   PR_DISCOVERY_SCAN_MS,
+  PR_DISCOVERY_STALL_MS,
   createPrBranchDiscovery,
   githubRepositoryFromRemote,
   pushedBranchesFromRefs,
@@ -170,6 +171,27 @@ it('retries a busy chat soon and reports other lookup failures with a stable cod
   await expect(f.tick(PR_DISCOVERY_SCAN_MS)).resolves.toBeUndefined();
 });
 
+it('reports a transient refusal that never clears once, instead of retrying silently forever', async () => {
+  const f = fixture();
+  f.push(sha('9'));
+  f.ports.discover.mockRejectedValue(Error('connection_busy'));
+  logs.warn.mockClear();
+  await f.tick(0);
+  await f.tick(PR_DISCOVERY_SCAN_MS);
+  const stalled = () =>
+    logs.warn.mock.calls.filter(([, d]) => d?.code === 'pr_watch_lookup_stalled');
+  // First refusal at this scan; one just short of the stall bound is quiet.
+  expect(f.ports.discover).toHaveBeenCalledTimes(1);
+  await f.tick(PR_DISCOVERY_STALL_MS - 1);
+  expect(f.ports.discover).toHaveBeenCalledTimes(2);
+  expect(stalled()).toHaveLength(0);
+  await f.tick(PR_DISCOVERY_SCAN_MS);
+  expect(stalled()).toHaveLength(1);
+  expect(stalled()[0]![1]).toMatchObject({ cause: 'connection_busy', repository: 'owner/repo' });
+  await f.tick(PR_DISCOVERY_STALL_MS);
+  expect(stalled()).toHaveLength(1);
+});
+
 it('warns once per repository that no single read-only connection covers it', async () => {
   const f = fixture();
   logs.warn.mockClear();
@@ -187,6 +209,90 @@ it('warns once per repository that no single read-only connection covers it', as
   const warned = logs.warn.mock.calls.filter(([, d]) => d?.code === 'connection_unavailable');
   expect(warned).toHaveLength(1);
   expect(warned[0]![1]).toMatchObject({ repository: 'owner/repo', stage: 'discover' });
+});
+
+it('asks the operator once per pushed head of an uncovered repository and looks it up at once after approval', async () => {
+  const f = fixture();
+  const requestCoverage = vi.fn();
+  const covered = vi.fn();
+  let now = 10 * 86_400_000;
+  const discovery = createPrBranchDiscovery({
+    ...f.ports,
+    requestCoverage,
+    covered,
+    now: () => now,
+  });
+  const tick = async (ms: number) => {
+    now += ms;
+    await discovery.tick();
+  };
+  let head = sha('a');
+  f.ports.pushedBranches.mockImplementation(async (cwd) => [
+    {
+      directory: cwd,
+      repository: 'dimakis/mitzo-core',
+      branch: 'feat/x',
+      headSha: head,
+      committedAt: now,
+    },
+  ]);
+  f.ports.discover.mockRejectedValue(Error('repository_not_in_connection_scope'));
+  logs.warn.mockClear();
+  await tick(0);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  expect(requestCoverage).toHaveBeenCalledWith({
+    conversationId: 'chat',
+    repository: 'dimakis/mitzo-core',
+    headSha: sha('a'),
+  });
+  expect(logs.warn).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      code: 'repository_not_in_connection_scope',
+      repository: 'dimakis/mitzo-core',
+      remedy: expect.stringContaining('Approve the PR Watch card'),
+    }),
+  );
+  // Retried slowly without asking again for the same head.
+  await tick(PR_DISCOVERY_NOT_WATCHABLE_RETRY_MS);
+  expect(f.ports.discover).toHaveBeenCalledTimes(2);
+  expect(requestCoverage).toHaveBeenCalledTimes(1);
+  // A new push asks again (the coverage owner keeps a single card).
+  head = sha('b');
+  await tick(PR_DISCOVERY_SCAN_MS);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  expect(requestCoverage).toHaveBeenCalledTimes(2);
+  // Approved: the next tick (well inside two minutes) looks the branch up,
+  // instead of waiting for the 30-minute not-watchable retry.
+  f.ports.discover.mockReset();
+  f.ports.discover.mockResolvedValue({ found: true, registered: [{ pr: 3, started: true }] });
+  discovery.retryRepository('Dimakis/Mitzo-Core');
+  await tick(1_000);
+  expect(f.ports.discover).toHaveBeenCalledTimes(1);
+  expect(covered).toHaveBeenCalledWith('dimakis/mitzo-core');
+  // A failing card port is reported, not swallowed, and discovery continues.
+  requestCoverage.mockImplementation(() => {
+    throw Error('notice store closed');
+  });
+  f.ports.discover.mockRejectedValue(Error('repository_not_in_connection_scope'));
+  head = sha('c');
+  logs.error.mockClear();
+  await tick(PR_DISCOVERY_SCAN_MS);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  expect(logs.error).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({ code: 'pr_watch_coverage_request_failed' }),
+  );
+  // A connection change in progress is transient: the same head asks again soon.
+  requestCoverage.mockReset();
+  requestCoverage.mockImplementationOnce(() => {
+    throw Error('connection_busy');
+  });
+  head = sha('d');
+  await tick(PR_DISCOVERY_SCAN_MS);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  await tick(PR_DISCOVERY_SCAN_MS);
+  expect(requestCoverage.mock.calls.map(([input]) => input.headSha)).toEqual([sha('d'), sha('d')]);
 });
 
 it('looks up a local-only task branch by its exact head, retrying at most every 10 minutes', async () => {

@@ -238,8 +238,22 @@ actual(
       state: string;
       elapsedMs?: number;
       admissionCalls?: number;
+      stageCalls?: Record<string, number>;
       continuation?: boolean;
     } = { state: 'not-reached' };
+    // Per-preparation call counts for each observed stage. The second
+    // preparation repeatedly runs about 3x slower than the first on CI; these
+    // deltas attribute that work without raising any original deadline.
+    const stageCalls = () =>
+      Object.fromEntries(
+        Object.entries(diagnostics.snapshot().stages).map(([name, stage]) => [name, stage.calls]),
+      );
+    const stageCallsSince = (before: Record<string, number>) =>
+      Object.fromEntries(
+        Object.entries(stageCalls())
+          .map(([name, calls]) => [name, calls - (before[name] ?? 0)] as const)
+          .filter(([, calls]) => calls > 0),
+      );
     let observedReceipt: Awaited<ReturnType<typeof executeLocalRepositoryPreparation>> | undefined;
     let authorization:
       Awaited<ReturnType<typeof captureLocalRepositoryPreparationAuthorization>> | undefined;
@@ -827,8 +841,26 @@ actual(
     const result = await recordPreparationAttempt(
       diagnostics,
       'native-call',
-      // Preserve the staged/dirty local-source journey; remote freshness is covered separately.
-      () => f.a.call({ path: join(f.f.root, 'source'), base: { kind: 'ref', ref: 'HEAD' } }),
+      async () => {
+        // Measured exactly like the second preparation: only the tool call,
+        // excluding the recorder's observation and evidence persistence.
+        const started = performance.now();
+        const before = stageCalls();
+        // Preserve the staged/dirty local-source journey; remote freshness is covered separately.
+        const first = await f.a.call({
+          path: join(f.f.root, 'source'),
+          base: { kind: 'ref', ref: 'HEAD' },
+        });
+        console.info(
+          'First preparation',
+          JSON.stringify({
+            state: first.value.state ?? 'failed',
+            elapsedMs: Math.round(performance.now() - started),
+            stageCalls: stageCallsSince(before),
+          }),
+        );
+        return first;
+      },
       async () => {},
       async () => persistAttempt(),
     );
@@ -998,12 +1030,14 @@ actual(
           ]);
           const started = performance.now();
           const callsBefore = metrics.admission.calls;
+          const secondStageCalls = stageCalls();
           const next = await f.a.call({
             path: nextSource,
             base: { kind: 'ref', ref: 'HEAD' },
           });
           secondPreparation.elapsedMs = Math.round(performance.now() - started);
           secondPreparation.admissionCalls = metrics.admission.calls - callsBefore;
+          secondPreparation.stageCalls = stageCallsSince(secondStageCalls);
           secondPreparation.state = next.value.state ?? 'failed';
           console.info('Second preparation', JSON.stringify(secondPreparation));
           expect(

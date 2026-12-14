@@ -49,6 +49,9 @@ const MAX_PENDING_SENDS = 100;
 const MAX_RETIRED_SESSION_MARKERS = 256;
 const CONNECTION_POST_TIMEOUT_MS = 10_000;
 const LIVENESS_PROBE_INTERVAL_MS = 10_000;
+/** Deadline for a foreground probe's POST and echo. An idle probe instead gets
+ * one liveness interval for its POST, then one more for its echo. */
+const FAST_PROBE_DEADLINE_MS = 1000;
 
 export class SseConnection implements ChatConnection {
   private es: EventSource | null = null;
@@ -63,8 +66,13 @@ export class SseConnection implements ChatConnection {
     dirty: boolean;
   } | null = null;
   private outbox: SendOutbox;
-  private foregroundProbe: { nonce: string; resumeSessions: boolean; cancel: () => void } | null =
-    null;
+  private foregroundProbe: {
+    nonce: string;
+    resumeSessions: boolean;
+    cancel: () => void;
+    /** Restore the fast echo deadline when a foreground transition joins it. */
+    expedite: () => void;
+  } | null = null;
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
   private probeCounter = 0;
   private lastStreamActivity = 0;
@@ -1247,7 +1255,10 @@ export class SseConnection implements ChatConnection {
       return;
     }
     if (this.foregroundProbe) {
-      this.foregroundProbe.resumeSessions ||= resumeSessions;
+      if (resumeSessions && !this.foregroundProbe.resumeSessions) {
+        this.foregroundProbe.resumeSessions = true;
+        this.foregroundProbe.expedite();
+      }
       return;
     }
     const es = this.es;
@@ -1265,8 +1276,23 @@ export class SseConnection implements ChatConnection {
       if (this.es === es && this._connectionId === connectionId)
         this.checkAndReconnect(true, 'liveness_probe_timeout');
     };
-    const timer = setTimeout(fail, 1000);
-    this.foregroundProbe = { nonce, resumeSessions, cancel };
+    // Idle liveness only: nobody is waiting on this probe, and a busy host can
+    // take longer than one second just to answer the POST while the stream is
+    // healthy. Replacing then detaches every watched session, and only the
+    // viewed chat reattaches. Give the unsettled idle POST one liveness
+    // interval; a refused or failed POST still replaces immediately.
+    // Foreground probes keep the fast deadline.
+    let timer = setTimeout(
+      fail,
+      resumeSessions ? FAST_PROBE_DEADLINE_MS : LIVENESS_PROBE_INTERVAL_MS,
+    );
+    const expedite = () => {
+      // A foreground transition joined this idle probe: the user is waiting,
+      // so restore the fast deadline whether or not its POST has settled.
+      clearTimeout(timer);
+      timer = setTimeout(fail, FAST_PROBE_DEADLINE_MS);
+    };
+    this.foregroundProbe = { nonce, resumeSessions, cancel, expedite };
     void this.config
       .fetch(`${this.config.baseUrl}/api/chat/probe`, {
         method: 'POST',
@@ -1275,7 +1301,17 @@ export class SseConnection implements ChatConnection {
         body: JSON.stringify({ nonce }),
       })
       .then((res) => {
-        if (!res.ok) fail();
+        if (!res.ok) return fail();
+        const probe = this.foregroundProbe;
+        if (probe?.nonce !== nonce || probe.resumeSessions) return;
+        // Idle liveness only: the server accepted this probe on the current
+        // connection, so the stream path is the remaining question. A busy
+        // host or slow network can deliver the echo after one second while
+        // the stream is healthy, and replacing it detaches every watched
+        // session. Allow one liveness interval for the echo. A failed or
+        // refused POST still replaces fast; foreground probes keep 1 s.
+        clearTimeout(timer);
+        timer = setTimeout(fail, LIVENESS_PROBE_INTERVAL_MS);
       }, fail);
   }
 

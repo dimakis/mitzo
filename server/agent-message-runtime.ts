@@ -98,21 +98,29 @@ export function agentMessageRuntime(session: ManagedSession, operator: string) {
 }
 
 export class AgentCommunicationError extends Error {
+  /** Stable sub-cause of `code` (for example why an approval was refused). */
+  readonly reason?: string;
   constructor(
     readonly code: string,
     readonly stage: string,
     message: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { reason?: string },
   ) {
     super(message, options);
     this.name = 'AgentCommunicationError';
+    if (options?.reason) this.reason = options.reason;
   }
 }
 
 /** Public diagnostic fields are bounded constants; private provider errors stay internal. */
 export function agentCommunicationDiagnostic(error: unknown) {
   return error instanceof AgentCommunicationError
-    ? { code: error.code, stage: error.stage, message: error.message }
+    ? {
+        code: error.code,
+        stage: error.stage,
+        ...(error.reason ? { reason: error.reason } : {}),
+        message: error.message,
+      }
     : {
         code: 'agent_communication_unavailable',
         stage: 'authorization_or_delivery',

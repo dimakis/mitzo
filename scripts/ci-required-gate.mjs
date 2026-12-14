@@ -20,7 +20,7 @@ const draft = needs.changes.outputs?.draft;
 if (
   !['true', 'false'].includes(draft) ||
   (draft === 'true' &&
-    ['browser', 'native', 'prepared', 'ordinary'].some(
+    ['browser', 'native', 'prepared', 'ordinary', 'ordinary_macos'].some(
       (owner) => needs.changes.outputs?.[owner] !== 'false',
     ))
 ) {
@@ -46,12 +46,18 @@ if (
   process.exit(1);
 }
 
+// The Linux supplemental journeys follow the diff. The macOS native journeys
+// additionally wait for a landing candidate (see scripts/ci-selection.mjs), and
+// are never selected without the ordinary owner.
 const selectedOrdinary = needs.changes.outputs?.ordinary;
+const selectedOrdinaryMacos = needs.changes.outputs?.ordinary_macos;
+const expected = (selected) => (selected === 'true' ? 'success' : 'skipped');
 if (
   !['true', 'false'].includes(selectedOrdinary) ||
-  ['ordinary-journey', 'ordinary-supplemental'].some(
-    (name) => needs[name]?.result !== (selectedOrdinary === 'true' ? 'success' : 'skipped'),
-  )
+  !['true', 'false'].includes(selectedOrdinaryMacos) ||
+  (selectedOrdinaryMacos === 'true' && selectedOrdinary !== 'true') ||
+  needs['ordinary-supplemental']?.result !== expected(selectedOrdinary) ||
+  needs['ordinary-journey']?.result !== expected(selectedOrdinaryMacos)
 ) {
   console.error('Selected ordinary CI owners incomplete or selection unavailable');
   process.exit(1);

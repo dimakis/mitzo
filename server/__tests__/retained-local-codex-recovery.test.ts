@@ -18,6 +18,7 @@ import {
 } from '../retained-local-codex-recovery.js';
 import Database from 'better-sqlite3';
 import { CodexConversation } from '../codex-conversation.js';
+import { runtimeFailureDiagnostics } from '../runtime-failure-diagnostics.js';
 import type { CodexLifecycleTransport } from '../codex-app-server-client.js';
 import {
   OrdinaryLocalCodexOwnedRuntime,
@@ -36,6 +37,14 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
+// These composed journeys admit a real owned local runtime, reopen its
+// Git/SQLite custody and exercise multiple refusals; that custody is the
+// behaviour under test. CI measured the cold journeys at 4.6–5.0s under shard
+// contention. The exact-retained command journeys and the TaskExecution read
+// journey measured 1.9–2.6s (38–52% of the 5s default) on main 7b1b01f2 and
+// 2.3–3.6s on #1589, so they share this bounded budget rather than the
+// default, without skipping any recovery assertions.
+const coldRecoveryTimeoutMs = 15_000;
 
 it.each(['before-enqueue', 'after-enqueue', 'accepted-paused', 'accepted-paused-rich'] as const)(
   'recovers the exact retained %s command without replacing the chat, checkout or receipt',
@@ -322,6 +331,7 @@ it.each(['before-enqueue', 'after-enqueue', 'accepted-paused', 'accepted-paused-
     }
     expect(turns).toBe(lastTurn);
   },
+  coldRecoveryTimeoutMs,
 );
 
 it.each([
@@ -472,7 +482,11 @@ async function reconcileRetainedColdTurn(
   completionPhase = true,
   uncertainGithubRead = false,
   heldContext = false,
+  unclaimedRefusal = false,
 ) {
+  // Codex reports this bridge-refused call (Work CoS 765ab9e2) as failed; the
+  // conversation never claimed it, so it has no codex_tools receipt.
+  let unclaimedSuccess = false;
   const f = await ownedRuntimeFixture(cleanups);
   const first = f.create();
   await first.admit(f.request);
@@ -778,6 +792,23 @@ async function reconcileRetainedColdTurn(
               },
             },
           ],
+          nextCursor: unclaimedRefusal ? 'admission-refused' : null,
+        };
+      if (params?.cursor === 'admission-refused')
+        return {
+          data: [
+            {
+              turnId: 'original-turn',
+              item: {
+                id: 'admission-refused',
+                type: 'dynamicToolCall',
+                tool: 'GitHubRead',
+                arguments: { endpoint: '/repos/owner/repo' },
+                status: unclaimedSuccess ? 'completed' : 'failed',
+                success: unclaimedSuccess,
+              },
+            },
+          ],
           nextCursor: null,
         };
       if (params?.cursor === 'child-activity')
@@ -793,7 +824,7 @@ async function reconcileRetainedColdTurn(
               },
             },
           ],
-          nextCursor: null,
+          nextCursor: unclaimedRefusal ? 'admission-refused' : null,
         };
       return {
         data: [
@@ -809,7 +840,13 @@ async function reconcileRetainedColdTurn(
             },
           },
         ],
-        nextCursor: taskStore ? 'peer-refusal' : policyDrift ? 'child-activity' : null,
+        nextCursor: taskStore
+          ? 'peer-refusal'
+          : policyDrift
+            ? 'child-activity'
+            : unclaimedRefusal
+              ? 'admission-refused'
+              : null,
       };
     }
     return baseRequest(method, params);
@@ -899,6 +936,29 @@ async function reconcileRetainedColdTurn(
       originalTool[column],
     );
     identity.toolName = String(originalTool.tool_name);
+  }
+  if (unclaimedRefusal) {
+    const refusalChecks = async () => {
+      const error = await driver.reconcileRetainedEffects().then(
+        () => undefined,
+        (cause: unknown) => cause,
+      );
+      expect(error).toBeInstanceOf(Error);
+      expect(native.read(id, binding).recovery).toBe(1);
+      expect(native.commandStatus(id, binding, command.id)).toBe(retainedStatus);
+      return runtimeFailureDiagnostics(error).authorityChecks ?? [];
+    };
+    // An unclaimed call that Codex reports as successful contradicts the ledger.
+    unclaimedSuccess = true;
+    expect(await refusalChecks()).toContain('recovery.host_receipt.unclaimed_success');
+    unclaimedSuccess = false;
+    // A receipt without an observed native call of the turn still refuses.
+    db.prepare("UPDATE codex_commands SET status='running' WHERE id=?").run(command.id);
+    native.claimTool(id, binding, command.id, 'unobserved-call', identity);
+    native.recordToolResult(id, binding, command.id, 'unobserved-call', identity, retainedResult);
+    db.prepare('UPDATE codex_commands SET status=? WHERE id=?').run(retainedStatus, command.id);
+    expect(await refusalChecks()).toContain('recovery.host_receipt.receipt_without_call');
+    db.prepare("DELETE FROM codex_tools WHERE call_id='unobserved-call'").run();
   }
   if (taskStore) {
     const reserved = vi
@@ -1027,10 +1087,6 @@ async function reconcileRetainedColdTurn(
     nativeStatus !== 'completed',
   );
 }
-// These composed journeys reopen real Git/SQLite custody and exercise multiple
-// refusals. CI measured 4.6–5.0s under shard contention; retain a bounded budget
-// above the unit-test default without skipping any recovery assertions.
-const coldRecoveryTimeoutMs = 15_000;
 it.each(['interrupted', 'completed'] as const)(
   'reconciles an already dispatched cold turn observed %s without replay',
   (status) => reconcileRetainedColdTurn(status),
@@ -1055,8 +1111,21 @@ it.each([false, true])(
   coldRecoveryTimeoutMs,
 );
 
-it('recovers an interrupted TaskExecution GitHub read with an uncertain receipt without replay', () =>
-  reconcileRetainedColdTurn('interrupted', false, false, true));
+it.each(['interrupted', 'failed'] as const)(
+  'reconciles a %s turn whose host call was refused before its claim, without replay',
+  // Work CoS 765ab9e2: the lifecycle bridge refused a GitHubRead at admission,
+  // so it has no receipt; retained bootstrap recovery refused every retry.
+  // A failed turn has no completion phase, as in the failed-capacity case above.
+  (status) =>
+    reconcileRetainedColdTurn(status, false, status === 'interrupted', false, false, true),
+  coldRecoveryTimeoutMs,
+);
+
+it(
+  'recovers an interrupted TaskExecution GitHub read with an uncertain receipt without replay',
+  () => reconcileRetainedColdTurn('interrupted', false, false, true),
+  coldRecoveryTimeoutMs,
+);
 
 it.each(
   (['warm', 'cold'] as const).flatMap((retirement) =>

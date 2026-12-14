@@ -38,6 +38,12 @@ export interface VersionInfo {
   commit?: string;
 }
 
+/** A client build against the server's release commit (`server` is that commit). */
+export interface ClientBuildStatus {
+  status: 'current' | 'behind' | 'unknown';
+  server: string | null;
+}
+
 export interface GitInfo {
   branch: string;
   worktrees: Array<{ path: string; branch: string }>;
@@ -227,6 +233,39 @@ export class MitzoApiClient {
     const url = offset ? `/api/sessions?offset=${offset}` : '/api/sessions';
     const res = await this.assertOk(await this.fetch(url, { credentials: 'include' }));
     return res.json();
+  }
+
+  /** Chat id and title from the first sessions page (paged or legacy array shape). */
+  async listSessionChoices(signal?: AbortSignal): Promise<Array<{ id: string; summary: string }>> {
+    const res = await this.assertOk(
+      await this.fetch('/api/sessions', { credentials: 'include', signal }),
+    );
+    const body: unknown = await res.json();
+    const list = Array.isArray(body) ? body : (body as { sessions?: unknown } | null)?.sessions;
+    if (!Array.isArray(list)) throw Error('Invalid sessions response');
+    // An untitled chat (no string summary) remains selectable; callers label it.
+    return list
+      .filter((item): item is { id: string; summary?: unknown } => typeof item?.id === 'string')
+      .map(({ id, summary }) => ({ id, summary: typeof summary === 'string' ? summary : '' }));
+  }
+
+  // ── Terminals ────────────────────────────────────────────────────────────
+
+  /** Plain pane text with retained history for copying; never terminal escapes. */
+  async getTerminalText(
+    terminalId: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; truncated: boolean }> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/terminals/${encodeURIComponent(terminalId)}/text`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const body: unknown = await res.json();
+    const text = (body as { text?: unknown } | null)?.text;
+    if (typeof text !== 'string') throw Error('Invalid terminal output');
+    return { text, truncated: (body as { truncated?: unknown }).truncated === true };
   }
 
   async getSessionMessages(
@@ -537,6 +576,28 @@ export class MitzoApiClient {
   async getVersion(): Promise<VersionInfo> {
     const res = await this.assertOk(await this.fetch('/api/version', { credentials: 'include' }));
     return res.json();
+  }
+
+  /**
+   * Whether this client's bundled build is older than the server's release
+   * (the iOS app keeps the web assets of its TestFlight build).
+   */
+  async getClientBuildStatus(sha: string, signal?: AbortSignal): Promise<ClientBuildStatus> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/version/client?sha=${encodeURIComponent(sha)}`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const body: unknown = await res.json();
+    const value = body as Partial<ClientBuildStatus> | null;
+    if (
+      !value ||
+      !['current', 'behind', 'unknown'].includes(value.status as string) ||
+      !(value.server === null || typeof value.server === 'string')
+    )
+      throw new Error('Mitzo returned a build status this app can’t read.');
+    return { status: value.status!, server: value.server };
   }
 
   async checkForUpdate(): Promise<{ updateAvailable: boolean; latestVersion?: string }> {

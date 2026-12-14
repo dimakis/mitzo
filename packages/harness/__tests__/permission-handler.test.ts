@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { SessionRegistry } from '../src/session-registry.js';
 import { ConnectionRegistry } from '../src/connection-registry.js';
-import { buildPermissionHandler, permissionDisplayInput } from '../src/permission-handler.js';
+import {
+  buildPermissionHandler,
+  onPermissionWaitSettled,
+  permissionDisplayInput,
+} from '../src/permission-handler.js';
 import {
   resolvePending,
   onPermissionLifecycle,
@@ -12,7 +16,6 @@ import { applyTierOverrides } from '../src/tool-tiers.js';
 import type { SessionTransport } from '../src/session-transport.js';
 import type { TelosOutcomeProposal } from '@mitzo/protocol';
 import { PERMISSION_EXPIRED_MESSAGE } from '../src/approval-outcome.js';
-
 function fakeTransport(): SessionTransport & { sent: Record<string, unknown>[] } {
   const sent: Record<string, unknown>[] = [];
   return {
@@ -21,6 +24,54 @@ function fakeTransport(): SessionTransport & { sent: Record<string, unknown>[] }
     isOpen: () => true,
   };
 }
+
+describe('onPermissionWaitSettled', () => {
+  it.each(['once', 'deny'] as const)(
+    'notifies once when a human wait settles with %s, and not for an automatic decision',
+    async (decision) => {
+      const registry = new SessionRegistry();
+      const transport = fakeTransport();
+      const abort = new AbortController();
+      registry.register('wait-client', {
+        transport,
+        abortController: abort,
+        mode: 'agent',
+        sessionId: 'wait-session',
+        cwd: '/workspace',
+        sessionAllowList: new Set(),
+      });
+      const settled = vi.fn();
+      const unsubscribe = onPermissionWaitSettled(settled);
+      const decide = buildPermissionHandler('wait-client', registry);
+      try {
+        // A safe read is decided without a human wait.
+        await decide(
+          'Read',
+          { file_path: '/workspace/a.txt' },
+          {
+            signal: abort.signal,
+            toolUseID: 'auto',
+          },
+        );
+        expect(settled).not.toHaveBeenCalled();
+        const waiting = decide(
+          'Bash',
+          { command: 'rm -rf build' },
+          { signal: abort.signal, toolUseID: 'human' },
+        );
+        await vi.waitFor(() => expect(transport.sent[0]?.type).toBe('permission_request'));
+        expect(settled).not.toHaveBeenCalled();
+        resolvePending(transport.sent[0].permId as string, decision);
+        await waiting;
+        expect(settled).toHaveBeenCalledOnce();
+      } finally {
+        unsubscribe();
+        abort.abort();
+        registry.dispose();
+      }
+    },
+  );
+});
 
 describe('buildPermissionHandler', () => {
   it.each([false, true])(
@@ -1145,10 +1196,13 @@ describe('buildPermissionHandler', () => {
             ? 'Tool approval cancelled because the operation was aborted'
             : PERMISSION_EXPIRED_MESSAGE,
       });
+      // Both report 'expired'; only an abort is flagged as cancelled, so a
+      // stopped turn leaves no unanswered Needs you item behind.
       expect(lifecycle).toHaveBeenLastCalledWith({
         type: 'resolved',
         permId,
         resolution: 'expired',
+        ...(cause === 'abort' ? { cancelled: true } : {}),
       });
       expect(resolvePending(permId, 'once')).toBe(false);
     } finally {

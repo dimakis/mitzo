@@ -14,7 +14,7 @@ import { localRepositoryReadDirectoryExclusionNames } from './local-repository-r
 import { mkdtemp, realpath, rm, lstat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { freezeDenyOnlyReadPatterns } from './repository-read-denials.js';
+import { deniedByReadPattern, freezeDenyOnlyReadPatterns } from './repository-read-denials.js';
 import type { LocalRepositoryReadAuthority } from './local-repository-read-access.js';
 import { AuthoritySnapshot } from './sandbox-authority.js';
 import {
@@ -176,7 +176,7 @@ export async function captureLocalRepositoryReader(
     if (
       !canonicalPath(path) ||
       deniedRoots.some((root) => contains(root, path)) ||
-      deniedReadPatterns.some((pattern) => path.startsWith(pattern.slice(0, -1)))
+      deniedReadPatterns.some((pattern) => deniedByReadPattern(pattern, path))
     )
       throw unavailable();
     // Logical/cached observations require the current exact policy and owner,

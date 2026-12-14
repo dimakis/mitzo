@@ -115,6 +115,7 @@ import { z } from 'zod';
 import { AccountBindingSchema } from '@mitzo/protocol';
 import { isDeepStrictEqual } from 'node:util';
 import type { SessionRuntimeBindingV2, AccountBinding } from '@mitzo/protocol';
+import { registerWorkspaceMutationSource } from './workspace-check-scope.js';
 import {
   canonicalRepositorySelection,
   GithubRepositoryPreviewSchema,
@@ -612,6 +613,8 @@ interface Dependencies {
 /** Durable preparations are bound to the exact selected AI account and GitHub connection revision. */
 export class RepositoryWorkspaces {
   private db: Database.Database;
+  /** Every row this connection writes voids request-scoped workspace-check reuse. */
+  private unregisterWorkspaceMutations: () => void = () => {};
   private readonlyLedgerProjection?: { bytes: string; record: RepositoryWorkspace };
   private ordinaryWorkspaceCustody?: OrdinaryWorkspaceCustody;
   private activeOperations = 0;
@@ -670,6 +673,12 @@ export class RepositoryWorkspaces {
       this.db.close();
       throw error;
     }
+    // Only a fully initialized store joins the mutation stamp: a failed
+    // construction must never leave a reader on a closed connection.
+    const db = this.db;
+    this.unregisterWorkspaceMutations = registerWorkspaceMutationSource(
+      () => db.prepare('SELECT total_changes()').pluck().get() as number,
+    );
   }
   private ordinaryWorkspaceProvider() {
     this.assertAvailable();
@@ -1097,6 +1106,7 @@ export class RepositoryWorkspaces {
     return record;
   }
   close() {
+    this.unregisterWorkspaceMutations();
     this.db.close();
     this.readonlyLedgerProjection = undefined;
   }

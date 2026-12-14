@@ -351,6 +351,31 @@ export function createTerminalRouter(options: {
       unobserve();
     }
   });
+  router.get('/:id/text', async (req, res) => {
+    const terminalId = String(req.params.id);
+    const controller = new AbortController();
+    const auth = res.locals.authSession as AuthSession;
+    const unobserve = (options.observeAuth ?? registerAuthSession)(auth, () => controller.abort());
+    res.on('close', () => controller.abort());
+    res.setHeader('Cache-Control', 'private, no-store');
+    try {
+      const result = await options.service.capture(auth.id, terminalId, {
+        signal: controller.signal,
+        expiresAt: auth.expiresAt,
+      });
+      if (!controller.signal.aborted) res.json(result);
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      log.warn('Terminal output capture failed', {
+        code: 'terminal_capture_failed',
+        terminalId,
+        errorCode: cause instanceof TerminalOperationError ? cause.code : undefined,
+      });
+      res.status(409).json({ error: 'Terminal output unavailable' });
+    } finally {
+      unobserve();
+    }
+  });
   router.post('/:id/resize', requireSameOriginJson, async (req, res) => {
     const body = TerminalResizeBody.safeParse(req.body);
     if (!body.success) {
