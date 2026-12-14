@@ -21,7 +21,6 @@ browser_temp="$RUNNER_TEMP/ci-browser"
 mkdir -p "$browser_temp/home" "$browser_temp/tmp"
 name="mitzo-browser-${GITHUB_RUN_ID}-$$"
 docker_client_pid=''
-pull_watchdog_pid=''
 args=(run --rm --init --pull=never --ipc=host --name "$name"
   --user "$(id -u):$(id -g)"
   --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE"
@@ -47,8 +46,6 @@ done
 cancel() {
   trap '' INT TERM
   local diagnostic="$RUNNER_TEMP/$name-cleanup.log"
-  # A pending pull watchdog has nothing to clean up; just retire it.
-  if [[ -n $pull_watchdog_pid ]]; then kill -TERM "$pull_watchdog_pid" 2>/dev/null || true; fi
   # Retire the client before reconciling the owned name: an unfinished `run`
   # could otherwise create/start the container after stop reports it absent.
   # jobs covers cancellation between background launch and PID assignment.
@@ -89,53 +86,111 @@ run_container() {
 # bytes; only registry transport failures (MCR connection timeouts) repeat.
 # Each failed attempt stays visible in the log and the last one fails the job.
 #
-# Each attempt is bounded. A healthy pull takes about 20-40 s; a stalled one
-# (one layer took 8 min on 14 Dec) would otherwise use up the step's 8-minute
-# timeout without logging why. Three bounded attempts plus backoff
-# (3 x 120 + 15 + 30 = 405 s) end before that timeout, and completed layers are
-# kept, so a retry resumes on a fresh connection.
-pull_attempt() {
-  local limit=${CI_BROWSER_PULL_ATTEMPT_SECONDS:-120} status=0 watchdog=0
-  # Background the client, as run_container does, so cancellation is handled at once.
-  docker pull "$image" &
+# One overall deadline covers every attempt and backoff (default 420 s, a
+# minute inside the step's 8-minute timeout), so the named failure is always
+# logged. A pull is never stopped while it progresses: a killed pull loses its
+# layers (14 Dec: completed layers were downloaded again on every retry), so
+# the first attempt may use the whole budget. A retry follows only a pull that
+# failed by itself (a registry transport error) or stalled: no new output and
+# no new bytes received for the stall window (default 120 s; a healthy pull
+# takes about 20-40 s). Without a TTY, docker pull prints nothing while a large
+# layer downloads, so the runner's received bytes show a slow pull is alive.
+ms() { awk -v s="$1" 'BEGIN { printf "%d", s * 1000 }'; }
+# "<complete output lines> <MiB received on every interface except loopback>",
+# in one process per poll.
+pull_progress() {
+  local net_dev=${CI_BROWSER_NET_DEV:-/proc/net/dev}
+  [[ -r $net_dev ]] || net_dev=/dev/null
+  awk 'FILENAME == ARGV[1] { lines++; next }
+    FNR > 2 { sub(/:/, " "); if ($1 != "lo") bytes += $2 }
+    END { printf "%d %d\n", lines, bytes / 1048576 }' "$1" "$net_dev"
+}
+retire_pull() {
+  kill -TERM "$docker_client_pid" 2>/dev/null || true
+  wait "$docker_client_pid" 2>/dev/null || true
+  docker_client_pid=''
+}
+# Stream the pull's new output to the step log: complete lines while it runs,
+# everything once it has ended.
+show_pull_output() {
+  if [[ $2 == all ]]; then
+    sed -n "$((shown + 1)),\$p" "$1"
+  elif (($2 > shown)); then
+    sed -n "$((shown + 1)),${2}p" "$1"
+    shown=$2
+  fi
+}
+# 0 pulled, 1 failed by itself, 2 stalled, 3 out of time.
+watch_pull() {
+  local log="$RUNNER_TEMP/$name-pull.log" progress last idle_ms=0 status=0 shown=0
+  : >"$log"
+  # Backgrounded, as run_container does, so cancellation is handled at once.
+  docker pull "$image" >>"$log" 2>&1 &
   docker_client_pid=$!
-  # Exits 3 only if it fired. Its stdio is detached so it can never hold the
-  # step's output open.
-  (
-    trap 'kill "${sleeper:-}" 2>/dev/null; exit 0' TERM
-    sleep "$limit" &
-    sleeper=$!
-    wait "$sleeper"
-    trap '' TERM
-    kill -TERM "$docker_client_pid" 2>/dev/null
-    exit 3
-  ) </dev/null >/dev/null 2>&1 &
-  pull_watchdog_pid=$!
+  last=$(pull_progress "$log")
+  while kill -0 "$docker_client_pid" 2>/dev/null; do
+    sleep "$poll" &
+    wait $!
+    spent_ms=$((spent_ms + poll_ms))
+    idle_ms=$((idle_ms + poll_ms))
+    progress=$(pull_progress "$log")
+    show_pull_output "$log" "${progress%% *}"
+    if [[ $progress != "$last" ]]; then
+      last=$progress
+      idle_ms=0
+    fi
+    if ((spent_ms >= deadline_ms || SECONDS - started >= deadline_s)); then
+      retire_pull
+      show_pull_output "$log" all
+      return 3
+    fi
+    if ((idle_ms >= stall_ms)); then
+      retire_pull
+      show_pull_output "$log" all
+      return 2
+    fi
+  done
   wait "$docker_client_pid" || status=$?
   docker_client_pid=''
-  kill -TERM "$pull_watchdog_pid" 2>/dev/null || true
-  wait "$pull_watchdog_pid" 2>/dev/null || watchdog=$?
-  pull_watchdog_pid=''
-  if ((status != 0 && watchdog == 3)); then
-    echo "CI_BROWSER_IMAGE_PULL_TIMEOUT: attempt $attempt exceeded ${limit}s" >&2
-  fi
-  return "$status"
+  show_pull_output "$log" all
+  ((status == 0)) || return 1
 }
 pull_image() {
-  local attempt delay
+  local attempt delay status started=$SECONDS spent_ms=0
+  local poll=${CI_BROWSER_PULL_POLL_SECONDS:-1} stall=${CI_BROWSER_PULL_STALL_SECONDS:-120}
+  local deadline=${CI_BROWSER_PULL_DEADLINE_SECONDS:-420} backoff=${CI_BROWSER_PULL_BACKOFF_SECONDS:-15}
+  local poll_ms stall_ms deadline_ms deadline_s
+  poll_ms=$(ms "$poll")
+  stall_ms=$(ms "$stall")
+  deadline_ms=$(ms "$deadline")
+  # Wall-clock backstop in whole seconds, in case polling overhead accumulates.
+  deadline_s=$(((deadline_ms + 999) / 1000))
   for attempt in 1 2 3; do
     echo "CI_BROWSER_IMAGE_PULL: attempt $attempt of 3 for $image" >&2
-    if pull_attempt; then return 0; fi
-    if ((attempt == 3)); then
-      echo "CI_BROWSER_IMAGE_PULL_FAILED: $image after $attempt attempts" >&2
-      return 1
+    status=0
+    watch_pull || status=$?
+    case $status in
+      0) return 0 ;;
+      2) echo "CI_BROWSER_IMAGE_PULL_STALLED: attempt $attempt made no progress for ${stall}s" >&2 ;;
+      3)
+        echo "CI_BROWSER_IMAGE_PULL_TIMEOUT: pull deadline of ${deadline}s reached during attempt $attempt" >&2
+        break
+        ;;
+    esac
+    ((attempt < 3)) || break
+    delay=$((attempt * backoff))
+    if ((spent_ms + delay * 1000 >= deadline_ms)); then
+      echo "CI_BROWSER_IMAGE_PULL_TIMEOUT: pull deadline of ${deadline}s leaves no time to retry" >&2
+      break
     fi
-    delay=$((attempt * ${CI_BROWSER_PULL_BACKOFF_SECONDS:-15}))
     echo "CI_BROWSER_IMAGE_PULL_RETRY: attempt $attempt failed; retrying in ${delay}s" >&2
     # Backgrounded so a cancellation is handled at once, not after the delay.
     sleep "$delay" &
     wait $!
+    spent_ms=$((spent_ms + delay * 1000))
   done
+  echo "CI_BROWSER_IMAGE_PULL_FAILED: $image after $attempt attempts" >&2
+  return 1
 }
 if [[ ${1:-} == --prepare ]]; then
   shift
