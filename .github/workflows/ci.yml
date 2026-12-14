@@ -24,6 +24,8 @@ jobs:
   changes:
     name: Select CI jobs
     runs-on: ubuntu-latest
+    # Measured under 30 s; API reads only.
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
@@ -113,6 +115,8 @@ jobs:
   preflight:
     name: Compile and source preflight
     runs-on: ubuntu-latest
+    # Measured about 3 minutes.
+    timeout-minutes: 20
     outputs:
       build_artifact_id: ${{ steps.compiled-output.outputs.artifact-id }}
       workspace_artifact_id: ${{ steps.workspace-output.outputs.artifact-id }}
@@ -551,6 +555,8 @@ jobs:
     needs: [changes, browser, offline]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -668,6 +674,8 @@ jobs:
     needs: [changes, native]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -992,6 +1000,8 @@ jobs:
     needs: [changes, ordinary-joined]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1053,6 +1063,8 @@ jobs:
     needs: [preflight, frontend-build]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' }}
     runs-on: ubuntu-latest
+    # Measured about 4 minutes.
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7
@@ -1220,6 +1232,8 @@ jobs:
     needs: [changes, prepared-consumers]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1245,6 +1259,9 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' }}
     name: Unit tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    # Shards measured 9-15 minutes. The Test step deadline (below) fires first and
+    # records why; this bounds setup and evidence upload. A hung shard once ran 56 min.
+    timeout-minutes: 30
     env:
       MITZO_CI_PREPARED_CONSUMERS: '1'
     strategy:
@@ -1297,6 +1314,12 @@ jobs:
         if: ${{ !cancelled() && steps['compiled-prerequisites'].outcome == 'success' }}
         # Annotations come from the failure report below, real failures first;
         # workflow commands printed by test output are collapsed, not processed.
+        # A blocked worker never reaches its own Vitest timeout: at 22 minutes
+        # (1.6x the slowest measured shard) the step records each process's
+        # state and JavaScript stack, then fails as ci_test_step_deadline_exceeded.
+        env:
+          CI_TEST_STEP_DEADLINE_SECONDS: '1320'
+          CI_TEST_STEP_DIAGNOSTICS: ci-failure-records/hang-diagnostics
         run: >-
           bash scripts/ci-test-step.sh ci-failure-records/unit.log
           npm test -- --shard=${{ matrix.shard }}/4
@@ -1319,6 +1342,14 @@ jobs:
           path: ci-failure-records/report/
           if-no-files-found: ignore
           retention-days: 7
+      - name: Retain hang diagnostics from an expired test deadline
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-hang-diagnostics-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-failure-records/hang-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Retain unit shard evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -1334,6 +1365,8 @@ jobs:
     needs: [core, unit]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1497,6 +1530,8 @@ jobs:
       ]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

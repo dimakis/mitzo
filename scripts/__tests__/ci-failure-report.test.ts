@@ -362,6 +362,50 @@ it('wraps the test command without processing its workflow commands and keeps it
   }
 });
 
+// The diagnostics read the process table; agent sandboxes that deny `ps` cannot run them.
+const processTableReadable = spawnSync('ps', ['-eo', 'pid=']).status === 0;
+it.skipIf(!processTableReadable)(
+  'kills a command whose event loop is blocked at its deadline and names the stuck stack',
+  () => {
+    const root = temporary();
+    const diagnostics = join(root, 'diagnostics');
+    const started = Date.now();
+    const result = spawnSync(
+      'bash',
+      [
+        'scripts/ci-test-step.sh',
+        join(root, 'records/test.log'),
+        process.execPath,
+        '-e',
+        'function blockedEventLoop() { for (;;); } blockedEventLoop();',
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          CI_TEST_STEP_DEADLINE_SECONDS: '2',
+          CI_TEST_STEP_DIAGNOSTICS: diagnostics,
+        },
+      },
+    );
+    expect(result.status, result.stderr).toBe(124);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(result.stdout).toContain('::error title=ci_test_step_deadline_exceeded::');
+    const summary = readFileSync(join(diagnostics, 'summary.txt'), 'utf8');
+    // A busy event loop never runs a SIGUSR2 report; the inspector still names it.
+    expect(summary).toContain('busy event loop; JavaScript stack');
+    expect(summary).toContain('at blockedEventLoop');
+    // An armed deadline keeps a finished command's own status.
+    const quick = spawnSync('bash', ['scripts/ci-test-step.sh', join(root, 'q.log'), 'false'], {
+      encoding: 'utf8',
+      env: { ...process.env, CI_TEST_STEP_DEADLINE_SECONDS: '30' },
+    });
+    expect(quick.status).toBe(1);
+    expect(quick.stdout).not.toContain('ci_test_step_deadline_exceeded');
+  },
+  30_000,
+);
+
 it('copies each report into its own check run, falling back to the runner name', async () => {
   const root = temporary();
   for (const [name, entry] of [
