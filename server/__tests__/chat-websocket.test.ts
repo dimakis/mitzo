@@ -180,23 +180,29 @@ describe('chat WebSocket server', () => {
     expect(composerMaximum).toBeLessThan(CHAT_WS_MAX_PAYLOAD_BYTES);
     const { port, received, log } = await listen(60_000);
     const client = await rawUpgrade(port);
-    const closed = vi.fn();
-    client.on('data', (chunk) => {
-      if (chunk[0] === 0x88) closed(chunk.readUInt16BE(2));
+    // Settle on the first outcome, so a refused frame fails at once instead of
+    // waiting on a drain that never comes.
+    const outcome = new Promise<string>((resolve) => {
+      received.mockImplementation((byteLength) => resolve(`message ${byteLength}`));
+      client.on('data', (chunk) => {
+        if (chunk[0] === 0x88) resolve(`closed ${chunk.readUInt16BE(2)}`);
+      });
+      client.once('close', () => resolve('socket closed'));
+      client.once('error', (error) => resolve(`socket error ${error.message}`));
     });
-    const arrived = new Promise<void>((resolve) => received.mockImplementation(() => resolve()));
+    let settled = false;
+    void outcome.then(() => (settled = true));
     // Stream the payload in chunks so the test holds one MiB, not the whole frame.
     client.write(frameHeader(0x2, composerMaximum));
     const chunk = Buffer.alloc(1024 * 1024);
-    for (let sent = 0; sent < composerMaximum; sent += chunk.length) {
+    for (let sent = 0; sent < composerMaximum && !settled; sent += chunk.length) {
       const part = chunk.subarray(0, Math.min(chunk.length, composerMaximum - sent));
-      if (!client.write(part)) await new Promise((resolve) => client.once('drain', resolve));
+      if (!client.write(part))
+        await Promise.race([new Promise((resolve) => client.once('drain', resolve)), outcome]);
     }
-    await arrived;
-    expect(received).toHaveBeenCalledWith(composerMaximum);
-    expect(closed).not.toHaveBeenCalled();
+    expect(await outcome).toBe(`message ${composerMaximum}`);
     expect(log.warn).not.toHaveBeenCalled();
-  }, 60_000);
+  });
 
   it('closes an oversize frame with 1009 and logs it instead of crashing', async () => {
     const { port, log } = await listen(60_000);

@@ -85,7 +85,7 @@ it('sends the composer maximum: full attachments and worst-case text', () => {
   // The frame really is the worst case, far over the old 10 MiB cap, and still fits.
   expect(frame!.length).toBeGreaterThan(133 * MiB);
   expect(chatWsFrameExceedsLimit(frame!)).toBe(false);
-}, 60_000);
+});
 
 it('refuses an oversize send visibly instead of letting the server close the socket', () => {
   const { store, sentTypes } = connectedStore();
@@ -100,7 +100,7 @@ it('refuses an oversize send visibly instead of letting the server close the soc
   expect(onDelivery).toHaveBeenLastCalledWith('failed');
   const limitMb = Math.floor(CHAT_MAX_WS_FRAME_BYTES / MiB);
   expect(store.getState().sendError).toContain(`larger than the ${limitMb} MB send limit`);
-}, 60_000);
+});
 
 it('still sends a command that fits the frame cap', () => {
   const { store, sentTypes } = connectedStore();
