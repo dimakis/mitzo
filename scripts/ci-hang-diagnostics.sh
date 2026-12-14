@@ -30,8 +30,10 @@ pids=() node_pids=()
 while read -r pid pgid comm; do
   [[ $pgid == "$group" ]] || continue
   pids+=("$pid")
-  # Vitest retitles its workers ("node (vitest 1)"); Linux comm keeps the prefix.
-  [[ $(basename "$comm") == node* ]] && node_pids=("$pid" ${node_pids[@]+"${node_pids[@]}"})
+  # Identify Node by its executable. On Linux CI, comm matched no Node process
+  # (comm is a settable thread name); macOS ps prints the executable path.
+  program=$(readlink "/proc/$pid/exe" 2>/dev/null || echo "$comm")
+  [[ $(basename "$program") == node ]] && node_pids=("$pid" ${node_pids[@]+"${node_pids[@]}"})
 done < <(ps -eo pid=,pgid=,comm= 2>/dev/null)
 (( ${#pids[@]} )) || note "no processes found in group $group"
 sudo_ok=false
