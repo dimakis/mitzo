@@ -54,14 +54,33 @@ socket.addEventListener('open', () => {
   socket.send(JSON.stringify({ id: 1, method: 'Debugger.enable' }));
   socket.send(JSON.stringify({ id: 2, method: 'Debugger.pause' }));
 });
+// Another process can hold the inspector port, in which case the target's own
+// inspector failed to bind: confirm the paused process is the requested PID.
+let frames;
 socket.addEventListener('message', (event) => {
   const message = JSON.parse(String(event.data));
-  if (message.method !== 'Debugger.paused') return;
+  if (message.method === 'Debugger.paused') {
+    frames = message.params.callFrames.slice(0, 20).map((frame) => {
+      const { lineNumber, columnNumber } = frame.location;
+      return `    at ${frame.functionName || '(anonymous)'} (${frame.url}:${lineNumber + 1}:${columnNumber + 1})`;
+    });
+    socket.send(
+      JSON.stringify({
+        id: 3,
+        method: 'Debugger.evaluateOnCallFrame',
+        params: {
+          callFrameId: message.params.callFrames[0].callFrameId,
+          expression: 'globalThis.process.pid',
+          returnByValue: true,
+        },
+      }),
+    );
+    return;
+  }
+  if (message.id !== 3) return;
   clearTimeout(deadline);
-  const frames = message.params.callFrames.slice(0, 20).map((frame) => {
-    const { lineNumber, columnNumber } = frame.location;
-    return `    at ${frame.functionName || '(anonymous)'} (${frame.url}:${lineNumber + 1}:${columnNumber + 1})`;
-  });
+  const pausedPid = message.result?.result?.value;
+  if (pausedPid !== pid) fail('inspector_target_mismatch', `paused=${pausedPid ?? 'unknown'}`);
   console.log(`Node JavaScript stack pid=${pid} (${target.title}):\n${frames.join('\n')}`);
   socket.close();
   process.exit(0);

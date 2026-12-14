@@ -370,15 +370,16 @@ it.skipIf(!processTableReadable)(
     const root = temporary();
     const diagnostics = join(root, 'diagnostics');
     const started = Date.now();
+    // An idle process that handles SIGUSR2 (as Vitest workers do) beside a busy
+    // one that does not: SIGUSR2 would terminate the busy one before its capture.
+    const node = JSON.stringify(process.execPath);
+    const command = [
+      `${node} --report-on-signal --report-directory=${JSON.stringify(diagnostics)} -e 'setInterval(() => {}, 1000)' &`,
+      `exec ${node} -e 'function blockedEventLoop() { for (;;); } blockedEventLoop();'`,
+    ].join('\n');
     const result = spawnSync(
       'bash',
-      [
-        'scripts/ci-test-step.sh',
-        join(root, 'records/test.log'),
-        process.execPath,
-        '-e',
-        'function blockedEventLoop() { for (;;); } blockedEventLoop();',
-      ],
+      ['scripts/ci-test-step.sh', join(root, 'records/test.log'), 'bash', '-c', command],
       {
         encoding: 'utf8',
         env: {
@@ -395,6 +396,9 @@ it.skipIf(!processTableReadable)(
     // A busy event loop never runs a SIGUSR2 report; the inspector still names it.
     expect(summary).toContain('busy event loop; JavaScript stack');
     expect(summary).toContain('at blockedEventLoop');
+    // The caught-signal mask that selects report targets is read from Linux /proc.
+    if (process.platform === 'linux')
+      expect(summary).toContain('idle event loop; Node diagnostic report written');
     // An armed deadline keeps a finished command's own status.
     const quick = spawnSync('bash', ['scripts/ci-test-step.sh', join(root, 'q.log'), 'false'], {
       encoding: 'utf8',

@@ -7,8 +7,9 @@
 # (a busy loop and a blocked syscall look different), and on Linux its threads,
 # kernel stack (with passwordless sudo) and open descriptors. Then, per Node
 # process, the JavaScript it is stuck in:
-#   - idle event loop: a SIGUSR2 diagnostic report (Vitest workers enable it,
-#     see tests/support/ci-hang-report.ts) with its libuv handles;
+#   - idle event loop: a SIGUSR2 diagnostic report with its libuv handles, sent
+#     only to processes that handle SIGUSR2 (Vitest workers, see
+#     tests/support/ci-hang-report.ts); it would terminate any other Node process;
 #   - busy event loop: reports never run, so scripts/ci-node-stack.mjs pauses
 #     it through the inspector and prints its call frames;
 #   - blocked in native code: neither answers; a gdb backtrace when available.
@@ -55,13 +56,24 @@ for pid in ${pids[@]+"${pids[@]}"}; do
   note "pid $pid state=$(awk '/^State:/ { print $2 $3 }' "$dir/status" 2>/dev/null) wchan=$(cat "$dir/wchan" 2>/dev/null) cmd=$(cut -c1-160 "$dir/cmdline" 2>/dev/null)"
 done
 
+# SIGUSR2 terminates a Node process that has not installed a report handler, so
+# only processes whose caught-signal mask includes it (bit 0x800, signal 12) get it.
+catches_usr2() {
+  local mask
+  mask=$(awk '/^SigCgt:/ { print $2 }' "/proc/$1/status" 2>/dev/null)
+  [[ -n $mask ]] && (( (16#$mask & 0x800) != 0 ))
+}
+signalled=()
 for pid in ${node_pids[@]+"${node_pids[@]}"}; do
-  kill -USR2 "$pid" 2>/dev/null || note "pid $pid: report signal failed (already exited?)"
+  if catches_usr2 "$pid"; then
+    kill -USR2 "$pid" 2>/dev/null && signalled+=("$pid") ||
+      note "pid $pid: report signal failed (already exited?)"
+  fi
 done
 reported() { compgen -G "$out/report.*.$1.*.json" >/dev/null; }
 for _ in 1 2 3 4 5; do
   missing=0
-  for pid in ${node_pids[@]+"${node_pids[@]}"}; do reported "$pid" || missing=$((missing + 1)); done
+  for pid in ${signalled[@]+"${signalled[@]}"}; do reported "$pid" || missing=$((missing + 1)); done
   (( missing == 0 )) && break
   sleep 1
 done
