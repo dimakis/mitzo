@@ -336,6 +336,14 @@ it('trims stacks from the headline and keeps the assertion and diff', () => {
   );
 });
 
+// The CI unit step itself arms a deadline; nested wrapper runs must not inherit it.
+function stepEnvironment(overrides: Record<string, string> = {}) {
+  const environment = { ...process.env };
+  for (const name of Object.keys(environment))
+    if (name.startsWith('CI_TEST_STEP_')) delete environment[name];
+  return { ...environment, ...overrides };
+}
+
 it('wraps the test command without processing its workflow commands and keeps its exit status', () => {
   const root = temporary();
   const log = join(root, 'records/test.log');
@@ -349,7 +357,7 @@ it('wraps the test command without processing its workflow commands and keeps it
         '-c',
         `echo '::error file=x.ts::noise'; echo out; echo err >&2; exit ${code}`,
       ],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: stepEnvironment() },
     );
   for (const code of [0, 1, 7]) {
     const result = run(code);
@@ -382,11 +390,10 @@ it.skipIf(!processTableReadable)(
       ['scripts/ci-test-step.sh', join(root, 'records/test.log'), 'bash', '-c', command],
       {
         encoding: 'utf8',
-        env: {
-          ...process.env,
+        env: stepEnvironment({
           CI_TEST_STEP_DEADLINE_SECONDS: '2',
           CI_TEST_STEP_DIAGNOSTICS: diagnostics,
-        },
+        }),
       },
     );
     expect(result.status, result.stderr).toBe(124);
@@ -402,7 +409,7 @@ it.skipIf(!processTableReadable)(
     // An armed deadline keeps a finished command's own status.
     const quick = spawnSync('bash', ['scripts/ci-test-step.sh', join(root, 'q.log'), 'false'], {
       encoding: 'utf8',
-      env: { ...process.env, CI_TEST_STEP_DEADLINE_SECONDS: '30' },
+      env: stepEnvironment({ CI_TEST_STEP_DEADLINE_SECONDS: '30' }),
     });
     expect(quick.status).toBe(1);
     expect(quick.stdout).not.toContain('ci_test_step_deadline_exceeded');

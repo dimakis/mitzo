@@ -54,7 +54,7 @@ else
       expired=true
       break
     fi
-    sleep 1
+    sleep 0.2
   done
   if [[ $expired == true ]]; then
     bash "$(dirname "${BASH_SOURCE[0]}")/ci-hang-diagnostics.sh" "$command_pid" "$diagnostics"
