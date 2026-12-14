@@ -987,19 +987,15 @@ export class SeatStore {
             );
           return { request: binding(prior), replayed: true };
         }
-        this.assertCanJoin(input.seatId, input.chatId, input.role);
-        if (
-          input.role === 'worker' &&
-          this.memberships(input.chatId).some((entry) => entry.seat === input.seatId)
-        )
-          throw new SeatError('seat_already_member', 'This chat already belongs to the seat', {
-            seat: input.seatId,
-            chatId: input.chatId,
-          });
+        // A chat that already holds the binding (seat-proposed, or registered by
+        // the operator) gets a receipt, not an approval card nobody can resolve.
+        const alreadyBound = this.holdsBinding(input.seatId, input.chatId, input.role);
+        if (!alreadyBound) this.assertCanJoin(input.seatId, input.chatId, input.role);
+        const at = this.now();
         this.db
           .prepare(
             `INSERT INTO seat_binding_requests (id, seat_id, chat_id, role, worker_role, reason,
-               predecessors, fingerprint, requested_at, status) VALUES (?,?,?,?,?,?,?,?,?,'pending')`,
+               predecessors, fingerprint, requested_at, status, decided_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
           )
           .run(
             input.id,
@@ -1010,9 +1006,50 @@ export class SeatStore {
             input.reason.trim().slice(0, 500),
             JSON.stringify(predecessors),
             fingerprint,
-            this.now(),
+            at,
+            alreadyBound ? 'already_bound' : 'pending',
+            alreadyBound ? at : null,
           );
         return { request: this.bindingRequest(input.id), replayed: false };
+      })
+      .immediate();
+  }
+
+  /**
+   * Whether the chat already holds what a binding request asks for: the seat's
+   * current term, or (for a worker request) any current role in the seat. A
+   * former term holds nothing, and an archived seat binds nobody (its requests
+   * are refused or declined).
+   */
+  holdsBinding(seatId: string, chatId: string, role: 'term' | 'worker'): boolean {
+    const seat = this.seat(seatId);
+    if (seat.archivedAt !== null) return false;
+    if (role === 'term') return seat.currentTerm?.chatId === chatId;
+    return this.memberships(chatId).some(
+      (entry) => entry.seat === seatId && (entry.role === 'term' || entry.role === 'worker'),
+    );
+  }
+
+  /**
+   * Close pending requests whose chat now holds the binding another way (a
+   * seat proposal, an operator registration, a handover), including cards left
+   * by earlier releases. Returns them so the caller settles their notices.
+   */
+  supersedeBoundBindingRequests(): SeatBindingRequest[] {
+    return this.db
+      .transaction(() => {
+        const pending = this.db
+          .prepare("SELECT * FROM seat_binding_requests WHERE status='pending'")
+          .all() as BindingRow[];
+        const bound = pending.filter((row) =>
+          this.holdsBinding(row.seat_id, row.chat_id, row.role),
+        );
+        const at = this.now();
+        const update = this.db.prepare(
+          "UPDATE seat_binding_requests SET status='already_bound', decided_at=? WHERE id=? AND status='pending'",
+        );
+        for (const row of bound) update.run(at, row.id);
+        return bound.map((row) => this.bindingRequest(row.id));
       })
       .immediate();
   }
@@ -1054,7 +1091,7 @@ export class SeatStore {
   /** Record the operator's decision. The caller applies an approval's effect first. */
   decideBinding(
     id: string,
-    status: 'approved' | 'declined',
+    status: 'approved' | 'declined' | 'already_bound',
     result: SeatBindingRequest['result'] = null,
   ): SeatBindingRequest {
     const changed = this.db
