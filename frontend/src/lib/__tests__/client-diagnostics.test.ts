@@ -17,6 +17,7 @@ import {
   installClientErrorReporting,
   reportClientBoot,
   reportClientError,
+  reportReadFailure,
   reportResponseInvalid,
   reportTransportReset,
   stackFrames,
@@ -122,6 +123,45 @@ describe('client diagnostics', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     for (let i = 0; i < 50; i += 1) reportClientError('error_boundary', { name: `E${i}` });
     expect(fetchMock).toHaveBeenCalledTimes(10);
+  });
+
+  it('deduplicates read failures on their own budget, so Retry cannot silence error reports', () => {
+    const failure = {
+      read: 'session_metadata',
+      code: 'runtime_session_metadata_unavailable',
+      stage: 'http' as const,
+      errorName: 'MetadataReadError',
+      httpStatus: 503,
+    };
+    for (let i = 0; i < 30; i += 1) reportReadFailure(failure);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 30; i += 1) reportReadFailure({ ...failure, httpStatus: 500 + i });
+    expect(sent().filter((event) => event.kind === 'read_failed')).toHaveLength(10);
+    reportClientError('window_error', new Error('still reported'));
+    expect(sent().at(-1)).toMatchObject({ kind: 'error', source: 'window_error' });
+  });
+
+  it('never throws into the failure path that reports, even when sending throws synchronously', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    fetchMock.mockImplementationOnce(() => {
+      throw new TypeError('sync');
+    });
+    try {
+      expect(() =>
+        reportReadFailure({
+          read: 'session_metadata',
+          code: 'runtime_session_metadata_unavailable',
+          stage: 'timeout',
+          errorName: 'TimeoutError',
+        }),
+      ).not.toThrow();
+      expect(warn).toHaveBeenCalledWith('[mitzo] Client diagnostic not delivered', {
+        code: 'client_diagnostic_send_failed',
+        kind: 'read_failed',
+      });
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('keeps an undelivered report from becoming another unhandled rejection', async () => {

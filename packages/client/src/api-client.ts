@@ -38,6 +38,12 @@ export interface VersionInfo {
   commit?: string;
 }
 
+/** A client build against the server's release commit (`server` is that commit). */
+export interface ClientBuildStatus {
+  status: 'current' | 'behind' | 'unknown';
+  server: string | null;
+}
+
 export interface GitInfo {
   branch: string;
   worktrees: Array<{ path: string; branch: string }>;
@@ -570,6 +576,28 @@ export class MitzoApiClient {
   async getVersion(): Promise<VersionInfo> {
     const res = await this.assertOk(await this.fetch('/api/version', { credentials: 'include' }));
     return res.json();
+  }
+
+  /**
+   * Whether this client's bundled build is older than the server's release
+   * (the iOS app keeps the web assets of its TestFlight build).
+   */
+  async getClientBuildStatus(sha: string, signal?: AbortSignal): Promise<ClientBuildStatus> {
+    const res = await this.assertOk(
+      await this.fetch(`/api/version/client?sha=${encodeURIComponent(sha)}`, {
+        credentials: 'include',
+        signal,
+      }),
+    );
+    const body: unknown = await res.json();
+    const value = body as Partial<ClientBuildStatus> | null;
+    if (
+      !value ||
+      !['current', 'behind', 'unknown'].includes(value.status as string) ||
+      !(value.server === null || typeof value.server === 'string')
+    )
+      throw new Error('Mitzo returned a build status this app can’t read.');
+    return { status: value.status!, server: value.server };
   }
 
   async checkForUpdate(): Promise<{ updateAvailable: boolean; latestVersion?: string }> {

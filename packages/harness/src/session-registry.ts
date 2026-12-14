@@ -51,6 +51,9 @@ export interface ManagedSession {
     authSessionId: string;
     /** Explicit same-operator sends can renew the retained login authority. */
     reauthorize?(operatorConnectionId: string): void;
+    /** Diagnostic only: the admitting login expired or was signed out, when
+     * that closed this owner. Used to name an interruption; grants nothing. */
+    authorityFailure?(): 'auth_expired' | 'auth_revoked' | undefined;
     identity: object;
     initialCommandId: string;
     /** Frozen server entry identity; absent resume is the ordinary first-command path. */
@@ -95,6 +98,10 @@ export interface ManagedSession {
       signal: AbortSignal,
       assertPermissionCurrent?: () => void,
     ): Promise<{ dispatched: boolean }>;
+    /** Synchronous, effect-free readiness for a peer message: null when it
+     * could be delivered now, else the stable refusal code. `idle` adds the
+     * entry conditions of a new admission; a busy recipient is steered. */
+    agentMessageAdmissionBlocker?(options: { idle: boolean }): string | null;
     retryInitial(command: unknown): Promise<{ dispatched: boolean }>;
     close(): void;
   };

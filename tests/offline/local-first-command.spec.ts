@@ -41,6 +41,7 @@ async function offline(
   const attachments: Array<string | null> = [];
   const controls: string[] = [];
   const forbidden: string[] = [];
+  const beacons: Array<Record<string, unknown>> = [];
   const errors: string[] = [];
   const inventory =
     location === 'local' ? localInventoryFixture() : ordinaryRuntimeInventoryFixture();
@@ -225,6 +226,10 @@ async function offline(
         },
       });
     if (url.pathname.startsWith('/api/')) {
+      if (method === 'POST' && url.pathname === '/api/telemetry/client/events') {
+        beacons.push(route.request().postDataJSON() as Record<string, unknown>);
+        return route.fulfill({ status: 204 });
+      }
       if (method !== 'GET') {
         if (
           ![
@@ -283,7 +288,7 @@ async function offline(
       return route.fulfill({ status: 404, body: '' });
     }
   });
-  return { requests, forbidden, errors, attachments, controls, inventory };
+  return { requests, forbidden, errors, attachments, controls, inventory, beacons };
 }
 async function emitLocalState(page: Page, state: 'running' | 'idle') {
   await page.evaluate(
@@ -558,6 +563,16 @@ test('Local first command: metadata failure stays blocked and Retry restores the
     path: testInfo.outputPath('local-metadata-recovered.png'),
     fullPage: true,
   });
+  // The failed read reached the server with its step, not only the console.
+  const readFailures = fixture.beacons.filter((beacon) => beacon.kind === 'read_failed');
+  expect(readFailures).toHaveLength(1);
+  expect(readFailures[0]).toMatchObject({
+    read: 'session_metadata',
+    code: 'runtime_session_metadata_unavailable',
+    stage: 'http',
+    httpStatus: 503,
+  });
+  expect(JSON.stringify(readFailures)).not.toContain(sessionId);
   expect(fixture.requests).toEqual([]);
   expect(fixture.forbidden).toEqual([]);
   expect(fixture.errors).toEqual([]);

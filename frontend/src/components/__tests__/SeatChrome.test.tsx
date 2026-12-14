@@ -337,6 +337,7 @@ describe('SeatLedgers', () => {
           title: 'Symposium PRs',
           state: 'idle',
           lastActivityAt: at,
+          context: null,
           telosItemId: '5d4d4bbe2be9e585',
           prs: ['dimakis/mitzo#1528', 'dimakis/mitzo#1531'],
         },

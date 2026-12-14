@@ -146,12 +146,14 @@ describe('explicit owned Symposium host composition', () => {
   it('fences admission and keeps custody stores readable until exact gateway exit completes', async () => {
     const f = fixture();
     let exited!: () => void;
-    f.gateway.stopAndWait.mockImplementation(
-      () =>
-        new Promise<void>((resolve) => {
-          exited = resolve;
-        }),
-    );
+    let exitRequested!: () => void;
+    const exiting = new Promise<void>((resolve) => (exitRequested = resolve));
+    f.gateway.stopAndWait.mockImplementation(() => {
+      exitRequested();
+      return new Promise<void>((resolve) => {
+        exited = resolve;
+      });
+    });
     const host = await createOwnedSymposiumHost(f.options, f.launch);
     const signal = new AbortController().signal;
     host.beginShutdown();
@@ -161,7 +163,9 @@ describe('explicit owned Symposium host composition', () => {
     await host.drain(signal);
     const closing = host.closeAfterDrain(signal);
     expect(() => host.currentProfiles()).not.toThrow();
-    await vi.waitFor(() => expect(f.gateway.stopAndWait).toHaveBeenCalledOnce());
+    await exiting;
+    expect(f.gateway.stopAndWait).toHaveBeenCalledOnce();
+    expect(() => host.currentProfiles()).not.toThrow();
     exited();
     await closing;
     expect(() => host.currentProfiles()).toThrow('stopped');
@@ -657,12 +661,14 @@ it('still cancels active login and drains workspace when a tracked operation fai
   const { SymposiumWorkspaceLifecycle } = await import('../symposium-workspace-lifecycle.js');
   const f = fixture();
   let finish!: () => void;
-  const cancel = vi.fn(
-    () =>
-      new Promise<void>((resolve) => {
-        finish = resolve;
-      }),
-  );
+  let cancelRequested!: () => void;
+  const cancelling = new Promise<void>((resolve) => (cancelRequested = resolve));
+  const cancel = vi.fn(() => {
+    cancelRequested();
+    return new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+  });
   const original = personalHost.createPersonalSubscriptionHost;
   vi.spyOn(personalHost, 'createPersonalSubscriptionHost').mockImplementation((...args) => ({
     ...original(...args),
@@ -681,7 +687,8 @@ it('still cancels active login and drains workspace when a tracked operation fai
   const drain = expect(host.drain(new AbortController().signal)).rejects.toThrow(
     'did not settle cleanly',
   );
-  await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+  await cancelling;
+  expect(cancel).toHaveBeenCalledOnce();
   expect(workspace).not.toHaveBeenCalled();
   finish();
   await drain;
@@ -980,6 +987,14 @@ it('waits for the entire source import receipt lifecycle during shutdown between
     sealRelease = resolve;
   });
   let receiptPersisted = false;
+  let sealReleased = false;
+  // Checked when shutdown actually stops the gateway, not after a fixed sleep.
+  f.gateway.stopAndWait.mockImplementation(async () => {
+    expect({ receiptPersisted, sealReleased }).toEqual({
+      receiptPersisted: true,
+      sealReleased: true,
+    });
+  });
   vi.spyOn(source, 'createSymposiumSourceHost').mockReturnValue({
     status: () => ({ available: false, state: 'recovery_required' }),
     import: async () => {
@@ -1003,11 +1018,10 @@ it('waits for the entire source import receipt lifecycle during shutdown between
     await host.drain(signal);
     await host.closeAfterDrain(signal);
   })();
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  expect(f.gateway.stopAndWait).not.toHaveBeenCalled();
   release();
   await sealing;
   expect(f.gateway.stopAndWait).not.toHaveBeenCalled();
+  sealReleased = true;
   sealRelease();
   await operation;
   await stopping;

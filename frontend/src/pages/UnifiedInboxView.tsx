@@ -275,7 +275,8 @@ export function UnifiedInboxView({ desktop = false }: { desktop?: boolean } = {}
   const hideList = !desktop && !!selectedId;
   const offset = Number(params.get('offset')) || 0;
   const needsCount = feed?.needsYou ?? notifications?.feed?.needsYou;
-  const canArchive = selected && !inboxNeedsYou(selected);
+  // Live requests are answered, not archived; an unanswered question is dismissed.
+  const canArchive = selected && (selected.unanswered || !inboxNeedsYou(selected));
   const detail = selected ? (
     <>
       {selected.inbox ? (
@@ -330,7 +331,7 @@ export function UnifiedInboxView({ desktop = false }: { desktop?: boolean } = {}
               )
             }
           >
-            {selected.archivedAt != null ? 'Restore' : 'Archive'}
+            {selected.archivedAt != null ? 'Restore' : selected.unanswered ? 'Dismiss' : 'Archive'}
           </button>
         )}
       </div>
@@ -534,7 +535,11 @@ export function UnifiedInboxView({ desktop = false }: { desktop?: boolean } = {}
                 <span className="proposal-record-meta">
                   <small>
                     {inboxType(item)}
-                    {item.resolvedAt !== null ? ' · Resolved' : ''}
+                    {item.unanswered && item.archivedAt == null
+                      ? ' · Unanswered'
+                      : item.resolvedAt !== null
+                        ? ' · Resolved'
+                        : ''}
                     {item.archivedAt != null ? ' · Archived' : ''}
                   </small>
                   <time dateTime={new Date(item.createdAt).toISOString()}>

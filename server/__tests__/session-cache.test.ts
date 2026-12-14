@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 
 const mockListSessions = vi.fn().mockResolvedValue([]);
 const mockGetSessionMessages = vi.fn().mockResolvedValue([{ type: 'user' }]);
@@ -6,6 +6,19 @@ const mockUpsertSession = vi.fn();
 const mockGetSession = vi.fn();
 const mockListSessionsMeta = vi.fn().mockReturnValue([]);
 const mockGetKnownSessionIds = vi.fn().mockReturnValue(new Set());
+const chatLogInfo = vi.hoisted(() => vi.fn());
+const chatLogDebug = vi.hoisted(() => vi.fn());
+
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      return module === 'chat' ? { ...logger, info: chatLogInfo, debug: chatLogDebug } : logger;
+    },
+  };
+});
 
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
   query: vi.fn(),
@@ -55,6 +68,12 @@ vi.mock('../repo-config.js', () => ({
 vi.mock('../mcp-config.js', () => ({
   loadMcpServers: vi.fn().mockReturnValue({}),
 }));
+
+// The first import transforms chat.ts and its dependency graph, which takes seconds
+// on a loaded machine. Pay it once here so no test's 5s budget includes it.
+beforeAll(async () => {
+  await import('../chat.js');
+}, 60_000);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -689,6 +708,91 @@ describe('syncSessionTimestamps', () => {
     const { syncSessionTimestamps } = await import('../chat.js');
     await syncSessionTimestamps();
 
+    expect(mockUpsertSession).not.toHaveBeenCalled();
+  });
+
+  it('serves other event-loop work and records bounded timing when nothing drifted', async () => {
+    const now = Date.now();
+    const records = Array.from({ length: 120 }, (_, index) => ({
+      sessionId: `unverified-${index}`,
+      summary: 'Private summary text',
+      lastModified: now,
+      cwd: '/private/project/path',
+    }));
+    let parsed = 0;
+    let parsedBeforeImmediate: number | undefined;
+    let listed = false;
+    let warmingUp = true;
+    mockListSessions.mockImplementation(async () => {
+      if (warmingUp || listed) return [];
+      listed = true;
+      setImmediate(() => {
+        parsedBeforeImmediate = parsed;
+      });
+      return records;
+    });
+    mockGetSessionMessages.mockImplementation(async () => {
+      parsed++;
+      return [{ type: 'user' }];
+    });
+    mockGetSession.mockImplementation((sessionId: string) => ({
+      sessionId,
+      conversationSource: 'mitzo',
+      updatedAt: now,
+      sdkTranscriptVerified: false,
+    }));
+
+    const { syncSessionTimestamps } = await import('../chat.js');
+    // Startup run (or an earlier test's run): later quiet refreshes report at debug.
+    await syncSessionTimestamps();
+    warmingUp = false;
+    chatLogInfo.mockClear();
+    chatLogDebug.mockClear();
+    await syncSessionTimestamps();
+
+    expect(parsed).toBe(120);
+    expect(parsedBeforeImmediate).toBe(50);
+    const isReconcile = ([msg]: unknown[]) => msg === 'reconciled session timestamps';
+    const [message, fields] = [...chatLogInfo.mock.calls, ...chatLogDebug.mock.calls].find(
+      isReconcile,
+    )!;
+    expect(message).toBe('reconciled session timestamps');
+    if (fields.durationMs < 1000) {
+      expect(chatLogInfo.mock.calls.some(isReconcile)).toBe(false);
+      expect(chatLogDebug.mock.calls.some(isReconcile)).toBe(true);
+    }
+    expect(fields).toMatchObject({
+      synced: 0,
+      total: 120,
+      sessionsListed: 120,
+      transcriptsParsed: 120,
+      durationMs: expect.any(Number),
+      maxTranscriptParseMs: expect.any(Number),
+      listSessionsMs: expect.any(Number),
+    });
+    expect(fields.dirs).toBeGreaterThan(0);
+    expect(fields.dirFailures).toBe(0);
+    expect(JSON.stringify(fields)).not.toMatch(/private|unverified-/i);
+  });
+
+  it('counts a failed session listing instead of dropping it silently', async () => {
+    const failure = Object.assign(new Error('/private/project/path unreadable'), {
+      code: 'EACCES',
+    });
+    mockListSessions.mockRejectedValue(failure);
+
+    const { syncSessionTimestamps } = await import('../chat.js');
+    chatLogInfo.mockClear();
+    chatLogDebug.mockClear();
+    await syncSessionTimestamps();
+
+    const [, fields] = [...chatLogInfo.mock.calls, ...chatLogDebug.mock.calls].find(
+      ([msg]) => msg === 'reconciled session timestamps',
+    )!;
+    expect(fields.dirFailures).toBe(fields.dirs);
+    expect(fields.dirFailures).toBeGreaterThan(0);
+    expect(fields.firstDirFailureCode).toBe('EACCES');
+    expect(JSON.stringify(fields)).not.toMatch(/private/i);
     expect(mockUpsertSession).not.toHaveBeenCalled();
   });
 });

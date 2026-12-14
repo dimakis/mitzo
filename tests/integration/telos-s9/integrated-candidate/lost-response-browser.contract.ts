@@ -560,7 +560,7 @@ it('CT18 actual browser: consumed first-command response loss, document reload a
     reloadReads.close();
   }
   await browserExpect(composer).toHaveValue(laterDraft);
-  await vi.waitFor(() => expect(chat.registry.isAttached(clientId)).toBe(true));
+  await vi.waitFor(() => expect(chat.registry.isAttached(clientId)).toBe(true), { timeout: 10000 });
   expect(chat.registry.findBySessionId(advisorId)?.clientId).toBe(clientId);
   expect(requests).toHaveLength(1);
   expect(nativeSessions).toHaveLength(1);

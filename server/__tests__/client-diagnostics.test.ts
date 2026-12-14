@@ -43,6 +43,41 @@ describe('client diagnostics beacon', () => {
     });
   });
 
+  it('logs a failed required read with its name, stage and structure, refusing identifiers', async () => {
+    const event = {
+      kind: 'read_failed',
+      ...context,
+      read: 'session_metadata',
+      code: 'runtime_session_metadata_unavailable',
+      stage: 'schema',
+      errorName: 'ZodError',
+      issues: [{ code: 'invalid_type', path: 'runtimeBinding.account' }],
+    };
+    await request(app()).post('/api/telemetry/client/events').send(event).expect(204);
+    expect(log.warn).toHaveBeenCalledWith('Client could not complete a required read', {
+      code: 'client_read_failed',
+      readCode: 'runtime_session_metadata_unavailable',
+      read: 'session_metadata',
+      stage: 'schema',
+      errorName: 'ZodError',
+      issues: [{ code: 'invalid_type', path: 'runtimeBinding.account' }],
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: 1830,
+    });
+    // A read name carrying a path or identifier, or an unknown field, is refused.
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ ...event, read: 'sessions/169cb61c/meta' })
+      .expect(400);
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ ...event, sessionId: 'private' })
+      .expect(400);
+  });
+
   it('logs client errors with a stable code and no message content or query strings', async () => {
     await request(app())
       .post('/api/telemetry/client/events')
@@ -94,6 +129,33 @@ describe('client diagnostics beacon', () => {
     await request(app())
       .post('/api/telemetry/client/events')
       .send({ kind: 'transport_reset', ...context, reason: 'free text', watchedSessions: 1 })
+      .expect(400);
+  });
+
+  it('logs a native app that could not read its update status, with the reason only', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ kind: 'build_status_unavailable', ...context, reason: 'http', httpStatus: 503 })
+      .expect(204);
+    expect(log.warn).toHaveBeenCalledWith('Client could not read its app update status', {
+      code: 'native_build_status_unavailable',
+      reason: 'http',
+      httpStatus: 503,
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: 1830,
+    });
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({
+        kind: 'build_status_unavailable',
+        ...context,
+        reason: 'http',
+        httpStatus: 503,
+        message: 'x',
+      })
       .expect(400);
   });
 
