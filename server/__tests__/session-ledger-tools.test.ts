@@ -369,7 +369,10 @@ it('answers an already-bound chat with a receipt and raises no approval', async 
       status: 'already_bound',
       replayed: false,
       request: { status: 'already_bound' },
-      next: expect.stringMatching(/already belongs to this seat/),
+      // term-1 is the term, not a worker: the receipt must not claim the requested role.
+      next: expect.stringMatching(
+        /already holds this binding \(as a worker or as the seat's term\)/,
+      ),
     },
   });
   expect(requested).toEqual([]);

@@ -991,6 +991,9 @@ export class SeatStore {
         // the operator) gets a receipt, not an approval card nobody can resolve.
         const alreadyBound = this.holdsBinding(input.seatId, input.chatId, input.role);
         if (!alreadyBound) this.assertCanJoin(input.seatId, input.chatId, input.role);
+        // As an approval would: the term's predecessor notes are still recorded.
+        else if (input.role === 'term' && predecessors.length)
+          this.addPredecessors(input.seatId, predecessors);
         const at = this.now();
         this.db
           .prepare(
@@ -1044,14 +1047,36 @@ export class SeatStore {
         const bound = pending.filter((row) =>
           this.holdsBinding(row.seat_id, row.chat_id, row.role),
         );
-        const at = this.now();
-        const update = this.db.prepare(
-          "UPDATE seat_binding_requests SET status='already_bound', decided_at=? WHERE id=? AND status='pending'",
-        );
-        for (const row of bound) update.run(at, row.id);
+        for (const row of bound) this.resolveAlreadyBound(row.id);
         return bound.map((row) => this.bindingRequest(row.id));
       })
       .immediate();
+  }
+
+  /**
+   * Close one pending request as `already_bound`, recording a term request's
+   * predecessors as its approval would have.
+   */
+  resolveAlreadyBound(id: string): SeatBindingRequest {
+    return this.db.transaction(() => {
+      const request = this.decideBinding(id, 'already_bound');
+      if (request.role === 'term' && request.predecessors.length)
+        this.addPredecessors(request.seat, request.predecessors);
+      return request;
+    })();
+  }
+
+  /**
+   * Return an `already_bound` request to pending when its approval card could
+   * not be settled, so the next sweep settles it again rather than leaving the
+   * card open with nothing to act on.
+   */
+  reopenAlreadyBound(id: string): void {
+    this.db
+      .prepare(
+        "UPDATE seat_binding_requests SET status='pending', decided_at=NULL WHERE id=? AND status='already_bound'",
+      )
+      .run(id);
   }
 
   bindingRequest(id: string): SeatBindingRequest {

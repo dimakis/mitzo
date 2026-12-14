@@ -312,7 +312,7 @@ export function seatRouter(deps: SeatRouteDeps) {
         body.data.decision === 'approve' &&
         deps.seats.holdsBinding(request.seat, request.chatId, request.role)
       ) {
-        const resolved = deps.seats.decideBinding(request.id, 'already_bound');
+        const resolved = deps.seats.resolveAlreadyBound(request.id);
         settled(resolved);
         deps.changed?.(resolved.seat);
         return res.json(resolved);

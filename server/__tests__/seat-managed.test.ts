@@ -653,6 +653,75 @@ describe('binding requests from chats that already hold the binding', () => {
     ]);
   });
 
+  it('records a term request’s predecessors when it resolves as already bound, on every path', async () => {
+    const marge = [{ chatId: '380edb39', name: 'Marge' }];
+    const ronald = [{ chatId: '4db5a298', name: 'Ronald' }];
+    const homer = [{ chatId: 'c0ffee00', name: 'Homer' }];
+    // On receipt: the chat already holds the term.
+    term('mitzo', 'holder');
+    const now = store.requestBinding({
+      id: uuid(),
+      seatId: 'mitzo',
+      chatId: 'holder',
+      role: 'term',
+      reason: 'r',
+      predecessors: marge,
+    });
+    expect(now.request.status).toBe('already_bound');
+    // By the sweep: the request waited while a handover made the chat the term.
+    store.requestBinding({
+      id: uuid(),
+      seatId: 'mitzo',
+      chatId: 'next',
+      role: 'term',
+      reason: 'r',
+      predecessors: ronald,
+    });
+    term('mitzo', 'next', 1);
+    sweepBoundBindingRequests({ seats: store, settled: () => {} });
+    // By the operator approving a stale card.
+    const stale = store.requestBinding({
+      id: uuid(),
+      seatId: 'mitzo',
+      chatId: 'later',
+      role: 'term',
+      reason: 'r',
+      predecessors: homer,
+    }).request;
+    term('mitzo', 'later', 2);
+    await request(app(store))
+      .post(`/api/seats/bindings/${stale.id}/decision`)
+      .send({ decision: 'approve' })
+      .expect(200);
+    expect(store.bindingRequest(stale.id).status).toBe('already_bound');
+    expect(store.predecessors('mitzo').map((entry) => entry.name)).toEqual([
+      'Marge',
+      'Ronald',
+      'Homer',
+    ]);
+  });
+
+  it('retries a failed notice on the next sweep instead of leaving its card open', () => {
+    const first = ask('one', 'worker').request;
+    store.registerWorker({ seatId: 'mitzo', chatId: 'one', role: 'x', requestId: uuid() });
+    expect(
+      sweepBoundBindingRequests({
+        seats: store,
+        settled: () => {
+          throw new Error('inbox unavailable');
+        },
+        log: { warn: () => {} },
+      }),
+    ).toEqual([]);
+    // The card is still open, so the request stays pending for the next sweep.
+    expect(store.bindingRequest(first.id).status).toBe('pending');
+    const settled: string[] = [];
+    expect(
+      sweepBoundBindingRequests({ seats: store, settled: (request) => settled.push(request.id) }),
+    ).toEqual([expect.objectContaining({ id: first.id, status: 'already_bound' })]);
+    expect(settled).toEqual([first.id]);
+  });
+
   it('keeps settling the other cards when one notice fails, and reports the failure', () => {
     const first = ask('one', 'worker').request;
     const second = ask('two', 'worker').request;
@@ -668,13 +737,14 @@ describe('binding requests from chats that already hold the binding', () => {
       },
       log: { warn: (_message, fields) => failures.push(fields) },
     });
-    expect(swept).toHaveLength(2);
+    expect(swept.map((request) => request.id)).toEqual([second.id]);
     expect(settled).toEqual([second.id]);
     expect(failures).toEqual([
       expect.objectContaining({
         stage: 'seat_binding_sweep',
         code: 'seat_binding_notice_failed',
         requestId: first.id,
+        retry: 'next_sweep',
       }),
     ]);
   });

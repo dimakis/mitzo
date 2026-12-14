@@ -179,7 +179,7 @@ export function sessionLedgerTools(
                   : binding.status === 'approved'
                     ? 'Approved. Read the ledgers with action read.'
                     : binding.status === 'already_bound'
-                      ? 'This chat already belongs to this seat in that role; no approval is needed. Read the ledgers with action read.'
+                      ? "This chat already holds this binding (as a worker or as the seat's term), so no approval is needed; any predecessors were recorded. Read the ledgers with action read."
                       : 'Declined by the operator.',
             }),
             isError: false,
