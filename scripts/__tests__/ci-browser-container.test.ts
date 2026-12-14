@@ -91,6 +91,70 @@ it('fails the job after three failed pulls without starting the browser containe
   );
 });
 
+it('bounds each pull attempt so a stalled pull is retried and logged, not left to the step timeout', () => {
+  // The first pull stalls (as a slow MCR edge did on 14 Dec); later pulls succeed.
+  const { env } = fixture(
+    `if [ "$1" = pull ]; then\n` +
+      `  echo "pull $2" >> "$TRACE"\n` +
+      `  if [ "$(grep -c '^pull ' "$TRACE")" -eq 1 ]; then echo $$ > "$TRACE.pid"; exec sleep 60; fi\n` +
+      `else echo "$1" >> "$TRACE"; fi\nexit 0\n`,
+  );
+  const result = spawnSync('bash', [script, '--prepare', 'webkit'], {
+    env: { ...env, CI_BROWSER_PULL_BACKOFF_SECONDS: '0', CI_BROWSER_PULL_ATTEMPT_SECONDS: '0.3' },
+    encoding: 'utf8',
+  });
+  const stalledPid = Number(readFileSync(`${env.TRACE}.pid`, 'utf8').trim());
+  clients.push(stalledPid);
+  expect(result.status).toBe(0);
+  expect(result.stderr).toContain('CI_BROWSER_IMAGE_PULL_TIMEOUT: attempt 1 exceeded 0.3s');
+  expect(result.stderr.match(/CI_BROWSER_IMAGE_PULL_RETRY/g)).toHaveLength(1);
+  expect(readFileSync(env.TRACE, 'utf8').trim().split('\n').at(-1)).toBe('run');
+  // The stalled client is retired, not left running beside the retry.
+  expect(() => process.kill(stalledPid, 0)).toThrowError(
+    expect.objectContaining({ code: 'ESRCH' }),
+  );
+});
+
+it('handles cancellation at once while waiting to retry a pull', async () => {
+  const { env } = fixture(
+    `[ "$1" = pull ] && { echo 'Client.Timeout exceeded' >&2; exit 1; }\nexit 0\n`,
+  );
+  const child = spawn('bash', [script, '--prepare', 'webkit'], {
+    env: { ...env, CI_BROWSER_PULL_BACKOFF_SECONDS: '30' },
+  });
+  const finished = new Promise<number | null>((resolve) => child.once('exit', resolve));
+  await new Promise<void>((resolve, reject) => {
+    child.once('error', reject);
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (chunk.toString().includes('CI_BROWSER_IMAGE_PULL_RETRY')) resolve();
+    });
+  });
+  const cancelledAt = Date.now();
+  child.kill('SIGTERM');
+  expect(await finished).toBe(143);
+  // A foreground backoff would hold the trap for the whole 30 s delay.
+  expect(Date.now() - cancelledAt).toBeLessThan(1_000);
+});
+
+it('handles cancellation at once during a stalled pull and retires the pull client', async () => {
+  const { env } = fixture(
+    `if [ "$1" = pull ]; then echo $$ > "$TRACE.pid"; echo pulling; exec sleep 60; fi\nexit 0\n`,
+  );
+  const child = spawn('bash', [script, '--prepare', 'webkit'], { env });
+  const finished = new Promise<number | null>((resolve) => child.once('exit', resolve));
+  await new Promise<void>((resolve, reject) => {
+    child.once('error', reject);
+    child.stdout.once('data', () => resolve());
+  });
+  const pullPid = Number(readFileSync(`${env.TRACE}.pid`, 'utf8').trim());
+  clients.push(pullPid);
+  const cancelledAt = Date.now();
+  child.kill('SIGTERM');
+  expect(await finished).toBe(143);
+  expect(Date.now() - cancelledAt).toBeLessThan(1_000);
+  expect(() => process.kill(pullPid, 0)).toThrowError(expect.objectContaining({ code: 'ESRCH' }));
+});
+
 it('refuses Node outside the selected tool cache before starting Docker', () => {
   const { env } = fixture('touch "$TRACE"\n');
   const result = spawnSync('bash', [script, 'node', 'test.js'], {

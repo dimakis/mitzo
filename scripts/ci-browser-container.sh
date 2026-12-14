@@ -21,6 +21,7 @@ browser_temp="$RUNNER_TEMP/ci-browser"
 mkdir -p "$browser_temp/home" "$browser_temp/tmp"
 name="mitzo-browser-${GITHUB_RUN_ID}-$$"
 docker_client_pid=''
+pull_watchdog_pid=''
 args=(run --rm --init --pull=never --ipc=host --name "$name"
   --user "$(id -u):$(id -g)"
   --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE"
@@ -46,6 +47,8 @@ done
 cancel() {
   trap '' INT TERM
   local diagnostic="$RUNNER_TEMP/$name-cleanup.log"
+  # A pending pull watchdog has nothing to clean up; just retire it.
+  if [[ -n $pull_watchdog_pid ]]; then kill -TERM "$pull_watchdog_pid" 2>/dev/null || true; fi
   # Retire the client before reconciling the owned name: an unfinished `run`
   # could otherwise create/start the container after stop reports it absent.
   # jobs covers cancellation between background launch and PID assignment.
@@ -85,18 +88,53 @@ run_container() {
 # The image is content-addressed, so a retried pull fetches exactly the same
 # bytes; only registry transport failures (MCR connection timeouts) repeat.
 # Each failed attempt stays visible in the log and the last one fails the job.
+#
+# Each attempt is bounded. A healthy pull takes about 20-40 s; a stalled one
+# (one layer took 8 min on 14 Dec) would otherwise use up the step's 8-minute
+# timeout without logging why. Three bounded attempts plus backoff
+# (3 x 120 + 15 + 30 = 405 s) end before that timeout, and completed layers are
+# kept, so a retry resumes on a fresh connection.
+pull_attempt() {
+  local limit=${CI_BROWSER_PULL_ATTEMPT_SECONDS:-120} status=0 watchdog=0
+  # Background the client, as run_container does, so cancellation is handled at once.
+  docker pull "$image" &
+  docker_client_pid=$!
+  # Exits 3 only if it fired. Its stdio is detached so it can never hold the
+  # step's output open.
+  (
+    trap 'kill "${sleeper:-}" 2>/dev/null; exit 0' TERM
+    sleep "$limit" &
+    sleeper=$!
+    wait "$sleeper"
+    trap '' TERM
+    kill -TERM "$docker_client_pid" 2>/dev/null
+    exit 3
+  ) </dev/null >/dev/null 2>&1 &
+  pull_watchdog_pid=$!
+  wait "$docker_client_pid" || status=$?
+  docker_client_pid=''
+  kill -TERM "$pull_watchdog_pid" 2>/dev/null || true
+  wait "$pull_watchdog_pid" 2>/dev/null || watchdog=$?
+  pull_watchdog_pid=''
+  if ((status != 0 && watchdog == 3)); then
+    echo "CI_BROWSER_IMAGE_PULL_TIMEOUT: attempt $attempt exceeded ${limit}s" >&2
+  fi
+  return "$status"
+}
 pull_image() {
   local attempt delay
   for attempt in 1 2 3; do
     echo "CI_BROWSER_IMAGE_PULL: attempt $attempt of 3 for $image" >&2
-    if docker pull "$image"; then return 0; fi
+    if pull_attempt; then return 0; fi
     if ((attempt == 3)); then
       echo "CI_BROWSER_IMAGE_PULL_FAILED: $image after $attempt attempts" >&2
       return 1
     fi
     delay=$((attempt * ${CI_BROWSER_PULL_BACKOFF_SECONDS:-15}))
     echo "CI_BROWSER_IMAGE_PULL_RETRY: attempt $attempt failed; retrying in ${delay}s" >&2
-    sleep "$delay"
+    # Backgrounded so a cancellation is handled at once, not after the delay.
+    sleep "$delay" &
+    wait $!
   done
 }
 if [[ ${1:-} == --prepare ]]; then
