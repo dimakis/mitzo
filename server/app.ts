@@ -214,6 +214,7 @@ import {
   type SeatPrFeed,
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
+import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
 import { telosSeatItems } from './seat-telos-item.js';
@@ -6247,6 +6248,26 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
   if (seatFeedSyncTimer) return;
   seatFeedSyncTimer = setTimeout(() => {
     seatFeedSyncTimer = undefined;
+    // Membership changed (or the server started): close approval cards whose
+    // chat already holds the binding another way, including stale ones.
+    try {
+      const swept = sweepBoundBindingRequests({
+        seats: seatStore,
+        settled: (request) =>
+          notificationCenter.resolveSeatBindingRequest(
+            request.chatId,
+            request.id,
+            bindingNoticeResolution(request),
+          ),
+      });
+      if (swept.length) sseRegistry.broadcast('seats_changed', {});
+    } catch (error) {
+      log.error('Seat binding sweep failed', {
+        stage: 'seat_binding_sweep',
+        code: 'seat_binding_sweep_failed',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     try {
       const store = eventStore.prMonitor;
       const rows = store.listOperator('ordinary:user', 200);
@@ -6457,7 +6478,7 @@ mountObservedRouter(
       notificationCenter.resolveSeatBindingRequest(
         request.chatId,
         request.id,
-        request.status === 'approved' ? 'allowed' : 'denied',
+        bindingNoticeResolution(request),
       ),
   }),
 );

@@ -306,6 +306,17 @@ export function seatRouter(deps: SeatRouteDeps) {
           request,
         });
       let result: SeatBindingRequest['result'] = null;
+      // The chat came to hold the binding another way while the card waited:
+      // approving resolves the card instead of failing on the existing membership.
+      if (
+        body.data.decision === 'approve' &&
+        deps.seats.holdsBinding(request.seat, request.chatId, request.role)
+      ) {
+        const resolved = deps.seats.resolveAlreadyBound(request.id);
+        settled(resolved);
+        deps.changed?.(resolved.seat);
+        return res.json(resolved);
+      }
       if (body.data.decision === 'approve') {
         if (request.role === 'term') {
           const seat = deps.seats.seat(request.seat);

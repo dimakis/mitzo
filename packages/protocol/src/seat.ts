@@ -594,7 +594,12 @@ export interface SeatBindingRequest {
   reason: string;
   predecessors: SeatPredecessorInput[];
   requestedAt: number;
-  status: 'pending' | 'approved' | 'declined';
+  /**
+   * `already_bound`: the chat already held the binding when it asked, or came
+   * to hold it another way (a seat proposal, an operator registration, a
+   * handover) while the request waited; no operator decision is needed.
+   */
+  status: 'pending' | 'approved' | 'declined' | 'already_bound';
   decidedAt: number | null;
   /** Term number or workers revision the approval created. */
   result: { term?: number; workersRevision?: number } | null;
