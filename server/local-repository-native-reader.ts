@@ -53,6 +53,9 @@ type NativeReaderPathAuthorization = Readonly<{
 // retains fresh full original-owner fences at physical I/O and outward verification.
 const nativePathAuthorizations = new WeakMap<object, NativeReaderPathAuthorization>();
 const disposedReaders = new WeakSet<object>();
+/** Upper bound on the age of a carried post-result physical proof (monotonic
+ * ms). Beyond it the next helper runs its own full pre-spawn proof. */
+export const nativeReaderCarriedProofMs = 1000;
 
 /** Original read-only helpers have joined and their private scratch is gone.
  * This observes cleanup; it grants no read, result delivery or write authority. */
@@ -204,10 +207,33 @@ export async function captureLocalRepositoryReader(
   }
   const directory = scratch;
   const pending = new Set<Promise<unknown>>();
+  // Fencepost batching of the physical owner proof. When the pre-spawn proof is
+  // the same owner revalidation as the post-result proof, consecutive helpers
+  // would otherwise run that proof twice back to back: after helper k's result
+  // and again before helper k+1's spawn. Helper k's completed post-result proof
+  // is carried to exactly one next helper, so N sequential helpers need N+1
+  // proofs instead of 2N. The carried proof is consumed at the next helper's
+  // entry and is never reused. It is refused when another helper is in flight,
+  // after a helper failure, or once older than nativeReaderCarriedProofMs. Every helper still
+  // runs the synchronous fence (revocation, cancellation, deadline, policy and
+  // owner identity) and scratch custody immediately before spawn, and its own
+  // full post-result proof before any result is released. A distinct
+  // beforePhysicalRead proof (for example a credential check) is never carried.
+  const carriesPhysicalProof = options.beforePhysicalRead === undefined;
+  let carriedProofAt: number | undefined;
   const transport =
     (exclusions: readonly string[]): NativeFileHelperTransport =>
     async (request) => {
       const run = async () => {
+        // Consume any carried proof first: whatever happens next, it cannot be
+        // offered to another helper.
+        const carriedAt = carriedProofAt;
+        carriedProofAt = undefined;
+        const carried =
+          carriesPhysicalProof &&
+          carriedAt !== undefined &&
+          pending.size === 0 &&
+          performance.now() - carriedAt <= nativeReaderCarriedProofMs;
         current();
         request.signal.throwIfAborted();
         custody.verify();
@@ -231,7 +257,7 @@ export async function captureLocalRepositoryReader(
           timeoutMs: Math.max(1, Math.min(request.timeoutMs, deadline - Date.now())),
           maxOutputBytes: request.maxOutputBytes,
           beforeSpawnAsync: async () => {
-            await beforePhysicalRead();
+            if (!carried) await beforePhysicalRead();
             current();
           },
           beforeSpawn: () => {
@@ -245,6 +271,9 @@ export async function captureLocalRepositoryReader(
         current();
         custody.verify();
         if (typeof result.stdout !== 'string') throw unavailable();
+        // Offer only a proof that completed after this helper's result, and only
+        // while no other helper is in flight (its result is not yet proven).
+        if (carriesPhysicalProof && pending.size === 1) carriedProofAt = performance.now();
         return { stdout: result.stdout, isError: result.isError };
       };
       const operation = run();
