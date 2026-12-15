@@ -340,7 +340,7 @@ it('pauses retained collection explicitly when current-head retention is full', 
   const f = fixture();
   await f.observe();
   const previous = f.view().snapshot;
-  vi.spyOn(f.store.prMonitor, 'publish').mockImplementationOnce(() => {
+  vi.spyOn(f.store.prMonitor, 'publishShared').mockImplementationOnce(() => {
     throw Error('retention_limit');
   });
   await f.observe();

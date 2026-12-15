@@ -104,6 +104,14 @@ export const PrMonitorProjectionWireSchema = z
     watchRevokedAt: timestamp.nullable().optional(),
     watchOwnerExpiresAt: timestamp.nullable().optional(),
     watchOwnerCurrent: z.boolean().optional(),
+    supersededBy: z
+      .strictObject({ conversationId: reference, at: timestamp })
+      .nullable()
+      .optional(),
+    coveredBy: z
+      .strictObject({ conversationId: reference, subscriptionId: z.uuid() })
+      .nullable()
+      .optional(),
   })
   .superRefine((value, ctx) => {
     if (value.events.some((event) => event.subscriptionId !== value.subscription.id))
@@ -164,7 +172,16 @@ export type PrFreshness = {
   detail: string | null;
 };
 export type PrAuthorityControl = {
-  state: 'off' | 'on' | 'paused' | 'expired' | 'revoked' | 'revoking' | 'unavailable';
+  state:
+    | 'off'
+    | 'on'
+    | 'paused'
+    | 'expired'
+    | 'revoked'
+    | 'revoking'
+    | 'unavailable'
+    /** Another chat's live Watch of this PR receives its wakes. */
+    | 'superseded';
   label: string;
   detail: string;
   expiresAt: number | null;
@@ -245,11 +262,21 @@ const diagnosticText: Record<(typeof PR_MONITOR_DIAGNOSTIC_CODES)[number], strin
   retention_limit: 'Older evidence was compacted. Recent evidence is shown.',
   quota_delayed: 'Refresh is waiting for its GitHub quota.',
 };
-/** Base text plus the stable cause/field, so "incomplete" is never unexplained. */
-function diagnosticDetail(d: NonNullable<PrMonitorProjectionView['diagnostic']>) {
+/** Base text plus the stable cause/field, so "incomplete" is never unexplained,
+ * and for a scheduled retry how long it waits (for example for GitHub quota). */
+function diagnosticDetail(d: NonNullable<PrMonitorProjectionView['diagnostic']>, now?: number) {
   const base = diagnosticText[d.code];
-  if (!d.cause) return base;
-  return `${base.replace(/\.$/, '')} (${d.cause}${d.field ? ` at ${d.field}` : ''}).`;
+  const parts: string[] = [];
+  if (d.cause) parts.push(`${d.cause}${d.field ? ` at ${d.field}` : ''}`);
+  if (
+    now !== undefined &&
+    (d.code === 'quota_delayed' || d.code === 'rate_limited') &&
+    d.nextRefreshAt !== null &&
+    d.nextRefreshAt > now
+  )
+    parts.push(`next try in ${Math.max(1, Math.ceil((d.nextRefreshAt - now) / 60_000))} min`);
+  if (!parts.length) return base;
+  return `${base.replace(/\.$/, '')} (${parts.join('; ')}).`;
 }
 const gateLabels: Record<string, string> = {
   success: 'Centaur final LGTM: success',
@@ -441,9 +468,33 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     s.lifecycle === 'unavailable' &&
     diagnostic?.code === 'connection_unavailable' &&
     (authority.state === 'on' || authority.state === 'expired');
-  const watch: PrAuthorityControl = connectionLost
-    ? connectionLostControl(diagnostic, authority.expiresAt)
-    : authority;
+  // A Watch that is not live itself, while another chat's live Watch of the
+  // same PR receives its wakes (the PR changed owner chat), needs nothing from
+  // the operator: never Expired, Renew or Needs you. A Watch retired because
+  // another chat took the PR over says so instead of "Stopped".
+  const retired =
+    !!view.supersededBy && paused && view.watchRevokedAt != null && !view.revocationPending;
+  const covered =
+    !!view.coveredBy &&
+    !view.revocationPending &&
+    (retired ||
+      connectionLost ||
+      authority.state === 'expired' ||
+      authority.state === 'paused' ||
+      (s.lifecycle === 'unavailable' && authority.state === 'on'));
+  const watch: PrAuthorityControl =
+    retired || covered
+      ? {
+          state: 'superseded',
+          label: 'Watched in another chat',
+          detail: covered
+            ? 'Another chat now watches this PR and receives its CI and review wakes. Nothing to renew here.'
+            : 'Another chat took this PR over and watches it now. This chat no longer receives its wakes.',
+          expiresAt: authority.expiresAt,
+        }
+      : connectionLost
+        ? connectionLostControl(diagnostic, authority.expiresAt)
+        : authority;
   const autoFix = authorityControl(s.autoFix, now, 'autoFix', false);
 
   // Retained evidence is always labelled with its age by the renderer and is
@@ -464,12 +515,16 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
         ? { state: 'pending', label: PR_FIRST_OBSERVATION_LABEL, detail: watch.detail }
         : { state: 'stale', label: PR_RETAINED_EVIDENCE_LABEL, detail: watch.detail };
   else if (diagnostic && (dependencyCodes.has(diagnostic.code) || view.refreshState === 'blocked'))
-    freshness = { state: 'dependency', label: 'Blocked', detail: diagnosticDetail(diagnostic) };
+    freshness = {
+      state: 'dependency',
+      label: 'Blocked',
+      detail: diagnosticDetail(diagnostic, now),
+    };
   else if (diagnostic && (diagnostic.code === 'read_failed' || view.refreshState === 'backoff'))
     freshness = {
       state: 'error',
       label: PR_RETAINED_EVIDENCE_LABEL,
-      detail: diagnosticDetail(diagnostic),
+      detail: diagnosticDetail(diagnostic, now),
     };
   else if (s.lastSuccessfulRefreshAt === null)
     // A failing first observation is an error, never an indefinite "waiting".
@@ -478,12 +533,12 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
         ? {
             state: 'error',
             label: PR_FIRST_OBSERVATION_FAILED_LABEL,
-            detail: diagnosticDetail(diagnostic),
+            detail: diagnosticDetail(diagnostic, now),
           }
         : {
             state: 'pending',
             label: PR_FIRST_OBSERVATION_LABEL,
-            detail: diagnostic ? diagnosticDetail(diagnostic) : null,
+            detail: diagnostic ? diagnosticDetail(diagnostic, now) : null,
           };
   else if (
     view.refreshState !== 'current' ||
@@ -493,7 +548,7 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
       state: 'stale',
       label: PR_RETAINED_EVIDENCE_LABEL,
       detail: diagnostic
-        ? diagnosticDetail(diagnostic)
+        ? diagnosticDetail(diagnostic, now)
         : view.refreshState === 'partial'
           ? diagnosticText.incomplete
           : null,
@@ -543,7 +598,9 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
 
   // A Watch the user stopped (or never started) is not monitored: its retained
   // evidence must not count as watched, drive urgency or ask for attention.
-  const stopped = !closed && (watch.state === 'revoked' || watch.state === 'off');
+  // A superseded Watch is monitored by the other chat's row, not this one.
+  const stopped =
+    !closed && (watch.state === 'revoked' || watch.state === 'off' || watch.state === 'superseded');
   let needsYouReason: string | null = null;
   if (!closed && !stopped) {
     if (freshness.state === 'dependency') needsYouReason = freshness.detail;
@@ -649,7 +706,10 @@ export function describePrMonitor(view: PrMonitorProjectionView, now: number): P
     }),
     freshness,
     watch,
-    watchAction: connectionLost ? connectionLostAction(diagnostic) : watchAction(watch.state),
+    watchAction:
+      connectionLost && watch.state !== 'superseded'
+        ? connectionLostAction(diagnostic)
+        : watchAction(watch.state),
     autoFix,
     mergeWhenReady,
     delivery,
@@ -672,6 +732,8 @@ export function watchAction(state: PrAuthorityControl['state']): PrWatchAction {
       return { kind: 'start', label: 'Watch this PR' };
     case 'unavailable':
       return { kind: 'none', label: 'Not available' };
+    case 'superseded':
+      return { kind: 'none', label: 'Watched in another chat' };
   }
 }
 

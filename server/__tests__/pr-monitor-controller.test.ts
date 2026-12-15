@@ -434,6 +434,87 @@ it('auto-watches a PR the chat agent published under its owner login, once acros
   );
   await f.controller.close();
 });
+it('retires the former owner when another chat pushes the PR, and resumes it on its own next push', async () => {
+  const holder: { login?: Awaited<ReturnType<typeof fixture>>['login'] } = {};
+  const f = await fixture(':memory:', { ownerLogin: () => holder.login });
+  holder.login = f.login;
+  f.store.upsertSession({ sessionId: 'chat2' });
+  const pr = { repository: 'owner/repo', pr: 7 };
+  const a = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
+  await f.controller.reconcileDue();
+  const b = await f.controller.autoRegister({ conversationId: 'chat2', ...pr });
+  expect(b.started).toBe(true);
+  const view = (chat: string) => f.controller.list(f.login, chat)[0];
+  const status = (chat: string) => describePrMonitor(view(chat), Date.now());
+  // The former owner neither takes wakes nor asks the operator for anything.
+  expect(view('chat').supersededBy?.conversationId).toBe('chat2');
+  expect(status('chat')).toMatchObject({
+    watch: { state: 'superseded' },
+    watchAction: { kind: 'none' },
+    needsYou: false,
+    attention: 'stopped',
+  });
+  expect(status('chat2').watch.state).toBe('on');
+  // One shared observation: the new owner sees the head read under the old one.
+  expect(view('chat2').snapshot?.headSha).toBe(head);
+  // The former owner pushing again makes it the owner again.
+  expect(await f.controller.autoRegister({ conversationId: 'chat', ...pr })).toEqual({
+    subscriptionId: a.subscriptionId,
+    started: true,
+  });
+  expect(status('chat').watch.state).toBe('on');
+  expect(status('chat2').watch.state).toBe('superseded');
+  await f.controller.close();
+});
+it('shows a lapsed operator Watch covered by another chat as watched elsewhere, never Renew', async () => {
+  const f = await fixture();
+  f.store.upsertSession({ sessionId: 'chat2' });
+  const other = (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  // The operator watches the PR in chat (not an owner push, so never retired).
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const owners = { chat2: other };
+  const controller = createPrMonitorController({
+    eventStore: f.store,
+    execution: () => f.execution,
+    connection: () => ({
+      id: connectionId,
+      ownerId: 'operator',
+      templateId: 'github-readonly',
+      status: 'active',
+      revision: 1,
+      identity: 'owner',
+      verifiedAt: 1,
+      archivedAt: null,
+      desiredAccountIds: ['a'],
+      publicConfig: { allowedRepositories: ['owner/repo'] },
+      label: 'GitHub read-only',
+    }),
+    auth: {
+      hasPersistentRevocationAuthority: f.auth.hasPersistentRevocationAuthority,
+      isInteractive: f.auth.isAuthenticatedOperatorSessionId,
+      isLoginCurrent: (a) => a.expiresAt > Date.now() && !f.auth.isSessionRevoked(a),
+    },
+    read: f.read,
+    eligibleAuthors: ['owner'],
+    ownerLogin: (id) => owners[id as 'chat2'],
+    connectionIds: () => [connectionId],
+  });
+  await controller.autoRegister({ conversationId: 'chat2', repository: 'owner/repo', pr: 7 });
+  // chat's login ends (logout on that device); chat2's Watch is live.
+  f.auth.revokeAuthSession(f.login);
+  const covered = controller.list(other, 'chat')[0];
+  expect(covered.subscription.id).toBe(registered.projection.subscription.id);
+  expect(covered.coveredBy?.conversationId).toBe('chat2');
+  expect(covered.supersededBy ?? null).toBeNull();
+  expect(describePrMonitor(covered, Date.now())).toMatchObject({
+    watch: { state: 'superseded' },
+    watchAction: { kind: 'none' },
+    needsYou: false,
+  });
+  expect(controller.list(other, 'chat2')[0].coveredBy).toBeNull();
+  await controller.close();
+  await f.controller.close();
+});
 it('auto-watches the open PR of a natively pushed branch through one shared-quota lookup', async () => {
   const f = await fixture();
   const original = f.read.getMockImplementation()!;

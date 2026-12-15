@@ -139,3 +139,31 @@ A same-account Astra specialist review failed during preparation, remained uncer
 after recovery and was stopped without a contribution. It is not an LGTM.
 Exact-current-head Centaur final LGTM/merge recommendation and all required CI remain
 landing gates. This draft grants neither merge nor production deployment.
+
+## One shared observation per pull request (December 2026)
+
+Incident evidence (PrStatus, 14 Dec ~23:30Z, dimakis/mitzo-core): two Watches of
+one PR held different observations (#60: the retired owner's Watch fresh at head
+1f4e4570, the live owner's stale at 9e527ea7 waiting for quota), and the retired
+owner's lapsed Watch asked the operator to renew it while the new owner's was On.
+
+- **Shared observation.** `pr_monitor_observations` holds one row per (operator,
+  repository, PR): snapshot, freshness, read diagnostics (`rate_limited`,
+  `read_failed`, `head_changed`, `incomplete`, `quota_delayed`), their failure
+  count and the PR's refresh schedule. `due()` returns one reader per due PR;
+  `publishShared` applies a read once and fans its findings out to every watching
+  Watch's own wake state. Watch rows keep the subscription, lifecycle, authority,
+  head generation, events, outbox and Watch-owned blockers (authority, chat,
+  connection, busy, retention), which a view shows instead of the shared state.
+- **Migration.** On open, a PR without a shared row takes the freshest complete
+  observation of its Watches (latest last success) and its read diagnostic; Watch
+  rows drop their copies. Idempotent.
+- **Owner change.** When a chat's push starts its Watch, other chats'
+  agent-publish Watches of that PR are retired (authority revoked, `supersededBy`
+  set) and their Merge queue rows pass to the new owner. Operator-granted Watches
+  stay. A lapsed Watch covered by another chat's live Watch reports `coveredBy`.
+  Both show "Watched in another chat": never Expired, Renew or Needs you.
+- **Renew.** Starting or renewing a Watch changes the subscription only and never
+  waits on GitHub; during a shared quota or rate-limit backoff it adds no read.
+  Refusals return a stable `cause` and message; confirmations and refusals are
+  logged (`watch_start_confirmed`, `watch_scope_changed` with `cause`).

@@ -584,6 +584,35 @@ describe('PR Watch feed', () => {
     expect(store.unarchiveSeat('work-cos').archivedAt).toBeNull();
   });
 
+  it('hands a row to the chat that took the PR over, keeping hand-set fields', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w1');
+    worker('mitzo', 'w2');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w1', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 3, note: 'after #1650' });
+    // w2 pushed the PR: w1's Watch was retired as superseded, never Stopped.
+    const retired = observation('w1', 1, {}, 'paused');
+    retired.supersededBy = { conversationId: 'w2', at: clock };
+    feed.observed(retired);
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 'w2',
+      order: 3,
+      note: 'after #1650',
+    });
+    // The new owner's evidence then updates the same row.
+    feed.observed(observation('w2', 1, { ci: 'pending' }));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 'w2',
+      ci: 'pending',
+      order: 3,
+    });
+    // Replaying the retired Watch (sync) changes nothing.
+    const revision = queue('mitzo').revision;
+    feed.sync([retired, observation('w2', 1, { ci: 'pending' })]);
+    expect(queue('mitzo').revision).toBe(revision);
+  });
+
   it("closes a row when its owner's Watch stops, and a stopped Watch never brings it back", () => {
     worker('mitzo', 'w');
     const feed = createSeatPrFeed({ seats: store });

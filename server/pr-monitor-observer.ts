@@ -589,7 +589,7 @@ export class PrMonitorObserver {
         });
       const openedAt = closing.createdAt ?? opening.createdAt;
       stage = 'publish';
-      const published = this.options.store.publish({
+      const { view: published, fanout } = this.options.store.publishShared({
         claim,
         now: this.now,
         operatorId: s.operatorId,
@@ -627,6 +627,21 @@ export class PrMonitorObserver {
         assertCurrent,
       });
       this.notifyPublished(published);
+      // One read serves every Watch of the PR: each one that took it is
+      // forwarded like the reader's own, so owner-keyed consumers (the Merge
+      // queue) follow whichever chat owns the PR, never a stale row.
+      for (const sibling of fanout.siblings) this.notifyPublished(sibling);
+      for (const failure of fanout.failures)
+        log.warn('A Watch of this PR could not take the shared observation', {
+          stage: 'fanout',
+          code: 'pr_watch_fanout_failed',
+          cause: failure.code,
+          repository: `${s.github.owner}/${s.github.name}`,
+          pr: s.github.pr,
+          readerSubscriptionId: s.id,
+          subscriptionId: failure.subscriptionId,
+          conversationId: failure.conversationId,
+        });
     } catch (error) {
       operationError = error;
       if (lostCustody(error)) return;

@@ -275,11 +275,40 @@ export function createSeatPrFeed(deps: {
     }
   }
 
+  /**
+   * The owner's Watch was retired because another chat took the PR over: its
+   * row passes to that chat with every hand-set field when that chat feeds the
+   * same seat, and closes otherwise (the new owner's seat opens its own row).
+   */
+  function handOverSuperseded(key: string, from: string, to: string) {
+    for (const seat of deps.seats.seats()) {
+      if (seat.archivedAt !== null) continue;
+      const takes = deps.seats.feedSeat(to) === seat.id;
+      write(
+        seat.id,
+        takes
+          ? 'PR Watch: another chat took the PR over; row handed to it'
+          : 'PR Watch: another chat took the PR over',
+        (rows) => {
+          const row = rows.get(key);
+          if (!row || row.data.ownerChatId !== from) return [];
+          return takes
+            ? [{ key, data: { ...row.data, ownerChatId: to } }]
+            : [{ key, op: 'close' as const }];
+        },
+      );
+    }
+  }
+
   function apply(view: PrMonitorObservation): void {
     const chatId = view.subscription.conversationId;
     const key = keyOf(view);
     const lifecycle = view.subscription.lifecycle;
     noteWatcher(view);
+    if (lifecycle === 'paused' && view.supersededBy) {
+      handOverSuperseded(key, chatId, view.supersededBy.conversationId);
+      return;
+    }
     // Deleted chat, or a Watch stopped on purpose: its row closes wherever it is.
     if (lifecycle === 'removed' || lifecycle === 'paused') {
       closeRows(

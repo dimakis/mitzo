@@ -478,3 +478,241 @@ describe('PR monitor event-store owner', () => {
     expect(() => create(28)).toThrow('subscription_limit');
   });
 });
+
+describe('one shared observation per pull request', () => {
+  const second = '1f0e6c0a-6b1e-4c4f-9a57-0f6b8f0a2c11';
+  const third = '2a1f7d1b-7c2f-4d50-8b68-1a7c9a1b3d22';
+  /** A standing Watch authority, as the consent owner issues it. */
+  const startWatch = (
+    s: EventStore,
+    conversationId: string,
+    subscriptionId: string,
+    grantedBy: 'agent-publish' | 'operator' = 'agent-publish',
+  ) => {
+    const view = s.prMonitor.read('ordinary:user', conversationId, subscriptionId);
+    const previous = s.prMonitor.authority(subscriptionId, 'pr-watch');
+    return s.prMonitor.mutateAuthority({
+      requestId: randomUUID(),
+      fingerprint: randomUUID(),
+      operatorId: 'ordinary:user',
+      conversationId,
+      subscriptionId,
+      expectedRevision: view.subscription.revision,
+      expectedAuthorityRevision: previous?.revision ?? 0,
+      kind: 'pr-watch',
+      change: (prior) => ({
+        version: 1,
+        id: prior?.id ?? randomUUID(),
+        revision: (prior?.revision ?? 0) + 1,
+        kind: 'pr-watch',
+        subscriptionId,
+        conversationId,
+        issuer: {
+          realm: 'standing',
+          subject: 'pr-owner-chat',
+          grantedBy,
+          grantedAt: 1,
+          authSessionId: 'login',
+          authExpiresAt: 9_000_000_000_000,
+        },
+        scope: {
+          connectionId: id,
+          connectionRevision: '1',
+          githubPrincipalId: 'github:1',
+          repositoryId: 'repo-node',
+          prNodeId: 'pr-node',
+        },
+        settingsDigest: null,
+        maxAttemptsPerBatch: null,
+        maxCommandsPerHour: null,
+        expiresAt: null,
+        revokedAt: null,
+      }),
+      assertCurrent: () => undefined,
+    });
+  };
+  /** Watches of PR 7 in chat (id) and chat2 (second), both started. */
+  const twoWatches = () => {
+    const s = open();
+    s.upsertSession({ sessionId: 'chat2' });
+    s.prMonitor.create('one', input());
+    s.prMonitor.create('two', { ...input(), id: second, conversationId: 'chat2' });
+    startWatch(s, 'chat', id);
+    startWatch(s, 'chat2', second);
+    return s;
+  };
+  const publishAs = (s: EventStore, conversationId: string, subscriptionId: string, at: number) =>
+    publishClaimed(s, {
+      operatorId: 'ordinary:user',
+      conversationId,
+      subscriptionId,
+      expectedRevision: s.prMonitor.read('ordinary:user', conversationId, subscriptionId)
+        .subscription.revision,
+      expectedSnapshotRevision: s.prMonitor.read('ordinary:user', conversationId, subscriptionId)
+        .subscription.snapshotRevision,
+      snapshot: { ...snapshot, observedAt: at },
+      findings: [failure],
+      baseline: false,
+      assertCurrent: () => undefined,
+    });
+  const failAs = (
+    s: EventStore,
+    conversationId: string,
+    subscriptionId: string,
+    at: number,
+    diagnostic: Parameters<EventStore['prMonitor']['fail']>[0]['diagnostic'],
+  ) => {
+    const sub = s.prMonitor.read('ordinary:user', conversationId, subscriptionId).subscription;
+    const claim = s.prMonitor.leases.acquire(sub, at)!;
+    try {
+      return s.prMonitor.fail({
+        operatorId: 'ordinary:user',
+        conversationId,
+        subscriptionId,
+        expectedRevision: sub.revision,
+        expectedSnapshotRevision: sub.snapshotRevision,
+        diagnostic,
+        claim,
+        now: () => at,
+      });
+    } finally {
+      s.prMonitor.leases.release(claim);
+    }
+  };
+  const both = (s: EventStore) => [
+    s.prMonitor.read('ordinary:user', 'chat', id),
+    s.prMonitor.read('ordinary:user', 'chat2', second),
+  ];
+
+  it('reads a PR once per refresh and gives every Watch the same head and freshness', () => {
+    const s = twoWatches();
+    // One reader per due PR, never one read per Watch.
+    expect(s.prMonitor.due(10).map((sub) => sub.id)).toHaveLength(1);
+    publishAs(s, 'chat', id, 1000);
+    const [reader, sibling] = both(s);
+    for (const view of [reader, sibling]) {
+      expect(view.snapshot?.headSha).toBe(sha);
+      expect(view.subscription.lastSuccessfulRefreshAt).toBe(1000);
+      expect(view.refreshState).toBe('current');
+      expect(view.subscription.head?.sha).toBe(sha);
+    }
+    // Each Watch keeps its own wake state: events are its own.
+    expect(sibling.events.map((e) => e.subscriptionId)).toEqual([second]);
+    expect(sibling.baselinePending).toBe(false);
+    // The PR is due again once, not twice.
+    expect(s.prMonitor.due(1000 + 59_000)).toEqual([]);
+    expect(s.prMonitor.due(1000 + 60_000)).toHaveLength(1);
+    // A newer read through the other Watch updates both alike.
+    publishAs(s, 'chat2', second, 70_000);
+    expect(both(s).map((v) => v.subscription.lastSuccessfulRefreshAt)).toEqual([70_000, 70_000]);
+  });
+
+  it('backs off a failed read once for every Watch, and keeps a Watch-owned blocker on that Watch', () => {
+    const s = twoWatches();
+    publishAs(s, 'chat', id, 1000);
+    failAs(s, 'chat2', second, 70_000, {
+      code: 'quota_delayed',
+      stage: 'read',
+      nextRefreshAt: 70_000 + 60_000,
+    });
+    const delayed = both(s);
+    expect(delayed.map((v) => v.refreshState)).toEqual(['quota_delayed', 'quota_delayed']);
+    expect(delayed.map((v) => v.diagnostic?.code)).toEqual(['quota_delayed', 'quota_delayed']);
+    expect(delayed[0].diagnostic?.nextRefreshAt).toBe(delayed[1].diagnostic?.nextRefreshAt);
+    expect(delayed.every((v) => v.outbox === null)).toBe(true);
+    expect(s.prMonitor.due(129_000)).toEqual([]);
+    // Renewing a Watch confirms at once and adds no read inside the backoff.
+    startWatch(s, 'chat', id);
+    expect(s.prMonitor.due(129_000)).toEqual([]);
+    expect(s.prMonitor.read('ordinary:user', 'chat', id).diagnostic?.code).toBe('quota_delayed');
+    // A Watch-owned failure stays with that Watch only.
+    failAs(s, 'chat2', second, 200_000, {
+      code: 'authority_unavailable',
+      stage: 'read',
+      nextRefreshAt: null,
+    });
+    const [own, blocked] = both(s);
+    expect(blocked.subscription.lifecycle).toBe('unavailable');
+    expect(blocked.diagnostic?.code).toBe('authority_unavailable');
+    expect(own.subscription.lifecycle).toBe('watching');
+    expect(own.diagnostic?.code).toBe('quota_delayed');
+    // The PR stays due through the Watch that can still read it.
+    expect(s.prMonitor.due(9_999_999).map((sub) => sub.id)).toEqual([id]);
+  });
+
+  it('retires former owners of a PR taken over by another chat, leaving operator Watches', () => {
+    const s = twoWatches();
+    s.upsertSession({ sessionId: 'chat3' });
+    // chat2's Watch is the operator's own (Watch this PR), not an owner's.
+    startWatch(s, 'chat2', second, 'operator');
+    s.prMonitor.create('three', { ...input(), id: third, conversationId: 'chat3' });
+    startWatch(s, 'chat3', third);
+    publishAs(s, 'chat', id, 1000);
+    const retire = () =>
+      s.prMonitor.retireSuperseded({
+        operatorId: 'ordinary:user',
+        keep: { conversationId: 'chat3', subscriptionId: third },
+        now: 5000,
+        retire: (_view, authority) =>
+          authority.issuer.realm === 'standing' && authority.issuer.grantedBy === 'agent-publish',
+      });
+    expect(retire()).toEqual([{ subscriptionId: id, conversationId: 'chat' }]);
+    const former = s.prMonitor.projection('ordinary:user', 'chat', id);
+    expect(former.subscription.lifecycle).toBe('paused');
+    expect(former.watchRevokedAt).toBe(5000);
+    expect(former.supersededBy).toEqual({ conversationId: 'chat3', at: 5000 });
+    expect(former.outbox).toBeNull();
+    // Retired evidence still reads the shared observation.
+    expect(former.snapshot?.headSha).toBe(sha);
+    expect(s.prMonitor.read('ordinary:user', 'chat2', second).subscription.lifecycle).toBe(
+      'watching',
+    );
+    expect(retire()).toEqual([]);
+    // Its own chat starting it again replaces the retirement.
+    startWatch(s, 'chat', id);
+    expect(s.prMonitor.read('ordinary:user', 'chat', id).supersededBy).toBeNull();
+  });
+
+  it('migrates per-Watch observations to one shared observation keeping the freshest', () => {
+    const s = twoWatches();
+    const db = (s as unknown as { db: import('better-sqlite3').Database }).db;
+    const older = { ...snapshot, headSha: 'd'.repeat(40), observedAt: 1000 };
+    const newer = { ...snapshot, headSha: 'e'.repeat(40), observedAt: 2000 };
+    // Rows as stored before the shared observation existed: each Watch with
+    // its own snapshot, the fresher one stale in the other.
+    const legacy = (subscriptionId: string, snap: typeof snapshot, diagnostic: unknown) =>
+      db
+        .prepare(
+          `UPDATE pr_monitor_subscriptions SET data=json_set(data,'$.snapshot',json(?),
+             '$.subscription.lastSuccessfulRefreshAt',?,'$.subscription.nextRefreshAt',?,
+             '$.diagnostic',json(?),'$.refreshState',?) WHERE id=?`,
+        )
+        .run(
+          JSON.stringify(snap),
+          snap.observedAt,
+          snap.observedAt + 60_000,
+          JSON.stringify(diagnostic),
+          diagnostic ? 'quota_delayed' : 'current',
+          subscriptionId,
+        );
+    legacy(id, newer, null);
+    legacy(second, older, { code: 'quota_delayed', stage: 'read', nextRefreshAt: 61_000 });
+    db.prepare('DELETE FROM pr_monitor_observations').run();
+    expect(s.prMonitor.migrateSharedObservations()).toBe(1);
+    for (const view of both(s)) {
+      expect(view.snapshot?.headSha).toBe(newer.headSha);
+      expect(view.subscription.lastSuccessfulRefreshAt).toBe(2000);
+      expect(view.refreshState).toBe('current');
+      expect(view.diagnostic).toBeNull();
+    }
+    const stored = db
+      .prepare(`SELECT json_extract(data,'$.snapshot') snapshot FROM pr_monitor_subscriptions`)
+      .all() as { snapshot: string | null }[];
+    expect(stored.map((r) => r.snapshot)).toEqual([null, null]);
+    expect(s.prMonitor.sharedObservation('ordinary:user', 'repo-node', 'pr-node')).toMatchObject({
+      readerSubscriptionId: id,
+      nextRefreshAt: 61_000,
+    });
+    expect(s.prMonitor.migrateSharedObservations()).toBe(0);
+  });
+});

@@ -302,6 +302,24 @@ export function createApplicationPrMonitor(options: {
   });
   const observe = controller.reconcileDue;
   const closeController = controller.close;
+  // Former-owner retirement from stored state: at the first tick (rows that
+  // predate retirement) and then every ten minutes. No GitHub read.
+  let formerOwnersReconciledAt: number | null = null;
+  const reconcileFormerOwners = () => {
+    const now = options.now?.() ?? Date.now();
+    if (formerOwnersReconciledAt !== null && now - formerOwnersReconciledAt < 600_000) return;
+    formerOwnersReconciledAt = now;
+    try {
+      controller.retireLapsedFormerOwners(); // Logs per-PR failures itself.
+    } catch (error) {
+      log.error('PR Watch former-owner pass failed', {
+        stage: 'retire',
+        code: 'pr_watch_retire_pass_failed',
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
+  };
   return Object.assign(controller, {
     discovery,
     coverage,
@@ -310,6 +328,7 @@ export function createApplicationPrMonitor(options: {
      * then observe what is due. */
     reconcileDue: async () => {
       startupScope.tick(); // Owns and logs its own failures.
+      reconcileFormerOwners();
       try {
         coverage.sweep();
       } catch (error) {
