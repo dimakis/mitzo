@@ -143,7 +143,10 @@ it('allows a fresh prepared validation after 45 synthetic seconds without changi
   expect(validationError).toBeUndefined();
   expect(outwardError).toBeUndefined();
   expect(proof).toBeDefined();
-  expect(physical.reader).toHaveBeenCalledExactlyOnceWith(f.scope, { deadline: start + 60000 });
+  expect(physical.reader).toHaveBeenCalledExactlyOnceWith(f.scope, {
+    deadline: start + 60000,
+    carryPhysicalProof: true,
+  });
   expect(f.cas).not.toHaveBeenCalled();
 });
 

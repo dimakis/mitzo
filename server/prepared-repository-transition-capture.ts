@@ -162,6 +162,9 @@ export async function capturePreparedRepositoryTransition(
       try {
         reader = await capturePreparedRepositoryReader(scope, {
           deadline: Date.now() + preparedRepositoryValidationReadMs,
+          // Sequential task-identity reads: each helper's post-result owner
+          // proof also serves as the next helper's pre-spawn proof.
+          carryPhysicalProof: true,
         });
         current(adopting);
         const observed = await captureQualifiedLocalRepositoryTask(

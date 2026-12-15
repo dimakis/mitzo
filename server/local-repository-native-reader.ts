@@ -154,9 +154,20 @@ export async function captureLocalRepositoryReader(
   ownerSignal: AbortSignal,
   assertCurrentSync: () => void,
   revalidate: () => Promise<void>,
-  options: { deadline: number; beforePhysicalRead?(): Promise<void> },
+  options: {
+    deadline: number;
+    beforePhysicalRead?(): Promise<void>;
+    /** Explicit opt-in, see carriesPhysicalProof below. Never combined with a
+     * distinct beforePhysicalRead proof. */
+    carryPhysicalProof?: true;
+  },
 ): Promise<LocalRepositoryReadAuthority & { dispose(): Promise<void> }> {
   const deadline = options.deadline;
+  if (
+    options.carryPhysicalProof !== undefined &&
+    (options.carryPhysicalProof !== true || options.beforePhysicalRead !== undefined)
+  )
+    throw unavailable();
   const beforePhysicalRead = options.beforePhysicalRead ?? revalidate;
   let disposed = false;
   let closing: Promise<void> | undefined;
@@ -207,19 +218,21 @@ export async function captureLocalRepositoryReader(
   }
   const directory = scratch;
   const pending = new Set<Promise<unknown>>();
-  // Fencepost batching of the physical owner proof. When the pre-spawn proof is
-  // the same owner revalidation as the post-result proof, consecutive helpers
-  // would otherwise run that proof twice back to back: after helper k's result
-  // and again before helper k+1's spawn. Helper k's completed post-result proof
-  // is carried to exactly one next helper, so N sequential helpers need N+1
-  // proofs instead of 2N. The carried proof is consumed at the next helper's
-  // entry and is never reused. It is refused when another helper is in flight,
-  // after a helper failure, or once older than nativeReaderCarriedProofMs. Every helper still
-  // runs the synchronous fence (revocation, cancellation, deadline, policy and
-  // owner identity) and scratch custody immediately before spawn, and its own
-  // full post-result proof before any result is released. A distinct
-  // beforePhysicalRead proof (for example a credential check) is never carried.
-  const carriesPhysicalProof = options.beforePhysicalRead === undefined;
+  // Fencepost batching of the physical owner proof, for an explicit opt-in
+  // reader only (the completed-turn prepared-repository transition reader). Its
+  // pre-spawn proof is the same owner revalidation as its post-result proof, so
+  // consecutive helpers would otherwise run that proof twice back to back: after
+  // helper k's result and again before helper k+1's spawn. Helper k's completed
+  // post-result proof is carried to exactly one next helper, so N sequential
+  // helpers need N+1 proofs instead of 2N. The carried proof is consumed at the
+  // next helper's entry and is never reused. It is refused when another helper
+  // is in flight, after a helper failure, or when it is older than
+  // nativeReaderCarriedProofMs at the point of spawn (checked in beforeSpawnAsync,
+  // after sandbox setup). Every helper still runs the synchronous fence
+  // (revocation, cancellation, deadline, policy and owner identity) and scratch
+  // custody immediately before spawn, and its own full post-result proof before
+  // any result is released. Live tool, SDK and preparation readers do not opt in.
+  const carriesPhysicalProof = options.carryPhysicalProof === true;
   let carriedProofAt: number | undefined;
   const transport =
     (exclusions: readonly string[]): NativeFileHelperTransport =>
@@ -229,11 +242,7 @@ export async function captureLocalRepositoryReader(
         // offered to another helper.
         const carriedAt = carriedProofAt;
         carriedProofAt = undefined;
-        const carried =
-          carriesPhysicalProof &&
-          carriedAt !== undefined &&
-          pending.size === 0 &&
-          performance.now() - carriedAt <= nativeReaderCarriedProofMs;
+        const carriedAtEntry = carriesPhysicalProof && pending.size === 0 ? carriedAt : undefined;
         current();
         request.signal.throwIfAborted();
         custody.verify();
@@ -257,7 +266,12 @@ export async function captureLocalRepositoryReader(
           timeoutMs: Math.max(1, Math.min(request.timeoutMs, deadline - Date.now())),
           maxOutputBytes: request.maxOutputBytes,
           beforeSpawnAsync: async () => {
-            if (!carried) await beforePhysicalRead();
+            // The age bound applies at spawn, after the asynchronous sandbox setup.
+            if (
+              carriedAtEntry === undefined ||
+              performance.now() - carriedAtEntry > nativeReaderCarriedProofMs
+            )
+              await beforePhysicalRead();
             current();
           },
           beforeSpawn: () => {

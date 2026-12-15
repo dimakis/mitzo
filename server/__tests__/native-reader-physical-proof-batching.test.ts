@@ -39,7 +39,11 @@ type Fixture = {
 
 async function withReader(
   action: (f: Fixture) => Promise<void>,
-  options: { beforePhysicalRead?: () => Promise<void> } = {},
+  options: { beforePhysicalRead?: () => Promise<void>; carryPhysicalProof?: true } = {
+    carryPhysicalProof: true,
+  },
+  /** Runs inside the sandbox call, before beforeSpawnAsync (sandbox setup). */
+  setup: () => void = () => {},
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'native-reader-batching-')));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -64,6 +68,7 @@ async function withReader(
   });
   const holds: Array<{ entered: () => void; released: Promise<void> }> = [];
   vi.spyOn(sandbox, 'executeSandboxedCommand').mockImplementation(async (input) => {
+    setup();
     await input.beforeSpawnAsync?.();
     input.beforeSpawn?.();
     events.push('spawn');
@@ -183,6 +188,15 @@ darwin.each(['rewritten', 'symlinked'] as const)(
   },
 );
 
+darwin('never carries a proof for a reader that did not opt in', async () => {
+  // Live tool, SDK and preparation readers: both proofs run for every helper.
+  await withReader(async (f) => {
+    await f.read();
+    await f.read();
+    expect(f.events).toEqual(['proof', 'spawn', 'proof', 'proof', 'spawn', 'proof']);
+  }, {});
+});
+
 darwin('never carries a distinct pre-read proof', async () => {
   const beforePhysicalRead = vi.fn(async () => {});
   await withReader(
@@ -195,6 +209,15 @@ darwin('never carries a distinct pre-read proof', async () => {
     },
     { beforePhysicalRead },
   );
+});
+
+darwin('refuses an opt-in combined with a distinct pre-read proof', async () => {
+  await expect(
+    withReader(async () => {}, {
+      beforePhysicalRead: async () => {},
+      carryPhysicalProof: true,
+    }),
+  ).rejects.toThrow();
 });
 
 darwin('does not carry a proof across concurrent helpers', async () => {
@@ -226,4 +249,26 @@ darwin('runs a fresh pre-spawn proof once the carried proof is older than its bo
     await f.read();
     expect(f.events).toEqual(['proof', 'spawn', 'proof', 'proof', 'spawn', 'proof']);
   });
+});
+
+darwin('applies the age bound at spawn, after slow sandbox setup', async () => {
+  // Fresh at helper entry, stale by the time setup reaches the spawn hook.
+  let advance = false;
+  const base = performance.now();
+  await withReader(
+    async (f) => {
+      await f.read();
+      vi.spyOn(performance, 'now').mockImplementation(() =>
+        advance ? base + 3_600_000 : base + 1,
+      );
+      advance = false;
+      f.events.length = 0;
+      await f.read();
+      expect(f.events).toEqual(['proof', 'spawn', 'proof']);
+    },
+    { carryPhysicalProof: true },
+    () => {
+      advance = true;
+    },
+  );
 });
