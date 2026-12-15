@@ -213,6 +213,31 @@ export class PrMonitorStore {
       .get(id, operatorId, conversationId);
     return exists ? this.read(operatorId, conversationId, id) : undefined;
   }
+  /** Other chats' watching subscriptions of the same operator on the same PR
+   * (repository and PR node), with their current Watch authority. */
+  samePrWatches(
+    subscription: PrMonitorSubscription,
+  ): Array<{ conversationId: string; id: string; authority: PrMonitorAuthority | null }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT conversation_id, id FROM pr_monitor_subscriptions
+           WHERE operator_id=? AND repository_id=? AND pr_node_id=? AND id<>?
+             AND json_extract(data,'$.subscription.lifecycle')='watching'
+           ORDER BY id`,
+        )
+        .all(
+          subscription.operatorId,
+          subscription.github.repositoryId,
+          subscription.github.prNodeId,
+          subscription.id,
+        ) as Array<{ conversation_id: string; id: string }>
+    ).map((r) => ({
+      conversationId: r.conversation_id,
+      id: r.id,
+      authority: this.authority(r.id, 'pr-watch'),
+    }));
+  }
   projection(operatorId: string, conversationId: string, id: string): PrMonitorProjection {
     const view = this.read(operatorId, conversationId, id);
     const watch = view.subscription.watch ? this.authority(id, 'pr-watch') : null;

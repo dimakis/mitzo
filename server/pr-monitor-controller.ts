@@ -117,7 +117,11 @@ export type PrMonitorRenewal = {
   waiting: Array<{ subscriptionId: string; reason: PrMonitorRenewWaiting }>;
 };
 export type PrMonitorRenewWaiting =
-  'owner_login_unavailable' | 'connection_unavailable' | 'connection_busy' | 'renew_failed';
+  | 'owner_login_unavailable'
+  | 'connection_unavailable'
+  | 'connection_busy'
+  | 'covered_by_other_chat'
+  | 'renew_failed';
 type GrantedBy = 'agent-publish' | 'operator';
 /** Application-owned registration/observation only. No browser attachment, model
  * process or command is created to reconcile a retained explicit Watch. */
@@ -889,6 +893,37 @@ export function createPrMonitorController(options: Options) {
         connectionId: s.github.connectionId,
       });
     };
+    // A PR that moved to another owner chat keeps the old chat's lapsed Watch
+    // registered. Renewing it would wake both chats, so the passive tick leaves
+    // it lapsed while another chat holds a live Watch on the same PR. The old
+    // chat's own publish or push (activity) still renews it.
+    if (lapsed && !activity) {
+      const coveredBy = store.samePrWatches(s).find(
+        (peer) =>
+          peer.authority !== null &&
+          peer.authority.revokedAt === null &&
+          (peer.authority.expiresAt === null || peer.authority.expiresAt > now) &&
+          !store.pendingWatchRevocation(peer.id) &&
+          options.auth.isLoginCurrent({
+            id: peer.authority.issuer.authSessionId,
+            expiresAt: peer.authority.issuer.authExpiresAt,
+          }),
+      );
+      if (coveredBy) {
+        result.waiting.push({ subscriptionId: s.id, reason: 'covered_by_other_chat' });
+        if (reportedWaits.get(s.id) === 'covered_by_other_chat') return;
+        reportedWaits.set(s.id, 'covered_by_other_chat');
+        log.info('PR Watch not renewed: another chat holds a live Watch on this PR', {
+          stage: 'renew',
+          code: 'pr_watch_renew_skipped_covered',
+          subscriptionId: s.id,
+          conversationId: s.conversationId,
+          coveredBySubscriptionId: coveredBy.id,
+          coveredByConversationId: coveredBy.conversationId,
+        });
+        return;
+      }
+    }
     /** Still unusable: a parked Watch's next check moves forward (or, for a
      * changed connection, is no longer scheduled), so it is never shown as
      * due when nothing will run. */

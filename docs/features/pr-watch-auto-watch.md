@@ -61,6 +61,10 @@ The pass itself never reads GitHub and never widens scope:
   id, scope and grant; a new authority revision, so wakes blocked meanwhile
   are collected again. Evidence and baseline are kept. With no current login
   it waits and logs `pr_watch_renew_waiting` once.
+- **Moved PRs**: when another chat holds a live Watch on the same PR (the PR
+  moved to a new owner chat), the passive tick leaves the former owner's lapsed
+  Watch alone (`pr_watch_renew_skipped_covered`), so only one chat is woken.
+  The former owner's own publish or push still renews it.
 - **Audit**: every renewal writes a durable `pr_monitor_authority_audit` record
   in the same transaction (the Watch, authority revisions, both issuers with
   their logins, the reason `login_expired` | `login_revoked` |
