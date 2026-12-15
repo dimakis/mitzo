@@ -382,6 +382,12 @@ export function createSeatPrFeed(deps: {
       handOverSuperseded(key, chatId, view.supersededBy.conversationId);
       return;
     }
+    // Paused by PR Watch itself (retained evidence reached its bound), not by
+    // anyone stopping it: say so with the real code, like a lost Watch.
+    if (lifecycle === 'paused' && view.diagnostic?.code === 'retention_limit') {
+      markWatchLost(view, key, chatId);
+      return;
+    }
     // Deleted chat, or a Watch stopped on purpose: an open PR's row passes to
     // a live seat watcher or stays as watch-lost; a finished PR's row closes.
     if (lifecycle === 'removed' || lifecycle === 'paused') {

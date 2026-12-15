@@ -246,8 +246,14 @@ export const PR_MONITOR_SHARED_DIAGNOSTIC_CODES = [
   'incomplete',
   'quota_delayed',
 ] as const satisfies readonly PrMonitorDiagnostic['code'][];
-export const isSharedPrMonitorDiagnostic = (code: PrMonitorDiagnostic['code']) =>
-  (PR_MONITOR_SHARED_DIAGNOSTIC_CODES as readonly string[]).includes(code);
+/** A read failure of the PR itself (shared by every Watch of it). The same
+ * codes at the publish stage describe applying evidence to one Watch (for
+ * example an event conflict in its retained history) and stay with it. */
+export const isSharedPrMonitorDiagnostic = (
+  diagnostic: Pick<PrMonitorDiagnostic, 'code' | 'stage'>,
+) =>
+  diagnostic.stage === 'read' &&
+  (PR_MONITOR_SHARED_DIAGNOSTIC_CODES as readonly string[]).includes(diagnostic.code);
 export const PR_MONITOR_CAUSE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 export const PR_MONITOR_FIELD_PATTERN = /^[A-Za-z0-9_.[\]]{1,120}$/;
 /** Observation outbox only. Delivery owns command allocation and native receipts. */

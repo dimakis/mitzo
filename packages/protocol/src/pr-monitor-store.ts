@@ -61,7 +61,7 @@ const failureBackoff = (failureCount: number) =>
  * Stop) is shown instead of the shared PR freshness. */
 const ownBlocked = (view: PrMonitorObservation) =>
   view.refreshState === 'blocked' ||
-  (view.diagnostic !== null && !isSharedPrMonitorDiagnostic(view.diagnostic.code));
+  (view.diagnostic !== null && !isSharedPrMonitorDiagnostic(view.diagnostic));
 /** One Watch's share of a fanned-out publication, or why it was not applied. */
 export type PrMonitorFanout = {
   /** Every other watching Watch of the PR that took the observation. */
@@ -90,8 +90,11 @@ export class PrMonitorStore {
    * of its Watches holds (latest lastSuccessfulRefreshAt), so a Watch that
    * fell behind (for example waiting for quota) now shows the newer evidence.
    * Its read diagnostic moves with it; Watch-owned blockers stay on each
-   * Watch. Each Watch row then drops its copy. Idempotent: a PR that already
-   * has a shared row is left alone. Returns the PRs migrated.
+   * Watch. Watch rows are not rewritten: views read the shared row (compose),
+   * and each Watch row keeps a rollback copy of its last snapshot, which
+   * publishes keep current, so the previous release still reads them.
+   * Idempotent: a PR that already has a shared row is left alone. Returns the
+   * PRs migrated.
    */
   migrateSharedObservations(): number {
     return this.db.transaction(() => {
@@ -118,7 +121,7 @@ export class PrMonitorStore {
               b.snapshot!.observedAt - a.snapshot!.observedAt,
           )[0];
         const readDiagnostic =
-          freshest?.diagnostic && isSharedPrMonitorDiagnostic(freshest.diagnostic.code)
+          freshest?.diagnostic && isSharedPrMonitorDiagnostic(freshest.diagnostic)
             ? freshest.diagnostic
             : null;
         const due = views
@@ -143,17 +146,6 @@ export class PrMonitorStore {
           observations: Math.max(0, ...views.map((v) => v.counters.observations)),
           readerSubscriptionId: freshest?.subscription.id ?? null,
         });
-        for (const view of views) {
-          view.snapshot = null;
-          view.subscription.lastSuccessfulRefreshAt = null;
-          // A read diagnostic now lives on the shared row.
-          if (view.diagnostic && isSharedPrMonitorDiagnostic(view.diagnostic.code)) {
-            view.diagnostic = null;
-            view.refreshState = 'stale';
-            view.failureCount = 0;
-          }
-          this.save(view);
-        }
       }
       return groups.length;
     })();
@@ -733,6 +725,12 @@ export class PrMonitorStore {
         // quota or a rate limit: the subscription change never waits on, or
         // adds, a GitHub read the shared schedule would refuse.
         if (authority.revokedAt === null && !terminal) {
+          // A started Watch no longer carries a blocker it owned before (a
+          // Stop, a lapsed login, a lost connection, retention): the shared
+          // observation describes it until its next read, which a shared
+          // backoff may delay, so a stale blocker must not linger as Blocked.
+          view.diagnostic = null;
+          view.failureCount = 0;
           const shared = this.shared(view.subscription);
           if (shared.refreshState !== 'quota_delayed' && shared.refreshState !== 'backoff') {
             shared.nextRefreshAt = 0;
@@ -967,9 +965,11 @@ export class PrMonitorStore {
           }
         : null;
       s.snapshotRevision++;
-      // The snapshot and last success live on the shared observation only.
-      view.snapshot = null;
-      s.lastSuccessfulRefreshAt = null;
+      // Views read the snapshot and last success from the shared observation
+      // (compose). This copy only keeps the row readable by the previous
+      // release after a rollback; nothing in this release reads it.
+      view.snapshot = snapshot;
+      s.lastSuccessfulRefreshAt = snapshot.observedAt;
       s.nextRefreshAt = nextRefreshAt;
       if (snapshot.state !== 'open') s.lifecycle = snapshot.state;
       view.refreshState = 'current';
@@ -1009,7 +1009,7 @@ export class PrMonitorStore {
       };
       // A failed read of the PR itself is the PR's: it backs off once for
       // every Watch of it, and each watching Watch's wake state is invalidated.
-      if (isSharedPrMonitorDiagnostic(diagnostic.code)) {
+      if (isSharedPrMonitorDiagnostic(diagnostic)) {
         const shared = this.shared(view.subscription);
         shared.failureCount++;
         shared.lastAttemptAt = now;
@@ -1030,7 +1030,7 @@ export class PrMonitorStore {
           invalidate(target);
           target.subscription.nextRefreshAt = shared.nextRefreshAt;
           // A stale Watch-owned read diagnostic gives way to the shared one.
-          if (target.diagnostic && isSharedPrMonitorDiagnostic(target.diagnostic.code))
+          if (target.diagnostic && isSharedPrMonitorDiagnostic(target.diagnostic))
             target.diagnostic = null;
           this.save(target);
         }

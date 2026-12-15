@@ -34,6 +34,10 @@ vi.mock('../logger.js', async (importOriginal) => {
           prMonitorWarn.calls.push({ message, ...ctx });
           logger.warn(message, ctx);
         },
+        error: (message: string, ctx?: Record<string, unknown>) => {
+          prMonitorWarn.calls.push({ message, level: 'error', ...ctx });
+          logger.error(message, ctx);
+        },
       };
     },
   };
@@ -466,6 +470,73 @@ it('retires the former owner when another chat pushes the PR, and resumes it on 
   });
   expect(status('chat').watch.state).toBe('on');
   expect(status('chat2').watch.state).toBe('superseded');
+  await f.controller.close();
+});
+it('retires lapsed former-owner Watches from stored state under the newest live owner only', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const signIn = async () =>
+    (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  const watch = async (
+    chat: string,
+    auth: Awaited<ReturnType<typeof signIn>>,
+    grantedBy: 'agent-publish' | 'operator',
+  ) => {
+    f.store.upsertSession({ sessionId: chat });
+    now += 1000;
+    const registered = await f.controller.register(
+      auth,
+      chat,
+      { ...f.input, requestId: `register-${chat}` },
+      grantedBy,
+    );
+    return registered.projection.subscription.id;
+  };
+  const view = (chat: string, id: string) => f.store.prMonitor.read('ordinary:user', chat, id);
+  const [la, ld] = [await signIn(), await signIn()];
+  const a = await watch('chatA', la, 'agent-publish');
+  const d = await watch('chatD', ld, 'operator');
+  f.auth.revokeAuthSession(la);
+  f.auth.revokeAuthSession(ld);
+  // Every Watch of the PR is lapsed: no live owner, so nothing is retired.
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  const [lb, lc] = [await signIn(), await signIn()];
+  const b = await watch('chatB', lb, 'agent-publish');
+  const c = await watch('chatC', lc, 'agent-publish');
+  expect(f.controller.retireLapsedFormerOwners()).toBe(1);
+  // Only the lapsed agent-publish Watch goes, to the most recently granted owner.
+  expect(view('chatA', a)).toMatchObject({
+    supersededBy: { conversationId: 'chatC' },
+    subscription: { lifecycle: 'paused' },
+  });
+  // Live owners stay (which one owns the PR is not known from stored state),
+  // and an operator-granted Watch is the operator's, lapsed or not.
+  for (const [chat, id] of [
+    ['chatB', b],
+    ['chatC', c],
+    ['chatD', d],
+  ] as const) {
+    expect(view(chat, id).supersededBy ?? null).toBeNull();
+    expect(f.store.prMonitor.authority(id, 'pr-watch')?.revokedAt).toBeNull();
+  }
+  expect(view('chatB', b).subscription.lifecycle).toBe('watching');
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  // One PR's failure is logged and never stops the pass.
+  prMonitorWarn.calls.length = 0;
+  vi.spyOn(f.store.prMonitor, 'pullRequestWatches').mockImplementationOnce(() => {
+    throw Error('storage_failed');
+  });
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  expect(prMonitorWarn.calls).toContainEqual(
+    expect.objectContaining({
+      level: 'error',
+      code: 'pr_watch_retire_failed',
+      cause: 'storage_failed',
+      repository: 'owner/repo',
+      pr: 7,
+    }),
+  );
   await f.controller.close();
 });
 it('shows a lapsed operator Watch covered by another chat as watched elsewhere, never Renew', async () => {

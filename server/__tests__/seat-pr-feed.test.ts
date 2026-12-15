@@ -655,6 +655,25 @@ describe('PR Watch feed', () => {
     });
   });
 
+  it('labels a Watch PR Watch paused for retention with its real code, never as stopped', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('t', 1));
+    feed.observed(observation('w', 1));
+    const paused = observation('w', 1, {}, 'paused');
+    paused.diagnostic = { code: 'retention_limit', stage: 'publish', nextRefreshAt: null };
+    feed.observed(paused);
+    // Not handed over as if the owner stopped it: the owner keeps the row.
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', gateReady: false });
+    expect(queue('mitzo').entries[0]!.data.gateLabel).toMatch(
+      /^PR Watch lost \(retention_limit\)\./,
+    );
+    expect(store.history('mitzo', 'merge_queue').writes.at(-1)!.source).toBe(
+      'PR Watch: watch lost (retention_limit)',
+    );
+  });
+
   it('hands a stopped owner’s open PR to a live seat watcher, and closes a finished PR’s row', () => {
     term('mitzo', 't');
     worker('mitzo', 'w');

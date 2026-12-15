@@ -155,9 +155,14 @@ owner's lapsed Watch asked the operator to renew it while the new owner's was On
   Watch's own wake state. Watch rows keep the subscription, lifecycle, authority,
   head generation, events, outbox and Watch-owned blockers (authority, chat,
   connection, busy, retention), which a view shows instead of the shared state.
+  The same codes at the publish stage (applying evidence to one Watch, for
+  example an event conflict) stay with that Watch.
 - **Migration.** On open, a PR without a shared row takes the freshest complete
-  observation of its Watches (latest last success) and its read diagnostic; Watch
-  rows drop their copies. Idempotent.
+  observation of its Watches (latest last success) and its read diagnostic.
+  Idempotent and rollback-safe: Watch rows are not rewritten, and each publish
+  keeps a copy of the snapshot on every Watch it updates, which only the
+  previous release reads. Remove that copy once rollback past this release is
+  no longer needed.
 - **Owner change.** When a chat's push starts its Watch, other chats'
   agent-publish Watches of that PR are retired (authority revoked, `supersededBy`
   set) and their Merge queue rows pass to the new owner. Operator-granted Watches

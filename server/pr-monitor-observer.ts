@@ -666,19 +666,24 @@ export class PrMonitorObserver {
         ].includes(message)
           ? (message as PrMonitorDiagnostic['code'])
           : undefined;
+      // This Watch's retained evidence could not take the read (stage
+      // publish): a Watch-owned failure, like a sibling's in the fan-out,
+      // never the PR's shared read state.
       const failure =
         error instanceof ObservationFailure
           ? error
-          : new ObservationFailure(
-              known ?? 'incomplete',
-              known?.endsWith('unavailable') ? null : 60000,
-              known
-                ? knownFailureCause(error)
-                : {
-                    cause: 'unclassified',
-                    ...prMonitorIncompleteCause(error),
-                  },
-            );
+          : message === 'event_conflict'
+            ? new ObservationFailure('incomplete', 60000, { cause: 'event_conflict' })
+            : new ObservationFailure(
+                known ?? 'incomplete',
+                known?.endsWith('unavailable') ? null : 60000,
+                known
+                  ? knownFailureCause(error)
+                  : {
+                      cause: 'unclassified',
+                      ...prMonitorIncompleteCause(error),
+                    },
+              );
       try {
         const failed = this.options.store.fail({
           operatorId: s.operatorId,
@@ -712,7 +717,7 @@ export class PrMonitorObserver {
         // stop showing this Watch's evidence as current (the Merge queue marks
         // the row watch-lost) without waiting for a sync. Transient read
         // failures keep the Watch running and are not forwarded.
-        if (failed.subscription.lifecycle !== 'watching') this.notifyPublished(failed);
+        if (failed.subscription.lifecycle !== s.lifecycle) this.notifyPublished(failed);
       } catch (persistenceError) {
         if (lostCustody(persistenceError)) return;
         log.error('PR observation failure could not be persisted', {

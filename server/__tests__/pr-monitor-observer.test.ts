@@ -7,6 +7,26 @@ import {
   type PrMonitorReadPort,
 } from '../pr-monitor-observer.js';
 import { createPrMonitorGitHubReader } from '../pr-monitor-github.js';
+
+/** PR Watch warnings, recorded while still written through the real logger. */
+const observerWarn = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      if (module !== 'pr-monitor') return logger;
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          observerWarn.calls.push({ message, ...ctx });
+          logger.warn(message, ctx);
+        },
+      };
+    },
+  };
+});
 const id = '9c6bb0d4-081f-4f55-86f8-60c703452053',
   head = 'a'.repeat(40),
   base = 'b'.repeat(40);
@@ -483,4 +503,80 @@ it('backs off a primary rate-limit 403 until its reset instead of stopping the W
     ),
   ).toBeNull();
   expect(prMonitorRateLimitDelay({ status: 429, data: null }, 0)).toBe(60000);
+});
+/** An observer over the fixture's store that forwards to `published`. */
+function forwarding(f: ReturnType<typeof fixture>) {
+  const published = vi.fn();
+  const observer = new PrMonitorObserver({
+    store: f.store.prMonitor,
+    capture: () =>
+      Object.assign(() => undefined, {
+        authority: { scope: { githubPrincipalId: 'principal' } },
+      }) as never,
+    read: f.read,
+    reserve: () => undefined,
+    now: () => 1000,
+    eligibleAuthors: ['trusted'],
+    published,
+  });
+  return { observer, published };
+}
+it('forwards every Watch that took a shared read, and reports one that could not', async () => {
+  const f = fixture();
+  const { observer, published } = forwarding(f);
+  const sibling = { ...f.view(), subscription: { ...f.view().subscription, id: 'sibling' } };
+  const publishShared = f.store.prMonitor.publishShared.bind(f.store.prMonitor);
+  vi.spyOn(f.store.prMonitor, 'publishShared').mockImplementationOnce((input) => ({
+    view: publishShared(input).view,
+    fanout: {
+      siblings: [sibling],
+      failures: [{ subscriptionId: 'other', conversationId: 'chat2', code: 'event_conflict' }],
+    },
+  }));
+  observerWarn.calls.length = 0;
+  await observer.observe('ordinary:user', 'chat', id);
+  expect(published.mock.calls.map(([v]) => v.subscription.id)).toEqual([id, 'sibling']);
+  expect(observerWarn.calls).toContainEqual(
+    expect.objectContaining({
+      code: 'pr_watch_fanout_failed',
+      cause: 'event_conflict',
+      readerSubscriptionId: id,
+      subscriptionId: 'other',
+      conversationId: 'chat2',
+      repository: 'owner/repo',
+      pr: 1,
+    }),
+  );
+});
+it('keeps a conflict in this Watch’s own evidence on this Watch, never the shared read', async () => {
+  const f = fixture();
+  await f.observe();
+  vi.spyOn(f.store.prMonitor, 'publishShared').mockImplementationOnce(() => {
+    throw Error('event_conflict');
+  });
+  f.advance();
+  await f.observe();
+  expect(f.view().diagnostic).toMatchObject({
+    code: 'incomplete',
+    stage: 'publish',
+    cause: 'event_conflict',
+  });
+  // The PR's shared observation still describes the last good read.
+  expect(f.store.prMonitor.sharedObservation('ordinary:user', 'repo', 'pr')).toMatchObject({
+    refreshState: 'current',
+    diagnostic: null,
+  });
+});
+it('forwards a failure that ends observation, but not a transient one', async () => {
+  const f = fixture();
+  const { observer, published } = forwarding(f);
+  f.read.mockImplementationOnce(async () => ({ status: 403, data: null }));
+  await observer.observe('ordinary:user', 'chat', id);
+  expect(published).toHaveBeenCalledTimes(1);
+  expect(published.mock.calls[0]![0].subscription.lifecycle).toBe('unavailable');
+  const g = fixture();
+  const transient = forwarding(g);
+  g.read.mockImplementationOnce(async () => ({ status: 500, data: null }));
+  await transient.observer.observe('ordinary:user', 'chat', id);
+  expect(transient.published).not.toHaveBeenCalled();
 });

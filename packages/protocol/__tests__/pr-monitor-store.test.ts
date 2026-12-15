@@ -640,6 +640,110 @@ describe('one shared observation per pull request', () => {
     expect(s.prMonitor.due(9_999_999).map((sub) => sub.id)).toEqual([id]);
   });
 
+  it('renews a blocked Watch inside a shared backoff without leaving it Blocked', () => {
+    const s = twoWatches();
+    publishAs(s, 'chat', id, 1000);
+    // chat's login lapsed: its own read failed with a Watch-owned blocker.
+    failAs(s, 'chat', id, 2000, {
+      code: 'authority_unavailable',
+      stage: 'read',
+      nextRefreshAt: null,
+    });
+    // Then the PR's shared read backs off for quota.
+    failAs(s, 'chat2', second, 3000, {
+      code: 'quota_delayed',
+      stage: 'read',
+      nextRefreshAt: 3000 + 60_000,
+    });
+    expect(s.prMonitor.read('ordinary:user', 'chat', id).diagnostic?.code).toBe(
+      'authority_unavailable',
+    );
+    // Renew confirms at once; the Watch shows the shared state, not Blocked.
+    startWatch(s, 'chat', id);
+    const renewed = s.prMonitor.read('ordinary:user', 'chat', id);
+    expect(renewed.subscription.lifecycle).toBe('watching');
+    expect(renewed.diagnostic?.code).toBe('quota_delayed');
+    expect(renewed.refreshState).toBe('quota_delayed');
+    expect(renewed.failureCount).toBe(1);
+    expect(s.prMonitor.due(62_000)).toEqual([]);
+  });
+
+  it('keeps a failure applying evidence to one Watch on that Watch', () => {
+    const s = twoWatches();
+    publishAs(s, 'chat', id, 1000);
+    failAs(s, 'chat', id, 2000, {
+      code: 'incomplete',
+      stage: 'publish',
+      nextRefreshAt: 2000 + 60_000,
+      cause: 'event_conflict',
+    });
+    const [own, other] = both(s);
+    expect(own.diagnostic).toMatchObject({ code: 'incomplete', cause: 'event_conflict' });
+    expect(other.diagnostic).toBeNull();
+    expect(other.refreshState).toBe('current');
+    // The PR stays due through the other Watch.
+    expect(s.prMonitor.due(61_000).map((sub) => sub.id)).toEqual([second]);
+  });
+
+  it('reports a Watch that cannot take a shared read and pauses one past its retention bound', () => {
+    const s = twoWatches();
+    s.upsertSession({ sessionId: 'chat3' });
+    s.prMonitor.create('three', { ...input(), id: third, conversationId: 'chat3' });
+    startWatch(s, 'chat3', third);
+    publishAs(s, 'chat', id, 1000);
+    const db = (s as unknown as { db: import('better-sqlite3').Database }).db;
+    // chat2: its retained event for this finding has different evidence.
+    db.prepare(
+      `UPDATE pr_monitor_subscriptions SET data=json_set(data,'$.events[0].evidenceDigest',?) WHERE id=?`,
+    ).run('f'.repeat(64), second);
+    // chat3: its current head already holds the retention bound.
+    const own = s.prMonitor.read('ordinary:user', 'chat3', third);
+    const filler = Array.from({ length: 1000 }, (_, i) => ({
+      ...own.events[0]!,
+      id: `filler-${i}`.padEnd(64, '0'),
+      disposition: 'status_only',
+    }));
+    db.prepare(
+      `UPDATE pr_monitor_subscriptions SET data=json_set(data,'$.events',json(?)) WHERE id=?`,
+    ).run(JSON.stringify([...own.events, ...filler]), third);
+    const before = s.prMonitor.read('ordinary:user', 'chat2', second);
+    const sub = s.prMonitor.read('ordinary:user', 'chat', id).subscription;
+    const claim = s.prMonitor.leases.acquire(sub, 70_000)!;
+    let result: ReturnType<EventStore['prMonitor']['publishShared']>;
+    try {
+      result = s.prMonitor.publishShared({
+        claim,
+        now: () => 70_000,
+        operatorId: 'ordinary:user',
+        conversationId: 'chat',
+        subscriptionId: id,
+        expectedRevision: sub.revision,
+        expectedSnapshotRevision: sub.snapshotRevision,
+        snapshot: { ...snapshot, observedAt: 70_000 },
+        findings: [failure],
+        baseline: false,
+        assertCurrent: () => undefined,
+      });
+    } finally {
+      s.prMonitor.leases.release(claim);
+    }
+    expect(result.fanout.failures.sort((a, b) => a.code.localeCompare(b.code))).toEqual([
+      { subscriptionId: second, conversationId: 'chat2', code: 'event_conflict' },
+      { subscriptionId: third, conversationId: 'chat3', code: 'retention_limit' },
+    ]);
+    // The conflicting Watch keeps its previous wake state untouched.
+    const after = s.prMonitor.read('ordinary:user', 'chat2', second);
+    expect(after.subscription.snapshotRevision).toBe(before.subscription.snapshotRevision);
+    expect(after.events).toEqual(before.events);
+    // The full one is paused as its own read would pause it, and forwarded.
+    const paused = s.prMonitor.read('ordinary:user', 'chat3', third);
+    expect(paused.subscription.lifecycle).toBe('paused');
+    expect(paused.diagnostic).toMatchObject({ code: 'retention_limit', stage: 'publish' });
+    expect(result.fanout.siblings.map((v) => v.subscription.id)).toEqual([third]);
+    // The reader's own publish succeeded.
+    expect(result.view.subscription.lastSuccessfulRefreshAt).toBe(70_000);
+  });
+
   it('retires former owners of a PR taken over by another chat, leaving operator Watches', () => {
     const s = twoWatches();
     s.upsertSession({ sessionId: 'chat3' });
@@ -705,10 +809,14 @@ describe('one shared observation per pull request', () => {
       expect(view.refreshState).toBe('current');
       expect(view.diagnostic).toBeNull();
     }
+    // Watch rows are not rewritten: each keeps its own copy, so the previous
+    // release still reads them after a rollback.
     const stored = db
-      .prepare(`SELECT json_extract(data,'$.snapshot') snapshot FROM pr_monitor_subscriptions`)
-      .all() as { snapshot: string | null }[];
-    expect(stored.map((r) => r.snapshot)).toEqual([null, null]);
+      .prepare(
+        `SELECT json_extract(data,'$.snapshot.headSha') head FROM pr_monitor_subscriptions ORDER BY id`,
+      )
+      .all() as { head: string | null }[];
+    expect(stored.map((r) => r.head).sort()).toEqual([older.headSha, newer.headSha].sort());
     expect(s.prMonitor.sharedObservation('ordinary:user', 'repo-node', 'pr-node')).toMatchObject({
       readerSubscriptionId: id,
       nextRefreshAt: 61_000,
