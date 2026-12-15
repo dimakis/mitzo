@@ -680,7 +680,7 @@ export class PrMonitorObserver {
                   },
             );
       try {
-        this.options.store.fail({
+        const failed = this.options.store.fail({
           operatorId: s.operatorId,
           conversationId: s.conversationId,
           subscriptionId: s.id,
@@ -707,6 +707,12 @@ export class PrMonitorObserver {
           subscriptionId: s.id,
           conversationId: s.conversationId,
         });
+        // A failure that ended observation (lost connection, authority or
+        // chat; retention) is forwarded at once, so owner-keyed consumers
+        // stop showing this Watch's evidence as current (the Merge queue marks
+        // the row watch-lost) without waiting for a sync. Transient read
+        // failures keep the Watch running and are not forwarded.
+        if (failed.subscription.lifecycle !== 'watching') this.notifyPublished(failed);
       } catch (persistenceError) {
         if (lostCustody(persistenceError)) return;
         log.error('PR observation failure could not be persisted', {

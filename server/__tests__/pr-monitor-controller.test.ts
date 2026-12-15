@@ -16,6 +16,8 @@ import { SessionPromptService } from '../session-prompt-service.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { SeatStore } from '../seat-store.js';
+import { createSeatPrFeed } from '../seat-pr-feed.js';
 
 /** PR Watch warnings, recorded while still written through the real logger. */
 const prMonitorWarn = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
@@ -1245,6 +1247,52 @@ it('resumes a Watch stranded by an earlier repository addition at startup', asyn
   expect(f.read).toHaveBeenCalled();
   expect(f.store.prMonitor.read('ordinary:user', chat, id).refreshState).toBe('current');
   await f.controller.close();
+});
+// Incident pr-watch-dropped-on-connection-scope-change-2026-12-15: adding a
+// repository stranded every Watch of the shared connection and the Merge queue
+// closed the rows of PRs that were still open.
+it('keeps an open PR’s Merge queue row through a repository addition, strand and re-pin', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const dir = mkdtempSync(join(tmpdir(), 'pr-watch-scope-queue-'));
+  directories.push(dir);
+  const seats = new SeatStore(join(dir, 'seats.db'), () => now);
+  try {
+    seats.seedDefaultSeats();
+    seats.registerWorker({
+      seatId: 'mitzo',
+      chatId: 'chat',
+      role: 'implementer',
+      requestId: randomUUID(),
+    });
+    const feed = createSeatPrFeed({ seats });
+    const f = await fixture(':memory:', { published: (view) => feed.observed(view) });
+    const row = () => seats.ledger('mitzo', 'merge_queue').entries[0];
+    const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+    await observeAll(f, 1);
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat', pr: { number: 7 } });
+    // The repository is added and an observation runs before the re-pin.
+    f.addRepository('owner/other');
+    now += 20 * 60_000;
+    await observeAll(f, 1);
+    expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe(
+      'unavailable',
+    );
+    // The open PR keeps its row, as watch-lost and never gate-ready.
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat', gateReady: false });
+    expect(row()?.data.gateLabel).toMatch(/^PR Watch lost/);
+    // The re-pin resumes it and the next observation restores the row.
+    expect(f.controller.reconcileConnectionScope('scope_extended', connectionId)).toMatchObject({
+      resumed: [id],
+    });
+    now += 20 * 60_000;
+    await observeAll(f, 1);
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat' });
+    expect(row()?.data.gateLabel).not.toMatch(/^PR Watch lost/);
+    await f.controller.close();
+  } finally {
+    seats.close();
+  }
 });
 it('still refuses a Watch whose connection changed by more than an added repository', async () => {
   let now = Date.now();
