@@ -6787,6 +6787,7 @@ export class CodexConversationStore {
   close() {
     this.liveThreadStoreClosed = true;
     this.liveThreadObservers.clear();
+    this.hotReadStatements.clear();
     this.db.close();
   }
 }

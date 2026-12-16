@@ -227,7 +227,12 @@ it('keeps statement ownership per database/account and refuses warm reads after 
   expect(first.store.commandStatus('chat', binding, 'command')).toBe('failed');
   expect(second.store.commandStatus('chat', second.binding, 'command')).toBe('running');
   expect(() => second.store.read('chat', binding)).toThrow(/binding/);
+  const statements = (first.store as unknown as { hotReadStatements: Map<string, unknown> })
+    .hotReadStatements;
+  expect(statements.size).toBeGreaterThan(0);
   first.store.close();
+  // No compiled program outlives its connection.
+  expect(statements.size).toBe(0);
   expect(() => first.store.read('chat', binding)).toThrow(/not open|closed/);
   const reopened = new CodexConversationStore(first.path);
   try {
