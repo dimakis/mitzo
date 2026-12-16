@@ -532,6 +532,18 @@ const hotReadSql = {
   nativeTurnTarget:
     'SELECT status,attempt,native_turns FROM codex_commands WHERE conversation_id=? AND id=?',
   commandStatus: 'SELECT status FROM codex_commands WHERE conversation_id=? AND id=?',
+  // Owner-fence reads (chat admission's primary-source assert and the bootstrap
+  // selection fence run these on every synchronous check).
+  pendingThreadDispatch: 'SELECT 1 FROM codex_pending_thread_dispatches WHERE conversation_id=?',
+  commands:
+    'SELECT input,status,attempt FROM codex_commands WHERE conversation_id=? ORDER BY sequence',
+  pendingModelSelections: `SELECT json_extract(input,'$.model') AS model,
+      json_extract(input,'$.reasoningEffort') AS thinking FROM codex_commands
+      WHERE conversation_id=? AND status IN ('queued','running') ORDER BY sequence`,
+  nativeExecutionHistory:
+    'SELECT native_execution_history FROM codex_commands WHERE conversation_id=? AND id=?',
+  latestStartedCommand: `SELECT id,status,attempt,native_turns FROM codex_commands
+      WHERE conversation_id=? AND status!='queued' ORDER BY sequence DESC LIMIT 1`,
   pendingNativeHostTool: `SELECT t.command_id AS commandId,
         t.turn_id AS turnId,t.tool_name AS toolName,t.request_hash AS requestHash,
         t.result_content AS resultContent,t.result_is_error AS resultIsError,c.attempt
@@ -1890,11 +1902,7 @@ export class CodexConversationStore {
   }
   assertNoPendingThreadDispatch(id: string, b: AccountBinding) {
     this.read(id, b);
-    if (
-      this.db
-        .prepare('SELECT 1 FROM codex_pending_thread_dispatches WHERE conversation_id=?')
-        .get(id)
-    )
+    if (this.hotReadStatement('pendingThreadDispatch').get(id))
       throw new Error('Codex pending provider thread dispatch requires explicit recovery');
   }
   rejectThreadReplacementDispatch(
@@ -4148,11 +4156,11 @@ export class CodexConversationStore {
   commands(id: string, b: AccountBinding): CodexCommand[] {
     this.read(id, b);
     return (
-      this.db
-        .prepare(
-          'SELECT input,status,attempt FROM codex_commands WHERE conversation_id=? ORDER BY sequence',
-        )
-        .all(id) as { input: string; status: CodexCommand['status']; attempt: number }[]
+      this.hotReadStatement('commands').all(id) as {
+        input: string;
+        status: CodexCommand['status'];
+        attempt: number;
+      }[]
     ).map((row) => ({
       ...CommandInput.parse(JSON.parse(row.input)),
       status: row.status,
@@ -4190,13 +4198,7 @@ export class CodexConversationStore {
     binding: AccountBinding,
   ): Array<{ model: string; thinking: string | null }> {
     this.read(id, binding);
-    const rows = this.db
-      .prepare(
-        `SELECT json_extract(input,'$.model') AS model,
-      json_extract(input,'$.reasoningEffort') AS thinking FROM codex_commands
-      WHERE conversation_id=? AND status IN ('queued','running') ORDER BY sequence`,
-      )
-      .all(id);
+    const rows = this.hotReadStatement('pendingModelSelections').all(id);
     return z
       .array(
         z.strictObject({
@@ -4490,11 +4492,8 @@ export class CodexConversationStore {
     commandId: string,
   ): CodexNativeExecutionReceipt[] {
     this.read(id, b);
-    const row = this.db
-      .prepare(
-        'SELECT native_execution_history FROM codex_commands WHERE conversation_id=? AND id=?',
-      )
-      .get(id, commandId) as { native_execution_history: string | null } | undefined;
+    const row = this.hotReadStatement('nativeExecutionHistory').get(id, commandId) as
+      { native_execution_history: string | null } | undefined;
     return row ? this.nativeExecutions(row.native_execution_history) : [];
   }
   readNativeExecution(
@@ -4908,12 +4907,7 @@ export class CodexConversationStore {
   ) {
     const state = this.read(id, binding);
     if ((!queuedRecovery && state.recovery) || this.pendingThreadOwnership(id, binding)) return;
-    const row = this.db
-      .prepare(
-        `SELECT id,status,attempt,native_turns FROM codex_commands
-      WHERE conversation_id=? AND status!='queued' ORDER BY sequence DESC LIMIT 1`,
-      )
-      .get(id) as
+    const row = this.hotReadStatement('latestStartedCommand').get(id) as
       { id: string; status: string; attempt: number; native_turns: string | null } | undefined;
     if (!row || row.status !== 'completed') return;
     const turns = this.nativeTurns(row.native_turns).filter((turn) => turn.attempt === row.attempt);

@@ -289,7 +289,9 @@ export async function captureLocalRepositoryReader(
     ),
     capturePreparationObjectStore: async (source, objectFormat) => {
       await authorize(source.rootPath);
-      await revalidate();
+      // Only private scratch setup precedes the helper. Its transport runs the
+      // full physical owner proof in beforeSpawnAsync, immediately before spawn,
+      // and again after the result; a separate proof here duplicated the first.
       current();
       custody.verify();
       const rootPath = await mkdtemp(join(directory, 'objects-'));
