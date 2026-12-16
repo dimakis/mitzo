@@ -2,9 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { codexNativeExecutionPolicy } from '../codex-native-execution-policy.js';
-import { withPreparedRepositoryBarrierReadScope } from '../prepared-repository-barrier-read.js';
-import { capturePreparedRepositoryReader } from '../local-repository-native-read.js';
+import { captureLocalRepositoryReader } from '../local-repository-native-reader.js';
 import type { LocalRepositoryReadAuthority } from '../local-repository-read-access.js';
 import { FrozenHostCodexExecutable } from '../frozen-host-codex-executable.js';
 import * as sandbox from '../sandboxed-command.js';
@@ -33,6 +31,8 @@ type Fixture = {
   capture(): Promise<unknown>;
   /** Runs inside the sandbox call after scratch setup, before the pre-spawn proof. */
   beforeProof(action: () => void | Promise<void>): void;
+  /** Runs at the end of the next physical proof, after it passed. */
+  duringProof(action: () => void | Promise<void>): void;
   /** Holds the next spawned helper until released. */
   holdNextSpawn(): { entered: Promise<void>; release(): void };
   outcome(next: Outcome): void;
@@ -56,17 +56,9 @@ async function withReader(action: (f: Fixture) => Promise<void>) {
   let live = true,
     physicalLive = true,
     outcome: Outcome = 'ok';
-  const before: Array<() => void | Promise<void>> = [];
+  const before: Array<() => void | Promise<void>> = [],
+    during: Array<() => void | Promise<void>> = [];
   const holds: Array<{ entered: () => void; released: Promise<void> }> = [];
-  const policy = codexNativeExecutionPolicy({
-    bindingRevision: 'fixture',
-    mode: 'agent',
-    cwd: workspace,
-    readableRoots: ['/'],
-    writableRoots: [workspace],
-    deniedRoots: [join(root, 'denied')],
-    writeProtectedRoots: [],
-  });
   vi.spyOn(sandbox, 'executeSandboxedCommand').mockImplementation(async (input) => {
     for (const run of before.splice(0)) await run();
     await input.beforeSpawnAsync?.();
@@ -84,61 +76,64 @@ async function withReader(action: (f: Fixture) => Promise<void>) {
       isError: outcome === 'isError',
     } as Awaited<ReturnType<typeof sandbox.executeSandboxedCommand>>;
   });
-  await withPreparedRepositoryBarrierReadScope(
-    policy,
-    'fixture',
-    {
-      signal: new AbortController().signal,
-      selectedPolicy: () => policy,
-      assertCurrentSync: () => {
-        if (!live) throw Error('Original owner revoked');
-        executable.assertCurrent();
-      },
-      revalidate: async () => {
-        events.push('proof');
-        if (!physicalLive) throw Error('Physical owner revoked');
-      },
+  // The reader's own guards, without an owner wrapper that adds fences of its
+  // own around the physical proof (production owners do; that is extra depth).
+  const reader = await captureLocalRepositoryReader(
+    Object.freeze({
+      readableRoots: Object.freeze(['/']),
+      workspaceRoots: Object.freeze([workspace]),
+      deniedRoots: Object.freeze([join(root, 'denied')]),
+    }),
+    new AbortController().signal,
+    () => {
+      if (!live) throw Error('Original owner revoked');
+      executable.assertCurrent();
     },
-    async (scope) => {
-      const reader = await capturePreparedRepositoryReader(scope, {
-        deadline: Date.now() + 15000,
-      });
-      try {
-        events.length = 0;
-        await action({
-          reader,
-          root,
-          source,
-          events,
-          revoke: () => {
-            live = false;
-          },
-          revokePhysical: () => {
-            physicalLive = false;
-          },
-          capture: () =>
-            reader.capturePreparationObjectStore!(
-              { rootPath: common, identity: { dev: '1', ino: '2' } },
-              'sha1',
-            ),
-          beforeProof: (run) => {
-            before.push(run);
-          },
-          holdNextSpawn: () => {
-            let entered!: () => void, release!: () => void;
-            const enteredPromise = new Promise<void>((resolve) => (entered = resolve));
-            holds.push({ entered, released: new Promise<void>((resolve) => (release = resolve)) });
-            return { entered: enteredPromise, release };
-          },
-          outcome: (next) => {
-            outcome = next;
-          },
-        });
-      } finally {
-        await reader.dispose();
-      }
+    async () => {
+      events.push('proof');
+      if (!physicalLive) throw Error('Physical owner revoked');
+      // Lands after the physical proof passed, before it returns.
+      for (const run of during.splice(0)) await run();
     },
+    { deadline: Date.now() + 15000 },
   );
+  try {
+    events.length = 0;
+    await action({
+      reader,
+      root,
+      source,
+      events,
+      revoke: () => {
+        live = false;
+      },
+      revokePhysical: () => {
+        physicalLive = false;
+      },
+      capture: () =>
+        reader.capturePreparationObjectStore!(
+          { rootPath: common, identity: { dev: '1', ino: '2' } },
+          'sha1',
+        ),
+      duringProof: (run) => {
+        during.push(run);
+      },
+      beforeProof: (run) => {
+        before.push(run);
+      },
+      holdNextSpawn: () => {
+        let entered!: () => void, release!: () => void;
+        const enteredPromise = new Promise<void>((resolve) => (entered = resolve));
+        holds.push({ entered, released: new Promise<void>((resolve) => (release = resolve)) });
+        return { entered: enteredPromise, release };
+      },
+      outcome: (next) => {
+        outcome = next;
+      },
+    });
+  } finally {
+    await reader.dispose();
+  }
 }
 
 const darwin = it.runIf(process.platform === 'darwin');
@@ -185,6 +180,29 @@ darwin.each(['rewritten', 'symlinked'] as const)(
       });
       await expect(f.capture()).rejects.toThrow();
       expect(spawns(f.events)).toBe(0);
+    });
+  },
+);
+
+darwin.each(['revoked', 'rewritten', 'symlinked'] as const)(
+  'refuses an owner %s while the pre-spawn physical proof completes',
+  async (kind) => {
+    await withReader(async (f) => {
+      // The physical proof itself passed; only the synchronous fence that
+      // follows it (and the one immediately before spawn) can refuse.
+      f.duringProof(async () => {
+        if (kind === 'revoked') f.revoke();
+        else if (kind === 'rewritten')
+          await writeFile(f.source, Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 3, 2, 1]));
+        else {
+          const moved = join(f.root, 'codex-original');
+          await writeFile(moved, Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 1, 2, 3]), { mode: 0o755 });
+          await rm(f.source);
+          await symlink(moved, f.source);
+        }
+      });
+      await expect(f.capture()).rejects.toThrow();
+      expect(f.events).toEqual(['proof']);
     });
   },
 );
