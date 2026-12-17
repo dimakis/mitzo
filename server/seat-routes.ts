@@ -28,6 +28,7 @@ import { seatMayUseProfile, SeatTelosItemError, type SeatTelosItems } from './se
 import type { SeatRotationService } from './seat-rotation.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import { createLogger } from './logger.js';
+import { withSpan } from './tracing.js';
 
 const log = createLogger('seat-routes');
 const seatParams = z.object({ id: z.string().min(1).max(80) });
@@ -73,6 +74,12 @@ export interface SeatRouteDeps {
   bindingDecided?(request: SeatBindingRequest): void;
   /** Automatic term rotation, once the prompt queue it moves check-ins in runs. */
   rotation?(): SeatRotationService | undefined;
+  /**
+   * Run one synchronous read over several seats with one shared live-runtime
+   * snapshot, in a span named `name` (seat-runtime-snapshot.ts), so the seat
+   * list computes the session overview once rather than once per seat.
+   */
+  runtimeScope?<T>(name: string, read: () => T): T;
 }
 
 /** The interactive operator login of this request (set by operatorAuth). */
@@ -82,6 +89,9 @@ function operatorLogin(res: Parameters<RequestHandler>[1]): AuthSession | null {
 }
 
 function summary(deps: SeatRouteDeps, id: string): SeatSummary {
+  return withSpan('seat.summary', {}, () => seatSummary(deps, id));
+}
+function seatSummary(deps: SeatRouteDeps, id: string): SeatSummary {
   const seat = deps.seats.seat(id);
   return {
     seat,
@@ -240,9 +250,9 @@ export function seatRouter(deps: SeatRouteDeps) {
   router.get('/', (req, res) => {
     try {
       const includeArchived = req.query.include === 'archived';
-      res.json({
-        seats: deps.seats.seats({ includeArchived }).map((seat) => summary(deps, seat.id)),
-      });
+      const list = () =>
+        deps.seats.seats({ includeArchived }).map((seat) => summary(deps, seat.id));
+      res.json({ seats: deps.runtimeScope ? deps.runtimeScope('seat.list', list) : list() });
     } catch (error) {
       fail(res, error, 'seat_list');
     }
@@ -306,6 +316,17 @@ export function seatRouter(deps: SeatRouteDeps) {
           request,
         });
       let result: SeatBindingRequest['result'] = null;
+      // The chat came to hold the binding another way while the card waited:
+      // approving resolves the card instead of failing on the existing membership.
+      if (
+        body.data.decision === 'approve' &&
+        deps.seats.holdsBinding(request.seat, request.chatId, request.role)
+      ) {
+        const resolved = deps.seats.resolveAlreadyBound(request.id);
+        settled(resolved);
+        deps.changed?.(resolved.seat);
+        return res.json(resolved);
+      }
       if (body.data.decision === 'approve') {
         if (request.role === 'term') {
           const seat = deps.seats.seat(request.seat);

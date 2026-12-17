@@ -5,9 +5,10 @@ import type { Logger } from './logger.js';
 
 /**
  * Bounds what one authenticated frame can make the server buffer (ws defaults
- * to 100 MiB). The value is the product decision recorded on
- * `CHAT_MAX_WS_FRAME_BYTES`; ws closes a larger frame with 1009, and the client
- * refuses such a command before sending it.
+ * to 100 MiB, below the composer's maximum send). The value is the product
+ * decision recorded on `CHAT_MAX_WS_FRAME_BYTES`, derived from the composer
+ * budgets; ws closes a larger frame with 1009, and the client refuses such a
+ * command before sending it.
  */
 export const CHAT_WS_MAX_PAYLOAD_BYTES = CHAT_MAX_WS_FRAME_BYTES;
 
