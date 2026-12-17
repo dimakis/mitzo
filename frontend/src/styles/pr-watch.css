@@ -188,6 +188,27 @@
 .pr-watch-control-text > .workspace-muted {
   font-size: var(--text-sm);
 }
+/* Watch: state as text, then actions named for what they do (full row on phones). */
+.pr-watch-control-state {
+  font-size: var(--text-sm);
+  color: var(--color-muted);
+}
+.pr-watch-control-state[data-state='on'] {
+  color: var(--color-text);
+}
+.pr-watch-control-state[data-state='expired'] {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+.pr-watch-control-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.pr-watch-control-actions > button {
+  min-height: var(--control-height);
+}
 .pr-watch-switch {
   min-width: 6.5rem;
   min-height: var(--control-height);

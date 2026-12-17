@@ -1087,11 +1087,67 @@ describe('SseConnection', () => {
       }
     });
 
-    it('keeps the fast deadline for an idle probe whose POST has not settled', async () => {
+    it('keeps a healthy stream whose idle probe POST settles after one second', async () => {
+      // Busy host: the probe POST itself takes 4 s (CI job 148393023081 logged
+      // 2.7-4.1 s API requests when the old 1 s bound reset the stream).
+      let settle!: (value: { ok: boolean }) => void;
+      const p = idleProbe(() => new Promise((resolve) => (settle = resolve)));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(p.replaced()).toBe(false);
+        settle({ ok: true });
+        await vi.advanceTimersByTimeAsync(2000);
+        p.es._emit('message', { type: '_probe', nonce: p.nonce() });
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(p.replaced()).toBe(false);
+        expect(MockEventSource.instances).toHaveLength(1);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('replaces an idle probe whose POST never settles after one interval', async () => {
       const p = idleProbe(() => new Promise(() => {}));
       try {
         await vi.advanceTimersByTimeAsync(10_000);
-        await vi.advanceTimersByTimeAsync(1000);
+        await vi.advanceTimersByTimeAsync(9_900);
+        expect(p.replaced()).toBe(false);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('replaces immediately when a slow idle probe POST is finally refused', async () => {
+      let settle!: (value: { ok: boolean }) => void;
+      const p = idleProbe(() => new Promise((resolve) => (settle = resolve)));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(p.replaced()).toBe(false);
+        settle({ ok: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(p.replaced()).toBe(true);
+      } finally {
+        p.conn.disconnect();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('restores the fast deadline when a foreground transition joins an unsettled idle probe', async () => {
+      const p = idleProbe(() => new Promise(() => {}));
+      try {
+        await vi.advanceTimersByTimeAsync(10_000);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(p.replaced()).toBe(false);
+        p.doc.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(900);
+        expect(p.replaced()).toBe(false);
+        await vi.advanceTimersByTimeAsync(200);
         expect(p.replaced()).toBe(true);
       } finally {
         p.conn.disconnect();

@@ -42,7 +42,9 @@ export interface SessionPromptPrWake {
 export interface SessionPromptDelivery {
   id: string;
   commandId: string;
-  kind: 'timer' | 'agent' | 'pr-monitor';
+  /** `rotation`: Mitzo's own host prompt to a worker being rotated (its flush),
+   * under an id the rotation derives; never moved with the worker's check-ins. */
+  kind: 'timer' | 'agent' | 'pr-monitor' | 'rotation';
   timerId: string | null;
   timerRevision: number | null;
   manual: boolean;
@@ -50,6 +52,10 @@ export interface SessionPromptDelivery {
   recipientSessionId: string;
   text: string;
   workId: string | null;
+  /** 'mitzo': Mitzo wrote this agent delivery about `senderSessionId` (for
+   * example a chat it started that stopped). That chat did not send it, and
+   * the recipient is not invited to reply to it. */
+  attribution?: 'mitzo';
   /** 'blocked' is only recorded for PR wakes refused before admission. */
   state: 'pending' | 'dispatching' | 'accepted' | 'failed' | 'uncertain' | 'cancelled' | 'blocked';
   error: string | null;
@@ -443,10 +449,30 @@ export class SessionPromptStore {
     senderSessionId: string,
     now = Date.now(),
   ): SessionPromptDelivery {
+    return this.queueMessage(raw, auth, senderSessionId, undefined, now);
+  }
+  /** A Mitzo notice to another chat about `aboutSessionId`, queued and
+   * delivered like an agent message but attributed to Mitzo, not that chat. */
+  notice(
+    raw: unknown,
+    auth: AuthSession,
+    aboutSessionId: string,
+    now = Date.now(),
+  ): SessionPromptDelivery {
+    return this.queueMessage(raw, auth, aboutSessionId, 'mitzo', now);
+  }
+  private queueMessage(
+    raw: unknown,
+    auth: AuthSession,
+    senderSessionId: string,
+    attribution: SessionPromptDelivery['attribution'],
+    now: number,
+  ): SessionPromptDelivery {
     const input = SessionMessageSendSchema.parse(raw);
     if (input.sessionId === senderSessionId)
       throw new SessionPromptError('Select another session.', 422);
-    return this.request(input.requestId, ['message', input, senderSessionId], () => {
+    const operation = attribution ? 'notice' : 'message';
+    return this.request(input.requestId, [operation, input, senderSessionId], () => {
       this.assertSessionOpen(input.sessionId);
       this.assertSessionOpen(senderSessionId);
       const id = randomUUID();
@@ -461,6 +487,7 @@ export class SessionPromptStore {
         recipientSessionId: input.sessionId,
         text: input.text,
         workId: input.workId ?? null,
+        ...(attribution ? { attribution } : {}),
         state: 'pending',
         error: null,
         createdAt: now,
@@ -469,6 +496,60 @@ export class SessionPromptStore {
       this.saveDelivery(delivery);
       return delivery;
     });
+  }
+  /**
+   * Mitzo's own host prompt to a worker being rotated (its flush). The id is
+   * the rotation's derived delivery id, exactly: the worker's hold exempts
+   * that id. Idempotent per id; a chat being removed is refused.
+   */
+  enqueueRotation(
+    input: { id: string; recipientSessionId: string; text: string; auth: AuthSession },
+    now = Date.now(),
+  ): SessionPromptDelivery {
+    return this.db
+      .transaction(() => {
+        const existing = this.db
+          .prepare('SELECT data FROM session_prompt_deliveries WHERE id=?')
+          .get(input.id) as JsonRow | undefined;
+        if (existing) return JSON.parse(existing.data) as SessionPromptDelivery;
+        this.assertSessionOpen(input.recipientSessionId);
+        const delivery: SessionPromptDelivery = {
+          id: input.id,
+          commandId: `session-prompt:${input.id}`,
+          kind: 'rotation',
+          timerId: null,
+          timerRevision: null,
+          manual: false,
+          senderSessionId: null,
+          recipientSessionId: input.recipientSessionId,
+          text: input.text,
+          workId: null,
+          state: 'pending',
+          error: null,
+          createdAt: now,
+          auth: { ...input.auth },
+        };
+        this.saveDelivery(delivery);
+        return delivery;
+      })
+      .immediate();
+  }
+  /** End a rotation prompt that has not started; a started one is left alone. */
+  cancelRotation(id: string, reason: string): boolean {
+    return this.db
+      .transaction(() => {
+        const row = this.db
+          .prepare('SELECT data FROM session_prompt_deliveries WHERE id=?')
+          .get(id) as JsonRow | undefined;
+        if (!row) return false;
+        const delivery = JSON.parse(row.data) as SessionPromptDelivery;
+        if (delivery.kind !== 'rotation' || delivery.state !== 'pending') return false;
+        delivery.state = 'cancelled';
+        delivery.error = reason;
+        this.saveDelivery(delivery);
+        return true;
+      })
+      .immediate();
   }
   /** Read-only: event ids not yet recorded for this subscription. Returns none
    * while an earlier wake for the same head generation and Watch revision is
@@ -675,11 +756,22 @@ export class SessionPromptStore {
   }
   /** Shutdown interrupted an attempt that admitted nothing: keep it queued,
    * unchanged, for the next process. No retry is consumed. */
-  requeue(id: string): boolean {
+  /**
+   * `heldWorker`: the recipient became held for its rotation after the claim
+   * and the caller proved nothing was admitted. A PR wake may then return to
+   * the queue too: its next dispatch re-runs the PR fence, so a wake that went
+   * stale meanwhile is still cancelled there, and otherwise it follows the
+   * worker's subscription to the successor instead of failing for good.
+   */
+  requeue(id: string, options: { heldWorker?: boolean } = {}): boolean {
     return this.db
       .transaction(() => {
         const delivery = this.delivery(id);
-        if (delivery.kind === 'pr-monitor' || delivery.state !== 'dispatching') return false;
+        if (
+          (delivery.kind === 'pr-monitor' && !options.heldWorker) ||
+          delivery.state !== 'dispatching'
+        )
+          return false;
         delivery.state = 'pending';
         this.saveDelivery(delivery);
         return true;
@@ -836,6 +928,8 @@ export class SessionPromptStore {
         }
         for (const delivery of this.deliveries(['pending'])) {
           if (delivery.recipientSessionId !== from || delivery.timerId) continue;
+          // A rotation's flush prompt belongs to the worker it was sent to.
+          if (delivery.kind === 'rotation') continue;
           if (
             delivery.kind === 'pr-monitor' &&
             !(delivery.pr && prFollows(delivery.pr.subscriptionId))

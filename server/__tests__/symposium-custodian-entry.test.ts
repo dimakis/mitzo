@@ -46,7 +46,10 @@ vi.mock('../symposium-custodian-ipc.js', async (original) => {
         : actual.serveCustodianController(...args),
   };
 });
-vi.mock('../auth.js', () => ({ revokeAuthSession: vi.fn(), registerAuthSession: vi.fn() }));
+vi.mock('../auth.js', () => ({
+  invalidateRelayedAuthSession: vi.fn(),
+  registerAuthSession: vi.fn(),
+}));
 vi.mock('dotenv/config', () => {
   effects.dotenv();
   return {};

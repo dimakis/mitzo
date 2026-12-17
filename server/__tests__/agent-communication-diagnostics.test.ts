@@ -55,6 +55,28 @@ it('projects capability refusal through the tool consumer with stable identifier
   expect(retainedCallbackOutcome(result)).toBe('settled');
 });
 
+it('carries an approval refusal cause into the tool result', async () => {
+  const result = await executeAgentCommunicationTool(
+    async () => {
+      throw new AgentCommunicationError(
+        'approval_denied',
+        'approval',
+        'The exact peer message was not approved (ask_mode): Ask mode only allows read-only tools.',
+        { reason: 'ask_mode' },
+      );
+    },
+    { conversationId: 'sender' },
+  );
+  expect(result.isError).toBe(true);
+  expect(JSON.parse(result.content)).toMatchObject({
+    code: 'approval_denied',
+    stage: 'approval',
+    reason: 'ask_mode',
+    message: expect.stringContaining('Ask mode only allows read-only tools'),
+    conversationId: 'sender',
+  });
+});
+
 it('sanitizes an unexpected failure and does not turn uncertainty into a settled result', async () => {
   const result = await executeAgentCommunicationTool(
     async () => {

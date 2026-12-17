@@ -15,8 +15,11 @@ import {
   _resetForTest,
   clientBuild,
   installClientErrorReporting,
+  reportBootMilestones,
+  reportBuildStatusUnavailable,
   reportClientBoot,
   reportClientError,
+  reportReadFailure,
   reportResponseInvalid,
   reportTransportReset,
   stackFrames,
@@ -56,6 +59,7 @@ describe('client diagnostics', () => {
       platform: 'ios',
       route: 'chat',
       uptimeMs: expect.any(Number),
+      bootId: expect.stringMatching(/^[a-f0-9]{16}$/),
     });
   });
 
@@ -71,6 +75,7 @@ describe('client diagnostics', () => {
         platform: 'web',
         route: 'chat',
         uptimeMs: expect.any(Number),
+        bootId: expect.stringMatching(/^[a-f0-9]{16}$/),
         reason: 'liveness_probe_timeout',
         watchedSessions: 3,
       });
@@ -124,6 +129,45 @@ describe('client diagnostics', () => {
     expect(fetchMock).toHaveBeenCalledTimes(10);
   });
 
+  it('deduplicates read failures on their own budget, so Retry cannot silence error reports', () => {
+    const failure = {
+      read: 'session_metadata',
+      code: 'runtime_session_metadata_unavailable',
+      stage: 'http' as const,
+      errorName: 'MetadataReadError',
+      httpStatus: 503,
+    };
+    for (let i = 0; i < 30; i += 1) reportReadFailure(failure);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 30; i += 1) reportReadFailure({ ...failure, httpStatus: 500 + i });
+    expect(sent().filter((event) => event.kind === 'read_failed')).toHaveLength(10);
+    reportClientError('window_error', new Error('still reported'));
+    expect(sent().at(-1)).toMatchObject({ kind: 'error', source: 'window_error' });
+  });
+
+  it('never throws into the failure path that reports, even when sending throws synchronously', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    fetchMock.mockImplementationOnce(() => {
+      throw new TypeError('sync');
+    });
+    try {
+      expect(() =>
+        reportReadFailure({
+          read: 'session_metadata',
+          code: 'runtime_session_metadata_unavailable',
+          stage: 'timeout',
+          errorName: 'TimeoutError',
+        }),
+      ).not.toThrow();
+      expect(warn).toHaveBeenCalledWith('[mitzo] Client diagnostic not delivered', {
+        code: 'client_diagnostic_send_failed',
+        kind: 'read_failed',
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('keeps an undelivered report from becoming another unhandled rejection', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     fetchMock.mockRejectedValueOnce(new TypeError('offline'));
@@ -173,5 +217,59 @@ describe('client diagnostics', () => {
   it('keeps only stack frames', () => {
     expect(stackFrames('Error: secret: 1:2\n    at x (a.js:1:2)')).toEqual(['at x (a.js:1:2)']);
     expect(stackFrames(undefined)).toEqual([]);
+  });
+});
+
+describe('boot milestones report', () => {
+  const milestones = {
+    js_start: 100,
+    auth: 600,
+    chats: 1200,
+    seats: null,
+    needs_you: null,
+    usable: 1300,
+  };
+  it('sends a native cold boot with the shared context and its boot id', () => {
+    reportBootMilestones({ milestones, complete: true, startRoute: '' });
+    expect(sent()[0]).toEqual({
+      kind: 'boot_milestones',
+      build: clientBuild,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: expect.any(Number),
+      bootId: expect.stringMatching(/^[a-f0-9]{16}$/),
+      milestones,
+      complete: true,
+      startRoute: '',
+    });
+  });
+
+  it('sends nothing from a web page', () => {
+    native.platform = 'web';
+    try {
+      reportBootMilestones({ milestones, complete: false, startRoute: '' });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      native.platform = 'ios';
+    }
+  });
+
+  // Servers before the boot id validate these kinds strictly: an unknown
+  // field would get the report refused, losing release-skew evidence.
+  it('keeps the boot id off the kinds older servers validate strictly', () => {
+    reportReadFailure({ read: 'seat_list', code: 'x', stage: 'http', errorName: 'Error' });
+    reportResponseInvalid({
+      apiRoute: '/api/seats',
+      issues: [],
+      clientBundle: null,
+      serverBundle: null,
+    });
+    reportBuildStatusUnavailable({ reason: 'network', httpStatus: null });
+    expect(sent().map((event) => event.kind)).toEqual([
+      'read_failed',
+      'response_invalid',
+      'build_status_unavailable',
+    ]);
+    for (const event of sent()) expect(event).not.toHaveProperty('bootId');
   });
 });

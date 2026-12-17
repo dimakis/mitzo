@@ -41,6 +41,12 @@ const INTERRUPTION_HEADS: Record<OrdinarySdkInterruptionCause, string> = {
     'Mitzo restarted while this turn was running, so the turn stopped. Nothing was re-run.',
   runtime_ended: 'The agent stopped unexpectedly before finishing this turn. Nothing was re-run.',
   startup_failed: 'Claude stopped while starting this turn. Nothing was re-run.',
+  // Name only what settlement knows: the login this chat's runtime held
+  // ended. Other chats may or may not have stopped with it.
+  operator_login_expired:
+    'This turn stopped because the Mitzo sign-in this chat was running under expired. Nothing was re-run.',
+  operator_signed_out:
+    'This turn stopped because the Mitzo sign-in this chat was running under was signed out. Nothing was re-run.',
 };
 
 /** User-facing notice for an interrupted turn. It names what may have run
@@ -209,6 +215,12 @@ export interface EndedOrdinarySdkTurn {
   /** False when the owner proved the input never passed its final fence to
    * the CLI (for example, an input refused before release). */
   inputYielded: boolean;
+  /** The classified reason, when the owner knows it. An ended operator login
+   * names itself; anything else stays runtime_ended. */
+  cause?: Extract<
+    OrdinarySdkInterruptionCause,
+    'runtime_ended' | 'operator_login_expired' | 'operator_signed_out'
+  >;
 }
 
 /** Settle an ended turn immediately with the restart settlement and notice:
@@ -224,7 +236,7 @@ export function settleEndedOrdinarySdkTurn(
   store: LiveInterruptionStore,
   ended: EndedOrdinarySdkTurn,
 ): StoredEvent[] {
-  const cause = 'runtime_ended' as const;
+  const cause = ended.cause ?? 'runtime_ended';
   const before = store.getSessionPredecessorSeq(ended.sessionId, Number.MAX_SAFE_INTEGER);
   const { cancelled, interrupted, outcome } = store.settleOrdinarySdkInterruption(() => {
     const cancelled =
@@ -242,11 +254,13 @@ export function settleEndedOrdinarySdkTurn(
     return { cancelled, interrupted, outcome };
   });
   if (cancelled || interrupted || outcome)
-    log.info('Ended SDK turn settled', {
+    // An ended login can stop several chats at once: warn so it is seen.
+    log[cause === 'runtime_ended' ? 'info' : 'warn']('Ended SDK turn settled', {
       code: 'ordinary_sdk_turn_interrupted',
       stage: 'runtime_end_settlement',
       sessionId: ended.sessionId,
       commandId: ended.commandId,
+      cause,
       settlement: cancelled ? 'cancelled_before_dispatch' : interrupted ? 'interrupted' : 'command',
       ...(outcome ? { commandOutcome: outcome } : {}),
     });

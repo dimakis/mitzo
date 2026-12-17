@@ -41,3 +41,13 @@ analytics:
 
 limits_config:
   retention_period: 720h
+  # Loki runs in the Podman VM, whose clock can lag the Mac after sleep until
+  # it is resynced. Mitzo stamps lines with the host clock, so Loki rejects any
+  # line more than this window ahead of the VM clock as "timestamp too new"
+  # (931 rejections with the default 10m on 9 Dec 2026). The lag was not
+  # measured and this repository does not configure the VM's resync. If the
+  # guest clock pauses during sleep, the lag can approach the sleep length, so
+  # cover a week of sleep rather than a guessed 2h. Only this host writes here,
+  # so the wider window admits nothing foreign. To measure the lag, see
+  # docs/operations/observability.md.
+  creation_grace_period: 168h

@@ -91,6 +91,7 @@ export type {
   AgentOutputConventions,
   ProviderFailure,
   ProviderFailureCategory,
+  ProviderUsageLimitType,
 } from './types.js';
 
 // Constants
