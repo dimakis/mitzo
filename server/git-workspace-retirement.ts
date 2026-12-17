@@ -230,7 +230,9 @@ const CACHEDIR_TAG_MAX_BYTES = 4096;
 
 /** A directory its build tool tagged as regenerable output, such as Cargo's
  * `target/`. Callers still require Git to ignore it before treating it as a
- * cache. A missing or invalid tag is not a cache; other read failures throw. */
+ * cache. A missing or invalid tag is not a cache, nor is a tagged directory
+ * that is itself a Git checkout (it may hold unpublished work). Other read
+ * failures throw, so the caller's decision fails visibly. */
 export async function isTaggedCacheDirectory(directory: string): Promise<boolean> {
   const tag = join(directory, 'CACHEDIR.TAG');
   let info;
@@ -242,7 +244,8 @@ export async function isTaggedCacheDirectory(directory: string): Promise<boolean
     throw error;
   }
   if (!info.isFile() || info.size > CACHEDIR_TAG_MAX_BYTES) return false;
-  return (await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE);
+  if (!(await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE)) return false;
+  return !(await exists(join(directory, '.git')));
 }
 
 function isRegenerable(relativePath: string): boolean {
