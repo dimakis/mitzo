@@ -237,8 +237,26 @@ it('verifies a credential once per request and identity, and again after a wait 
   await withWorkspaceCheckTally(tally, () =>
     withWorkspaceCheckScope(async () => {
       await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
-      await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
+      const reused = await reuseCredentialCheck(
+        { account: 'personal', executable: 1 },
+        live(),
+        check,
+      );
       expect(check).toHaveBeenCalledTimes(1);
+      // A reuse counts once, and only when the caller accepts it.
+      expect(tally.credentialChecksReused).toBe(0);
+      expect(reused.accept()).toBe(true);
+      expect(reused.accept()).toBe(true);
+      expect(tally.credentialChecksReused).toBe(1);
+      // A reuse the caller declines (stale by then) is never counted.
+      const declined = await reuseCredentialCheck(
+        { account: 'personal', executable: 1 },
+        live(),
+        check,
+      );
+      invalidateWorkspaceChecks();
+      expect(declined.accept()).toBe(false);
+      expect(tally.credentialChecksReused).toBe(1);
       // Another identity (for example a replaced executable) verifies itself.
       await reuseCredentialCheck({ account: 'personal', executable: 2 }, live(), check);
       expect(check).toHaveBeenCalledTimes(2);

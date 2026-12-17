@@ -58,7 +58,7 @@ export async function verifyClaudeSdkCredentialsInRequest(
     // this caller waited, and only while it is still valid once the last
     // asynchronous read below has finished; otherwise verify natively now.
     const unchanged = isDeepStrictEqual(await credential.signInStamp(env), identity.signIn);
-    if (!unchanged || !receipt.stillValid())
+    if (!unchanged || !receipt.accept())
       await tallyCredentialCheck(() => verifyClaudeSdkCredentials(credential, env, signal));
   }
   credential.assertCurrent(env);

@@ -191,11 +191,19 @@ export const CREDENTIAL_CHECK_MAX_AGE_MS = 5_000;
 /** How a credential check was satisfied. A reused result is only as good as
  * `stillValid()` (age bound, invalidation and request scope): a caller that
  * awaits anything after reuse must re-check it immediately before relying on
- * the result. A result verified by this caller itself is always valid. */
+ * the result. `accept()` does that check and, for a reused result, counts the
+ * reuse (credentialChecksReused counts only reuses a caller relied on). A
+ * result verified by this caller itself is always valid. */
 export interface CredentialCheckReceipt {
   reused: boolean;
   stillValid(): boolean;
+  accept(): boolean;
 }
+const verified: CredentialCheckReceipt = {
+  reused: false,
+  stillValid: () => true,
+  accept: () => true,
+};
 export async function reuseCredentialCheck(
   identity: unknown,
   signal: AbortSignal,
@@ -205,7 +213,7 @@ export async function reuseCredentialCheck(
   const scope = storage.getStore();
   const physical = async (): Promise<CredentialCheckReceipt> => {
     await tallyCredentialCheck(check);
-    return { reused: false, stillValid: () => true };
+    return verified;
   };
   if (!scope || scope.closed) return physical();
   const started = generation;
@@ -225,8 +233,17 @@ export async function reuseCredentialCheck(
     const stillValid = () =>
       performance.now() - existing.at <= maxAgeMs && generation === started && !scope.closed;
     if (stillValid()) {
-      tallyCredentialCheckReused();
-      return { reused: true, stillValid };
+      let accepted = false;
+      return {
+        reused: true,
+        stillValid,
+        accept: () => {
+          if (!stillValid()) return false;
+          if (!accepted) tallyCredentialCheckReused();
+          accepted = true;
+          return true;
+        },
+      };
     }
     signal.throwIfAborted();
     return physical();
@@ -240,5 +257,5 @@ export async function reuseCredentialCheck(
     scope.credentials.delete(key);
     throw error;
   }
-  return { reused: false, stillValid: () => true };
+  return verified;
 }

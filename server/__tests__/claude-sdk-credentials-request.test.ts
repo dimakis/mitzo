@@ -22,6 +22,11 @@ import { AnthropicApiCustody } from '../anthropic-api-custody.js';
 import { verifyClaudeSdkCredentialsInRequest } from '../claude-sdk-credentials.js';
 import { ClaudeSubscriptionCustody } from '../claude-subscription-custody.js';
 import { invalidateWorkspaceChecks, withWorkspaceCheckScope } from '../workspace-check-scope.js';
+import {
+  newWorkspaceCheckTally,
+  withWorkspaceCheckTally,
+  workspaceCheckTallyFields,
+} from '../workspace-check-tally.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -197,13 +202,21 @@ it.each([
       return value;
     });
     try {
-      await withWorkspaceCheckScope(async () => {
-        await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
-        clock.now = 4_999;
-        await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
-      });
+      const tally = newWorkspaceCheckTally();
+      await withWorkspaceCheckTally(tally, () =>
+        withWorkspaceCheckScope(async () => {
+          await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+          clock.now = 4_999;
+          await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+        }),
+      );
       expect(reads).toBe(3);
       expect(f.nativeRuns()).toBe(expectedRuns);
+      // Each native run is counted as a check; a reuse only when it was relied on.
+      expect(workspaceCheckTallyFields(tally)).toMatchObject({
+        credentialChecks: expectedRuns,
+        credentialChecksReused: expectedRuns === 1 ? 1 : 0,
+      });
     } finally {
       stamp.mockRestore();
       now.mockRestore();
