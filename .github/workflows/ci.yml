@@ -223,6 +223,10 @@ jobs:
           retention-days: 7
       - name: Build distinct iOS-mode web assets before native synchronization
         if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}
+        # The iOS build refuses a missing API base (frontend/ios-build-env.ts).
+        # CI only compiles the native app, so a non-routable origin suffices.
+        env:
+          VITE_API_BASE_URL: https://ci.invalid
         run: cd frontend && npx tsc -b && npx vite build --mode ios --outDir dist-ios
       - name: Package generated iOS web assets
         if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}
