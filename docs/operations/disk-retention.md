@@ -61,7 +61,8 @@ ordinary task root.
 | -------------------------------------------------------------------------------------------- | ------------------------ |
 | running, active, queued or active lease                                                      | keep (`owner-live`)      |
 | uncertain operation or command, non-terminal execution, external import, truncated inventory | keep (`owner-uncertain`) |
-| idle less than 3 days                                                                        | keep (`recently-active`) |
+| idle less than 12 hours                                                                      | keep (`recently-active`) |
+| idle 12 hours to 3 days                                                                      | drop tagged build output |
 | idle 3 days or more                                                                          | drop regenerable caches  |
 | idle 14 days or more and merged or closed                                                    | retire                   |
 
@@ -70,7 +71,8 @@ is that workspace or inside it. A session whose cwd only contains the workspace,
 such as one running at the repository root, does not make every workspace below
 it live. Each workspace's own chats are still checked through its claims.
 
-"Idle" is the newest modification outside caches and `.git`. "Merged" means
+"Idle" is the newest modification outside caches, tagged build output and
+`.git`: a build is not editing activity. "Merged" means
 `HEAD` is contained in a published remote's default branch. "Closed" means every
 chat that references the directory was closed or removed, or no chat owns it.
 
@@ -78,6 +80,17 @@ Regenerable caches dropped from idle workspaces: `node_modules`, `test-results`,
 `playwright-report`, `coverage`, `.vite`, `.turbo`, Python caches and
 `.mitzo-devtools/{tmp,cache,node-gyp,browsers}`. Toolchains are kept so a resumed
 chat only reinstalls dependencies (`npm run setup:dev -- --install`).
+
+Tagged build output is any directory with a valid `CACHEDIR.TAG` (the
+[Cache Directory Tagging Specification](https://bford.info/cachedir/)) that the
+containing Git repository ignores. Cargo writes this tag into every `target/`.
+It is the largest cache: a mitzo-core checkout held 3.7 GB after one build and
+over 6 GB after a few edit cycles (17 December 2026, before mitzo-core bounded
+its dev profile), and it rebuilds in about a minute. So it is dropped on its own
+after `MITZO_RETENTION_BUILD_OUTPUT_IDLE_HOURS` (12) with reason
+`idle-build-output`, before the other caches. Retirement skips it like any other
+cache, so build output never blocks retirement with `ignored_data_too_large`.
+A tag without the specification's signature is ordinary ignored data.
 
 Every effect rechecks the owner first. A failed decision keeps the workspace and
 is logged with a stable code and stage.
@@ -88,6 +101,7 @@ set it (Dimitri chose apply mode for Deploy 3, 29 November 2026). Any explicit
 value, including `report`, `off` or an empty value, is kept. The server's own
 fallback, for a runtime that was not deployed this way, is still `report`.
 Other settings:
+`MITZO_RETENTION_BUILD_OUTPUT_IDLE_HOURS` (12),
 `MITZO_RETENTION_CACHE_IDLE_DAYS` (3),
 `MITZO_RETENTION_RETIRE_IDLE_DAYS` (14), `MITZO_RETENTION_SNAPSHOT_DAYS` (180),
 `MITZO_RETENTION_ARCHIVE_PRUNE_DAYS` (7). Retention is off when repository

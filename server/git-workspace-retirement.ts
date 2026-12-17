@@ -223,6 +223,28 @@ async function sha256File(path: string): Promise<string> {
   return hash.digest('hex');
 }
 
+/** First line of a valid `CACHEDIR.TAG` (Cache Directory Tagging Specification,
+ * https://bford.info/cachedir/). Cargo writes one into every target directory. */
+const CACHEDIR_TAG_SIGNATURE = 'Signature: 8a477f597d28d172789f06886806bc55';
+const CACHEDIR_TAG_MAX_BYTES = 4096;
+
+/** A directory its build tool tagged as regenerable output, such as Cargo's
+ * `target/`. Callers still require Git to ignore it before treating it as a
+ * cache. A missing or invalid tag is not a cache; other read failures throw. */
+export async function isTaggedCacheDirectory(directory: string): Promise<boolean> {
+  const tag = join(directory, 'CACHEDIR.TAG');
+  let info;
+  try {
+    info = await lstat(tag);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw error;
+  }
+  if (!info.isFile() || info.size > CACHEDIR_TAG_MAX_BYTES) return false;
+  return (await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE);
+}
+
 function isRegenerable(relativePath: string): boolean {
   const parts = relativePath.split('/').filter(Boolean);
   const name = parts.at(-1) ?? '';
@@ -466,6 +488,8 @@ export async function inspectGitWorkspace(
     if (isRegenerable(relativePath)) return;
     const name = relativePath.split('/').at(-1)!;
     if (isDirectory) {
+      // Tagged build output (Cargo's target/) is regenerated, never archived.
+      if (await isTaggedCacheDirectory(join(directory, relativePath))) return;
       if (await exists(join(directory, relativePath, '.git'))) nestedPaths.push(relativePath);
       else await walkIgnored(relativePath);
       return;
