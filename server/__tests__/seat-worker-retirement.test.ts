@@ -426,3 +426,126 @@ describe('orphaned PRs of an offline worker', () => {
     expect(items()).toHaveLength(1);
   });
 });
+
+// Deploy-10 (15 Dec 2026): each state read recomputed the full session
+// overview, once per worker and per candidate recipient, so seat reads and the
+// sweep took seconds. A pass now reads one snapshot; every write rechecks
+// fresh state, so a change after the snapshot is never written over.
+describe('one runtime snapshot per pass, rechecked fresh before every write', () => {
+  let passes: number;
+  let fresh: ReturnType<typeof vi.fn<SeatWorkerRetirementPorts['state']>>;
+  beforeEach(() => {
+    passes = 0;
+    fresh = vi.fn(ports.state);
+    ports = {
+      ...ports,
+      state: fresh,
+      // The snapshot freezes runtime at the start of the pass.
+      snapshot: (pass) => {
+        passes += 1;
+        const frozen = new Map(runtime);
+        return pass({
+          state: (chatId) => ({
+            title: `chat ${chatId}`,
+            ...(frozen.get(chatId) ?? { state: 'offline', lastActivityAt: null }),
+          }),
+        });
+      },
+    };
+    service.close();
+    service = new SeatWorkerRetirementService(ports);
+  });
+
+  it('reads one snapshot per sweep and per Needs you pass, and nothing fresh without a write', () => {
+    queueRow(1627, 'w1');
+    quiet('w1');
+    for (const chatId of ['w2', 'w3']) runtime.set(chatId, { state: 'busy', lastActivityAt: 0 });
+    watches.set('w2', ['dimakis/mitzo#1700']);
+    clock.value += 3 * HOUR;
+    service.sweep();
+    expect(passes).toBe(1);
+    expect(fresh).not.toHaveBeenCalled();
+    expect(items().map((item) => item.id)).toEqual(['orphaned-prs:cos:w1']);
+    expect(passes).toBe(2);
+    expect(fresh).not.toHaveBeenCalled();
+    expect(workers()).toEqual(['w1', 'w2', 'w3']);
+  });
+
+  it('keeps a worker whose turn started after the snapshot, and retires it once quiet again', () => {
+    quiet('w1');
+    for (const chatId of ['w2', 'w3']) runtime.set(chatId, { state: 'busy', lastActivityAt: 0 });
+    clock.value += 3 * HOUR;
+    // A turn starts between the sweep's snapshot and its retirement write.
+    timers.set('w1', 0);
+    ports.liveTimers = (chatId) => {
+      if (chatId === 'w1') runtime.set('w1', { state: 'busy', lastActivityAt: clock.value });
+      return 0;
+    };
+    const retire = vi.spyOn(seats, 'retireWorker');
+    service.sweep();
+    expect(fresh).toHaveBeenCalledWith('w1');
+    expect(retire).not.toHaveBeenCalled();
+    expect(workers()).toContain('w1');
+    ports.liveTimers = () => 0;
+    quiet('w1');
+    clock.value += 3 * HOUR;
+    service.sweep();
+    expect(workers()).not.toContain('w1');
+  });
+
+  it('hands a row over only while the recipient is still live and the owner still offline', () => {
+    queueRow(1627, 'w1');
+    quiet('w1');
+    runtime.set('w2', { state: 'idle', lastActivityAt: clock.value + 3 * HOUR });
+    runtime.set('w3', { state: 'busy', lastActivityAt: 0 });
+    watches.set('w2', ['dimakis/mitzo#1627']);
+    clock.value += 2 * HOUR;
+    // The recipient goes offline after the snapshot chose it.
+    ports.watches = (chatId) => {
+      if (chatId === 'w2') runtime.delete('w2');
+      return watches.get(chatId) ?? [];
+    };
+    const handOver = vi.spyOn(seats, 'handOverWorkerPrs');
+    service.sweep();
+    expect(handOver).not.toHaveBeenCalled();
+    expect(owner(1627)?.ownerChatId).toBe('w1');
+    // Or the owner comes back after the snapshot found it offline.
+    runtime.set('w2', { state: 'idle', lastActivityAt: clock.value });
+    ports.watches = (chatId) => {
+      if (chatId === 'w2') runtime.set('w1', { state: 'busy', lastActivityAt: clock.value });
+      return watches.get(chatId) ?? [];
+    };
+    service.sweep();
+    expect(handOver).not.toHaveBeenCalled();
+    expect(owner(1627)?.ownerChatId).toBe('w1');
+    // Unchanged state: the same pass hands it over.
+    quiet('w1');
+    clock.value += 2 * HOUR;
+    runtime.set('w2', { state: 'idle', lastActivityAt: clock.value });
+    ports.watches = (chatId) => watches.get(chatId) ?? [];
+    service.sweep();
+    expect(owner(1627)?.ownerChatId).toBe('w2');
+  });
+
+  it('reopens a retired worker only when fresh state still shows its new turn', () => {
+    clock.value += 3 * HOUR;
+    service.sweep();
+    expect(workers()).toEqual([]);
+    const at = seats.retiredWorker('w1')!.at;
+    runtime.set('w1', { state: 'idle', lastActivityAt: at + MIN });
+    // The snapshot saw the turn; fresh state no longer does (a stale reading).
+    fresh.mockImplementation((chatId) => ({
+      title: `chat ${chatId}`,
+      state: 'offline',
+      lastActivityAt: at,
+    }));
+    service.sweep();
+    expect(workers()).toEqual([]);
+    fresh.mockImplementation((chatId) => ({
+      title: `chat ${chatId}`,
+      ...(runtime.get(chatId) ?? { state: 'offline', lastActivityAt: null }),
+    }));
+    service.sweep();
+    expect(workers()).toEqual(['w1']);
+  });
+});

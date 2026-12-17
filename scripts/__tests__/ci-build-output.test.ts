@@ -70,6 +70,12 @@ it('builds server and frontend in parallel, publishing separate immutable artifa
     expect((step as Step & { if?: string }).if).toBe(
       "${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.native_build == 'true') }}",
     );
+  // The iOS-mode build refuses a missing or relative API base, and the runner
+  // has no gitignored frontend/.env.ios, so the step must supply an origin.
+  const iosBuild = jobs['frontend-build'].steps.find((step) =>
+    step.run?.includes('vite build --mode ios'),
+  );
+  expect(new URL(String(iosBuild?.env?.VITE_API_BASE_URL)).protocol).toBe('https:');
 });
 
 it.each(['core', 'unit', 'offline'])(

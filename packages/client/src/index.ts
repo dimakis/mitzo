@@ -83,6 +83,7 @@ export type {
   AuthCheckResult,
   VersionInfo,
   GitInfo,
+  ClientBuildStatus,
   FileEntry,
   CalendarData,
   SessionMetaResponse,

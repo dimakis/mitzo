@@ -8,6 +8,7 @@ import type {
   RepositoryWorkspaces,
 } from './repository-workspaces.js';
 import type { OrdinaryWorkspaceRecord } from './ordinary-workspace-custody.js';
+import { tallyPhysicalWorkspaceCheck } from './workspace-check-tally.js';
 
 export type LocalWorkspaceKind = 'repository' | 'ordinary';
 export type LocalWorkspaceRecord<K extends LocalWorkspaceKind = 'repository'> = K extends 'ordinary'
@@ -215,9 +216,11 @@ export class OrdinaryLocalWorkspaceOwner<K extends LocalWorkspaceKind = 'reposit
   async validate(cwd: string, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     this.assertCurrentSync(cwd);
-    if (this.kind === 'ordinary')
-      this.workspace.validateOrdinaryWorkspace(this.reservation.conversationId, cwd);
-    else await this.workspace.validateHostTask(this.reservation.conversationId, cwd);
+    await tallyPhysicalWorkspaceCheck(async () => {
+      if (this.kind === 'ordinary')
+        this.workspace.validateOrdinaryWorkspace(this.reservation.conversationId, cwd);
+      else await this.workspace.validateHostTask(this.reservation.conversationId, cwd);
+    });
     signal?.throwIfAborted();
     this.assertCurrentSync(cwd);
   }

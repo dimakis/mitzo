@@ -27,6 +27,64 @@ function app(limit?: number) {
 
 beforeEach(() => vi.clearAllMocks());
 
+describe('client boot milestones', () => {
+  const milestones = {
+    js_start: 210,
+    auth: 640,
+    chats: 1180,
+    seats: 2950,
+    needs_you: null,
+    usable: 1240,
+  };
+  it('logs one cold boot with each milestone and its boot id', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({
+        kind: 'boot_milestones',
+        ...context,
+        route: '',
+        bootId: '0123456789abcdef',
+        complete: true,
+        startRoute: '',
+        milestones,
+      })
+      .expect(204);
+    expect(log.info).toHaveBeenCalledWith('Client boot milestones', {
+      code: 'client_boot_milestones',
+      complete: true,
+      startRoute: '',
+      jsStartMs: 210,
+      authMs: 640,
+      chatsMs: 1180,
+      seatsMs: 2950,
+      needsYouMs: null,
+      usableMs: 1240,
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: '',
+      uptimeMs: 1830,
+      bootId: '0123456789abcdef',
+    });
+  });
+
+  it('refuses unknown milestones, unbounded times, malformed boot ids and routes', async () => {
+    for (const body of [
+      { milestones: { ...milestones, extra: 1 } },
+      { milestones: { ...milestones, auth: -1 } },
+      { milestones: { ...milestones, auth: 4_000_000 } },
+      { milestones, bootId: 'not-a-boot-id' },
+      { milestones, startRoute: 'chat/abc-session' },
+      { milestones, startRoute: undefined },
+    ])
+      await request(app())
+        .post('/api/telemetry/client/events')
+        .send({ kind: 'boot_milestones', ...context, complete: false, startRoute: 'chat', ...body })
+        .expect(400);
+    expect(log.info).not.toHaveBeenCalled();
+  });
+});
+
 describe('client diagnostics beacon', () => {
   it('logs each client boot with its build so a black screen can be tied to a bundle', async () => {
     await request(app())
@@ -129,6 +187,33 @@ describe('client diagnostics beacon', () => {
     await request(app())
       .post('/api/telemetry/client/events')
       .send({ kind: 'transport_reset', ...context, reason: 'free text', watchedSessions: 1 })
+      .expect(400);
+  });
+
+  it('logs a native app that could not read its update status, with the reason only', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({ kind: 'build_status_unavailable', ...context, reason: 'http', httpStatus: 503 })
+      .expect(204);
+    expect(log.warn).toHaveBeenCalledWith('Client could not read its app update status', {
+      code: 'native_build_status_unavailable',
+      reason: 'http',
+      httpStatus: 503,
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: 1830,
+    });
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({
+        kind: 'build_status_unavailable',
+        ...context,
+        reason: 'http',
+        httpStatus: 503,
+        message: 'x',
+      })
       .expect(400);
   });
 

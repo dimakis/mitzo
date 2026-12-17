@@ -340,6 +340,44 @@ it('lets a non-member ask to bind, raising one operator approval and changing no
   ).toMatchObject({ code: 'ledger_input_invalid' });
 });
 
+it('answers an already-bound chat with a receipt and raises no approval', async () => {
+  release();
+  const requested: string[] = [];
+  release = installSeatLedgerRuntime({
+    seats,
+    needsYou: (seat, scope) => ({
+      ledger: 'needs_you',
+      seat,
+      scope,
+      generatedAt: 1,
+      count: 0,
+      items: [],
+    }),
+    bindingRequested: (request) => requested.push(request.id),
+  });
+  // term-1 already holds cos (as a seat-proposed chat already belongs to it).
+  const result = await ledger('term-1', {
+    action: 'request_binding',
+    seatId: 'cos',
+    role: 'worker',
+    reason: 'Registering as instructed',
+    requestId: '77777777-7777-4777-8777-777777777777',
+  });
+  expect(result).toMatchObject({
+    isError: false,
+    body: {
+      status: 'already_bound',
+      replayed: false,
+      request: { status: 'already_bound' },
+      // term-1 is the term, not a worker: the receipt must not claim the requested role.
+      next: expect.stringMatching(
+        /already holds this binding \(as a worker or as the seat's term\)/,
+      ),
+    },
+  });
+  expect(requested).toEqual([]);
+});
+
 it('reports an unavailable store rather than an empty ledger', async () => {
   release();
   const result = await ledger('term-1', { action: 'read' });

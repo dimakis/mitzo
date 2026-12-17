@@ -157,7 +157,6 @@ import {
   seatLedgerHealth,
   type AccountBinding,
   type ServiceHealthPayload,
-  type StoredSeatLedgerName,
 } from '@mitzo/protocol';
 import { SymposiumReviewActionAuthority } from './symposium-review-action-authority.js';
 import { createSymposiumSuccessorFixAuthority } from './symposium-artifact-successor-authority.js';
@@ -203,31 +202,25 @@ import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
 import { launchRequester } from './session-launch-store.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
-import { needsYouView } from './seat-needs-you.js';
 import {
-  chatRuntimeState,
   createSeatPrFeed,
-  mergeReadyItems,
-  withWorkerRuntime,
   MERGE_READY_EVIDENCE_MS,
   type SeatChatRuntimeSource,
   type SeatPrFeed,
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
+import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
 import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
 import { sessionSeatRetired } from './seat-retired-chats.js';
-import {
-  orphanedPrItems,
-  SeatWorkerRetirementService,
-  type SeatWorkerRetirementPorts,
-} from './seat-worker-retirement.js';
+import { SeatWorkerRetirementService } from './seat-worker-retirement.js';
+import { createSeatRuntimeViews } from './seat-runtime-views.js';
 import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
-import { heldWorkerItems, type SeatRotationService } from './seat-rotation.js';
+import type { SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
 import { installSeatLedgerRuntime } from './session-ledger-tools.js';
 import { unifiedInboxRouter } from './unified-inbox-routes.js';
@@ -500,8 +493,13 @@ import {
   getConnectionsRuntime,
   type ConnectionsRuntime,
 } from './connections-runtime.js';
-import { getLocalCommit, isUpdateAvailable } from './git-version.js';
-import { requestPerformance, mountObservedRouter } from './request-performance.js';
+import { clientBuildStatus, getLocalCommit, isUpdateAvailable } from './git-version.js';
+import {
+  CLIENT_ATTRIBUTION_ACCEPTED_HEADER,
+  CLIENT_ATTRIBUTION_HEADER,
+  requestPerformance,
+  mountObservedRouter,
+} from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
 import {
   resolvePending,
@@ -650,12 +648,17 @@ if (CORS_ALLOWED_ORIGINS.length > 0) {
     if (origin && CORS_ALLOWED_ORIGINS.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Expose-Headers', `Content-Disposition, ${CLIENT_BUILD_HEADER}`);
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        `Content-Disposition, ${CLIENT_BUILD_HEADER}, ${CLIENT_ATTRIBUTION_ACCEPTED_HEADER}`,
+      );
       res.vary('Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-CSRF-Token, X-Connection-ID, traceparent',
+        `Content-Type, Authorization, X-CSRF-Token, X-Connection-ID, traceparent, ${CLIENT_ATTRIBUTION_HEADER}`,
       );
+      // The native client sends its attribution header only while this says it may.
+      res.setHeader(CLIENT_ATTRIBUTION_ACCEPTED_HEADER, '1');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       // Cache transport permission, not authentication or API responses.
       if (req.method === 'OPTIONS') res.setHeader('Access-Control-Max-Age', '600');
@@ -1084,6 +1087,12 @@ app.get('/api/version', (_req, res) =>
 app.post('/api/version/check', authMiddleware, async (_req, res) => {
   await runUpdateCheck();
   res.json({ updateAvailable });
+});
+
+// The iOS app asks whether its bundled build is older than this release.
+app.get('/api/version/client', authMiddleware, async (req, res) => {
+  const client = typeof req.query.sha === 'string' ? req.query.sha : '';
+  res.json({ status: await clientBuildStatus(client, startupCommit), server: startupCommit });
 });
 
 app.post('/api/permission/:permId/respond', (req, res) => {
@@ -6241,6 +6250,26 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
   if (seatFeedSyncTimer) return;
   seatFeedSyncTimer = setTimeout(() => {
     seatFeedSyncTimer = undefined;
+    // Membership changed (or the server started): close approval cards whose
+    // chat already holds the binding another way, including stale ones.
+    try {
+      const swept = sweepBoundBindingRequests({
+        seats: seatStore,
+        settled: (request) =>
+          notificationCenter.resolveSeatBindingRequest(
+            request.chatId,
+            request.id,
+            bindingNoticeResolution(request),
+          ),
+      });
+      if (swept.length) sseRegistry.broadcast('seats_changed', {});
+    } catch (error) {
+      log.error('Seat binding sweep failed', {
+        stage: 'seat_binding_sweep',
+        code: 'seat_binding_sweep_failed',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
     try {
       const store = eventStore.prMonitor;
       const rows = store.listOperator('ordinary:user', 200);
@@ -6265,12 +6294,16 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
   seatFeedSyncTimer.unref?.();
 };
 scheduleSeatFeedSync(5000);
-const seatLedgerView = (seatId: string, ledger: StoredSeatLedgerName) =>
-  withWorkerRuntime(seatStore, seatChatRuntime, seatId, seatStore.ledger(seatId, ledger));
-/** Idle worker retirement and orphaned PRs (seat-worker-retirement.ts). */
-const seatRetirementPorts: SeatWorkerRetirementPorts = {
+// Needs you, the Workers ledger and worker retirement (seat-runtime-views.ts):
+// one indexed runtime snapshot per seat read, Needs you derivation or sweep.
+// The overview behind `activity` is a full recompute, so reading it once per
+// worker cost seconds per seat read from deploy-10 (15 Dec 2026).
+const seatRuntimeViews = createSeatRuntimeViews({
   seats: seatStore,
-  state: (chatId) => chatRuntimeState(seatChatRuntime, chatId),
+  runtime: { ...seatChatRuntime, activities: () => overviewEmitter?.getSnapshot() ?? [] },
+  inbox: notificationCenter,
+  sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+  watchCurrent: seatWatchCurrent,
   watches: (chatId) =>
     eventStore.prMonitor
       .list('ordinary:user', chatId)
@@ -6286,55 +6319,31 @@ const seatRetirementPorts: SeatWorkerRetirementPorts = {
       .list(chatId)
       .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status)).length;
   },
-  // Requests waiting on the operator (Inbox approvals, questions, timers to
-  // resume); the seat-derived PR items are about rows, not decisions.
-  needsYouChats: (seatId) =>
-    new Set(
-      seatNeedsYou(seatId, 'seat')
-        .items.filter((item) => item.kind !== 'merge_ready' && item.kind !== 'orphaned_prs')
-        .flatMap((item) => (item.chat ? [item.chat.id] : [])),
-    ),
+  blockedTimers: (seatId) => {
+    try {
+      return peekSessionPrompts()?.resumableTimers() ?? [];
+    } catch (error) {
+      // Requests still load; the missing resume item is reported, not hidden.
+      log.warn('Blocked timers unavailable for Needs you', {
+        stage: 'needs_you',
+        code: 'session_timers_unavailable',
+        seatId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+  },
+  diskFloor: () => currentDiskFloor(),
   changed: () => {
     sseRegistry.broadcast('seats_changed', {});
     // A closed worker row or a moved owner changes what the Merge queue feeds.
     scheduleSeatFeedSync();
   },
-};
-const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
-  needsYouView({
-    seatId,
-    seats: seatStore,
-    inbox: notificationCenter,
-    sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
-    seatItems: ({ termChats, workerChats, now }) =>
-      mergeReadyItems({
-        seatId,
-        seats: seatStore,
-        runtime: seatChatRuntime,
-        watchCurrent: seatWatchCurrent,
-        termChats,
-        workerChats,
-        now,
-      }),
-    orphanedItems: (now) => orphanedPrItems({ seatId, ports: seatRetirementPorts, now }),
-    heldItems: (now) => heldWorkerItems({ seats: seatStore, seatId, now }),
-    blockedTimers: () => {
-      try {
-        return peekSessionPrompts()?.resumableTimers() ?? [];
-      } catch (error) {
-        // Requests still load; the missing resume item is reported, not hidden.
-        log.warn('Blocked timers unavailable for Needs you', {
-          stage: 'needs_you',
-          code: 'session_timers_unavailable',
-          seatId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return [];
-      }
-    },
-    diskFloor: () => currentDiskFloor(),
-    scope,
-  });
+});
+const seatLedgerView = seatRuntimeViews.ledgerView;
+/** Idle worker retirement and orphaned PRs (seat-worker-retirement.ts). */
+const seatRetirementPorts = seatRuntimeViews.retirementPorts;
+const seatNeedsYou = seatRuntimeViews.needsYou;
 const seatSnapshotSink: SeatSnapshotSink = (input) => {
   const artifacts = new TelosArtifactStore(telosDatabasePath());
   try {
@@ -6444,6 +6453,7 @@ mountObservedRouter(
     operatorAuth: operatorAuthMiddleware,
     items: seatTelosItemPort,
     ledgerView: seatLedgerView,
+    runtimeScope: seatRuntimeViews.runtimeScope,
     changed: () => {
       sseRegistry.broadcast('seats_changed', {});
       scheduleSeatFeedSync();
@@ -6453,7 +6463,7 @@ mountObservedRouter(
       notificationCenter.resolveSeatBindingRequest(
         request.chatId,
         request.id,
-        request.status === 'approved' ? 'allowed' : 'denied',
+        bindingNoticeResolution(request),
       ),
   }),
 );

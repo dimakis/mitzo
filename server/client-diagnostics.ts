@@ -41,7 +41,13 @@ const ClientContext = {
   platform: z.enum(['ios', 'android', 'web']),
   route: z.string().regex(/^[a-z0-9-]{0,40}$/),
   uptimeMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  // Random per page load: ties this load's reports to its request spans.
+  bootId: z
+    .string()
+    .regex(/^[a-f0-9]{16}$/)
+    .optional(),
 };
+const milestoneMs = z.number().int().nonnegative().max(3_600_000).nullable();
 const bundle = z
   .string()
   .regex(/^[A-Za-z0-9_-]{1,80}$/)
@@ -49,6 +55,24 @@ const bundle = z
 const issueText = z.string().max(120);
 const ClientEvent = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('boot'), ...ClientContext }),
+  // One native cold boot: ms since the WebView started loading (the app's
+  // launch before it is not observable from JavaScript); null when not reached.
+  z.strictObject({
+    kind: z.literal('boot_milestones'),
+    ...ClientContext,
+    // false when `usable` was not reached on the first screen of an
+    // uninterrupted launch (another screen first, or a manual sign-in).
+    complete: z.boolean(),
+    startRoute: z.string().regex(/^[a-z0-9-]{0,40}$/),
+    milestones: z.strictObject({
+      js_start: milestoneMs,
+      auth: milestoneMs,
+      chats: milestoneMs,
+      seats: milestoneMs,
+      needs_you: milestoneMs,
+      usable: milestoneMs,
+    }),
+  }),
   z.object({
     kind: z.literal('error'),
     ...ClientContext,
@@ -62,6 +86,13 @@ const ClientEvent = z.discriminatedUnion('kind', [
     ...ClientContext,
     reason: z.enum(TRANSPORT_RESET_REASONS),
     watchedSessions: z.number().int().nonnegative().max(1000),
+  }),
+  // The native app couldn't learn whether its bundled build is behind the release.
+  z.strictObject({
+    kind: z.literal('build_status_unavailable'),
+    ...ClientContext,
+    reason: z.enum(['http', 'network', 'invalid']),
+    httpStatus: z.number().int().min(100).max(599).nullable(),
   }),
   // A successful server response this client's schemas rejected: usually release skew.
   z.strictObject({
@@ -141,8 +172,22 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
       platform: event.platform,
       route: event.route,
       uptimeMs: event.uptimeMs,
+      ...(event.bootId ? { bootId: event.bootId } : {}),
     };
     if (event.kind === 'boot') log.info('Client booted', { code: 'client_boot', ...context });
+    else if (event.kind === 'boot_milestones')
+      log.info('Client boot milestones', {
+        code: 'client_boot_milestones',
+        complete: event.complete,
+        startRoute: event.startRoute,
+        jsStartMs: event.milestones.js_start,
+        authMs: event.milestones.auth,
+        chatsMs: event.milestones.chats,
+        seatsMs: event.milestones.seats,
+        needsYouMs: event.milestones.needs_you,
+        usableMs: event.milestones.usable,
+        ...context,
+      });
     else if (event.kind === 'transport_reset')
       log.info('Client chat stream reset', {
         code: 'client_transport_reset',
@@ -159,6 +204,13 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
         serverBundle: event.serverBundle,
         bundleSkew:
           !!event.clientBundle && !!event.serverBundle && event.clientBundle !== event.serverBundle,
+        ...context,
+      });
+    else if (event.kind === 'build_status_unavailable')
+      log.warn('Client could not read its app update status', {
+        code: 'native_build_status_unavailable',
+        reason: event.reason,
+        httpStatus: event.httpStatus,
         ...context,
       });
     else if (event.kind === 'read_failed')

@@ -16,8 +16,21 @@ import type { SessionRegistry } from '../session-registry.js';
 import { EventStore } from '../event-store.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
 import { OrdinaryLocalVertexCommandOwner } from '../ordinary-local-vertex-command-owner.js';
-import { OrdinarySdkTurnEvidence } from '../ordinary-sdk-turn-evidence.js';
+import {
+  OrdinarySdkTurnEvidence,
+  observeOrdinarySdkResult,
+  readOrdinarySdkTurnDiagnostic,
+} from '../ordinary-sdk-turn-evidence.js';
+import { readOwnedVertexRetrySource } from '../ordinary-local-vertex-queue.js';
 import { sdkPersistenceFailure } from '../sdk-persistence-diagnostics.js';
+import {
+  LIMIT_RESETS_AT_SECONDS,
+  LIMIT_SESSION,
+  limitResult,
+  rateLimitEvent,
+  syntheticLimitReply,
+  toolUseReply,
+} from './fixtures/claude-usage-limit.js';
 import type { Span as OTelSpan } from '@opentelemetry/api';
 
 const persistenceWarning = vi.hoisted(() => ({ cause: undefined as Error | undefined }));
@@ -1320,6 +1333,7 @@ describe('runQueryLoop', () => {
       clientId,
       expect.objectContaining({ is_error: false }),
       'original-input',
+      { toolsStarted: false },
     );
   });
 
@@ -2544,6 +2558,256 @@ describe('runQueryLoop', () => {
       expect(transport.sent).toContainEqual(
         expect.objectContaining({ type: 'error', error: UNCLASSIFIED_TURN_FAILURE }),
       );
+    });
+
+    describe('Claude usage-limit refusal', () => {
+      const personal = {
+        accountId: 'personal',
+        accountLabel: 'Personal Max',
+        provider: 'anthropic-claude',
+        profileRevision: 'route-1',
+        model: 'claude-opus-5-5',
+      };
+      // The fixture reset is in the future relative to the run.
+      const resetsAt = Math.max(LIMIT_RESETS_AT_SECONDS, Math.ceil(Date.now() / 1000) + 3600);
+
+      it('replaces the unclassified error with a named usage limit for the account', async () => {
+        const session = registry.get(clientId)!;
+        session.sessionId = LIMIT_SESSION;
+        session.accountBinding = personal;
+        const onResult = vi.fn();
+        await runQueryLoop(
+          eventStream([
+            rateLimitEvent('rejected', { resetsAt }),
+            syntheticLimitReply(),
+            limitResult(),
+          ]),
+          clientId,
+          registry,
+          abortController,
+          store,
+          undefined,
+          { onResult },
+        );
+
+        const stored = store.getSessionEvents(LIMIT_SESSION);
+        const failures = stored.filter((event) => event.type === 'error');
+        expect(failures).toHaveLength(1);
+        expect(failures[0].payload).toMatchObject({
+          error: expect.stringMatching(/^Usage limit reached on Personal Max\. Resets .+\./),
+          providerFailure: {
+            category: 'usage_exhausted',
+            code: 'claude_usage_limit',
+            retryable: false,
+            ambiguous: false,
+            resetsAt: resetsAt * 1000,
+            limitType: 'five_hour',
+            accountLabel: 'Personal Max',
+          },
+        });
+        expect(failures[0].payload).not.toHaveProperty('code', 'provider_turn_failed');
+        expect(stored.find((event) => event.type === 'session_end')?.payload).toMatchObject({
+          terminalReason: 'failed',
+        });
+        expect(onResult).toHaveBeenCalledWith(
+          clientId,
+          expect.objectContaining({
+            is_error: true,
+            provider_failure: expect.objectContaining({ category: 'usage_exhausted' }),
+          }),
+          undefined,
+          { toolsStarted: false },
+        );
+        // The CLI's own limit text is never published or persisted.
+        expect(JSON.stringify(stored)).not.toContain('PRIVATE');
+        expect(JSON.stringify(transport.sent)).not.toContain('PRIVATE');
+      });
+
+      it('reports tools that already ran before the refusal', async () => {
+        const session = registry.get(clientId)!;
+        session.sessionId = LIMIT_SESSION;
+        session.accountBinding = personal;
+        const onResult = vi.fn();
+        await runQueryLoop(
+          eventStream([
+            toolUseReply(),
+            rateLimitEvent('rejected', { resetsAt }),
+            syntheticLimitReply(),
+            limitResult(),
+          ]),
+          clientId,
+          registry,
+          abortController,
+          store,
+          undefined,
+          { onResult },
+        );
+        expect(onResult).toHaveBeenCalledWith(
+          clientId,
+          expect.objectContaining({ is_error: true }),
+          undefined,
+          { toolsStarted: true },
+        );
+      });
+
+      it.each([
+        { name: 'a usage refusal after tools ran', tools: true, usage: true, failed: true },
+        { name: 'a usage refusal before any tool', tools: false, usage: true, failed: true },
+        { name: 'a non-usage failure', tools: false, usage: false, failed: true },
+        { name: 'a successful result', tools: true, usage: false, failed: false },
+      ])(
+        'carries $name from the query loop to the owner’s settled evidence',
+        async ({ tools, usage, failed }) => {
+          const binding = {
+            version: 2 as const,
+            account: {
+              accountId: personal.accountId,
+              provider: 'anthropic-claude' as const,
+              profileRevision: personal.profileRevision,
+            },
+            harness: { implementation: 'claude-sdk' as const },
+            execution: { location: 'local' as const, targetId: 'mac', targetRevision: 'target' },
+          };
+          store.admitOrdinaryLocalVertexCommand(
+            {
+              sessionId: LIMIT_SESSION,
+              repositoryWorkspaceId: 'workspace',
+              cwd: '/fixture',
+              accountBinding: {
+                ...binding.account,
+                accountLabel: personal.accountLabel,
+                model: 'offline',
+              },
+            },
+            binding,
+            {
+              clientMsgId: 'first',
+              requestFingerprint: 'fingerprint-first',
+              payload: { text: 'first' },
+              selection: {
+                version: 1 as const,
+                agent: { profileId: 'published', revision: 1 },
+                context: { source: 'none' as const, revision: null },
+                permission: { mode: 'ask' as const, revision: 0 },
+                model: 'offline',
+                thinking: null,
+              },
+            },
+          );
+          const owner = new OrdinaryLocalVertexCommandOwner({
+            store,
+            sessionId: LIMIT_SESSION,
+            assertCurrent: async () => {},
+            query: {
+              setModel: vi.fn(async () => {}),
+              setMaxThinkingTokens: vi.fn(async () => {}),
+              push: vi.fn(async () => {}),
+              abort: vi.fn(),
+            },
+            settings: () => ({ model: 'offline', thinkingTokens: null }),
+            turnEvidence: new OrdinarySdkTurnEvidence(store, LIMIT_SESSION, LIMIT_SESSION),
+          });
+          await owner.enqueue('first');
+          registry.setSessionId(clientId, LIMIT_SESSION);
+          registry.get(clientId)!.accountBinding = personal;
+          await runQueryLoop(
+            eventStream([
+              {
+                type: 'user',
+                uuid: 'first-input',
+                parent_tool_use_id: null,
+                message: { role: 'user', content: 'first' },
+              },
+              ...(tools ? [toolUseReply()] : []),
+              ...(usage ? [rateLimitEvent('rejected', { resetsAt })] : []),
+              ...(failed
+                ? [syntheticLimitReply(usage ? 'rate_limit' : 'overloaded'), limitResult()]
+                : [{ type: 'result', session_id: LIMIT_SESSION, is_error: false }]),
+            ]),
+            clientId,
+            registry,
+            abortController,
+            store,
+            undefined,
+            {
+              initialClientMsgId: 'first',
+              onUserInput: (_clientId, id) => owner.inputObserved(id),
+              onResult: (_clientId, result, id, evidence) =>
+                observeOrdinarySdkResult(owner, id, result, evidence),
+            },
+          );
+          const diagnostic = readOrdinarySdkTurnDiagnostic(store, LIMIT_SESSION, 'first');
+          expect(diagnostic.sdkOutcome).toBe(failed ? 'failed' : 'completed');
+          if (usage)
+            expect(diagnostic.refusal).toEqual({
+              category: 'usage_exhausted',
+              toolsStarted: tools,
+              resetsAt: resetsAt * 1000,
+            });
+          else expect(diagnostic).not.toHaveProperty('refusal');
+          expect(store.getOrdinarySdkTurnRefusals(LIMIT_SESSION, 'first')).toHaveLength(
+            usage ? 1 : 0,
+          );
+          if (failed)
+            expect(readOwnedVertexRetrySource(store, LIMIT_SESSION)).toMatchObject({
+              settledFailure: true,
+              // Only a refusal before any tool call skips the repeat warning.
+              requiresConfirmation: !usage || tools,
+            });
+        },
+      );
+
+      it('never relabels a user Stop as a usage limit', async () => {
+        const session = registry.get(clientId)!;
+        session.sessionId = LIMIT_SESSION;
+        session.accountBinding = personal;
+        session.userInterruptRequested = true;
+        await runQueryLoop(
+          eventStream([rateLimitEvent('rejected', { resetsAt }), limitResult()]),
+          clientId,
+          registry,
+          abortController,
+          store,
+        );
+        const stored = store.getSessionEvents(LIMIT_SESSION);
+        expect(JSON.stringify(stored)).not.toContain('usage_exhausted');
+      });
+
+      it('logs the sanitized cause of a still-unclassified Claude error result', async () => {
+        const session = registry.get(clientId)!;
+        session.sessionId = LIMIT_SESSION;
+        session.accountBinding = { ...personal, provider: 'anthropic-vertex' };
+        await runQueryLoop(
+          eventStream([syntheticLimitReply('max_output_tokens'), limitResult()]),
+          clientId,
+          registry,
+          abortController,
+          store,
+        );
+        const failure = store
+          .getSessionEvents(LIMIT_SESSION)
+          .find((event) => event.type === 'error');
+        expect(failure?.payload).toMatchObject({ code: 'provider_turn_failed' });
+        const cause = queryLoopLogs.filter(
+          (entry) =>
+            entry.message === 'provider result failed' &&
+            entry.context?.correlationId === failure?.payload.correlationId,
+        );
+        expect(cause).toEqual([
+          expect.objectContaining({
+            level: 'warn',
+            context: expect.objectContaining({
+              code: 'provider_result_failed',
+              stage: 'provider_result',
+              provider: 'anthropic-vertex',
+              assistantError: 'max_output_tokens',
+              resultSubtype: 'success',
+              toolsStarted: false,
+            }),
+          }),
+        ]);
+        expect(JSON.stringify(queryLoopLogs)).not.toContain('PRIVATE');
+      });
     });
 
     it('does not add a second error when a tool failure notice already explains the failed turn', async () => {

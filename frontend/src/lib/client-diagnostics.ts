@@ -6,13 +6,11 @@ import { Capacitor } from '@capacitor/core';
 import { getApiBaseUrl } from './api-base-url';
 import { getStoredAuthToken } from './api-fetch';
 import type { TransportResetReason } from '@mitzo/client';
+import { clientBootId, clientBuild } from './client-identity';
+
+export { clientBuild };
 
 export type ClientErrorSource = 'window_error' | 'unhandled_rejection' | 'error_boundary' | 'boot';
-
-export const clientBuild = {
-  sha: typeof __MITZO_BUILD_SHA__ === 'string' ? __MITZO_BUILD_SHA__ : 'unknown',
-  builtAt: typeof __MITZO_BUILD_TIME__ === 'string' ? __MITZO_BUILD_TIME__ : 'unknown',
-};
 
 const MAX_ERROR_REPORTS = 10;
 const MAX_TRANSPORT_RESET_REPORTS = 20;
@@ -23,6 +21,7 @@ let readFailureReports = 0;
 const reported = new Set<string>();
 const reportedReadFailures = new Set<string>();
 let installed = false;
+let buildStatusReported = false;
 
 /** @internal test-only */
 export function _resetForTest(): void {
@@ -32,6 +31,7 @@ export function _resetForTest(): void {
   reported.clear();
   reportedReadFailures.clear();
   installed = false;
+  buildStatusReported = false;
 }
 
 export function stackFrames(stack: string | undefined): string[] {
@@ -44,22 +44,43 @@ export function stackFrames(stack: string | undefined): string[] {
     .map((line) => line.replace(/\?[^:)\s]*/g, '').slice(0, 300));
 }
 
+/** The top-level route segment, reduced to the server's `[a-z0-9-]{0,40}`. */
+export function routeSegment(pathname: string): string {
+  return (pathname.split('/')[1] ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '')
+    .slice(0, 40);
+}
+
 function context() {
-  const route = location.pathname.split('/')[1] ?? '';
   return {
     build: clientBuild,
     platform: Capacitor.getPlatform(),
-    route: route
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, '')
-      .slice(0, 40),
+    route: routeSegment(location.pathname),
     uptimeMs: Math.round(performance.now()),
   };
 }
 
+/**
+ * Context plus this load's boot id. Only for kinds every server accepts it on:
+ * servers before the boot id validate `build_status_unavailable`,
+ * `response_invalid` and `read_failed` strictly and would reject the field,
+ * losing exactly the reports that explain a client/server mismatch.
+ */
+function bootContext() {
+  return { ...context(), bootId: clientBootId() };
+}
+
 function send(
   event: {
-    kind: 'boot' | 'error' | 'response_invalid' | 'transport_reset' | 'read_failed';
+    kind:
+      | 'boot'
+      | 'error'
+      | 'response_invalid'
+      | 'transport_reset'
+      | 'read_failed'
+      | 'build_status_unavailable'
+      | 'boot_milestones';
   } & Record<string, unknown>,
 ): void {
   const undelivered = () =>
@@ -104,7 +125,25 @@ function send(
  */
 export function reportClientBoot(): void {
   if (!Capacitor.isNativePlatform()) return;
-  send({ kind: 'boot', ...context() });
+  send({ kind: 'boot', ...bootContext() });
+}
+
+export type BootMilestone = 'js_start' | 'auth' | 'chats' | 'seats' | 'needs_you' | 'usable';
+
+/**
+ * One native cold boot's milestones, in ms since the WebView started loading
+ * (the app's launch before the WebView is not observable from JavaScript).
+ * A milestone not reached before the report is null; `complete` is false
+ * when the report was sent on its deadline rather than on `usable`.
+ */
+export function reportBootMilestones(report: {
+  milestones: Record<BootMilestone, number | null>;
+  complete: boolean;
+  /** The top-level route the app started on (`''` is Today). */
+  startRoute: string;
+}): void {
+  if (!Capacitor.isNativePlatform()) return;
+  send({ kind: 'boot_milestones', ...bootContext(), ...report });
 }
 
 /**
@@ -120,10 +159,23 @@ export function reportTransportReset(event: {
   transportResetReports += 1;
   send({
     kind: 'transport_reset',
-    ...context(),
+    ...bootContext(),
     reason: event.reason,
     watchedSessions: Math.min(event.watchedSessions, 1000),
   });
+}
+
+/**
+ * The native app couldn't learn whether its bundled build is behind the
+ * server's release. Once per launch: the notice is optional and retried.
+ */
+export function reportBuildStatusUnavailable(report: {
+  reason: 'http' | 'network' | 'invalid';
+  httpStatus: number | null;
+}): void {
+  if (buildStatusReported) return;
+  buildStatusReported = true;
+  send({ kind: 'build_status_unavailable', ...context(), ...report });
 }
 
 /** A server response this client's schemas rejected: structure only, never values. */
@@ -170,7 +222,7 @@ export function reportClientError(source: ClientErrorSource, error: unknown): vo
   if (reported.has(key)) return;
   reported.add(key);
   errorReports += 1;
-  send({ kind: 'error', ...context(), source, errorName: name, frames });
+  send({ kind: 'error', ...bootContext(), source, errorName: name, frames });
 }
 
 export function installClientErrorReporting(): void {

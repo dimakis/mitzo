@@ -661,6 +661,20 @@ export class EventStore {
     used: boolean;
   }>();
   private db: Database.Database | null;
+  /** Fixed SQL programs on the synchronous owner-fence reads, compiled once per
+   * connection as the collaboration and replay stores do. Only the compiled
+   * program is retained: every call still executes a fresh read and its own
+   * validation. Cleared on close; a closed store still fails at `this.db!`. */
+  readonly #statements = new Map<string, Database.Statement>();
+  #statement(source: string): Database.Statement {
+    const db = this.db!;
+    let statement = this.#statements.get(source);
+    if (!statement) {
+      statement = db.prepare(source);
+      this.#statements.set(source, statement);
+    }
+    return statement;
+  }
   readonly prMonitor: PrMonitorStore;
   readonly githubReadQuota: GitHubReadQuota;
   readonly prWatchCoverage: PrWatchCoverageStore;
@@ -693,7 +707,7 @@ export class EventStore {
 
   isAuthSessionRevoked(session: { id: string; expiresAt: number }): boolean {
     return Boolean(
-      this.db!.prepare(
+      this.#statement(
         'SELECT 1 FROM auth_revocations WHERE auth_session_id=? AND expires_at>?',
       ).get(session.id, Date.now()),
     );
@@ -730,7 +744,7 @@ export class EventStore {
   }
 
   getSendCommand(clientMsgId: string): SendCommandReceipt | undefined {
-    const row = this.db!.prepare('SELECT * FROM send_commands WHERE client_msg_id = ?').get(
+    const row = this.#statement('SELECT * FROM send_commands WHERE client_msg_id = ?').get(
       clientMsgId,
     ) as
       | { client_msg_id: string; session_id: string; payload: string; error: string | null }
@@ -1403,7 +1417,7 @@ export class EventStore {
   }
 
   private readPreparedRepositoryTransition(commandId: string): OrdinaryLocalCommandAdmission {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT ordinary_admission FROM send_commands WHERE client_msg_id=?',
     ).get(commandId) as { ordinary_admission: string | null } | undefined;
     const admission = OrdinaryLocalCommandAdmissionSchema.parse(
@@ -1431,7 +1445,7 @@ export class EventStore {
     bootstrapCommandId: string,
   ): OrdinaryLocalCommandAdmission {
     const read = (commandId: string, transition?: PreparedRepositoryTransition) => {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         'SELECT rowid,session_id,error,ordinary_admission FROM send_commands WHERE client_msg_id=?',
       ).get(commandId) as
         | {
@@ -1489,7 +1503,7 @@ export class EventStore {
       if (sourcePrimary !== prior)
         throw Error('Original prepared repository primary pointer changed');
       if (!prior) {
-        const earlier = this.db!.prepare(
+        const earlier = this.#statement(
           `SELECT 1 FROM send_commands WHERE session_id=? AND rowid<?
           AND json_extract(ordinary_admission,'$.preparedRepositoryTransition') IS NOT NULL LIMIT 1`,
         ).get(current.session_id, source.rowid);
@@ -1531,7 +1545,7 @@ export class EventStore {
       // child row. Qualify that historical bridge separately below.
     }
     const read = (id: string) => {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         'SELECT rowid,session_id,error,ordinary_admission FROM send_commands WHERE client_msg_id=?',
       ).get(id) as
         | {
@@ -1607,7 +1621,7 @@ export class EventStore {
   ): OrdinaryLocalCommandAdmission {
     const refuse = () => Error('Qualified cold bootstrap observation unavailable');
     const read = (id: string) => {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         'SELECT rowid,session_id,error,ordinary_admission FROM send_commands WHERE client_msg_id=?',
       ).get(id) as
         | {
@@ -1776,7 +1790,7 @@ export class EventStore {
     const transition = primary.preparedRepositoryTransition!;
     const send = this.getSendCommand(commandId);
     const anchor = this.getSendCommand(transitionId);
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT rowid,ordinary_admission FROM send_commands WHERE client_msg_id=?',
     ).get(commandId) as { rowid: number; ordinary_admission: string | null } | undefined;
     const original = OrdinaryLocalCommandAdmissionSchema.parse(
@@ -1794,7 +1808,7 @@ export class EventStore {
     )
       throw Error('Original prepared repository command evidence unavailable');
     if (original.preparedRepositoryPrimaryCommandId) {
-      const originalPrimary = this.db!.prepare(
+      const originalPrimary = this.#statement(
         'SELECT rowid,session_id FROM send_commands WHERE client_msg_id=?',
       ).get(original.preparedRepositoryPrimaryCommandId) as
         { rowid: number; session_id: string } | undefined;
@@ -1817,7 +1831,7 @@ export class EventStore {
   getOrdinaryLocalCommandExecutionAdmission(
     commandId: string,
   ): OrdinaryLocalCommandAdmission | undefined {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       `SELECT execution.transition_id,source.session_id FROM ordinary_execution_admissions execution
       LEFT JOIN send_commands source ON source.client_msg_id=execution.command_id
       WHERE execution.command_id=? ORDER BY execution.revision DESC LIMIT 1`,
@@ -1896,7 +1910,7 @@ export class EventStore {
   observePreparedRepositoryCommandRouting(commandId: string, historicalOnly = false) {
     const refuse = () => Error('Retained command workspace lineage unavailable');
     const read = (id: string) => {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         'SELECT rowid,session_id,error,ordinary_admission FROM send_commands WHERE client_msg_id=?',
       ).get(id) as
         | {
@@ -1912,7 +1926,7 @@ export class EventStore {
         admission: OrdinaryLocalCommandAdmissionSchema.parse(JSON.parse(row.ordinary_admission)),
       };
     };
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT ordinary_admission FROM send_commands WHERE client_msg_id=?',
     ).get(commandId) as { ordinary_admission: string | null } | undefined;
     if (!row?.ordinary_admission) return undefined;
@@ -2019,7 +2033,7 @@ export class EventStore {
     commandId: string,
     transitionId: string,
   ): OrdinaryLocalCommandAdmission {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT original_admission,execution_admission FROM ordinary_execution_admissions WHERE command_id=? AND transition_id=? ORDER BY revision DESC LIMIT 1',
     ).get(commandId, transitionId) as
       { original_admission: string; execution_admission: string } | undefined;
@@ -2422,7 +2436,7 @@ export class EventStore {
     commandId: string,
     transition: PreparedRepositoryTransition,
   ): OrdinaryLocalCommandAdmission {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT rowid,ordinary_admission FROM send_commands WHERE client_msg_id=?',
     ).get(commandId) as { rowid: number; ordinary_admission: string | null } | undefined;
     const original = OrdinaryLocalCommandAdmissionSchema.parse(
@@ -2436,9 +2450,9 @@ export class EventStore {
         : value.preparedRepositoryPrimaryCommandId) === transition.priorPrimaryCommandId;
     if (matches(original)) {
       if (transition.priorPrimaryCommandId) {
-        const parent = this.db!.prepare(
-          'SELECT rowid FROM send_commands WHERE client_msg_id=?',
-        ).get(transition.priorPrimaryCommandId) as { rowid: number } | undefined;
+        const parent = this.#statement('SELECT rowid FROM send_commands WHERE client_msg_id=?').get(
+          transition.priorPrimaryCommandId,
+        ) as { rowid: number } | undefined;
         if (
           !parent ||
           parent.rowid > row!.rowid ||
@@ -2450,7 +2464,7 @@ export class EventStore {
     }
     if (!transition.priorPrimaryCommandId)
       throw Error('Original prepared repository source execution unavailable');
-    const revisions = this.db!.prepare(
+    const revisions = this.#statement(
       'SELECT original_admission,execution_admission FROM ordinary_execution_admissions WHERE command_id=? AND transition_id=? ORDER BY revision DESC',
     ).all(commandId, transition.priorPrimaryCommandId) as Array<{
       original_admission: string;
@@ -2778,7 +2792,7 @@ export class EventStore {
   }
 
   getOrdinaryCommandAdmission(clientMsgId: string): OrdinaryLocalCommandAdmission | undefined {
-    const row = this.db!.prepare(
+    const row = this.#statement(
       'SELECT ordinary_admission, session_id FROM send_commands WHERE client_msg_id=?',
     ).get(clientMsgId) as { ordinary_admission: string | null; session_id: string } | undefined;
     if (!row || row.ordinary_admission === null) return undefined;
@@ -3900,7 +3914,7 @@ export class EventStore {
   /** One prepared-session row by operation or session id, ordinary or adopted. */
   private preparedSessionRow(by: 'operation_id' | 'session_id', value: string) {
     for (const table of ['ordinary_session_preparations', 'ordinary_session_adoptions'] as const) {
-      const row = this.db!.prepare(
+      const row = this.#statement(
         `SELECT operation_id, receipt, metadata FROM ${table} WHERE ${by}=?`,
       ).get(value) as { operation_id: string; receipt: string; metadata: string } | undefined;
       if (row) return { ...row, table };
@@ -4497,6 +4511,7 @@ export class EventStore {
 
   close(): void {
     this.sessionMetadata.close();
+    this.#statements.clear();
     if (this.db) {
       this.#telosOwner.close();
       this.db = null;
@@ -5111,6 +5126,16 @@ export class EventStore {
         return { type: event.type, payload: JSON.parse(event.payload) as unknown };
       });
   }
+  /** Private refusal evidence beside one command's settled SDK record. It is a
+   * separate event type so readers of the settled record never see it. */
+  getOrdinarySdkTurnRefusals(sessionId: string, commandId: string): unknown[] {
+    return (
+      this.db!.prepare(
+        `SELECT payload FROM events WHERE session_id=? AND type='ordinary_sdk_turn_refusal'
+         AND json_extract(payload,'$.commandId')=? ORDER BY seq LIMIT 2`,
+      ).all(sessionId, commandId) as Array<{ payload: string }>
+    ).map((row) => JSON.parse(row.payload) as unknown);
+  }
   getOrdinarySdkInterruptReceipt(sessionId: string, requestId: string) {
     const rows = this.db!.prepare(
       `SELECT payload FROM events WHERE session_id=? AND type='ordinary_sdk_interrupt_claimed'
@@ -5321,7 +5346,7 @@ export class EventStore {
   /** Fresh authority records only. Never decode transcript/tool payloads in a
    * repeated ownership fence, and never cache away a newly retained conflict. */
   getOrdinaryContributorContextEvents(sessionId: string): StoredEvent[] {
-    const rows = this.db!.prepare(
+    const rows = this.#statement(
       `SELECT seq, session_id, type, payload, created_at, seat_id, symposium_provenance
        FROM events WHERE session_id = ?
         AND type IN ('contributor_guidance', 'telos_work_role_context') ORDER BY seq`,

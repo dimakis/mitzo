@@ -10,14 +10,27 @@ export const CHAT_MAX_TEXT_BYTES = 8 * MiB;
 export const CHAT_MAX_PDF_BYTES = 50 * MiB;
 // Includes base64, JSON escaping, retained intent and source/selection metadata.
 export const CHAT_MAX_COMMAND_BYTES = 192 * MiB;
+/** Base64 of the full attachment budget; base64 is JSON-safe ASCII, one byte per char. */
+const MAX_ATTACHMENTS_JSON_BYTES = 4 * Math.ceil(CHAT_MAX_ATTACHMENT_BYTES / 3);
+/** The full text budget in the JSON-escape worst case: a control byte becomes `\u00XX`. */
+const MAX_TEXT_JSON_BYTES = 6 * CHAT_MAX_TEXT_BYTES;
+/**
+ * Room for the rest of the command: field names, ids, per-image wrappers and
+ * base64 padding (at most `CHAT_MAX_IMAGES`), and context blocks.
+ */
+const WS_FRAME_ENVELOPE_HEADROOM_BYTES = 8 * MiB;
 /**
  * Largest frame a client may send over the chat WebSocket (the server's
- * `maxPayload`). Product decision (Dimitri, 6 Dec 2026): 10 MB, matching the
- * generic REST JSON limit, rather than the full command budget above. The
+ * `maxPayload`). Product decision (Dimitri, seat decision
+ * ws-frame-cap-real-max, 14 Dec 2026): the composer's real maximum send, so a
+ * message the composer accepts is never refused for its size. Derived from the
+ * budgets above (85.33 MiB of attachment base64 + 48 MiB of worst-case escaped
+ * text + headroom, about 141 MiB); this replaces the 10 MiB cap of 6 Dec. The
  * server closes a larger frame with 1009, so clients must refuse an oversize
  * command visibly before sending it; see `chatWsFrameExceedsLimit`.
  */
-export const CHAT_MAX_WS_FRAME_BYTES = 10 * MiB;
+export const CHAT_MAX_WS_FRAME_BYTES =
+  MAX_ATTACHMENTS_JSON_BYTES + MAX_TEXT_JSON_BYTES + WS_FRAME_ENVELOPE_HEADROOM_BYTES;
 
 /** Whether a serialized chat frame is larger than the WebSocket frame cap. */
 export function chatWsFrameExceedsLimit(payload: string): boolean {
