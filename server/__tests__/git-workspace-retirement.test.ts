@@ -350,6 +350,22 @@ describe('git workspace retirement', () => {
     expect(await isTaggedCacheDirectory(join(path, 'missing'))).toBe(false);
   });
 
+  it('never treats a tagged directory that is a Git checkout as build output', async () => {
+    const f = await fixture();
+    const outer = await f.clone('tagged-outer');
+    const nested = join(outer, '.nested');
+    execFileSync('git', ['clone', '-q', f.upstream, nested], { env });
+    git(nested, 'remote', 'set-url', 'origin', 'https://example.invalid/team/repo.git');
+    await writeFile(join(nested, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n');
+    await writeFile(join(nested, 'work.txt'), 'unpublished\n');
+    git(nested, 'add', 'work.txt');
+    git(nested, 'commit', '-qm', 'nested work');
+    expect(await isTaggedCacheDirectory(nested)).toBe(false);
+    expect((await inspectGitWorkspace(outer)).nested).toEqual([
+      expect.objectContaining({ path: '.nested', unpushedCommits: 1 }),
+    ]);
+  });
+
   it('retains a workspace whose repository config could execute commands', async () => {
     const f = await fixture();
     const path = await f.clone('filtered');
