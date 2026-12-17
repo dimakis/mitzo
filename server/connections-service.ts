@@ -5,6 +5,7 @@ import {
   ConnectionAssignmentConflictError,
   RevisionConflictError,
   type Connection,
+  type GithubScopeRoute,
 } from './connections-store.js';
 import { randomUUID } from 'node:crypto';
 import {
@@ -527,6 +528,7 @@ export class ConnectionsService {
     actor: string,
     signal: AbortSignal,
     assertAuthorized: () => void = () => undefined,
+    route: GithubScopeRoute = 'unspecified',
   ) {
     return this.serial(async () => {
       signal.throwIfAborted();
@@ -564,7 +566,7 @@ export class ConnectionsService {
       signal.throwIfAborted();
       assertAuthorized();
       this.current(id, revision);
-      return this.store.extendGithubRepositories(id, revision, [...next], actor);
+      return this.store.extendGithubRepositories(id, revision, [...next], actor, route);
     });
   }
   private async completeAssignment(

@@ -116,6 +116,12 @@ export class OrdinaryLocalVertexOwnedRuntime {
       throw error;
     }
   }
+  /** Diagnostic only: why the admitting operator login stopped this runtime
+   * (expired or signed out), when that is what closed it. Grants nothing. */
+  authorityFailure(): 'auth_expired' | 'auth_revoked' | undefined {
+    const code = this.#operator.failure()?.code;
+    return code === 'auth_expired' || code === 'auth_revoked' ? code : undefined;
+  }
   close() {
     if (this.#closed) return;
     this.#closed = true;

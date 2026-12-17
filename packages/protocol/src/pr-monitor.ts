@@ -301,6 +301,14 @@ export type PrMonitorProjection = Omit<PrMonitorObservation, 'counters'> & {
   hiddenEvents: number;
   /** revokedAt of the current Watch authority (null when unrevoked or absent). */
   watchRevokedAt?: number | null;
+  /** When the login the current Watch authority wakes the chat under ends
+   * (its issuer's auth expiry). A standing Watch reference carries no expiry
+   * of its own, so this is how a lapsed Watch is told apart from an active one. */
+  watchOwnerExpiresAt?: number | null;
+  /** Whether that login is current (unexpired and unrevoked), evaluated by
+   * the application with the same check that admits wakes. Absent where the
+   * application does not report it (store-only projections, older servers). */
+  watchOwnerCurrent?: boolean;
   /** Optional until every server exposes delivery: absent means unavailable. */
   delivery?: PrMonitorDeliveryReceipt | null;
   counters: PrMonitorObservation['counters'] & { wakes?: number };

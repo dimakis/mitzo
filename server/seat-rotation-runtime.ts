@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  readContextUsage,
   SessionLaunchConfigSchema,
   type AccountBinding,
   type NeedsYouScope,
@@ -19,12 +18,13 @@ import {
   type SeatTermLaunch,
   type SeatTermLauncher,
   type SeatTermObservation,
+  type SeatWorkerRotationPorts,
 } from './seat-rotation.js';
 import type { SessionPromptSeatHooks, SessionPromptService } from './session-prompt-service.js';
-import type { SessionPromptDelivery } from './session-prompt-store.js';
+import { SessionPromptError, type SessionPromptDelivery } from './session-prompt-store.js';
 import type { SessionLaunchAuthority, SessionLaunchPort } from './session-launch-service.js';
 import type { RetainedSessionLaunch } from './session-launch-store.js';
-import { sessionListMetadata } from './session-list-metadata.js';
+import { readChatContext } from './chat-context-reading.js';
 import { readPrMonitorExecution } from './pr-monitor-application.js';
 import { createLogger } from './logger.js';
 
@@ -88,17 +88,10 @@ export function observeSeatTerm(
   termStartedAt: number,
 ): SeatTermObservation {
   const meta = events.getSession(chatId);
-  if (!meta) throw Error('term_chat_unavailable');
-  const usage = sessionListMetadata(
-    meta,
-    events.getLatestEvent(chatId, 'token_update'),
-  ).contextUsage;
-  const context = readContextUsage(usage)?.fraction ?? null;
-  const compaction = events.getLatestEvent(chatId, 'context_compaction');
-  const compacted =
-    !!compaction &&
-    compaction.createdAt >= termStartedAt &&
-    (compaction.payload.phase === 'completed' || compaction.payload.phase === undefined);
+  const reading = meta && readChatContext(events, chatId);
+  if (!meta || !reading) throw Error('term_chat_unavailable');
+  const context = reading.fraction;
+  const compacted = reading.lastCompactedAt !== null && reading.lastCompactedAt >= termStartedAt;
   const live = !!registry.findBySessionId(chatId);
   const phase = meta.executionPhase;
   const since = meta.executionUpdatedAt ?? meta.updatedAt;
@@ -111,6 +104,110 @@ export function observeSeatTerm(
     compacted,
     busy: !unconfirmed && !!phase && phase !== 'TERMINAL',
     stuckSince: unconfirmed ? since : null,
+  };
+}
+
+/**
+ * A worker held for its rotation runs no new turn except its flush prompt:
+ * PR Watch wakes, timers and queued messages wait, and move to the successor
+ * at commit (docs/features/worker-rotation.md, "Hold from flush to commit").
+ */
+export function seatWorkerHeld(
+  seats: Pick<SeatStore, 'workerHold'>,
+  delivery: { id: string; recipientSessionId: string },
+): boolean {
+  const hold = seats.workerHold(delivery.recipientSessionId);
+  return !!hold && hold.flushDeliveryId !== delivery.id;
+}
+
+/**
+ * The production worker rotation port (docs/features/worker-rotation.md).
+ * The flush prompt is a host-only `rotation` delivery in the session prompt
+ * queue whose id is exactly the rotation's deliveryId (the hold exempts that
+ * id); its state maps to the flush outcome without reading a transcript. A
+ * prepared successor that ran nothing is closed by stopping its runtime and
+ * marking it abandoned (not removal, which would delete history).
+ */
+export function createSeatWorkerRotationPorts(deps: {
+  prompts: Pick<
+    SessionPromptService['store'],
+    'enqueueRotation' | 'cancelRotation' | 'delivery' | 'list'
+  >;
+  getSession(chatId: string): { isHidden?: boolean; lastSpeakerAt?: number | null } | undefined;
+  upsertSession(meta: { sessionId: string; isActive: boolean; closedBy: 'abandoned' }): void;
+  /** Running PR Watch subscriptions of the chat. */
+  prWatches(chatId: string): number;
+  /** A turn is running or waiting for an approval in the chat. */
+  busy(chatId: string): boolean;
+  findLive(chatId: string): { clientId: string } | undefined;
+  abort(clientId: string): void;
+}): SeatWorkerRotationPorts {
+  const deliveryOf = (id: string) => {
+    try {
+      return deps.prompts.delivery(id);
+    } catch (error) {
+      // Never enqueued: the flush state says absent. Anything else is unknown
+      // state, which the rotation's own failure path reports and retries.
+      if (error instanceof SessionPromptError && error.status === 404) return null;
+      throw error;
+    }
+  };
+  return {
+    facts(chatId) {
+      const meta = deps.getSession(chatId);
+      return {
+        chatExists: !!meta && !meta.isHidden,
+        prWatch: deps.prWatches(chatId),
+        liveTimers: deps.prompts
+          .list(chatId)
+          .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status)).length,
+        lastTurnAt: meta?.lastSpeakerAt ?? null,
+      };
+    },
+    deliverFlush: ({ chatId, deliveryId, prompt, auth }) => {
+      deps.prompts.enqueueRotation({
+        id: deliveryId,
+        recipientSessionId: chatId,
+        text: prompt,
+        auth,
+      });
+    },
+    flushState(deliveryId) {
+      const delivery = deliveryOf(deliveryId);
+      if (!delivery) return 'absent';
+      switch (delivery.state) {
+        case 'pending':
+          return 'pending';
+        case 'dispatching':
+          return 'running';
+        case 'accepted':
+          // Admitted: its turn settles when the chat is no longer busy.
+          return deps.busy(delivery.recipientSessionId) ? 'running' : 'settled';
+        case 'uncertain':
+          return 'uncertain';
+        default:
+          // failed, cancelled or blocked: the worker did not run the turn.
+          return 'refused';
+      }
+    },
+    cancelFlush(deliveryId) {
+      deps.prompts.cancelRotation(
+        deliveryId,
+        'The worker rotation no longer needs this flush prompt.',
+      );
+    },
+    closeChat(chatId, reason) {
+      const live = deps.findLive(chatId);
+      if (live) deps.abort(live.clientId);
+      deps.upsertSession({ sessionId: chatId, isActive: false, closedBy: 'abandoned' });
+      log.info('Prepared successor chat closed; it ran nothing', {
+        stage: 'worker_rotation_commit',
+        code: 'worker_successor_closed',
+        chatId,
+        reason,
+        stoppedRuntime: !!live,
+      });
+    },
   };
 }
 
@@ -284,6 +381,11 @@ export interface SeatRotationRuntimeDeps {
   bindOperator(connectionId: string, auth: AuthSession): () => void;
   isLoginCurrent(auth: AuthSession): boolean;
   changed(seatId: string): void;
+  /**
+   * Worker rotation (docs/features/worker-rotation.md). Off unless
+   * composition turns it on: without it no worker is ever evaluated.
+   */
+  workerRotation?: boolean;
 }
 
 /** Compose rotation, routing and the check-in gate for the running server. */
@@ -359,9 +461,42 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
       }
     },
     changed: deps.changed,
+    ...(deps.workerRotation
+      ? {
+          workers: createSeatWorkerRotationPorts({
+            prompts: prompts.store,
+            getSession: (chatId) => events.getSession(chatId) ?? undefined,
+            upsertSession: (meta) => events.upsertSession(meta),
+            prWatches: (chatId) =>
+              events.prMonitor
+                .list('ordinary:user', chatId)
+                .filter((view) => view.subscription.lifecycle === 'watching').length,
+            busy: (chatId) => {
+              try {
+                return observeSeatTerm(events, registry, chatId, 0).busy;
+              } catch (error) {
+                // Unknown: treat as still running, so a flush is never settled by guess.
+                log.warn('Worker turn state unavailable', {
+                  stage: 'worker_rotation_flush',
+                  code: 'worker_turn_state_unavailable',
+                  chatId,
+                  err: error,
+                });
+                return true;
+              }
+            },
+            findLive: (chatId) => {
+              const live = registry.findBySessionId(chatId);
+              return live ? { clientId: live.clientId } : undefined;
+            },
+            abort: (clientId) => registry.abort(clientId),
+          }),
+        }
+      : {}),
   });
   const hooks: SessionPromptSeatHooks = {
     route: (address) => seats.routeRecipient(address),
+    held: (delivery) => seatWorkerHeld(seats, delivery),
     prFollows: (subscriptionId, chatId) =>
       !!events.prMonitor.find('ordinary:user', chatId, subscriptionId),
     checkIn: (delivery) =>

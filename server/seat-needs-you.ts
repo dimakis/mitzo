@@ -155,6 +155,13 @@ export function needsYouView(input: {
     workerChats: ReadonlySet<string>;
     now: number;
   }) => NeedsYouItem[];
+  /** Workers offline past the idle period whose open PRs no live worker
+   * watches (seat-worker-retirement.ts); a separate source, so a failure here
+   * never hides merge-ready items. */
+  orphanedItems?: (now: number) => NeedsYouItem[];
+  /** Workers held 15 min or more for a rotation whose successor cannot start
+   * (seat-rotation.ts heldWorkerItems); its own source, like orphanedItems. */
+  heldItems?: (now: number) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -184,6 +191,28 @@ export function needsYouView(input: {
       error: error instanceof Error ? error.message : String(error),
     });
   }
+  try {
+    seatItems = seatItems.concat(input.orphanedItems?.(now) ?? []);
+  } catch (error) {
+    unavailable.push('orphaned_prs');
+    log.error('Orphaned-PR items unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'orphaned_prs_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  try {
+    seatItems = seatItems.concat(input.heldItems?.(now) ?? []);
+  } catch (error) {
+    unavailable.push('worker_held');
+    log.error('Held-worker items unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'worker_held_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
   input.inbox.reconcile();
   const pending: MitzoNotification[] = [];
   for (let offset = 0; offset < MAX_ITEMS; offset += PAGE) {
@@ -205,17 +234,26 @@ export function needsYouView(input: {
   }
   const items = pending
     .filter(
-      (item) => item.resolvedAt === null && (item.expiresAt === undefined || item.expiresAt > now),
+      (item) =>
+        item.unanswered ||
+        (item.resolvedAt === null && (item.expiresAt === undefined || item.expiresAt > now)),
     )
     .map((item): NeedsYouItem => {
+      // An unanswered question no longer has a deadline: it waits for the operator.
+      const expiresAt = item.unanswered ? undefined : item.expiresAt;
       const sessionId = item.sessionId;
+      const related = item.relatedSessionId;
+      // A chat the seat started but never registered belongs to the seat
+      // through its requester (a stopped StartSession child, for example).
       const relation = !sessionId
         ? 'unlinked'
         : termChats.has(sessionId)
           ? 'seat'
           : workerChats.has(sessionId)
             ? 'worker'
-            : 'unlinked';
+            : related && (termChats.has(related) || workerChats.has(related))
+              ? 'worker'
+              : 'unlinked';
       return {
         id: item.id,
         kind: item.kind === 'approval' || item.kind === 'question' ? item.kind : 'inbox',
@@ -231,12 +269,13 @@ export function needsYouView(input: {
           : null,
         createdAt: item.createdAt,
         ageMs: Math.max(0, now - item.createdAt),
-        expiresAt: item.expiresAt ?? null,
-        expiresInMs: item.expiresAt === undefined ? null : Math.max(0, item.expiresAt - now),
+        expiresAt: expiresAt ?? null,
+        expiresInMs: expiresAt === undefined ? null : Math.max(0, expiresAt - now),
         respond: inPlaceDecisions(item),
         inboxHref: item.inboxFilename
           ? `/inbox?item=${encodeURIComponent(item.inboxFilename)}`
           : null,
+        ...(item.unanswered ? { unanswered: true as const } : {}),
       };
     })
     .concat(

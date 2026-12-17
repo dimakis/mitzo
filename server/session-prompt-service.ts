@@ -38,6 +38,12 @@ export interface PassiveObservationLifecycle {
   close(): Promise<void>;
   wakes?: PrWakeSource;
 }
+/** The recipient worker became held for its rotation during dispatch. */
+class WorkerHeld extends Error {
+  constructor() {
+    super('The recipient worker is held for its rotation.');
+  }
+}
 class PrWakeCancelled extends Error {
   constructor(readonly reason: PrMonitorDeliveryReason) {
     super(reason);
@@ -52,7 +58,9 @@ export type SessionPromptDeferral =
   | 'recipient_user_queued'
   | 'uncertain_command'
   | 'maintenance'
-  | 'seat_rotation';
+  | 'seat_rotation'
+  /** The recipient worker is held while it is rotated. */
+  | 'worker_rotation';
 /** Stable per-timer request ID derived from one operator request (UUID form). */
 function derivedRequestId(requestId: string, timerId: string) {
   const hex = createHash('sha256').update(`${requestId}:${timerId}`).digest('hex');
@@ -96,6 +104,9 @@ export interface SessionPromptSeatHooks {
   checkIn(delivery: SessionPromptDelivery): 'deliver' | 'skip';
   /** The PR subscription now lives in this chat (moved with the seat). */
   prFollows?(subscriptionId: string, chatId: string): boolean;
+  /** The recipient is a worker held for its rotation and this is not its
+   * flush prompt: the delivery waits (it moves to the successor at commit). */
+  held?(delivery: Pick<SessionPromptDelivery, 'id' | 'recipientSessionId'>): boolean;
 }
 
 /** One durable scheduler, shared by human and agent entry points. Timers never
@@ -196,6 +207,20 @@ export class SessionPromptService {
       return { forwarded: true, routed };
     }
     return { forwarded: false, routed };
+  }
+  /** A held worker's queued prompt waits; an unreadable hold never blocks delivery. */
+  private workerHeld(delivery: SessionPromptDelivery) {
+    try {
+      return !!this.seatHooks?.held?.(delivery);
+    } catch (error) {
+      log.warn('Worker rotation hold unavailable; delivering', {
+        stage: 'route',
+        code: 'seat_worker_hold_unavailable',
+        ...deliveryFields(delivery),
+        cause: diagnosticCause(error),
+      });
+      return false;
+    }
   }
   /** True when this due seat check-in was ended without a model turn. */
   private checkInUnchanged(delivery: SessionPromptDelivery): boolean {
@@ -534,6 +559,11 @@ export class SessionPromptService {
     let claimed = false;
     let deferred = false;
     try {
+      if (this.workerHeld(delivery)) {
+        this.noteDeferral(delivery, 'worker_rotation');
+        deferred = true;
+        return;
+      }
       const seat = this.forwardForSeat(delivery);
       if (seat.forwarded) {
         deferred = true;
@@ -551,6 +581,9 @@ export class SessionPromptService {
       }
       const current = () => {
         controller.signal.throwIfAborted();
+        // A rotation may record its flush during any await: from then on only
+        // the flush prompt may start a turn in that worker.
+        if (this.workerHeld(delivery)) throw new WorkerHeld();
         // Re-fence PR authority, head and binding across every await. Once
         // claimed, a busy recipient is the native owner's queue to manage.
         const verdict = this.prVerdict(delivery);
@@ -602,6 +635,18 @@ export class SessionPromptService {
         return;
       }
       const receipt = claimed ? this.receipt(delivery) : 'absent';
+      // Held before anything was admitted: the prompt waits, under its own
+      // identity, for the successor (a claimed one is returned to the queue).
+      if (
+        error instanceof WorkerHeld &&
+        receipt === 'absent' &&
+        !this.closed &&
+        (!claimed || this.store.requeue(delivery.id, { heldWorker: true }))
+      ) {
+        this.noteDeferral(delivery, 'worker_rotation');
+        deferred = true;
+        return;
+      }
       // Deploy/restart: shutdown aborted an attempt that admitted nothing. It
       // is not a verdict on the recipient, so the same request stays queued
       // for the next process (and its timer stays active).

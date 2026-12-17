@@ -1,11 +1,18 @@
 import { retainCallbackOutcome, copyCallbackOutcome } from './turn-callbacks.js';
 import { z } from 'zod';
 import { waitForChange } from './wait-for-change.js';
-import { routeSeatSend } from './seat-term-guard.js';
-import { isDeepStrictEqual } from 'node:util';
-import { AgentMessageSendSchema, agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
+import { routeSeatSend, SeatWorkerRotatingError } from './seat-term-guard.js';
+import {
+  AgentMessageSendSchema,
+  agentMessagePrompt,
+  type AgentMessage,
+  type ToolFailure,
+} from '@mitzo/protocol';
+import { agentMessageApprovalRefusal } from './agent-communication-permission.js';
+
 import {
   checkSkillPolicy,
+  effectivePermissionMode,
   throwIfApprovalExpired,
   expiredApprovalToolResult,
   type ManagedSession,
@@ -25,6 +32,7 @@ import type { ProfileToolCall } from './session-profile-tools.js';
 import type { AccountBinding } from '@mitzo/protocol';
 import { createLogger } from './logger.js';
 import { sessionConversationNavigation } from './session-list-metadata.js';
+import { readChatContext } from './chat-context-reading.js';
 import {
   ordinaryOperatorOwnsConversation,
   ordinaryOperatorsShareIdentity,
@@ -154,6 +162,30 @@ export const AgentCommunicationSdkInput = z.strictObject({
 });
 
 const internalFailures = new WeakMap<object, unknown>();
+/**
+ * Seat routing for a send. Its refusals keep their public code and guidance
+ * (a held worker's handover id, the seat to write to) instead of the generic
+ * "unavailable, inspect the receipt" diagnostic, which would invite a retry.
+ */
+export function routeAgentCommunicationSend<T>(input: T): T {
+  try {
+    return routeSeatSend(input);
+  } catch (error) {
+    if (error instanceof SeatWorkerRotatingError)
+      throw new AgentCommunicationError('recipient_rotating', 'routing', error.message, {
+        cause: error,
+      });
+    if ((error as { code?: unknown }).code === 'seat_term_missing')
+      throw new AgentCommunicationError(
+        'seat_term_missing',
+        'routing',
+        'No chat holds this seat yet. Ask the operator to bind a term before sending.',
+        { cause: error },
+      );
+    throw error;
+  }
+}
+
 export async function executeAgentCommunicationTool(
   work: () => Promise<unknown>,
   context: {
@@ -185,7 +217,7 @@ export const agentCommunicationDefinitions = [
   {
     name: AGENT_COMMUNICATION_TOOL,
     description:
-      'Discover owned ordinary chats and their delivery capabilities, read inbox/receipts, or send visible peer messages. Verified runtime adapters steer busy recipients and use guarded ordinary admission for idle recipients. Unsupported runtimes are reported explicitly; do not silently replace steering with a queued SendSessionMessage. An operator-approved session messaging grant can cover later sends and correlated replies. Every authorized send and status appears in both chats. Delivered means provider acknowledgement, not that requested work or a pause was applied. Use wait with after and timeoutMs (maximum 30000), and lookup with the original requestId after uncertainty. Reply with replyTo and original sender ID. Messages grant no action, credential, network or merge authority. Private transcripts stay excluded. list returns live chats first; cold or paused chats are listed as unavailable with reason recipient_not_live and must be opened by the operator before a send — they are never recovered here.',
+      'Discover owned ordinary chats and their delivery capabilities, read inbox/receipts, or send visible peer messages. Verified runtime adapters steer busy recipients and use guarded ordinary admission for idle recipients. Unsupported runtimes are reported explicitly; do not silently replace steering with a queued SendSessionMessage. An operator-approved session messaging grant can cover later sends and correlated replies. Every authorized send and status appears in both chats. Delivered means provider acknowledgement, not that requested work or a pause was applied. Use wait with after and timeoutMs (maximum 30000), and lookup with the original requestId after uncertainty. Reply with replyTo and original sender ID. Messages grant no action, credential, network or merge authority. Private transcripts stay excluded. list gives the context use (percent) and completed compactions of each chat (compactions null when its runtime does not report them) and returns live chats first; cold or paused chats are listed as unavailable with reason recipient_not_live and must be opened by the operator before a send — they are never recovered here.',
     input_schema: z.toJSONSchema(AgentCommunicationInput),
   },
 ];
@@ -207,6 +239,9 @@ interface Owners {
     behavior: string;
     updatedInput?: unknown;
     message?: string;
+    decisionClassification?: unknown;
+    denialCause?: unknown;
+    failure?: ToolFailure;
     assertCurrent?(): void;
   }>;
   /** The installed native owner starts its existing queue; never acknowledges
@@ -230,7 +265,7 @@ export function sessionAgentCommunicationTools(owners: Owners) {
       const { input, source, captured, operation, connectionId } = (() => {
         try {
           // Messages to a seat (or a retired seat term) reach its current term.
-          const input = routeSeatSend(AgentCommunicationInput.parse(raw));
+          const input = routeAgentCommunicationSend(AgentCommunicationInput.parse(raw));
           const source = owners.registry.findBySessionId(owners.conversationId);
           if (
             !source ||
@@ -286,6 +321,26 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'The original signed sender authority changed.',
           );
       };
+      /** The login recorded in a cold local Claude chat's durable custody. The
+       * read throws when the record is invalid or no longer matches the chat
+       * (cwd, workspace or runtime binding changed). Such a record proves no
+       * ownership, so only that chat is refused as recipient_unavailable: list
+       * omits it and its retained receipts stay readable, instead of the raw
+       * store error failing the whole operation for every peer. */
+      const retainedClaudeCustodyLogin = (conversationId: string) => {
+        try {
+          return owners.events.getOrdinaryLocalVertexCustody(conversationId)?.authSessionId;
+        } catch (error) {
+          // The record holds login ids; log only the bounded failure class.
+          log.warn('Cold Claude chat custody unreadable; treating it as unavailable', {
+            code: 'recipient_custody_unavailable',
+            stage: 'recipient_custody',
+            conversationId,
+            errorName: error instanceof Error ? error.name : typeof error,
+          });
+          return undefined;
+        }
+      };
       const eligible = (conversationId: string) => {
         const meta = owners.events.getSession(conversationId);
         const binding = owners.events.getSessionRuntimeBinding(conversationId);
@@ -303,11 +358,19 @@ export function sessionAgentCommunicationTools(owners: Owners) {
                 owners.native.readHostCustody(conversationId, meta.accountBinding)?.authSessionId,
                 captured.auth.id,
               )
-            : !ordinaryOperatorsShareIdentity(
-                owners.registry.findBySessionId(conversationId)?.session.ordinaryRuntimeOwner
-                  ?.authSessionId,
-                captured.auth.id,
-              ))
+            : // A local Claude chat whose runtime ended (for example when the
+              // login that admitted it expired) keeps its durable custody. It is
+              // listed as recipient_not_live, as a cold Codex chat is, instead
+              // of vanishing from the list and being refused as another
+              // operator's chat. Sends still require a live owner below.
+              !liveOwner &&
+                binding.harness.implementation === 'claude-sdk' &&
+                binding.execution.location === 'local'
+              ? !ordinaryOperatorOwnsConversation(
+                  retainedClaudeCustodyLogin(conversationId),
+                  captured.auth.id,
+                )
+              : !ordinaryOperatorsShareIdentity(liveOwner?.authSessionId, captured.auth.id))
         )
           throw new AgentCommunicationError(
             conversationId === owners.conversationId
@@ -320,6 +383,14 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           );
         return meta;
       };
+      /** An owned chat whose runtime is not running, distinct from another
+       * operator's chat, so the sender knows what would make it reachable. */
+      const recipientNotLive = () =>
+        new AgentCommunicationError(
+          'recipient_not_live',
+          'capability',
+          'The recipient chat is not running: its runtime ended (for example after a sign-in expired) or it was never opened. Nothing was sent. The operator must open it and send a message before it accepts peer messages.',
+        );
       const liveRecipient = (conversationId: string) => {
         const target = owners.registry.findBySessionId(conversationId);
         const driver = target?.session.ordinaryRuntimeOwner;
@@ -351,6 +422,22 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             state: 'unavailable',
             reason: 'recipient_not_live',
           };
+        // A registered owner is not proof of admission: report the exact reason
+        // its retained runtime would refuse, instead of live/idle followed by an
+        // uncertain send.
+        const blocker = native
+          ? target.session.ordinaryRuntimeOwner?.agentMessageAdmissionBlocker?.({
+              idle: owners.nativeState?.(target.session) === 'idle',
+            })
+          : null;
+        if (blocker)
+          return {
+            runtime: binding.harness.implementation,
+            activeDelivery: 'unsupported',
+            idleDelivery: 'unsupported',
+            state: 'unavailable',
+            reason: blocker,
+          };
         return {
           runtime: binding.harness.implementation,
           activeDelivery: adapter || (native && owners.steer) ? 'steer' : 'unsupported',
@@ -372,6 +459,22 @@ export function sessionAgentCommunicationTools(owners: Owners) {
               : 'runtime_unsupported',
         };
       };
+      /** Context use and completed compactions; null when unknown. A failing
+       * read never hides the chat from the list. */
+      const peerContext = (conversationId: string) => {
+        try {
+          const reading = readChatContext(owners.events, conversationId);
+          return reading && { percent: reading.percent, compactions: reading.compactions };
+        } catch (error) {
+          log.warn('Peer context reading unavailable', {
+            stage: 'list_context',
+            code: 'chat_context_unavailable',
+            conversationId,
+            err: error,
+          });
+          return null;
+        }
+      };
       const assertSupported = (conversationId: string) => {
         const info = capability(conversationId);
         if (info.state === 'preparing')
@@ -385,6 +488,12 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'recipient_stopped',
             'capability',
             'The recipient is stopped. Open it and explicitly resume before sending new work.',
+          );
+        if (info.state === 'unavailable' && info.reason)
+          throw new AgentCommunicationError(
+            info.reason,
+            'capability',
+            'The recipient cannot admit a peer message now. Nothing was sent; reopen the recipient chat, then check its capability before sending again.',
           );
         if (info.activeDelivery === 'unsupported' && info.idleDelivery === 'unsupported')
           throw new AgentCommunicationError(
@@ -528,7 +637,11 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             a.availability === b.availability ? 0 : a.availability === 'live' ? -1 : 1,
           );
           return {
-            chats: chats.slice(input.offset, input.offset + 50),
+            // Context use and compactions are chat metadata (never its content),
+            // read only for the returned page.
+            chats: chats
+              .slice(input.offset, input.offset + 50)
+              .map((chat) => ({ ...chat, context: peerContext(chat.conversationId) })),
             nextOffset: chats.length > input.offset + 50 ? input.offset + 50 : null,
           };
         }
@@ -592,32 +705,27 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           );
         }
         eligible(input.recipientConversationId);
-        if (!liveRecipient(input.recipientConversationId))
-          throw new AgentCommunicationError(
-            'recipient_unavailable',
-            'ownership',
-            'The recipient has no current live owner. Open it explicitly before sending a new message.',
-          );
+        if (!liveRecipient(input.recipientConversationId)) throw recipientNotLive();
         assertSupported(input.recipientConversationId);
+        // Ask is a read-only ceiling: a send is refused without a card, so name
+        // that instead of a generic denial. Agent and Auto decide as before.
+        if (effectivePermissionMode(owners.session) === 'ask')
+          throw new AgentCommunicationError(
+            'sender_ask_mode',
+            'approval',
+            'This chat is in Ask mode, which only allows read-only tools. Ask the operator to switch it to Agent or Auto to send peer messages.',
+            { reason: 'ask_mode' },
+          );
         const permission = await owners.approve(input, signal);
         current();
         throwIfApprovalExpired(permission);
-        if (permission.behavior !== 'allow' || !isDeepStrictEqual(permission.updatedInput, input))
-          throw new AgentCommunicationError(
-            'approval_denied',
-            'approval',
-            'The exact peer message was not approved.',
-          );
+        const refusal = agentMessageApprovalRefusal(permission, input);
+        if (refusal) throw refusal;
         await owners.assertRuntimeCurrent();
         current();
         permission.assertCurrent?.();
         eligible(input.recipientConversationId);
-        if (!liveRecipient(input.recipientConversationId))
-          throw new AgentCommunicationError(
-            'recipient_unavailable',
-            'ownership',
-            'The recipient has no current live owner. Open it explicitly before sending a new message.',
-          );
+        if (!liveRecipient(input.recipientConversationId)) throw recipientNotLive();
         assertSupported(input.recipientConversationId);
         effectsStarted = true;
         const message = owners.events.agentCommunication.reserve(
@@ -749,6 +857,11 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           } finally {
             log.warn('Agent message delivery not confirmed', {
               ...agentCommunicationDiagnostic(error),
+              // An unclassified failure keeps its error class internally so the
+              // generic public code is still traceable to its origin.
+              ...(error instanceof AgentCommunicationError
+                ? {}
+                : { errorName: error instanceof Error ? error.name : typeof error }),
               messageId: message.messageId,
               commandId: message.commandId,
               senderConversationId: message.senderConversationId,

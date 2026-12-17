@@ -14,7 +14,12 @@ import {
 } from './session-history-tools.js';
 import { sessionSdkHistoryTools } from './session-history-sdk.js';
 import type { EventStore } from './event-store.js';
-import { sessionLaunchTools, sessionLaunchDefinitions } from './session-launch-tools.js';
+import {
+  SessionAccountsInputSchema,
+  sessionAccountsResult,
+  sessionLaunchTools,
+  sessionLaunchDefinitions,
+} from './session-launch-tools.js';
 import { learningToolSchemas, learningToolDefinitions } from './session-learning-tools.js';
 import { ledgerToolSchemas, ledgerToolDefinitions } from './session-ledger-tools.js';
 import {
@@ -89,6 +94,7 @@ const schemas = {
   ...localRepositoryToolSchemas,
   PrepareLocalRepository: repositoryPreparationInput,
   StartSession: StartSessionInputSchema,
+  SessionAccounts: SessionAccountsInputSchema,
   GoogleWorkspaceRead: GoogleWorkspaceReadSchema,
   AgentReadTasks: AgentReadTasksSchema,
   AgentProposeTask: AgentTaskProposalInputSchema,
@@ -408,6 +414,17 @@ export function createCredentialSdkServer(
                       isError: result.isError,
                     }),
                   );
+                }
+                if (definition.name === 'SessionAccounts' && toolAuthority) {
+                  // Read-only listing for StartSession: public account identity only.
+                  await toolAuthority.assertCurrent(signal);
+                  SessionAccountsInputSchema.parse(input ?? {});
+                  const result = await sessionAccountsResult();
+                  await toolAuthority.assertCurrent(signal);
+                  return {
+                    content: [{ type: 'text' as const, text: JSON.stringify(result) }],
+                    isError: false,
+                  };
                 }
                 if (
                   (definition.name === 'StartSession' ||

@@ -3,6 +3,7 @@ import type { SessionLaunchConfig } from '@mitzo/protocol';
 import { ChatRuntimeDraftContext } from '../hooks/chat-runtime-draft-context';
 import { useExplicitLocalChat } from '../hooks/useExplicitLocalChat';
 import { runtimeModelAccounts } from '../lib/chat-runtime-route';
+import { QuickSettingsContext } from '../lib/quick-settings-context';
 import type { ChatRuntimeSelection } from '../lib/chat-runtime-selection';
 import { sessionLaunchRuntime } from '../lib/session-launch-defaults';
 import { AccountModelPicker } from './AccountModelPicker';
@@ -48,10 +49,16 @@ export function SessionLaunchConfigEditor(props: {
     }),
     [selection, configuration, onChange],
   );
+  // The review dialog can open inside a chat's quick settings (Links & access).
+  // Their navigation would turn these pickers into rows that open pages of the
+  // hidden chat sheet, leaving account, model and thinking effectively
+  // read-only. The dialog owns its fields, so it always renders inline pickers.
   return (
-    <ChatRuntimeDraftContext.Provider value={context}>
-      <LaunchFields {...props} />
-    </ChatRuntimeDraftContext.Provider>
+    <QuickSettingsContext.Provider value={null}>
+      <ChatRuntimeDraftContext.Provider value={context}>
+        <LaunchFields {...props} />
+      </ChatRuntimeDraftContext.Provider>
+    </QuickSettingsContext.Provider>
   );
 }
 

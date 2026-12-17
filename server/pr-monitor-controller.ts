@@ -14,7 +14,13 @@ import { githubMonitorPullSchema } from './pr-monitor-github.js';
 import { createPrMonitorObservationRuntime } from './pr-monitor-runtime.js';
 import type { PrMonitorAuthorPolicy } from './pr-monitor-author-policy.js';
 import { GitHubReadAdmission } from './github-read-admission.js';
+import {
+  PrMonitorKnownFailure,
+  PR_MONITOR_CONNECTION_REVISION_CHANGED,
+} from './pr-monitor-incomplete.js';
+import { createLogger } from './logger.js';
 
+const log = createLogger('pr-monitor');
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const PrMonitorRegisterSchema = z.strictObject({
   requestId: z.string().min(1).max(200),
@@ -37,7 +43,20 @@ type ManagedConnection = Pick<
   | 'archivedAt'
   | 'desiredAccountIds'
   | 'publicConfig'
+  | 'label'
 >;
+/** PR Watch's read coverage of one repository for one AI account. */
+export type PrWatchRepositoryCoverage =
+  | { state: 'covered'; connectionId: string }
+  | {
+      state: 'repository_not_in_connection_scope';
+      connectionId: string;
+      connectionRevision: number;
+      connectionLabel: string;
+      /** GitHub login of the connection's verified identity. */
+      connectionIdentity: string;
+    }
+  | { state: 'connection_unavailable' | 'connection_ambiguous' };
 type Options = {
   eventStore: EventStore;
   execution(conversationId: string): PrMonitorSubscription['execution'];
@@ -65,6 +84,25 @@ type Options = {
   ownerLogin?(conversationId: string): AuthSession | undefined;
   /** Agent-publish auto-start: candidate operator connection IDs. */
   connectionIds?(): string[];
+  /** The stored connection without the change-in-progress fence, used only to
+   * decide whether a busy connection is relevant (never to read through it). */
+  connectionUnfenced?(id: string): ManagedConnection | undefined;
+  /** The chat's retained AI account (coverage reasons; never an authority). */
+  conversationAccountId?(conversationId: string): string | undefined;
+  /** The connection's audit trail (every revision change). Absent: Watches
+   * are never re-pinned and a changed connection stays refused. */
+  connectionAudit?(
+    id: string,
+  ): ReadonlyArray<{ revision: number; operation: string; outcome: string }>;
+};
+/** The only connection change a Watch follows: one repository added to the
+ * same read-only connection (ConnectionStore.extendGithubRepositories). */
+const ADDITIVE_SCOPE_AUDIT = { operation: 'github_repository', outcome: 'added' } as const;
+export type PrMonitorScopeTrigger = 'scope_extended' | 'startup';
+export type PrMonitorScopeReconcile = {
+  repinned: string[];
+  resumed: string[];
+  refused: Array<{ subscriptionId: string; connectionId: string; reason: string }>;
 };
 type GrantedBy = 'agent-publish' | 'operator';
 /** Application-owned registration/observation only. No browser attachment, model
@@ -99,7 +137,6 @@ export function createPrMonitorController(options: Options) {
       c.ownerId !== 'operator' ||
       c.templateId !== 'github-readonly' ||
       c.status !== 'active' ||
-      String(c.revision) !== revision ||
       !c.identity ||
       !c.verifiedAt ||
       c.archivedAt !== null ||
@@ -108,6 +145,14 @@ export function createPrMonitorController(options: Options) {
       !c.publicConfig.allowedRepositories.some((r) => r.toLowerCase() === repository.toLowerCase())
     )
       throw Error('connection_unavailable');
+    // Still the same usable connection, but not the revision this Watch (or
+    // registration) pinned. An added repository is re-pinned by
+    // reconcileConnectionScope; any other change stays refused, with a cause.
+    if (String(c.revision) !== revision)
+      throw new PrMonitorKnownFailure(
+        'connection_unavailable',
+        PR_MONITOR_CONNECTION_REVISION_CHANGED,
+      );
     return c;
   };
   const connectionFor = (s: PrMonitorSubscription) =>
@@ -192,15 +237,34 @@ export function createPrMonitorController(options: Options) {
     transport: (endpoint, signal, current, request) =>
       read(endpoint, signal, current, connectionFor(request.subscription).identity!),
   });
+  /** Whether the current Watch authority's owner login still admits wakes:
+   * the delivery owner's own check (expired or revoked both fail), so the
+   * view never shows On while wakes are refused with authority_expired. */
+  const watchOwnerCurrent = (projection: PrMonitorProjection) => {
+    if (!projection.subscription.watch) return undefined;
+    const authority = options.eventStore.prMonitor.authority(
+      projection.subscription.id,
+      'pr-watch',
+    );
+    if (!authority || authority.revokedAt !== null) return undefined;
+    return options.auth.isLoginCurrent({
+      id: authority.issuer.authSessionId,
+      expiresAt: authority.issuer.authExpiresAt,
+    });
+  };
   const withDelivery = (projection: PrMonitorProjection): PrMonitorProjection => {
     const receipt = options.deliveryReceipt?.(projection.subscription.id);
-    return receipt
-      ? {
-          ...projection,
-          delivery: receipt.delivery,
-          counters: { ...projection.counters, wakes: receipt.wakes },
-        }
-      : projection;
+    const ownerCurrent = watchOwnerCurrent(projection);
+    return {
+      ...projection,
+      ...(ownerCurrent === undefined ? {} : { watchOwnerCurrent: ownerCurrent }),
+      ...(receipt
+        ? {
+            delivery: receipt.delivery,
+            counters: { ...projection.counters, wakes: receipt.wakes },
+          }
+        : {}),
+    };
   };
   function registered(auth: AuthSession, conversationId: string, id: string) {
     authorize(auth);
@@ -420,28 +484,79 @@ export function createPrMonitorController(options: Options) {
     );
     return { subscriptionId: registeredPr.projection.subscription.id, started: true };
   }
-  /** The single configured read-only operator connection that covers this
-   * repository for the chat's account; several or none refuse auto-Watch. */
-  function soleConnection(repository: string, execution: PrMonitorSubscription['execution']) {
-    const candidates = (options.connectionIds?.() ?? []).flatMap((id) => {
+  /** Active, verified read-only operator connections assigned to this account,
+   * whatever their repository scope. A connection change in progress is
+   * transient (connection_busy) rather than an absent connection. */
+  function accountConnections(accountId: string) {
+    const qualifies = (c: ManagedConnection | undefined, id: string): c is ManagedConnection =>
+      Boolean(
+        c &&
+        c.id === id &&
+        c.ownerId === 'operator' &&
+        c.templateId === 'github-readonly' &&
+        c.status === 'active' &&
+        c.identity &&
+        c.verifiedAt &&
+        c.archivedAt === null &&
+        c.desiredAccountIds.includes(accountId) &&
+        Array.isArray(c.publicConfig.allowedRepositories),
+      );
+    return (options.connectionIds?.() ?? []).flatMap((id) => {
+      let c: ManagedConnection | undefined;
       try {
-        const c = options.connection(id);
-        if (!c) return [];
-        return [
-          selectedConnection(
-            id,
-            String(c.revision),
-            repository,
-            execution.binding.account.accountId,
-          ),
-        ];
-      } catch {
+        c = options.connection(id);
+      } catch (error) {
+        // Busy matters only for a connection that would otherwise qualify: an
+        // unrelated connection's change (another template, account or an
+        // archived row) must never stall PR Watch for every repository.
+        if (
+          error instanceof Error &&
+          error.message === 'connection_busy' &&
+          qualifies(options.connectionUnfenced?.(id), id)
+        )
+          throw error;
         return [];
       }
+      return qualifies(c, id) ? [c] : [];
     });
-    if (candidates.length !== 1)
-      throw Error(candidates.length ? 'connection_ambiguous' : 'connection_unavailable');
-    return candidates[0];
+  }
+  const covers = (c: ManagedConnection, repository: string) =>
+    (c.publicConfig.allowedRepositories as unknown[]).some(
+      (r) => typeof r === 'string' && r.toLowerCase() === repository.toLowerCase(),
+    );
+  /** Whether PR Watch can read `repository` for this account, and if not, why.
+   * `extendable`: exactly one read-only connection is assigned and only its
+   * repository scope is missing, so one operator approval can add it. */
+  function repositoryCoverage(repository: string, accountId: string): PrWatchRepositoryCoverage {
+    const assigned = accountConnections(accountId);
+    const covering = assigned.filter((c) => covers(c, repository));
+    if (covering.length === 1) return { state: 'covered', connectionId: covering[0].id };
+    if (covering.length > 1) return { state: 'connection_ambiguous' };
+    if (assigned.length > 1) return { state: 'connection_ambiguous' };
+    if (!assigned.length) return { state: 'connection_unavailable' };
+    const c = assigned[0];
+    return {
+      state: 'repository_not_in_connection_scope',
+      connectionId: c.id,
+      connectionRevision: c.revision,
+      connectionLabel: c.label,
+      connectionIdentity: c.identity!,
+    };
+  }
+  /** The single configured read-only operator connection that covers this
+   * repository for the chat's account; several or none refuse auto-Watch with
+   * the reason (repository_not_in_connection_scope when one approval fixes it). */
+  function soleConnection(repository: string, execution: PrMonitorSubscription['execution']) {
+    const coverage = repositoryCoverage(repository, execution.binding.account.accountId);
+    if (coverage.state !== 'covered') throw Error(coverage.state);
+    const c = options.connection(coverage.connectionId);
+    if (!c) throw Error('connection_unavailable');
+    return selectedConnection(
+      c.id,
+      String(c.revision),
+      repository,
+      execution.binding.account.accountId,
+    );
   }
   // Principal attestation per connection revision for background discovery
   // reads, renewed hourly. The registration that follows attests again.
@@ -541,12 +656,154 @@ export function createPrMonitorController(options: Options) {
     }
     return { found: pulls.length > 0, registered };
   }
+  /**
+   * Every Watch pins the connection revision it was granted under. Adding a
+   * repository to a read-only connection bumps that revision without changing
+   * its identity, principal, gateway or accounts (extendGithubRepositories
+   * refuses anything else), so Watches pinned to an earlier revision follow
+   * it when every revision since their pin is an audited repository addition
+   * and their repository and account are still covered. Any other change
+   * (or a gap in the audit trail) stays refused. Runs after each addition and
+   * once at startup, which also resumes Watches already stranded by one.
+   */
+  /** Refusals already logged, by subscription, pin, reason and target revision:
+   * a retried reconcile (a busy connection at startup) never repeats them. */
+  const reportedRefusals = new Set<string>();
+  function reconcileConnectionScope(
+    trigger: PrMonitorScopeTrigger,
+    connectionId?: string,
+  ): PrMonitorScopeReconcile {
+    const result: PrMonitorScopeReconcile = { repinned: [], resumed: [], refused: [] };
+    const audit = options.connectionAudit;
+    if (closed || !audit) return result;
+    const store = options.eventStore.prMonitor;
+    for (const pin of store.connectionPins(connectionId)) {
+      const refuse = (reason: string, detail: { currentRevision?: number } = {}) => {
+        result.refused.push({
+          subscriptionId: pin.subscriptionId,
+          connectionId: pin.connectionId,
+          reason,
+        });
+        const reported = [
+          pin.subscriptionId,
+          pin.identityRevision,
+          reason,
+          detail.currentRevision ?? '',
+        ].join('|');
+        if (reportedRefusals.has(reported)) return;
+        reportedRefusals.add(reported);
+        log.warn('PR Watch was not re-pinned to its changed connection', {
+          stage: 'scope_repin',
+          code: 'pr_watch_scope_repin_refused',
+          reason,
+          trigger,
+          subscriptionId: pin.subscriptionId,
+          conversationId: pin.conversationId,
+          connectionId: pin.connectionId,
+          pinnedRevision: pin.identityRevision,
+          ...detail,
+        });
+      };
+      let c: ManagedConnection | undefined;
+      try {
+        c = options.connection(pin.connectionId);
+      } catch (error) {
+        refuse(
+          error instanceof Error && /^[a-z_]{1,64}$/.test(error.message)
+            ? error.message
+            : 'connection_read_failed',
+        );
+        continue;
+      }
+      if (!c) {
+        refuse('connection_unavailable');
+        continue;
+      }
+      const to = c.revision;
+      if (String(to) === pin.identityRevision) continue;
+      const from = Number(pin.identityRevision);
+      if (!Number.isSafeInteger(from) || from >= to) {
+        refuse('revision_not_behind', { currentRevision: to });
+        continue;
+      }
+      const view = store.find(pin.operatorId, pin.conversationId, pin.subscriptionId);
+      if (!view) continue;
+      const s = view.subscription;
+      const repository = `${s.github.owner}/${s.github.name}`;
+      try {
+        selectedConnection(
+          pin.connectionId,
+          String(to),
+          repository,
+          s.execution.binding.account.accountId,
+        );
+      } catch {
+        refuse('connection_unavailable', { currentRevision: to });
+        continue;
+      }
+      let changes: ReturnType<NonNullable<Options['connectionAudit']>>;
+      try {
+        changes = audit(pin.connectionId).filter((e) => e.revision > from && e.revision <= to);
+      } catch {
+        refuse('connection_audit_unavailable', { currentRevision: to });
+        continue;
+      }
+      let additive = changes.every(
+        (e) =>
+          e.operation === ADDITIVE_SCOPE_AUDIT.operation &&
+          e.outcome === ADDITIVE_SCOPE_AUDIT.outcome,
+      );
+      for (let revision = from + 1; additive && revision <= to; revision++)
+        additive = changes.some((e) => e.revision === revision);
+      if (!additive) {
+        refuse('non_additive_change', { currentRevision: to });
+        continue;
+      }
+      const applied = store.repinConnectionRevision({
+        operatorId: pin.operatorId,
+        conversationId: pin.conversationId,
+        subscriptionId: pin.subscriptionId,
+        connectionId: pin.connectionId,
+        from: pin.identityRevision,
+        to: String(to),
+        now: Date.now(),
+      });
+      if (!applied) continue;
+      result.repinned.push(pin.subscriptionId);
+      // Its earlier refusals no longer apply; a new one is reported afresh.
+      for (const reported of reportedRefusals)
+        if (reported.startsWith(`${pin.subscriptionId}|`)) reportedRefusals.delete(reported);
+      if (applied.resumed) result.resumed.push(pin.subscriptionId);
+      log.info('PR Watch followed an added repository on its connection', {
+        stage: 'scope_repin',
+        code: 'pr_watch_scope_repinned',
+        trigger,
+        subscriptionId: pin.subscriptionId,
+        conversationId: pin.conversationId,
+        connectionId: pin.connectionId,
+        repository,
+        fromRevision: pin.identityRevision,
+        toRevision: String(to),
+        resumed: applied.resumed,
+      });
+    }
+    return result;
+  }
   return {
+    reconcileConnectionScope,
     consent: runtime.consent,
     context,
     register,
     autoRegister,
     discoverBranch,
+    /** The current interactive operator authority check used by every route. */
+    assertOperator: authorize,
+    /** Read coverage of a repository for a chat's AI account (no GitHub read).
+     * Undefined when the chat has no retained account binding. */
+    repositoryCoverage: (conversationId: string, repository: string) => {
+      const accountId = options.conversationAccountId?.(conversationId);
+      return accountId ? repositoryCoverage(repository, accountId) : undefined;
+    },
     /** Bring a watching subscription's next observation forward (a push to its
      * branch was seen locally). No read, grant or revival happens here. */
     refreshSoon: (conversationId: string, subscriptionId: string) =>

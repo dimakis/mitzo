@@ -18,6 +18,7 @@ import type { AccountBinding } from '@mitzo/protocol';
 import { OrdinaryLocalWorkspaceOwner } from '../ordinary-local-workspace-owner.js';
 import { RepositoryWorkspaces } from '../repository-workspaces.js';
 import { runtimeFailureDiagnostics } from '../runtime-failure-diagnostics.js';
+import { newWorkspaceCheckTally, withWorkspaceCheckTally } from '../workspace-check-tally.js';
 
 vi.mock('fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('fs/promises')>();
@@ -145,9 +146,14 @@ it('prepares two unenrolled repositories while preserving dirty source files and
     );
     expect(readFileSync(join(claimed.directory!, 'code.txt'), 'utf8')).toContain('Original');
     expect(existsSync(join(claimed.directory!, '.env'))).toBe(false);
-    await new OrdinaryLocalWorkspaceOwner(service, 'repository', reservation).validate(
-      claimed.directory!,
+    // Each physical validation is counted for the serving request's log line.
+    const tally = newWorkspaceCheckTally();
+    await withWorkspaceCheckTally(tally, () =>
+      new OrdinaryLocalWorkspaceOwner(service, 'repository', reservation).validate(
+        claimed.directory!,
+      ),
     );
+    expect(tally.physical).toBe(1);
   }
   expect(git(f.repositories[0], 'status', '--porcelain=v1')).toBe(statusBefore);
   expect(readFileSync(join(f.repositories[0], '.env'), 'utf8')).toContain('FIXTURE_SECRET');

@@ -34,6 +34,23 @@ export function formatMessageDate(ts?: number): string | null {
     minute: '2-digit',
   });
 }
+/** A provider usage reset with its day, month and zone, matching the server's
+ * turn message (e.g. "Thu 10 Dec, 04:00 GMT") so a seven-day window is unambiguous. */
+export function formatUsageReset(ts: number, timeZone?: string): string {
+  return new Intl.DateTimeFormat('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'short',
+    ...(timeZone ? { timeZone } : {}),
+  })
+    .format(new Date(ts))
+    .replace(/^(\w{3}),? /, '$1 ')
+    .replace(/ at /, ', ');
+}
 export function formatFullMessageDate(ts?: number): string | null {
   if (ts === undefined || !Number.isFinite(ts)) return null;
   return new Date(ts).toLocaleString([], {
