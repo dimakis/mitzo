@@ -28,9 +28,11 @@ import {
   reportClientError,
 } from './lib/client-diagnostics';
 import { recordClientBuild } from './lib/build-identity';
+import { startBootMilestones } from './lib/boot-milestones';
 
 // The entry chunk's hashed URL identifies this client's release.
 recordClientBuild(import.meta.url);
+startBootMilestones();
 initTheme();
 
 void bootApp({
