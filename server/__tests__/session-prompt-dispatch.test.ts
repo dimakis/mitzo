@@ -1,7 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { EventStore } from '../event-store.js';
 import type { SessionRegistry, ConnectionRegistry } from '@mitzo/harness';
-import type { SessionPromptDelivery } from '../session-prompt-store.js';
+import { SessionPromptError, type SessionPromptDelivery } from '../session-prompt-store.js';
+import { WorkspaceTransferredError } from '../workspace-transfer.js';
 import {
   createSessionPromptPort,
   isOperatorCommandId,
@@ -24,6 +25,8 @@ const f = vi.hoisted(() => ({
   warn: vi.fn(),
   release: vi.fn(),
   live: undefined as unknown,
+  /** The repository custody owner's former-owner refusal (a no-op by default). */
+  transferred: vi.fn<(conversationId: string, workspaceId: string) => void>(),
   workspace: {
     id: 'workspace',
     conversationId: 'worker',
@@ -65,7 +68,7 @@ vi.mock('../ordinary-codex-agent-profile.js', () => ({
   readOrdinaryCodexAgentProfile: () => ({ profileId: 'default' }),
 }));
 vi.mock('../repository-workspace-runtime.js', () => ({
-  getRepositoryWorkspaces: () => ({ get: () => f.workspace }),
+  getRepositoryWorkspaces: () => ({ get: () => f.workspace, assertNotTransferred: f.transferred }),
   getOrdinaryWorkspaces: () => ({ getOrdinaryWorkspace: () => f.workspace }),
 }));
 vi.mock('../ordinary-openshell-codex-entry-owner.js', () => ({
@@ -685,6 +688,24 @@ it('allows an explicitly reopened live owner while preserving the historical clo
     },
   };
   await expect(x.port.inspect('worker', x.delivery.auth)).resolves.toEqual({ busy: false });
+});
+it('refuses a wake or timer for a worker whose workspace moved to its successor, without retry', async () => {
+  const x = fixture();
+  f.transferred.mockImplementationOnce((conversationId, workspaceId) => {
+    throw new WorkspaceTransferredError({
+      workspaceId,
+      successorChatId: 'worker-next',
+      rotationId: 'rotation',
+    });
+  });
+  const refusal = await x.port
+    .deliver(x.delivery, new AbortController().signal, f.current)
+    .catch((error: unknown) => error);
+  expect(refusal).toBeInstanceOf(SessionPromptError);
+  expect(refusal).toMatchObject({ retryable: false });
+  expect((refusal as Error).message).toMatch(/workspace_transferred.*\/chat\/worker-next/);
+  expect(f.transferred).toHaveBeenCalledWith('worker', 'workspace');
+  expect(f.dispatch).not.toHaveBeenCalled();
 });
 it('continues an OpenShell repository whose workspace custody has a sandbox rather than a host checkout', async () => {
   const fxt = fixture('codex', 'openshell');
