@@ -491,10 +491,9 @@ export interface SeatChatRuntimeSource {
   /** Context use and compactions (readChatContext); null when unknown. */
   context(chatId: string): ChatContextReading | null;
 }
-export function chatRuntimeState(
-  source: SeatChatRuntimeSource,
-  chatId: string,
-): Pick<SeatWorkerRuntime, 'state' | 'lastActivityAt' | 'title'> {
+/** A chat's live state: busy, idle or offline, last activity and title. */
+export type WorkerLiveState = Pick<SeatWorkerRuntime, 'state' | 'lastActivityAt' | 'title'>;
+export function chatRuntimeState(source: SeatChatRuntimeSource, chatId: string): WorkerLiveState {
   const activity = source.activity(chatId);
   const session = source.session(chatId);
   return {
