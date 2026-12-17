@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { NeedsYouItem, SeatLedgerEntry, SeatRecord } from '@mitzo/protocol';
+import type { WorkerLiveState } from './seat-pr-feed.js';
 import { SeatError, type SeatStore } from './seat-store.js';
 import { createLogger } from './logger.js';
 import { withSpan } from './tracing.js';
@@ -28,11 +29,6 @@ const log = createLogger('seat-worker-retirement');
  * worker made seat reads and each sweep take seconds (deploy-10, 15 Dec 2026).
  * Every write re-verifies its decision against fresh state first.
  */
-export interface WorkerLiveState {
-  state: 'busy' | 'idle' | 'offline';
-  lastActivityAt: number | null;
-  title: string | null;
-}
 /** Live chat state as one pass sees it. */
 export interface SeatWorkerStateView {
   state(chatId: string): WorkerLiveState;

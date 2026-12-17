@@ -70,8 +70,8 @@ describe('seat runtime snapshot', () => {
 
 describe('seat views at deployment scale (one overview per read or sweep)', () => {
   let fixtures: ReturnType<typeof createSeatViewsFixture>[] = [];
-  const fixture = (legacy = false) => {
-    const created = createSeatViewsFixture({ legacy });
+  const fixture = (options: Parameters<typeof createSeatViewsFixture>[0] = {}) => {
+    const created = createSeatViewsFixture(options);
     fixtures.push(created);
     return created;
   };
@@ -102,20 +102,20 @@ describe('seat views at deployment scale (one overview per read or sweep)', () =
   });
 
   it('serves the same seat list, Needs you items and Workers runtime as before the snapshot', async () => {
-    const before = fixture(true);
-    const after = fixture();
+    // Small enough for the legacy wiring to stay quick; the benchmark covers scale.
+    const small = { sessions: 150, active: 40, workers: 12, orphanOwners: 4 };
+    const before = fixture({ ...small, legacy: true });
+    const after = fixture(small);
     const stable = (view: ReturnType<typeof before.needsYou>) =>
       view.items.map(({ ageMs: _age, createdAt: _created, ...item }) => item);
     // The legacy wiring is the cost this fix removes: one overview per state read.
     let legacy: ReturnType<typeof stable> = [];
     expect(
       await builds(before, () => (legacy = stable(before.needsYou('mitzo', 'all')))),
-    ).toBeGreaterThan(100);
+    ).toBeGreaterThan(small.workers);
     const items = stable(after.needsYou('mitzo', 'all'));
     expect(items).toEqual(legacy);
-    // 12 offline owners, of which two are awaiting-reply chats in the overview
-    // (so idle, not offline) in both wirings.
-    expect(items.filter((item) => item.kind === 'orphaned_prs')).toHaveLength(10);
+    expect(items.filter((item) => item.kind === 'orphaned_prs')).toHaveLength(small.orphanOwners);
     const list = async (seats: typeof before) =>
       (await request(seats.app).get('/api/seats').expect(200)).body.seats.map(
         (summary: { seat: { id: string }; counts: unknown; workerChatIds: string[] }) => ({

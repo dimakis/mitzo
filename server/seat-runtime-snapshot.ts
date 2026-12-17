@@ -1,6 +1,10 @@
 import { performance } from 'node:perf_hooks';
 import type { SessionActivity } from '@mitzo/protocol';
-import { chatRuntimeState, type SeatChatRuntimeSource } from './seat-pr-feed.js';
+import {
+  chatRuntimeState,
+  type SeatChatRuntimeSource,
+  type WorkerLiveState,
+} from './seat-pr-feed.js';
 import { withSpan } from './tracing.js';
 import { createLogger } from './logger.js';
 
@@ -23,8 +27,6 @@ export interface SeatRuntimeSource extends SeatChatRuntimeSource {
   /** Every live session activity: the full overview, computed on each call. */
   activities(): readonly SessionActivity[];
 }
-
-export type WorkerLiveState = ReturnType<typeof chatRuntimeState>;
 
 export interface SeatRuntimeSnapshot extends SeatChatRuntimeSource {
   /** Live state of a chat as of this snapshot. */
