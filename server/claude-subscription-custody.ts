@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -122,13 +123,21 @@ function identity(path: string, directory: boolean) {
       : { size: String(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) }),
   };
 }
-/** Last parsed `.claude.json` account per path, keyed by the file's stat, so
- * an unchanged file is not parsed again on every check. */
-const accountCache = new Map<string, { stat: string; account: string }>();
+/** Largest `.claude.json` parsed for its account; a larger file never matches. */
+const ACCOUNT_FILE_MAX_BYTES = 32 * 1024 * 1024;
+/** Parsed `.claude.json` account per path, keyed by the file's stat: an
+ * unchanged file is not read again, and concurrent checks of one version
+ * share a single asynchronous read (the file can be several MB and the CLI
+ * rewrites it on every session start, so it must not block the event loop). */
+const accountCache = new Map<string, { stat: string; account: Promise<string> }>();
+const unreadableAccount = () => `unreadable:${randomUUID()}`;
 /** Digest of the `oauthAccount` entry of `.claude.json`: `null` when absent,
- * a unique marker when the file cannot be read or parsed (for example while
- * another process rewrites it), so such a read never matches an earlier one. */
-function signedInAccount(path: string, stamp: (path: string) => string[] | null): string | null {
+ * a unique marker when the file is too large or cannot be read or parsed (for
+ * example while another process rewrites it), so such a read never matches. */
+async function signedInAccount(
+  path: string,
+  stamp: (path: string) => string[] | null,
+): Promise<string | null> {
   const stat = stamp(path);
   if (!stat) {
     accountCache.delete(path);
@@ -136,19 +145,27 @@ function signedInAccount(path: string, stamp: (path: string) => string[] | null)
   }
   const key = stat.join(':');
   const cached = accountCache.get(path);
-  if (cached?.stat === key) return cached.account;
-  let account: string;
-  try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { oauthAccount?: unknown };
-    account = createHash('sha256')
-      .update(JSON.stringify(parsed?.oauthAccount ?? null))
-      .digest('hex');
-  } catch {
+  if (cached?.stat === key) return cached.account.catch(unreadableAccount);
+  if (BigInt(stat[1]!) > ACCOUNT_FILE_MAX_BYTES) {
     accountCache.delete(path);
-    return `unreadable:${randomUUID()}`;
+    return unreadableAccount();
   }
-  accountCache.set(path, { stat: key, account });
-  return account;
+  const entry = {
+    stat: key,
+    account: readFile(path, 'utf8').then((raw) => {
+      const parsed = JSON.parse(raw) as { oauthAccount?: unknown } | null;
+      return createHash('sha256')
+        .update(JSON.stringify(parsed?.oauthAccount ?? null))
+        .digest('hex');
+    }),
+  };
+  accountCache.set(path, entry);
+  try {
+    return await entry.account;
+  } catch {
+    if (accountCache.get(path) === entry) accountCache.delete(path);
+    return unreadableAccount();
+  }
 }
 function configured(env: Readonly<NodeJS.ProcessEnv>) {
   if (
@@ -244,7 +261,7 @@ export class ClaudeSubscriptionCustody {
    * file yields a fresh marker, so it is never mistaken for an unchanged
    * sign-in. Keychain-only changes on macOS are not covered; callers that
    * reuse `verify` bound its age (reuseCredentialCheck). */
-  signInStamp(env: Readonly<NodeJS.ProcessEnv>) {
+  async signInStamp(env: Readonly<NodeJS.ProcessEnv>) {
     this.assertCurrent(env);
     const root = this.retained.config.path;
     const stamp = (path: string) => {
@@ -256,10 +273,10 @@ export class ClaudeSubscriptionCustody {
         throw unavailable();
       }
     };
-    return {
-      account: signedInAccount(join(root, '.claude.json'), stamp),
-      credentials: stamp(join(root, '.credentials.json')),
-    };
+    const credentials = stamp(join(root, '.credentials.json'));
+    const account = await signedInAccount(join(root, '.claude.json'), stamp);
+    this.assertCurrent(env);
+    return { account, credentials };
   }
   async verify(env: Readonly<NodeJS.ProcessEnv>, signal: AbortSignal) {
     try {

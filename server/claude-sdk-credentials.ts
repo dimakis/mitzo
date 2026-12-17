@@ -46,7 +46,7 @@ export async function verifyClaudeSdkCredentialsInRequest(
     accountId,
     credential: credential.snapshot(),
     env,
-    signIn: credential.signInStamp(env),
+    signIn: await credential.signInStamp(env),
   };
   await reuseCredentialCheck(identity, signal, () =>
     verifyClaudeSdkCredentials(credential, env, signal),
