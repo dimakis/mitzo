@@ -208,6 +208,7 @@ import {
   type SeatChatRuntimeSource,
   type SeatPrFeed,
 } from './seat-pr-feed.js';
+import { createSeatLandingTrain } from './seat-landing-train.js';
 import { seatRouter } from './seat-routes.js';
 import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
@@ -6239,10 +6240,40 @@ function scheduleSeatRetention(delayMs = 2000, compact = false) {
   }, delayMs);
   seatRetentionTimer.unref?.();
 }
+/**
+ * A current operator login for the seat's host prompts: the seat's own
+ * consent first, then the logins behind the current term's check-in timers
+ * (as rotation chooses). The most durable current one wins.
+ */
+const seatPromptAuthority = (seatId: string): AuthSession | null => {
+  const term = seatStore.seat(seatId).currentTerm?.chatId;
+  const prompts = peekSessionPrompts();
+  const candidates = [
+    seatStore.rotationAuthority(seatId),
+    ...(term && prompts ? prompts.store.timerAuths(term) : []),
+  ].filter(
+    (auth): auth is AuthSession =>
+      !!auth && hasPersistentRevocationAuthority() && isAuthSessionCurrent(auth),
+  );
+  return candidates.sort((a, b) => b.expiresAt - a.expiresAt)[0] ?? null;
+};
+// The landing train (seat-landing-train.ts): one landing turn at a time per
+// sequenced repository, handed on when PR Watch observes the merge commit.
+const seatLandingTrain = createSeatLandingTrain({
+  seats: seatStore,
+  runtime: seatChatRuntime,
+  prompts: () => peekSessionPrompts()?.store,
+  authority: seatPromptAuthority,
+  changed: () => sseRegistry.broadcast('seats_changed', {}),
+});
 seatPrFeedRef.current = createSeatPrFeed({
   seats: seatStore,
   changed: () => sseRegistry.broadcast('seats_changed', {}),
+  queueChanged: (repo, cause) => seatLandingTrain.queueChanged(repo, cause),
 });
+// Receipts of landing prompts, owners back online, closed PRs: reconciled
+// every minute from local stores only (no GitHub read).
+setInterval(() => seatLandingTrain.tick(), 60_000).unref?.();
 // Reconcile the Merge queues from stored PR Watch state (no GitHub read): at
 // start and after seat membership changes, coalesced.
 let seatFeedSyncTimer: ReturnType<typeof setTimeout> | undefined;
@@ -6334,6 +6365,7 @@ const seatRuntimeViews = createSeatRuntimeViews({
     }
   },
   diskFloor: () => currentDiskFloor(),
+  landingItems: (seatId, now) => seatLandingTrain.needsYouItems(seatId, now),
   changed: () => {
     sseRegistry.broadcast('seats_changed', {});
     // A closed worker row or a moved owner changes what the Merge queue feeds.
@@ -6392,6 +6424,7 @@ installSeatLedgerRuntime({
   capabilities: { rotation: true, seatAddress: true, seatCheckIns: true },
   needsYou: seatNeedsYou,
   ledgerView: seatLedgerView,
+  landing: seatLandingTrain,
   changed: (_seatId, ledger) => {
     sseRegistry.broadcast('seats_changed', {});
     // Only membership (a term adding or removing worker rows) moves PRs between seats.

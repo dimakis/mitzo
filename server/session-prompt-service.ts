@@ -193,6 +193,8 @@ export class SessionPromptService {
     if (!routed) return { forwarded: false, routed: null };
     const follows =
       delivery.kind === 'agent' ||
+      // A seat prompt for the term (a held train, a worker's blocker) follows it too.
+      delivery.kind === 'seat' ||
       (delivery.kind === 'pr-monitor' &&
         !!delivery.pr &&
         !!this.seatHooks?.prFollows?.(delivery.pr.subscriptionId, routed.chatId));

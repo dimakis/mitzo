@@ -233,11 +233,17 @@ function repositoryLines(seat: SeatRecord, owners: MergeOrderOwners, role: 'term
     ...seat.repositories.map((entry) => {
       const paths = entry.paths?.length ? ` (paths: ${entry.paths.join(', ')})` : '';
       const owner = owners.get(entry.repo.toLowerCase());
+      // The landing train calls turns where the seat sequences them, unless off.
+      const train = entry.mergeOrder && (entry.landingTrain?.mode ?? 'auto') === 'auto';
       const order =
         owner?.seat === seat.id
           ? role === 'term'
-            ? 'you sequence its landing turns'
-            : 'the current term calls its landing turns'
+            ? train
+              ? "you set its landing order; Mitzo's landing train calls each turn (Ledger landing to steer)"
+              : 'you sequence its landing turns (landing train off)'
+            : train
+              ? "Mitzo's landing train calls its landing turns in the term's order"
+              : 'the current term calls its landing turns'
           : owner
             ? `the ${owner.title} seat${owner.termChatId ? ` (${chatLink(`${owner.title} term`, owner.termChatId)})` : ''} sequences its landing turns; ask it for yours`
             : 'no seat sequences its landing turns';

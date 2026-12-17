@@ -625,7 +625,8 @@ seat that owns the PR's chat:
   requests in Needs you; the view lists it in `unavailable` and logs
   `merge_ready_unavailable`.
 - **Wakes:** the feed never wakes a chat. PR Watch already wakes the owner on
-  real events; a seat term reads the ledger at check-in.
+  real events; a seat term reads the ledger at check-in. After each committed
+  row write it tells the landing train (below), which may.
 
 ### Workers from reports and the runtime
 
@@ -660,6 +661,96 @@ shows one `merge_ready` item per owner: "Owner offline: N PRs ready to merge"
 been ready for 5 minutes (so an in-flight PR Watch wake can land first) and only
 while its Watch is running with evidence under 30 minutes old. The item belongs
 to the seat, so a personal seat only sees its own chats.
+
+### Landing train
+
+Problem (observed 17 Dec 2026): every landing was a round trip through the
+term. The worker reported "merged", the term verified it, updated the ledger
+and messaged the next owner, 2–5 minutes per PR in a serial train, and one
+call was lost after "queued". Most of a term's context went on these routine
+messages. Dimitri approved automating the hand-off on 17 Dec (~22:53Z).
+
+`server/seat-landing-train.ts` runs one landing turn at a time in each
+repository a seat sequences (`mergeOrder: true`):
+
+- **Policy** per repository, `landingTrain: {mode, ownerAway}` on the seat's
+  `repositories` entry (Seat info → Edit seat, or `PATCH /api/seats/:id`).
+  Default `{mode: 'auto', ownerAway: 'wait'}`. `off` leaves every call to the
+  term, as before.
+- **End of a turn.** When PR Watch writes a Merge queue row (`queueChanged`,
+  after the write commits), the train re-evaluates that repository's
+  sequencing seat. The open turn ends as `merged` only when the row carries
+  PR Watch's `mergedSha` (GitHub's `merge_commit_sha`), and as `closed` when
+  the row is dropped or gone. A worker's `merged` report never ends it.
+- **The next turn.** With no open turn, no pause and no turn called by hand
+  (a Workers row whose own `landing` names an unfinished PR in the repo), the
+  train takes the first row, in `order` ascending then oldest `readySince`,
+  that is `gateReady` with an owner. `gateReady` is PR Watch's gate on the
+  head without base freshness, which only the turn's single update-branch
+  provides. The train then:
+  1. queues one Mitzo seat prompt (`kind: 'seat'`, id derived from seat,
+     repo, PR, head and turn number, so a replay or restart never queues a
+     second) with the PR, the new main SHA and the rules: update-branch once,
+     one rerun per head for infrastructure failures only, a clean LGTM with
+     every count 0 on the exact head, merge through
+     `python -m mgmt_lib.pr_merge_gate`, then report;
+  2. sets `landing {pr, calledAt}` on the owner's Workers row as the
+     `landing-train` host author, which may change only `landing` on an
+     existing row; if that write fails, the queued prompt is withdrawn.
+- **Delivery is confirmed, not assumed.** Each evaluation reads the prompt's
+  receipt (`queued`, `delivered`, `failed`, `uncertain`, `cancelled`). A
+  failed or uncertain prompt is never resent: the turn stays open, the train
+  holds with `delivery_failed` or `delivery_uncertain`, and the term is told.
+- **Owner away.** An offline owner, or one that is not a member of the seat,
+  holds the train under `wait` (the default). The term gets one prompt per
+  PR and head, and Needs you shows a `landing_turn` item. Under `skip`, the
+  train passes to the following eligible PR and records the one it skipped.
+  Skipped PRs are offered again after the next turn ends. With no current
+  operator login, nothing is sent and Needs you asks for a sign-in.
+- **Term control** (Ledger `landing`): `status` (any member, read-only),
+  `pause` and `resume`, `call {pr}` to override the order (refused with
+  `landing_turn_open` while another turn is open), and `release {pr}` to end
+  a turn without a merge. A released turn's unadmitted prompt is withdrawn.
+  The term still sets `order` on Merge queue rows. Merge queue reads include
+  the train as `landing`.
+- **Reconciliation** runs every minute from local stores only (receipts,
+  owners back online, rows closed). It makes no GitHub read.
+- **Unchanged:** the exact-head gate is the only merge path. Nothing here
+  merges or grants authority. The owner merges in its turn. A host prompt
+  grants no permission.
+- **Shared repositories.** Candidates come from the sequencing seat's own
+  Merge queue. A worker of another seat working in the same repository still
+  asks that seat for its turn.
+
+**Native merge queue (#1593).** The spec's GitHub merge queue would replace
+one-at-a-time landing and the update-branch step, and it owns the order (M5
+makes the seat order advisory). It needs an organisation transfer that is
+effectively one-way, a new status App and several follow-up PRs, and its open
+questions are unanswered. Until it is live, this train is the smaller path.
+When it is, the train's call becomes "enqueue with `expectedHeadOid`". Set
+`mode: 'off'` per repository, or change the prompt's rules in the same PR as
+M6.
+
+### Typed worker reports
+
+Workers report with the Ledger tool, `action: 'report'`, a `requestId` and one
+typed `report`:
+
+| kind           | fields          | effect                                                                                                                                                                                        | wakes the term |
+| -------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `merged`       | `pr`, `sha`     | `lastReport`; compares `sha` with PR Watch's `mergedSha` (`confirmed`, `pending_pr_watch`, `sha_mismatch`); clears `landing` only when confirmed                                              | no             |
+| `turn_request` | `pr`, `head`    | `lastReport`; the reporter must own the row; the train evaluates and answers `called`, `queued_behind_open_turn`, `not_gate_ready`, `train_paused`, `not_next_in_order` or `term_calls_turns` | no             |
+| `blocked`      | `reason`, `pr?` | `lastReport`; clears `landing`; a turn the worker holds ends as `blocked` and the train moves on                                                                                              | yes            |
+| `decision`     | `reason`        | `lastReport`                                                                                                                                                                                  | yes            |
+| `result`       | `summary`       | `lastReport`                                                                                                                                                                                  | no             |
+
+The report is written to the worker's own row as the worker, under its
+`requestId`, so a retry is never applied twice (`status: 'replayed'`). Only
+registered workers report (`report_worker_only`). A term wake is a Mitzo seat
+prompt deduplicated by worker and `requestId`, and the report says whether it
+was queued (`term: woken` or `not_woken:<reason>`). Reports that do not wake
+the term still change the Workers ledger, so the term's next check-in sees
+them. An unchanged seat still skips its check-in, as before.
 
 ## Ledger retention
 

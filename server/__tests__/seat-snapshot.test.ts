@@ -166,6 +166,7 @@ it('keeps only Needs you counts in the retained artifact, never request content'
       merge_ready: 0,
       orphaned_prs: 0,
       worker_held: 0,
+      landing_turn: 0,
     },
     byRelation: { seat: 0, worker: 0, unlinked: 2 },
   });

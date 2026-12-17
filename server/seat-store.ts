@@ -241,6 +241,13 @@ export const LIFECYCLE_AUTHOR = 'lifecycle';
  * changes nothing else about a Merge queue row.
  */
 export const ROTATION_AUTHOR = 'rotation';
+/**
+ * Author of the landing train's writes (seat-landing-train.ts): it sets or
+ * clears the `landing` field of an existing Workers row when it calls or ends
+ * a landing turn. Host composition only (`system: 'landing-train'`), never
+ * tool input; it changes no other field and no other ledger.
+ */
+export const LANDING_AUTHOR = 'landing-train';
 /** Compaction outcomes kept per seat for Seat info and health. */
 const COMPACTION_LOG_LIMIT = 50;
 /** One archive revision stays well under Telos's 5 MB artifact limit. */
@@ -436,6 +443,13 @@ export class SeatStore {
         row TEXT, resumed_at INTEGER, resumed_by TEXT
       );
       CREATE INDEX IF NOT EXISTS seat_worker_lineage_to ON seat_worker_lineage(to_chat_id);
+      -- Landing train state per sequenced repository (seat-landing-train.ts):
+      -- the open turn, a pause, a hold and the last outcome. JSON, revisioned.
+      CREATE TABLE IF NOT EXISTS seat_landing_trains (
+        seat_id TEXT NOT NULL REFERENCES seats(id), repo TEXT NOT NULL,
+        data TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY (seat_id, repo)
+      );
     `);
     // Backfill durable join history from terms and every workers write so far.
     this.db.exec(
@@ -637,6 +651,8 @@ export class SeatStore {
       repo: entry.repo,
       ...(entry.paths?.length ? { paths: entry.paths } : {}),
       ...(entry.mergeOrder ? { mergeOrder: true } : {}),
+      // A train policy only means something where the seat sequences turns.
+      ...(entry.mergeOrder && entry.landingTrain ? { landingTrain: entry.landingTrain } : {}),
     }));
   }
 
@@ -1457,6 +1473,8 @@ export class SeatStore {
           // Compaction outcomes are status, not history (a seat with compacted
           // writes has terms, so it never reaches here).
           this.db.prepare('DELETE FROM seat_compactions WHERE seat_id=?').run(id);
+          // Train state of a seat that never held a term is a setting too.
+          this.db.prepare('DELETE FROM seat_landing_trains WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seats WHERE id=?').run(id);
         } catch (error) {
           // A table added later (for example rotation state) still references it.
@@ -1808,6 +1826,18 @@ export class SeatStore {
   }
 
   /** The expectedRevision an earlier write used, so its exact retry replays. */
+  /**
+   * The expectedRevision a recorded write was made at, or null when no write
+   * used this requestId. A host write derived from a caller's requestId (a
+   * typed report) replays its exact original payload with it.
+   */
+  recordedExpectedRevision(seatId: string, requestId: string): number | null {
+    const row = this.db
+      .prepare('SELECT revision FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
+      .get(seatId, requestId) as { revision: number } | undefined;
+    return row ? row.revision - 1 : null;
+  }
+
   private priorExpectedRevision(seatId: string, requestId: string): number {
     const row = this.db
       .prepare('SELECT revision FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
@@ -1961,7 +1991,11 @@ export class SeatStore {
     /** Set only by operator-authenticated routes, never from tool input. */
     operator?: boolean;
     /** Set only by host composition (PR Watch feed, retention, rotation), never from tool input. */
-    system?: typeof PR_WATCH_AUTHOR | typeof LIFECYCLE_AUTHOR | typeof ROTATION_AUTHOR;
+    system?:
+      | typeof PR_WATCH_AUTHOR
+      | typeof LIFECYCLE_AUTHOR
+      | typeof ROTATION_AUTHOR
+      | typeof LANDING_AUTHOR;
   }): AppendReceipt {
     if (input.ledger === 'needs_you')
       throw new SeatError(
@@ -2083,6 +2117,18 @@ export class SeatStore {
         'Rotation writes Workers rows and moves Merge queue owners only',
         { seat: input.seatId, ledger },
       );
+    if (
+      input.system === LANDING_AUTHOR &&
+      (input.operator ||
+        input.chatId !== LANDING_AUTHOR ||
+        ledger !== 'workers' ||
+        entries.some((entry) => entry.op !== 'upsert'))
+    )
+      throw new SeatError(
+        'ledger_writer_unauthorized',
+        'The landing train sets or clears the landing of existing Workers rows only',
+        { seat: input.seatId, ledger },
+      );
     if (new Set(entries.map((entry) => entry.key)).size !== entries.length)
       throw new SeatError('ledger_entry_invalid', 'A write may change each key once', { ledger });
     const fingerprint = createHash('sha256')
@@ -2188,6 +2234,26 @@ export class SeatStore {
               throw new SeatError(
                 'ledger_writer_unauthorized',
                 'Rotation moves only the owner of an existing Merge queue row',
+                { seat: seat.id, ledger, key: entry.key },
+              );
+          }
+        // The train changes only `landing`, and only on a row that exists.
+        if (input.system === LANDING_AUTHOR)
+          for (const entry of entries) {
+            const stored = this.db
+              .prepare(
+                "SELECT data FROM seat_ledger_rows WHERE seat_id=? AND ledger='workers' AND key=?",
+              )
+              .get(seat.id, entry.key) as { data: string } | undefined;
+            const before = stored ? (JSON.parse(stored.data) as Record<string, unknown>) : null;
+            const after = JSON.parse(JSON.stringify(entry.data)) as Record<string, unknown>;
+            if (
+              !before ||
+              !isDeepStrictEqual({ ...before, landing: null }, { ...after, landing: null })
+            )
+              throw new SeatError(
+                'ledger_writer_unauthorized',
+                'The landing train changes only the landing of an existing Workers row',
                 { seat: seat.id, ledger, key: entry.key },
               );
           }
@@ -3484,6 +3550,49 @@ export class SeatStore {
       .prepare('SELECT auth FROM seat_rotation_authority WHERE seat_id=?')
       .get(seatId) as { auth: string } | undefined;
     return row ? (JSON.parse(row.auth) as { id: string; expiresAt: number }) : null;
+  }
+
+  /**
+   * Landing train state of one sequenced repository (seat-landing-train.ts
+   * owns the shape). `repo` is matched case-insensitively. Revision 0: none.
+   */
+  landingTrain<T>(seatId: string, repo: string): { data: T | null; revision: number } {
+    const row = this.db
+      .prepare('SELECT data, revision FROM seat_landing_trains WHERE seat_id=? AND repo=?')
+      .get(seatId, repo.toLowerCase()) as { data: string; revision: number } | undefined;
+    return row
+      ? { data: JSON.parse(row.data) as T, revision: row.revision }
+      : { data: null, revision: 0 };
+  }
+
+  /**
+   * Change one train's state in a transaction. `change` returns the next
+   * state, or `undefined` for no change (no revision is spent). The caller
+   * runs ledger writes it needs inside `transact` around this call.
+   */
+  updateLandingTrain<T>(
+    seatId: string,
+    repo: string,
+    change: (current: T | null) => T | undefined,
+  ): { data: T | null; revision: number; changed: boolean } {
+    return this.db
+      .transaction(() => {
+        this.seat(seatId);
+        const current = this.landingTrain<T>(seatId, repo);
+        const next = change(current.data);
+        if (next === undefined || isDeepStrictEqual(next, current.data))
+          return { ...current, changed: false };
+        const revision = current.revision + 1;
+        this.db
+          .prepare(
+            `INSERT INTO seat_landing_trains (seat_id, repo, data, revision, updated_at)
+             VALUES (?,?,?,?,?) ON CONFLICT(seat_id, repo) DO UPDATE SET
+             data=excluded.data, revision=excluded.revision, updated_at=excluded.updated_at`,
+          )
+          .run(seatId, repo.toLowerCase(), JSON.stringify(next), revision, this.now());
+        return { data: next, revision, changed: true };
+      })
+      .immediate();
   }
 
   /** The ledger fingerprint the last delivered check-in for this timer saw. */
