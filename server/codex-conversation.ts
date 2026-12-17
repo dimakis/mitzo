@@ -4242,7 +4242,23 @@ export class CodexConversation {
       // Completion can arrive before turn/start resolves. Wait for that request to settle.
       Promise.resolve(this.pumping)
         .then(() => (recoverQueuedFollowUp ? this.acknowledgeRecovery() : this.pump()))
-        .catch((e) => this.opts.onError?.(e instanceof Error ? e : new Error('Codex turn failed')));
+        .catch((e) => {
+          // The follow-up check verifies the binding first (slow on macOS: the
+          // native workspace check). A close during it retires the owner, so the
+          // check fails as a consequence of that close, not a new failure.
+          // Whatever closed the runtime reports its own cause; a second
+          // "Codex turn failed" for the completed turn would be false.
+          if (this.closed) {
+            log.info('Post-turn queue check ended by runtime close', {
+              code: 'codex_post_turn_check_closed',
+              stage: 'post_turn_queue',
+              conversationId: this.opts.conversationId,
+              errorName: e instanceof Error ? e.name : typeof e,
+            });
+            return;
+          }
+          this.opts.onError?.(e instanceof Error ? e : new Error('Codex turn failed'));
+        });
       return;
     }
     this.mapper?.notification(method, params);

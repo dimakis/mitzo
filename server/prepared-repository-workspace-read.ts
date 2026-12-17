@@ -9,6 +9,7 @@ import {
   capturePreparedRepositoryReader,
   preparedRepositoryValidationReadMs,
 } from './local-repository-native-read.js';
+import { observeLocalCodexPhase } from './local-codex-observation.js';
 
 /** Called inside the original lease's withQualifiedWorkspaceReadOwner action.
  * That owner verifies native account identity before entry and before returning
@@ -56,12 +57,21 @@ export async function withPreparedRepositoryWorkspaceRead(
         : undefined,
     },
     async (scope) => {
-      const reader = await capturePreparedRepositoryReader(scope, {
-        deadline: Date.now() + preparedRepositoryValidationReadMs,
-        beforePhysicalRead: () => owner.revalidate(),
-      });
+      const reader = await observeLocalCodexPhase(
+        'workspace_reader_capture',
+        () =>
+          capturePreparedRepositoryReader(scope, {
+            deadline: Date.now() + preparedRepositoryValidationReadMs,
+            beforePhysicalRead: () => owner.revalidate(),
+          }),
+        owner.signal,
+      );
       try {
-        const checked: unknown = await action(new LocalRepositoryReadAccess(reader));
+        const checked: unknown = await observeLocalCodexPhase(
+          'workspace_topology_read',
+          () => action(new LocalRepositoryReadAccess(reader)),
+          owner.signal,
+        );
         if (checked !== undefined) throw Error('Prepared repository workspace read unavailable');
       } finally {
         await reader.dispose();
