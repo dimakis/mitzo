@@ -123,6 +123,34 @@ export type PrMonitorRenewWaiting =
   | 'covered_by_other_chat'
   | 'renew_failed';
 type GrantedBy = 'agent-publish' | 'operator';
+/** The connection port's expected refusals while renewing: a plain
+ * `connection_unavailable`/`connection_busy` Error, or a typed known failure
+ * with one of those codes. Undefined for anything else (for example a store
+ * I/O error), which must surface as a renewal failure, not as an outage. */
+function expectedConnectionRefusal(
+  error: unknown,
+): { reason: 'connection_unavailable' | 'connection_busy'; cause?: string } | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const reason =
+    error.message === 'connection_unavailable' || error.message === 'connection_busy'
+      ? error.message
+      : undefined;
+  if (!reason) return undefined;
+  if (error instanceof PrMonitorKnownFailure) return { reason, cause: error.diagnosticCause };
+  return Object.getPrototypeOf(error) === Error.prototype ? { reason } : undefined;
+}
+/** A sanitized renewal failure: the error class, a stable code when the error
+ * carries one (e.g. SQLITE_IOERR), and its message only when it is itself a
+ * code-like token. Free text (paths, SQL, payloads) is never logged. */
+function renewFailureDiagnostic(error: unknown) {
+  if (!(error instanceof Error)) return { errorName: typeof error, cause: 'non_error_thrown' };
+  const code = (error as { code?: unknown }).code;
+  return {
+    errorName: /^[A-Za-z][\w$]{0,63}$/.test(error.name) ? error.name : 'Error',
+    cause: /^[a-z][a-z0-9_]{0,63}$/.test(error.message) ? error.message : 'unexpected_error',
+    ...(typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? { errorCode: code } : {}),
+  };
+}
 /** Application-owned registration/observation only. No browser attachment, model
  * process or command is created to reconcile a retained explicit Watch. */
 export function createPrMonitorController(options: Options) {
@@ -946,12 +974,15 @@ export function createPrMonitorController(options: Options) {
     try {
       live = scope(s);
     } catch (error) {
-      const busy = error instanceof Error && error.message === 'connection_busy';
-      const cause = error instanceof PrMonitorKnownFailure ? error.diagnosticCause : undefined;
+      // Only the connection port's own refusals mean "not usable yet". Anything
+      // else (a store or I/O failure) is a renewal failure: it propagates to
+      // renewWatches' handler with its cause, and no schedule or authority moves.
+      const refusal = expectedConnectionRefusal(error);
+      if (!refusal) throw error;
       return unusable(
-        busy ? 'connection_busy' : 'connection_unavailable',
-        cause === PR_MONITOR_CONNECTION_REVISION_CHANGED,
-        cause,
+        refusal.reason,
+        refusal.cause === PR_MONITOR_CONNECTION_REVISION_CHANGED,
+        refusal.cause,
       );
     }
     // The Watch was granted for a different connection revision than its
@@ -1057,8 +1088,7 @@ export function createPrMonitorController(options: Options) {
         log.error('PR Watch renewal failed', {
           stage: 'renew',
           code: 'pr_watch_renew_failed',
-          cause: error instanceof Error ? error.message.slice(0, 120) : typeof error,
-          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          ...renewFailureDiagnostic(error),
           subscriptionId: pin.subscriptionId,
           conversationId: pin.conversationId,
         });

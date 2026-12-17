@@ -147,6 +147,7 @@ async function fixture(
       // so auto-start can see an ambiguous repository match.
       connection: (id) => {
         if (connectionBusy) throw Error('connection_busy');
+        if (connectionFailure) throw connectionFailure;
         return id === secondConnectionId ? { ...connection, id: secondConnectionId } : connection;
       },
       auth: {
@@ -164,6 +165,7 @@ async function fixture(
   const secondConnectionId = randomUUID();
   let ownerKnown = true;
   let connectionBusy = false;
+  let connectionFailure: Error | undefined;
   let connectionIds = [connectionId];
   /** The connection's audit trail, as ConnectionStore.audit returns it. */
   const audit: Array<{ revision: number; operation: string; outcome: string }> = [];
@@ -242,6 +244,10 @@ async function fixture(
     /** A Connections change in progress (assignment, probe or candidate). */
     setConnectionBusy: (busy: boolean) => {
       connectionBusy = busy;
+    },
+    /** The connection port itself fails unexpectedly (e.g. a store I/O error). */
+    setConnectionFailure: (error: Error | undefined) => {
+      connectionFailure = error;
     },
     /** Replace the connection's repository scope (a Connections change). */
     setScope: (repositories: string[]) => {
@@ -1448,6 +1454,11 @@ it('resumes a Watch parked by a transient connection outage by itself, with a bo
   // The next recovery check is scheduled and visible, never "no next refresh".
   expect(parked.subscription.nextRefreshAt).toBe(now + 60_000);
   expect(parked.diagnostic!.nextRefreshAt).toBe(now + 60_000);
+  // While a check is scheduled, the view says it resumes by itself.
+  expect(watchState(f, now)).toMatchObject({
+    label: 'Connection unavailable',
+    detail: expect.stringContaining('resumes by itself'),
+  });
   expect(f.controller.renewWatches().waiting).toEqual([]);
   // Still down at the check: it waits, says why, and moves the next check
   // forward, so it is never displayed as due when nothing will run.
@@ -1518,6 +1529,13 @@ it('backs off a Watch whose connection keeps failing, up to 30 minutes', async (
     subscription: { lifecycle: 'unavailable', nextRefreshAt: null },
     diagnostic: { code: 'connection_unavailable', nextRefreshAt: null },
   });
+  // The view no longer promises an automatic resume: it names Renew and the
+  // chat's next push instead.
+  const shown = watchState(f, now);
+  expect(shown).toMatchObject({ state: 'unavailable', label: 'Connection unavailable' });
+  expect(shown.detail).toContain('stopped retrying');
+  expect(shown.detail).toContain('Renew resumes it');
+  expect(shown.detail).not.toContain('resumes by itself');
   now += 24 * 3_600_000;
   expect(f.controller.renewWatches()).toEqual({ rebound: [], resumed: [], waiting: [] });
   await observeAll(f, 1);
@@ -1675,6 +1693,66 @@ it('keeps renewing the other Watches when one renewal fails, and reports that fa
     resumed: [],
     waiting: [{ subscriptionId: id, reason: 'covered_by_other_chat' }],
   });
+  await f.controller.close();
+});
+it('reports an unexpected connection-port failure as a renewal failure, not an outage, and changes nothing', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', { operatorLogin: () => signedIn.login });
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  // Parked by a transient outage and now due for its check ...
+  f.setConnectionStatus('unverified');
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  f.setConnectionStatus('active');
+  now += 60_000;
+  // ... and lapsed, with a current sign-in of the same operator available.
+  signedIn.login = await signIn(f);
+  f.auth.revokeAuthSession(f.login);
+  const snapshot = () => ({
+    authority: f.store.prMonitor.authority(id, 'pr-watch'),
+    view: f.store.prMonitor.find('ordinary:user', chat, id),
+  });
+  const before = snapshot();
+  expect(before.view!.subscription.lifecycle).toBe('unavailable');
+  // The connection port throws a store I/O error carrying free text.
+  const io = Object.assign(new Error('disk I/O error at /private/path/mitzo.db'), {
+    code: 'SQLITE_IOERR',
+  });
+  io.name = 'SqliteError';
+  f.setConnectionFailure(io);
+  const logged = prMonitorWarn.calls.length;
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id, reason: 'renew_failed' }],
+  });
+  // Sanitized structured diagnostic: class and stable code, never the text.
+  const calls = prMonitorWarn.calls.slice(logged);
+  const failures = calls.filter(
+    (c) => c.code === 'pr_watch_renew_failed' && c.subscriptionId === id,
+  );
+  expect(failures).toEqual([
+    expect.objectContaining({
+      level: 'error',
+      stage: 'renew',
+      errorName: 'SqliteError',
+      errorCode: 'SQLITE_IOERR',
+      cause: 'unexpected_error',
+      conversationId: chat,
+    }),
+  ]);
+  expect(JSON.stringify(failures)).not.toContain('/private/path');
+  // Not misreported as an outage: no wait logged, no authority change, and
+  // the parked Watch's next check is not deferred.
+  expect(calls.filter((c) => c.code === 'pr_watch_renew_waiting')).toEqual([]);
+  expect(snapshot()).toEqual(before);
+  expect(f.store.prMonitor.authorityAudit(id)).toEqual([]);
+  // Once the port recovers, the next pass renews and resumes as usual.
+  f.setConnectionFailure(undefined);
+  expect(f.controller.renewWatches()).toEqual({ rebound: [id], resumed: [id], waiting: [] });
   await f.controller.close();
 });
 it('turns an expired legacy time-boxed Watch into a standing Watch only when its chat pushes the PR again', async () => {

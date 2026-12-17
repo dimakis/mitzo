@@ -386,13 +386,23 @@ function connectionLostControl(
           'Watch stopped reading: its GitHub connection changed after this Watch started (not just an added repository), so Renew cannot resume it. Review the change in Connections, or stop watching.',
         expiresAt,
       }
-    : {
-        state: 'unavailable',
-        label: 'Connection unavailable',
-        detail:
-          'Watch paused reading: its GitHub connection was unavailable. It resumes by itself when the same connection is back (checked again after a growing delay of up to 30 minutes); if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
-        expiresAt,
-      };
+    : diagnostic?.nextRefreshAt === null
+      ? // The automatic retries are used up (PR_MONITOR_AUTO_RESUME_LIMIT):
+        // nothing is scheduled, so never promise that it resumes by itself.
+        {
+          state: 'unavailable',
+          label: 'Connection unavailable',
+          detail:
+            'Watch stopped retrying: its GitHub connection stayed unavailable through every automatic check. Once the connection is back, Renew resumes it, as does its chat publishing or pushing this PR again; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
+          expiresAt,
+        }
+      : {
+          state: 'unavailable',
+          label: 'Connection unavailable',
+          detail:
+            'Watch paused reading: its GitHub connection was unavailable. It resumes by itself when the same connection is back (checked again after a growing delay of up to 30 minutes); if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
+          expiresAt,
+        };
 }
 /** Stop always stays possible (revocation needs no connection). Renew is
  * offered only when no recorded cause rules it out. */
