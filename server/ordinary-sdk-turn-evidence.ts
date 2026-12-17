@@ -4,6 +4,7 @@ import {
   OrdinarySdkTurnAcceptedSchema as Accepted,
   OrdinarySdkTurnSettledSchema as Settled,
   OrdinarySdkInterruptTargetSchema,
+  OrdinarySdkTurnRefusalRecordSchema as RefusalRecord,
   type ExecutionToken,
   type OrdinarySdkTurnRefusal,
   type ProviderFailure,
@@ -19,6 +20,7 @@ const id = z.string().min(1).max(200).regex(/^\S+$/);
 type Store = Pick<
   EventStore,
   | 'getOrdinarySdkTurnEvents'
+  | 'getOrdinarySdkTurnRefusals'
   | 'getSendCommand'
   | 'getOrdinarySdkInputCancellation'
   | 'getOrdinaryCommandExecutionAdmission'
@@ -122,16 +124,19 @@ export class OrdinarySdkTurnEvidence {
       previous.accepted.providerTurnId !== inputUuid
     )
       throw Error('Original ordinary SDK result acknowledgment unavailable');
-    // A refusal describes only a failed turn; it never qualifies a success.
-    const next = Settled.parse({
-      ...previous.accepted,
-      status,
-      ...(status === 'failed' && refusal ? { refusal } : {}),
-    });
+    const next = Settled.parse({ ...previous.accepted, status });
+    // A refusal describes only a failed turn; it never qualifies a success. It
+    // is kept beside the settled record, never in it: see OrdinarySdkTurnSettledSchema.
+    const refused =
+      status === 'failed' && refusal
+        ? RefusalRecord.parse({ version: 1, commandId, providerTurnId: inputUuid, refusal })
+        : undefined;
     if (previous.settled && !isDeepStrictEqual(previous.settled, next))
       throw Error('Original ordinary SDK terminal outcome changed');
     this.store.recordOrdinaryProviderTurnTerminal(this.sessionId, commandId, status);
-    if (!previous.settled) this.store.append(this.sessionId, 'ordinary_sdk_turn_settled', next);
+    if (previous.settled) return;
+    this.store.append(this.sessionId, 'ordinary_sdk_turn_settled', next);
+    if (refused) this.store.append(this.sessionId, 'ordinary_sdk_turn_refusal', refused);
   }
 }
 
@@ -162,8 +167,30 @@ export function readOrdinarySdkTurnDiagnostic(store: Store, sessionId: string, c
       : {}),
     ...(cancellation ? { inputCancellation: cancellation } : {}),
     sdkOutcome,
-    ...(sdkOutcome === 'failed' && settled?.refusal ? { refusal: settled.refusal } : {}),
+    ...(sdkOutcome === 'failed' && accepted
+      ? optionalRefusal(retainedRefusal(store, sessionId, commandId, accepted.providerTurnId))
+      : {}),
   };
+}
+
+function optionalRefusal(refusal: OrdinarySdkTurnRefusal | undefined) {
+  return refusal ? { refusal } : {};
+}
+
+/** A refusal is optional evidence: anything but one exact, valid record for
+ * this turn reads as none, which keeps the repeat confirmation. */
+function retainedRefusal(
+  store: Store,
+  sessionId: string,
+  commandId: string,
+  providerTurnId: string,
+): OrdinarySdkTurnRefusal | undefined {
+  const records = store.getOrdinarySdkTurnRefusals(sessionId, commandId);
+  if (records.length !== 1) return undefined;
+  const record = RefusalRecord.safeParse(records[0]);
+  return record.success && record.data.providerTurnId === providerTurnId
+    ? record.data.refusal
+    : undefined;
 }
 
 /** The retained refusal for a failed SDK result: only a classified usage
@@ -179,4 +206,24 @@ export function ordinarySdkTurnRefusal(
     toolsStarted: evidence.toolsStarted,
     ...(failure.resetsAt ? { resetsAt: failure.resetsAt } : {}),
   };
+}
+
+/** The owned SDK route's result settlement, shared by the chat runtime and its
+ * tests: a failed result carries its classified refusal to settled evidence. */
+export function observeOrdinarySdkResult(
+  owner: {
+    resultObserved(
+      inputUuid: string | undefined,
+      failed: boolean,
+      options: { dispatchSuccessor: false; refusal?: OrdinarySdkTurnRefusal },
+    ): Promise<void>;
+  },
+  inputUuid: string | undefined,
+  result: { is_error?: boolean; provider_failure?: ProviderFailure },
+  evidence: { toolsStarted: boolean } | undefined,
+): Promise<void> {
+  return owner.resultObserved(inputUuid, result.is_error === true, {
+    dispatchSuccessor: false,
+    refusal: ordinarySdkTurnRefusal(result, evidence),
+  });
 }

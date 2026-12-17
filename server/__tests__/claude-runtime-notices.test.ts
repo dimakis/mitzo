@@ -144,14 +144,28 @@ describe('ClaudeProviderSignals', () => {
     }
   });
 
-  it('classifies a billing refusal as usage exhaustion without plan evidence', () => {
-    const signals = new ClaudeProviderSignals();
-    signals.observe(syntheticLimitReply('billing_error'), LIMIT_SESSION, 'anthropic-claude');
-    expect(classify(signals)).toMatchObject({
-      category: 'usage_exhausted',
-      code: 'claude_billing_error',
-    });
-  });
+  it.each([false, true])(
+    'classifies a billing refusal as an account limit with billing guidance, never a reset (plan rejected: %s)',
+    (planRejected) => {
+      const signals = new ClaudeProviderSignals();
+      if (planRejected)
+        signals.observe(rateLimitEvent('rejected'), LIMIT_SESSION, 'anthropic-claude');
+      signals.observe(syntheticLimitReply('billing_error'), LIMIT_SESSION, 'anthropic-claude');
+      const failure = classify(signals);
+      expect(failure).toEqual({
+        category: 'rate_limited',
+        code: 'claude_billing_error',
+        retryable: false,
+        ambiguous: false,
+        attempt: 1,
+        correlationId: 'turn-1',
+        accountLabel: 'Personal Max',
+        message:
+          'Usage or budget limit reached on Personal Max. Check its limits or choose another available account. Inspect saved work before continuing.',
+      });
+      expect(failure?.message).not.toMatch(/reset/i);
+    },
+  );
 
   it.each([
     ['rate_limit', 'rate_limited', true],

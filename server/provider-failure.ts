@@ -25,6 +25,8 @@ const MODEL_CAPACITY_MESSAGE =
   'The selected model is at capacity. Wait for capacity or choose another available model. Your progress is saved.';
 const ACCOUNT_LIMIT_MESSAGE =
   'The selected account has reached a usage or budget limit. Check its limits or choose another available account. Inspect saved work before continuing.';
+/** Claude's assistant `billing_error`: the account cannot pay, not a plan window. */
+export const CLAUDE_BILLING_CODE = 'claude_billing_error';
 
 const SAFE_PROVIDER_CODES = new Set([
   'server_is_overloaded',
@@ -197,7 +199,7 @@ function categoryFor(text: string, status?: number): ProviderFailureCategory {
   )
     return 'overloaded';
   if (
-    /(?:rate[_ -]?limit|too many requests|slow_down|insufficient_quota|spend[_ -]?limit|usage[_ -]?limit|quota)/i.test(
+    /(?:rate[_ -]?limit|too many requests|slow_down|insufficient_quota|spend[_ -]?limit|usage[_ -]?limit|quota|credit[_ -]balance)/i.test(
       text,
     )
   )
@@ -274,6 +276,25 @@ export function formatUsageReset(resetsAt: number, timeZone?: string): string {
     .replace(/ at /, ', ');
 }
 
+/** Credits, billing and spend caps do not reset on their own, so they never
+ * promise a reset. Without an account label the stored legacy text is kept. */
+export function accountLimitMessage(accountLabel: unknown): string {
+  const account = sanitizedAccountLabel(accountLabel);
+  return account
+    ? `Usage or budget limit reached on ${account}. Check its limits or choose another available account. Inspect saved work before continuing.`
+    : ACCOUNT_LIMIT_MESSAGE;
+}
+
+/** A persisted limit that is a credit, billing or spend cap, not a plan window. */
+function isAccountBudgetLimit(failure: Record<string, unknown>): boolean {
+  return (
+    failure.limitType === 'credits' ||
+    failure.limitType === 'spend_limit' ||
+    failure.code === CLAUDE_BILLING_CODE ||
+    (typeof failure.code === 'string' && NON_RETRYABLE_LIMIT_CODES.has(failure.code))
+  );
+}
+
 /** Usage exhaustion names the account and reset; it never repeats upstream text. */
 export function usageExhaustedMessage(
   failure: { accountLabel?: unknown; resetsAt?: unknown },
@@ -293,7 +314,10 @@ export function publicProviderFailureMessage(
   options?: { timeZone?: string },
 ): string {
   const failure = record(value);
-  if (failure?.category === 'usage_exhausted') return usageExhaustedMessage(failure, options);
+  if (failure?.category === 'usage_exhausted')
+    return isAccountBudgetLimit(failure)
+      ? accountLimitMessage(failure.accountLabel)
+      : usageExhaustedMessage(failure, options);
   if (failure?.category === 'authentication' && failure.code === PROJECT_ACCESS_CODE)
     return PROJECT_ACCESS_MESSAGE;
   if (
@@ -307,7 +331,7 @@ export function publicProviderFailureMessage(
       failure.message === ACCOUNT_LIMIT_MESSAGE ||
       (typeof failure.code === 'string' && NON_RETRYABLE_LIMIT_CODES.has(failure.code)))
   )
-    return ACCOUNT_LIMIT_MESSAGE;
+    return accountLimitMessage(failure.accountLabel);
   return typeof failure?.category === 'string' && Object.hasOwn(PUBLIC_MESSAGES, failure.category)
     ? PUBLIC_MESSAGES[failure.category as ProviderFailureCategory]
     : PUBLIC_MESSAGES.unknown;
@@ -324,7 +348,9 @@ export function usageExhaustedFailure(context: {
 }): ProviderFailure {
   const accountLabel = sanitizedAccountLabel(context.accountLabel);
   const resetsAt = sanitizedResetsAt(context.resetsAt);
-  const limitType = sanitizedUsageLimitType(context.limitType);
+  const reviewed = sanitizedUsageLimitType(context.limitType);
+  // Usage exhaustion is a plan window; a credit or spend cap is an account limit.
+  const limitType = reviewed === 'credits' || reviewed === 'spend_limit' ? undefined : reviewed;
   const failure = {
     category: 'usage_exhausted' as const,
     ...(context.code && /^[a-z][a-z0-9_]{0,63}$/.test(context.code) ? { code: context.code } : {}),
@@ -333,6 +359,33 @@ export function usageExhaustedFailure(context: {
     attempt: Math.max(1, Math.trunc(context.attempt ?? 1)),
     correlationId: context.correlationId,
     ...(resetsAt ? { resetsAt } : {}),
+    ...(limitType ? { limitType } : {}),
+    ...(accountLabel ? { accountLabel } : {}),
+  };
+  return { ...failure, message: publicProviderFailureMessage(failure) };
+}
+
+/**
+ * A credit, billing or spend cap on the account. It keeps the earlier
+ * non-retryable `rate_limited` category, so stored and new records render the
+ * same billing guidance and it never becomes a "retry after the reset" refusal.
+ */
+export function accountLimitFailure(context: {
+  correlationId: string;
+  attempt?: number;
+  code?: string;
+  accountLabel?: unknown;
+  limitType?: unknown;
+}): ProviderFailure {
+  const accountLabel = sanitizedAccountLabel(context.accountLabel);
+  const limitType = sanitizedUsageLimitType(context.limitType);
+  const failure = {
+    category: 'rate_limited' as const,
+    ...(context.code && /^[a-z][a-z0-9_]{0,63}$/.test(context.code) ? { code: context.code } : {}),
+    retryable: false,
+    ambiguous: false,
+    attempt: Math.max(1, Math.trunc(context.attempt ?? 1)),
+    correlationId: context.correlationId,
     ...(limitType ? { limitType } : {}),
     ...(accountLabel ? { accountLabel } : {}),
   };
@@ -364,13 +417,19 @@ export function classifyProviderFailure(
   const nativeOrInferred =
     native?.category ??
     (codedCategory !== 'unknown' ? codedCategory : categoryFor(text, httpStatus(value)));
-  // A permanent account quota, credit or spend limit is usage exhaustion. A
-  // per-session budget stays a request limit: another turn elsewhere can run.
-  if (
-    nativeOrInferred === 'usage_exhausted' ||
-    (nativeOrInferred === 'rate_limited' && permanentLimit && code !== 'session_budget_exceeded')
-  )
+  // Only a reviewed plan usage window (Codex usageLimitExceeded) is usage
+  // exhaustion that resets. A permanent quota, credit or spend limit stays an
+  // account limit with billing guidance. A per-session budget stays a request
+  // limit: another turn elsewhere can run.
+  if (nativeOrInferred === 'usage_exhausted')
     return usageExhaustedFailure({
+      correlationId: context.correlationId,
+      attempt: context.attempt,
+      code,
+      accountLabel: context.accountLabel,
+    });
+  if (nativeOrInferred === 'rate_limited' && permanentLimit && code !== 'session_budget_exceeded')
+    return accountLimitFailure({
       correlationId: context.correlationId,
       attempt: context.attempt,
       code,

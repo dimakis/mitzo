@@ -4962,6 +4962,16 @@ export class EventStore {
         return { type: event.type, payload: JSON.parse(event.payload) as unknown };
       });
   }
+  /** Private refusal evidence beside one command's settled SDK record. It is a
+   * separate event type so readers of the settled record never see it. */
+  getOrdinarySdkTurnRefusals(sessionId: string, commandId: string): unknown[] {
+    return (
+      this.db!.prepare(
+        `SELECT payload FROM events WHERE session_id=? AND type='ordinary_sdk_turn_refusal'
+         AND json_extract(payload,'$.commandId')=? ORDER BY seq LIMIT 2`,
+      ).all(sessionId, commandId) as Array<{ payload: string }>
+    ).map((row) => JSON.parse(row.payload) as unknown);
+  }
   getOrdinarySdkInterruptReceipt(sessionId: string, requestId: string) {
     const rows = this.db!.prepare(
       `SELECT payload FROM events WHERE session_id=? AND type='ordinary_sdk_interrupt_claimed'

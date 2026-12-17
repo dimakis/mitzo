@@ -16,7 +16,12 @@ import type { SessionRegistry } from '../session-registry.js';
 import { EventStore } from '../event-store.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
 import { OrdinaryLocalVertexCommandOwner } from '../ordinary-local-vertex-command-owner.js';
-import { OrdinarySdkTurnEvidence } from '../ordinary-sdk-turn-evidence.js';
+import {
+  OrdinarySdkTurnEvidence,
+  observeOrdinarySdkResult,
+  readOrdinarySdkTurnDiagnostic,
+} from '../ordinary-sdk-turn-evidence.js';
+import { readOwnedVertexRetrySource } from '../ordinary-local-vertex-queue.js';
 import { sdkPersistenceFailure } from '../sdk-persistence-diagnostics.js';
 import {
   LIMIT_RESETS_AT_SECONDS,
@@ -2644,6 +2649,113 @@ describe('runQueryLoop', () => {
           { toolsStarted: true },
         );
       });
+
+      it.each([
+        { name: 'a usage refusal after tools ran', tools: true, usage: true, failed: true },
+        { name: 'a usage refusal before any tool', tools: false, usage: true, failed: true },
+        { name: 'a non-usage failure', tools: false, usage: false, failed: true },
+        { name: 'a successful result', tools: true, usage: false, failed: false },
+      ])(
+        'carries $name from the query loop to the owner’s settled evidence',
+        async ({ tools, usage, failed }) => {
+          const binding = {
+            version: 2 as const,
+            account: {
+              accountId: personal.accountId,
+              provider: 'anthropic-claude' as const,
+              profileRevision: personal.profileRevision,
+            },
+            harness: { implementation: 'claude-sdk' as const },
+            execution: { location: 'local' as const, targetId: 'mac', targetRevision: 'target' },
+          };
+          store.admitOrdinaryLocalVertexCommand(
+            {
+              sessionId: LIMIT_SESSION,
+              repositoryWorkspaceId: 'workspace',
+              cwd: '/fixture',
+              accountBinding: {
+                ...binding.account,
+                accountLabel: personal.accountLabel,
+                model: 'offline',
+              },
+            },
+            binding,
+            {
+              clientMsgId: 'first',
+              requestFingerprint: 'fingerprint-first',
+              payload: { text: 'first' },
+              selection: {
+                version: 1 as const,
+                agent: { profileId: 'published', revision: 1 },
+                context: { source: 'none' as const, revision: null },
+                permission: { mode: 'ask' as const, revision: 0 },
+                model: 'offline',
+                thinking: null,
+              },
+            },
+          );
+          const owner = new OrdinaryLocalVertexCommandOwner({
+            store,
+            sessionId: LIMIT_SESSION,
+            assertCurrent: async () => {},
+            query: {
+              setModel: vi.fn(async () => {}),
+              setMaxThinkingTokens: vi.fn(async () => {}),
+              push: vi.fn(async () => {}),
+              abort: vi.fn(),
+            },
+            settings: () => ({ model: 'offline', thinkingTokens: null }),
+            turnEvidence: new OrdinarySdkTurnEvidence(store, LIMIT_SESSION, LIMIT_SESSION),
+          });
+          await owner.enqueue('first');
+          registry.setSessionId(clientId, LIMIT_SESSION);
+          registry.get(clientId)!.accountBinding = personal;
+          await runQueryLoop(
+            eventStream([
+              {
+                type: 'user',
+                uuid: 'first-input',
+                parent_tool_use_id: null,
+                message: { role: 'user', content: 'first' },
+              },
+              ...(tools ? [toolUseReply()] : []),
+              ...(usage ? [rateLimitEvent('rejected', { resetsAt })] : []),
+              ...(failed
+                ? [syntheticLimitReply(usage ? 'rate_limit' : 'overloaded'), limitResult()]
+                : [{ type: 'result', session_id: LIMIT_SESSION, is_error: false }]),
+            ]),
+            clientId,
+            registry,
+            abortController,
+            store,
+            undefined,
+            {
+              initialClientMsgId: 'first',
+              onUserInput: (_clientId, id) => owner.inputObserved(id),
+              onResult: (_clientId, result, id, evidence) =>
+                observeOrdinarySdkResult(owner, id, result, evidence),
+            },
+          );
+          const diagnostic = readOrdinarySdkTurnDiagnostic(store, LIMIT_SESSION, 'first');
+          expect(diagnostic.sdkOutcome).toBe(failed ? 'failed' : 'completed');
+          if (usage)
+            expect(diagnostic.refusal).toEqual({
+              category: 'usage_exhausted',
+              toolsStarted: tools,
+              resetsAt: resetsAt * 1000,
+            });
+          else expect(diagnostic).not.toHaveProperty('refusal');
+          expect(store.getOrdinarySdkTurnRefusals(LIMIT_SESSION, 'first')).toHaveLength(
+            usage ? 1 : 0,
+          );
+          if (failed)
+            expect(readOwnedVertexRetrySource(store, LIMIT_SESSION)).toMatchObject({
+              settledFailure: true,
+              // Only a refusal before any tool call skips the repeat warning.
+              requiresConfirmation: !usage || tools,
+            });
+        },
+      );
 
       it('never relabels a user Stop as a usage limit', async () => {
         const session = registry.get(clientId)!;

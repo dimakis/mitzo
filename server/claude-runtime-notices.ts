@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { ProviderFailure } from '@mitzo/protocol';
 import {
+  accountLimitFailure,
+  CLAUDE_BILLING_CODE,
   classifyProviderFailure,
   sanitizedResetsAt,
   sanitizedUsageLimitType,
@@ -205,7 +207,14 @@ export class ClaudeProviderSignals {
         limitType: planRejected ? limit?.limitType : undefined,
       });
     const error = this.#assistantError;
-    if (error === 'billing_error') return usage('claude_billing_error');
+    // A billing refusal does not reset on its own: it is an account limit with
+    // billing guidance, never a plan window with a reset.
+    if (error === 'billing_error')
+      return accountLimitFailure({
+        correlationId: context.correlationId,
+        code: CLAUDE_BILLING_CODE,
+        accountLabel: context.accountLabel,
+      });
     if (planRejected && (error === 'rate_limit' || error === undefined))
       return usage('claude_usage_limit');
     if (error === 'rate_limit')

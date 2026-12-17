@@ -1,15 +1,27 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { storedEventToClientMessage } from '@mitzo/protocol';
+import { z } from 'zod';
+import {
+  OrdinarySdkTurnAcceptedSchema,
+  OrdinarySdkTurnSettledSchema,
+  storedEventToClientMessage,
+} from '@mitzo/protocol';
 import { EventStore } from '../event-store.js';
 import { OrdinaryLocalVertexCommandOwner } from '../ordinary-local-vertex-command-owner.js';
 import {
   OrdinarySdkTurnEvidence,
+  observeOrdinarySdkResult,
   observedOrdinarySdkOutcome,
+  ordinarySdkTurnRefusal,
   readOrdinarySdkTurnDiagnostic,
 } from '../ordinary-sdk-turn-evidence.js';
+import {
+  accountLimitFailure,
+  classifyProviderFailure,
+  usageExhaustedFailure,
+} from '../provider-failure.js';
 import { OrdinaryCollaborationReplies } from '../collaboration-ordinary-replies.js';
 
 const cleanups: Array<() => void> = [];
@@ -398,4 +410,146 @@ it('preserves an unexpected storage error instead of reporting an empty or succe
     throw error;
   });
   expect(() => observedOrdinarySdkOutcome(f.store, 'chat', 'original-command')).toThrow(error);
+});
+
+describe('ordinarySdkTurnRefusal', () => {
+  const resetsAt = 1_796_875_200_000;
+  const usage = usageExhaustedFailure({ correlationId: 'turn', accountLabel: 'Max', resetsAt });
+
+  it.each([true, false])('keeps a usage refusal with toolsStarted %s and its reset', (tools) => {
+    expect(
+      ordinarySdkTurnRefusal({ is_error: true, provider_failure: usage }, { toolsStarted: tools }),
+    ).toEqual({ category: 'usage_exhausted', toolsStarted: tools, resetsAt });
+  });
+
+  it('omits an unknown reset', () => {
+    const unknownReset = usageExhaustedFailure({ correlationId: 'turn' });
+    expect(
+      ordinarySdkTurnRefusal(
+        { is_error: true, provider_failure: unknownReset },
+        { toolsStarted: false },
+      ),
+    ).toEqual({ category: 'usage_exhausted', toolsStarted: false });
+  });
+
+  it.each([
+    ['a successful result', { is_error: false, provider_failure: usage }],
+    ['a result without an error flag', { provider_failure: usage }],
+    ['an unclassified failure', { is_error: true }],
+    [
+      'a billing or credit limit',
+      {
+        is_error: true,
+        provider_failure: accountLimitFailure({ correlationId: 't', code: 'claude_billing_error' }),
+      },
+    ],
+    [
+      'a request rate limit',
+      {
+        is_error: true,
+        provider_failure: classifyProviderFailure(
+          { code: 'rate_limit_error' },
+          { correlationId: 't' },
+        ),
+      },
+    ],
+    [
+      'an overload',
+      {
+        is_error: true,
+        provider_failure: classifyProviderFailure(
+          { code: 'server_overloaded' },
+          { correlationId: 't' },
+        ),
+      },
+    ],
+  ] as const)('records no refusal for %s', (_name, result) => {
+    expect(ordinarySdkTurnRefusal(result, { toolsStarted: false })).toBeUndefined();
+  });
+
+  it('records no refusal without host-observed tool evidence', () => {
+    expect(
+      ordinarySdkTurnRefusal({ is_error: true, provider_failure: usage }, undefined),
+    ).toBeUndefined();
+  });
+});
+
+describe('settled refusal compatibility', () => {
+  /** The settled record exactly as releases before the refusal parse it. */
+  const PreRefusalSettled = OrdinarySdkTurnAcceptedSchema.extend({
+    status: z.enum(['completed', 'failed', 'interrupted']),
+  });
+  const refusal = { category: 'usage_exhausted' as const, toolsStarted: false, resetsAt: 1 };
+
+  async function settledFailure(refused: boolean) {
+    const f = fixture();
+    await f.queue.enqueue('original-command');
+    f.queue.inputObserved('private-sdk-input');
+    await observeOrdinarySdkResult(
+      f.queue,
+      'private-sdk-input',
+      {
+        is_error: true,
+        ...(refused ? { provider_failure: usageExhaustedFailure({ correlationId: 't' }) } : {}),
+      },
+      { toolsStarted: false },
+    );
+    return f;
+  }
+
+  it('keeps the refusal outside the settled record an older release parses', async () => {
+    const f = await settledFailure(true);
+    const events = f.store.getOrdinarySdkTurnEvents('chat', 'original-command');
+    expect(events.map((event) => event.type)).toEqual([
+      'ordinary_sdk_turn_accepted',
+      'ordinary_sdk_turn_settled',
+    ]);
+    const settled = events[1].payload;
+    expect(PreRefusalSettled.parse(settled)).toEqual(settled);
+    expect(OrdinarySdkTurnSettledSchema.parse(settled)).toEqual(settled);
+    expect(settled).not.toHaveProperty('refusal');
+    expect(readOrdinarySdkTurnDiagnostic(f.store, 'chat', 'original-command')).toMatchObject({
+      sdkOutcome: 'failed',
+      refusal: { category: 'usage_exhausted', toolsStarted: false },
+    });
+    f.restart();
+    expect(readOrdinarySdkTurnDiagnostic(f.store, 'chat', 'original-command')).toMatchObject({
+      sdkOutcome: 'failed',
+      refusal: { category: 'usage_exhausted', toolsStarted: false },
+    });
+    // The refusal record stays host-private on the client wire.
+    const wire = JSON.stringify(f.store.getSessionEvents('chat').map(storedEventToClientMessage));
+    expect(wire).toContain('ordinary_sdk_turn_refusal');
+    expect(wire).not.toContain('usage_exhausted');
+    expect(wire).not.toContain('private-sdk-input');
+  });
+
+  it.each([
+    ['duplicate records', [refusal, refusal], 'private-sdk-input'],
+    ['another provider turn', [refusal], 'other-input'],
+    ['an unreviewed refusal field', [{ ...refusal, extra: 1 }], 'private-sdk-input'],
+  ] as const)('reads %s as no refusal', async (_name, refusals, providerTurnId) => {
+    const f = await settledFailure(false);
+    for (const forged of refusals)
+      f.store.append('chat', 'ordinary_sdk_turn_refusal', {
+        version: 1,
+        commandId: 'original-command',
+        providerTurnId,
+        refusal: forged,
+      });
+    expect(readOrdinarySdkTurnDiagnostic(f.store, 'chat', 'original-command')).toMatchObject({
+      sdkOutcome: 'failed',
+    });
+    expect(readOrdinarySdkTurnDiagnostic(f.store, 'chat', 'original-command')).not.toHaveProperty(
+      'refusal',
+    );
+  });
+
+  it('never records a refusal for a successful result', async () => {
+    const f = fixture();
+    await f.queue.enqueue('original-command');
+    f.queue.inputObserved('private-sdk-input');
+    await f.queue.resultObserved('private-sdk-input', false, { refusal });
+    expect(f.store.getOrdinarySdkTurnRefusals('chat', 'original-command')).toEqual([]);
+  });
 });

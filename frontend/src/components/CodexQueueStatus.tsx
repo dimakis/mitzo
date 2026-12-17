@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { z } from 'zod';
 import { ORDINARY_COMMAND_RECEIPT_TIMEOUT_MS } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
+import { formatUsageReset } from '../lib/formatTime';
 import { useMitzoStore } from '@mitzo/client/hooks';
 import { ChatStatusMessage } from './ChatStatusMessage';
 import { UiIcon } from './UiIcon';
@@ -114,6 +115,8 @@ export function CodexQueueStatus({
   const [cancelling, setCancelling] = useState<string | null>(null);
   const [continuing, setContinuing] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  /** The refusal (source and reset) whose early retry the operator acknowledged. */
+  const [earlyRetryArmed, setEarlyRetryArmed] = useState<string | null>(null);
   const [reattaching, setReattaching] = useState(false);
   const [capacityAction, setCapacityAction] = useState<'retry' | 'stop' | null>(null);
   const capacityRequest = useRef<symbol | null>(null);
@@ -388,13 +391,12 @@ export function CodexQueueStatus({
     ? Math.max(0, Math.ceil((queue.retryAvailableAt - Date.now()) / 1_000))
     : 0;
   const usageLimit = queue.retryReason === 'usage_limit';
-  const usageReset = queue.retryAvailableAt
-    ? new Intl.DateTimeFormat(undefined, {
-        weekday: 'short',
-        hour: '2-digit',
-        minute: '2-digit',
-      }).format(new Date(queue.retryAvailableAt))
-    : undefined;
+  const usageReset = queue.retryAvailableAt ? formatUsageReset(queue.retryAvailableAt) : undefined;
+  // A usage reset can be days away. The operator may retry before it after an
+  // explicit acknowledgement that the provider may still refuse.
+  const beforeUsageReset = usageLimit && retryWaitSeconds > 0;
+  const earlyRetryKey = `${queue.retrySourceCommandId ?? ''}:${queue.retryAvailableAt ?? ''}`;
+  const earlyRetryConfirming = beforeUsageReset && earlyRetryArmed === earlyRetryKey;
   const usageStatus = !usageLimit
     ? undefined
     : retryWaitSeconds > 0
@@ -445,15 +447,17 @@ export function CodexQueueStatus({
                 ? 'This failed turn needs attention and cannot be retried.'
                 : (!queue.connected || reattaching) && !sourceRetry
                   ? 'Restarting provider… The failed turn remains saved.'
-                  : usageStatus && !queue.requiresRetryConfirmation
-                    ? usageStatus
-                    : usageStatus
-                      ? `${usageStatus} Tools already ran in this turn, so a retry may repeat them.`
-                      : retryWaitSeconds > 0
-                        ? `OpenAI asked us to wait ${retryWaitSeconds}s before retrying.`
-                        : queue.requiresRetryConfirmation
-                          ? 'Retrying may repeat tool actions that already ran.'
-                          : 'Previous turn failed. Retry when available.'
+                  : earlyRetryConfirming
+                    ? `The provider may still refuse a retry before the reset (${usageReset}).${queue.requiresRetryConfirmation ? ' Tools already ran in this turn, so a retry may repeat them.' : ''} Retry anyway?`
+                    : usageStatus && !queue.requiresRetryConfirmation
+                      ? usageStatus
+                      : usageStatus
+                        ? `${usageStatus} Tools already ran in this turn, so a retry may repeat them.`
+                        : retryWaitSeconds > 0
+                          ? `OpenAI asked us to wait ${retryWaitSeconds}s before retrying.`
+                          : queue.requiresRetryConfirmation
+                            ? 'Retrying may repeat tool actions that already ran.'
+                            : 'Previous turn failed. Retry when available.'
               : queue.paused
                 ? 'Chat interrupted. Your work is saved.'
                 : queue.queued > 0
@@ -657,15 +661,21 @@ export function CodexQueueStatus({
     ? {
         label: retrying
           ? 'Retrying…'
-          : retryWaitSeconds > 0
-            ? usageLimit
+          : earlyRetryConfirming
+            ? 'Retry before reset anyway'
+            : beforeUsageReset
               ? 'Retry after reset'
-              : `Retry in ${retryWaitSeconds}s`
-            : queue.requiresRetryConfirmation
-              ? 'Retry despite possible repeats'
-              : 'Retry saved turn',
-        disabled: retrying || continuing || retryWaitSeconds > 0,
-        onClick: () => void retryFailed(),
+              : retryWaitSeconds > 0
+                ? `Retry in ${retryWaitSeconds}s`
+                : queue.requiresRetryConfirmation
+                  ? 'Retry despite possible repeats'
+                  : 'Retry saved turn',
+        // A short OpenAI retry-after wait stays enforced; a usage reset does not.
+        disabled: retrying || continuing || (retryWaitSeconds > 0 && !beforeUsageReset),
+        onClick: () => {
+          if (beforeUsageReset && !earlyRetryConfirming) setEarlyRetryArmed(earlyRetryKey);
+          else void retryFailed();
+        },
       }
     : undefined;
 

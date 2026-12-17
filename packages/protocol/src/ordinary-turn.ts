@@ -17,9 +17,24 @@ export const OrdinarySdkTurnRefusalSchema = z.strictObject({
   resetsAt: z.number().int().positive().max(8_640_000_000_000).optional(),
 });
 export type OrdinarySdkTurnRefusal = z.infer<typeof OrdinarySdkTurnRefusalSchema>;
+/**
+ * Compatibility: this record is strictly parsed by every release that reads SDK
+ * turn evidence, including releases a rollback may return to. Never add a field
+ * here, even an optional one: an older reader would reject the stored record and
+ * lose the turn's settled outcome. Record new per-turn facts as a separate
+ * private event (see OrdinarySdkTurnRefusalRecordSchema) that older readers
+ * never select.
+ */
 export const OrdinarySdkTurnSettledSchema = OrdinarySdkTurnAcceptedSchema.extend({
   status: z.enum(['completed', 'failed', 'interrupted']),
-  refusal: OrdinarySdkTurnRefusalSchema.optional(),
+});
+/** Stored as its own private `ordinary_sdk_turn_refusal` event beside the
+ * settled record, never inside it. A reader without this schema ignores it. */
+export const OrdinarySdkTurnRefusalRecordSchema = z.strictObject({
+  version: z.literal(1),
+  commandId: id,
+  providerTurnId: id,
+  refusal: OrdinarySdkTurnRefusalSchema,
 });
 export const OrdinarySdkInterruptTargetSchema = OrdinarySdkTurnAcceptedSchema.extend({
   execution: z.strictObject({

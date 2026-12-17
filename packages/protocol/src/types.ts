@@ -20,7 +20,9 @@ export type AgentDefinitionSource = 'contexgin' | 'local' | 'fallback';
 export type ProviderFailureCategory =
   | 'overloaded'
   | 'rate_limited'
-  /** The account's subscription usage, credits or quota are used up until a reset. */
+  /** A subscription plan's usage window is used up until it resets. Credit,
+   * billing and spend caps do not reset on their own; they stay non-retryable
+   * `rate_limited` account limits with billing guidance. */
   | 'usage_exhausted'
   | 'timeout'
   | 'transport'
@@ -52,9 +54,10 @@ export interface ProviderFailure {
   retryAfterMs?: number;
   /** usage_exhausted: provider-reported reset (epoch milliseconds), when known. */
   resetsAt?: number;
-  /** usage_exhausted: which reviewed limit window was reached, when known. */
+  /** Which reviewed limit was reached, when known: a plan window on
+   * usage_exhausted, or credits/spend_limit on a non-retryable rate_limited. */
   limitType?: ProviderUsageLimitType;
-  /** usage_exhausted: the operator's own label for the refusing account. */
+  /** usage_exhausted or account limit: the operator's own label for the account. */
   accountLabel?: string;
   message: string;
 }

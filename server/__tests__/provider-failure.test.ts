@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  accountLimitFailure,
   classifyProviderFailure,
   formatUsageReset,
   providerFailureTelemetry,
@@ -92,6 +93,57 @@ describe('usage exhaustion', () => {
     );
   });
 
+  it('keeps the earlier account-limit text for a stored record without an account label', () => {
+    for (const code of ['insufficient_quota', 'project_spend_limit_exceeded', undefined])
+      expect(
+        publicProviderFailureMessage({
+          category: 'rate_limited',
+          ...(code ? { code } : {}),
+          retryable: false,
+          message: 'PRIVATE',
+        }),
+      ).toBe(
+        'The selected account has reached a usage or budget limit. Check its limits or choose another available account. Inspect saved work before continuing.',
+      );
+  });
+
+  it('never renders a reset for a credit, spend or billing limit stored as usage exhaustion', () => {
+    for (const failure of [
+      { limitType: 'credits' },
+      { limitType: 'spend_limit' },
+      { code: 'claude_billing_error' },
+      { code: 'insufficient_quota' },
+    ])
+      expect(
+        publicProviderFailureMessage(
+          { category: 'usage_exhausted', accountLabel: 'Work', resetsAt, ...failure },
+          { timeZone: 'UTC' },
+        ),
+      ).toBe(
+        'Usage or budget limit reached on Work. Check its limits or choose another available account. Inspect saved work before continuing.',
+      );
+    for (const limitType of ['five_hour', 'seven_day', 'seven_day_opus'])
+      expect(
+        publicProviderFailureMessage(
+          { category: 'usage_exhausted', accountLabel: 'Work', resetsAt, limitType },
+          { timeZone: 'UTC' },
+        ),
+      ).toBe(
+        'Usage limit reached on Work. Resets Thu 10 Dec, 04:00 UTC. Your message was kept; retry after the reset or choose another account.',
+      );
+  });
+
+  it('never records a credit or spend cap as a plan usage window', () => {
+    expect(usageExhaustedFailure({ correlationId: 'x', limitType: 'credits' })).not.toHaveProperty(
+      'limitType',
+    );
+    expect(accountLimitFailure({ correlationId: 'x', limitType: 'spend_limit' })).toMatchObject({
+      category: 'rate_limited',
+      limitType: 'spend_limit',
+      retryable: false,
+    });
+  });
+
   it('names the Codex account whose usage limit was reached', () => {
     const failure = classifyProviderFailure(
       { codexErrorInfo: 'usageLimitExceeded', message: "You've hit your usage limit PRIVATE" },
@@ -160,7 +212,7 @@ describe('classifyProviderFailure', () => {
         { correlationId: 'turn-quota' },
       ),
     ).toMatchObject({
-      category: 'usage_exhausted',
+      category: 'rate_limited',
       code: 'project_spend_limit_exceeded',
       limitType: 'spend_limit',
       retryable: false,
@@ -176,15 +228,51 @@ describe('classifyProviderFailure', () => {
         },
         { correlationId: 'turn-nested-quota' },
       ),
-    ).toMatchObject({ code: 'insufficient_quota', limitType: 'credits', retryable: false });
+    ).toMatchObject({
+      category: 'rate_limited',
+      code: 'insufficient_quota',
+      limitType: 'credits',
+      retryable: false,
+    });
 
     expect(
       classifyProviderFailure(
         { message: 'Quota exhausted. Update billing to continue.' },
         { correlationId: 'turn-quota-without-code' },
       ),
-    ).toMatchObject({ category: 'usage_exhausted', retryable: false });
+    ).toMatchObject({ category: 'rate_limited', retryable: false });
   });
+
+  it.each([
+    [{ code: 'insufficient_quota' }, 'credits'],
+    [{ code: 'credit_balance_exhausted' }, 'credits'],
+    [{ code: 'organization_spend_limit_exceeded' }, 'spend_limit'],
+    [{ code: 'organization_usage_limit_exceeded' }, 'spend_limit'],
+    [{ code: 'project_spend_limit_exceeded' }, 'spend_limit'],
+    [{ message: 'Quota exhausted. Update billing to continue.' }, undefined],
+  ] as const)(
+    'gives billing guidance, never a reset, for a credit or spend cap: %j',
+    (input, limitType) => {
+      const failure = classifyProviderFailure(input, {
+        correlationId: 'turn-cap',
+        accountLabel: 'OpenAI API',
+      });
+      expect(failure).toMatchObject({
+        category: 'rate_limited',
+        retryable: false,
+        ambiguous: false,
+        accountLabel: 'OpenAI API',
+      });
+      expect(failure.limitType).toBe(limitType);
+      expect(failure.message).toBe(
+        'Usage or budget limit reached on OpenAI API. Check its limits or choose another available account. Inspect saved work before continuing.',
+      );
+      expect(failure.message).not.toMatch(/reset/i);
+      expect(publicProviderFailureMessage({ ...failure, message: 'PRIVATE' })).toBe(
+        failure.message,
+      );
+    },
+  );
 
   it.each([
     ['timeout', { message: 'request timed out' }, true],

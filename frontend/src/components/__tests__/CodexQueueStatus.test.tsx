@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { apiFetch } from '../../lib/api-fetch';
+import { formatUsageReset } from '../../lib/formatTime';
 import { CodexQueueStatus } from '../CodexQueueStatus';
 import { ComposerStatusProvider, ComposerStatusRail } from '../ComposerStatus';
 
@@ -1585,17 +1586,85 @@ const usageRefusal = (overrides: Record<string, unknown>) =>
         }),
   );
 
-it('names a usage-limit refusal and holds Retry until the reset without a repeat warning', async () => {
+const retryRequests = () =>
+  vi.mocked(apiFetch).mock.calls.filter(([path]) => String(path).endsWith('/codex-queue/retry'));
+
+it('names a usage-limit refusal and offers Retry after reset without a repeat warning', async () => {
   usageRefusal({
     requiresRetryConfirmation: false,
     retryAvailableAt: Date.now() + 2 * 60 * 60 * 1000,
   });
   render(<CodexQueueStatus sessionId="usage-limit" />);
   const button = await screen.findByRole('button', { name: 'Retry after reset' });
-  expect(button).toHaveProperty('disabled', true);
+  expect(button).toHaveProperty('disabled', false);
   expect(screen.getByText(/^Usage limit reached\. Resets .+\. Your message was kept/)).toBeTruthy();
   expect(screen.queryByText(/repeat tool actions/)).toBeNull();
   expect(screen.queryByRole('button', { name: 'Retry despite possible repeats' })).toBeNull();
+});
+
+it('names the reset day and month so a seven-day window is unambiguous', async () => {
+  const resetsAt = Date.now() + 5 * 24 * 60 * 60 * 1000;
+  usageRefusal({ requiresRetryConfirmation: false, retryAvailableAt: resetsAt });
+  render(<CodexQueueStatus sessionId="usage-limit-week" />);
+  const reset = formatUsageReset(resetsAt);
+  expect(reset).toMatch(/^[A-Z][a-z]{2} \d{1,2} [A-Z][a-z]{2}, \d{2}:\d{2} \S+/);
+  expect(
+    await screen.findByText(
+      `Usage limit reached. Resets ${reset}. Your message was kept; retry after the reset.`,
+    ),
+  ).toBeTruthy();
+});
+
+it('formats a usage reset like the server turn message', () => {
+  expect(formatUsageReset(Date.UTC(2026, 11, 10, 4, 0), 'UTC')).toBe('Thu 10 Dec, 04:00 UTC');
+  expect(formatUsageReset(Date.UTC(2026, 11, 10, 4, 0), 'Europe/London')).toBe(
+    'Thu 10 Dec, 04:00 GMT',
+  );
+});
+
+it.each([false, true])(
+  'retries before the usage reset only after an explicit acknowledgement (tools ran: %s)',
+  async (toolsRan) => {
+    usageRefusal({
+      requiresRetryConfirmation: toolsRan,
+      retryAvailableAt: Date.now() + 3 * 24 * 60 * 60 * 1000,
+    });
+    render(<CodexQueueStatus sessionId="usage-limit-early" />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry after reset' }));
+    expect(retryRequests()).toHaveLength(0);
+    expect(
+      screen.getByText(
+        new RegExp(
+          `^The provider may still refuse a retry before the reset \\(.+\\)\\.${toolsRan ? ' Tools already ran in this turn, so a retry may repeat them\\.' : ''} Retry anyway\\?$`,
+        ),
+      ),
+    ).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'Retry before reset anyway' }));
+    await waitFor(() => expect(retryRequests()).toHaveLength(1));
+    expect(JSON.parse(String(retryRequests()[0][1]?.body))).toEqual({
+      confirmAmbiguous: toolsRan,
+      sourceCommandId: 'usage-refused',
+    });
+  },
+);
+
+it('keeps a short provider retry-after wait enforced', async () => {
+  vi.mocked(apiFetch).mockImplementation(async (path) =>
+    String(path).endsWith('/codex-queue')
+      ? commands([])
+      : meta({
+          ...idleQueue,
+          paused: true,
+          failed: 1,
+          retryable: true,
+          retryAvailableAt: Date.now() + 60_000,
+        }),
+  );
+  render(<CodexQueueStatus sessionId="retry-after" />);
+  expect(await screen.findByRole('button', { name: /^Retry in \d+s$/ })).toHaveProperty(
+    'disabled',
+    true,
+  );
 });
 
 it('offers Retry once the reported usage reset has passed', async () => {
