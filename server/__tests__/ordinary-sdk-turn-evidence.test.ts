@@ -522,19 +522,24 @@ describe('settled refusal compatibility', () => {
     expect(wire).toContain('ordinary_sdk_turn_refusal');
     expect(wire).not.toContain('usage_exhausted');
     expect(wire).not.toContain('private-sdk-input');
+    // A release older than this record would not treat it as private, so the
+    // stored payload itself never names the private SDK turn.
+    const stored = JSON.stringify(f.store.getOrdinarySdkTurnRefusals('chat', 'original-command'));
+    expect(stored).toContain('usage_exhausted');
+    expect(stored).not.toContain('private-sdk-input');
   });
 
   it.each([
-    ['duplicate records', [refusal, refusal], 'private-sdk-input'],
-    ['another provider turn', [refusal], 'other-input'],
-    ['an unreviewed refusal field', [{ ...refusal, extra: 1 }], 'private-sdk-input'],
-  ] as const)('reads %s as no refusal', async (_name, refusals, providerTurnId) => {
+    ['duplicate records', [refusal, refusal], {}],
+    ['an unreviewed refusal field', [{ ...refusal, extra: 1 }], {}],
+    ['a record naming a provider turn', [refusal], { providerTurnId: 'private-sdk-input' }],
+  ] as const)('reads %s as no refusal', async (_name, refusals, extra) => {
     const f = await settledFailure(false);
     for (const forged of refusals)
       f.store.append('chat', 'ordinary_sdk_turn_refusal', {
         version: 1,
         commandId: 'original-command',
-        providerTurnId,
+        ...extra,
         refusal: forged,
       });
     expect(readOrdinarySdkTurnDiagnostic(f.store, 'chat', 'original-command')).toMatchObject({

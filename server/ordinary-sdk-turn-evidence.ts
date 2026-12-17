@@ -129,7 +129,7 @@ export class OrdinarySdkTurnEvidence {
     // is kept beside the settled record, never in it: see OrdinarySdkTurnSettledSchema.
     const refused =
       status === 'failed' && refusal
-        ? RefusalRecord.parse({ version: 1, commandId, providerTurnId: inputUuid, refusal })
+        ? RefusalRecord.parse({ version: 1, commandId, refusal })
         : undefined;
     if (previous.settled && !isDeepStrictEqual(previous.settled, next))
       throw Error('Original ordinary SDK terminal outcome changed');
@@ -168,7 +168,7 @@ export function readOrdinarySdkTurnDiagnostic(store: Store, sessionId: string, c
     ...(cancellation ? { inputCancellation: cancellation } : {}),
     sdkOutcome,
     ...(sdkOutcome === 'failed' && accepted
-      ? optionalRefusal(retainedRefusal(store, sessionId, commandId, accepted.providerTurnId))
+      ? optionalRefusal(retainedRefusal(store, sessionId, commandId))
       : {}),
   };
 }
@@ -178,19 +178,18 @@ function optionalRefusal(refusal: OrdinarySdkTurnRefusal | undefined) {
 }
 
 /** A refusal is optional evidence: anything but one exact, valid record for
- * this turn reads as none, which keeps the repeat confirmation. */
+ * this command's failed settled turn reads as none, which keeps the repeat
+ * confirmation. The record is written only with the command's first settled
+ * record, so the command id binds it to that turn. */
 function retainedRefusal(
   store: Store,
   sessionId: string,
   commandId: string,
-  providerTurnId: string,
 ): OrdinarySdkTurnRefusal | undefined {
   const records = store.getOrdinarySdkTurnRefusals(sessionId, commandId);
   if (records.length !== 1) return undefined;
   const record = RefusalRecord.safeParse(records[0]);
-  return record.success && record.data.providerTurnId === providerTurnId
-    ? record.data.refusal
-    : undefined;
+  return record.success ? record.data.refusal : undefined;
 }
 
 /** The retained refusal for a failed SDK result: only a classified usage

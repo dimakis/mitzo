@@ -29,11 +29,14 @@ export const OrdinarySdkTurnSettledSchema = OrdinarySdkTurnAcceptedSchema.extend
   status: z.enum(['completed', 'failed', 'interrupted']),
 });
 /** Stored as its own private `ordinary_sdk_turn_refusal` event beside the
- * settled record, never inside it. A reader without this schema ignores it. */
+ * settled record, never inside it. A reader without this schema ignores it.
+ * Rollback: a release older than this record does not list the type as private
+ * and would send its payload to clients, so it carries only the command id and
+ * the reviewed refusal, never the private SDK turn identity. It is written once,
+ * with the command's first settled record, and read only for a failed outcome. */
 export const OrdinarySdkTurnRefusalRecordSchema = z.strictObject({
   version: z.literal(1),
   commandId: id,
-  providerTurnId: id,
   refusal: OrdinarySdkTurnRefusalSchema,
 });
 export const OrdinarySdkInterruptTargetSchema = OrdinarySdkTurnAcceptedSchema.extend({
