@@ -387,13 +387,14 @@ function connectionLostControl(
         expiresAt,
       }
     : diagnostic?.nextRefreshAt === null
-      ? // The automatic retries are used up (PR_MONITOR_AUTO_RESUME_LIMIT):
-        // nothing is scheduled, so never promise that it resumes by itself.
+      ? // No recovery check is scheduled (normally: the automatic retries,
+        // PR_MONITOR_AUTO_RESUME_LIMIT, are used up), so never promise that it
+        // resumes by itself, nor claim how many checks ran.
         {
           state: 'unavailable',
           label: 'Connection unavailable',
           detail:
-            'Watch stopped retrying: its GitHub connection stayed unavailable through every automatic check. Once the connection is back, Renew resumes it, as does its chat publishing or pushing this PR again; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
+            'Watch stopped retrying: its GitHub connection was unavailable and no automatic check is scheduled. Once the connection is back, Renew resumes it, as does its chat publishing or pushing this PR again; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
           expiresAt,
         }
       : {

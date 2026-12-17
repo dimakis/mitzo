@@ -63,8 +63,10 @@ The pass itself never reads GitHub and never widens scope:
   it waits and logs `pr_watch_renew_waiting` once.
 - **Moved PRs**: when another chat holds a live Watch on the same PR (the PR
   moved to a new owner chat), the passive tick leaves the former owner's lapsed
-  Watch alone (`pr_watch_renew_skipped_covered`), so only one chat is woken.
-  The former owner's own publish or push still renews it.
+  Watch's login alone (`pr_watch_renew_skipped_covered`), so only one chat is
+  woken. Only the login renewal is skipped: a parked connection is still
+  checked, deferred or resumed as below. The former owner's own publish or
+  push still renews it.
 - **Audit**: every renewal writes a durable `pr_monitor_authority_audit` record
   in the same transaction (the Watch, authority revisions, both issuers with
   their logins, the reason `login_expired` | `login_revoked` |
@@ -82,7 +84,10 @@ The pass itself never reads GitHub and never widens scope:
   A resumed Watch's observation reads GitHub through the shared quota owner,
   so after `PR_MONITOR_AUTO_RESUME_LIMIT` (8) consecutive failed observations
   no further check is scheduled. The operator's Renew, or agent activity on
-  the PR, resumes it once.
+  the PR, resumes it once. A Watch parked before these checks existed (no
+  `nextRefreshAt`, fewer failures than the limit, no
+  `connection_revision_changed` cause) is treated as due on the first pass,
+  which resumes it or schedules its next check (`parkedConnectionDue`).
 
 Every change requires the Watch's recorded scope to equal its live connection
 (same connection, revision, principal, repository and PR). A connection changed

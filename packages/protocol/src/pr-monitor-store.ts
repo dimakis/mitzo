@@ -1004,7 +1004,7 @@ export class PrMonitorStore {
         s.revision !== input.expectedRevision ||
         s.lifecycle !== 'unavailable' ||
         view.diagnostic?.code !== 'connection_unavailable' ||
-        (!input.activity && (s.nextRefreshAt === null || s.nextRefreshAt > input.now)) ||
+        (!input.activity && !this.parkedConnectionDue(view, input.now)) ||
         !watch ||
         watch.revokedAt !== null ||
         (watch.expiresAt !== null && watch.expiresAt <= input.now) ||
@@ -1023,6 +1023,25 @@ export class PrMonitorStore {
       this.leases.invalidate(s.id);
       return true;
     })();
+  }
+  /**
+   * Whether a Watch parked by a lost connection is due for its recovery check
+   * (no read, no write). Due when its scheduled check has passed, or when it
+   * has no check scheduled although fail() would schedule one today: a row
+   * parked before recovery checks existed (no connection_revision_changed
+   * cause and fewer than PR_MONITOR_AUTO_RESUME_LIMIT failures). Its first
+   * check then resumes it or schedules the next one, so it is never left
+   * unscheduled while automatic retries remain.
+   */
+  parkedConnectionDue(view: PrMonitorObservation, now: number): boolean {
+    const s = view.subscription;
+    if (s.lifecycle !== 'unavailable' || view.diagnostic?.code !== 'connection_unavailable')
+      return false;
+    if (s.nextRefreshAt !== null) return s.nextRefreshAt <= now;
+    return (
+      view.diagnostic.cause !== PR_MONITOR_CONNECTION_REVISION_CHANGED &&
+      view.failureCount < PR_MONITOR_AUTO_RESUME_LIMIT
+    );
   }
   /**
    * A parked Watch's recovery check found its connection still unusable: move

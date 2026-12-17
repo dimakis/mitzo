@@ -897,10 +897,12 @@ export function createPrMonitorController(options: Options) {
         expiresAt: authority.issuer.authExpiresAt,
       }) ||
       (authority.expiresAt !== null && authority.expiresAt <= now);
+    // Parked by a lost connection and due for its recovery check (including a
+    // row parked before recovery checks were scheduled: see parkedConnectionDue).
     const parked =
       s.lifecycle === 'unavailable' &&
       view.diagnostic?.code === 'connection_unavailable' &&
-      (activity || (s.nextRefreshAt !== null && s.nextRefreshAt <= now));
+      (activity || store.parkedConnectionDue(view, now));
     if (!lapsed && !parked) {
       reportedWaits.delete(s.id);
       return;
@@ -923,35 +925,41 @@ export function createPrMonitorController(options: Options) {
     };
     // A PR that moved to another owner chat keeps the old chat's lapsed Watch
     // registered. Renewing it would wake both chats, so the passive tick leaves
-    // it lapsed while another chat holds a live Watch on the same PR. The old
-    // chat's own publish or push (activity) still renews it.
-    if (lapsed && !activity) {
-      const coveredBy = store.samePrWatches(s).find(
-        (peer) =>
-          peer.authority !== null &&
-          peer.authority.revokedAt === null &&
-          (peer.authority.expiresAt === null || peer.authority.expiresAt > now) &&
-          !store.pendingWatchRevocation(peer.id) &&
-          options.auth.isLoginCurrent({
-            id: peer.authority.issuer.authSessionId,
-            expiresAt: peer.authority.issuer.authExpiresAt,
-          }),
-      );
-      if (coveredBy) {
-        result.waiting.push({ subscriptionId: s.id, reason: 'covered_by_other_chat' });
-        if (reportedWaits.get(s.id) === 'covered_by_other_chat') return;
-        reportedWaits.set(s.id, 'covered_by_other_chat');
-        log.info('PR Watch not renewed: another chat holds a live Watch on this PR', {
-          stage: 'renew',
-          code: 'pr_watch_renew_skipped_covered',
-          subscriptionId: s.id,
-          conversationId: s.conversationId,
-          coveredBySubscriptionId: coveredBy.id,
-          coveredByConversationId: coveredBy.conversationId,
-        });
-        return;
-      }
-    }
+    // its login lapsed while another chat holds a live Watch on the same PR.
+    // The old chat's own publish or push (activity) still renews it. Being
+    // covered skips only the login renewal: a parked connection is still
+    // checked, deferred or resumed below, so its schedule is never left
+    // showing a past check that nothing will run (wakes stay blocked while
+    // its login is lapsed).
+    const coveredBy =
+      lapsed && !activity
+        ? store.samePrWatches(s).find(
+            (peer) =>
+              peer.authority !== null &&
+              peer.authority.revokedAt === null &&
+              (peer.authority.expiresAt === null || peer.authority.expiresAt > now) &&
+              !store.pendingWatchRevocation(peer.id) &&
+              options.auth.isLoginCurrent({
+                id: peer.authority.issuer.authSessionId,
+                expiresAt: peer.authority.issuer.authExpiresAt,
+              }),
+          )
+        : undefined;
+    const reportCovered = (peer: NonNullable<typeof coveredBy>) => {
+      result.waiting.push({ subscriptionId: s.id, reason: 'covered_by_other_chat' });
+      if (reportedWaits.get(s.id) === 'covered_by_other_chat') return;
+      reportedWaits.set(s.id, 'covered_by_other_chat');
+      log.info('PR Watch not renewed: another chat holds a live Watch on this PR', {
+        stage: 'renew',
+        code: 'pr_watch_renew_skipped_covered',
+        connectionParked: parked,
+        subscriptionId: s.id,
+        conversationId: s.conversationId,
+        coveredBySubscriptionId: peer.id,
+        coveredByConversationId: peer.conversationId,
+      });
+    };
+    if (coveredBy && !parked) return reportCovered(coveredBy);
     /** Still unusable: a parked Watch's next check moves forward (or, for a
      * changed connection, is no longer scheduled), so it is never shown as
      * due when nothing will run. */
@@ -990,7 +998,7 @@ export function createPrMonitorController(options: Options) {
     if (!isDeepStrictEqual(live, authority.scope))
       return unusable('connection_unavailable', true, PR_MONITOR_CONNECTION_REVISION_CHANGED);
     let resumed = false;
-    if (lapsed) {
+    if (lapsed && !coveredBy) {
       // Only a current, authenticated operator login: the verified `user`
       // subject of this signing realm (isInteractive is the auth owner's own
       // registry of such logins). Never another subject or a bare session ID.
@@ -1070,6 +1078,7 @@ export function createPrMonitorController(options: Options) {
       }
     }
     if (resumed) result.resumed.push(s.id);
+    if (coveredBy) return reportCovered(coveredBy);
     reportedWaits.delete(s.id);
   }
   function renewWatches(subscriptionId?: string, activity = false): PrMonitorRenewal {
