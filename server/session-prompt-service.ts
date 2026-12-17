@@ -6,6 +6,7 @@ import {
 import { createHash } from 'node:crypto';
 import { createLogger } from './logger.js';
 import type { AuthSession } from './auth.js';
+import { authLoginRef } from './interactive-auth-core.js';
 import type { PrWakeSource } from './pr-monitor-delivery.js';
 import {
   SessionPromptError,
@@ -107,6 +108,10 @@ export interface SessionPromptSeatHooks {
   /** The recipient is a worker held for its rotation and this is not its
    * flush prompt: the delivery waits (it moves to the successor at commit). */
   held?(delivery: Pick<SessionPromptDelivery, 'id' | 'recipientSessionId'>): boolean;
+  /** The login a seat check-in in this chat acts under: the seat's newest
+   * current operator login (seat-authority.ts), or undefined when the chat is
+   * not a seat term or no login is current. */
+  checkInLogin?(sessionId: string): AuthSession | undefined;
 }
 
 /** One durable scheduler, shared by human and agent entry points. Timers never
@@ -133,6 +138,20 @@ export class SessionPromptService {
         'Timer authorization expired or was revoked. Sign in and resume the timer.',
         403,
       );
+  }
+  /** Whether a login is still current; an unreadable answer is "unknown",
+   * reported as current so a refusal is never attributed to the login. */
+  private loginCurrent(auth: AuthSession) {
+    try {
+      return this.port.authorized(auth);
+    } catch (error) {
+      log.warn('Timer login state unavailable', {
+        stage: 'dispatch',
+        code: 'session_prompt_login_unreadable',
+        cause: diagnosticCause(error),
+      });
+      return true;
+    }
   }
   setSeatHooks(hooks: SessionPromptSeatHooks | undefined) {
     this.seatHooks = hooks;
@@ -332,7 +351,42 @@ export class SessionPromptService {
     if (this.port.maintenanceHeld?.()) return;
     this.startPassive();
     this.collectWakes();
+    this.renewSeatCheckIns();
     await this.runPrompts();
+  }
+  /**
+   * Seat check-ins whose login ended move to the operator's newest current
+   * login before anything is dispatched, so they never block on a plain login
+   * expiry, and one already blocked by it resumes once a newer login exists.
+   * With no current login nothing changes: the check-in is refused and blocks
+   * with its ordinary error, as before.
+   */
+  private renewSeatCheckIns() {
+    const login = this.seatHooks?.checkInLogin;
+    if (!login || this.closed) return;
+    let renewed: ReturnType<SessionPromptStore['renewSeatCheckInLogins']>;
+    try {
+      renewed = this.store.renewSeatCheckInLogins(
+        (sessionId) => login(sessionId),
+        (auth) => this.port.authorized(auth),
+      );
+    } catch (error) {
+      log.warn('Seat check-in login renewal unavailable', {
+        stage: 'seat_checkin',
+        code: 'seat_checkin_renew_failed',
+        cause: diagnosticCause(error),
+      });
+      return;
+    }
+    for (const renewal of renewed)
+      log.info('Seat check-in moved to the operator’s newest login', {
+        stage: 'seat_checkin',
+        code: renewal.resumed ? 'seat_checkin_login_resumed' : 'seat_checkin_login_renewed',
+        timerId: renewal.timerId,
+        sessionId: renewal.sessionId,
+        fromLogin: authLoginRef(renewal.from.id),
+        toLogin: authLoginRef(renewal.to.id),
+      });
   }
   /** Synchronous SQLite reads/writes only: no provider call, no model turn. With
    * nothing actionable this records nothing and dispatches nothing. */
@@ -720,6 +774,9 @@ export class SessionPromptService {
             : 'admission_refused'
           : null,
         retryable,
+        // Why a timer blocks: its own login was no longer current (a seat
+        // check-in then resumes under a newer one).
+        state === 'failed' && delivery.kind === 'timer' && !this.loginCurrent(delivery.auth),
       );
       if (delivery.kind === 'pr-monitor' && state !== 'accepted')
         log.warn('PR Watch wake not confirmed', {

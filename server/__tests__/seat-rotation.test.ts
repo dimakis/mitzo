@@ -24,6 +24,7 @@ import {
   type SeatTermObservation,
 } from '../seat-rotation.js';
 import { seatCheckInVerdict, observeSeatTerm } from '../seat-rotation-runtime.js';
+import { resolveSeatAuthority } from '../seat-authority.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
 import { SessionPromptService, type SessionPromptPort } from '../session-prompt-service.js';
 import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
@@ -590,6 +591,73 @@ describe('automatic term rotation', () => {
     await f.service.tick();
     expect(f.launcher.start).not.toHaveBeenCalled();
     expect(f.seats.openRotation('cos')!.lastError).toMatchObject({ code: 'login_required' });
+  });
+
+  /** The production resolver over the fixture's seat and timers, with one
+   * operator's logins (seat-authority.ts). */
+  function newestLoginAuthority(f: ReturnType<typeof fixture>) {
+    const revoked = new Set<string>();
+    const operator = { newest: undefined as { id: string; expiresAt: number } | undefined };
+    const isCurrent = (auth: { id: string; expiresAt: number }) =>
+      auth.expiresAt > f.clock.value && !revoked.has(auth.id);
+    f.ports.authority = (seatId, chatIds) =>
+      resolveSeatAuthority(
+        {
+          pinned: (id) => f.seats.rotationAuthority(id),
+          timerAuths: (chatId) => f.prompts.timerAuths(chatId),
+          newest: () =>
+            operator.newest && isCurrent(operator.newest) ? operator.newest : undefined,
+          isCurrent,
+        },
+        seatId,
+        chatIds,
+      ).auth;
+    return { revoked, operator };
+  }
+
+  it('rotates under the newest login when the pinned consent login has expired', async () => {
+    const f = fixture();
+    f.seat();
+    const pinned = { id: 'pinned', expiresAt: f.clock.value + HOUR };
+    f.seats.setRotationAuthority('cos', pinned);
+    const logins = newestLoginAuthority(f);
+    logins.operator.newest = { id: 'newer', expiresAt: f.clock.value + 72 * HOUR };
+    f.clock.value += 3 * HOUR; // The pinned login ended by plain expiry.
+    f.observe({ context: 0.8 });
+    await f.service.tick();
+    expect(f.launcher.start).toHaveBeenCalledTimes(1);
+    expect(f.launcher.start.mock.calls[0]![0].auth).toEqual({
+      id: 'newer',
+      expiresAt: logins.operator.newest.expiresAt,
+    });
+    expect(f.seats.terms('cos')).toHaveLength(2);
+    // The pinned record stays the operator's consent; the acting login is not stored.
+    expect(f.seats.rotationAuthority('cos')).toEqual(pinned);
+  });
+
+  it('fails with login_required when every login is expired or revoked, then retries on its own after sign-in', async () => {
+    const f = fixture();
+    f.seat();
+    f.seats.setRotationAuthority('cos', { id: 'pinned', expiresAt: f.clock.value + HOUR });
+    const logins = newestLoginAuthority(f);
+    logins.operator.newest = { id: 'other', expiresAt: f.clock.value + 72 * HOUR };
+    logins.revoked.add('other'); // Signed out everywhere.
+    f.clock.value += 3 * HOUR;
+    f.observe({ context: 0.8 });
+    await f.service.tick();
+    expect(f.launcher.start).not.toHaveBeenCalled();
+    const failed = f.seats.openRotation('cos')!;
+    expect(failed.lastError).toMatchObject({
+      code: 'login_required',
+      message:
+        'No current operator login for this seat. Sign in to Mitzo on any device; the rotation retries on its own.',
+    });
+    // A fresh sign-in, no "Start it now": the retry runs when it is due.
+    logins.operator.newest = { id: 'fresh', expiresAt: f.clock.value + 72 * HOUR };
+    f.clock.value = failed.nextAttemptAt! + 1;
+    await f.service.tick();
+    expect(f.launcher.start).toHaveBeenCalledTimes(1);
+    expect(f.launcher.start.mock.calls[0]![0].auth.id).toBe('fresh');
   });
 
   it('is superseded, not doubled, when the operator binds another term first', async () => {

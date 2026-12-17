@@ -162,6 +162,9 @@ export function needsYouView(input: {
   /** Workers held 15 min or more for a rotation whose successor cannot start
    * (seat-rotation.ts heldWorkerItems); its own source, like orphanedItems. */
   heldItems?: (now: number) => NeedsYouItem[];
+  /** Seat automation about to stop, or stopped, for want of a current
+   * operator login (seat-authority.ts); its own source, like heldItems. */
+  authorityItems?: (now: number) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -209,6 +212,17 @@ export function needsYouView(input: {
     log.error('Held-worker items unavailable for Needs you', {
       stage: 'needs_you',
       code: 'worker_held_unavailable',
+      seatId: input.seatId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  try {
+    seatItems = seatItems.concat(input.authorityItems?.(now) ?? []);
+  } catch (error) {
+    unavailable.push('seat_authority');
+    log.error('Seat authority item unavailable for Needs you', {
+      stage: 'needs_you',
+      code: 'seat_authority_unavailable',
       seatId: input.seatId,
       error: error instanceof Error ? error.message : String(error),
     });
