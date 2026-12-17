@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import {
   chmodSync,
   mkdirSync,
@@ -487,15 +488,18 @@ describe('bounded freshness wait', () => {
     f.settle[0](a);
     await first;
     // A refresh that finishes early never touches the retained bundle.
-    const fast = f.store.reconcile(f.signal, { budgetMs: 400 });
+    const fastCommand = new AbortController();
+    const fast = f.store.reconcile(fastCommand.signal, { budgetMs: 400 });
     f.settle[1](a);
     expect((await fast).freshness).toMatchObject({ status: 'current' });
     await new Promise((resolve) => setTimeout(resolve, 250));
     expect(reverified.at).toEqual([]);
+    expect(getEventListeners(fastCommand.signal, 'abort')).toHaveLength(0);
     // A slow refresh: re-verification starts halfway, before the budget elapses,
     // and that same complete re-verification serves the command.
+    const slowCommand = new AbortController();
     const started = performance.now();
-    const slow = f.store.reconcile(f.signal, { budgetMs: 400 });
+    const slow = f.store.reconcile(slowCommand.signal, { budgetMs: 400 });
     await vi.waitFor(() => expect(reverified.at).toHaveLength(1));
     expect(reverified.at[0]! - started).toBeLessThan(400);
     expect(await slow).toMatchObject({
@@ -503,6 +507,8 @@ describe('bounded freshness wait', () => {
       freshness: { status: 'stale', reason: 'refresh_in_progress' },
     });
     expect(reverified.at).toHaveLength(1);
+    // No abort listener outlives the call on the command's signal.
+    await vi.waitFor(() => expect(getEventListeners(slowCommand.signal, 'abort')).toHaveLength(0));
     f.settle[2](b);
     await vi.waitFor(() => expect(f.recorded()).toBe(b.sourceCommit));
   });

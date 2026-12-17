@@ -1,0 +1,116 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import { AnthropicApiCustody } from '../anthropic-api-custody.js';
+import { verifyClaudeSdkCredentialsInRequest } from '../claude-sdk-credentials.js';
+import { ClaudeSubscriptionCustody } from '../claude-subscription-custody.js';
+import { withWorkspaceCheckScope } from '../workspace-check-scope.js';
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+/** Real subscription custody whose native `claude auth status` counts its runs. */
+function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'claude-request-')));
+  roots.push(root);
+  const config = join(root, 'personal');
+  mkdirSync(config, { mode: 0o700 });
+  const status = join(root, 'status.json');
+  const runs = join(root, 'runs');
+  writeFileSync(runs, '');
+  writeFileSync(
+    status,
+    JSON.stringify({
+      loggedIn: true,
+      authMethod: 'claude.ai',
+      apiProvider: 'firstParty',
+      email: 'person@example.test',
+      subscriptionType: 'max',
+    }),
+  );
+  const executable = join(root, 'claude');
+  writeFileSync(executable, `#!/bin/sh\necho run >> "${runs}"\ncat "${status}"\n`, {
+    mode: 0o700,
+  });
+  const env = {
+    PATH: '/usr/bin:/bin',
+    HOME: root,
+    CLAUDE_CONFIG_DIR: config,
+    MITZO_CLAUDE_EXPECTED_EMAIL: 'person@example.test',
+    MITZO_CLAUDE_EXPECTED_PLAN: 'max',
+  };
+  const custody = ClaudeSubscriptionCustody.capture(env, executable);
+  const nativeRuns = () => readFileSync(runs, 'utf8').split('\n').filter(Boolean).length;
+  return { root, config, env, custody, nativeRuns };
+}
+const live = () => new AbortController().signal;
+
+it('verifies subscription sign-in natively once per request while the fence runs every call', async () => {
+  const f = fixture();
+  await withWorkspaceCheckScope(async () => {
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+  });
+  expect(f.nativeRuns()).toBe(1);
+  // The next request verifies afresh.
+  await withWorkspaceCheckScope(() =>
+    verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live()),
+  );
+  expect(f.nativeRuns()).toBe(2);
+});
+
+it('verifies natively again when the sign-in files change within the request', async () => {
+  const f = fixture();
+  await withWorkspaceCheckScope(async () => {
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    // A login, logout or account switch rewrites the account file.
+    writeFileSync(join(f.config, '.claude.json'), '{"oauthAccount":null}', { mode: 0o600 });
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    expect(f.nativeRuns()).toBe(2);
+    writeFileSync(join(f.config, '.credentials.json'), '{}', { mode: 0o600 });
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    expect(f.nativeRuns()).toBe(3);
+    // Unchanged files: reused again.
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    expect(f.nativeRuns()).toBe(3);
+  });
+});
+
+it('fails closed on a replaced config root even after a successful check in the request', async () => {
+  const f = fixture();
+  await withWorkspaceCheckScope(async () => {
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    renameSync(f.config, join(f.root, 'previous'));
+    mkdirSync(f.config, { mode: 0o700 });
+    await expect(
+      verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live()),
+    ).rejects.toMatchObject({ reason: 'custody_changed' });
+  });
+  expect(f.nativeRuns()).toBe(1);
+});
+
+it('never reuses API-key custody verification', async () => {
+  const verify = vi.fn(async () => {});
+  const assertCurrent = vi.fn();
+  const api = Object.assign(Object.create(AnthropicApiCustody.prototype), {
+    verify,
+    assertCurrent,
+  }) as AnthropicApiCustody;
+  await withWorkspaceCheckScope(async () => {
+    await verifyClaudeSdkCredentialsInRequest(api, {}, 'api', live());
+    await verifyClaudeSdkCredentialsInRequest(api, {}, 'api', live());
+  });
+  expect(verify).toHaveBeenCalledTimes(2);
+  expect(assertCurrent).toHaveBeenCalledTimes(2);
+});

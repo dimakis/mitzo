@@ -42,7 +42,7 @@ class WorkspaceCheckScope {
   closed = false;
   readonly owners = new WeakMap<object, Map<string, WorkspaceCheckEntry>>();
   /** Native sign-in verifications by credential identity (see reuseCredentialCheck). */
-  readonly credentials = new Map<string, WorkspaceCheckEntry>();
+  readonly credentials = new Map<string, WorkspaceCheckEntry & { readonly at: number }>();
   /** Diagnosis only: target (cwd + record) of each success, so a repeat whose
    * reuse a mutation voided can be counted. Never consulted for reuse. */
   readonly succeeded = new WeakMap<object, Set<string>>();
@@ -168,24 +168,31 @@ export async function reuseWorkspaceCheck(
  * Measured on deploy-12 (17 Dec 2026): one send ran 14 workspace revalidations
  * and one session-launch approval about 25, each spawning the account's CLI
  * status check (`claude auth status`, 130-400 ms), about 2-5 s per request.
- * Within one request the result cannot differ unless the sign-in itself
- * changes, so the native check runs once per request and identity. The
- * caller's synchronous fence (configured account, config directory and pinned
- * executable identity, which a sign-in change through that executable alters)
- * still runs on every call, and every new request verifies afresh.
- *
- * `identity` must contain everything the verification depends on (retained
- * account identity, executable identity and the environment it runs with).
- * Reuse is voided by everything that voids workspace-check reuse except
- * workspace store writes: a human permission wait settling, an explicit
- * `invalidateWorkspaceChecks()` and the request settling. Failures are never
- * retained; a caller whose own signal aborts stops waiting without cancelling
- * the shared verification.
+ * The native check is the only one that sees the signed-in account, so
+ * reuse is bounded on three sides:
+ * - `identity`, recomputed by the caller on every call, must change whenever
+ *   the sign-in may have changed. For Claude it includes a stat stamp of the
+ *   config directory and its credential files (ClaudeSubscriptionCustody
+ *   signInStamp), so a login, logout or account switch that writes them is
+ *   verified natively at the next call.
+ * - A result is reused for at most `maxAgeMs`, even within one request (a
+ *   session-launch scope can last up to the 120 s startup deadline). A change
+ *   that writes no file the stamp covers (a Keychain-only change on macOS) is
+ *   therefore seen by the native check at most `maxAgeMs` later. The SDK
+ *   itself also refuses to run without a valid sign-in.
+ * - Everything that voids workspace-check reuse except workspace store writes:
+ *   a human permission wait settling, an explicit `invalidateWorkspaceChecks()`
+ *   and the request settling.
+ * The caller's synchronous custody fence still runs on every call. Failures
+ * are never retained; a caller whose own signal aborts stops waiting without
+ * cancelling the shared verification.
  */
+export const CREDENTIAL_CHECK_MAX_AGE_MS = 5_000;
 export async function reuseCredentialCheck(
   identity: unknown,
   signal: AbortSignal,
   check: () => Promise<void>,
+  maxAgeMs = CREDENTIAL_CHECK_MAX_AGE_MS,
 ): Promise<void> {
   const scope = storage.getStore();
   const physical = () => tallyCredentialCheck(check);
@@ -193,7 +200,9 @@ export async function reuseCredentialCheck(
   const started = generation;
   const key = `${started}\u0000${recordDigest(identity)}`;
   const existing = scope.credentials.get(key);
-  if (existing) {
+  if (existing && performance.now() - existing.at > maxAgeMs) {
+    scope.credentials.delete(key);
+  } else if (existing) {
     try {
       await abandonOnAbort(existing.promise, signal);
       tallyCredentialCheckReused();
@@ -204,7 +213,7 @@ export async function reuseCredentialCheck(
     }
   }
   const promise = physical();
-  scope.credentials.set(key, { promise, signal });
+  scope.credentials.set(key, { promise, signal, at: performance.now() });
   try {
     await promise;
     if (generation !== started || scope.closed) scope.credentials.delete(key);

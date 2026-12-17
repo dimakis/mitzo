@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import {
@@ -206,6 +206,30 @@ export class ClaudeSubscriptionCustody {
         JSON.stringify(this.retained.executable)
     )
       throw unavailable();
+  }
+  /** A cheap stamp of the sign-in state Claude keeps in the config directory:
+   * the directory's own change times (entries created, renamed or removed,
+   * including atomic rewrites) and the stat of `.claude.json` (signed-in
+   * account) and `.credentials.json` (file-stored tokens). Login, logout and
+   * account switches write these. Keychain-only changes on macOS are not
+   * covered; callers that reuse `verify` bound its age (reuseCredentialCheck). */
+  signInStamp(env: Readonly<NodeJS.ProcessEnv>) {
+    this.assertCurrent(env);
+    const root = this.retained.config.path;
+    const stamp = (path: string) => {
+      try {
+        const stat = lstatSync(path, { bigint: true });
+        return [String(stat.ino), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)];
+      } catch (error) {
+        if ((error as { code?: unknown }).code === 'ENOENT') return null;
+        throw unavailable();
+      }
+    };
+    return {
+      root: stamp(root),
+      account: stamp(join(root, '.claude.json')),
+      credentials: stamp(join(root, '.credentials.json')),
+    };
   }
   async verify(env: Readonly<NodeJS.ProcessEnv>, signal: AbortSignal) {
     try {

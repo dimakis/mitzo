@@ -261,6 +261,18 @@ it('verifies a credential once per request and identity, and again after a wait 
   expect(check).toHaveBeenCalledTimes(5);
 });
 
+it('verifies a credential again once its result is older than the maximum age', async () => {
+  const check = vi.fn(async () => {});
+  await withWorkspaceCheckScope(async () => {
+    await reuseCredentialCheck({ id: 1 }, live(), check, 20);
+    await reuseCredentialCheck({ id: 1 }, live(), check, 20);
+    expect(check).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await reuseCredentialCheck({ id: 1 }, live(), check, 20);
+    expect(check).toHaveBeenCalledTimes(2);
+  });
+});
+
 it('never reuses a failed credential verification and is not voided by workspace writes', async () => {
   let writes = 0;
   const unregister = registerWorkspaceMutationSource(() => writes);

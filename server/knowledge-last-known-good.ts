@@ -360,7 +360,10 @@ export function lastKnownGoodKnowledgeStore(
       signal.addEventListener('abort', stopSpeculation, { once: true });
       let early: Promise<VerifiedRecord | undefined> | undefined;
       const speculate = () => {
-        early ??= fallback(speculation.signal, failure?.reason ?? REFRESH_IN_PROGRESS);
+        // The command's abort listener lives exactly as long as this work.
+        early ??= fallback(speculation.signal, failure?.reason ?? REFRESH_IN_PROGRESS).finally(() =>
+          signal.removeEventListener('abort', stopSpeculation),
+        );
         // Settled here; the waiting branch below observes its result.
         early.catch(() => {});
         return early;

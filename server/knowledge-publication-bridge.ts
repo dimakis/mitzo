@@ -280,6 +280,9 @@ export class KnowledgePublicationBridge {
     // completed, re-hashing it every 30 s only competes with commands for disk
     // (deploy-11: 2.7-10.9 s per warmup verification after the restart). Each
     // command's own selection still verifies the publication completely.
+    // Consequence for operators: damage to an unchanged snapshot is no longer
+    // reported by warmup (prewarm failure, freshness stale) within 30 s; the
+    // next command detects it, refuses that snapshot and marks freshness stale.
     if (!fresh && this.prepared && isDeepStrictEqual(this.prepared.selection, selection))
       return { ...this.prepared.bundle };
     const manifest = await timed('publication_verify', fresh, () =>

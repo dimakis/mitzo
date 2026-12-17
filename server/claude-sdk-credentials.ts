@@ -2,6 +2,7 @@ import type { OrdinaryLocalVertexCustody } from '@mitzo/protocol';
 import { VertexAdcCustody } from './ordinary-local-vertex-custody.js';
 import { ClaudeSubscriptionCustody } from './claude-subscription-custody.js';
 import { AnthropicApiCustody } from './anthropic-api-custody.js';
+import { reuseCredentialCheck } from './workspace-check-scope.js';
 type Snapshot = OrdinaryLocalVertexCustody['credentialAuthority'];
 export async function claudeSdkInferenceEnvironment(
   env: Record<string, string>,
@@ -26,6 +27,32 @@ export function reopenClaudeSdkCredentials(snapshot: Snapshot, env: Readonly<Nod
     : 'kind' in snapshot
       ? ClaudeSubscriptionCustody.reopen(snapshot, env)
       : VertexAdcCustody.reopen(snapshot, env);
+}
+/** verifyClaudeSdkCredentials for one step of a request. Claude subscription
+ * custody runs its synchronous fence on every call and reuses the native
+ * sign-in status within the request (reuseCredentialCheck), keyed on the
+ * account, custody, environment and the config directory's sign-in stamp.
+ * API-key and Vertex custody are never reused. */
+export async function verifyClaudeSdkCredentialsInRequest(
+  credential: ReturnType<typeof captureClaudeSdkCredentials>,
+  env: Readonly<NodeJS.ProcessEnv>,
+  accountId: string,
+  signal: AbortSignal,
+) {
+  if (!(credential instanceof ClaudeSubscriptionCustody))
+    return verifyClaudeSdkCredentials(credential, env, signal);
+  signal.throwIfAborted();
+  const identity = {
+    accountId,
+    credential: credential.snapshot(),
+    env,
+    signIn: credential.signInStamp(env),
+  };
+  await reuseCredentialCheck(identity, signal, () =>
+    verifyClaudeSdkCredentials(credential, env, signal),
+  );
+  credential.assertCurrent(env);
+  signal.throwIfAborted();
 }
 export async function verifyClaudeSdkCredentials(
   credential: ReturnType<typeof captureClaudeSdkCredentials>,
