@@ -47,9 +47,19 @@ udid="$(node -e '
     paired: d.connectionProperties?.pairingState === "paired",
     tunnel: d.connectionProperties?.tunnelState,
   }));
-  let pool = all.filter((d) => d.physical && d.paired && d.tunnel !== "unavailable");
-  if (wanted) pool = all.filter((d) => d.physical && (d.name === wanted || d.udid === wanted));
-  else if (pool.some((d) => d.tunnel === "connected")) pool = pool.filter((d) => d.tunnel === "connected");
+  const reachable = (d) => d.physical && d.paired && d.tunnel !== "unavailable";
+  let pool = all.filter(reachable);
+  if (wanted) {
+    // Fail before the web and Xcode builds if the named device cannot take the install.
+    const named = all.filter((d) => d.physical && (d.name === wanted || d.udid === wanted));
+    const unreachable = named.filter((d) => !reachable(d));
+    if (named.length === 1 && unreachable.length === 1) {
+      const d = unreachable[0];
+      console.error(`${d.name} is ${d.paired ? `not reachable (tunnel ${d.tunnel})` : "not paired"}; pair it and connect it to this Mac first.`);
+      process.exit(1);
+    }
+    pool = named.filter(reachable);
+  } else if (pool.some((d) => d.tunnel === "connected")) pool = pool.filter((d) => d.tunnel === "connected");
   if (pool.length !== 1) {
     const names = all.filter((d) => d.physical).map((d) => `${d.name} (${d.tunnel})`).join(", ");
     console.error(`Choose one device with --device; physical iOS devices: ${names || "none"}`);
