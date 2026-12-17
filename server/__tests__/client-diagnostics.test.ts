@@ -45,12 +45,14 @@ describe('client boot milestones', () => {
         route: '',
         bootId: '0123456789abcdef',
         complete: true,
+        startRoute: '',
         milestones,
       })
       .expect(204);
     expect(log.info).toHaveBeenCalledWith('Client boot milestones', {
       code: 'client_boot_milestones',
       complete: true,
+      startRoute: '',
       jsStartMs: 210,
       authMs: 640,
       chatsMs: 1180,
@@ -66,16 +68,18 @@ describe('client boot milestones', () => {
     });
   });
 
-  it('refuses unknown milestones, unbounded times and malformed boot ids', async () => {
+  it('refuses unknown milestones, unbounded times, malformed boot ids and routes', async () => {
     for (const body of [
       { milestones: { ...milestones, extra: 1 } },
       { milestones: { ...milestones, auth: -1 } },
       { milestones: { ...milestones, auth: 4_000_000 } },
       { milestones, bootId: 'not-a-boot-id' },
+      { milestones, startRoute: 'chat/abc-session' },
+      { milestones, startRoute: undefined },
     ])
       await request(app())
         .post('/api/telemetry/client/events')
-        .send({ kind: 'boot_milestones', ...context, complete: false, ...body })
+        .send({ kind: 'boot_milestones', ...context, complete: false, startRoute: 'chat', ...body })
         .expect(400);
     expect(log.info).not.toHaveBeenCalled();
   });

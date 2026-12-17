@@ -44,18 +44,31 @@ export function stackFrames(stack: string | undefined): string[] {
     .map((line) => line.replace(/\?[^:)\s]*/g, '').slice(0, 300));
 }
 
+/** The top-level route segment, reduced to the server's `[a-z0-9-]{0,40}`. */
+export function routeSegment(pathname: string): string {
+  return (pathname.split('/')[1] ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '')
+    .slice(0, 40);
+}
+
 function context() {
-  const route = location.pathname.split('/')[1] ?? '';
   return {
     build: clientBuild,
     platform: Capacitor.getPlatform(),
-    route: route
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, '')
-      .slice(0, 40),
+    route: routeSegment(location.pathname),
     uptimeMs: Math.round(performance.now()),
-    bootId: clientBootId(),
   };
+}
+
+/**
+ * Context plus this load's boot id. Only for kinds every server accepts it on:
+ * servers before the boot id validate `build_status_unavailable`,
+ * `response_invalid` and `read_failed` strictly and would reject the field,
+ * losing exactly the reports that explain a client/server mismatch.
+ */
+function bootContext() {
+  return { ...context(), bootId: clientBootId() };
 }
 
 function send(
@@ -112,7 +125,7 @@ function send(
  */
 export function reportClientBoot(): void {
   if (!Capacitor.isNativePlatform()) return;
-  send({ kind: 'boot', ...context() });
+  send({ kind: 'boot', ...bootContext() });
 }
 
 export type BootMilestone = 'js_start' | 'auth' | 'chats' | 'seats' | 'needs_you' | 'usable';
@@ -126,9 +139,11 @@ export type BootMilestone = 'js_start' | 'auth' | 'chats' | 'seats' | 'needs_you
 export function reportBootMilestones(report: {
   milestones: Record<BootMilestone, number | null>;
   complete: boolean;
+  /** The top-level route the app started on (`''` is Today). */
+  startRoute: string;
 }): void {
   if (!Capacitor.isNativePlatform()) return;
-  send({ kind: 'boot_milestones', ...context(), ...report });
+  send({ kind: 'boot_milestones', ...bootContext(), ...report });
 }
 
 /**
@@ -144,7 +159,7 @@ export function reportTransportReset(event: {
   transportResetReports += 1;
   send({
     kind: 'transport_reset',
-    ...context(),
+    ...bootContext(),
     reason: event.reason,
     watchedSessions: Math.min(event.watchedSessions, 1000),
   });
@@ -207,7 +222,7 @@ export function reportClientError(source: ClientErrorSource, error: unknown): vo
   if (reported.has(key)) return;
   reported.add(key);
   errorReports += 1;
-  send({ kind: 'error', ...context(), source, errorName: name, frames });
+  send({ kind: 'error', ...bootContext(), source, errorName: name, frames });
 }
 
 export function installClientErrorReporting(): void {

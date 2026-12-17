@@ -60,7 +60,10 @@ const ClientEvent = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('boot_milestones'),
     ...ClientContext,
+    // false when `usable` was not reached on the first screen of an
+    // uninterrupted launch (another screen first, or a manual sign-in).
     complete: z.boolean(),
+    startRoute: z.string().regex(/^[a-z0-9-]{0,40}$/),
     milestones: z.strictObject({
       js_start: milestoneMs,
       auth: milestoneMs,
@@ -176,6 +179,7 @@ export function createClientDiagnosticsRouter(options: { maxEventsPerMinute?: nu
       log.info('Client boot milestones', {
         code: 'client_boot_milestones',
         complete: event.complete,
+        startRoute: event.startRoute,
         jsStartMs: event.milestones.js_start,
         authMs: event.milestones.auth,
         chatsMs: event.milestones.chats,

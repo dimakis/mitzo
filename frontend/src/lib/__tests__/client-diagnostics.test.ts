@@ -16,6 +16,7 @@ import {
   clientBuild,
   installClientErrorReporting,
   reportBootMilestones,
+  reportBuildStatusUnavailable,
   reportClientBoot,
   reportClientError,
   reportReadFailure,
@@ -229,7 +230,7 @@ describe('boot milestones report', () => {
     usable: 1300,
   };
   it('sends a native cold boot with the shared context and its boot id', () => {
-    reportBootMilestones({ milestones, complete: true });
+    reportBootMilestones({ milestones, complete: true, startRoute: '' });
     expect(sent()[0]).toEqual({
       kind: 'boot_milestones',
       build: clientBuild,
@@ -239,16 +240,36 @@ describe('boot milestones report', () => {
       bootId: expect.stringMatching(/^[a-f0-9]{16}$/),
       milestones,
       complete: true,
+      startRoute: '',
     });
   });
 
   it('sends nothing from a web page', () => {
     native.platform = 'web';
     try {
-      reportBootMilestones({ milestones, complete: false });
+      reportBootMilestones({ milestones, complete: false, startRoute: '' });
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
       native.platform = 'ios';
     }
+  });
+
+  // Servers before the boot id validate these kinds strictly: an unknown
+  // field would get the report refused, losing release-skew evidence.
+  it('keeps the boot id off the kinds older servers validate strictly', () => {
+    reportReadFailure({ read: 'seat_list', code: 'x', stage: 'http', errorName: 'Error' });
+    reportResponseInvalid({
+      apiRoute: '/api/seats',
+      issues: [],
+      clientBundle: null,
+      serverBundle: null,
+    });
+    reportBuildStatusUnavailable({ reason: 'network', httpStatus: null });
+    expect(sent().map((event) => event.kind)).toEqual([
+      'read_failed',
+      'response_invalid',
+      'build_status_unavailable',
+    ]);
+    for (const event of sent()) expect(event).not.toHaveProperty('bootId');
   });
 });

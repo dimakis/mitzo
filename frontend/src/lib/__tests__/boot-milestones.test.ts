@@ -1,10 +1,16 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const report = vi.hoisted(() => vi.fn());
-vi.mock('../client-diagnostics', () => ({ reportBootMilestones: report }));
+vi.mock('../client-diagnostics', async (importOriginal) => ({
+  routeSegment: (await importOriginal<typeof import('../client-diagnostics')>()).routeSegment,
+  reportBootMilestones: report,
+}));
 
 import {
+  interruptBootMilestones,
   markBootMilestone,
+  noteBootRoute,
   resetBootMilestonesForTest,
   startBootMilestones,
 } from '../boot-milestones';
@@ -14,6 +20,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   report.mockClear();
   resetBootMilestonesForTest();
+  window.history.replaceState(null, '', '/');
   now = 100;
   vi.spyOn(performance, 'now').mockImplementation(() => now);
 });
@@ -31,6 +38,7 @@ const at = (ms: number, name: Parameters<typeof markBootMilestone>[0]) => {
 describe('boot milestones', () => {
   it('reports one cold boot once every milestone is reached, keeping the first time of each', () => {
     startBootMilestones();
+    noteBootRoute('/');
     at(600, 'auth');
     at(1200, 'chats');
     at(1300, 'usable');
@@ -49,6 +57,7 @@ describe('boot milestones', () => {
         usable: 1300,
       },
       complete: true,
+      startRoute: '',
     });
     at(9000, 'auth');
     vi.advanceTimersByTime(120_000);
@@ -72,6 +81,7 @@ describe('boot milestones', () => {
         usable: 1400,
       },
       complete: true,
+      startRoute: '',
     });
   });
 
@@ -91,6 +101,42 @@ describe('boot milestones', () => {
         usable: null,
       },
       complete: false,
+      startRoute: '',
     });
+  });
+
+  it('does not count Today as usable after the app opened on another screen', () => {
+    window.history.replaceState(null, '', '/chat/abc');
+    startBootMilestones();
+    noteBootRoute('/chat/abc');
+    at(600, 'auth');
+    // The user navigates to Today within the deadline.
+    noteBootRoute('/');
+    at(9000, 'chats');
+    at(9100, 'usable');
+    vi.advanceTimersByTime(15_000);
+    expect(report).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(45_000);
+    expect(report).toHaveBeenCalledWith(
+      expect.objectContaining({
+        complete: false,
+        startRoute: 'chat',
+        milestones: expect.objectContaining({ chats: 9000, usable: null }),
+      }),
+    );
+  });
+
+  it('does not count a launch that waited on a manual sign-in as usable', () => {
+    startBootMilestones();
+    interruptBootMilestones();
+    at(20_000, 'auth');
+    at(21_000, 'usable');
+    vi.advanceTimersByTime(60_000);
+    expect(report).toHaveBeenCalledWith(
+      expect.objectContaining({
+        complete: false,
+        milestones: expect.objectContaining({ auth: 20_000, usable: null }),
+      }),
+    );
   });
 });
