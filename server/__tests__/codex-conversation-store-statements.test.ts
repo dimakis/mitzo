@@ -76,6 +76,44 @@ it('prepares only the six fixed hot statements once while executing every read f
   expect(reads.reduce((sum, spy) => sum + spy.mock.calls.length, 0)).toBe(44);
 });
 
+it('compiles the owner-fence reads once and still observes every change freshly', () => {
+  const f = fixture();
+  const { store } = f;
+  const fence = () => ({
+    dispatch: (() => {
+      try {
+        store.assertNoPendingThreadDispatch('chat', binding);
+        return 'none';
+      } catch {
+        return 'pending';
+      }
+    })(),
+    commands: store.commands('chat', binding).map((command) => command.status),
+    models: store.pendingModelSelections('chat', binding).length,
+    history: store.readNativeExecutionHistory('chat', binding, 'command').length,
+    completed: !!store.completedNativeTurnTarget('chat', binding),
+  });
+  expect(fence()).toEqual({
+    dispatch: 'none',
+    commands: ['running'],
+    models: 1,
+    history: 0,
+    completed: false,
+  });
+  const db = (store as unknown as { db: Database.Database }).db;
+  const prepared = vi.spyOn(db, 'prepare');
+  f.writer.prepare("UPDATE codex_commands SET status='completed' WHERE id='command'").run();
+  expect(fence()).toMatchObject({ commands: ['completed'], models: 0 });
+  f.writer
+    .prepare(
+      "INSERT INTO codex_pending_thread_dispatches (conversation_id,thread_id,command_id,attempt) VALUES ('chat','next','command',1)",
+    )
+    .run();
+  expect(fence().dispatch).toBe('pending');
+  // Warm: no fence read compiles its SQL again.
+  expect(prepared).not.toHaveBeenCalled();
+});
+
 it('observes status, attempt, pending ownership and completed tool changes after warm reads', async () => {
   const f = fixture();
   hotReads(f);
@@ -189,7 +227,12 @@ it('keeps statement ownership per database/account and refuses warm reads after 
   expect(first.store.commandStatus('chat', binding, 'command')).toBe('failed');
   expect(second.store.commandStatus('chat', second.binding, 'command')).toBe('running');
   expect(() => second.store.read('chat', binding)).toThrow(/binding/);
+  const statements = (first.store as unknown as { hotReadStatements: Map<string, unknown> })
+    .hotReadStatements;
+  expect(statements.size).toBeGreaterThan(0);
   first.store.close();
+  // No compiled program outlives its connection.
+  expect(statements.size).toBe(0);
   expect(() => first.store.read('chat', binding)).toThrow(/not open|closed/);
   const reopened = new CodexConversationStore(first.path);
   try {
