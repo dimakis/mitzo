@@ -15,6 +15,7 @@ const connectionHelpers: readonly string[] = Object.freeze([
   'SymposiumProposeProfile',
   'AgentCommunication',
   'StartSession',
+  'SessionAccounts',
   'SchedulePrompt',
   'SessionTimers',
   'SendSessionMessage',

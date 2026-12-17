@@ -57,6 +57,34 @@ export interface InteractiveAuthConfig {
   cookieName: string;
   /** Explicit isolated realm: rejects ordinary/legacy JWTs and the normal cookie. */
   realm?: { issuer: string; audience: string };
+  /** Observe login lifecycle without a logger import. A throwing observer never
+   * affects authentication. */
+  onEvent?: (event: AuthLifecycleEvent) => void;
+}
+
+/** Login lifecycle facts for observability. `loginRef` is a one-way reference,
+ * never the login ID or token. `bound` counts the transports and runtimes that
+ * were registered on the login when it ended and were notified.
+ *
+ * `otherCurrentLogins` is null when it could not be counted (the revocation
+ * read failed); `countFailure` then names the error class. A relayed
+ * invalidation comes from another process that owns the login's revocation and
+ * expiry; this process knows neither why it ended nor when it would expire. */
+export type AuthLifecycleEvent =
+  | {
+      type: 'login_created';
+      loginRef: string;
+      expiresAt: number;
+      otherCurrentLogins: number | null;
+      countFailure?: string;
+    }
+  | { type: 'login_expired'; loginRef: string; expiresAt: number; bound: number }
+  | { type: 'login_revoked'; loginRef: string; expiresAt: number; bound: number }
+  | { type: 'login_invalidation_relayed'; loginRef: string; bound: number };
+
+/** Stable, non-reversible reference to a login for correlating its log events. */
+export function authLoginRef(id: string): string {
+  return createHash('sha256').update(`mitzo-login:${id}`).digest('hex').slice(0, 12);
 }
 
 /** No ambient config, logger, filesystem, internal-token or custodian imports.
@@ -83,18 +111,70 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
   const activeSessions = new Map<string, Set<AuthInvalidationListener>>();
   const authenticatedOperators = new Map<string, AuthSession>();
   const MAX_TIMER_DELAY_MS = 2_147_000_000;
+  const onEvent = input.onEvent;
+  /** Logins whose expiry was already reported. Every bound listener has its own
+   * timer, and timers can fire far apart (macOS pauses them during sleep), so
+   * an entry is kept while any listener of that login is still registered. */
+  const reportedExpiries = new Set<string>();
+  /** Builds the event inside the guard, so a failing read made only for
+   * observability can never fail the authentication operation reporting it. */
+  function emit(event: () => AuthLifecycleEvent) {
+    if (!onEvent) return;
+    try {
+      onEvent(event());
+    } catch {
+      // Observability must never change authentication; the observer owns its errors.
+    }
+  }
 
   async function login(passphrase: string): Promise<string | null> {
     if (passphrase !== PASSPHRASE) return null;
 
+    const id = randomUUID();
     const jwt = new SignJWT({ sub: 'user' });
     if (config.realm) jwt.setIssuer(config.realm.issuer).setAudience(config.realm.audience);
-    return jwt
+    const token = await jwt
       .setProtectedHeader({ alg: 'HS256' })
-      .setJti(randomUUID())
+      .setJti(id)
       .setExpirationTime(`${MAX_AGE_HOURS}h`)
       .setIssuedAt()
       .sign(SECRET);
+    emit(() => {
+      const created = {
+        type: 'login_created' as const,
+        loginRef: authLoginRef(id),
+        expiresAt: (decodeJwt(token).exp ?? 0) * 1000,
+      };
+      // The revocation check may read the durable store. Its failure leaves the
+      // count unknown and is reported; it never fails the login.
+      try {
+        const now = Date.now();
+        let otherCurrentLogins = 0;
+        for (const session of authenticatedOperators.values())
+          if (session.expiresAt > now && !isSessionRevoked(session)) otherCurrentLogins++;
+        return { ...created, otherCurrentLogins };
+      } catch (error) {
+        return {
+          ...created,
+          otherCurrentLogins: null,
+          countFailure: error instanceof Error ? error.name : typeof error,
+        };
+      }
+    });
+    return token;
+  }
+
+  /** Reported once per login that has a registered transport or runtime when it
+   * expires, by whichever of their timers fires first. */
+  function reportExpiry(session: AuthSession) {
+    if (reportedExpiries.has(session.id)) return;
+    reportedExpiries.add(session.id);
+    emit(() => ({
+      type: 'login_expired',
+      loginRef: authLoginRef(session.id),
+      expiresAt: session.expiresAt,
+      bound: activeSessions.get(session.id)?.size ?? 0,
+    }));
   }
 
   /** Used only by narrowly scoped, recent-reauthorization flows. */
@@ -262,16 +342,36 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
     const listeners = activeSessions.get(session.id) ?? new Set<AuthInvalidationListener>();
     listeners.add(listener);
     activeSessions.set(session.id, listeners);
-    const cancelExpiry = scheduleAt(session.expiresAt, () => listener('expired'));
+    const cancelExpiry = scheduleAt(session.expiresAt, () => {
+      reportExpiry(session);
+      listener('expired');
+    });
     return () => {
       cancelExpiry();
       const current = activeSessions.get(session.id);
       current?.delete(listener);
-      if (current?.size === 0) activeSessions.delete(session.id);
+      if (current?.size === 0) {
+        activeSessions.delete(session.id);
+        // No timer of this login remains, so no later duplicate is possible.
+        reportedExpiries.delete(session.id);
+      }
     };
   }
 
   function revokeAuthSession(session: AuthSession | undefined): void {
+    endAuthSession(session, false);
+  }
+
+  /** An invalidation forwarded from the process that owns the login (the
+   * Symposium custodian receives only its ID and chooses its own refusal
+   * window). Enforcement is the same as a revocation, but it is not reported as
+   * an operator revocation: the owning process reports that, and this one knows
+   * neither the cause nor the real expiry. */
+  function invalidateRelayedAuthSession(session: AuthSession): void {
+    endAuthSession(session, true);
+  }
+
+  function endAuthSession(session: AuthSession | undefined, relayed: boolean): void {
     if (!session) return;
     // Retain process-local refusal even when the durable writer fails. The
     // failure is propagated; callers cannot acknowledge an unpersisted logout.
@@ -287,6 +387,14 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
     });
     const listeners = activeSessions.get(session.id);
     activeSessions.delete(session.id);
+    reportedExpiries.delete(session.id);
+    const bound = listeners?.size ?? 0;
+    const loginRef = authLoginRef(session.id);
+    emit(() =>
+      relayed
+        ? { type: 'login_invalidation_relayed', loginRef, bound }
+        : { type: 'login_revoked', loginRef, expiresAt: session.expiresAt, bound },
+    );
     const failures: unknown[] = persistenceError ? [persistenceError] : [];
     for (const listener of listeners ?? []) {
       try {
@@ -352,6 +460,7 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
     authenticateWs,
     registerAuthSession,
     revokeAuthSession,
+    invalidateRelayedAuthSession,
     revokeOperatorSessions,
     isSessionRevoked,
     selectRequestToken,

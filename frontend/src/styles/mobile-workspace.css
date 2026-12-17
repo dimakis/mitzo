@@ -123,6 +123,11 @@
     background: var(--color-bg);
     color: var(--color-text);
   }
+  /* The native app's update notice keeps its height above the page body. */
+  .mobile-workspace > .chat-status-message {
+    flex-shrink: 0;
+    padding-inline: var(--page-gutter);
+  }
   .mobile-workspace-masthead {
     display: flex;
     align-items: center;

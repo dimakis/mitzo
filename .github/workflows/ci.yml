@@ -24,6 +24,8 @@ jobs:
   changes:
     name: Select CI jobs
     runs-on: ubuntu-latest
+    # Measured under 30 s; API reads only.
+    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
@@ -113,6 +115,8 @@ jobs:
   preflight:
     name: Compile and source preflight
     runs-on: ubuntu-latest
+    # Measured about 3 minutes.
+    timeout-minutes: 20
     outputs:
       build_artifact_id: ${{ steps.compiled-output.outputs.artifact-id }}
       workspace_artifact_id: ${{ steps.workspace-output.outputs.artifact-id }}
@@ -239,7 +243,7 @@ jobs:
     name: Browser interaction tests
     runs-on: ubuntu-24.04
     # Pin the supported browser host; retain room for cold setup and diagnostics.
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     steps:
@@ -250,7 +254,7 @@ jobs:
         with:
           node-version: ${{ env.MITZO_CI_NODE_VERSION }}
       - uses: ./.github/actions/ci-playwright
-        timeout-minutes: 8
+        timeout-minutes: 15
         with:
           browsers: webkit chromium
       - run: bash scripts/ci-browser-container.sh node scripts/ci-browser-run.mjs test:browser
@@ -291,7 +295,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.browser == 'true') }}
     name: Offline layouts (${{ matrix.project }} ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
@@ -366,7 +370,7 @@ jobs:
           python3 scripts/ci-build-output.py restore server "$RUNNER_TEMP/ci-compiled/ci-server.zip"
           python3 scripts/ci-build-output.py restore frontend "$RUNNER_TEMP/ci-compiled/ci-frontend.zip"
       - uses: ./.github/actions/ci-playwright
-        timeout-minutes: 8
+        timeout-minutes: 15
         with:
           browsers: ${{ matrix.browser }}
       - name: Verify shared theme and mobile layouts without a backend
@@ -551,6 +555,8 @@ jobs:
     needs: [changes, browser, offline]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -572,7 +578,8 @@ jobs:
   native:
     needs: [changes, preflight, frontend-build]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.native == 'true') }}
-    name: Native Swift tests and builds
+    # Path filtered, so not the required context: native-validation reports it.
+    name: Native Swift tests and builds (macOS)
     # Opt-in operator runner for same-repository PRs only; main and forks stay hosted.
     runs-on: ${{ vars.MITZO_MACOS_SELF_HOSTED == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","macOS","ARM64","mitzo-ci"]') || 'macos-26' }}
     # Cold boot, first launch and WebKit readiness have separate bounded waits.
@@ -656,6 +663,27 @@ jobs:
           path: test-results/native-notification/
           retention-days: 7
           if-no-files-found: warn
+
+  # The required `Native Swift tests and builds` context. The macOS job above is
+  # skipped when no native files change (or until a landing candidate), and the
+  # merge gate refuses a skipped required check, so docs-only PRs could never
+  # land. This Linux job always reports: success when native is not selected or
+  # the selected macOS run succeeded, failure otherwise. No macOS runner cost.
+  native-validation:
+    name: Native Swift tests and builds
+    needs: [changes, native]
+    if: always()
+    runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Require the selected native run
+        env:
+          CI_NATIVE_NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-native-gate.mjs
 
   ordinary-journey:
     needs: [changes, preflight]
@@ -757,8 +785,9 @@ jobs:
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs';
           const result = JSON.parse(readFileSync('test-results/home-credential-canary.json', 'utf8'));
-          if (!result.success || result.numPassedTests !== 3 || result.numPendingTests !== 0) {
-            throw new Error('All three home credential canary checks must execute through the real OS sandbox; skips are not qualification');
+          // 3 home-store cases + 3 repository .env cases + 3 directory-rename cases.
+          if (!result.success || result.numPassedTests !== 9 || result.numPendingTests !== 0) {
+            throw new Error(`All nine home credential canary checks must execute through the real OS sandbox (passed ${result.numPassedTests}, pending ${result.numPendingTests}); skips are not qualification`);
           }
           NODE
       - name: Verify Claude repository allocation under ancestor swaps
@@ -821,12 +850,22 @@ jobs:
             test-results/native-repository-workflows/
           if-no-files-found: warn
       - name: Verify signed native operator lifetime and repository tools
+        id: native-operator
         if: ${{ !cancelled() }}
         env:
           MITZO_SANDBOX_INTEGRATION: '1'
           MITZO_PREPARATION_OWNER_PROFILE: '0'
+        # Diagnostics only, on reruns only: each vitest worker records a coarse
+        # 10 ms sampling CPU profile to attribute the materializer's slow second
+        # preparation (slow in passing runs too). First attempts stay unprofiled,
+        # so profiling overhead never touches the 180 s tool-guard budget there.
+        # No deadline or test behavior changes.
         run: |
-          npx vitest run server/__tests__/native-host-operator-lifetime.test.ts server/__tests__/native-local-repository-preparation-registration-dispatch.test.ts server/__tests__/native-local-repository-read-tools.test.ts server/__tests__/native-reader-path-authorization.test.ts server/__tests__/qualified-local-repository-materializer.test.ts server/__tests__/qualified-local-repository-operation-owner.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=test-results/native-host-authorization.json
+          PROFILE=''
+          if [ "${{ github.run_attempt }}" -gt 1 ]; then
+            PROFILE='--execArgv=--cpu-prof --execArgv=--cpu-prof-interval=10000 --execArgv=--cpu-prof-dir=test-results/native-operator-cpu'
+          fi
+          npx vitest run server/__tests__/native-host-operator-lifetime.test.ts server/__tests__/native-local-repository-preparation-registration-dispatch.test.ts server/__tests__/native-local-repository-read-tools.test.ts server/__tests__/native-reader-path-authorization.test.ts server/__tests__/qualified-local-repository-materializer.test.ts server/__tests__/qualified-local-repository-operation-owner.test.ts --maxWorkers=1 $PROFILE --reporter=default --reporter=json --outputFile=test-results/native-host-authorization.json
           node --input-type=module <<'NODE'
           import { readFileSync } from 'node:fs';
           const result = JSON.parse(readFileSync('test-results/native-host-authorization.json', 'utf8'));
@@ -849,6 +888,19 @@ jobs:
             }
           }
           NODE
+      - name: Publish native operator CPU hotspots
+        if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
+        # Also rank the callers of the outermost currency fences, to find the
+        # loop that multiplies them during the materializer's second preparation.
+        run: node scripts/ci-cpu-profile-hotspots.mjs test-results/native-operator-cpu qualified-local-repository-materializer server/frozen-host-codex-bootstrap.ts,server/prepared-repository-barrier-read.ts,server/local-repository-native-reader.ts
+      - name: Retain native operator CPU profiles
+        if: ${{ !cancelled() && github.run_attempt > 1 && steps.native-operator.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-operator-cpu-${{ github.run_id }}-${{ github.run_attempt }}
+          path: test-results/native-operator-cpu/
+          retention-days: 7
+          if-no-files-found: warn
       - name: Verify signed helper worker boundaries
         if: ${{ !cancelled() }}
         env:
@@ -913,7 +965,7 @@ jobs:
     name: Telos joined acceptance (macOS ${{ matrix.shard }}/3)
     # Opt-in operator runner for same-repository PRs only; main and forks stay hosted.
     runs-on: ${{ vars.MITZO_MACOS_SELF_HOSTED == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","macOS","ARM64","mitzo-ci"]') || 'macos-26' }}
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
@@ -948,6 +1000,8 @@ jobs:
     needs: [changes, ordinary-joined]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -973,7 +1027,7 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && (needs.changes.result != 'success' || needs.changes.outputs.ordinary == 'true') }}
     name: Telos supplemental owner journeys (Linux ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 27
     permissions:
       contents: read
     strategy:
@@ -1009,6 +1063,8 @@ jobs:
     needs: [preflight, frontend-build]
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' }}
     runs-on: ubuntu-latest
+    # Measured about 4 minutes.
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7
@@ -1176,6 +1232,8 @@ jobs:
     needs: [changes, prepared-consumers]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1201,6 +1259,9 @@ jobs:
     if: ${{ !cancelled() && needs.preflight.result == 'success' && needs['frontend-build'].result == 'success' }}
     name: Unit tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
+    # Shards measured 9-15 minutes. The Test step deadline (below) fires first and
+    # records why; this bounds setup and evidence upload. A hung shard once ran 56 min.
+    timeout-minutes: 30
     env:
       MITZO_CI_PREPARED_CONSUMERS: '1'
     strategy:
@@ -1219,8 +1280,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -y
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap socat
+          bash scripts/ci-apt-install.sh bubblewrap socat
           # EnMaaS subprocess scrubbing requires the installed SDK's sandbox.
           sudo sysctl -w kernel.unprivileged_userns_clone=1
           if sudo sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
@@ -1253,6 +1313,12 @@ jobs:
         if: ${{ !cancelled() && steps['compiled-prerequisites'].outcome == 'success' }}
         # Annotations come from the failure report below, real failures first;
         # workflow commands printed by test output are collapsed, not processed.
+        # A blocked worker never reaches its own Vitest timeout: at 22 minutes
+        # (1.6x the slowest measured shard) the step records each process's
+        # state and JavaScript stack, then fails as ci_test_step_deadline_exceeded.
+        env:
+          CI_TEST_STEP_DEADLINE_SECONDS: '1320'
+          CI_TEST_STEP_DIAGNOSTICS: ci-failure-records/hang-diagnostics
         run: >-
           bash scripts/ci-test-step.sh ci-failure-records/unit.log
           npm test -- --shard=${{ matrix.shard }}/4
@@ -1275,6 +1341,14 @@ jobs:
           path: ci-failure-records/report/
           if-no-files-found: ignore
           retention-days: 7
+      - name: Retain hang diagnostics from an expired test deadline
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: unit-hang-diagnostics-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ci-failure-records/hang-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Retain unit shard evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
@@ -1290,6 +1364,8 @@ jobs:
     needs: [core, unit]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -1334,8 +1410,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -y
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends bubblewrap socat
+          bash scripts/ci-apt-install.sh bubblewrap socat
           sudo sysctl -w kernel.unprivileged_userns_clone=1
           if sudo sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -1453,6 +1528,8 @@ jobs:
       ]
     if: always()
     runs-on: ubuntu-latest
+    # Gate only; measured under 1 minute.
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

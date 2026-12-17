@@ -381,7 +381,8 @@ Confirmed drafts skip both reads: every expensive owner is already deselected.
 Pushes to main always count as landing. For any other PR run,
 `scripts/ci-selection.mjs` deselects the macOS owners:
 
-- `Native Swift tests and builds` (`native`);
+- `Native Swift tests and builds (macOS)` (`native`; the required context of the
+  same name without the suffix is its always-running verdict);
 - `Native repository and authorization workflows` (`ordinary-journey`);
 - the three `Telos joined acceptance (macOS n/3)` shards (`ordinary-joined`).
 
@@ -394,8 +395,14 @@ PR skips them there too.
 
 **Why the required checks stay honest:**
 
-- A deselected job reports `skipped`. GitHub counts that as satisfying the required
-  `Native Swift tests and builds`.
+- The required `Native Swift tests and builds` context comes from
+  `native-validation`, a Linux job that always runs
+  (`scripts/ci-native-gate.mjs`). It succeeds when the successful selector says
+  native is not needed, or when the selected macOS job
+  (`Native Swift tests and builds (macOS)`) succeeded, and fails otherwise. A
+  required check therefore never reports `skipped`: since mgmt#392 the merge
+  gate refuses a skipped required check, so docs-only PRs could not land while
+  the macOS job itself carried the required name.
 - `ci` and `Complete joined acceptance coverage` accept a skip only when the
   successful selector explicitly deselected that owner. They still reject any
   other skip, any failure and any unknown selection.
@@ -596,7 +603,23 @@ signal's head, result or artifacts. Only the scheduled fallback, every 30
 minutes, reconciles every open PR. Re-reading every open PR on every event
 exhausted the rate limit of the single App installation shared by every gated
 repository on 9 December 2026 (about 434 reads per run here). Status reads take
-one page. Concurrency groups are namespaced: `centaur-status-writer-pr-<number>`,
+one page. The scheduled run reads every open PR's head, latest 100 reviews and
+comments, and current Centaur status through GraphQL in pages of 25 (its own
+quota, not the REST core quota), re-reading through REST only PRs with more
+reports than that. Report IDs use `fullDatabaseId` (IDs have passed 2^31) and
+compare as strings; GraphQL bot logins regain their `[bot]` suffix so identities
+compare exactly. The snapshot's status is used only when it belongs to the PR's
+head commit, and before any write the status is re-read through REST so a status
+another run wrote after the snapshot still fences the write. Writes always use
+REST. Conditional requests (ETag) are not used: runs are ephemeral, so a cache
+would have to be persisted, and little remains to save. A GitHub rate limit (a
+403/429 with an exhausted quota or `Retry-After`, or a GraphQL `RATE_LIMITED`
+error, which GitHub sends with HTTP 200) produces a structured `core.error`
+diagnostic (`github_rate_limited` with stage, PR, resource, remaining, limit and
+reset). If the limit resets within a minute the PR is retried once after
+waiting; otherwise the run stops instead of hammering the remaining PRs and
+fails naming how many PRs, including the one that hit the limit, were not
+reconciled. Concurrency groups are namespaced: `centaur-status-writer-pr-<number>`,
 `-fork-<head repository>-<branch>`, `-schedule` and `-unresolved`. A newer wake
 replaces only an older wake for the same PR, and no branch name can reach
 another namespace, so no PR event can cancel another PR's wake or the scheduled

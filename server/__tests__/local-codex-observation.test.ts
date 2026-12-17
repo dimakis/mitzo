@@ -11,6 +11,7 @@ import {
   observeLocalCodexPhase,
   observeLocalCodexSyncPhase,
   localCodexCauseSite,
+  localCodexCauseChain,
 } from '../local-codex-observation.js';
 import { FrozenHostCodexExecutable } from '../frozen-host-codex-executable.js';
 import { mkdtempSync, realpathSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -99,6 +100,150 @@ it('names the innermost cause site of an uncoded phase failure without its messa
   );
   expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toContain('SECRET');
   expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toContain(installation);
+});
+
+it('records the bounded cause chain of a wrapped failure without messages', async () => {
+  diagnosticLog.warn.mockClear();
+  const abort = new DOMException('SECRET aborted /private/account', 'AbortError');
+  const inner = Object.assign(new Error('SECRET inner', { cause: abort }), { code: 'EIO' });
+  const failure = new Error('Owned local Codex runtime unavailable', { cause: inner });
+  await expect(
+    observeLocalCodexPhase('workspace_check', async () => {
+      throw failure;
+    }),
+  ).rejects.toBe(failure);
+  expect(diagnosticLog.warn).toHaveBeenCalledWith(
+    'Local Codex phase completed',
+    expect.objectContaining({
+      phase: 'workspace_check',
+      outcome: 'failed',
+      causeChain: ['Error', 'Error(EIO)', 'DOMException:AbortError'],
+    }),
+  );
+  expect(localCodexCauseChain('plain string')).toEqual(['string']);
+  expect(JSON.stringify(diagnosticLog.warn.mock.calls)).not.toMatch(/SECRET|private\/account/);
+});
+
+it('reports a failure caused by its own signal abort as cancelled with the abort reason', async () => {
+  diagnosticLog.warn.mockClear();
+  const controller = new AbortController();
+  const reason = new DOMException('turn closed', 'AbortError');
+  controller.abort(reason);
+  const failure = new Error('Owned local Codex runtime unavailable', { cause: reason });
+  await expect(
+    observeLocalCodexPhase(
+      'workspace_check',
+      async () => {
+        throw failure;
+      },
+      controller.signal,
+    ),
+  ).rejects.toBe(failure);
+  expect(diagnosticLog.warn).toHaveBeenCalledWith(
+    'Local Codex phase completed',
+    expect.objectContaining({
+      phase: 'workspace_check',
+      outcome: 'cancelled',
+      causeChain: ['Error', 'DOMException:AbortError'],
+      abortReasonChain: ['DOMException:AbortError'],
+    }),
+  );
+});
+
+it('keeps a real failure that aborted its own signal during cleanup classified as failed', async () => {
+  diagnosticLog.warn.mockClear();
+  const controller = new AbortController();
+  const failure = new Error('Topology changed');
+  await expect(
+    observeLocalCodexPhase(
+      'workspace_check',
+      async () => {
+        try {
+          throw failure;
+        } finally {
+          // Cleanup retires the lifetime signal before the error propagates.
+          controller.abort(new Error('lifetime ended'));
+        }
+      },
+      controller.signal,
+    ),
+  ).rejects.toBe(failure);
+  expect(diagnosticLog.warn).toHaveBeenCalledWith(
+    'Local Codex phase completed',
+    expect.objectContaining({ outcome: 'failed', causeChain: ['Error'] }),
+  );
+  expect(diagnosticLog.warn.mock.calls[0][1]).not.toHaveProperty('abortReasonChain');
+});
+
+it('logs the cause chain once at the innermost phase and tags outer phases as propagated', async () => {
+  diagnosticLog.warn.mockClear();
+  const failure = new Error('Owned local Codex runtime unavailable', {
+    cause: Object.assign(new Error('inner'), { code: 'EIO' }),
+  });
+  await expect(
+    observeLocalCodexPhase('workspace_check', () =>
+      observeLocalCodexPhase('workspace_physical_read', () =>
+        observeLocalCodexPhase('workspace_topology_read', async () => {
+          throw failure;
+        }),
+      ),
+    ),
+  ).rejects.toBe(failure);
+  const entries = diagnosticLog.warn.mock.calls.map(([, data]) => data);
+  expect(entries.map((entry) => entry.phase)).toEqual([
+    'workspace_topology_read',
+    'workspace_physical_read',
+    'workspace_check',
+  ]);
+  expect(entries[0]).toMatchObject({ causeChain: ['Error', 'Error(EIO)'] });
+  for (const outer of entries.slice(1)) {
+    expect(outer).toMatchObject({ propagatedFrom: 'workspace_topology_read' });
+    expect(outer).not.toHaveProperty('causeChain');
+  }
+});
+
+it('keeps the own chain of a sibling phase that fails with a shared abort reason', async () => {
+  diagnosticLog.warn.mockClear();
+  // One long-lived signal: throwIfAborted throws the same reason object everywhere.
+  const controller = new AbortController();
+  controller.abort(new DOMException('owner retired', 'AbortError'));
+  const fail = async () => controller.signal.throwIfAborted();
+  for (const phase of ['workspace_check', 'host_tool_admission'] as const)
+    await expect(observeLocalCodexPhase(phase, fail, controller.signal)).rejects.toBe(
+      controller.signal.reason,
+    );
+  const entries = diagnosticLog.warn.mock.calls.map(([, data]) => data);
+  expect(entries.map((entry) => entry.phase)).toEqual(['workspace_check', 'host_tool_admission']);
+  for (const entry of entries) {
+    expect(entry).toMatchObject({
+      outcome: 'cancelled',
+      causeChain: ['DOMException:AbortError'],
+    });
+    expect(entry).not.toHaveProperty('propagatedFrom');
+  }
+});
+
+it('falls back instead of dropping the record when an error getter throws', async () => {
+  diagnosticLog.warn.mockClear();
+  const exotic = new Error('exotic');
+  Object.defineProperty(exotic, 'code', {
+    get() {
+      throw Error('getter failed');
+    },
+  });
+  expect(localCodexCauseChain(exotic)).toEqual(['diagnostics_unavailable']);
+  await expect(
+    observeLocalCodexPhase('workspace_check', async () => {
+      throw exotic;
+    }),
+  ).rejects.toBe(exotic);
+  expect(diagnosticLog.warn).toHaveBeenCalledWith(
+    'Local Codex phase completed',
+    expect.objectContaining({
+      phase: 'workspace_check',
+      causeChain: ['diagnostics_unavailable'],
+    }),
+  );
 });
 
 it('reads only real installation frames and falls back to an outer product site', () => {
