@@ -487,30 +487,55 @@ describe('bounded freshness wait', () => {
     const first = f.store.reconcile(f.signal);
     f.settle[0](a);
     await first;
-    // A refresh that finishes early never touches the retained bundle.
-    const fastCommand = new AbortController();
-    const fast = f.store.reconcile(fastCommand.signal, { budgetMs: 400 });
-    f.settle[1](a);
-    expect((await fast).freshness).toMatchObject({ status: 'current' });
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(reverified.at).toEqual([]);
-    expect(getEventListeners(fastCommand.signal, 'abort')).toHaveLength(0);
-    // A slow refresh: re-verification starts halfway, before the budget elapses,
-    // and that same complete re-verification serves the command.
-    const slowCommand = new AbortController();
-    const started = performance.now();
-    const slow = f.store.reconcile(slowCommand.signal, { budgetMs: 400 });
-    await vi.waitFor(() => expect(reverified.at).toHaveLength(1));
-    expect(reverified.at[0]! - started).toBeLessThan(400);
-    expect(await slow).toMatchObject({
-      sourceCommit: a.sourceCommit,
-      freshness: { status: 'stale', reason: 'refresh_in_progress' },
-    });
-    expect(reverified.at).toHaveLength(1);
-    // No abort listener outlives the call on the command's signal.
-    await vi.waitFor(() => expect(getEventListeners(slowCommand.signal, 'abort')).toHaveLength(0));
-    f.settle[2](b);
-    await vi.waitFor(() => expect(f.recorded()).toBe(b.sourceCommit));
+    // Budget timers are controlled; file I/O still completes between event-loop
+    // turns, which `until` yields without sleeping.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const until = async (done: () => boolean) => {
+      for (let turn = 0; turn < 1_000 && !done(); turn++)
+        await new Promise((resolve) => setImmediate(resolve));
+      expect(done()).toBe(true);
+    };
+    try {
+      // A refresh that finishes early never touches the retained bundle and
+      // leaves no timer or abort listener behind.
+      const fastCommand = new AbortController();
+      const fast = f.store.reconcile(fastCommand.signal, { budgetMs: 400 });
+      f.settle[1](a);
+      expect((await fast).freshness).toMatchObject({ status: 'current' });
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(reverified.at).toEqual([]);
+      expect(getEventListeners(fastCommand.signal, 'abort')).toHaveLength(0);
+      // A slow refresh: re-verification starts at half the budget, before it
+      // elapses, and that same complete re-verification serves the command.
+      const slowCommand = new AbortController();
+      let settled = false;
+      const slow = f.store.reconcile(slowCommand.signal, { budgetMs: 400 });
+      void slow.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(199);
+      expect(reverified.at).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await until(() => reverified.at.length === 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await slow).toMatchObject({
+        sourceCommit: a.sourceCommit,
+        freshness: { status: 'stale', reason: 'refresh_in_progress' },
+      });
+      expect(reverified.at).toHaveLength(1);
+      // No abort listener outlives the call on the command's signal.
+      await until(() => getEventListeners(slowCommand.signal, 'abort').length === 0);
+      f.settle[2](b);
+      await until(() => {
+        try {
+          return f.recorded() === b.sourceCommit;
+        } catch {
+          return false;
+        }
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not make every command wait again once the refresh is known to be slow', async () => {

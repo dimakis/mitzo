@@ -262,15 +262,54 @@ it('verifies a credential once per request and identity, and again after a wait 
 });
 
 it('verifies a credential again once its result is older than the maximum age', async () => {
+  const clock = { now: 0 };
+  vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
   const check = vi.fn(async () => {});
   await withWorkspaceCheckScope(async () => {
-    await reuseCredentialCheck({ id: 1 }, live(), check, 20);
-    await reuseCredentialCheck({ id: 1 }, live(), check, 20);
+    await reuseCredentialCheck({ id: 1 }, live(), check, 5_000);
+    clock.now = 5_000;
+    await expect(reuseCredentialCheck({ id: 1 }, live(), check, 5_000)).resolves.toEqual({
+      reused: true,
+    });
     expect(check).toHaveBeenCalledTimes(1);
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    await reuseCredentialCheck({ id: 1 }, live(), check, 20);
+    clock.now = 5_001;
+    await expect(reuseCredentialCheck({ id: 1 }, live(), check, 5_000)).resolves.toEqual({
+      reused: false,
+    });
     expect(check).toHaveBeenCalledTimes(2);
   });
+});
+
+it('does not reuse a shared check that outlived the age bound or was voided while waiting', async () => {
+  const clock = { now: 0 };
+  vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+  const deferred = () => {
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => (release = resolve));
+    return { done, release };
+  };
+  for (const voidWhileWaiting of [
+    () => {
+      clock.now = 9_000; // a slow native check finishes long after the bound
+    },
+    () => {
+      permissionWait.listener!(); // a human wait settled meanwhile
+    },
+  ]) {
+    clock.now = 0;
+    const first = deferred();
+    const check = vi.fn().mockReturnValueOnce(first.done).mockResolvedValue(undefined);
+    await withWorkspaceCheckScope(async () => {
+      const owner = reuseCredentialCheck({ id: 2 }, live(), check, 5_000);
+      clock.now = 4_999;
+      const joined = reuseCredentialCheck({ id: 2 }, live(), check, 5_000);
+      voidWhileWaiting();
+      first.release();
+      await expect(owner).resolves.toEqual({ reused: false });
+      await expect(joined).resolves.toEqual({ reused: false });
+    });
+    expect(check).toHaveBeenCalledTimes(2);
+  }
 });
 
 it('never reuses a failed credential verification and is not voided by workspace writes', async () => {

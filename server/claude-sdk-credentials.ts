@@ -2,6 +2,7 @@ import type { OrdinaryLocalVertexCustody } from '@mitzo/protocol';
 import { VertexAdcCustody } from './ordinary-local-vertex-custody.js';
 import { ClaudeSubscriptionCustody } from './claude-subscription-custody.js';
 import { AnthropicApiCustody } from './anthropic-api-custody.js';
+import { isDeepStrictEqual } from 'node:util';
 import { reuseCredentialCheck } from './workspace-check-scope.js';
 type Snapshot = OrdinaryLocalVertexCustody['credentialAuthority'];
 export async function claudeSdkInferenceEnvironment(
@@ -48,9 +49,13 @@ export async function verifyClaudeSdkCredentialsInRequest(
     env,
     signIn: await credential.signInStamp(env),
   };
-  await reuseCredentialCheck(identity, signal, () =>
+  const { reused } = await reuseCredentialCheck(identity, signal, () =>
     verifyClaudeSdkCredentials(credential, env, signal),
   );
+  // A reused result is accepted only if the sign-in did not change while this
+  // caller waited for it; otherwise verify natively now.
+  if (reused && !isDeepStrictEqual(await credential.signInStamp(env), identity.signIn))
+    await verifyClaudeSdkCredentials(credential, env, signal);
   credential.assertCurrent(env);
   signal.throwIfAborted();
 }

@@ -1,15 +1,23 @@
 import {
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
+
+// Captures sanitized diagnostics; every other logger method is a no-op.
+const { warn } = vi.hoisted(() => ({ warn: vi.fn() }));
+vi.mock('../logger.js', () => ({
+  createLogger: () => new Proxy({}, { get: (_target, key) => (key === 'warn' ? warn : () => {}) }),
+}));
 import { AnthropicApiCustody } from '../anthropic-api-custody.js';
 import { verifyClaudeSdkCredentialsInRequest } from '../claude-sdk-credentials.js';
 import { ClaudeSubscriptionCustody } from '../claude-subscription-custody.js';
@@ -125,6 +133,49 @@ it('fails closed on a replaced config root even after a successful check in the 
     ).rejects.toMatchObject({ reason: 'custody_changed' });
   });
   expect(f.nativeRuns()).toBe(1);
+});
+
+it.each(['.claude.json', '.credentials.json'])(
+  'never reuses a check while %s is a symlink, whose target lstat would not track',
+  async (name) => {
+    const f = fixture();
+    const target = join(f.root, `target-${name}`);
+    writeFileSync(target, JSON.stringify({ oauthAccount: { emailAddress: 'a@example.test' } }));
+    symlinkSync(target, join(f.config, name));
+    await withWorkspaceCheckScope(async () => {
+      await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+      writeFileSync(target, JSON.stringify({ oauthAccount: { emailAddress: 'b@example.test' } }));
+      await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    });
+    expect(f.nativeRuns()).toBe(2);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(/not a regular file/),
+      expect.objectContaining({ code: 'claude_sign_in_stamp_not_regular' }),
+    );
+  },
+);
+
+it('reports an unexpected account-file read failure and does not reuse its check', async () => {
+  const f = fixture();
+  const account = join(f.config, '.claude.json');
+  writeFileSync(account, '{"oauthAccount":{}}', { mode: 0o600 });
+  chmodSync(account, 0o000);
+  await withWorkspaceCheckScope(async () => {
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+  });
+  expect(f.nativeRuns()).toBe(2);
+  expect(warn).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      code: 'claude_sign_in_stamp_read_failed',
+      stage: 'claude_sign_in_stamp',
+      errorCode: 'EACCES',
+    }),
+  );
+  // Sanitized: no path or file content in the diagnostic.
+  expect(JSON.stringify(warn.mock.calls)).not.toContain(f.root);
+  chmodSync(account, 0o600);
 });
 
 it('never reuses API-key custody verification', async () => {

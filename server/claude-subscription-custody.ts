@@ -1,10 +1,11 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, realpathSync, type BigIntStats } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { createLogger } from './logger.js';
 import { z } from 'zod';
 import {
   ClaudeSubscriptionCustodySchema,
@@ -12,6 +13,7 @@ import {
 } from '@mitzo/protocol';
 
 const execute = promisify(execFile);
+const log = createLogger('claude-subscription-custody');
 type SignInFailureReason =
   | 'custody_changed'
   | 'identity_mismatch'
@@ -130,25 +132,67 @@ const ACCOUNT_FILE_MAX_BYTES = 32 * 1024 * 1024;
  * share a single asynchronous read (the file can be several MB and the CLI
  * rewrites it on every session start, so it must not block the event loop). */
 const accountCache = new Map<string, { stat: string; account: Promise<string> }>();
-const unreadableAccount = () => `unreadable:${randomUUID()}`;
+/** A value that never equals any other: its check is never reused. */
+const neverMatches = (why: string) => `${why}:${randomUUID()}`;
+/** Sign-in stamp diagnostics reported once per process and kind; the stamp only
+ * decides whether a native check may be reused, so repeats would be noise. */
+const reportedStampIssues = new Set<string>();
+function reportStampIssue(code: string, errorCode: string | undefined, message: string) {
+  const key = `${code}:${errorCode ?? ''}`;
+  if (reportedStampIssues.has(key)) return;
+  reportedStampIssues.add(key);
+  log.warn(message, { code, stage: 'claude_sign_in_stamp', errorCode });
+}
+const errorCodeOf = (error: unknown) => {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string' && /^E[A-Z0-9]{2,20}$/.test(code) ? code : undefined;
+};
+/** Stat identity of a sign-in file: `null` when absent. Anything but a regular
+ * file (a symlink, whose target lstat would not track) never matches, so a
+ * check stamped with it is never reused. An unexpected stat failure refuses
+ * with its cause retained. */
+function signInFileStamp(path: string): string | null {
+  let stat: BigIntStats;
+  try {
+    stat = lstatSync(path, { bigint: true });
+  } catch (error) {
+    if (errorCodeOf(error) === 'ENOENT') return null;
+    reportStampIssue(
+      'claude_sign_in_stamp_stat_failed',
+      errorCodeOf(error),
+      'Claude sign-in file could not be inspected',
+    );
+    throw new ClaudeSubscriptionSignInError('custody_changed', { cause: error });
+  }
+  if (!stat.isFile()) {
+    reportStampIssue(
+      'claude_sign_in_stamp_not_regular',
+      undefined,
+      'Claude sign-in file is not a regular file; its sign-in check is never reused',
+    );
+    return neverMatches('not-regular');
+  }
+  return [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(':');
+}
 /** Digest of the `oauthAccount` entry of `.claude.json`: `null` when absent,
- * a unique marker when the file is too large or cannot be read or parsed (for
- * example while another process rewrites it), so such a read never matches. */
-async function signedInAccount(
-  path: string,
-  stamp: (path: string) => string[] | null,
-): Promise<string | null> {
-  const stat = stamp(path);
-  if (!stat) {
+ * a value that never matches when the file is not regular, too large, or
+ * cannot be read or parsed (a parse failure is expected while another process
+ * rewrites it; other read failures are also reported). */
+async function signedInAccount(path: string): Promise<string | null> {
+  const key = signInFileStamp(path);
+  if (key === null) {
     accountCache.delete(path);
     return null;
   }
-  const key = stat.join(':');
-  const cached = accountCache.get(path);
-  if (cached?.stat === key) return cached.account.catch(unreadableAccount);
-  if (BigInt(stat[1]!) > ACCOUNT_FILE_MAX_BYTES) {
+  if (key.startsWith('not-regular:')) {
     accountCache.delete(path);
-    return unreadableAccount();
+    return key;
+  }
+  const cached = accountCache.get(path);
+  if (cached?.stat === key) return cached.account.catch(() => neverMatches('unreadable'));
+  if (BigInt(key.split(':')[1]!) > ACCOUNT_FILE_MAX_BYTES) {
+    accountCache.delete(path);
+    return neverMatches('too-large');
   }
   const entry = {
     stat: key,
@@ -162,9 +206,16 @@ async function signedInAccount(
   accountCache.set(path, entry);
   try {
     return await entry.account;
-  } catch {
+  } catch (error) {
     if (accountCache.get(path) === entry) accountCache.delete(path);
-    return unreadableAccount();
+    // Partial JSON or a file replaced mid-read is the expected concurrent rewrite.
+    if (!(error instanceof SyntaxError) && errorCodeOf(error) !== 'ENOENT')
+      reportStampIssue(
+        'claude_sign_in_stamp_read_failed',
+        errorCodeOf(error),
+        'Claude account file could not be read; its sign-in check is not reused',
+      );
+    return neverMatches('unreadable');
   }
 }
 function configured(env: Readonly<NodeJS.ProcessEnv>) {
@@ -264,17 +315,8 @@ export class ClaudeSubscriptionCustody {
   async signInStamp(env: Readonly<NodeJS.ProcessEnv>) {
     this.assertCurrent(env);
     const root = this.retained.config.path;
-    const stamp = (path: string) => {
-      try {
-        const stat = lstatSync(path, { bigint: true });
-        return [String(stat.ino), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)];
-      } catch (error) {
-        if ((error as { code?: unknown }).code === 'ENOENT') return null;
-        throw unavailable();
-      }
-    };
-    const credentials = stamp(join(root, '.credentials.json'));
-    const account = await signedInAccount(join(root, '.claude.json'), stamp);
+    const credentials = signInFileStamp(join(root, '.credentials.json'));
+    const account = await signedInAccount(join(root, '.claude.json'));
     this.assertCurrent(env);
     return { account, credentials };
   }

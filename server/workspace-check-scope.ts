@@ -193,9 +193,12 @@ export async function reuseCredentialCheck(
   signal: AbortSignal,
   check: () => Promise<void>,
   maxAgeMs = CREDENTIAL_CHECK_MAX_AGE_MS,
-): Promise<void> {
+): Promise<{ reused: boolean }> {
   const scope = storage.getStore();
-  const physical = () => tallyCredentialCheck(check);
+  const physical = async () => {
+    await tallyCredentialCheck(check);
+    return { reused: false };
+  };
   if (!scope || scope.closed) return physical();
   const started = generation;
   const key = `${started}\u0000${recordDigest(identity)}`;
@@ -205,14 +208,20 @@ export async function reuseCredentialCheck(
   } else if (existing) {
     try {
       await abandonOnAbort(existing.promise, signal);
-      tallyCredentialCheckReused();
-      return;
     } catch (error) {
       if (signal.aborted || !existing.signal.aborted) throw error;
       return physical();
     }
+    // The shared check may have run past the age bound, or been voided, while
+    // this caller waited for it: such a result is not reused.
+    if (performance.now() - existing.at <= maxAgeMs && generation === started && !scope.closed) {
+      tallyCredentialCheckReused();
+      return { reused: true };
+    }
+    signal.throwIfAborted();
+    return physical();
   }
-  const promise = physical();
+  const promise = tallyCredentialCheck(check);
   scope.credentials.set(key, { promise, signal, at: performance.now() });
   try {
     await promise;
@@ -221,4 +230,5 @@ export async function reuseCredentialCheck(
     scope.credentials.delete(key);
     throw error;
   }
+  return { reused: false };
 }
