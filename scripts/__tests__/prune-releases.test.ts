@@ -2,7 +2,11 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { pruneReleases, releaseRetentionDisabled } from '../prune-releases.mjs';
+import {
+  pruneReleases,
+  releaseRetentionDisabled,
+  runtimeDeclarationReferences,
+} from '../prune-releases.mjs';
 
 let root: string | undefined;
 afterEach(async () => {
@@ -115,6 +119,36 @@ it('journals every pruned release with reason, policy and bytes freed', async ()
     }),
   ]);
   expect(journal[0].freedBytes).toBeGreaterThanOrEqual(4096);
+});
+
+it('keeps a release whose runtime declarations the canonical .env still selects', async () => {
+  const dir = await releases([
+    'main-000000000001',
+    'main-000000000002',
+    'main-000000000003',
+    'main-000000000004',
+  ]);
+  const envFile = join(dir, 'canonical.env');
+  await writeFile(
+    envFile,
+    [
+      `MITZO_ORDINARY_LOCAL_CODEX_TARGET_FILE=${dir}/main-000000000001/.runtime-targets/old/codex.json`,
+      `MITZO_ORDINARY_LOCAL_CODEX_TARGET_FILE="${dir}/main-000000000002/.runtime-targets/r/codex.json"`,
+      // Only effective declaration values pin a release; other paths never do.
+      `MITZO_OPENSHELL_POLICY=${dir}/main-000000000003/policy.yaml`,
+      '',
+    ].join('\n'),
+  );
+  expect([...(await runtimeDeclarationReferences(dir, envFile))]).toEqual(['main-000000000002']);
+  const result = await pruneReleases({
+    root: dir,
+    live: join(dir, 'main-000000000004'),
+    previous: join(dir, 'main-000000000003'),
+    inUse: async () => new Set(),
+    configured: (root: string) => runtimeDeclarationReferences(root, envFile),
+  });
+  expect(result.reasons['main-000000000002']).toBe('runtime-config');
+  expect(result.pruned).toEqual(['main-000000000001']);
 });
 
 it('honours MITZO_RELEASE_RETENTION=off from the process or the runtime .env', async () => {
