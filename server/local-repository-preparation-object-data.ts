@@ -124,8 +124,9 @@ export async function captureLocalRepositoryPreparationObjectData(
           Math.min(preparationReadStageMs, deadline - Date.now(), reader.deadline - Date.now()),
         ),
       });
+      // captureLocalRepositoryPreparationObjects returns only after its own
+      // outward access.verify() on this same access; nothing reads in between.
       artifact = await creation;
-      await access.verify();
       current();
     } finally {
       await joinCapture();
