@@ -157,7 +157,6 @@ import {
   seatLedgerHealth,
   type AccountBinding,
   type ServiceHealthPayload,
-  type StoredSeatLedgerName,
 } from '@mitzo/protocol';
 import { SymposiumReviewActionAuthority } from './symposium-review-action-authority.js';
 import { createSymposiumSuccessorFixAuthority } from './symposium-artifact-successor-authority.js';
@@ -203,12 +202,8 @@ import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
 import { launchRequester } from './session-launch-store.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
-import { needsYouView } from './seat-needs-you.js';
 import {
-  chatRuntimeState,
   createSeatPrFeed,
-  mergeReadyItems,
-  withWorkerRuntime,
   MERGE_READY_EVIDENCE_MS,
   type SeatChatRuntimeSource,
   type SeatPrFeed,
@@ -221,14 +216,11 @@ import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
 import { sessionSeatRetired } from './seat-retired-chats.js';
-import {
-  orphanedPrItems,
-  SeatWorkerRetirementService,
-  type SeatWorkerRetirementPorts,
-} from './seat-worker-retirement.js';
+import { SeatWorkerRetirementService } from './seat-worker-retirement.js';
+import { createSeatRuntimeViews } from './seat-runtime-views.js';
 import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
 import { installSeatTermGuard } from './seat-term-guard.js';
-import { heldWorkerItems, type SeatRotationService } from './seat-rotation.js';
+import type { SeatRotationService } from './seat-rotation.js';
 import type { SessionPromptService } from './session-prompt-service.js';
 import { installSeatLedgerRuntime } from './session-ledger-tools.js';
 import { unifiedInboxRouter } from './unified-inbox-routes.js';
@@ -6292,12 +6284,16 @@ const scheduleSeatFeedSync = (delayMs = 1000) => {
   seatFeedSyncTimer.unref?.();
 };
 scheduleSeatFeedSync(5000);
-const seatLedgerView = (seatId: string, ledger: StoredSeatLedgerName) =>
-  withWorkerRuntime(seatStore, seatChatRuntime, seatId, seatStore.ledger(seatId, ledger));
-/** Idle worker retirement and orphaned PRs (seat-worker-retirement.ts). */
-const seatRetirementPorts: SeatWorkerRetirementPorts = {
+// Needs you, the Workers ledger and worker retirement (seat-runtime-views.ts):
+// one indexed runtime snapshot per seat read, Needs you derivation or sweep.
+// The overview behind `activity` is a full recompute, so reading it once per
+// worker cost seconds per seat read from deploy-10 (15 Dec 2026).
+const seatRuntimeViews = createSeatRuntimeViews({
   seats: seatStore,
-  state: (chatId) => chatRuntimeState(seatChatRuntime, chatId),
+  runtime: { ...seatChatRuntime, activities: () => overviewEmitter?.getSnapshot() ?? [] },
+  inbox: notificationCenter,
+  sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+  watchCurrent: seatWatchCurrent,
   watches: (chatId) =>
     eventStore.prMonitor
       .list('ordinary:user', chatId)
@@ -6313,55 +6309,31 @@ const seatRetirementPorts: SeatWorkerRetirementPorts = {
       .list(chatId)
       .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status)).length;
   },
-  // Requests waiting on the operator (Inbox approvals, questions, timers to
-  // resume); the seat-derived PR items are about rows, not decisions.
-  needsYouChats: (seatId) =>
-    new Set(
-      seatNeedsYou(seatId, 'seat')
-        .items.filter((item) => item.kind !== 'merge_ready' && item.kind !== 'orphaned_prs')
-        .flatMap((item) => (item.chat ? [item.chat.id] : [])),
-    ),
+  blockedTimers: (seatId) => {
+    try {
+      return peekSessionPrompts()?.resumableTimers() ?? [];
+    } catch (error) {
+      // Requests still load; the missing resume item is reported, not hidden.
+      log.warn('Blocked timers unavailable for Needs you', {
+        stage: 'needs_you',
+        code: 'session_timers_unavailable',
+        seatId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+  },
+  diskFloor: () => currentDiskFloor(),
   changed: () => {
     sseRegistry.broadcast('seats_changed', {});
     // A closed worker row or a moved owner changes what the Merge queue feeds.
     scheduleSeatFeedSync();
   },
-};
-const seatNeedsYou = (seatId: string, scope: 'all' | 'seat') =>
-  needsYouView({
-    seatId,
-    seats: seatStore,
-    inbox: notificationCenter,
-    sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
-    seatItems: ({ termChats, workerChats, now }) =>
-      mergeReadyItems({
-        seatId,
-        seats: seatStore,
-        runtime: seatChatRuntime,
-        watchCurrent: seatWatchCurrent,
-        termChats,
-        workerChats,
-        now,
-      }),
-    orphanedItems: (now) => orphanedPrItems({ seatId, ports: seatRetirementPorts, now }),
-    heldItems: (now) => heldWorkerItems({ seats: seatStore, seatId, now }),
-    blockedTimers: () => {
-      try {
-        return peekSessionPrompts()?.resumableTimers() ?? [];
-      } catch (error) {
-        // Requests still load; the missing resume item is reported, not hidden.
-        log.warn('Blocked timers unavailable for Needs you', {
-          stage: 'needs_you',
-          code: 'session_timers_unavailable',
-          seatId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return [];
-      }
-    },
-    diskFloor: () => currentDiskFloor(),
-    scope,
-  });
+});
+const seatLedgerView = seatRuntimeViews.ledgerView;
+/** Idle worker retirement and orphaned PRs (seat-worker-retirement.ts). */
+const seatRetirementPorts = seatRuntimeViews.retirementPorts;
+const seatNeedsYou = seatRuntimeViews.needsYou;
 const seatSnapshotSink: SeatSnapshotSink = (input) => {
   const artifacts = new TelosArtifactStore(telosDatabasePath());
   try {
@@ -6469,6 +6441,7 @@ mountObservedRouter(
     operatorAuth: operatorAuthMiddleware,
     items: seatTelosItemPort,
     ledgerView: seatLedgerView,
+    runtimeScope: seatRuntimeViews.runtimeScope,
     changed: () => {
       sseRegistry.broadcast('seats_changed', {});
       scheduleSeatFeedSync();
