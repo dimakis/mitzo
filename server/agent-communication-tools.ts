@@ -2,10 +2,17 @@ import { retainCallbackOutcome, copyCallbackOutcome } from './turn-callbacks.js'
 import { z } from 'zod';
 import { waitForChange } from './wait-for-change.js';
 import { routeSeatSend, SeatWorkerRotatingError } from './seat-term-guard.js';
-import { isDeepStrictEqual } from 'node:util';
-import { AgentMessageSendSchema, agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
+import {
+  AgentMessageSendSchema,
+  agentMessagePrompt,
+  type AgentMessage,
+  type ToolFailure,
+} from '@mitzo/protocol';
+import { agentMessageApprovalRefusal } from './agent-communication-permission.js';
+
 import {
   checkSkillPolicy,
+  effectivePermissionMode,
   throwIfApprovalExpired,
   expiredApprovalToolResult,
   type ManagedSession,
@@ -232,6 +239,9 @@ interface Owners {
     behavior: string;
     updatedInput?: unknown;
     message?: string;
+    decisionClassification?: unknown;
+    denialCause?: unknown;
+    failure?: ToolFailure;
     assertCurrent?(): void;
   }>;
   /** The installed native owner starts its existing queue; never acknowledges
@@ -311,6 +321,26 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'The original signed sender authority changed.',
           );
       };
+      /** The login recorded in a cold local Claude chat's durable custody. The
+       * read throws when the record is invalid or no longer matches the chat
+       * (cwd, workspace or runtime binding changed). Such a record proves no
+       * ownership, so only that chat is refused as recipient_unavailable: list
+       * omits it and its retained receipts stay readable, instead of the raw
+       * store error failing the whole operation for every peer. */
+      const retainedClaudeCustodyLogin = (conversationId: string) => {
+        try {
+          return owners.events.getOrdinaryLocalVertexCustody(conversationId)?.authSessionId;
+        } catch (error) {
+          // The record holds login ids; log only the bounded failure class.
+          log.warn('Cold Claude chat custody unreadable; treating it as unavailable', {
+            code: 'recipient_custody_unavailable',
+            stage: 'recipient_custody',
+            conversationId,
+            errorName: error instanceof Error ? error.name : typeof error,
+          });
+          return undefined;
+        }
+      };
       const eligible = (conversationId: string) => {
         const meta = owners.events.getSession(conversationId);
         const binding = owners.events.getSessionRuntimeBinding(conversationId);
@@ -328,11 +358,19 @@ export function sessionAgentCommunicationTools(owners: Owners) {
                 owners.native.readHostCustody(conversationId, meta.accountBinding)?.authSessionId,
                 captured.auth.id,
               )
-            : !ordinaryOperatorsShareIdentity(
-                owners.registry.findBySessionId(conversationId)?.session.ordinaryRuntimeOwner
-                  ?.authSessionId,
-                captured.auth.id,
-              ))
+            : // A local Claude chat whose runtime ended (for example when the
+              // login that admitted it expired) keeps its durable custody. It is
+              // listed as recipient_not_live, as a cold Codex chat is, instead
+              // of vanishing from the list and being refused as another
+              // operator's chat. Sends still require a live owner below.
+              !liveOwner &&
+                binding.harness.implementation === 'claude-sdk' &&
+                binding.execution.location === 'local'
+              ? !ordinaryOperatorOwnsConversation(
+                  retainedClaudeCustodyLogin(conversationId),
+                  captured.auth.id,
+                )
+              : !ordinaryOperatorsShareIdentity(liveOwner?.authSessionId, captured.auth.id))
         )
           throw new AgentCommunicationError(
             conversationId === owners.conversationId
@@ -345,6 +383,14 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           );
         return meta;
       };
+      /** An owned chat whose runtime is not running, distinct from another
+       * operator's chat, so the sender knows what would make it reachable. */
+      const recipientNotLive = () =>
+        new AgentCommunicationError(
+          'recipient_not_live',
+          'capability',
+          'The recipient chat is not running: its runtime ended (for example after a sign-in expired) or it was never opened. Nothing was sent. The operator must open it and send a message before it accepts peer messages.',
+        );
       const liveRecipient = (conversationId: string) => {
         const target = owners.registry.findBySessionId(conversationId);
         const driver = target?.session.ordinaryRuntimeOwner;
@@ -659,32 +705,27 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           );
         }
         eligible(input.recipientConversationId);
-        if (!liveRecipient(input.recipientConversationId))
-          throw new AgentCommunicationError(
-            'recipient_unavailable',
-            'ownership',
-            'The recipient has no current live owner. Open it explicitly before sending a new message.',
-          );
+        if (!liveRecipient(input.recipientConversationId)) throw recipientNotLive();
         assertSupported(input.recipientConversationId);
+        // Ask is a read-only ceiling: a send is refused without a card, so name
+        // that instead of a generic denial. Agent and Auto decide as before.
+        if (effectivePermissionMode(owners.session) === 'ask')
+          throw new AgentCommunicationError(
+            'sender_ask_mode',
+            'approval',
+            'This chat is in Ask mode, which only allows read-only tools. Ask the operator to switch it to Agent or Auto to send peer messages.',
+            { reason: 'ask_mode' },
+          );
         const permission = await owners.approve(input, signal);
         current();
         throwIfApprovalExpired(permission);
-        if (permission.behavior !== 'allow' || !isDeepStrictEqual(permission.updatedInput, input))
-          throw new AgentCommunicationError(
-            'approval_denied',
-            'approval',
-            'The exact peer message was not approved.',
-          );
+        const refusal = agentMessageApprovalRefusal(permission, input);
+        if (refusal) throw refusal;
         await owners.assertRuntimeCurrent();
         current();
         permission.assertCurrent?.();
         eligible(input.recipientConversationId);
-        if (!liveRecipient(input.recipientConversationId))
-          throw new AgentCommunicationError(
-            'recipient_unavailable',
-            'ownership',
-            'The recipient has no current live owner. Open it explicitly before sending a new message.',
-          );
+        if (!liveRecipient(input.recipientConversationId)) throw recipientNotLive();
         assertSupported(input.recipientConversationId);
         effectsStarted = true;
         const message = owners.events.agentCommunication.reserve(

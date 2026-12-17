@@ -11,7 +11,7 @@ import type { ToolTier } from './tool-tiers.js';
 import { isDeepStrictEqual } from 'node:util';
 import { recordPermissionAudit } from './permission-audit.js';
 import { createLogger } from './logger.js';
-import { expiredApprovalResult } from './approval-outcome.js';
+import { expiredApprovalResult, type ApprovalPermissionResult } from './approval-outcome.js';
 export { PERMISSION_EXPIRED_MESSAGE } from './approval-outcome.js';
 const log = createLogger('permissions');
 
@@ -466,17 +466,15 @@ export function denyPendingBySession(sessionId: string): number {
   for (const [permId, entry] of pending) {
     if (entry.sessionId === sessionId) {
       pending.delete(permId);
-      applyPendingResult(
-        entry,
-        permId,
-        {
-          behavior: 'deny',
-          message: 'Session taken over by another device',
-          decisionClassification: 'user_reject',
-        },
-        undefined,
-        'cancelled',
-      );
+      // Not the operator's decision on this card: name it so wrappers do not
+      // report it as an operator denial.
+      const takeover: ApprovalPermissionResult = {
+        behavior: 'deny',
+        message: 'Session taken over by another device',
+        decisionClassification: 'user_reject',
+        denialCause: 'session_takeover',
+      };
+      applyPendingResult(entry, permId, takeover, undefined, 'cancelled');
       denied++;
     }
   }

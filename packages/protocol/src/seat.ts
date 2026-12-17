@@ -144,6 +144,35 @@ export const DEFAULT_SEAT_WORKER_ROTATION_POLICY: SeatWorkerRotationPolicy = {
   contextPercent: SEAT_WORKER_ROTATION_CONTEXT_PERCENT,
 };
 
+/**
+ * Worker retirement policy (term 8 of the Mitzo seat, relaying Dimitri's
+ * 10 Dec 2026 ask to "get rid of superseded sessions from the workers list").
+ * `auto`: a worker that is not running a turn, owns no open PR (no merge-queue
+ * row, no running PR Watch), has no live timer and has been quiet for
+ * `idleMinutes` leaves the Workers ledger with a lineage record. An offline
+ * worker that still owns open PRs after that long hands each to a live member
+ * watching it, or is named in Needs you. `off`: workers stay until removed.
+ */
+export const SeatWorkerRetirementPolicy = z.strictObject({
+  mode: z.enum(['auto', 'off']),
+  idleMinutes: z
+    .number()
+    .int()
+    .min(30)
+    .max(7 * 24 * 60),
+  /**
+   * Names the operator goes by in Workers rows (for example a first name). A
+   * worker whose `nextStep.who` is exactly one of these, or "operator",
+   * "user" or "you", waits on the operator and is never retired.
+   */
+  operatorNames: z.array(z.string().trim().min(1).max(80)).max(10).optional(),
+});
+export type SeatWorkerRetirementPolicy = z.infer<typeof SeatWorkerRetirementPolicy>;
+export const DEFAULT_SEAT_WORKER_RETIREMENT_POLICY: SeatWorkerRetirementPolicy = {
+  mode: 'auto',
+  idleMinutes: 120,
+};
+
 export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
 // Telos ids: 16-hex feature and child ids, and UUID outcome ids.
@@ -186,6 +215,7 @@ export const SeatCreateInput = z.strictObject({
   readableLabels: z.array(SeatLabel).min(1).max(SEAT_LABELS.length).optional(),
   rotation: SeatRotationPolicy.optional(),
   workerRotation: SeatWorkerRotationPolicy.optional(),
+  workerRetirement: SeatWorkerRetirementPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
   charter: SeatCharterText.nullable().optional(),
@@ -207,6 +237,8 @@ export const SeatUpdateInput = z.strictObject({
   rotation: SeatRotationPolicy.optional(),
   /** Worker rotation policy; choosing the default goes back to following it. */
   workerRotation: SeatWorkerRotationPolicy.optional(),
+  /** Worker retirement policy; choosing the default goes back to following it. */
+  workerRetirement: SeatWorkerRetirementPolicy.optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
   /** Term charter; null restores the built-in default. */
@@ -341,6 +373,8 @@ export interface SeatWorkerRuntime {
   context: ChatContextReading | null;
   telosItemId: string | null;
   prs: string[];
+  /** Chats this worker continues, nearest first (its rotation lineage). */
+  predecessors: string[];
 }
 /**
  * Decisions always link to the user's source message. `why` is the reason the
@@ -503,6 +537,8 @@ export interface SeatRecord {
   rotation: SeatRotationPolicy;
   /** How the seat rotates its workers (the default unless the operator chose). */
   workerRotation: SeatWorkerRotationPolicy;
+  /** When idle workers leave the Workers ledger (the default unless the operator chose). */
+  workerRetirement: SeatWorkerRetirementPolicy;
   /** Optional Symposium profile the seat's terms start with. */
   symposiumProfileId: string | null;
   /** Position in Today, Chats and the seat lists (0 first). */
@@ -558,7 +594,12 @@ export interface SeatBindingRequest {
   reason: string;
   predecessors: SeatPredecessorInput[];
   requestedAt: number;
-  status: 'pending' | 'approved' | 'declined';
+  /**
+   * `already_bound`: the chat already held the binding when it asked, or came
+   * to hold it another way (a seat proposal, an operator registration, a
+   * handover) while the request waited; no operator decision is needed.
+   */
+  status: 'pending' | 'approved' | 'declined' | 'already_bound';
   decidedAt: number | null;
   /** Term number or workers revision the approval created. */
   result: { term?: number; workersRevision?: number } | null;
@@ -580,8 +621,20 @@ export interface NeedsYouItem {
    * resume: timers Mitzo stopped retrying, offered as one operator resume.
    * disk: free space is below the floor, so new chats, workspaces and sub-agents are refused.
    * merge_ready: gate-ready merge-queue PRs whose owner chat is offline or idle.
+   * orphaned_prs: open PRs owned by a worker offline past the seat's idle
+   *   period, with no live member watching them to take them over.
+   * worker_held: a worker held for its rotation for 15 min or more while its
+   *   successor cannot start; `cancel` ends the rotation and releases it.
    */
-  kind: 'approval' | 'question' | 'inbox' | 'resume' | 'disk' | 'merge_ready';
+  kind:
+    | 'approval'
+    | 'question'
+    | 'inbox'
+    | 'resume'
+    | 'disk'
+    | 'merge_ready'
+    | 'orphaned_prs'
+    | 'worker_held';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -617,6 +670,8 @@ export interface NeedsYouItem {
   };
   /** kind `disk` only: the live reading and the page showing what can be reclaimed. */
   disk?: { freeBytes: number; floorBytes: number; href: string };
+  /** kind `worker_held` only: POST `path` (operator) to cancel the rotation. */
+  cancel?: { method: 'POST'; path: string };
   /**
    * kind `question` only: its live card expired before anyone answered it.
    * Answer it in the chat; it stays here until dismissed in Inbox.
@@ -632,7 +687,7 @@ export interface NeedsYouView {
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
-  unavailable?: Array<'merge_ready'>;
+  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;
@@ -965,6 +1020,8 @@ export type SeatWorkerFlushOutcome = 'fresh' | 'stale' | 'skipped';
  * planned: handover built, nothing created yet.
  * launching: the new chat is being prepared (its launch identity is retained).
  * term_committed: the new chat holds the seat; check-ins may not have moved yet.
+ * worker_committed (workers only): the successor is the worker (row, lineage and
+ *   Merge queue owners moved in one transaction); moves may not have landed yet.
  * completed: check-ins, PR Watch and routing follow the new term.
  * superseded: another term took the seat first; this rotation holds nothing.
  */
@@ -974,6 +1031,7 @@ export const SeatRotationState = z.enum([
   'planned',
   'launching',
   'term_committed',
+  'worker_committed',
   'completed',
   'superseded',
 ]);
@@ -992,6 +1050,8 @@ export interface SeatRotationMoves {
   prPendingSince?: number | null;
   /** An Incident is open for a PR Watch move that stayed pending. */
   prIncident?: boolean;
+  /** Worker rotations: the flush Incident was resolved by the successor's first report. */
+  flushResolved?: boolean;
 }
 export interface SeatRotationReceipt {
   /** Handover id shown in the new chat: h-<first 8 hex of the rotation id>. */
@@ -1012,6 +1072,16 @@ export interface SeatRotationReceipt {
    * admitted (its turn is the chat's own), or recorded with a failure. */
   handover: 'accepted' | 'admitted' | 'failed';
   moves: SeatRotationMoves;
+  /** Absent on term receipts recorded before worker rotation. */
+  subject?: 'term' | 'worker';
+  /** Worker rotations: who handed over to whom, and how the flush went.
+   * fromTerm/toTerm then hold the worker generations. */
+  worker?: {
+    fromChatId: string;
+    toChatId: string;
+    role: string;
+    flush: SeatWorkerFlushOutcome;
+  };
 }
 /** What a rotation replaces: the seat's term, or one registered worker chat. */
 export type SeatRotationSubject = 'term' | 'worker';
@@ -1056,14 +1126,52 @@ export interface SeatRotationStatus {
   /** "Settle and continue" stays disabled until settling a stuck seat turn is supported. */
   settleAvailable: false;
 }
-/** A chat's place in a seat: the current term or a former (read-only) term. */
-export interface SeatChatRole {
+/**
+ * A chat's place in a seat: the current term, a former (read-only) term, or a
+ * former worker that left the Workers ledger through a rotation (with its
+ * successor) or retirement. Current workers have no chat role.
+ */
+export type SeatChatRole =
+  | {
+      seat: string;
+      title: string;
+      role: 'term' | 'former_term';
+      term: number;
+      currentTerm: number | null;
+      currentChatId: string | null;
+    }
+  | {
+      seat: string;
+      title: string;
+      role: 'former_worker';
+      retirement: SeatWorkerRetirement;
+      currentTerm: number | null;
+      currentChatId: string | null;
+    };
+/** Why a worker left the Workers ledger: rotated to a successor, or retired idle. */
+export type SeatWorkerRetirementReason = 'rotation' | 'idle';
+/** A worker's lineage record: it left the seat at `at`, continued by `successorChatId`. */
+export interface SeatWorkerRetirement {
   seat: string;
-  title: string;
-  role: 'term' | 'former_term';
-  term: number;
-  currentTerm: number | null;
-  currentChatId: string | null;
+  chatId: string;
+  successorChatId: string | null;
+  rotationId: string | null;
+  reason: SeatWorkerRetirementReason;
+  at: number;
+}
+/**
+ * A chat that left a seat's work: a former term or a retired worker. The
+ * default chat list leaves these out behind "Show retired" (decision 3 of
+ * docs/features/worker-rotation.md). An idle-retired worker used again after
+ * its retirement is listed as usual.
+ */
+export interface SessionSeatRetired {
+  seat: string;
+  seatTitle: string;
+  role: 'former_term' | 'former_worker';
+  /** The chat that continues its work, when there is one. */
+  successorChatId: string | null;
+  at: number;
 }
 /** Peer address that names a seat rather than one chat: `seat:<id>`. */
 export const SEAT_ADDRESS_PREFIX = 'seat:';

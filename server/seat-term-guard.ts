@@ -2,7 +2,7 @@ import type { SeatStore } from './seat-store.js';
 import { createLogger } from './logger.js';
 
 const log = createLogger('seat-term-guard');
-type GuardStore = Pick<SeatStore, 'chatRole' | 'routeRecipient' | 'workerHold'>;
+type GuardStore = Pick<SeatStore, 'chatRole' | 'routeRecipient' | 'workerHold' | 'isActiveMember'>;
 let seats: GuardStore | undefined;
 
 /** Composition installs the seat store; tests and tools run without it. */
@@ -102,6 +102,25 @@ export class SeatTermReadOnlyError extends Error {
 }
 
 /**
+ * Whether a chat is the current term or a registered worker of an active seat.
+ * An unreadable seat store is logged and treated as not a member, so ordinary
+ * chats keep their behavior.
+ */
+export function isActiveSeatMember(chatId: string): boolean {
+  try {
+    return seats?.isActiveMember(chatId) ?? false;
+  } catch (error) {
+    log.warn('Seat membership unavailable; treating the chat as ordinary', {
+      stage: 'seat_membership',
+      code: 'seat_store_unavailable',
+      chatId,
+      err: error,
+    });
+    return false;
+  }
+}
+
+/**
  * A former seat term is read-only history: new messages go to the seat's
  * current term, which the error names with a link. An unreadable seat store
  * never blocks ordinary chats; it is logged.
@@ -124,6 +143,17 @@ export function assertSeatTermWritable(chatId: string) {
       err: error,
     });
     return;
+  }
+  // A rotated worker is read-only: its successor continues the work. A worker
+  // retired while idle has no successor: it is an ordinary chat, and becomes
+  // a worker again once it runs a turn or reports (the retirement sweep).
+  if (role?.role === 'former_worker') {
+    const successor = role.retirement.successorChatId;
+    if (!successor) return;
+    throw new SeatTermReadOnlyError(
+      `This chat was a ${role.title} worker and was rotated. Continue in its successor: /chat/${successor}`,
+      successor,
+    );
   }
   if (role?.role !== 'former_term') return;
   throw new SeatTermReadOnlyError(

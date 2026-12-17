@@ -22,6 +22,7 @@ import { seatWorkerHeld } from '../seat-rotation-runtime.js';
 import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
 import { SessionPromptService, type SessionPromptPort } from '../session-prompt-service.js';
+import type { AuthSession } from '../interactive-auth-core.js';
 
 // Worker rotation S3a (docs/features/worker-rotation.md): triggers,
 // eligibility, the concurrency cap and the flush step, with fake ports.
@@ -83,6 +84,7 @@ beforeEach(() => {
     cancelFlush: vi.fn((deliveryId: string) => {
       if (flushStates.get(deliveryId) === 'pending') flushStates.set(deliveryId, 'refused');
     }),
+    closeChat: vi.fn(),
   };
   const ports: SeatRotationPorts = {
     seats,
@@ -93,7 +95,8 @@ beforeEach(() => {
       resume: vi.fn(),
     },
     observe,
-    authority: () => null,
+    // A current login: the successor could launch, so due workers flush.
+    authority: () => ({ id: 'login-1', expiresAt: Number.MAX_SAFE_INTEGER }) as AuthSession,
     handover: () => {
       throw new Error('no term rotation in these tests');
     },
@@ -217,7 +220,8 @@ describe('worker flush outcome', () => {
     report('w1', { lastReport: 'flushed' });
     flushStates.set(deliveryId, 'settled');
     await service.tick();
-    expect(seats.rotation(rotation.id).state).toBe('planned');
+    // Past the flush: the successor's launch follows (it never prepares here).
+    expect(seats.rotation(rotation.id).state).toBe('launching');
     expect(seats.workerFlush(rotation.id)?.outcome).toBe('fresh');
     expect(incident(rotation.id)).toBeUndefined();
     // Still held until the successor commits (S3b).
@@ -230,7 +234,8 @@ describe('worker flush outcome', () => {
     await service.tick();
     await service.tick();
     expect(seats.workerFlush(rotation.id)?.outcome).toBe('stale');
-    expect(seats.rotation(rotation.id).state).toBe('planned');
+    // Past the flush: the successor's launch follows (it never prepares here).
+    expect(seats.rotation(rotation.id).state).toBe('launching');
     expect(incident(rotation.id)?.data).toMatchObject({ status: 'open' });
     expect(String(incident(rotation.id)?.data.incident)).toContain('without a confirmed handover');
   });
@@ -288,19 +293,24 @@ describe('worker flush outcome', () => {
     expect(incident(rotation.id)).toBeUndefined();
     await service.tick();
     expect(incident(rotation.id)?.data).toMatchObject({ status: 'open' });
-    expect(seats.rotation(rotation.id).state).toBe('planned');
+    // Past the flush: the successor's launch follows (it never prepares here).
+    expect(seats.rotation(rotation.id).state).toBe('launching');
   });
 
   it('does not duplicate or fail on an Incident already written by an earlier pass', async () => {
     const { rotation, deliveryId } = await start();
     flushStates.set(deliveryId, 'failed');
     await service.tick();
-    const revision = seats.ledger('cos', 'incidents').revision;
+    const revision = incident(rotation.id)?.revision;
     // Replays the settle pass (restart before the transition was observed).
-    seats.updateRotation(rotation.id, 'planned', { state: 'flushing' });
+    seats.updateRotation(rotation.id, ['planned', 'launching'], {
+      state: 'flushing',
+      nextAttemptAt: null,
+    });
     await service.tick();
-    expect(seats.ledger('cos', 'incidents').revision).toBe(revision);
-    expect(seats.rotation(rotation.id).state).toBe('planned');
+    expect(incident(rotation.id)?.revision).toBe(revision);
+    // Past the flush: the successor's launch follows (it never prepares here).
+    expect(seats.rotation(rotation.id).state).toBe('launching');
   });
 
   it('is skipped, with an Incident, when the worker cannot run a turn', async () => {
@@ -309,7 +319,8 @@ describe('worker flush outcome', () => {
     });
     const { rotation } = await start();
     expect(seats.workerFlush(rotation.id)?.outcome).toBe('skipped');
-    expect(seats.rotation(rotation.id).state).toBe('planned');
+    // Past the flush: the successor's launch follows (it never prepares here).
+    expect(seats.rotation(rotation.id).state).toBe('launching');
     expect(incident(rotation.id)?.data).toMatchObject({ status: 'open' });
   });
 

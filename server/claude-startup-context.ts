@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { compileProjectInstructions } from './agent-context-compiler.js';
 import { KnowledgeRefreshPendingError } from './knowledge-last-known-good.js';
 import { observeLocalCodexPhase } from './local-codex-observation.js';
@@ -70,6 +71,24 @@ async function bounded<T>(
     clearTimeout(timer);
     parent.removeEventListener('abort', forward);
   }
+}
+
+/** The checkout's only instruction document is the exact AGENTS.md that the
+ * selected publication already delivers. The published copy supersedes the task
+ * checkout and is what receipts hash, so it is the one kept. Any other or
+ * differing document (another repository, task edits) is still delivered. */
+function publishedCopy(
+  project: { sources: { path: string }[]; included: { source: string; content: string }[] },
+  published: Record<string, { sha256: string }> | undefined,
+) {
+  const digest = published?.['AGENTS.md']?.sha256;
+  return (
+    !!digest &&
+    project.sources.length === 1 &&
+    project.included.length === 1 &&
+    project.included[0].source === 'AGENTS.md' &&
+    createHash('sha256').update(project.included[0].content).digest('hex') === digest
+  );
 }
 
 /** SDK consumer of existing context/publication owners. No source enrollment,
@@ -168,7 +187,7 @@ export function createClaudeStartupContext(owners: {
         });
       prepared = {
         text:
-          (project?.context.fullMarkdown
+          (project?.context.fullMarkdown && !publishedCopy(project.context, knowledge?.files)
             ? `\n\n# Project instructions\n${project.context.fullMarkdown}`
             : degradation.project
               ? `\n\n# Project instructions\nNot loaded for this turn: compiling them exceeded the ${budgets.projectMs} ms start-up budget. Read AGENTS.md or CLAUDE.md in the workspace before substantive work.`

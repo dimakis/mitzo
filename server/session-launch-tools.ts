@@ -25,6 +25,7 @@ import {
   type SessionLaunchScope,
 } from './session-launch-runtime.js';
 import type { SessionLaunchAuthority } from './session-launch-service.js';
+import { isActiveSeatMember } from './seat-term-guard.js';
 import {
   telosSessionLaunchDefinition,
   TelosSessionProposalResponseSchema,
@@ -95,6 +96,7 @@ export async function proposeTelosSession(
       ? null
       : await proposedSessionLaunchConfig(
           controller,
+          sourceSessionId,
           input.overrides,
           'telos',
           previous?.configuration,
@@ -124,6 +126,22 @@ export async function proposeTelosSession(
   });
 }
 
+/**
+ * Seat-proposed agents start in Auto (Dimitri, 10 Dec 2026: "Every CoS should
+ * start every agent in auto mode"). When a seat's current term or registered
+ * worker proposes a session without choosing a mode, the proposal defaults to
+ * auto; scope limits belong in the brief. An explicit mode is kept, the
+ * operator can still change it in review, and ordinary chats keep the saved
+ * default.
+ */
+export function seatMemberLaunchOverrides(
+  sourceSessionId: string,
+  overrides: StartSessionInput['overrides'],
+): StartSessionInput['overrides'] {
+  if (overrides?.mode !== undefined || !isActiveSeatMember(sourceSessionId)) return overrides;
+  return { ...overrides, mode: 'auto' };
+}
+
 /** Saved defaults plus agent overrides, with an edited account or named host
  * resolved to the Local Mac route New chat uses for that account. A retained
  * proposal (same requestId) keeps its configuration unchanged; only its
@@ -132,13 +150,14 @@ export async function proposeTelosSession(
  * is checked as an explicit choice. */
 async function proposedSessionLaunchConfig(
   controller: SessionLaunchController,
+  sourceSessionId: string,
   overrides: StartSessionInput['overrides'],
   scope: SessionLaunchScope,
   retained?: SessionLaunchConfig,
 ): Promise<{ configuration: SessionLaunchConfig; blocker: string | null }> {
   const configuration = resolveSessionLaunchConfig(
     controller.defaults.get('user').configuration ?? initialSessionLaunchConfig(),
-    overrides,
+    seatMemberLaunchOverrides(sourceSessionId, overrides),
   );
   const targetId = overrides?.runtime?.execution?.targetId;
   const route = await resolveSessionLaunchProposalRoute(configuration, {
@@ -255,6 +274,7 @@ export function sessionLaunchTools(options: {
       );
       const route = await proposedSessionLaunchConfig(
         controller,
+        options.sessionId,
         input.overrides,
         'session',
         previous?.configuration,

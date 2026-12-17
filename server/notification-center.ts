@@ -6,7 +6,11 @@ import type {
   PermissionRequest,
 } from '@mitzo/protocol';
 import { hasPending, onPermissionLifecycle } from './permissions.js';
-import { NotificationStore } from './notification-store.js';
+import {
+  NotificationStore,
+  isStoppedChatNotificationId,
+  stoppedChatNotificationId,
+} from './notification-store.js';
 import { createLogger } from './logger.js';
 import { registerPermissionNotificationOwner } from '@mitzo/harness';
 import * as ntfy from './notify.js';
@@ -310,6 +314,36 @@ export class NotificationCenter {
       expiresAt,
     });
   }
+  /** A chat stopped mid-turn: it needs the operator to continue (Needs you,
+   * pushed regardless of the completion preference). */
+  stoppedChat({
+    commandId,
+    ...input
+  }: {
+    sessionId: string;
+    commandId: string;
+    relatedSessionId?: string;
+    title: string;
+    body: string;
+  }): void {
+    this.publish({
+      ...input,
+      id: stoppedChatNotificationId(input.sessionId, commandId),
+      kind: 'session',
+      inbox: {
+        agent: 'mitzo',
+        tags: ['stopped-chat'],
+        category: 'alert',
+        severity: 'warning',
+        needsAttention: true,
+        status: 'open',
+      },
+    });
+  }
+  resolveStoppedChat(sessionId: string): void {
+    this.assertAvailable();
+    if (this.store.resolveStoppedChat(sessionId)) this.changed();
+  }
   /** A chat asks to become a CoS seat's term or worker (Ledger request_binding). */
   seatBindingRequest(input: {
     requestId: string;
@@ -445,8 +479,12 @@ export class NotificationCenter {
       delivery: { configured: this.deps.configured(), registeredDevices: this.deps.devices() },
     };
   }
+  /** Per-kind push preference. Quiet hours apply to every push at delivery. */
   private enabled(item: MitzoNotification): boolean {
     const prefs = this.store.preferences();
+    // A stopped chat is not a turn completion: it is often the only signal
+    // that work halted, so the completion preference never silences it.
+    if (isStoppedChatNotificationId(item.id)) return true;
     return item.kind === 'approval'
       ? prefs.approvals
       : item.kind === 'question'
@@ -650,6 +688,17 @@ export function recordTurnFailureNotification(
   } catch (err) {
     log.warn('could not record failure notification', { error: String(err) });
   }
+}
+
+/** Throws when notifications are unavailable, so the caller reports it. */
+export function recordStoppedChatNotification(
+  input: Parameters<NotificationCenter['stoppedChat']>[0],
+): void {
+  if (!current) throw Error('Notifications unavailable');
+  current.stoppedChat(input);
+}
+export function resolveStoppedChatNotification(sessionId: string): void {
+  current?.resolveStoppedChat(sessionId);
 }
 
 export function recordSeatAccessNotification(

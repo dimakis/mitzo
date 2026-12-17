@@ -18,6 +18,9 @@ export interface MitzoNotification {
   title: string;
   body: string;
   sessionId?: string;
+  /** Another chat this item concerns, for seat relation only (for example the
+   * chat that requested a stopped chat). Never a navigation target or authority. */
+  relatedSessionId?: string;
   permId?: string;
   request?: PermissionRequest;
   inboxFilename?: string;

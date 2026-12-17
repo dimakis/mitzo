@@ -23,6 +23,7 @@ let readFailureReports = 0;
 const reported = new Set<string>();
 const reportedReadFailures = new Set<string>();
 let installed = false;
+let buildStatusReported = false;
 
 /** @internal test-only */
 export function _resetForTest(): void {
@@ -32,6 +33,7 @@ export function _resetForTest(): void {
   reported.clear();
   reportedReadFailures.clear();
   installed = false;
+  buildStatusReported = false;
 }
 
 export function stackFrames(stack: string | undefined): string[] {
@@ -59,7 +61,13 @@ function context() {
 
 function send(
   event: {
-    kind: 'boot' | 'error' | 'response_invalid' | 'transport_reset' | 'read_failed';
+    kind:
+      | 'boot'
+      | 'error'
+      | 'response_invalid'
+      | 'transport_reset'
+      | 'read_failed'
+      | 'build_status_unavailable';
   } & Record<string, unknown>,
 ): void {
   const undelivered = () =>
@@ -124,6 +132,19 @@ export function reportTransportReset(event: {
     reason: event.reason,
     watchedSessions: Math.min(event.watchedSessions, 1000),
   });
+}
+
+/**
+ * The native app couldn't learn whether its bundled build is behind the
+ * server's release. Once per launch: the notice is optional and retried.
+ */
+export function reportBuildStatusUnavailable(report: {
+  reason: 'http' | 'network' | 'invalid';
+  httpStatus: number | null;
+}): void {
+  if (buildStatusReported) return;
+  buildStatusReported = true;
+  send({ kind: 'build_status_unavailable', ...context(), ...report });
 }
 
 /** A server response this client's schemas rejected: structure only, never values. */

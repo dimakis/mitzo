@@ -4,6 +4,7 @@ import type { AccountBinding } from './account-binding.js';
 import type { AgentLibraryVersion } from './agent-library.js';
 import type { AgentContextSnapshot } from './agent-context-recipe.js';
 import type { SessionType, SymposiumProvenance } from './symposium.js';
+import type { SessionSeatRetired } from './seat.js';
 export type { AccountBinding } from './account-binding.js';
 // Unified protocol types — single source of truth for both server and frontends.
 // Previously duplicated between server/session-registry.ts, server/tool-summary.ts,
@@ -397,6 +398,8 @@ export interface Session {
   conversationAncestors?: Array<
     Pick<Session, 'id' | 'summary' | 'parentConversationId' | 'parentConversationTitle'>
   >;
+  /** A former seat term or retired worker: hidden from the default chat list. */
+  seatRetired?: SessionSeatRetired;
   treeUnavailable?: boolean;
   parentRelationship?: 'assignment' | 'creation' | 'retained_setup';
   workRole?: {

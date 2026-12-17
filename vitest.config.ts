@@ -46,9 +46,11 @@ export default defineConfig({
     globalSetup: [resolve(__dirname, 'tests/support/isolated-test-environment.ts')],
     // Every worker refuses loopback connections to live local service ports.
     // Each test also records its resolved timeout for the CI duration budget.
+    // Under a CI step deadline, a stuck worker answers SIGUSR2 with a Node report.
     setupFiles: [
       resolve(__dirname, 'tests/support/live-service-port-guard.ts'),
       resolve(__dirname, 'tests/support/test-timeout-meta.ts'),
+      resolve(__dirname, 'tests/support/ci-hang-report.ts'),
     ],
     sequence: { sequencer: CiUnitSequencer },
     // The native/configuration adapter reads literal values from the shared

@@ -278,6 +278,40 @@ it('filters by activity and attention without duplicating rows', () => {
   fireEvent.click(screen.getByRole('button', { name: /^All/ }));
   expect(screen.getByText('Older chat')).toBeTruthy();
 });
+it('hides retired seat chats behind Show retired, and lists them on request', () => {
+  const previous = mocks.list.sessions;
+  mocks.list.sessions = [
+    ...previous,
+    {
+      id: 'retired',
+      summary: 'Rotated worker',
+      lastModified: 20,
+      seatRetired: {
+        seat: 'mitzo',
+        seatTitle: 'Mitzo',
+        role: 'former_worker',
+        successorChatId: 'one',
+        at: 25,
+      },
+    },
+  ] as typeof previous;
+  try {
+    mount();
+    expect(screen.queryByText('Rotated worker')).toBeNull();
+    const toggle = screen.getByRole('button', { name: /^Show retired/ });
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.textContent).toContain('1');
+    fireEvent.click(toggle);
+    expect(screen.getByText('Rotated worker')).toBeTruthy();
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  } finally {
+    mocks.list.sessions = previous;
+  }
+});
+it('shows no retired toggle when nothing is retired', () => {
+  mount();
+  expect(screen.queryByRole('button', { name: /^Show retired/ })).toBeNull();
+});
 it('opens a conversation using the keyboard', () => {
   mount();
   fireEvent.keyDown(screen.getByRole('link', { name: 'Open Review UI' }), { key: 'Enter' });

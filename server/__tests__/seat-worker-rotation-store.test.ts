@@ -228,6 +228,14 @@ describe('worker rotation policy', () => {
       max: 90,
       message: expect.stringContaining('workerRotation.contextPercent'),
     });
+    const retirement = SeatUpdateInput.safeParse({
+      workerRetirement: { mode: 'auto', idleMinutes: 10 },
+    });
+    expect(seatInvalidBody(retirement.error!)).toMatchObject({
+      field: 'workerRetirement',
+      min: 30,
+      max: 10_080,
+    });
     // Other fields carry only their name.
     const title = SeatUpdateInput.safeParse({ title: '' });
     expect(seatInvalidBody(title.error!)).toMatchObject({ field: 'title' });
