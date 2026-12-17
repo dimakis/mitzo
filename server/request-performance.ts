@@ -39,6 +39,43 @@ export function mountObservedRouter<Mount extends string>(
   );
 }
 
+/** Request header from the web/iOS client: `<platform>;<build sha>;<boot id>`. */
+export const CLIENT_ATTRIBUTION_HEADER = 'X-Mitzo-Client';
+/** Response header telling a cross-origin client its attribution header is allowed. */
+export const CLIENT_ATTRIBUTION_ACCEPTED_HEADER = 'X-Mitzo-Client-Accepted';
+const ATTRIBUTION = /^(ios|android|web);([a-f0-9]{7,40}|unknown);([a-f0-9]{16})$/;
+// Capacitor's WebView origins, for a native client that sent no attribution.
+const NATIVE_ORIGINS = new Map<string, 'ios' | 'android'>([
+  ['capacitor://localhost', 'ios'],
+  ['https://localhost', 'android'],
+  ['http://localhost', 'android'],
+]);
+
+export interface ClientAttribution {
+  platform: 'ios' | 'android' | 'web';
+  /** `header`: the client said so; `origin`: inferred from a native WebView origin. */
+  platformSource: 'header' | 'origin';
+  build?: string;
+  bootId?: string;
+}
+
+/** Which client sent a request: only validated, bounded values, never free text. */
+export function clientAttribution(
+  header: string | undefined,
+  origin: string | undefined,
+): ClientAttribution | null {
+  const match = header ? ATTRIBUTION.exec(header) : null;
+  if (match)
+    return {
+      platform: match[1] as ClientAttribution['platform'],
+      platformSource: 'header',
+      build: match[2],
+      bootId: match[3],
+    };
+  const native = origin ? NATIVE_ORIGINS.get(origin) : undefined;
+  return native ? { platform: native, platformSource: 'origin' } : null;
+}
+
 type Warn = (message: string, fields: Record<string, unknown>) => void;
 
 /** Shared HTTP timing: no raw URLs, credentials, bodies or provider/model labels. */
@@ -59,6 +96,26 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
       { kind: SpanKind.SERVER, attributes: { 'http.request.method': req.method } },
       parent,
     );
+    // Which client: tells iOS cold boots apart from web traffic (validated values only).
+    const header = (name: string) => {
+      const value = req.headers?.[name.toLowerCase()];
+      return typeof value === 'string' ? value : undefined;
+    };
+    const client = clientAttribution(header(CLIENT_ATTRIBUTION_HEADER), header('origin'));
+    const clientFields = client
+      ? {
+          platform: client.platform,
+          platformSource: client.platformSource,
+          ...(client.build ? { clientBuild: client.build } : {}),
+          ...(client.bootId ? { bootId: client.bootId } : {}),
+        }
+      : {};
+    if (client) {
+      span.setAttribute('mitzo.client.platform', client.platform);
+      span.setAttribute('mitzo.client.platform_source', client.platformSource);
+      if (client.build) span.setAttribute('mitzo.client.build', client.build);
+      if (client.bootId) span.setAttribute('mitzo.client.boot_id', client.bootId);
+    }
     const checks = newWorkspaceCheckTally();
     let ended = false;
     const finish = () => {
@@ -72,6 +129,12 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
       span.setAttribute('http.route', route);
       const routerMount = routerMounts.get(req);
       if (routerMount) span.setAttribute('http.router.mount', routerMount);
+      // Mount and template joined: `/api/seats` + `/:id/needs-you`, one queryable value.
+      const fullRoute =
+        routerMount && route !== 'unmatched'
+          ? `${routerMount}${route === '/' ? '' : route}`
+          : route;
+      span.setAttribute('mitzo.route', fullRoute);
       span.setAttribute('http.response.status_code', res.statusCode);
       span.setAttribute('http.streaming', streaming);
       // Workspace validation done while serving this request (diagnosis of
@@ -85,10 +148,12 @@ export function requestPerformance(warn: Warn, now = () => performance.now()): R
         warn(failed ? 'API request failed' : 'Slow API request', {
           route,
           ...(routerMount ? { routerMount } : {}),
+          fullRoute,
           method: req.method,
           status: res.statusCode,
           durationMs,
           aborted: !res.writableFinished,
+          ...clientFields,
           ...workspaceChecks,
         });
     };
