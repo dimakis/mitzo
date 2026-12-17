@@ -1535,40 +1535,61 @@ it('records a rejected active-turn message visibly without falling back to anoth
   expect((await f.a.call(input)).value.status).toBe('failed');
 }, 20000);
 
-it.each(['completed', 'stopped'] as const)(
-  'refuses a native turn that becomes %s during steering without queue fallback',
-  async (state) => {
-    let onVerify: ((id: string) => Promise<void>) | undefined;
-    const f = await fixture({ steerBusy: 'accepted', onVerifyBinding: (id) => onVerify?.(id) });
-    onVerify = async (id) => {
-      if (id !== f.b.sessionId) return;
-      onVerify = undefined;
-      if (state === 'completed') await f.b.complete();
-      else await f.b.conversation.interrupt();
-    };
-    const sent = await f.a.call({
-      operation: 'send',
-      requestId: randomUUID(),
-      recipientConversationId: f.b.sessionId,
-      text: 'Apply only to the captured active turn.',
-    });
-    // Stop invalidates the recipient authority inside native verification;
-    // its thrown guard leaves a conservative receipt, never an enqueue retry.
-    expect(sent.value).toMatchObject(
-      state === 'completed'
-        ? { status: 'failed', reason: 'steering_rejected' }
-        : { status: 'uncertain', reason: 'admission_uncertain' },
-    );
-    expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
-    expect(f.b.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1);
-    expect(
-      f.native
-        .commands(f.b.sessionId, f.b.initial.lease.binding)
-        .some((command) => command.id === sent.value.commandId),
-    ).toBe(false);
-  },
-  20000,
-);
+it('delivers to the next native turn, once, when the steered turn completes before submission', async () => {
+  let onVerify: ((id: string) => Promise<void>) | undefined;
+  const f = await fixture({ steerBusy: 'accepted', onVerifyBinding: (id) => onVerify?.(id) });
+  onVerify = async (id) => {
+    if (id !== f.b.sessionId) return;
+    onVerify = undefined;
+    await f.b.complete();
+  };
+  const input = {
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Account for this at your next turn if this one has ended.',
+  };
+  const sent = await f.a.call(input);
+  // Nothing was steered (stale target), so the same message goes to the
+  // recipient's guarded FIFO as its next turn instead of failing.
+  expect(['queued', 'delivered']).toContain(sent.value.status);
+  expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
+  const admitted = () =>
+    f.native
+      .commands(f.b.sessionId, f.b.initial.lease.binding)
+      .filter((command) => command.id === sent.value.commandId);
+  expect(admitted()).toHaveLength(1);
+  // An exact retry inspects the receipt; it never admits a second turn.
+  await f.a.call(input);
+  expect(admitted()).toHaveLength(1);
+  expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
+}, 20000);
+
+it('keeps a native turn stopped during steering uncertain, without queue fallback', async () => {
+  let onVerify: ((id: string) => Promise<void>) | undefined;
+  const f = await fixture({ steerBusy: 'accepted', onVerifyBinding: (id) => onVerify?.(id) });
+  onVerify = async (id) => {
+    if (id !== f.b.sessionId) return;
+    onVerify = undefined;
+    await f.b.conversation.interrupt();
+  };
+  const sent = await f.a.call({
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: f.b.sessionId,
+    text: 'Apply only to the captured active turn.',
+  });
+  // Stop invalidates the recipient authority inside native verification;
+  // its thrown guard leaves a conservative receipt, never an enqueue retry.
+  expect(sent.value).toMatchObject({ status: 'uncertain', reason: 'admission_uncertain' });
+  expect(f.b.requests.filter((request) => request.method === 'turn/steer')).toHaveLength(0);
+  expect(f.b.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1);
+  expect(
+    f.native
+      .commands(f.b.sessionId, f.b.initial.lease.binding)
+      .some((command) => command.id === sent.value.commandId),
+  ).toBe(false);
+}, 20000);
 
 it('does not enqueue or steer again after losing an active-turn delivery acknowledgement', async () => {
   const f = await fixture({ steerBusy: 'lost' });

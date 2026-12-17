@@ -87,19 +87,35 @@ export function recordAgentMessageCommandOutcome(
   )
     return false;
   let reason: 'cancelled' | 'before_provider_submission';
+  let stage = 'command_status';
   try {
     const status = native.commandStatus(conversationId, account, commandId);
     if (status === 'cancelled') reason = 'cancelled';
-    else if (
-      status === 'failed' &&
-      native.assertUndispatchedCommand(conversationId, account, commandId)
-    )
+    else if (status === 'failed') {
+      stage = 'undispatched_proof';
+      if (!native.assertUndispatchedCommand(conversationId, account, commandId)) return false;
       reason = 'before_provider_submission';
-    else return false;
-  } catch {
+    } else return false;
+  } catch (error) {
+    // Expected while native recovery has unsettled work, and re-read on every
+    // receipt read: info, not warn. Without positive evidence the receipt keeps
+    // its state (callers may record uncertainty); the missing proof is visible.
+    log.info('Agent message command outcome unproven', {
+      code: 'agent_message_outcome_unproven',
+      stage,
+      conversationId,
+      messageId: peer.message.messageId,
+      commandId,
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
     return false;
   }
-  events.agentCommunication.recordForHost(peer.message.messageId, 'failed', reason);
+  events.agentCommunication.recordForHost(
+    peer.message.messageId,
+    'failed',
+    reason,
+    reason === 'before_provider_submission' ? 'command_failed_before_dispatch' : null,
+  );
   return true;
 }
 
@@ -231,7 +247,11 @@ interface Owners {
   conversationId: string;
   session: ManagedSession;
   assertRuntimeCurrent(): Promise<void>;
+  /** Sender runtime authority that outlives the sending turn. */
   assertRuntimeCurrentSync(): void;
+  /** The sending turn itself (its frozen command tool ceiling). Checked while
+   * the tool call runs, never at later delivery: a message outlives its turn. */
+  assertSenderTurnCurrentSync?(): void;
   approve(
     input: Record<string, unknown>,
     signal: AbortSignal,
@@ -294,7 +314,8 @@ export function sessionAgentCommunicationTools(owners: Owners) {
         owners.session.abortController.signal,
       ]);
       const sourceOwner = source.session.ordinaryRuntimeOwner;
-      const current = () => {
+      /** Sender authority that outlives this turn: login, chat, owner, policy. */
+      const senderAuthorityCurrent = () => {
         signal.throwIfAborted();
         operation.assertCurrent();
         owners.assertRuntimeCurrentSync();
@@ -320,6 +341,12 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             'authorization',
             'The original signed sender authority changed.',
           );
+      };
+      /** Call-time authority: the sending turn and its lasting sender authority. */
+      const current = () => {
+        signal.throwIfAborted();
+        owners.assertSenderTurnCurrentSync?.();
+        senderAuthorityCurrent();
       };
       /** The login recorded in a cold local Claude chat's durable custody. The
        * read throws when the record is invalid or no longer matches the chat
@@ -477,11 +504,16 @@ export function sessionAgentCommunicationTools(owners: Owners) {
       };
       const assertSupported = (conversationId: string) => {
         const info = capability(conversationId);
+        // Refused before reservation, so no receipt exists and the same
+        // requestId is still unused. A preparing turn is admitted but not yet
+        // acknowledged by its provider, so it is neither a steer target nor
+        // idle; queueing would turn this into a later separate turn.
         if (info.state === 'preparing')
           throw new AgentCommunicationError(
             'recipient_preparing',
             'capability',
-            'The recipient has not acknowledged an active input yet. Wait for command admission before steering.',
+            'Not sent: nothing was recorded or delivered. The recipient is starting a turn that its provider has not acknowledged yet, so it cannot be steered for a moment. Retry this exact send (same requestId and text) in about 5 seconds.',
+            { reason: 'retry_same_request' },
           );
         if (info.state === 'stopped')
           throw new AgentCommunicationError(
@@ -758,9 +790,34 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           );
           return owners.events.agentCommunication.read(owners.conversationId, message.messageId);
         }
+        /** Runs during admission and again when a runtime releases the input,
+         * possibly after this call returned. Each check keeps its own public
+         * code so a refusal records why, not only where. */
+        const classified = (code: string, message: string, check: () => void) => {
+          try {
+            check();
+          } catch (cause) {
+            if (cause instanceof AgentCommunicationError) throw cause;
+            throw new AgentCommunicationError(
+              signal.aborted ? 'aborted' : code,
+              'delivery_guard',
+              signal.aborted ? 'The sending tool call was cancelled.' : message,
+              { cause },
+            );
+          }
+        };
         const assertAdmissionCurrent = () => {
-          current();
-          permission.assertCurrent?.();
+          // A send is authorized by the sender's operator login and chat, not
+          // by its turn: delivery may complete after that turn ends (operator
+          // decision, incident 2026-12-17). The turn was checked at call time.
+          classified(
+            'sender_authority_changed',
+            'The original signed sender authority changed.',
+            () => {
+              senderAuthorityCurrent();
+              permission.assertCurrent?.();
+            },
+          );
           eligible(input.recipientConversationId);
           const live = owners.registry.findBySessionId(input.recipientConversationId);
           if (
@@ -771,7 +828,11 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             owners.registry.isClosingOut(live.clientId) ||
             owners.registry.isUserClose(live.clientId)
           )
-            throw Error('Recipient owner changed during admission');
+            throw new AgentCommunicationError(
+              'recipient_owner_changed',
+              'delivery_guard',
+              'Recipient owner changed during admission.',
+            );
         };
         assertAdmissionCurrent();
         if (!owners.events.agentCommunication.claim(message.messageId)) return reconcile(message);
@@ -794,7 +855,9 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           if (adapter) {
             const result =
               adapter.state() === 'busy'
-                ? await adapter.steer(message, assertAdmissionCurrent, signal)
+                ? // The operator login lets a steer whose target turn ended
+                  // fall back once to guarded next-input admission.
+                  await adapter.steer(message, assertAdmissionCurrent, signal, captured.auth)
                 : adapter.state() === 'idle' && adapter.enqueue
                   ? await adapter.enqueue(message, assertAdmissionCurrent, signal, captured.auth)
                   : 'rejected';

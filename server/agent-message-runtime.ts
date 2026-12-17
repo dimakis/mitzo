@@ -5,8 +5,13 @@ import type { CodexConversation } from './codex-conversation.js';
 import type { CodexSteerInput, UserSteerResult } from './codex-steering.js';
 import { ordinaryOperatorsShareIdentity } from './ordinary-operator-identity.js';
 
-/** Only an initially idle owner may use ordinary admission. A captured active
- * turn becoming stale must never turn a correction into a future command. */
+/** A busy recipient is steered. A peer sender consents to delivering the
+ * message, not to steering a specific turn: the adapter picks steer or queue
+ * from the recipient's state. So a steer whose target turn ended before it was
+ * submitted (`stale_target`: nothing reached the runtime) returns `inactive`,
+ * and the caller admits the same message once to the recipient's guarded FIFO
+ * as its next turn under the same guard (incident 2026-12-17). A steer the
+ * runtime received, rejected or may have received is never re-queued. */
 export async function steerNativeAgentMessage(
   runtime: CodexConversation | undefined,
   message: AgentMessage,
@@ -27,7 +32,7 @@ export async function steerNativeAgentMessage(
     },
     assertCurrent,
   );
-  return result.status === 'stale_target' ? 'rejected' : result.status;
+  return result.status === 'stale_target' ? 'inactive' : result.status;
 }
 
 export type AgentMessageDelivery = 'accepted' | 'queued' | 'rejected' | 'uncertain' | 'inactive';
@@ -43,6 +48,9 @@ export interface AgentMessageRuntime {
     message: AgentMessage,
     assertCurrent: () => void,
     signal: AbortSignal,
+    /** The sending operator's login, for the one guarded next-input fallback
+     * when the targeted turn ends before the steer is submitted. */
+    auth?: AuthSession,
   ): Promise<AgentMessageDelivery>;
   enqueue?(
     message: AgentMessage,

@@ -5,6 +5,7 @@ import {
   AgentMessageSendSchema,
   AgentMessageSchema,
   type AgentMessage,
+  type AgentMessageCause,
 } from './agent-communication.js';
 
 const id = z.string().min(1).max(200).regex(/^\S+$/);
@@ -20,9 +21,25 @@ type RetainedMessage = z.infer<typeof Retained>;
  * retains identity and receipts only: no provider loop, scheduler or action grant.
  * Public reads expose only messages involving the authenticated conversation.
  */
+/** Observes a receipt the sender was told is queued that then ends without a
+ * delivery fact. The sender must hear about it; see agent-message-outcome-notice. */
+export type AgentMessageOutcomeListener = (message: AgentMessage) => void;
+const UNDELIVERED_AFTER_QUEUED: ReadonlySet<AgentMessage['status']> = new Set([
+  'failed',
+  'uncertain',
+  'unavailable',
+]);
+
 export class AgentCommunicationStore {
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly pendingNotifications = new Set<string>();
+  private readonly outcomeListeners = new Set<AgentMessageOutcomeListener>();
+  /** Host-only: observe receipts that leave `queued` without delivery. Called
+   * after the receipt commits; a notification, never receipt authority. */
+  onUndeliveredAfterQueued(listener: AgentMessageOutcomeListener): () => void {
+    this.outcomeListeners.add(listener);
+    return () => this.outcomeListeners.delete(listener);
+  }
   /** A wakeup only. Callers must re-read durable state and current authorization. */
   subscribe(conversationId: string, listener: () => void): () => void {
     id.parse(conversationId);
@@ -37,6 +54,11 @@ export class AgentCommunicationStore {
   constructor(
     private readonly db: Database.Database,
     private readonly project?: (message: AgentMessage) => void,
+    /** Reports a failing wakeup or outcome listener; the committed receipt stands. */
+    private readonly reportListenerFailure?: (
+      code: 'agent_message_wakeup_failed' | 'agent_message_outcome_listener_failed',
+      error: unknown,
+    ) => void,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS agent_communication_messages (
       sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,9 +100,11 @@ export class AgentCommunicationStore {
           const value = Retained.parse(JSON.parse(row.data));
           if (value.message.status === 'queued' && hasDurableCommand(value.message.commandId))
             continue;
+          const previous = value.message.status;
           value.message.status = 'uncertain';
           value.message.reason = 'admission_uncertain';
-          this.save(value);
+          value.message.cause = 'query_ended';
+          this.save(value, previous);
         }
       })
       .immediate();
@@ -188,7 +212,7 @@ export class AgentCommunicationStore {
       })
       .immediate();
   }
-  private save(value: RetainedMessage) {
+  private save(value: RetainedMessage, previous?: AgentMessage['status']) {
     const parsed = Retained.parse(value);
     this.db
       .prepare(
@@ -212,8 +236,21 @@ export class AgentCommunicationStore {
           if (!listeners?.has(listener)) continue;
           try {
             listener();
-          } catch {
-            /* Wakeups do not own the committed receipt. */
+          } catch (error) {
+            // Wakeups do not own the committed receipt: report it, never undo it.
+            this.reportListenerFailure?.('agent_message_wakeup_failed', error);
+          }
+        }
+      });
+    }
+    if (previous === 'queued' && UNDELIVERED_AFTER_QUEUED.has(parsed.message.status)) {
+      const message = parsed.message;
+      queueMicrotask(() => {
+        for (const listener of [...this.outcomeListeners]) {
+          try {
+            listener(message);
+          } catch (error) {
+            this.reportListenerFailure?.('agent_message_outcome_listener_failed', error);
           }
         }
       });
@@ -281,6 +318,7 @@ export class AgentCommunicationStore {
     messageId: string,
     status: 'queued' | 'failed' | 'uncertain',
     reason: AgentMessage['reason'] = null,
+    cause: AgentMessageCause | null = null,
   ): void {
     this.db
       .transaction(() => {
@@ -290,8 +328,8 @@ export class AgentCommunicationStore {
         const value = this.retained(messageId);
         const { message } = value;
         if (row?.admission_claimed !== 1 || message.status !== 'pending') return;
-        value.message = AgentMessageSchema.parse({ ...message, status, reason });
-        this.save(value);
+        value.message = AgentMessageSchema.parse({ ...message, status, reason, cause });
+        this.save(value, message.status);
       })
       .immediate();
   }
@@ -309,14 +347,21 @@ export class AgentCommunicationStore {
     messageId: string,
     status: AgentMessage['status'],
     reason: AgentMessage['reason'] = null,
+    cause: AgentMessageCause | null = null,
   ) {
     this.db
       .transaction(() => {
         const value = this.retained(messageId);
-        if (value.message.status === 'delivered') return;
-        if (value.message.status === status && value.message.reason === reason) return;
-        value.message = AgentMessageSchema.parse({ ...value.message, status, reason });
-        this.save(value);
+        const previous = value.message.status;
+        if (previous === 'delivered') return;
+        if (
+          previous === status &&
+          value.message.reason === reason &&
+          (value.message.cause ?? null) === cause
+        )
+          return;
+        value.message = AgentMessageSchema.parse({ ...value.message, status, reason, cause });
+        this.save(value, previous);
       })
       .immediate();
   }

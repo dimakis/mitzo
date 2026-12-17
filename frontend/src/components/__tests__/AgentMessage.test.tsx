@@ -44,3 +44,22 @@ it('renders complete attributable incoming and outgoing messages and distinguish
   expect(screen.getByRole('status').textContent).toBe('Delivered to agent');
   expect(screen.getByText(projection.message.messageId)).toBeTruthy();
 });
+
+it('shows a failed outgoing message with its stage and specific cause', () => {
+  render(
+    <AgentMessageCard
+      projection={{
+        ...projection,
+        direction: 'outgoing',
+        message: {
+          ...projection.message,
+          status: 'failed',
+          reason: 'before_provider_submission',
+          cause: 'sender_authority_changed',
+        },
+      }}
+    />,
+  );
+  expect(screen.getByText('Reason: before provider submission')).toBeTruthy();
+  expect(screen.getByText('Cause: sender authority changed')).toBeTruthy();
+});

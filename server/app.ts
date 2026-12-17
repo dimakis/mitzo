@@ -199,6 +199,7 @@ import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
 import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
+import { createAgentMessageOutcomeNotice } from './agent-message-outcome-notice.js';
 import { launchRequester } from './session-launch-store.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
@@ -1500,6 +1501,28 @@ export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
   currentLogin: (id) => authenticatedOperatorSession(id),
   prompts: () => getSessionPrompts().store,
 });
+// A peer message reported queued that then fails (or becomes unknown) wakes its
+// sender (17 Dec 2026, 22:24 incident). Same Mitzo notice queue as above.
+eventStore.agentCommunication.onUndeliveredAfterQueued(
+  createAgentMessageOutcomeNotice({
+    sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
+    currentLogin: (message) => {
+      const { operatorAuthSessionId } = eventStore.agentCommunication.forHost(message.messageId);
+      const retained = authenticatedOperatorSession(operatorAuthSessionId);
+      if (retained) return retained;
+      // The same operator may have signed in again since the send; use the
+      // sender chat's current owner login only when it is that operator.
+      const owner = registry.findBySessionId(message.senderConversationId)?.session
+        .ordinaryRuntimeOwner?.authSessionId;
+      return owner && ordinaryOperatorOwnsConversation(operatorAuthSessionId, owner)
+        ? authenticatedOperatorSession(owner)
+        : undefined;
+    },
+    wake: (raw, auth, aboutSessionId) => {
+      getSessionPrompts().store.notice(raw, auth, aboutSessionId);
+    },
+  }),
+);
 app.use(
   createTelosSessionProposalRouter({
     controller: sessionLaunchController,

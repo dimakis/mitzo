@@ -3451,25 +3451,38 @@ export class EventStore {
               status === 'accepted' ? 'steered' : status === 'unconfirmed' ? 'uncertain' : 'failed',
           });
       });
-      this.agentCommunication = new AgentCommunicationStore(db, (message) => {
-        const senderName =
-          this.getSession(message.senderConversationId)?.summary ?? message.senderConversationId;
-        const recipientName =
-          this.getSession(message.recipientConversationId)?.summary ??
-          message.recipientConversationId;
-        const timestamp = message.createdAt ?? Date.now();
-        for (const [sessionId, direction] of [
-          [message.senderConversationId, 'outgoing'],
-          [message.recipientConversationId, 'incoming'],
-        ]) {
-          this.append(sessionId, 'agent_message', {
-            type: 'agent_message',
-            v: 2,
-            ts: timestamp,
-            projection: { message, direction, senderName, recipientName, timestamp },
-          });
-        }
-      });
+      this.agentCommunication = new AgentCommunicationStore(
+        db,
+        (message) => {
+          const senderName =
+            this.getSession(message.senderConversationId)?.summary ?? message.senderConversationId;
+          const recipientName =
+            this.getSession(message.recipientConversationId)?.summary ??
+            message.recipientConversationId;
+          const timestamp = message.createdAt ?? Date.now();
+          for (const [sessionId, direction] of [
+            [message.senderConversationId, 'outgoing'],
+            [message.recipientConversationId, 'incoming'],
+          ]) {
+            this.append(sessionId, 'agent_message', {
+              type: 'agent_message',
+              v: 2,
+              ts: timestamp,
+              projection: { message, direction, senderName, recipientName, timestamp },
+            });
+          }
+        },
+        (code, error) =>
+          (this.log.warn ?? this.log.info).call(
+            this.log,
+            'Agent message listener failed after its receipt committed',
+            {
+              code,
+              stage: 'agent_message_listener',
+              errorName: error instanceof Error ? error.name : typeof error,
+            },
+          ),
+      );
       this.sessionCollaborations = new SessionCollaborationStore(db, (membership) =>
         this.collaborationConversation.membershipChanged(membership),
       );
