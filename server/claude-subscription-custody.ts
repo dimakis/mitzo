@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -122,6 +122,34 @@ function identity(path: string, directory: boolean) {
       : { size: String(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) }),
   };
 }
+/** Last parsed `.claude.json` account per path, keyed by the file's stat, so
+ * an unchanged file is not parsed again on every check. */
+const accountCache = new Map<string, { stat: string; account: string }>();
+/** Digest of the `oauthAccount` entry of `.claude.json`: `null` when absent,
+ * a unique marker when the file cannot be read or parsed (for example while
+ * another process rewrites it), so such a read never matches an earlier one. */
+function signedInAccount(path: string, stamp: (path: string) => string[] | null): string | null {
+  const stat = stamp(path);
+  if (!stat) {
+    accountCache.delete(path);
+    return null;
+  }
+  const key = stat.join(':');
+  const cached = accountCache.get(path);
+  if (cached?.stat === key) return cached.account;
+  let account: string;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { oauthAccount?: unknown };
+    account = createHash('sha256')
+      .update(JSON.stringify(parsed?.oauthAccount ?? null))
+      .digest('hex');
+  } catch {
+    accountCache.delete(path);
+    return `unreadable:${randomUUID()}`;
+  }
+  accountCache.set(path, { stat: key, account });
+  return account;
+}
 function configured(env: Readonly<NodeJS.ProcessEnv>) {
   if (
     !env.CLAUDE_CONFIG_DIR ||
@@ -208,11 +236,14 @@ export class ClaudeSubscriptionCustody {
       throw unavailable();
   }
   /** A cheap stamp of the sign-in state Claude keeps in the config directory:
-   * the directory's own change times (entries created, renamed or removed,
-   * including atomic rewrites) and the stat of `.claude.json` (signed-in
-   * account) and `.credentials.json` (file-stored tokens). Login, logout and
-   * account switches write these. Keychain-only changes on macOS are not
-   * covered; callers that reuse `verify` bound its age (reuseCredentialCheck). */
+   * the signed-in account recorded in `.claude.json` (`oauthAccount`), and
+   * the stat of `.credentials.json` (file-stored tokens). Login, logout and
+   * account switches change these. Only the account entry of `.claude.json`
+   * counts: every live chat sharing the directory rewrites the rest of that
+   * file constantly, which would otherwise prevent any reuse. An unreadable
+   * file yields a fresh marker, so it is never mistaken for an unchanged
+   * sign-in. Keychain-only changes on macOS are not covered; callers that
+   * reuse `verify` bound its age (reuseCredentialCheck). */
   signInStamp(env: Readonly<NodeJS.ProcessEnv>) {
     this.assertCurrent(env);
     const root = this.retained.config.path;
@@ -226,8 +257,7 @@ export class ClaudeSubscriptionCustody {
       }
     };
     return {
-      root: stamp(root),
-      account: stamp(join(root, '.claude.json')),
+      account: signedInAccount(join(root, '.claude.json'), stamp),
       credentials: stamp(join(root, '.credentials.json')),
     };
   }

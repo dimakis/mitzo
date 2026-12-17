@@ -171,10 +171,10 @@ export async function reuseWorkspaceCheck(
  * The native check is the only one that sees the signed-in account, so
  * reuse is bounded on three sides:
  * - `identity`, recomputed by the caller on every call, must change whenever
- *   the sign-in may have changed. For Claude it includes a stat stamp of the
- *   config directory and its credential files (ClaudeSubscriptionCustody
- *   signInStamp), so a login, logout or account switch that writes them is
- *   verified natively at the next call.
+ *   the sign-in may have changed. For Claude it includes the signed-in account
+ *   recorded in the config directory and the stat of its token file
+ *   (ClaudeSubscriptionCustody signInStamp), so a login, logout or account
+ *   switch that records them is verified natively at the next call.
  * - A result is reused for at most `maxAgeMs`, even within one request (a
  *   session-launch scope can last up to the 120 s startup deadline). A change
  *   that writes no file the stamp covers (a Keychain-only change on macOS) is

@@ -70,11 +70,38 @@ it('verifies subscription sign-in natively once per request while the fence runs
   expect(f.nativeRuns()).toBe(2);
 });
 
+it('keeps reusing while other chats rewrite the shared config, but not across an account change', async () => {
+  const f = fixture();
+  const account = (email: string, extra: object) =>
+    writeFileSync(
+      join(f.config, '.claude.json'),
+      JSON.stringify({ ...extra, oauthAccount: { emailAddress: email, accountUuid: email } }),
+      { mode: 0o600 },
+    );
+  account('person@example.test', { numStartups: 1 });
+  await withWorkspaceCheckScope(async () => {
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    // Live chats sharing the directory rewrite the rest of the file constantly.
+    account('person@example.test', { numStartups: 2, projects: { a: {} } });
+    writeFileSync(join(f.config, '.claude.json.backup'), '{}', { mode: 0o600 });
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    expect(f.nativeRuns()).toBe(1);
+    // A file caught mid-rewrite is never mistaken for an unchanged sign-in.
+    writeFileSync(join(f.config, '.claude.json'), '{"oauthAc', { mode: 0o600 });
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    expect(f.nativeRuns()).toBe(2);
+    // An account switch is verified natively.
+    account('other@example.test', { numStartups: 3 });
+    await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+    expect(f.nativeRuns()).toBe(3);
+  });
+});
+
 it('verifies natively again when the sign-in files change within the request', async () => {
   const f = fixture();
   await withWorkspaceCheckScope(async () => {
     await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
-    // A login, logout or account switch rewrites the account file.
+    // A login, logout or account switch records the account.
     writeFileSync(join(f.config, '.claude.json'), '{"oauthAccount":null}', { mode: 0o600 });
     await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
     expect(f.nativeRuns()).toBe(2);
