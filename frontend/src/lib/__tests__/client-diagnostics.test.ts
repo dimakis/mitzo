@@ -15,6 +15,7 @@ import {
   _resetForTest,
   clientBuild,
   installClientErrorReporting,
+  reportBootMilestones,
   reportClientBoot,
   reportClientError,
   reportReadFailure,
@@ -57,6 +58,7 @@ describe('client diagnostics', () => {
       platform: 'ios',
       route: 'chat',
       uptimeMs: expect.any(Number),
+      bootId: expect.stringMatching(/^[a-f0-9]{16}$/),
     });
   });
 
@@ -72,6 +74,7 @@ describe('client diagnostics', () => {
         platform: 'web',
         route: 'chat',
         uptimeMs: expect.any(Number),
+        bootId: expect.stringMatching(/^[a-f0-9]{16}$/),
         reason: 'liveness_probe_timeout',
         watchedSessions: 3,
       });
@@ -213,5 +216,39 @@ describe('client diagnostics', () => {
   it('keeps only stack frames', () => {
     expect(stackFrames('Error: secret: 1:2\n    at x (a.js:1:2)')).toEqual(['at x (a.js:1:2)']);
     expect(stackFrames(undefined)).toEqual([]);
+  });
+});
+
+describe('boot milestones report', () => {
+  const milestones = {
+    js_start: 100,
+    auth: 600,
+    chats: 1200,
+    seats: null,
+    needs_you: null,
+    usable: 1300,
+  };
+  it('sends a native cold boot with the shared context and its boot id', () => {
+    reportBootMilestones({ milestones, complete: true });
+    expect(sent()[0]).toEqual({
+      kind: 'boot_milestones',
+      build: clientBuild,
+      platform: 'ios',
+      route: 'chat',
+      uptimeMs: expect.any(Number),
+      bootId: expect.stringMatching(/^[a-f0-9]{16}$/),
+      milestones,
+      complete: true,
+    });
+  });
+
+  it('sends nothing from a web page', () => {
+    native.platform = 'web';
+    try {
+      reportBootMilestones({ milestones, complete: false });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      native.platform = 'ios';
+    }
   });
 });

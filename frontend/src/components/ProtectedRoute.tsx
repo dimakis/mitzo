@@ -12,6 +12,7 @@ import {
 import { hideSplash } from '../lib/splash';
 import { saveTokenToWatch } from '../lib/watch-auth';
 import { APP_FOREGROUND_EVENT } from '../lib/app-lifecycle-events';
+import { markBootMilestone } from '../lib/boot-milestones';
 
 const AUTH_RECOVERY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 
@@ -21,6 +22,9 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
     hasVerifiedCookieAuthentication() ? 'ok' : 'loading',
   );
   const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (auth === 'ok') markBootMilestone('auth');
+  }, [auth]);
   const automaticRetries = useRef(0);
   const recoveryRequested = useRef(false);
   const retry = useCallback(() => {

@@ -27,6 +27,60 @@ function app(limit?: number) {
 
 beforeEach(() => vi.clearAllMocks());
 
+describe('client boot milestones', () => {
+  const milestones = {
+    js_start: 210,
+    auth: 640,
+    chats: 1180,
+    seats: 2950,
+    needs_you: null,
+    usable: 1240,
+  };
+  it('logs one cold boot with each milestone and its boot id', async () => {
+    await request(app())
+      .post('/api/telemetry/client/events')
+      .send({
+        kind: 'boot_milestones',
+        ...context,
+        route: '',
+        bootId: '0123456789abcdef',
+        complete: true,
+        milestones,
+      })
+      .expect(204);
+    expect(log.info).toHaveBeenCalledWith('Client boot milestones', {
+      code: 'client_boot_milestones',
+      complete: true,
+      jsStartMs: 210,
+      authMs: 640,
+      chatsMs: 1180,
+      seatsMs: 2950,
+      needsYouMs: null,
+      usableMs: 1240,
+      clientBuild: build.sha,
+      clientBuiltAt: build.builtAt,
+      platform: 'ios',
+      route: '',
+      uptimeMs: 1830,
+      bootId: '0123456789abcdef',
+    });
+  });
+
+  it('refuses unknown milestones, unbounded times and malformed boot ids', async () => {
+    for (const body of [
+      { milestones: { ...milestones, extra: 1 } },
+      { milestones: { ...milestones, auth: -1 } },
+      { milestones: { ...milestones, auth: 4_000_000 } },
+      { milestones, bootId: 'not-a-boot-id' },
+    ])
+      await request(app())
+        .post('/api/telemetry/client/events')
+        .send({ kind: 'boot_milestones', ...context, complete: false, ...body })
+        .expect(400);
+    expect(log.info).not.toHaveBeenCalled();
+  });
+});
+
 describe('client diagnostics beacon', () => {
   it('logs each client boot with its build so a black screen can be tied to a bundle', async () => {
     await request(app())

@@ -6,13 +6,11 @@ import { Capacitor } from '@capacitor/core';
 import { getApiBaseUrl } from './api-base-url';
 import { getStoredAuthToken } from './api-fetch';
 import type { TransportResetReason } from '@mitzo/client';
+import { clientBootId, clientBuild } from './client-identity';
+
+export { clientBuild };
 
 export type ClientErrorSource = 'window_error' | 'unhandled_rejection' | 'error_boundary' | 'boot';
-
-export const clientBuild = {
-  sha: typeof __MITZO_BUILD_SHA__ === 'string' ? __MITZO_BUILD_SHA__ : 'unknown',
-  builtAt: typeof __MITZO_BUILD_TIME__ === 'string' ? __MITZO_BUILD_TIME__ : 'unknown',
-};
 
 const MAX_ERROR_REPORTS = 10;
 const MAX_TRANSPORT_RESET_REPORTS = 20;
@@ -56,6 +54,7 @@ function context() {
       .replace(/[^a-z0-9-]/g, '')
       .slice(0, 40),
     uptimeMs: Math.round(performance.now()),
+    bootId: clientBootId(),
   };
 }
 
@@ -67,7 +66,8 @@ function send(
       | 'response_invalid'
       | 'transport_reset'
       | 'read_failed'
-      | 'build_status_unavailable';
+      | 'build_status_unavailable'
+      | 'boot_milestones';
   } & Record<string, unknown>,
 ): void {
   const undelivered = () =>
@@ -113,6 +113,22 @@ function send(
 export function reportClientBoot(): void {
   if (!Capacitor.isNativePlatform()) return;
   send({ kind: 'boot', ...context() });
+}
+
+export type BootMilestone = 'js_start' | 'auth' | 'chats' | 'seats' | 'needs_you' | 'usable';
+
+/**
+ * One native cold boot's milestones, in ms since the WebView started loading
+ * (the app's launch before the WebView is not observable from JavaScript).
+ * A milestone not reached before the report is null; `complete` is false
+ * when the report was sent on its deadline rather than on `usable`.
+ */
+export function reportBootMilestones(report: {
+  milestones: Record<BootMilestone, number | null>;
+  complete: boolean;
+}): void {
+  if (!Capacitor.isNativePlatform()) return;
+  send({ kind: 'boot_milestones', ...context(), ...report });
 }
 
 /**
