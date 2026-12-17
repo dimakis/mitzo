@@ -22,8 +22,22 @@ import type { KnowledgeBundleSelection } from '../knowledge-publication-bridge.j
 import { KnowledgeAdapterError, localKnowledgeStore } from '../knowledge-store-config.js';
 import { knowledgeFailureReason } from '../knowledge-store-config.js';
 
+// Pass-through spy: observes when the retained bundle is re-verified.
+const reverified = vi.hoisted(() => ({ at: [] as number[] }));
+vi.mock('../knowledge-adapter-cache.js', async (original) => {
+  const actual = await original<typeof import('../knowledge-adapter-cache.js')>();
+  return {
+    ...actual,
+    reverifiedKnowledgeBundle: (...args: Parameters<typeof actual.reverifiedKnowledgeBundle>) => {
+      reverified.at.push(performance.now());
+      return actual.reverifiedKnowledgeBundle(...args);
+    },
+  };
+});
+
 const roots: string[] = [];
 afterEach(() => {
+  reverified.at.length = 0;
   for (const root of roots) rmSync(root, { recursive: true, force: true });
   roots.length = 0;
 });
@@ -463,6 +477,34 @@ describe('bounded freshness wait', () => {
     f.settle[2](b);
     expect((await joining).sourceCommit).toBe(b.sourceCommit);
     expect(f.recorded()).toBe(b.sourceCommit);
+  });
+
+  it('re-verifies the retained bundle during the wait, only when the refresh is slow', async () => {
+    const f = racingFixture();
+    const a = bundle(f.root, 'a', 'a'.repeat(40), 'accepted A');
+    const b = bundle(f.root, 'b', 'b'.repeat(40), 'accepted B');
+    const first = f.store.reconcile(f.signal);
+    f.settle[0](a);
+    await first;
+    // A refresh that finishes early never touches the retained bundle.
+    const fast = f.store.reconcile(f.signal, { budgetMs: 400 });
+    f.settle[1](a);
+    expect((await fast).freshness).toMatchObject({ status: 'current' });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(reverified.at).toEqual([]);
+    // A slow refresh: re-verification starts halfway, before the budget elapses,
+    // and that same complete re-verification serves the command.
+    const started = performance.now();
+    const slow = f.store.reconcile(f.signal, { budgetMs: 400 });
+    await vi.waitFor(() => expect(reverified.at).toHaveLength(1));
+    expect(reverified.at[0]! - started).toBeLessThan(400);
+    expect(await slow).toMatchObject({
+      sourceCommit: a.sourceCommit,
+      freshness: { status: 'stale', reason: 'refresh_in_progress' },
+    });
+    expect(reverified.at).toHaveLength(1);
+    f.settle[2](b);
+    await vi.waitFor(() => expect(f.recorded()).toBe(b.sourceCommit));
   });
 
   it('does not make every command wait again once the refresh is known to be slow', async () => {

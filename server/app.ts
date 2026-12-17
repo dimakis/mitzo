@@ -63,7 +63,11 @@ import { createSessionRemovalRouter, sessionNeedsSandboxReview } from './session
 import { createSessionRemovalRuntime } from './session-removal-runtime.js';
 import { SessionResourceRemovalService } from './session-resource-removal.js';
 import { createLocalSessionRemoval } from './local-session-removal.js';
-import { getSessionPrompts, peekSessionPrompts } from './session-prompt-runtime.js';
+import {
+  getSessionPrompts,
+  getSessionPromptStore,
+  peekSessionPrompts,
+} from './session-prompt-runtime.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
 import { summarizeSandboxInventory } from './sandbox-inventory.js';
 import {
@@ -1488,7 +1492,9 @@ export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
   launches: () => sessionLaunchController.launches.store,
   sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
   currentLogin: (id) => authenticatedOperatorSession(id),
-  prompts: () => getSessionPrompts().store,
+  // The store, not the service: shutdown stops dispatch before it interrupts
+  // live turns, and a wake queued then is delivered after the restart.
+  prompts: () => getSessionPromptStore(),
 });
 app.use(
   createTelosSessionProposalRouter({

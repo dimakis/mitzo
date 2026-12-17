@@ -6,9 +6,15 @@ import { realpathSync } from 'node:fs';
 import {
   invalidateWorkspaceChecks,
   registerWorkspaceMutationSource,
+  reuseCredentialCheck,
   reuseWorkspaceCheck,
   withWorkspaceCheckScope,
 } from '../workspace-check-scope.js';
+import {
+  newWorkspaceCheckTally,
+  withWorkspaceCheckTally,
+  workspaceCheckTallyFields,
+} from '../workspace-check-tally.js';
 import { RepositoryWorkspaces } from '../repository-workspaces.js';
 
 // Capture the listener the scope module registers for human permission waits.
@@ -223,4 +229,54 @@ it("checks again itself when another caller's cancellation ended the shared chec
     await second;
   });
   expect(check).toHaveBeenCalledTimes(2);
+});
+
+it('verifies a credential once per request and identity, and again after a wait or in the next request', async () => {
+  const check = vi.fn(async () => {});
+  const tally = newWorkspaceCheckTally();
+  await withWorkspaceCheckTally(tally, () =>
+    withWorkspaceCheckScope(async () => {
+      await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
+      await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
+      expect(check).toHaveBeenCalledTimes(1);
+      // Another identity (for example a replaced executable) verifies itself.
+      await reuseCredentialCheck({ account: 'personal', executable: 2 }, live(), check);
+      expect(check).toHaveBeenCalledTimes(2);
+      // A human permission wait can last minutes: verify again after it.
+      permissionWait.listener!();
+      await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
+      expect(check).toHaveBeenCalledTimes(3);
+    }),
+  );
+  expect(workspaceCheckTallyFields(tally)).toMatchObject({
+    credentialChecks: 3,
+    credentialChecksReused: 1,
+  });
+  await withWorkspaceCheckScope(() =>
+    reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check),
+  );
+  expect(check).toHaveBeenCalledTimes(4);
+  // Outside a request scope every call verifies.
+  await reuseCredentialCheck({ account: 'personal', executable: 1 }, live(), check);
+  expect(check).toHaveBeenCalledTimes(5);
+});
+
+it('never reuses a failed credential verification and is not voided by workspace writes', async () => {
+  let writes = 0;
+  const unregister = registerWorkspaceMutationSource(() => writes);
+  try {
+    const check = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error('signed out'))
+      .mockResolvedValue(undefined);
+    await withWorkspaceCheckScope(async () => {
+      await expect(reuseCredentialCheck({ id: 1 }, live(), check)).rejects.toThrow('signed out');
+      await reuseCredentialCheck({ id: 1 }, live(), check);
+      writes++;
+      await reuseCredentialCheck({ id: 1 }, live(), check);
+    });
+    expect(check).toHaveBeenCalledTimes(2);
+  } finally {
+    unregister();
+  }
 });

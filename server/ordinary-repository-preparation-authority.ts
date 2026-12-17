@@ -15,6 +15,7 @@ import {
 } from './claude-sdk-credentials.js';
 import { ClaudeSubscriptionCustody } from './claude-subscription-custody.js';
 import { observeLocalCodexPhase } from './local-codex-observation.js';
+import { reuseCredentialCheck } from './workspace-check-scope.js';
 import {
   readPrivateRuntimeSettings,
   OrdinaryLocalCodexHostRuntime,
@@ -64,7 +65,18 @@ async function credentialDigest(
       ),
     );
     const personal = captureClaudeSdkCredentials(env);
-    await verifyClaudeSdkCredentials(personal, env, signal);
+    if (personal instanceof ClaudeSubscriptionCustody) {
+      // The native sign-in status runs once per request and identity; the
+      // synchronous fence runs on every call (see reuseCredentialCheck).
+      personal.assertCurrent(env);
+      await reuseCredentialCheck(
+        { accountId: binding.accountId, credential: personal.snapshot(), env },
+        signal,
+        () => verifyClaudeSdkCredentials(personal, env, signal),
+      );
+      personal.assertCurrent(env);
+      signal.throwIfAborted();
+    } else await verifyClaudeSdkCredentials(personal, env, signal);
     // The SDK binary is execution authority installed per release, not credential
     // identity (as for local Codex below); it is checked when the SDK launches.
     // Earlier releases digested it, so a retained proof is reproduced only from

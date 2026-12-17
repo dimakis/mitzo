@@ -348,8 +348,39 @@ export function lastKnownGoodKnowledgeStore(
           : aheadElapsedMs >= request.budgetMs
             ? 0
             : request.budgetMs;
-      const outcome = await within(entry, signal, budgetMs);
+      // When the refresh is still running halfway through the budget, start
+      // re-verifying the retained bundle beside it. Deploy-11: right after a
+      // restart the refresh outlasted the 3 s budget and the retained bundle's
+      // own re-verification then outlasted the 1 s grace, so the command
+      // started without knowledge although a verified bundle existed. The
+      // retained bundle is still completely re-verified before it is served;
+      // the work only starts earlier and is abandoned when the refresh wins.
+      const speculation = new AbortController();
+      const stopSpeculation = () => speculation.abort(signal.reason);
+      signal.addEventListener('abort', stopSpeculation, { once: true });
+      let early: Promise<VerifiedRecord | undefined> | undefined;
+      const speculate = () => {
+        early ??= fallback(speculation.signal, failure?.reason ?? REFRESH_IN_PROGRESS);
+        // Settled here; the waiting branch below observes its result.
+        early.catch(() => {});
+        return early;
+      };
+      const timer =
+        budgetMs !== undefined && budgetMs > 0
+          ? setTimeout(speculate, Math.floor(budgetMs / 2))
+          : undefined;
+      let outcome: FlightOutcome | undefined;
+      try {
+        outcome = await within(entry, signal, budgetMs);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (!early) {
+          signal.removeEventListener('abort', stopSpeculation);
+          speculation.abort();
+        }
+      }
       signal.throwIfAborted();
+      if (outcome?.ok) speculation.abort();
       if (!outcome) {
         // The budget elapsed and the refresh continues for later commands. This
         // command keeps the last verified revision for its whole turn. A recorded
@@ -358,7 +389,7 @@ export function lastKnownGoodKnowledgeStore(
         const pending = failure
           ? { reason: failure.reason, since: failure.since }
           : { reason: REFRESH_IN_PROGRESS, since: ahead?.startedAt ?? now() };
-        const record = await fallback(signal, pending.reason);
+        const record = await (early ?? fallback(signal, pending.reason));
         signal.throwIfAborted();
         if (!record) throw new KnowledgeRefreshPendingError(request?.budgetMs ?? 0, pending.reason);
         const refreshElapsedMs = Math.max(0, now() - pending.since);
@@ -394,7 +425,7 @@ export function lastKnownGoodKnowledgeStore(
       }
       if (outcome.ok) return outcome.selection;
       const current = outcome.failure;
-      const record = await fallback(signal, current.reason);
+      const record = await (early ?? fallback(signal, current.reason));
       signal.throwIfAborted();
       // Without a verified bundle, refuse with the original cause.
       if (!record) throw outcome.error;

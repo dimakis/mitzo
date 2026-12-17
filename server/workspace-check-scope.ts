@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { onPermissionWaitSettled } from '@mitzo/harness';
-import { tallyWorkspaceCheckOutcome } from './workspace-check-tally.js';
+import {
+  tallyCredentialCheck,
+  tallyCredentialCheckReused,
+  tallyWorkspaceCheckOutcome,
+} from './workspace-check-tally.js';
 
 /**
  * Request-scoped reuse of one owner's workspace check (approved by the
@@ -37,6 +41,8 @@ import { tallyWorkspaceCheckOutcome } from './workspace-check-tally.js';
 class WorkspaceCheckScope {
   closed = false;
   readonly owners = new WeakMap<object, Map<string, WorkspaceCheckEntry>>();
+  /** Native sign-in verifications by credential identity (see reuseCredentialCheck). */
+  readonly credentials = new Map<string, WorkspaceCheckEntry>();
   /** Diagnosis only: target (cwd + record) of each success, so a repeat whose
    * reuse a mutation voided can be counted. Never consulted for reuse. */
   readonly succeeded = new WeakMap<object, Set<string>>();
@@ -151,6 +157,59 @@ export async function reuseWorkspaceCheck(
     if (mutationStamp() !== started || scope.closed) owned.delete(key);
   } catch (error) {
     owned.delete(key);
+    throw error;
+  }
+}
+
+/**
+ * Run a native sign-in verification, or reuse a successful one for the same
+ * credential identity from earlier in the current request.
+ *
+ * Measured on deploy-12 (17 Dec 2026): one send ran 14 workspace revalidations
+ * and one session-launch approval about 25, each spawning the account's CLI
+ * status check (`claude auth status`, 130-400 ms), about 2-5 s per request.
+ * Within one request the result cannot differ unless the sign-in itself
+ * changes, so the native check runs once per request and identity. The
+ * caller's synchronous fence (configured account, config directory and pinned
+ * executable identity, which a sign-in change through that executable alters)
+ * still runs on every call, and every new request verifies afresh.
+ *
+ * `identity` must contain everything the verification depends on (retained
+ * account identity, executable identity and the environment it runs with).
+ * Reuse is voided by everything that voids workspace-check reuse except
+ * workspace store writes: a human permission wait settling, an explicit
+ * `invalidateWorkspaceChecks()` and the request settling. Failures are never
+ * retained; a caller whose own signal aborts stops waiting without cancelling
+ * the shared verification.
+ */
+export async function reuseCredentialCheck(
+  identity: unknown,
+  signal: AbortSignal,
+  check: () => Promise<void>,
+): Promise<void> {
+  const scope = storage.getStore();
+  const physical = () => tallyCredentialCheck(check);
+  if (!scope || scope.closed) return physical();
+  const started = generation;
+  const key = `${started}\u0000${recordDigest(identity)}`;
+  const existing = scope.credentials.get(key);
+  if (existing) {
+    try {
+      await abandonOnAbort(existing.promise, signal);
+      tallyCredentialCheckReused();
+      return;
+    } catch (error) {
+      if (signal.aborted || !existing.signal.aborted) throw error;
+      return physical();
+    }
+  }
+  const promise = physical();
+  scope.credentials.set(key, { promise, signal });
+  try {
+    await promise;
+    if (generation !== started || scope.closed) scope.credentials.delete(key);
+  } catch (error) {
+    scope.credentials.delete(key);
     throw error;
   }
 }

@@ -248,6 +248,9 @@ export class KnowledgePublicationBridge {
     return this.select(signal, false);
   }
 
+  /** The publisher selection whose conversion this bridge last completed. */
+  private prepared?: { selection: PublishedKnowledgeSelection; bundle: KnowledgeBundleSelection };
+
   private async select(signal: AbortSignal, fresh: boolean): Promise<KnowledgeBundleSelection> {
     signal.throwIfAborted();
     const selection = await timed('publisher_request', fresh, async () => {
@@ -272,6 +275,13 @@ export class KnowledgePublicationBridge {
         this.readSelection(response, signal),
       );
     });
+    // Warmup prepares conversions ahead of commands and grants nothing. When the
+    // publisher still names the snapshot whose conversion this bridge already
+    // completed, re-hashing it every 30 s only competes with commands for disk
+    // (deploy-11: 2.7-10.9 s per warmup verification after the restart). Each
+    // command's own selection still verifies the publication completely.
+    if (!fresh && this.prepared && isDeepStrictEqual(this.prepared.selection, selection))
+      return { ...this.prepared.bundle };
     const manifest = await timed('publication_verify', fresh, () =>
       stage('publication_rejected', signal, () => this.verify(selection, signal)),
     );
@@ -286,9 +296,11 @@ export class KnowledgePublicationBridge {
         throw new SessionRuntimeError('knowledge_unavailable', { cause: error });
       }
     });
-    return timed('bundle_check', fresh, () =>
+    const checked = await timed('bundle_check', fresh, () =>
       stage('adapter_failed', signal, () => this.checkBundle(bundle, selection, manifest, signal)),
     );
+    this.prepared = { selection: { ...selection }, bundle: { ...checked } };
+    return checked;
   }
 
   private async readSelection(response: Response, signal: AbortSignal) {
