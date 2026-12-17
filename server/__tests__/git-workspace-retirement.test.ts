@@ -16,6 +16,7 @@ import {
   gitIgnoredDirectories,
   inspectGitWorkspace,
   isPublishedRemoteUrl,
+  isTaggedCacheDirectory,
   restoreGitWorkspaceSnapshot,
   retireGitWorkspace,
 } from '../git-workspace-retirement.js';
@@ -312,6 +313,41 @@ describe('git workspace retirement', () => {
     expect(await gitIgnoredDirectories(path, ['coverage', 'node_modules'])).toEqual([
       'node_modules',
     ]);
+  });
+
+  it('never treats an ignored directory holding tracked files as a cache', async () => {
+    const f = await fixture();
+    const path = await f.clone('forced');
+    await addCaches(path);
+    git(path, 'add', '-f', 'node_modules/dep/index.js');
+    git(path, 'commit', '-qm', 'vendored dependency');
+    expect(await gitIgnoredDirectories(path, ['node_modules'])).toEqual([]);
+  });
+
+  it('treats an ignored directory with a cache directory tag as regenerable build output', async () => {
+    const f = await fixture();
+    const path = await f.clone('cargo');
+    // Cargo writes this tag into target/ (Cache Directory Tagging Specification).
+    await mkdir(join(path, 'build-output', 'debug'), { recursive: true });
+    await writeFile(
+      join(path, 'build-output', 'CACHEDIR.TAG'),
+      'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
+    );
+    await writeFile(join(path, 'build-output', 'debug', 'app'), 'x'.repeat(4096));
+    expect(await isTaggedCacheDirectory(join(path, 'build-output'))).toBe(true);
+    const inspection = await inspectGitWorkspace(path);
+    expect(inspection.refusal).toBeUndefined();
+    expect(inspection.ignoredFiles).toEqual([]);
+    expect(inspection).toMatchObject({ cleanAndPushed: true });
+
+    // A tag without the specification's signature is ordinary ignored data.
+    await writeFile(join(path, 'build-output', 'CACHEDIR.TAG'), 'not a cache\n');
+    expect(await isTaggedCacheDirectory(join(path, 'build-output'))).toBe(false);
+    expect((await inspectGitWorkspace(path)).ignoredFiles).toEqual([
+      'build-output/CACHEDIR.TAG',
+      'build-output/debug/app',
+    ]);
+    expect(await isTaggedCacheDirectory(join(path, 'missing'))).toBe(false);
   });
 
   it('retains a workspace whose repository config could execute commands', async () => {
