@@ -71,11 +71,21 @@ export const SessionLaunchOverridesSchema = SessionLaunchConfigSchema.omit({
       })
       .optional(),
   });
+/** The pull request a proposed reviewer reviews. Naming it is a claim checked
+ * by the host (seat membership, Merge queue, model family); it grants nothing. */
+export const SessionLaunchReviewTargetSchema = z.strictObject({
+  repository: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  pullRequest: z.number().int().positive().safe(),
+});
+export type SessionLaunchReviewTarget = z.infer<typeof SessionLaunchReviewTargetSchema>;
 export const StartSessionInputSchema = z.strictObject({
   requestId: z.uuid(),
   title: z.string().trim().min(1).max(160),
   prompt: z.string().trim().min(1).max(32000),
   overrides: SessionLaunchOverridesSchema.optional(),
+  review: SessionLaunchReviewTargetSchema.optional().describe(
+    'Set when proposing a reviewer of a pull request. A registered seat worker reviewing a PR in its seat (Merge queue or its own Workers row) whose author is of a different model family from the seat-configured reviewer starts it at once, read-only (no writes, shell, commits, pushes or GitHub mutations; it can read, read GitHub repository data and send AgentCommunication), with the seat reviewer account and model; your runtime overrides are ignored. Otherwise this is an ordinary approval card. Either way you are told if it does not start.',
+  ),
 });
 export type StartSessionInput = z.infer<typeof StartSessionInputSchema>;
 /** Host-derived canonical responsibility. This is never an approval edit or a
@@ -110,26 +120,28 @@ export const TelosSessionLaunchScopeSchema = z
     'Exact parent authority or explicit owner replacement required',
   );
 export type TelosSessionLaunchScope = z.infer<typeof TelosSessionLaunchScopeSchema>;
-export const TelosCreateSessionInputSchema = StartSessionInputSchema.extend({
-  replaceOwner: z
-    .literal(true)
-    .optional()
-    .describe(
-      'Propose operator-reviewed replacement of the selected item current owner by existingConversationId. Select the item itself; no current lead role is required to propose. Approval changes canonical responsibility, retains former attribution and starts no command.',
-    ),
-  existingConversationId: reference
-    .optional()
-    .describe(
-      'Explicit adoption of this exact compatible existing ordinary chat. Review its retained settings and bounded work context; never allocate a replacement or start a command.',
-    ),
-  itemId: reference,
-  expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
-  sourceSnapshotIds: z.array(reference).max(100).default([]),
-  artifactRefs: z.array(TelosWorkArtifactReferenceSchema).max(100).default([]),
-}).refine(
-  (value) => !value.replaceOwner || Boolean(value.existingConversationId),
-  'Owner replacement requires an exact existing ordinary chat',
-);
+export const TelosCreateSessionInputSchema = StartSessionInputSchema.omit({ review: true })
+  .extend({
+    replaceOwner: z
+      .literal(true)
+      .optional()
+      .describe(
+        'Propose operator-reviewed replacement of the selected item current owner by existingConversationId. Select the item itself; no current lead role is required to propose. Approval changes canonical responsibility, retains former attribution and starts no command.',
+      ),
+    existingConversationId: reference
+      .optional()
+      .describe(
+        'Explicit adoption of this exact compatible existing ordinary chat. Review its retained settings and bounded work context; never allocate a replacement or start a command.',
+      ),
+    itemId: reference,
+    expectedRevision: z.string().regex(/^[a-f0-9]{64}$/),
+    sourceSnapshotIds: z.array(reference).max(100).default([]),
+    artifactRefs: z.array(TelosWorkArtifactReferenceSchema).max(100).default([]),
+  })
+  .refine(
+    (value) => !value.replaceOwner || Boolean(value.existingConversationId),
+    'Owner replacement requires an exact existing ordinary chat',
+  );
 export type TelosCreateSessionInput = z.infer<typeof TelosCreateSessionInputSchema>;
 export const SessionLaunchStateSchema = z.enum([
   'pending',
@@ -150,6 +162,21 @@ export const SessionLaunchRecordSchema = z.strictObject({
   configuration: SessionLaunchConfigSchema,
   telos: TelosSessionLaunchScopeSchema.optional(),
   telosReview: TelosWorkRoleContextReviewSchema.optional(),
+  /** A reviewer proposal: the pull request it reviews. */
+  review: SessionLaunchReviewTargetSchema.optional(),
+  /** Set when the host started this reviewer without an approval card. */
+  reviewerAutoStart: z
+    .strictObject({
+      seatId: z.string().min(1).max(80),
+      startedAt: z.number().int().nonnegative(),
+      /** The seat's idle timeout when it started. */
+      idleMinutes: z.number().int().positive(),
+      endedAt: z.number().int().nonnegative().optional(),
+      endReason: z.enum(['verdict', 'idle', 'start_failed', 'stopped']).optional(),
+    })
+    .optional(),
+  /** A reviewer card that falls back to approval lapses (is cancelled) at this time. */
+  lapsesAt: z.number().int().nonnegative().optional(),
   revision: z.number().int().positive(),
   state: SessionLaunchStateSchema,
   childSessionId: reference.nullable(),

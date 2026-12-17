@@ -6,8 +6,19 @@ import {
   DEFAULT_MITZO_PROFILE_ID,
   DEFAULT_MITZO_PROFILE_REVISION,
   type SessionLaunchConfig,
+  type SessionLaunchReviewTarget,
   type StartSessionInput,
 } from '@mitzo/protocol';
+import type { AuthSession } from './auth.js';
+import { createLogger } from './logger.js';
+import {
+  decideReviewerAutoStart,
+  reviewerAutoStartRuntime,
+  reviewerCardLapseMinutes,
+  reviewerLaunchConfig,
+  reviewerPrompt,
+  type ReviewerAutoStartDecision,
+} from './reviewer-auto-start.js';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { checkSkillPolicy, type ManagedSession, type SessionRegistry } from '@mitzo/harness';
@@ -16,8 +27,11 @@ import { agentToolAllowed } from './agent-tool-selection.js';
 import { getSessionLaunches, type SessionLaunchController } from './session-launch-controller.js';
 import type { ProfileToolCall } from './session-profile-tools.js';
 import { sessionToolOperatorConnection } from './native-host-tool-operator.js';
-import { publicSessionLaunchRecord } from './session-launch-store.js';
-import { SessionLaunchError } from './session-launch-store.js';
+import {
+  publicSessionLaunchRecord,
+  SessionLaunchError,
+  type RetainedSessionLaunch,
+} from './session-launch-store.js';
 import {
   resolveSessionLaunchProposalRoute,
   sessionLaunchStartupBlocker,
@@ -30,6 +44,8 @@ import {
   telosSessionLaunchDefinition,
   TelosSessionProposalResponseSchema,
 } from './telos-session-launch-tool.js';
+
+const log = createLogger('session-launch-tools');
 
 /** SessionAccounts takes no input: it lists, it never selects or reserves. */
 export const SessionAccountsInputSchema = z.strictObject({});
@@ -49,7 +65,7 @@ export const sessionLaunchDefinitions = [
   {
     name: 'StartSession',
     description:
-      'Propose a new ordinary Mitzo chat using saved defaults and optional overrides. Put the complete self-contained handover in prompt; do not rely on a temporary file path. The retained request provides handoverDownloadUrl for exact Markdown download, even before startup. The user reviews and edits configuration, title and handoff before Approve & start. A pending proposal has not allocated or started a chat. Reuse the exact requestId and arguments after uncertainty. Starts independent Local Mac Codex or Claude sessions, each on the engine New chat uses for that account; any other account returns startupBlocker at proposal and cannot be approved until a Codex or Claude account is chosen. Additional tools must already be exposed by the selected agent profile; selection grants no permissions. Unsupported account, context or workspace choices return startupBlocker and remain editable in review. To start on a specific account (for example a different model family for review), call SessionAccounts first and pass its accountId, model and runtime.accountReference.',
+      'Propose a new ordinary Mitzo chat using saved defaults and optional overrides. Put the complete self-contained handover in prompt; do not rely on a temporary file path. The retained request provides handoverDownloadUrl for exact Markdown download, even before startup. The user reviews and edits configuration, title and handoff before Approve & start. A pending proposal has not allocated or started a chat. Reuse the exact requestId and arguments after uncertainty. Starts independent Local Mac Codex or Claude sessions, each on the engine New chat uses for that account; any other account returns startupBlocker at proposal and cannot be approved until a Codex or Claude account is chosen. Additional tools must already be exposed by the selected agent profile; selection grants no permissions. Unsupported account, context or workspace choices return startupBlocker and remain editable in review. To start on a specific account (for example a different model family for review), call SessionAccounts first and pass its accountId, model and runtime.accountReference. To propose a reviewer of a pull request, set review {repository, pullRequest}: an eligible seat worker gets a read-only cross-family reviewer started at once (the response autoStart says whether it started and why not), and a reviewer card that is cancelled, lapses or fails to start is reported back to this chat.',
     input_schema: z.toJSONSchema(StartSessionInputSchema),
   },
   {
@@ -142,6 +158,150 @@ export function seatMemberLaunchOverrides(
   return { ...overrides, mode: 'auto' };
 }
 
+/**
+ * A reviewer proposal (StartSession.review). An eligible seat-worker request
+ * (reviewer-auto-start.ts) is proposed with the seat's fixed read-only reviewer
+ * configuration and started at once under the proposer's operator login;
+ * everything else is the ordinary approval card, which keeps its review target
+ * so a refusal, lapse or failed start wakes the proposer. The response says
+ * which happened and why.
+ */
+export async function proposeReviewer(args: {
+  controller: SessionLaunchController;
+  sourceSessionId: string;
+  input: StartSessionInput & { review: SessionLaunchReviewTarget };
+  previous: RetainedSessionLaunch | undefined;
+  auth: AuthSession;
+  assertCurrent(): void;
+}) {
+  const { controller, sourceSessionId, input, auth } = args;
+  const store = controller.launches.store;
+  const respond = (
+    record: RetainedSessionLaunch,
+    autoStart: Record<string, unknown>,
+    blocker?: string | null,
+  ) => ({
+    ...publicSessionLaunchRecord(record),
+    handoverDownloadUrl: sessionLaunchHandoverUrl(record.proposalId),
+    autoStart,
+    ...(blocker ? { startupBlocker: blocker } : {}),
+  });
+  const retained = {
+    operatorId: 'user',
+    sourceSessionId,
+    requestId: input.requestId,
+    title: input.title,
+    originalInput: input,
+    review: input.review,
+    reviewerAuthSessionId: auth.id,
+  };
+  // An exact retry returns the retained request; propose() verifies its identity.
+  if (args.previous) {
+    const record = store.propose({
+      ...retained,
+      prompt: args.previous.prompt,
+      configuration: args.previous.configuration,
+    });
+    return respond(record, { started: !!record.reviewerAutoStart, retained: true });
+  }
+  const runtime = reviewerAutoStartRuntime();
+  const decide = (): ReviewerAutoStartDecision =>
+    runtime
+      ? decideReviewerAutoStart(runtime.eligibility, sourceSessionId, input.review)
+      : {
+          eligible: false,
+          reason: 'auto_start_off',
+          detail: 'reviewer auto-start is unavailable on this server',
+        };
+  let decision = decide();
+  if (decision.eligible && runtime) {
+    const route = await resolveSessionLaunchProposalRoute(reviewerLaunchConfig(decision.policy), {
+      scope: 'session',
+      targetSupplied: true,
+    });
+    args.assertCurrent();
+    // Caps are rechecked after the route read, with no await before the write.
+    const fresh = route.blocker ? decision : decide();
+    if (route.blocker)
+      decision = {
+        eligible: false,
+        reason: 'reviewer_route_unqualified',
+        detail: route.blocker,
+        seatId: decision.seatId,
+        policy: decision.policy,
+      };
+    else if (!fresh.eligible) decision = fresh;
+    else {
+      const record = store.propose({
+        ...retained,
+        prompt: reviewerPrompt({
+          proposerChatId: sourceSessionId,
+          seatId: fresh.seatId,
+          target: input.review,
+          idleMinutes: fresh.policy.idleMinutes,
+          brief: input.prompt,
+        }),
+        configuration: route.configuration,
+        reviewerAutoStart: {
+          seatId: fresh.seatId,
+          startedAt: Date.now(),
+          idleMinutes: fresh.policy.idleMinutes,
+        },
+      });
+      controller.changed(sourceSessionId);
+      void runtime.lifecycle.start(record, auth).catch((err: unknown) =>
+        log.error('Auto-started reviewer start escaped its owner', {
+          code: 'reviewer_auto_start_unhandled',
+          stage: 'reviewer_start',
+          proposalId: record.proposalId,
+          sourceSessionId,
+          err,
+        }),
+      );
+      return respond(record, {
+        started: true,
+        seatId: fresh.seatId,
+        next: 'The read-only reviewer is starting without a card. Its verdict arrives by AgentCommunication; you are told here if it does not start.',
+      });
+    }
+  }
+  const refusal = decision as Extract<ReviewerAutoStartDecision, { eligible: false }>;
+  const lapseMinutes = reviewerCardLapseMinutes(refusal);
+  const route = await proposedSessionLaunchConfig(
+    controller,
+    sourceSessionId,
+    input.overrides,
+    'session',
+  );
+  args.assertCurrent();
+  const record = store.propose({
+    ...retained,
+    prompt: input.prompt,
+    configuration: route.configuration,
+    ...(lapseMinutes ? { lapsesAt: Date.now() + lapseMinutes * 60_000 } : {}),
+  });
+  controller.changed(sourceSessionId);
+  log.info('Reviewer proposal needs an approval card', {
+    code: 'reviewer_auto_start_refused',
+    stage: 'reviewer_proposal',
+    reason: refusal.reason,
+    proposalId: record.proposalId,
+    sourceSessionId,
+    seatId: refusal.seatId,
+  });
+  return respond(
+    record,
+    {
+      started: false,
+      reason: refusal.reason,
+      detail: refusal.detail,
+      ...(lapseMinutes ? { lapsesInMinutes: lapseMinutes } : {}),
+      next: 'This is an ordinary approval card. You are told here if it is cancelled, lapses or fails to start.',
+    },
+    sessionLaunchStartupBlocker(record.configuration) ?? route.blocker,
+  );
+}
+
 /** Saved defaults plus agent overrides, with an edited account or named host
  * resolved to the Local Mac route New chat uses for that account. A retained
  * proposal (same requestId) keeps its configuration unchanged; only its
@@ -163,6 +323,7 @@ async function proposedSessionLaunchConfig(
   const route = await resolveSessionLaunchProposalRoute(configuration, {
     scope,
     targetSupplied: typeof targetId === 'string',
+    accountSupplied: !!overrides?.runtime?.account || !!overrides?.runtime?.accountReference,
   });
   if (!retained || isDeepStrictEqual(retained, route.configuration)) return route;
   const { blocker } = await resolveSessionLaunchProposalRoute(retained, {
@@ -272,6 +433,18 @@ export function sessionLaunchTools(options: {
         'user',
         input.requestId,
       );
+      if (input.review)
+        return proposeReviewer({
+          controller,
+          sourceSessionId: options.sessionId,
+          input: { ...input, review: input.review },
+          previous,
+          auth: captured.auth,
+          assertCurrent: () => {
+            current();
+            captured.assertCurrent();
+          },
+        });
       const route = await proposedSessionLaunchConfig(
         controller,
         options.sessionId,

@@ -350,11 +350,18 @@ import { resolveTelosRepositoryChatSelection } from './telos-repository-chat-sel
 import type { TelosOrdinaryWorkRoleSetupInput } from '@mitzo/protocol';
 import { createTelosSessionProposalRouter } from './telos-session-launch-adapters.js';
 import {
+  isLocalCodexLaunchProvider,
   qualifySessionLaunchConfig,
   qualifyTelosSessionLaunchConfig,
   prepareTelosSessionSettings,
 } from './session-launch-runtime.js';
-import { createSessionLaunchRouter } from './session-launch-routes.js';
+import { createSessionLaunchRouter, withOperatorLaunchAuthority } from './session-launch-routes.js';
+import { SESSION_LAUNCH_OWNER } from './session-launch-defaults.js';
+import { ReviewerLifecycle, installReviewerAutoStart } from './reviewer-auto-start.js';
+import {
+  recordReviewerAutoStartNotification,
+  resolveReviewerAutoStartNotification,
+} from './notification-center.js';
 import { createSymposiumProfileProposalRouter } from './symposium-profile-proposal-routes.js';
 import {
   readCodexQueue,
@@ -456,6 +463,7 @@ import {
   renameSessionById,
   startChat,
   stopChat,
+  stopOrdinaryChat,
   sendToChat,
   continueOwnedLocalCodexQueue,
   AVAILABLE_MODELS,
@@ -1500,6 +1508,44 @@ export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
   currentLogin: (id) => authenticatedOperatorSession(id),
   prompts: () => getSessionPrompts().store,
 });
+// Read-only cross-family reviewers that seat workers start without a card, and
+// the proposer notice for reviewer cards that never start (17 Dec 2026).
+// Sources resolve lazily; the sweep starts with the seat runtime.
+const reviewerLifecycle = new ReviewerLifecycle({
+  launches: sessionLaunchController.launches,
+  owner: SESSION_LAUNCH_OWNER,
+  withAuthority: withOperatorLaunchAuthority,
+  currentLogin: (id) => authenticatedOperatorSession(id),
+  wake: (raw, auth) => {
+    getSessionPrompts().store.notice(raw, auth, raw.sessionId);
+  },
+  fyi: recordReviewerAutoStartNotification,
+  resolveFyi: resolveReviewerAutoStartNotification,
+  state: (chatId) => seatRuntimeViews.retirementPorts.state(chatId),
+  verdictSent: (reviewer, proposer) => eventStore.agentCommunication.hasSentTo(reviewer, proposer),
+  stop: (chatId) => {
+    const found = registry.findBySessionId(chatId);
+    if (!found) return;
+    if (found.session.ordinaryRuntimeOwner?.sdkTurns) stopOrdinaryChat(found.clientId);
+    else stopChat(found.clientId);
+  },
+  changed: (sessionId) => sessionLaunchController.changed(sessionId),
+});
+installReviewerAutoStart({
+  eligibility: {
+    // The seat store is created later in this module; read it at decision time.
+    get seats() {
+      return seatStore;
+    },
+    launches: sessionLaunchController.launches.store,
+    provider: (chatId) => {
+      const binding = eventStore.getSession(chatId)?.accountBinding;
+      return binding && typeof binding.provider === 'string' ? binding.provider : undefined;
+    },
+    codexProvider: isLocalCodexLaunchProvider,
+  },
+  lifecycle: reviewerLifecycle,
+});
 app.use(
   createTelosSessionProposalRouter({
     controller: sessionLaunchController,
@@ -1520,6 +1566,8 @@ mountObservedRouter(
         ? { title: session.summary || 'Originating chat' }
         : undefined;
     },
+    reviewerCardEnded: (record, outcome, auth) =>
+      reviewerLifecycle.cardEnded(record, outcome, auth),
   }),
 );
 mountObservedRouter(
@@ -6433,6 +6481,8 @@ export function startSeatRotation(prompts: SessionPromptService) {
   // Retirement reads timers from the same prompt queue, so it starts with it.
   seatRetirement = new SeatWorkerRetirementService(seatRetirementPorts);
   seatRetirement.start();
+  // Reviewer lapses wake proposers through the same prompt queue.
+  reviewerLifecycle.startSweep();
   return seatRotation;
 }
 export function stopSeatRotation() {
@@ -6440,6 +6490,7 @@ export function stopSeatRotation() {
   seatRotation = undefined;
   seatRetirement?.close();
   seatRetirement = undefined;
+  reviewerLifecycle.close();
 }
 mountObservedRouter(
   app,

@@ -23,6 +23,7 @@ import {
   SeatRotationPolicy,
   SeatWorkerRotationPolicy,
   SeatWorkerRetirementPolicy,
+  SeatReviewerAutoStartPolicy,
   type SeatWorkerRetirement,
   type SeatWorkerRetirementReason,
   type SeatWorkerFlushOutcome,
@@ -265,6 +266,7 @@ interface SeatRow {
   rotation: string | null;
   worker_rotation: string | null;
   worker_retirement: string | null;
+  reviewer_auto_start: string | null;
   symposium_profile_id: string | null;
   revision: number;
 }
@@ -480,6 +482,8 @@ export class SeatStore {
     add('seat_rotations', 'flush', 'TEXT');
     // Worker retirement policy (JSON SeatWorkerRetirementPolicy); null follows the default.
     add('seats', 'worker_retirement', 'TEXT');
+    // Read-only reviewer auto-start (JSON SeatReviewerAutoStartPolicy); null is off.
+    add('seats', 'reviewer_auto_start', 'TEXT');
     this.db.exec(`
       DROP INDEX IF EXISTS seat_rotations_open;
       DROP INDEX IF EXISTS seat_rotations_from;
@@ -563,6 +567,19 @@ export class SeatStore {
     return isDeepStrictEqual(parsed.data, DEFAULT_SEAT_WORKER_RETIREMENT_POLICY)
       ? null
       : JSON.stringify(parsed.data);
+  }
+
+  /** The reviewer_auto_start column: null is off. */
+  private reviewerAutoStartColumn(input: unknown): string | null {
+    if (input === null) return null;
+    const parsed = SeatReviewerAutoStartPolicy.safeParse(input);
+    if (!parsed.success)
+      throw new SeatError(
+        'seat_invalid',
+        'Reviewer auto-start needs an account {accountId, provider, profileRevision, model}, at most 5 concurrent reviewers, 5 to 240 idle minutes and a card lapse of 5 minutes to 1 day',
+        { field: 'reviewerAutoStart' },
+      );
+    return JSON.stringify(parsed.data);
   }
 
   /**
@@ -1310,6 +1327,11 @@ export class SeatStore {
             ? seat.repositories
             : this.repositoriesFor(input.repositories);
         if (seat.archivedAt === null) this.assertMergeOrder(id, repositories);
+        // Supplied: an object replaces, null turns it off; omitted keeps it.
+        if (input.reviewerAutoStart !== undefined)
+          this.db
+            .prepare('UPDATE seats SET reviewer_auto_start=? WHERE id=?')
+            .run(this.reviewerAutoStartColumn(input.reviewerAutoStart), id);
         this.db
           .prepare(
             `UPDATE seats SET title=?, scope=?, seat_class=?, readable_labels=?, rotation=?,
@@ -1525,6 +1547,10 @@ export class SeatStore {
     const workerRetirement = row.worker_retirement
       ? SeatWorkerRetirementPolicy.safeParse(JSON.parse(row.worker_retirement))
       : undefined;
+    // An unreadable reviewer policy reads as off: it fails closed to the card.
+    const reviewerAutoStart = row.reviewer_auto_start
+      ? SeatReviewerAutoStartPolicy.safeParse(JSON.parse(row.reviewer_auto_start))
+      : undefined;
     return {
       id: row.id,
       title: row.title,
@@ -1541,6 +1567,7 @@ export class SeatStore {
       workerRetirement: workerRetirement?.success
         ? workerRetirement.data
         : { ...DEFAULT_SEAT_WORKER_RETIREMENT_POLICY },
+      reviewerAutoStart: reviewerAutoStart?.success ? reviewerAutoStart.data : null,
       symposiumProfileId: row.symposium_profile_id || null,
       order: row.sort,
       archivedAt: row.archived_at ?? null,

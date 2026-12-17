@@ -344,6 +344,37 @@ export class NotificationCenter {
     this.assertAvailable();
     if (this.store.resolveStoppedChat(sessionId)) this.changed();
   }
+  /** FYI: a seat worker's read-only reviewer started without a card. It stays
+   * in Needs you (linked to the proposer, so the seat lists it) until the
+   * reviewer ends; the operator can open it to stop it. */
+  reviewerAutoStarted({
+    proposalId,
+    ...input
+  }: {
+    proposalId: string;
+    sessionId: string;
+    relatedSessionId: string;
+    title: string;
+    body: string;
+  }): void {
+    this.publish({
+      ...input,
+      id: reviewerAutoStartNotificationId(proposalId),
+      kind: 'session',
+      inbox: {
+        agent: 'mitzo',
+        tags: ['reviewer-auto-start'],
+        category: 'report',
+        severity: 'info',
+        needsAttention: true,
+        status: 'open',
+      },
+    });
+  }
+  resolveReviewerAutoStart(proposalId: string): void {
+    this.assertAvailable();
+    if (this.store.resolveInbox(reviewerAutoStartNotificationId(proposalId))) this.changed();
+  }
   /** A chat asks to become a CoS seat's term or worker (Ledger request_binding). */
   seatBindingRequest(input: {
     requestId: string;
@@ -699,6 +730,21 @@ export function recordStoppedChatNotification(
 }
 export function resolveStoppedChatNotification(sessionId: string): void {
   current?.resolveStoppedChat(sessionId);
+}
+
+export function reviewerAutoStartNotificationId(proposalId: string): string {
+  return `reviewer-auto-start:${proposalId}`;
+}
+/** Throws when notifications are unavailable, so the caller reports it. */
+export function recordReviewerAutoStartNotification(
+  input: Parameters<NotificationCenter['reviewerAutoStarted']>[0],
+): void {
+  if (!current) throw Error('Notifications unavailable');
+  current.reviewerAutoStarted(input);
+}
+export function resolveReviewerAutoStartNotification(proposalId: string): void {
+  if (!current) throw Error('Notifications unavailable');
+  current.resolveReviewerAutoStart(proposalId);
 }
 
 export function recordSeatAccessNotification(

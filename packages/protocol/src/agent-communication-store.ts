@@ -225,6 +225,17 @@ export class AgentCommunicationStore {
       throw Error('Conversation is not authorized for this agent message');
     return message;
   }
+  /** Whether `sender` has reserved any message to `recipient` (an auto-started
+   * reviewer's verdict). Indexed by the sender's unique request key. */
+  hasSentTo(sender: string, recipient: string): boolean {
+    id.parse(sender);
+    id.parse(recipient);
+    return !!this.db
+      .prepare(
+        'SELECT 1 FROM agent_communication_messages WHERE sender_id=? AND recipient_id=? LIMIT 1',
+      )
+      .get(sender, recipient);
+  }
   inbox(conversationId: string, after = 0) {
     id.parse(conversationId);
     z.number().int().nonnegative().safe().parse(after);

@@ -12,6 +12,7 @@ import {
   SessionLaunchError,
   SessionLaunchPreflightError,
   publicSessionLaunchRecord,
+  type RetainedSessionLaunch,
 } from './session-launch-store.js';
 import type { SessionLaunchController } from './session-launch-controller.js';
 import type { SessionLaunchAuthority } from './session-launch-service.js';
@@ -56,6 +57,29 @@ function logSessionLaunchRouteFailure(
   else log.warn('Session launch request refused', fields);
 }
 
+/** The operator login's launch authority: the approve route's, and the one an
+ * auto-started reviewer starts under. Ends with the login or the signal. */
+export async function withOperatorLaunchAuthority<T>(
+  auth: AuthSession,
+  signal: AbortSignal,
+  action: (authority: SessionLaunchAuthority) => Promise<T>,
+): Promise<T> {
+  const { withAgentLibraryRecoveryAuthorization } = await import('./agent-library-transport.js');
+  return withAgentLibraryRecoveryAuthorization(auth, async (connectionId) => {
+    if (!connectionId) throw new SessionLaunchError('Authenticated operator required.', 403);
+    return action({
+      operatorConnectionId: connectionId,
+      authSessionId: auth.id,
+      signal,
+      assertCurrent() {
+        signal.throwIfAborted();
+        if (!isAuthSessionCurrent(auth))
+          throw new SessionLaunchError('Session authorization expired.', 403);
+      },
+    });
+  });
+}
+
 export function createSessionLaunchRouter(deps: {
   controller: SessionLaunchController;
   session(id: string): { title: string } | undefined;
@@ -66,6 +90,12 @@ export function createSessionLaunchRouter(deps: {
   ): Promise<T>;
   /** Test seam; production shares New chat's ordinary startup deadline. */
   startupTimeoutMs?: number;
+  /** A reviewer card (StartSession.review) was cancelled or failed to start. */
+  reviewerCardEnded?(
+    record: RetainedSessionLaunch,
+    outcome: 'refused' | 'failed' | 'uncertain',
+    auth: AuthSession,
+  ): void;
 }) {
   const router = Router();
   const { defaults, launches } = deps.controller;
@@ -157,26 +187,32 @@ export function createSessionLaunchRouter(deps: {
    * the retained record reports its outcome on the client's next read. */
   const commit = (req: Request, res: Response, action: Action) =>
     perform(req, res, action, { lifetime: 'startup' });
-  const withAuthority = async <T>(
+  const withAuthority = <T>(
     auth: AuthSession,
     signal: AbortSignal,
     action: (authority: SessionLaunchAuthority) => Promise<T>,
-  ): Promise<T> => {
-    if (deps.withAuthority) return deps.withAuthority(auth, signal, action);
-    const { withAgentLibraryRecoveryAuthorization } = await import('./agent-library-transport.js');
-    return withAgentLibraryRecoveryAuthorization(auth, async (connectionId) => {
-      if (!connectionId) throw new SessionLaunchError('Authenticated operator required.', 403);
-      return action({
-        operatorConnectionId: connectionId,
-        authSessionId: auth.id,
-        signal,
-        assertCurrent() {
-          signal.throwIfAborted();
-          if (!isAuthSessionCurrent(auth))
-            throw new SessionLaunchError('Session authorization expired.', 403);
-        },
+  ): Promise<T> =>
+    deps.withAuthority
+      ? deps.withAuthority(auth, signal, action)
+      : withOperatorLaunchAuthority(auth, signal, action);
+  /** A reviewer card that will not start is reported to its proposer. */
+  const reviewerCardEnded = (
+    record: RetainedSessionLaunch,
+    outcome: 'refused' | 'failed' | 'uncertain',
+    auth: AuthSession,
+  ) => {
+    if (!record.review) return;
+    try {
+      deps.reviewerCardEnded?.(record, outcome, auth);
+    } catch (err) {
+      log.warn('Reviewer card outcome could not be reported', {
+        code: 'reviewer_card_notice_failed',
+        stage: 'reviewer_card_notice',
+        proposalId: record.proposalId,
+        outcome,
+        err,
       });
-    });
+    }
   };
   const source = (id: string) => {
     const record = launches.store.get(id, owner);
@@ -336,6 +372,8 @@ export function createSessionLaunchRouter(deps: {
       });
       deps.controller.changed(record.sourceSessionId);
       if (approved.childSessionId) deps.controller.changed(approved.childSessionId);
+      if (approved.state === 'failed' || approved.state === 'uncertain')
+        reviewerCardEnded(approved, approved.state, auth);
       return publicSessionLaunchRecord(approved);
     }),
   );
@@ -355,7 +393,7 @@ export function createSessionLaunchRouter(deps: {
     }),
   );
   router.post('/requests/:proposalId/cancel', requireSameOriginJson, (req, res) =>
-    act(req, res, () => {
+    act(req, res, (auth) => {
       const id = z.uuid().parse(req.params.proposalId);
       const record = source(id);
       const { expectedRevision } = z
@@ -363,6 +401,8 @@ export function createSessionLaunchRouter(deps: {
         .parse(req.body);
       const result = launches.store.cancel(id, owner, expectedRevision);
       deps.controller.changed(record.sourceSessionId);
+      // Only this cancel reports: a repeated cancel of a cancelled card does not.
+      if (record.state === 'pending') reviewerCardEnded(result, 'refused', auth);
       return publicSessionLaunchRecord(result);
     }),
   );

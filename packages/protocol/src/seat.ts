@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { ChatContextReading } from './context-usage.js';
+import { AccountProviderSchema } from './account-binding.js';
 
 /**
  * Chief of Staff seat contract (slice 1).
@@ -173,6 +174,41 @@ export const DEFAULT_SEAT_WORKER_RETIREMENT_POLICY: SeatWorkerRetirementPolicy =
   idleMinutes: 120,
 };
 
+/**
+ * Read-only reviewer auto-start (Dimitri, 17 Dec 2026, about 22:53Z). A
+ * registered worker of this seat that proposes a reviewer with
+ * `StartSession.review` for a pull request in this seat's Merge queue (or one
+ * listed in its own Workers row) starts it without an approval card when the
+ * configured reviewer is of a different model family from the PR's author. The
+ * reviewer always uses this account and model, the built-in read-only reviewer
+ * profile and Auto mode; the caller's runtime choices are ignored. Null: off
+ * (every reviewer proposal is an ordinary approval card).
+ *
+ * `maxConcurrent` bounds live auto-started reviewers in the seat (one per PR
+ * regardless). `idleMinutes` stops a reviewer quiet that long, and one that has
+ * sent its proposer a verdict once it is idle. `cardLapseMinutes` cancels a
+ * reviewer proposal that fell back to a card and was not approved in time, and
+ * tells the proposer.
+ */
+export const SeatReviewerAutoStartPolicy = z.strictObject({
+  account: z.strictObject({
+    accountId: z.string().min(1).max(200).regex(/^\S+$/),
+    provider: AccountProviderSchema,
+    profileRevision: z.string().min(1).max(200).regex(/^\S+$/),
+    model: z.string().min(1).max(200).regex(/^\S+$/),
+    reasoningEffort: z.string().min(1).max(200).regex(/^\S+$/).nullable().optional(),
+  }),
+  maxConcurrent: z.number().int().min(1).max(5).default(3),
+  idleMinutes: z.number().int().min(5).max(240).default(30),
+  cardLapseMinutes: z
+    .number()
+    .int()
+    .min(5)
+    .max(24 * 60)
+    .default(30),
+});
+export type SeatReviewerAutoStartPolicy = z.infer<typeof SeatReviewerAutoStartPolicy>;
+
 export const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const seatIdInput = z.string().regex(SEAT_ID_PATTERN);
 // Telos ids: 16-hex feature and child ids, and UUID outcome ids.
@@ -216,6 +252,7 @@ export const SeatCreateInput = z.strictObject({
   rotation: SeatRotationPolicy.optional(),
   workerRotation: SeatWorkerRotationPolicy.optional(),
   workerRetirement: SeatWorkerRetirementPolicy.optional(),
+  reviewerAutoStart: SeatReviewerAutoStartPolicy.nullable().optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
   charter: SeatCharterText.nullable().optional(),
@@ -239,6 +276,8 @@ export const SeatUpdateInput = z.strictObject({
   workerRotation: SeatWorkerRotationPolicy.optional(),
   /** Worker retirement policy; choosing the default goes back to following it. */
   workerRetirement: SeatWorkerRetirementPolicy.optional(),
+  /** Read-only reviewer auto-start; null turns it off. */
+  reviewerAutoStart: SeatReviewerAutoStartPolicy.nullable().optional(),
   symposiumProfileId: profileIdInput.nullable().optional(),
   telosItemId: telosItemIdInput.nullable().optional(),
   /** Term charter; null restores the built-in default. */
@@ -539,6 +578,8 @@ export interface SeatRecord {
   workerRotation: SeatWorkerRotationPolicy;
   /** When idle workers leave the Workers ledger (the default unless the operator chose). */
   workerRetirement: SeatWorkerRetirementPolicy;
+  /** Read-only reviewer auto-start; absent or null when off (the default). */
+  reviewerAutoStart?: SeatReviewerAutoStartPolicy | null;
   /** Optional Symposium profile the seat's terms start with. */
   symposiumProfileId: string | null;
   /** Position in Today, Chats and the seat lists (0 first). */

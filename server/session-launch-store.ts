@@ -6,6 +6,7 @@ import {
   SessionLaunchRecordSchema,
   type SessionLaunchConfig,
   type SessionLaunchRecord,
+  type SessionLaunchReviewTarget,
   type TelosSessionLaunchScope,
   TelosOrdinaryWorkReviewedRoleSetupInputSchema,
   type TelosOrdinaryWorkReviewedRoleSetupInput,
@@ -39,6 +40,8 @@ export type RetainedSessionLaunch = SessionLaunchRecord & {
   preparationId: string | null;
   telosReviewOwner?: string;
   telosSetup?: TelosOrdinaryWorkReviewedRoleSetupInput;
+  /** The proposer's operator login, so a lapse can wake it while that login is current. */
+  reviewerAuthSessionId?: string;
 };
 export function publicSessionLaunchRecord(record: RetainedSessionLaunch): SessionLaunchRecord {
   const publicRecord: Partial<RetainedSessionLaunch> = { ...record };
@@ -47,6 +50,7 @@ export function publicSessionLaunchRecord(record: RetainedSessionLaunch): Sessio
   delete publicRecord.preparationId;
   delete publicRecord.telosReviewOwner;
   delete publicRecord.telosSetup;
+  delete publicRecord.reviewerAuthSessionId;
   return SessionLaunchRecordSchema.parse(publicRecord);
 }
 type Envelope = {
@@ -61,6 +65,7 @@ const retainedRecord = SessionLaunchRecordSchema.extend({
   preparationId: z.string().min(1).nullable(),
   telosReviewOwner: z.string().min(1).optional(),
   telosSetup: TelosOrdinaryWorkReviewedRoleSetupInputSchema.optional(),
+  reviewerAuthSessionId: z.string().min(1).optional(),
 });
 const envelopeSchema = z.strictObject({
   owner: z.string().min(1),
@@ -198,6 +203,10 @@ export class SessionLaunchStore {
       telos?: TelosSessionLaunchScope;
       telosReview?: TelosWorkRoleContextReview;
       telosReviewOwner?: string;
+      review?: SessionLaunchReviewTarget;
+      reviewerAutoStart?: { seatId: string; startedAt: number; idleMinutes: number };
+      lapsesAt?: number;
+      reviewerAuthSessionId?: string;
     },
   ): RetainedSessionLaunch {
     return this.db
@@ -240,6 +249,14 @@ export class SessionLaunchStore {
                 telosReview: structuredClone(input.telosReview),
                 telosReviewOwner: input.telosReviewOwner,
               }
+            : {}),
+          ...(input.review ? { review: structuredClone(input.review) } : {}),
+          ...(input.reviewerAutoStart
+            ? { reviewerAutoStart: structuredClone(input.reviewerAutoStart) }
+            : {}),
+          ...(input.lapsesAt !== undefined ? { lapsesAt: input.lapsesAt } : {}),
+          ...(input.reviewerAuthSessionId
+            ? { reviewerAuthSessionId: input.reviewerAuthSessionId }
             : {}),
           revision: 1,
           state: 'pending',
@@ -452,6 +469,62 @@ export class SessionLaunchStore {
       Object.assign(entry.record, {
         state: 'cancelled',
         revision: entry.record.revision + 1,
+        updatedAt: Date.now(),
+      });
+    });
+  }
+  private reviewerRows(where: string, ...params: unknown[]): RetainedSessionLaunch[] {
+    return (
+      this.db
+        .prepare(`SELECT data FROM session_launch_requests WHERE ${where} ORDER BY rowid`)
+        .all(...params) as Array<{ data: string }>
+    ).map((row) => envelopeSchema.parse(JSON.parse(row.data)).record);
+  }
+  /** Auto-started reviewers not yet ended, in one seat or all seats. A reviewer
+   * whose start failed or was cancelled holds no slot. */
+  liveReviewers(seatId?: string): RetainedSessionLaunch[] {
+    return this.reviewerRows(
+      `json_extract(data,'$.record.reviewerAutoStart.seatId') IS NOT NULL
+       AND json_extract(data,'$.record.reviewerAutoStart.endedAt') IS NULL`,
+    ).filter(
+      (record) =>
+        (seatId === undefined || record.reviewerAutoStart!.seatId === seatId) &&
+        !['failed', 'cancelled'].includes(record.state),
+    );
+  }
+  /** Reviewer cards (not auto-started) still pending at or after their lapse time. */
+  lapsedReviewCards(now: number): RetainedSessionLaunch[] {
+    return this.reviewerRows(
+      `json_extract(data,'$.record.state')='pending'
+       AND json_extract(data,'$.record.lapsesAt') IS NOT NULL
+       AND json_extract(data,'$.record.lapsesAt')<=?`,
+      now,
+    );
+  }
+  /** Frees an auto-started reviewer's slot; the first reason is kept. */
+  endReviewer(
+    id: string,
+    reason: NonNullable<SessionLaunchRecord['reviewerAutoStart']>['endReason'] & string,
+  ) {
+    return this.mutate(id, (entry) => {
+      const reviewer = entry.record.reviewerAutoStart;
+      if (!reviewer) throw new SessionLaunchError('Not an auto-started reviewer.');
+      if (reviewer.endedAt !== undefined) return;
+      Object.assign(reviewer, { endedAt: Date.now(), endReason: reason });
+      entry.record.revision++;
+      entry.record.updatedAt = Date.now();
+    });
+  }
+  /** A pending reviewer card that was not approved in time is cancelled. Only
+   * pending cards lapse; one approved meanwhile is left as it is. */
+  lapse(id: string) {
+    return this.mutate(id, (entry) => {
+      const record = entry.record;
+      if (record.state !== 'pending' || record.lapsesAt === undefined) return;
+      Object.assign(record, {
+        state: 'cancelled',
+        error: 'Lapsed: the reviewer card was not approved in time.',
+        revision: record.revision + 1,
         updatedAt: Date.now(),
       });
     });
