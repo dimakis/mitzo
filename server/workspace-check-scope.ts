@@ -188,16 +188,24 @@ export async function reuseWorkspaceCheck(
  * cancelling the shared verification.
  */
 export const CREDENTIAL_CHECK_MAX_AGE_MS = 5_000;
+/** How a credential check was satisfied. A reused result is only as good as
+ * `stillValid()` (age bound, invalidation and request scope): a caller that
+ * awaits anything after reuse must re-check it immediately before relying on
+ * the result. A result verified by this caller itself is always valid. */
+export interface CredentialCheckReceipt {
+  reused: boolean;
+  stillValid(): boolean;
+}
 export async function reuseCredentialCheck(
   identity: unknown,
   signal: AbortSignal,
   check: () => Promise<void>,
   maxAgeMs = CREDENTIAL_CHECK_MAX_AGE_MS,
-): Promise<{ reused: boolean }> {
+): Promise<CredentialCheckReceipt> {
   const scope = storage.getStore();
-  const physical = async () => {
+  const physical = async (): Promise<CredentialCheckReceipt> => {
     await tallyCredentialCheck(check);
-    return { reused: false };
+    return { reused: false, stillValid: () => true };
   };
   if (!scope || scope.closed) return physical();
   const started = generation;
@@ -214,9 +222,11 @@ export async function reuseCredentialCheck(
     }
     // The shared check may have run past the age bound, or been voided, while
     // this caller waited for it: such a result is not reused.
-    if (performance.now() - existing.at <= maxAgeMs && generation === started && !scope.closed) {
+    const stillValid = () =>
+      performance.now() - existing.at <= maxAgeMs && generation === started && !scope.closed;
+    if (stillValid()) {
       tallyCredentialCheckReused();
-      return { reused: true };
+      return { reused: true, stillValid };
     }
     signal.throwIfAborted();
     return physical();
@@ -230,5 +240,5 @@ export async function reuseCredentialCheck(
     scope.credentials.delete(key);
     throw error;
   }
-  return { reused: false };
+  return { reused: false, stillValid: () => true };
 }

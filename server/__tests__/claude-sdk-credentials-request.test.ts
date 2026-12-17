@@ -21,7 +21,7 @@ vi.mock('../logger.js', () => ({
 import { AnthropicApiCustody } from '../anthropic-api-custody.js';
 import { verifyClaudeSdkCredentialsInRequest } from '../claude-sdk-credentials.js';
 import { ClaudeSubscriptionCustody } from '../claude-subscription-custody.js';
-import { withWorkspaceCheckScope } from '../workspace-check-scope.js';
+import { invalidateWorkspaceChecks, withWorkspaceCheckScope } from '../workspace-check-scope.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -177,6 +177,39 @@ it('reports an unexpected account-file read failure and does not reuse its check
   expect(JSON.stringify(warn.mock.calls)).not.toContain(f.root);
   chmodSync(account, 0o600);
 });
+
+it.each([
+  ['nothing happens', () => {}, 1],
+  ['the age bound passes', (clock: { now: number }) => void (clock.now = 5_001), 2],
+  ['a permission wait settles', () => invalidateWorkspaceChecks(), 2],
+] as const)(
+  'rechecks a reused result after its final sign-in read when %s during that read',
+  async (_label, during, expectedRuns) => {
+    const f = fixture();
+    const clock = { now: 0 };
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+    const original = f.custody.signInStamp.bind(f.custody);
+    let reads = 0;
+    const stamp = vi.spyOn(f.custody, 'signInStamp').mockImplementation(async (env) => {
+      const value = await original(env);
+      // The third read is the second call's final read after its reuse.
+      if (++reads === 3) during(clock);
+      return value;
+    });
+    try {
+      await withWorkspaceCheckScope(async () => {
+        await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+        clock.now = 4_999;
+        await verifyClaudeSdkCredentialsInRequest(f.custody, f.env, 'personal', live());
+      });
+      expect(reads).toBe(3);
+      expect(f.nativeRuns()).toBe(expectedRuns);
+    } finally {
+      stamp.mockRestore();
+      now.mockRestore();
+    }
+  },
+);
 
 it('never reuses API-key custody verification', async () => {
   const verify = vi.fn(async () => {});

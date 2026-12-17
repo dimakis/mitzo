@@ -268,15 +268,33 @@ it('verifies a credential again once its result is older than the maximum age', 
   await withWorkspaceCheckScope(async () => {
     await reuseCredentialCheck({ id: 1 }, live(), check, 5_000);
     clock.now = 5_000;
-    await expect(reuseCredentialCheck({ id: 1 }, live(), check, 5_000)).resolves.toEqual({
+    await expect(reuseCredentialCheck({ id: 1 }, live(), check, 5_000)).resolves.toMatchObject({
       reused: true,
     });
     expect(check).toHaveBeenCalledTimes(1);
     clock.now = 5_001;
-    await expect(reuseCredentialCheck({ id: 1 }, live(), check, 5_000)).resolves.toEqual({
+    await expect(reuseCredentialCheck({ id: 1 }, live(), check, 5_000)).resolves.toMatchObject({
       reused: false,
     });
     expect(check).toHaveBeenCalledTimes(2);
+  });
+});
+
+it("reports a reused result's validity at the moment the caller asks", async () => {
+  const clock = { now: 0 };
+  vi.spyOn(performance, 'now').mockImplementation(() => clock.now);
+  const check = vi.fn(async () => {});
+  await withWorkspaceCheckScope(async () => {
+    const own = await reuseCredentialCheck({ id: 3 }, live(), check, 5_000);
+    const reused = await reuseCredentialCheck({ id: 3 }, live(), check, 5_000);
+    expect(reused.reused).toBe(true);
+    expect(reused.stillValid()).toBe(true);
+    clock.now = 5_001;
+    expect(reused.stillValid()).toBe(false);
+    expect(own.stillValid()).toBe(true);
+    clock.now = 0;
+    invalidateWorkspaceChecks();
+    expect(reused.stillValid()).toBe(false);
   });
 });
 
@@ -305,8 +323,8 @@ it('does not reuse a shared check that outlived the age bound or was voided whil
       const joined = reuseCredentialCheck({ id: 2 }, live(), check, 5_000);
       voidWhileWaiting();
       first.release();
-      await expect(owner).resolves.toEqual({ reused: false });
-      await expect(joined).resolves.toEqual({ reused: false });
+      await expect(owner).resolves.toMatchObject({ reused: false });
+      await expect(joined).resolves.toMatchObject({ reused: false });
     });
     expect(check).toHaveBeenCalledTimes(2);
   }

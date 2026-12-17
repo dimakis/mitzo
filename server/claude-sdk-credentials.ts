@@ -4,6 +4,7 @@ import { ClaudeSubscriptionCustody } from './claude-subscription-custody.js';
 import { AnthropicApiCustody } from './anthropic-api-custody.js';
 import { isDeepStrictEqual } from 'node:util';
 import { reuseCredentialCheck } from './workspace-check-scope.js';
+import { tallyCredentialCheck } from './workspace-check-tally.js';
 type Snapshot = OrdinaryLocalVertexCustody['credentialAuthority'];
 export async function claudeSdkInferenceEnvironment(
   env: Record<string, string>,
@@ -49,13 +50,17 @@ export async function verifyClaudeSdkCredentialsInRequest(
     env,
     signIn: await credential.signInStamp(env),
   };
-  const { reused } = await reuseCredentialCheck(identity, signal, () =>
+  const receipt = await reuseCredentialCheck(identity, signal, () =>
     verifyClaudeSdkCredentials(credential, env, signal),
   );
-  // A reused result is accepted only if the sign-in did not change while this
-  // caller waited for it; otherwise verify natively now.
-  if (reused && !isDeepStrictEqual(await credential.signInStamp(env), identity.signIn))
-    await verifyClaudeSdkCredentials(credential, env, signal);
+  if (receipt.reused) {
+    // A reused result is accepted only if the sign-in did not change while
+    // this caller waited, and only while it is still valid once the last
+    // asynchronous read below has finished; otherwise verify natively now.
+    const unchanged = isDeepStrictEqual(await credential.signInStamp(env), identity.signIn);
+    if (!unchanged || !receipt.stillValid())
+      await tallyCredentialCheck(() => verifyClaudeSdkCredentials(credential, env, signal));
+  }
   credential.assertCurrent(env);
   signal.throwIfAborted();
 }
