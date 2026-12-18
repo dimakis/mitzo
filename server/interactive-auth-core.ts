@@ -450,6 +450,21 @@ export function createInteractiveAuth(input: InteractiveAuthConfig) {
         ? { id: session.id, expiresAt: session.expiresAt }
         : undefined;
     },
+    /** The newest current authenticated operator login (latest expiry), if
+     * any: the same verified `user` subject on whichever device signed in last.
+     * A standing PR Watch renews under it after its own login ends. */
+    newestOperatorSession: (): AuthSession | undefined => {
+      let newest: AuthSession | undefined;
+      const now = Date.now();
+      for (const session of authenticatedOperators.values())
+        if (
+          session.expiresAt > now &&
+          !isSessionRevoked(session) &&
+          (!newest || session.expiresAt > newest.expiresAt)
+        )
+          newest = session;
+      return newest && { id: newest.id, expiresAt: newest.expiresAt };
+    },
     login,
     verifyPassphrase,
     authenticateToken,
