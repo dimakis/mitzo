@@ -195,11 +195,15 @@ export function ComposerStatusRail({
   // Compact bar hides the idle ready strip: only show when busy, attention, queued or notices exist.
   const idleReady =
     !liveRunning &&
+    !running &&
     !awaitingApproval &&
     queued === 0 &&
     tone === 'normal' &&
     issues.length === 0 &&
     !shared &&
+    !recipients &&
+    !view.open &&
+    !visited &&
     notices.length === 0;
   if (idleReady) {
     // Keep in DOM for a11y/tests but take no visual space (compact bar intent: 0px when idle, 28px when busy)

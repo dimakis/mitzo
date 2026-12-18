@@ -1304,7 +1304,10 @@ function ChatInputContent({
     (replyTarget ? 1 : 0) +
     (isolation ? 1 : 0) +
     (timerScope && timerScope.sessionId === sessionId ? 1 : 0);
-  const closeSheet = useCallback(() => setSheetOpen(false), []);
+  const closeSheet = useCallback(() => {
+    setSheetOpen(false);
+    textareaRef.current?.focus();
+  }, []);
   useEffect(() => {
     if (!sheetOpen) return;
     const onPointerDown = (event: PointerEvent) => {
@@ -2023,7 +2026,14 @@ function ChatInputContent({
             </div>
           )}
           <div className="composer-sheet-cell">
-            {collaboration ?? (
+            {collaboration ? (
+              <>
+                {collaboration}
+                <span className="sheet-label" aria-hidden="true">
+                  Symposium
+                </span>
+              </>
+            ) : (
               <button
                 type="button"
                 aria-label="Symposium collaboration"
@@ -2033,14 +2043,6 @@ function ChatInputContent({
                 <UiIcon name="agents" size={16} /> Agents{' '}
                 <span className="sheet-label">Symposium</span>
               </button>
-            )}
-            {collaboration && (
-              <>
-                {collaboration}
-                <span className="sheet-label" aria-hidden="true">
-                  Symposium
-                </span>
-              </>
             )}
           </div>
           {sessionId && !responders && (
