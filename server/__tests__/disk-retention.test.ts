@@ -543,7 +543,18 @@ describe('retention sweep', () => {
     await writeFile(join(broken, '.git', 'refs', 'tags', 'gone'), `${'1'.repeat(40)}\n`);
     await age(parent, 20);
     await age(broken, 20);
-    const { report } = await sweep(f, [stopped(parent), stopped(broken)]);
+    const { report, log } = await sweep(f, [stopped(parent), stopped(broken)]);
+    // With the caches gone, later sweeps still name the unreadable workspace.
+    await age(broken, 20);
+    const later = await sweep(f, [stopped(broken)]);
+    expect(later.log.warn).toHaveBeenCalledWith(
+      'disk retention workspace unreadable',
+      expect.objectContaining({
+        directory: broken,
+        outcome: 'unchanged',
+        error: { code: 'git_command_failed', stage: 'inspect' },
+      }),
+    );
     for (const [index, checkout] of [nested, broken].entries()) {
       expect(report.decisions[index]).toMatchObject({
         action: 'drop-caches',
@@ -552,7 +563,26 @@ describe('retention sweep', () => {
         deletedPaths: [join(checkout, 'node_modules')],
       });
       expect(await exists(join(checkout, 'README.md'))).toBe(true);
+      expect(log.info).toHaveBeenCalledWith(
+        'disk retention decision',
+        expect.objectContaining({ deletedPaths: [join(checkout, 'node_modules')] }),
+      );
     }
+  });
+
+  it('reports build output whose repository Git cannot read', async () => {
+    const f = await fixture();
+    const path = await f.workspace('cargo-broken', 0);
+    await addBuildOutput(path);
+    await writeFile(join(path, '.git', 'HEAD'), 'not a ref\n');
+    await age(path, 1);
+    const { report } = await sweep(f, [stopped(path)]);
+    expect(report.decisions[0]).toMatchObject({
+      reason: 'idle-build-output',
+      outcome: 'failed',
+      error: { code: 'git_command_failed', stage: 'drop-caches' },
+    });
+    expect(await exists(join(path, 'target'))).toBe(true);
   });
 
   it('logs a workspace it could not read and does not report empty drops as applied', async () => {
