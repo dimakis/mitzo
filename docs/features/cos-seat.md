@@ -674,16 +674,21 @@ messages. Dimitri approved automating the hand-off on 17 Dec (~22:53Z).
 repository a seat sequences (`mergeOrder: true`):
 
 - **Policy** per repository, `landingTrain: {mode, ownerAway}` on the seat's
-  `repositories` entry (Seat info → Edit seat, or `PATCH /api/seats/:id`).
+  `repositories` entry, set with `PATCH /api/seats/:id`. The seat editor has
+  no control for it yet; it keeps the stored policy when it saves.
   Default `{mode: 'auto', ownerAway: 'wait'}`. `off` leaves every call to the
   term, as before.
 - **End of a turn.** When PR Watch writes a Merge queue row (`queueChanged`,
   after the write commits), the train re-evaluates that repository's
-  sequencing seat. The open turn ends as `merged` only when the row carries
-  PR Watch's `mergedSha` (GitHub's `merge_commit_sha`), and as `closed` when
-  the row is dropped or gone. A worker's `merged` report never ends it.
+  sequencing seat. The open turn ends as `merged` only when PR Watch records
+  the PR as merged, with its `mergedSha` (GitHub's `merge_commit_sha`) when it
+  has one. A merge first seen without its commit ends the turn without a main
+  SHA (logged as `landing_merged_without_sha`) rather than holding the train.
+  The turn ends as `closed` when the row is dropped or gone. A worker's
+  `merged` report never ends it.
 - **The next turn.** With no open turn, no pause and no turn called by hand
-  (a Workers row whose own `landing` names an unfinished PR in the repo), the
+  (a Workers row, in any active seat, whose own `landing` names an unfinished
+  PR in the repo that the same chat owns in its seat's Merge queue), the
   train takes the first row, in `order` ascending then oldest `readySince`,
   that is `gateReady` with an owner. `gateReady` is PR Watch's gate on the
   head without base freshness, which only the turn's single update-branch
@@ -720,7 +725,9 @@ repository a seat sequences (`mergeOrder: true`):
   holds the train under `wait` (the default). The term gets one prompt per
   PR and head, and Needs you shows a `landing_turn` item. Under `skip`, the
   train passes to the following eligible PR and records the one it skipped.
-  Skipped PRs are offered again after the next turn ends. With no current
+  A skipped PR is offered again as soon as its owner is back or its head
+  changes, and after the next turn ends, so a lone skipped PR never stalls
+  the train. With no current
   operator login, nothing is sent and Needs you asks for a sign-in.
 - **Term control** (Ledger `landing`):
   - `status`: any member; read-only.
@@ -743,9 +750,14 @@ repository a seat sequences (`mergeOrder: true`):
 - **Unchanged:** the exact-head gate is the only merge path. Nothing here
   merges or grants authority. The owner merges in its turn. A host prompt
   grants no permission.
-- **Shared repositories.** Candidates come from the sequencing seat's own
-  Merge queue. A worker of another seat working in the same repository still
-  asks that seat for its turn.
+- **Shared repositories.** The PR feed files a PR under its owner's seat, so
+  the train calls only PRs in the sequencing seat's own Merge queue. A worker
+  of another seat in the same repository asks the sequencing seat's term for
+  its turn and takes it by hand by setting its own `landing`. The train sees
+  that landing in any seat and calls nothing concurrent until PR Watch sees
+  the PR finish. Such a worker's `turn_request` answers
+  `not_in_sequencer_queue`. A term `call` for such a PR is refused with
+  `landing_pr_other_seat`, which names the seat.
 
 **Native merge queue (#1593).** The spec's GitHub merge queue would replace
 one-at-a-time landing and the update-branch step, and it owns the order (M5
@@ -761,13 +773,13 @@ M6.
 Workers report with the Ledger tool, `action: 'report'`, a `requestId` and one
 typed `report`:
 
-| kind           | fields          | effect                                                                                                                                                                                                                | wakes the term |
-| -------------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
-| `merged`       | `pr`, `sha`     | `lastReport`; compares `sha` with PR Watch's `mergedSha` (`confirmed`, `pending_pr_watch`, `sha_mismatch`); clears `landing` only when confirmed                                                                      | no             |
-| `turn_request` | `pr`, `head`    | `lastReport`; the reporter must own the row; the train evaluates and answers `called`, `queued_behind_open_turn`, `held_after_hand_back`, `not_gate_ready`, `train_paused`, `not_next_in_order` or `term_calls_turns` | no             |
-| `blocked`      | `reason`, `pr?` | `lastReport`; clears `landing`; a turn the worker holds ends as `blocked`, the PR is held at its head and the train moves on                                                                                          | yes            |
-| `decision`     | `reason`        | `lastReport`                                                                                                                                                                                                          | yes            |
-| `result`       | `summary`       | `lastReport`                                                                                                                                                                                                          | no             |
+| kind           | fields          | effect                                                                                                                                                                                                                                          | wakes the term |
+| -------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `merged`       | `pr`, `sha`     | `lastReport`; compares `sha` with PR Watch's `mergedSha` (`confirmed`, `pending_pr_watch`, `sha_mismatch`); clears `landing` only when confirmed                                                                                                | no             |
+| `turn_request` | `pr`, `head`    | `lastReport`; the reporter must own the row; the train evaluates and answers `called`, `queued_behind_open_turn`, `held_after_hand_back`, `not_in_sequencer_queue`, `not_gate_ready`, `train_paused`, `not_next_in_order` or `term_calls_turns` | no             |
+| `blocked`      | `reason`, `pr?` | `lastReport`; clears `landing`; a turn the worker holds ends as `blocked`, the PR is held at its head and the train moves on                                                                                                                    | yes            |
+| `decision`     | `reason`        | `lastReport`                                                                                                                                                                                                                                    | yes            |
+| `result`       | `summary`       | `lastReport`                                                                                                                                                                                                                                    | no             |
 
 Each report runs once per `requestId`. The report has a seat receipt
 (`seat_landing_requests`, kept 30 days). The receipt stores its result, the

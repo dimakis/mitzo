@@ -326,6 +326,29 @@ describe('Seat editor', () => {
     });
   });
 
+  it('keeps a repository’s landing train policy when the seat is saved', async () => {
+    const landingTrain = { mode: 'off', ownerAway: 'skip' } as const;
+    const seat = {
+      ...seatSummaryFixture.seat,
+      repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true, landingTrain }],
+    };
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      seat,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({
+      repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true, landingTrain }],
+    });
+  });
+
   it('has no Telos item id field and never sends or clears the seat’s item', async () => {
     route('GET', '/api/seats/mitzo', {
       ...seatSummaryFixture,

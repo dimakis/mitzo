@@ -404,21 +404,47 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
     };
   }
 
-  /** A PR a worker's own `landing` names (a turn called by hand), still open. */
   /**
-   * A PR whose owner named it in its own `landing` (a turn the term called by
-   * hand), still open. A worker writes its own landing freely, so only the
-   * PR's owner in the Merge queue counts: a landing naming someone else's PR
-   * never stalls the train.
+   * A PR whose owner named it in its own `landing` (a turn called by hand),
+   * still open, in any active seat: a shared repository's PRs are filed under
+   * their owner's seat, and the sequencer must see a turn another seat's
+   * worker took by hand. A worker writes its own landing freely, so only the
+   * PR's owner in its seat's Merge queue counts: a landing naming someone
+   * else's PR never stalls the train.
    */
-  function handCalled(seatId: string, repo: string, rows: Map<string, QueueRow>, except?: string) {
-    for (const worker of workerRows(seatId)) {
-      const pr = worker.data.landing?.pr;
-      if (!pr || pr === except || !sameRepo(repoOf(pr), repo)) continue;
-      const row = rows.get(pr);
-      if (!finished(row) && row!.data.ownerChatId === worker.key)
-        return { pr, ownerChatId: worker.key };
+  function handCalled(
+    repo: string,
+    except?: string,
+  ): { pr: string; ownerChatId: string; seatId: string } | null {
+    for (const seat of seats.seats()) {
+      if (seat.archivedAt !== null) continue;
+      const rows = new Map(queueRows(seat.id, repo).map((row) => [row.key, row]));
+      for (const worker of workerRows(seat.id)) {
+        const pr = worker.data.landing?.pr;
+        if (!pr || pr === except || !sameRepo(repoOf(pr), repo)) continue;
+        const row = rows.get(pr);
+        if (!finished(row) && row!.data.ownerChatId === worker.key)
+          return { pr, ownerChatId: worker.key, seatId: seat.id };
+      }
     }
+    return null;
+  }
+  /** Why an owner cannot take a turn now (not a live member of the seat), or null. */
+  const ownerAway = (seatId: string, owner: string): SeatLandingWaitReason | null =>
+    !memberRole(seatId, owner)
+      ? 'owner_not_member'
+      : chatRuntimeState(deps.runtime, owner).state === 'offline'
+        ? 'owner_offline'
+        : null;
+  /** The active seat whose Merge queue files this PR, other than the sequencer. */
+  function filedElsewhere(seatId: string, key: string): string | null {
+    for (const seat of seats.seats())
+      if (
+        seat.archivedAt === null &&
+        seat.id !== seatId &&
+        seats.ledger(seat.id, 'merge_queue').entries.some((row) => row.key === key)
+      )
+        return seat.id;
     return null;
   }
 
@@ -486,9 +512,21 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
         const receipt = prompts?.findDelivery(turn.deliveryId) ?? null;
         const unadmitted = !receipt || receipt.state === 'pending';
         const stale = turnStale(turn, row);
-        if (row?.data.gate === 'merged' && row.data.mergedSha)
-          current = endTurn(seatId, current, 'merged', after, { mergedSha: row.data.mergedSha });
-        else if (!row || row.data.gate === 'dropped')
+        if (row?.data.gate === 'merged') {
+          // PR Watch observed the merge. A merge first seen without its commit
+          // never gains one (the feed does not rewrite a merged row), so the
+          // turn ends without a main SHA rather than holding the train.
+          if (!row.data.mergedSha)
+            log.warn('Landing turn merged without a merge commit from PR Watch', {
+              stage: 'landing_train_end',
+              code: 'landing_merged_without_sha',
+              seatId,
+              pr: turn.pr,
+            });
+          current = endTurn(seatId, current, 'merged', after, {
+            ...(row.data.mergedSha ? { mergedSha: row.data.mergedSha } : {}),
+          });
+        } else if (!row || row.data.gate === 'dropped')
           current = endTurn(seatId, current, 'closed', after);
         else if (
           stale &&
@@ -553,11 +591,22 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
         const row = rows.get(held.pr);
         return !!row && !finished(row) && sameSha(row.data.head, held.head);
       });
+      // A PR skipped for an away owner is offered again once its owner is back
+      // (or its head changed), so a lone skipped PR never stalls the train.
+      current.skipped = current.skipped.filter((skipped) => {
+        const row = rows.get(skipped.pr);
+        return (
+          !!row &&
+          !finished(row) &&
+          row.data.head === skipped.head &&
+          !!row.data.ownerChatId &&
+          !!ownerAway(seatId, row.data.ownerChatId)
+        );
+      });
       if (current.turn) return current;
       // 4. No turn open: call the next one, unless held.
       current.waiting = null;
-      if (current.paused || policy.mode === 'off' || handCalled(seatId, entry.repo, rows))
-        return current;
+      if (current.paused || policy.mode === 'off' || handCalled(entry.repo)) return current;
       for (const row of candidates(list)) {
         const head = row.data.head ?? null;
         if (current.held.some((held) => held.pr === row.key)) continue;
@@ -575,11 +624,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
                 : now(),
           };
         };
-        const away: SeatLandingWaitReason | null = !memberRole(seatId, owner)
-          ? 'owner_not_member'
-          : chatRuntimeState(deps.runtime, owner).state === 'offline'
-            ? 'owner_offline'
-            : null;
+        const away = ownerAway(seatId, owner);
         if (away) {
           if (policy.ownerAway === 'skip') {
             current.skipped = [...current.skipped, { pr: row.key, head }].slice(-20);
@@ -707,7 +752,6 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
     policy: SeatLandingTrainPolicy,
   ): SeatLandingTrainView {
     const { data, revision } = record(seatId, repo);
-    const rows = new Map(queueRows(seatId, repo).map((row) => [row.key, row]));
     // The outbox (prompt text and login reference) stays internal.
     const turn: SeatLandingTurn | null = data.turn
       ? {
@@ -727,7 +771,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
       policy,
       paused: data.paused,
       turn,
-      handCalled: data.turn ? null : handCalled(seatId, repo, rows),
+      handCalled: data.turn ? null : handCalled(repo),
       waiting: data.waiting,
       skipped: data.skipped,
       held: data.held,
@@ -783,7 +827,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
     reconcile(seatId, repo, after, 'call');
     const rows = new Map(queueRows(seatId, repo).map((row) => [row.key, row]));
     const current = record(seatId, repo).data;
-    const open = current.turn?.pr ?? handCalled(seatId, repo, rows)?.pr;
+    const open = current.turn?.pr ?? handCalled(repo)?.pr;
     if (open === key) return;
     if (open)
       throw new LandingTrainError(
@@ -795,6 +839,13 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
         },
       );
     const row = rows.get(key);
+    const elsewhere = row ? null : filedElsewhere(seatId, key);
+    if (elsewhere)
+      throw new LandingTrainError(
+        'landing_pr_other_seat',
+        `${key} is filed in the ${elsewhere} seat's Merge queue; the train calls only this seat's rows. Tell its owner to take the turn by hand (it sets its own landing), which the train respects and waits for.`,
+        { pr: key, seat: elsewhere },
+      );
     if (!row || finished(row) || !row.data.ownerChatId)
       throw new LandingTrainError(
         'landing_pr_unavailable',
@@ -857,13 +908,13 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
       });
     });
     if (!released) {
-      const hand = handCalled(seatId, repo, rows);
+      const hand = handCalled(repo);
       if (hand?.pr !== key)
         throw new LandingTrainError('landing_turn_not_open', `No landing turn is open for ${key}`, {
           pr: key,
         });
       writeLanding(
-        seatId,
+        hand.seatId,
         hand.ownerChatId,
         null,
         `Landing train: term released ${key}`,
@@ -1134,10 +1185,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
           if (target) {
             reconcile(target.seatId, target.repo, after, `report:${report.kind}`);
             const state = record(target.seatId, target.repo).data;
-            const rows = new Map(
-              queueRows(target.seatId, target.repo).map((entry) => [entry.key, entry]),
-            );
-            const hand = state.turn ? null : handCalled(target.seatId, target.repo, rows);
+            const hand = state.turn ? null : handCalled(target.repo);
             const policy = sequenced(target.seatId).find((r) =>
               sameRepo(r.repo, target.repo),
             )!.policy;
@@ -1149,20 +1197,25 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
               waiting: state.waiting?.reason ?? null,
             };
             if (report.kind === 'turn_request')
+              // Another seat sequences this repository and calls only its own
+              // rows: this worker asks that seat's term, or takes the turn by
+              // hand when it is given (the train waits for it).
               outcome.turn =
-                state.turn?.pr === key
-                  ? 'called'
-                  : state.paused
-                    ? 'train_paused'
-                    : state.turn || hand
-                      ? 'queued_behind_open_turn'
-                      : state.held.some((held) => held.pr === key)
-                        ? 'held_after_hand_back'
-                        : !queue?.data.gateReady
-                          ? 'not_gate_ready'
-                          : policy.mode === 'off'
-                            ? 'term_calls_turns'
-                            : 'not_next_in_order';
+                target.seatId !== seatId
+                  ? 'not_in_sequencer_queue'
+                  : state.turn?.pr === key
+                    ? 'called'
+                    : state.paused
+                      ? 'train_paused'
+                      : state.turn || hand
+                        ? 'queued_behind_open_turn'
+                        : state.held.some((held) => held.pr === key)
+                          ? 'held_after_hand_back'
+                          : !queue?.data.gateReady
+                            ? 'not_gate_ready'
+                            : policy.mode === 'off'
+                              ? 'term_calls_turns'
+                              : 'not_next_in_order';
           }
           // Only judgement wakes the term.
           const wakes = report.kind === 'blocked' || report.kind === 'decision';

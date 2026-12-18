@@ -956,7 +956,7 @@ export interface SeatLandingTrainView {
   paused: { by: string; at: number; reason: string | null } | null;
   turn: SeatLandingTurn | null;
   /** A turn opened by hand (a worker's `landing` field) that the train respects. */
-  handCalled: { pr: string; ownerChatId: string } | null;
+  handCalled: { pr: string; ownerChatId: string; seatId: string } | null;
   waiting: {
     pr: string;
     ownerChatId: string;

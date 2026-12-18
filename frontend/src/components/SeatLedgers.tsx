@@ -307,6 +307,15 @@ function LedgerRows({
   return <ul className="seat-ledger-rows">{rows}</ul>;
 }
 
+type UnavailableSource = NonNullable<NeedsYouView['unavailable']>[number];
+/** A seat-derived Needs you source that failed this read: its items are missing. */
+const UNAVAILABLE_SOURCE_CAPTIONS: Record<UnavailableSource, string> = {
+  merge_ready: 'ready PRs couldn’t be checked',
+  orphaned_prs: 'offline workers’ PRs couldn’t be checked',
+  worker_held: 'held workers couldn’t be checked',
+  landing_turn: 'landing train couldn’t be checked',
+};
+
 function provenance(
   ledger: SeatLedgerName,
   view: SeatLedgerRead,
@@ -315,7 +324,11 @@ function provenance(
 ) {
   if (ledger === 'needs_you') {
     const needs = view as NeedsYouView;
-    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}${needs.unavailable?.includes('merge_ready') ? ' · ready PRs couldn’t be checked' : ''}${needs.unavailable?.includes('orphaned_prs') ? ' · offline workers’ PRs couldn’t be checked' : ''}${needs.unavailable?.includes('worker_held') ? ' · held workers couldn’t be checked' : ''}`;
+    const missing = (Object.keys(UNAVAILABLE_SOURCE_CAPTIONS) as UnavailableSource[])
+      .filter((source) => needs.unavailable?.includes(source))
+      .map((source) => ` · ${UNAVAILABLE_SOURCE_CAPTIONS[source]}`)
+      .join('');
+    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}${missing}`;
   }
   const stored = view as SeatLedgerView;
   if (!stored.revision) return 'No writes yet. Agents append through the Ledger tool.';

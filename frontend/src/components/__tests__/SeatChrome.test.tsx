@@ -102,6 +102,8 @@ const needsYou = {
   scope: 'all',
   generatedAt: at,
   count: 1,
+  // A failed seat-derived source is named, never silently dropped.
+  unavailable: ['landing_turn'],
   items: [
     {
       id: 'permission:p1',
@@ -243,7 +245,11 @@ describe('SeatLedgers', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Needs you, 1' }));
     await settle();
     expect(screen.getByText('Approve Bash: npm test')).toBeTruthy();
-    expect(screen.getByText(/View of Inbox across every chat · live/)).toBeTruthy();
+    expect(
+      screen.getByText(
+        /View of Inbox across every chat · live · .* · landing train couldn’t be checked/,
+      ),
+    ).toBeTruthy();
     expect(screen.getByRole('link', { name: /Open Inbox/ }).getAttribute('href')).toBe('/inbox');
   });
 
