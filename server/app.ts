@@ -1527,15 +1527,26 @@ const agentMessageOutcomeNotices = createAgentMessageOutcomeNotices({
     getSessionPrompts().store.notice(raw, auth, aboutSessionId);
   },
 });
-const reconcileAgentMessageNotices = () => {
-  // The notice queue starts with the server; owed notices simply wait for it.
-  if (peekSessionPrompts()) agentMessageOutcomeNotices.reconcile();
-};
-eventStore.agentCommunication.onSenderNoticeOwed(reconcileAgentMessageNotices);
-// Startup recovery owes notices before this owner exists, and a login can
-// return later: one indexed read per minute retries whatever is still owed.
-setTimeout(reconcileAgentMessageNotices, 30_000).unref?.();
-setInterval(reconcileAgentMessageNotices, 60_000).unref?.();
+/** Installed once by the server entry (like stoppedChatFollowUp), so importing
+ * this module starts no timer or store subscription. */
+export function installAgentMessageOutcomeNotices(): () => void {
+  const reconcile = () => {
+    // The notice queue starts with the server; owed notices simply wait for it.
+    if (peekSessionPrompts()) agentMessageOutcomeNotices.reconcile();
+  };
+  const unsubscribe = eventStore.agentCommunication.onSenderNoticeOwed(reconcile);
+  // Startup recovery owes notices before this owner exists, and a login can
+  // return later: one indexed read per minute retries whatever is still owed.
+  const first = setTimeout(reconcile, 30_000);
+  const every = setInterval(reconcile, 60_000);
+  first.unref?.();
+  every.unref?.();
+  return () => {
+    unsubscribe();
+    clearTimeout(first);
+    clearInterval(every);
+  };
+}
 app.use(
   createTelosSessionProposalRouter({
     controller: sessionLaunchController,

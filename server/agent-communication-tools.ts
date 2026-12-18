@@ -42,6 +42,7 @@ import {
   hasAgentMessageRuntime,
   AgentCommunicationError,
   agentCommunicationDiagnostic,
+  type NativeSteerOutcome,
 } from './agent-message-runtime.js';
 const log = createLogger('agent-communication');
 
@@ -272,7 +273,7 @@ interface Owners {
     session: ManagedSession,
     message: AgentMessage,
     assertCurrent: () => void,
-  ): Promise<'accepted' | 'rejected' | 'uncertain' | 'inactive'>;
+  ): Promise<NativeSteerOutcome>;
 }
 
 /** Called only from CodexConversation's verified native tool callback. No HTTP
@@ -878,7 +879,18 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             return settled();
           }
           const steering = await owners.steer?.(target.session, message, assertAdmissionCurrent);
-          if (steering && steering !== 'inactive') {
+          if (typeof steering === 'object') {
+            // Refused before anything reached the runtime: a definite failure.
+            owners.events.agentCommunication.settleAdmission(
+              message.messageId,
+              'failed',
+              'before_provider_submission',
+              steering.failed,
+            );
+            assertAdmissionCurrent();
+            return settled();
+          }
+          if (steering && steering !== 'inactive' && steering !== 'fallback') {
             if (steering === 'rejected')
               owners.events.agentCommunication.settleAdmission(
                 message.messageId,
@@ -895,6 +907,29 @@ export function sessionAgentCommunicationTools(owners: Owners) {
               'delivery',
               'The recipient has no guarded peer-message queue.',
             );
+          // A missed steer becomes the next turn only if ordinary admission
+          // can take it now. This is the effect-free check admission itself
+          // runs first, in the same synchronous step, so a refusal here is a
+          // definite failure rather than an unknown admission.
+          const blocker =
+            steering === 'fallback' ? driver.agentMessageAdmissionBlocker?.({ idle: true }) : null;
+          if (blocker) {
+            owners.events.agentCommunication.settleAdmission(
+              message.messageId,
+              'failed',
+              'before_provider_submission',
+              'fallback_admission_failed',
+            );
+            log.warn('Missed native steer could not fall back to the next turn', {
+              code: 'before_provider_submission',
+              cause: 'fallback_admission_failed',
+              blocker,
+              stage: 'fallback_admission',
+              messageId: message.messageId,
+              recipientConversationId: message.recipientConversationId,
+            });
+            return settled();
+          }
           const result = await driver.admitAgentMessage(
             message.messageId,
             assertAdmissionCurrent,

@@ -1,38 +1,55 @@
 import type { ManagedSession } from '@mitzo/harness';
-import { agentMessagePrompt, type AgentMessage } from '@mitzo/protocol';
+import { agentMessagePrompt, type AgentMessage, type AgentMessageCause } from '@mitzo/protocol';
 import type { AuthSession } from './auth.js';
 import type { CodexConversation } from './codex-conversation.js';
 import type { CodexSteerInput, UserSteerResult } from './codex-steering.js';
 import { ordinaryOperatorsShareIdentity } from './ordinary-operator-identity.js';
 
-/** A busy recipient is steered. A peer sender consents to delivering the
- * message, not to steering a specific turn: the adapter picks steer or queue
- * from the recipient's state. So a steer whose target turn ended before it was
- * submitted (`stale_target`: nothing reached the runtime) returns `inactive`,
- * and the caller admits the same message once to the recipient's guarded FIFO
- * as its next turn under the same guard (incident 2026-12-17). A steer the
+/** `inactive`: idle from the start, use ordinary admission. `fallback`: the
+ * steer missed its turn and the recipient is now idle, so admit it as the next
+ * turn if admission is possible. `{ failed }`: refused before anything reached
+ * the runtime, with its cause. */
+export type NativeSteerOutcome =
+  'accepted' | 'rejected' | 'uncertain' | 'inactive' | 'fallback' | { failed: AgentMessageCause };
+
+/** A busy recipient is steered at its current turn. A peer sender consents to
+ * delivering the message, not to steering a specific turn (incident
+ * 2026-12-17). So a steer whose target was gone before it was submitted
+ * (`stale_target`: nothing reached the runtime) is re-read: a successor turn
+ * is steered once more; an idle recipient gets the message as its next turn;
+ * a stopped or paused one is never queued behind that Stop. A steer the
  * runtime received, rejected or may have received is never re-queued. */
 export async function steerNativeAgentMessage(
   runtime: CodexConversation | undefined,
   message: AgentMessage,
   assertCurrent: () => void,
-): Promise<'accepted' | 'rejected' | 'uncertain' | 'inactive'> {
+): Promise<NativeSteerOutcome> {
   assertCurrent();
   if (!runtime) return 'rejected';
-  const state = runtime.peerMessageState();
-  if (state === 'idle') return 'inactive';
-  if (state !== 'busy') return 'rejected';
-  const target = runtime.captureInterruptTarget();
-  if (!target) return 'rejected';
-  const result = await runtime.steer(
-    {
-      requestId: message.commandId,
-      targetCommandId: target.commandId,
-      text: agentMessagePrompt(message),
-    },
-    assertCurrent,
-  );
-  return result.status === 'stale_target' ? 'inactive' : result.status;
+  if (runtime.peerMessageState() === 'idle') return 'inactive';
+  const steer = async () => {
+    const state = runtime.peerMessageState();
+    if (state === 'stopped') return { failed: 'recipient_stopped' as const };
+    if (state === 'idle') return 'fallback' as const;
+    const target = state === 'busy' ? runtime.captureInterruptTarget() : undefined;
+    if (!target) return { failed: 'stale_target' as const };
+    const result = await runtime.steer(
+      {
+        requestId: message.commandId,
+        targetCommandId: target.commandId,
+        text: agentMessagePrompt(message),
+      },
+      assertCurrent,
+    );
+    return result.status;
+  };
+  const first = await steer();
+  if (first !== 'stale_target') return first;
+  // Nothing was claimed for a stale target, so the same request may try the
+  // recipient's current state once more: never a third attempt.
+  assertCurrent();
+  const second = await steer();
+  return second === 'stale_target' ? { failed: 'stale_target' } : second;
 }
 
 export type AgentMessageDelivery = 'accepted' | 'queued' | 'rejected' | 'uncertain' | 'inactive';

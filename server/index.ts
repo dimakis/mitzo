@@ -151,6 +151,7 @@ import {
   taskStore,
   workloadStore,
   stoppedChatFollowUp,
+  installAgentMessageOutcomeNotices,
 } from './app.js';
 import { createConnectionsRuntime } from './connections-runtime.js';
 import { readCodexLifecycleQueue } from './codex-chat-session.js';
@@ -652,6 +653,8 @@ setSessionChangeCallback((clientId, event, sessionId) => {
 });
 
 setTurnInterruptionObserver(stoppedChatFollowUp);
+// Undelivered peer messages owe their sender a wake (incident 2026-12-17).
+installAgentMessageOutcomeNotices();
 
 setSessionsChangedCallback(() => {
   sseRegistry.broadcast('sessions_changed', {});
