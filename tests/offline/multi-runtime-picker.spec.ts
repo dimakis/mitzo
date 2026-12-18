@@ -14,6 +14,7 @@ import { SymposiumProfileDefinitionSchema } from '../../packages/protocol/src/sy
 import { multiRuntimeInventoryFixture } from '../../frontend/src/test-utils/multi-runtime-inventory-fixture';
 import { SessionLaunchConfigSchema, type SessionLaunchDefaults } from '@mitzo/protocol';
 import { expectTapTargetHeight } from '../support/motion-settled';
+import { installOfflineEventSource } from '../support/offline-event-source';
 
 test.use({ baseURL: 'https://mitzo-ui.test' });
 
@@ -44,28 +45,8 @@ async function offlinePicker(
     localStorage.setItem('mitzo-theme', theme);
     localStorage.setItem('mitzo-accent', 'mint');
     localStorage.setItem('mitzo-font', 'georgia');
-    class OfflineEventSource extends EventTarget {
-      readyState = 1;
-      onmessage: ((event: MessageEvent) => void) | null = null;
-      constructor(url: string) {
-        super();
-        if (url.includes('/api/chat/events'))
-          setTimeout(
-            () =>
-              this.dispatchEvent(
-                new MessageEvent('welcome', {
-                  data: JSON.stringify({ connectionId: 'runtime-picker-offline' }),
-                }),
-              ),
-            0,
-          );
-      }
-      close() {
-        this.readyState = 2;
-      }
-    }
-    window.EventSource = OfflineEventSource as unknown as typeof EventSource;
   }, appearance);
+  await installOfflineEventSource(page, { connectionId: 'runtime-picker-offline' });
   await page.routeWebSocket('**/*', (socket) => socket.close());
   await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
