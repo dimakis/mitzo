@@ -37,6 +37,7 @@ import {
   hasPersistentRevocationAuthority,
   isAuthSessionCurrent,
   isAuthenticatedOperatorSessionId,
+  newestOperatorSession,
 } from './auth.js';
 import { createApplicationPrMonitor, installPrWatchScopeRepin } from './pr-monitor-application.js';
 import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
@@ -498,7 +499,12 @@ import {
   type ConnectionsRuntime,
 } from './connections-runtime.js';
 import { clientBuildStatus, getLocalCommit, isUpdateAvailable } from './git-version.js';
-import { requestPerformance, mountObservedRouter } from './request-performance.js';
+import {
+  CLIENT_ATTRIBUTION_ACCEPTED_HEADER,
+  CLIENT_ATTRIBUTION_HEADER,
+  requestPerformance,
+  mountObservedRouter,
+} from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
 import {
   resolvePending,
@@ -647,12 +653,17 @@ if (CORS_ALLOWED_ORIGINS.length > 0) {
     if (origin && CORS_ALLOWED_ORIGINS.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Expose-Headers', `Content-Disposition, ${CLIENT_BUILD_HEADER}`);
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        `Content-Disposition, ${CLIENT_BUILD_HEADER}, ${CLIENT_ATTRIBUTION_ACCEPTED_HEADER}`,
+      );
       res.vary('Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-CSRF-Token, X-Connection-ID, traceparent',
+        `Content-Type, Authorization, X-CSRF-Token, X-Connection-ID, traceparent, ${CLIENT_ATTRIBUTION_HEADER}`,
       );
+      // The native client sends its attribution header only while this says it may.
+      res.setHeader(CLIENT_ATTRIBUTION_ACCEPTED_HEADER, '1');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       // Cache transport permission, not authentication or API responses.
       if (req.method === 'OPTIONS') res.setHeader('Access-Control-Max-Age', '600');
@@ -4163,6 +4174,8 @@ export const prMonitorController = createApplicationPrMonitor({
   // Absent before the prompt queue starts: clients show wake status unavailable.
   deliveryReceipt: (id) => peekSessionPrompts()?.store.prReceipt(id),
   operatorSession: (id) => authenticatedOperatorSession(id),
+  // A Watch whose own login ended renews under the operator's newest login.
+  operatorLogin: () => newestOperatorSession(),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
   // One approval card per pushed repository the read-only connection omits;

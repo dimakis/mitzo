@@ -23,6 +23,7 @@ export function storedEventToClientMessage(
     privateType === 'ordinary_reply_source' ||
     privateType === 'ordinary_sdk_turn_accepted' ||
     privateType === 'ordinary_sdk_turn_settled' ||
+    privateType === 'ordinary_sdk_turn_refusal' ||
     privateType === 'ordinary_sdk_interrupt_claimed' ||
     privateType === 'ordinary_collaboration_context_staged' ||
     privateType === 'ordinary_collaboration_context_prepared' ||
