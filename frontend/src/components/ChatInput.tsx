@@ -2025,7 +2025,7 @@ function ChatInputContent({
               </button>
             </div>
           )}
-          <div className="composer-sheet-cell">
+          <div className="composer-sheet-cell" onClick={collaboration ? closeSheet : undefined}>
             {collaboration ? (
               <>
                 {collaboration}
