@@ -1,4 +1,4 @@
-import { resolveModelInputModalities } from '@mitzo/protocol';
+import { normalizeModelSpecId, resolveModelInputModalities } from '@mitzo/protocol';
 
 export interface ModelImageInputSource {
   id: string;
@@ -30,7 +30,13 @@ export function modelAcceptsImageAttachments(input: {
 }): boolean {
   if (!providerSupportsImages(input.provider)) return false;
   if (!input.modelId) return true;
-  const model = input.models?.find((candidate) => candidate.id === input.modelId);
+  // Match the catalog entry the way the server does: a raw spec selection
+  // (e.g. `x:high`) resolves like its parsed model id, so both sides find the
+  // same catalog entry and cannot disagree on the capability.
+  const spec = normalizeModelSpecId(input.modelId);
+  const model = input.models?.find(
+    (candidate) => candidate.id === input.modelId || candidate.id === spec,
+  );
   if (model?.inputImages !== undefined) return model.inputImages;
   const resolved = resolveModelInputModalities({
     modelId: input.modelId,

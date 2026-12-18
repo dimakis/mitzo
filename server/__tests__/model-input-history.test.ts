@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MODEL_IMAGE_PLACEHOLDER,
+  createSdkHistoryImageRepair,
   findSdkSessionHistoryFile,
   redactImageBlocks,
   repairSdkSessionHistory,
@@ -325,5 +326,71 @@ describe('repairSdkSessionHistory', () => {
     // skip the directory sync again.
     expect(source).toContain("await open(target, 'r')");
     expect(source).not.toContain("open(target, 'r+')");
+  });
+});
+
+describe('createSdkHistoryImageRepair', () => {
+  let root: string;
+  let projectDir: string;
+
+  const writeHistory = async (lines: string[]) => {
+    const { mkdir } = await import('node:fs/promises');
+    projectDir = join(root, 'projects', '-Users-demo-repo');
+    await mkdir(projectDir, { recursive: true });
+    await writeFile(join(projectDir, 'session-9.jsonl'), `${lines.join('\n')}\n`);
+  };
+
+  const repairHook = (
+    imagesInConversationHistory: { current: boolean },
+    imageSupport = false,
+    sdkSessionId = 'session-9',
+  ) =>
+    createSdkHistoryImageRepair({
+      modelImageSupport: () => imageSupport,
+      sdkSessionId: () => sdkSessionId,
+      cwd: '/Users/demo/repo',
+      env: undefined,
+      configDirectory: root,
+      imagesInConversationHistory,
+    });
+
+  beforeEach(() => {
+    root = '';
+    return mkdtemp(join(tmpdir(), 'mitzo-modality-hook-')).then((dir) => {
+      root = dir;
+    });
+  });
+
+  it('skips the repair entirely for a model that accepts images', async () => {
+    await writeHistory([userTurn()]);
+    const before = await readFile(join(projectDir, 'session-9.jsonl'), 'utf8');
+    const flag = { current: true };
+    await repairHook(flag, true)();
+    // The transcript that may legitimately contain images is never rewritten.
+    expect(await readFile(join(projectDir, 'session-9.jsonl'), 'utf8')).toBe(before);
+    expect(flag.current).toBe(true);
+  });
+
+  it('clears the in-turn image evidence after a completed repair', async () => {
+    await writeHistory([userTurn(), assistantTurn()]);
+    const flag = { current: true };
+    await repairHook(flag)();
+    expect(flag.current).toBe(false);
+    expect(await readFile(join(projectDir, 'session-9.jsonl'), 'utf8')).not.toContain(
+      'PRIVATE_BYTES',
+    );
+  });
+
+  it('clears the evidence after a clean scan, and keeps it when the history is absent', async () => {
+    await writeHistory([assistantTurn()]);
+    const clean = { current: true };
+    await repairHook(clean)();
+    // A completed scan proves the transcript carries no image blocks.
+    expect(clean.current).toBe(false);
+    const absent = { current: true };
+    await repairHook(absent, false, 'session-never-written')();
+    // No history proves nothing: the delivery evidence stays for failure
+    // classification.
+    expect(absent.current).toBe(true);
   });
 });

@@ -236,6 +236,70 @@ it('refuses image attachments for a text-only model at owned command admission w
     'aGVsbG8=',
   );
 });
+it('keeps the original admission when an already-admitted image command is re-delivered', async () => {
+  const { f, create, dispatch } = await fixture();
+  const owner = create();
+  await expect(owner.admit(f.request)).resolves.toEqual({ dispatched: true });
+  owner.commandTerminal(f.request.clientMsgId);
+  const retry = {
+    ...f.request,
+    clientMsgId: 'images-retry',
+    payload: {
+      ...f.request.payload,
+      images: [{ data: 'aGVsbG8=', mediaType: 'image/png' }],
+    },
+  };
+  // A previous delivery attempt of this exact command already recorded its
+  // admission and claimed dispatch; the re-delivery must keep that receipt's
+  // retained semantics instead of answering it with a fresh modality refusal.
+  const { localVertexCapabilities, OrdinaryLocalVertexTarget } =
+    await import('../ordinary-local-vertex-capabilities.js');
+  const { loadAccountProfiles } = await import('../account-profiles.js');
+  const { ordinaryLocalCommandFingerprint } = await import('../ordinary-local-codex-admission.js');
+  const { buildAgentProfilePrompt } = await import('../agent-library-prompt.js');
+  const catalog = localVertexCapabilities(
+    loadAccountProfiles(),
+    new OrdinaryLocalVertexTarget(f.dependencies.env),
+    [f.agentProfile],
+  );
+  const resolved = catalog.resolve(retry.runtime);
+  if (resolved.status !== 'compatible') throw Error('Offline Claude route required');
+  const payload = {
+    ...retry.payload,
+    systemPrompt: buildAgentProfilePrompt(f.agentProfile.definition),
+  };
+  const fingerprint = ordinaryLocalCommandFingerprint(
+    'claude-sdk',
+    { ...retry, payload },
+    {
+      workspace: { workspaceId: f.reservation.id, cwd: f.reserved.directory },
+      agentProfile: f.agentProfile,
+      agentContext: undefined,
+    },
+  );
+  f.events.admitOrdinaryLocalVertexContinuation(
+    {
+      sessionId: f.reservation.conversationId,
+      repositoryWorkspaceId: f.reservation.id,
+      cwd: f.reserved.directory!,
+      accountBinding: f.reservation.binding,
+      agentProfile: f.agentProfile,
+      selectedModel: retry.selection.model,
+      reasoningEffort: retry.selection.thinking,
+      mode: retry.selection.permission.mode,
+    },
+    resolved.binding,
+    {
+      clientMsgId: 'images-retry',
+      requestFingerprint: fingerprint,
+      selection: retry.selection,
+      payload,
+    },
+  );
+  expect(f.events.claimOrdinaryLocalVertexCommandDispatch('images-retry')).toBe(true);
+  await expect(owner.admitContinuation(retry)).resolves.toEqual({ dispatched: false });
+  expect(dispatch).toHaveBeenCalledTimes(1);
+});
 it('admits image attachments for an image-capable model on the owned route', async () => {
   const { f, create } = await fixture({
     modelIds: ['claude-sonnet-4-5', 'claude-opus-4-6'],

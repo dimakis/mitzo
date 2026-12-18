@@ -316,3 +316,30 @@ async function syncFileAndDirectory(
     });
   }
 }
+
+/** Build the resume hook both SDK query paths share: repair image blocks out
+ * of the transcript before it is replayed, and clear the shared in-turn image
+ * evidence once a completed scan proves the transcript carries no image
+ * blocks, so a later failure is no longer classified as image delivery. An
+ * absent history proves nothing and keeps the evidence. Image-capable models
+ * skip the repair: a transcript that may legitimately contain images is never
+ * rewritten. */
+export function createSdkHistoryImageRepair(input: {
+  modelImageSupport: (model?: string) => boolean;
+  sdkSessionId: () => string;
+  cwd: string;
+  env?: Readonly<NodeJS.ProcessEnv> | undefined;
+  configDirectory?: string | undefined;
+  imagesInConversationHistory: { current: boolean };
+}): (model?: string) => Promise<void> {
+  return async (model?: string) => {
+    if (input.modelImageSupport(model)) return;
+    const repair = await repairSdkSessionHistory({
+      sdkSessionId: input.sdkSessionId(),
+      cwd: input.cwd,
+      env: input.env,
+      configDirectory: input.configDirectory,
+    });
+    if (repair.outcome !== 'absent') input.imagesInConversationHistory.current = false;
+  };
+}

@@ -579,7 +579,11 @@ import {
   providerFailureTelemetry,
   ProviderFailureError,
 } from './provider-failure.js';
-import { MODEL_IMAGE_PLACEHOLDER, repairSdkSessionHistory } from './model-input-history.js';
+import {
+  MODEL_IMAGE_PLACEHOLDER,
+  createSdkHistoryImageRepair,
+  repairSdkSessionHistory,
+} from './model-input-history.js';
 import {
   MODEL_READ_IMAGE_EXTENSIONS,
   modelImageReadDeniedMessage,
@@ -3845,17 +3849,14 @@ async function _startChatInner(
           authorize: authorizeSdkContext,
           authorizeSync: (signal) => options.ordinarySdkAuthority!.assertCurrentSync(signal),
           prepareContext: prepareSdkStartupContext,
-          repairHistoryBeforeResume: async (selection) => {
-            if (modelImageSupport(selection?.model ?? options.model)) return;
-            const repair = await repairSdkSessionHistory({
-              sdkSessionId: options.ordinarySdkAuthority!.sdkSessionId(),
+          repairHistoryBeforeResume: (selection) =>
+            createSdkHistoryImageRepair({
+              modelImageSupport: (model) => modelImageSupport(model ?? options.model),
+              sdkSessionId: () => options.ordinarySdkAuthority!.sdkSessionId(),
               cwd,
               env: sessionEnv,
-            });
-            // A completed scan proves the resumed transcript carries no image
-            // blocks, so this loop's delivery evidence no longer applies.
-            if (repair.outcome !== 'absent') imagesInConversationHistory.current = false;
-          },
+              imagesInConversationHistory,
+            })(selection?.model),
           beforeInput: (commandId) => {
             if (!liveOrdinarySdkOwner) throw Error('Original SDK command owner unavailable');
             return liveOrdinarySdkOwner.assertInputCurrent(commandId);
@@ -4078,21 +4079,17 @@ async function _startChatInner(
           authorize: authorizeSdkContext,
           create: (request) => startGatedSdkQuery(request.options, () => query(request)),
           adapt: adaptSdkQuery,
-          repairHistoryBeforeResume: async () => {
-            // Every later turn resumes this session's own SDK transcript, so
-            // the repair is not gated on a cold resume: an image that entered
-            // a fresh session through a tool result is removed before the next
-            // turn replays it.
-            if (modelImageSupport(options.model)) return;
-            const repair = await repairSdkSessionHistory({
-              sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!,
-              cwd,
-              env: sessionEnv,
-            });
-            // A completed scan proves the resumed transcript carries no image
-            // blocks, so this loop's delivery evidence no longer applies.
-            if (repair.outcome !== 'absent') imagesInConversationHistory.current = false;
-          },
+          // Every later turn resumes this session's own SDK transcript, so
+          // the repair is not gated on a cold resume: an image that entered
+          // a fresh session through a tool result is removed before the next
+          // turn replays it.
+          repairHistoryBeforeResume: createSdkHistoryImageRepair({
+            modelImageSupport: () => modelImageSupport(options.model),
+            sdkSessionId: () => resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!,
+            cwd,
+            env: sessionEnv,
+            imagesInConversationHistory,
+          }),
           options: (state) => ({
             ...sdkOptions,
             mcpServers: {

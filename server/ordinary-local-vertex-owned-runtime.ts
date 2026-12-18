@@ -417,7 +417,16 @@ export class OrdinaryLocalVertexOwnedRuntime {
     // same way; owned later commands do not pass through sendToChat, so this
     // admission is their only server-side modality gate. The already-resolved
     // profiles instance answers the capability check without a second load.
+    // A re-delivery of a command this conversation already admitted keeps its
+    // original admission instead of a fresh refusal: the retained receipt owns
+    // its retry semantics, and refusing an uncertain or consumed command here
+    // would answer a retained command with the modality message (mixed
+    // signals) when the original admission already accepted its payload.
+    const priorAdmission = this.owners.eventStore.getOrdinaryLocalVertexCommandAdmission(
+      request.clientMsgId,
+    );
     if (
+      !(priorAdmission && ['uncertain', 'consumed'].includes(priorAdmission.state)) &&
       payload.images?.length &&
       !modelAcceptsImagesForBinding(request.runtime.account, request.selection.model, profiles)
     )

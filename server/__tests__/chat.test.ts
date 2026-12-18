@@ -485,23 +485,28 @@ describe('resumed history image repair wiring', () => {
   });
 
   it('repairs every later turn of the legacy turn-query path with the session SDK id', () => {
-    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: async () => {');
+    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: createSdkHistoryImageRepair({');
     expect(hookIdx).toBeGreaterThan(-1);
     expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
-      'sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!',
+      'sdkSessionId: () => resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!',
     );
     // The repair is not gated on a cold resume: a fresh session's own history
     // is repaired too.
     expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
-      'if (modelImageSupport(options.model)) return;',
+      'modelImageSupport: () => modelImageSupport(options.model)',
     );
   });
 
   it('repairs every later turn of the owned-runtime path with its own SDK id', () => {
-    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: async (selection) => {');
+    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: (selection) =>');
     expect(hookIdx).toBeGreaterThan(-1);
-    expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
+    expect(chatSource.slice(hookIdx, hookIdx + 900)).toContain(
       'options.ordinarySdkAuthority!.sdkSessionId()',
+    );
+    // The owned runtime repairs the turn's own selection, falling back to the
+    // session model when the selection carries none.
+    expect(chatSource.slice(hookIdx, hookIdx + 900)).toContain(
+      'modelImageSupport: (model) => modelImageSupport(model ?? options.model)',
     );
   });
 });

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { CodexConversation, type CodexConversationOptions } from '../codex-conversation.js';
 import { CodexConversationStore } from '../codex-conversation-store.js';
@@ -16,13 +16,18 @@ const binding = {
 const stores: CodexConversationStore[] = [];
 const directories: string[] = [];
 const conversations: CodexConversation[] = [];
+let accountsRoot = '';
+afterAll(() => {
+  if (accountsRoot) rmSync(accountsRoot, { recursive: true, force: true });
+});
 beforeAll(() => {
   // The image replay below goes through the model modality gate, which reads
   // the account catalog. Register the synthetic seat account so its selected
   // model resolves through the reviewed allowlist instead of an unknown
-  // account that is conservatively text-only.
-  const accountsRoot = mkdtempSync(join(tmpdir(), 'mitzo-attempt-accounts-'));
-  directories.push(accountsRoot);
+  // account that is conservatively text-only. The registration lives for the
+  // whole file, not one test: afterEach must not delete it out from under the
+  // later attempts.
+  accountsRoot = mkdtempSync(join(tmpdir(), 'mitzo-attempt-accounts-'));
   writeFileSync(
     join(accountsRoot, 'accounts.json'),
     JSON.stringify([
