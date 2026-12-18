@@ -2597,6 +2597,114 @@ it.each([
   },
 );
 
+it('sums per-response usage on the codex turn span and drops replays', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks } = await setup();
+  await c.send({ id: 'usage-turn', prompt: 'private prompt' });
+  expect(span.attributes['session.id']).toBe('app');
+  const usage = (last: Record<string, number>, totalTokens: number) => ({
+    threadId: 'provider-thread',
+    turnId: 'turn-1',
+    tokenUsage: {
+      total: {
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        outputTokens: 30,
+        reasoningOutputTokens: 5,
+        totalTokens,
+      },
+      last,
+    },
+  });
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 40, cachedInputTokens: 15, outputTokens: 12, totalTokens: 52 }, 130),
+  );
+  expect(span.attributes['mitzo.usage.status']).toBe('observed');
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBe(40);
+  expect(span.attributes['gen_ai.usage.output_tokens']).toBe(12);
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 60, cachedInputTokens: 10, outputTokens: 20, totalTokens: 80 }, 210),
+  );
+  // The span carries the running turn sum; the log line stays per response.
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBe(100);
+  expect(span.attributes['gen_ai.usage.output_tokens']).toBe(32);
+  expect(span.attributes['gen_ai.usage.cache_read_tokens']).toBe(25);
+  // A reconnect replay of the same cumulative total is never counted twice.
+  span.setAttribute.mockClear();
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 60, cachedInputTokens: 10, outputTokens: 20, totalTokens: 80 }, 210),
+  );
+  expect(span.setAttribute).not.toHaveBeenCalled();
+  callbacks.onNotification('turn/completed', {
+    threadId: 'provider-thread',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.usage.status']).toBe('observed');
+  // A late update after the span ended stays a log-only observation.
+  span.setAttribute.mockClear();
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 5, cachedInputTokens: 0, outputTokens: 1, totalTokens: 6 }, 216),
+  );
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.setAttribute).not.toHaveBeenCalled();
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('records absent usage on a codex turn without any provider update', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks } = await setup();
+  await c.send({ id: 'absent-turn', prompt: 'private prompt' });
+  callbacks.onNotification('turn/completed', {
+    threadId: 'provider-thread',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.usage.status']).toBe('absent');
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
 it('ends dispatch, acknowledgment and first-output spans and labels the selected route', async () => {
   const spans = new Map<
     string,

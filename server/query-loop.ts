@@ -33,6 +33,7 @@ import { extractSnippet } from './notification-helpers.js';
 import { NOTIFY_SNIPPET_MAX_CHARS } from './constants.js';
 import { createGoal, reportUsage, deriveGoalTitle } from './goal-client.js';
 import { tracer } from './tracing.js';
+import { TurnUsageTracker, recordTurnUsage, type TurnUsageMeta } from './turn-usage-telemetry.js';
 import { recordRuntimeFailure, retainRuntimeFailure } from './runtime-failure-diagnostics.js';
 import { ClaudeProviderSignals, claudeRuntimeNotice } from './claude-runtime-notices.js';
 import { context, trace, SpanStatusCode, type Span } from '@opentelemetry/api';
@@ -77,9 +78,16 @@ function endSubagentSpans(
       cacheReadTokens: number;
       cacheCreationTokens: number;
     } | null;
+    usageTracker: TurnUsageTracker;
+    turnIndex: number;
   },
   statusCode: typeof SpanStatusCode.OK | typeof SpanStatusCode.ERROR,
   toolCompletion = 'subagent_ended',
+  telemetry?: {
+    /** Scopes the once-per-session absent-usage warning. */
+    sessionKey: object;
+    meta: Omit<TurnUsageMeta, 'subagent' | 'turnIndex'>;
+  },
 ): void {
   // End any open tool spans
   for (const [, ts] of sub.toolSpans) {
@@ -89,8 +97,17 @@ function endSubagentSpans(
   }
   sub.toolSpans.clear();
 
-  // End turn span
+  // End turn span, recording its provider-reported usage
   if (sub.turnSpan) {
+    const usage = sub.usageTracker?.finish();
+    if (usage && telemetry) {
+      recordTurnUsage(
+        sub.turnSpan,
+        usage,
+        { ...telemetry.meta, turnIndex: sub.turnIndex, subagent: true },
+        telemetry.sessionKey,
+      );
+    }
     sub.turnSpan.setStatus({ code: statusCode });
     sub.turnSpan.end();
     sub.turnSpan = null;
@@ -423,6 +440,8 @@ async function _runQueryLoopInner(
         cacheReadTokens: number;
         cacheCreationTokens: number;
       } | null;
+      /** Provider-reported usage of the subagent's current turn span. */
+      usageTracker: TurnUsageTracker;
       // OTel span hierarchy for subagent
       span: Span | null;
       turnSpan: Span | null;
@@ -528,6 +547,14 @@ async function _runQueryLoopInner(
         sub,
         status === 'completed' ? SpanStatusCode.OK : SpanStatusCode.ERROR,
         status,
+        {
+          sessionKey: turnUsageSessionKey,
+          meta: {
+            runtime: 'claude-sdk',
+            ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+            ...(tokenModel ? { model: tokenModel } : {}),
+          },
+        },
       );
       activeSubagents.delete(toolId);
     }
@@ -596,6 +623,12 @@ async function _runQueryLoopInner(
   // Turn and tool span tracking
   let currentTurnSpan: Span | null = null;
   let turnBlockCount = 0;
+  // Provider-reported usage of the current parent turn (renderer-only
+  // synthetic messages carry no provider usage and stay unset).
+  let currentTurnUsage: TurnUsageTracker | null = null;
+  let currentTurnAttribution: Record<string, string> | undefined;
+  let currentTurnStartIndex = 0;
+  const turnUsageSessionKey = {};
   const toolSpans = new Map<string, Span>(); // tool use ID → tool span
 
   // Token tracking state for live token_update events
@@ -825,13 +858,41 @@ async function _runQueryLoopInner(
       messageState.clear();
       session.currentSnapshot = null;
       // End turn span when message is fully flushed
-      if (currentTurnSpan) {
-        currentTurnSpan.setAttribute('turn.block_count', turnBlockCount);
-        currentTurnSpan.setStatus({ code: SpanStatusCode.OK });
-        currentTurnSpan.end();
-        currentTurnSpan = null;
-      }
+      endCurrentTurnSpan();
     }
+  }
+
+  /** End the open parent turn span, recording its provider-reported usage. */
+  function endCurrentTurnSpan(): void {
+    if (!currentTurnSpan) return;
+    const span = currentTurnSpan;
+    currentTurnSpan = null;
+    const tracker = currentTurnUsage;
+    currentTurnUsage = null;
+    span.setAttribute('turn.block_count', turnBlockCount);
+    span.setStatus({ code: SpanStatusCode.OK });
+    if (tracker) {
+      const attribution = currentTurnAttribution ?? {};
+      const meta: TurnUsageMeta = {
+        runtime: 'claude-sdk',
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+        ...(attribution['mitzo.command.id'] && attribution['mitzo.command.id'] !== 'unknown'
+          ? { commandId: attribution['mitzo.command.id'] }
+          : {}),
+        ...(attribution['mitzo.account.id'] && attribution['mitzo.account.id'] !== 'unknown'
+          ? { accountId: attribution['mitzo.account.id'] }
+          : {}),
+        ...(attribution['mitzo.route'] && attribution['mitzo.route'] !== 'unknown'
+          ? { route: attribution['mitzo.route'] }
+          : {}),
+        ...(tokenModel ? { model: tokenModel } : {}),
+        turnIndex: currentTurnStartIndex,
+      };
+      const usage = tracker.finish();
+      // Renderer-only turns carry no provider usage and stay unrecorded.
+      if (usage) recordTurnUsage(span, usage, meta, turnUsageSessionKey);
+    }
+    span.end();
   }
 
   function forceFlushPendingMessage(session: { currentSnapshot: MessageSnapshot | null }) {
@@ -1539,9 +1600,25 @@ async function _runQueryLoopInner(
                 if (existing) {
                   // Multi-turn subagent: end previous turn span, start a new one
                   if (existing.turnSpan) {
+                    const usage = existing.usageTracker.finish();
+                    if (usage) {
+                      recordTurnUsage(
+                        existing.turnSpan,
+                        usage,
+                        {
+                          runtime: 'claude-sdk',
+                          ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+                          ...(tokenModel ? { model: tokenModel } : {}),
+                          turnIndex: existing.turnIndex,
+                          subagent: true,
+                        },
+                        turnUsageSessionKey,
+                      );
+                    }
                     existing.turnSpan.setStatus({ code: SpanStatusCode.OK });
                     existing.turnSpan.end();
                   }
+                  existing.usageTracker = new TurnUsageTracker();
                   existing.turnIndex += 1;
                   existing.subagentMessageId = subagentMessageId;
                   existing.subagentBlockIdByIndex.clear();
@@ -1581,6 +1658,7 @@ async function _runQueryLoopInner(
                     subagentBlockIdByIndex: new Map(),
                     subagentToolInputBuffers: new Map(),
                     usage: null,
+                    usageTracker: new TurnUsageTracker(),
                     span: subagentSpan,
                     turnSpan: subTurnSpan,
                     turnIndex: 0,
@@ -1600,6 +1678,10 @@ async function _runQueryLoopInner(
                     cacheCreationTokens: msgUsage.cache_creation_input_tokens ?? 0,
                   };
                 }
+                // Provider-reported usage of the subagent's current turn span.
+                activeSubagents
+                  .get(parentToolUseId)!
+                  .usageTracker.seed(msgUsage, { rendererOnly: msg.renderer_only === true });
 
                 if (!existing && !startedSubagents.has(parentToolUseId)) {
                   startedSubagents.add(parentToolUseId);
@@ -1626,12 +1708,7 @@ async function _runQueryLoopInner(
             options?.onTurnStart?.(clientId);
 
             // End previous turn span if still open (e.g. deferred message_end)
-            if (currentTurnSpan) {
-              currentTurnSpan.setAttribute('turn.block_count', turnBlockCount);
-              currentTurnSpan.setStatus({ code: SpanStatusCode.OK });
-              currentTurnSpan.end();
-              currentTurnSpan = null;
-            }
+            endCurrentTurnSpan();
             forceFlushPendingMessage(currentSession);
             progressTracker.reset();
             blockCounter = 0;
@@ -1648,8 +1725,9 @@ async function _runQueryLoopInner(
 
             // Start turn child span under the session span
             currentTurnSpan = tracer.startSpan('turn', {}, context.active());
-            if (options?.turnTraceAttributes)
-              currentTurnSpan.setAttributes(options.turnTraceAttributes());
+            currentTurnAttribution = options?.turnTraceAttributes?.();
+            if (currentTurnAttribution) currentTurnSpan.setAttributes(currentTurnAttribution);
+            currentTurnStartIndex = turnIndex;
             currentTurnSpan.setAttribute('turn.index', turnIndex);
             currentTurnSpan.setAttribute(
               'turn.message_id',
@@ -1667,6 +1745,10 @@ async function _runQueryLoopInner(
               msg.parent_tool_use_id === null || msg.parent_tool_use_id === undefined;
             const msgUsage = (apiMsg as Record<string, unknown> | undefined)?.usage as
               Record<string, number> | undefined;
+            // Provider-reported usage of this turn. Renderer-only synthetic
+            // messages (Codex projection) carry no provider usage.
+            currentTurnUsage = new TurnUsageTracker();
+            currentTurnUsage.seed(msgUsage, { rendererOnly: msg.renderer_only === true });
             const msgInput = msgUsage ? (msgUsage.input_tokens ?? 0) : 0;
             const msgCacheRead = msgUsage ? (msgUsage.cache_read_input_tokens ?? 0) : 0;
             const msgCacheCreation = msgUsage ? (msgUsage.cache_creation_input_tokens ?? 0) : 0;
@@ -1708,6 +1790,7 @@ async function _runQueryLoopInner(
               msg.parent_tool_use_id === null || msg.parent_tool_use_id === undefined;
             if (isParent) {
               const usage = evt.usage as Record<string, number> | undefined;
+              currentTurnUsage?.overlay(usage);
               const input = usage?.input_tokens ?? 0;
               const cacheRead = usage?.cache_read_input_tokens ?? 0;
               const cacheCreation = usage?.cache_creation_input_tokens ?? 0;
@@ -1737,6 +1820,11 @@ async function _runQueryLoopInner(
                   ...compactionFields(),
                 });
               }
+            } else {
+              // Subagent completion usage: the per-subagent turn span records
+              // its own usage; the parent tracker must not absorb it.
+              const parentToolUseId = msg.parent_tool_use_id as string | undefined;
+              activeSubagents.get(parentToolUseId ?? '')?.usageTracker?.overlay(evt.usage);
             }
           } else if (evt?.type === 'content_block_start') {
             const parentToolUseId = msg.parent_tool_use_id as string | undefined;
@@ -2712,6 +2800,14 @@ async function _runQueryLoopInner(
               : caughtError
                 ? 'session_error'
                 : 'session_ended',
+            {
+              sessionKey: turnUsageSessionKey,
+              meta: {
+                runtime: 'claude-sdk',
+                ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+                ...(tokenModel ? { model: tokenModel } : {}),
+              },
+            },
           ),
         );
       }
@@ -2733,15 +2829,7 @@ async function _runQueryLoopInner(
       }
       toolSpans.clear();
       // Clean up open turn span
-      if (currentTurnSpan) {
-        const closingTurnSpan = currentTurnSpan;
-        cleanup('turn_span', () => {
-          closingTurnSpan.setAttribute('turn.block_count', turnBlockCount);
-          closingTurnSpan.setStatus({ code: SpanStatusCode.OK });
-          closingTurnSpan.end();
-        });
-        currentTurnSpan = null;
-      }
+      cleanup('turn_span', () => endCurrentTurnSpan());
 
       // Ensure span attributes are set even if the SDK result event never arrived.
       // The result handler (msg.type === 'result') sets these, but sessions that

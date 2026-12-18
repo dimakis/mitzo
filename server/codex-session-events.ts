@@ -6,6 +6,7 @@ import {
   type ToolFailure,
 } from '@mitzo/protocol';
 import { CodexTurnUsage, observedCodexUsage } from './codex-turn-usage.js';
+import { parseCodexResponseUsage, type CodexResponseUsage } from './turn-usage-telemetry.js';
 import { CodexTextProjection } from './codex-text-projection.js';
 import type { StreamEvent } from '@mitzo/harness';
 import type { ProviderFailure } from '@mitzo/protocol';
@@ -70,6 +71,8 @@ export class CodexSessionEvents {
       onTextMessageStarted?: (messageId: string, providerTurnId: string) => void;
       onContextUsage?: (params: ObjectValue) => void;
       onContextCompaction?: (params: ObjectValue) => void;
+      /** One provider response snapshot, fired even after the turn finished. */
+      onResponseUsage?: (usage: CodexResponseUsage) => void;
     } = {},
   ) {
     this.usage = new CodexTurnUsage(options.freshThread);
@@ -368,6 +371,10 @@ export class CodexSessionEvents {
       return;
     }
     if (method === 'thread/tokenUsage/updated') {
+      // Per-response usage is accounting evidence: it must reach the recorder
+      // even after the turn span ended, so a late update stays observable.
+      const responseUsage = parseCodexResponseUsage(params);
+      if (responseUsage) this.options.onResponseUsage?.(responseUsage);
       if (this.activeTurnId && params.turnId !== this.activeTurnId) return;
       this.usage.update(params);
       const usage = observedCodexUsage(params);

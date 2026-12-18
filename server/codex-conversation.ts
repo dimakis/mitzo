@@ -63,6 +63,11 @@ import { SearchSkillsInput, searchNativeSkills } from './local-agent-efficiency.
 import { applicationVersion } from './application-version.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { codexToolFailureResult, CodexDiagnosticIdentitySchema } from './codex-tool-failure.js';
+import {
+  recordTurnUsage,
+  type CodexResponseUsage,
+  type TurnUsageCounts,
+} from './turn-usage-telemetry.js';
 import { CodexUserInput } from './codex-user-input.js';
 import type { AccountBinding, MitzoMode } from '@mitzo/protocol';
 import type { ToolDefinition } from '@mitzo/harness';
@@ -557,6 +562,8 @@ type ActiveCommand = {
   nativeExecution?: CodexNativeExecutionPolicy;
   nativeFileChanges?: Map<string, readonly string[] | null>;
   nativeFileChangeRevisions?: Map<string, string | null>;
+  /** Observed response usage summed over the turn; accounting evidence only. */
+  usageObserved?: TurnUsageCounts;
 };
 const interruptTargetBrand = Symbol('native-interrupt-target');
 /** Identity only: host auth/admission remains required; serialized copies grant nothing. */
@@ -589,6 +596,11 @@ export class CodexConversation {
     reason?: 'provider_transport_failure';
   };
   private mapper?: CodexSessionEvents;
+  /** Thread scope and last cumulative total for response-usage replay dedupe. */
+  private usageDedupeThread?: string;
+  private lastResponseTotalTokens?: number;
+  /** Scopes the once-per-conversation absent-usage warning. */
+  private readonly turnUsageSessionKey = {};
   private commandContexts = new Map<string, Context>();
   private queueTimingSpans = new Map<string, Span>();
   private active?: ActiveCommand;
@@ -2886,6 +2898,10 @@ export class CodexConversation {
 
   private resetMapper(threadId: string, freshThread = false) {
     this.invalidateContextSnapshot('scope_changed');
+    if (this.usageDedupeThread !== threadId) {
+      this.usageDedupeThread = threadId;
+      this.lastResponseTotalTokens = undefined;
+    }
     this.mapper = new CodexSessionEvents(
       this.opts.conversationId,
       threadId,
@@ -2893,6 +2909,7 @@ export class CodexConversation {
       this.opts.emit,
       {
         freshThread,
+        onResponseUsage: (usage) => this.handleResponseUsage(usage),
         onContextUsage: (params) => {
           const scope = this.getContextSnapshotScope();
           if (
@@ -2974,6 +2991,56 @@ export class CodexConversation {
   private recordQueueReason(reason: QueueReason) {
     for (const span of this.queueTimingSpans.values()) recordCommandQueueReason(span, reason);
   }
+  /**
+   * One provider response usage snapshot. Codex deltas are accounting
+   * evidence: the span carries the running turn sum, the log line stays per
+   * response, and updates after the turn span ended are recorded as late
+   * instead of silently dropped.
+   */
+  private handleResponseUsage(usage: CodexResponseUsage): void {
+    // Reconnects replay the cumulative thread total; drop non-advancing
+    // snapshots so a replayed response is never counted twice.
+    if (usage.totalTokens !== undefined) {
+      if (
+        this.lastResponseTotalTokens !== undefined &&
+        usage.totalTokens <= this.lastResponseTotalTokens
+      )
+        return;
+      this.lastResponseTotalTokens = usage.totalTokens;
+    }
+    const active = this.active;
+    const onActiveTurn = active?.span !== undefined && active.turnId === usage.turnId;
+    let spanCounts: TurnUsageCounts | undefined;
+    if (onActiveTurn && active?.span) {
+      const acc: TurnUsageCounts = { ...(active.usageObserved ?? { inputTokens: 0 }) };
+      acc.inputTokens += usage.inputTokens;
+      if (usage.outputTokens !== undefined)
+        acc.outputTokens = (acc.outputTokens ?? 0) + usage.outputTokens;
+      if (usage.cacheReadTokens !== undefined)
+        acc.cacheReadTokens = (acc.cacheReadTokens ?? 0) + usage.cacheReadTokens;
+      if (usage.cacheCreationTokens !== undefined)
+        acc.cacheCreationTokens = (acc.cacheCreationTokens ?? 0) + usage.cacheCreationTokens;
+      active.usageObserved = acc;
+      spanCounts = acc;
+    }
+    recordTurnUsage(
+      onActiveTurn ? active?.span : undefined,
+      { status: 'observed', counts: usage },
+      {
+        runtime: 'codex',
+        sessionId: this.opts.conversationId,
+        ...(active ? { commandId: active.command.id } : {}),
+        ...(this.binding ? { accountId: this.binding.accountId } : {}),
+        route: this.opts.route ?? 'chatgpt-subscription',
+        ...(this.binding ? { model: this.binding.model } : {}),
+        turnId: usage.turnId,
+        ...(!onActiveTurn ? { late: true } : {}),
+      },
+      this.turnUsageSessionKey,
+      spanCounts ? { spanCounts } : undefined,
+    );
+  }
+
   private finishTurnSpan(
     status: 'completed' | 'interrupted' | 'failed',
     failureCategory: 'none' | 'provider' | 'dispatch' | 'transport' | 'close' | 'acknowledgment',
@@ -2996,6 +3063,25 @@ export class CodexConversation {
     this.active!.span = undefined;
     span.setAttribute('mitzo.turn.status', status);
     span.setAttribute('mitzo.failure.category', failureCategory);
+    // The provider sends no final usage watermark: a turn with no observed
+    // response usage is absent (never zero), and a late update may still
+    // arrive after the span ended.
+    if (!this.active!.usageObserved) {
+      recordTurnUsage(
+        span,
+        { status: 'absent' },
+        {
+          runtime: 'codex',
+          sessionId: this.opts.conversationId,
+          commandId: this.active!.command.id,
+          ...(this.binding ? { accountId: this.binding.accountId } : {}),
+          route: this.opts.route ?? 'chatgpt-subscription',
+          ...(this.binding ? { model: this.binding.model } : {}),
+          ...(this.active!.turnId ? { turnId: this.active!.turnId } : {}),
+        },
+        this.turnUsageSessionKey,
+      );
+    }
     span.setStatus({ code: status === 'failed' ? SpanStatusCode.ERROR : SpanStatusCode.OK });
     span.end();
   }
@@ -3220,6 +3306,7 @@ export class CodexConversation {
           command,
         );
       active.span = tracer.startSpan('codex.turn', {}, active.traceContext);
+      active.span.setAttribute('session.id', this.opts.conversationId);
       active.span.setAttribute('mitzo.route', this.opts.route ?? 'chatgpt-subscription');
       active.span.setAttribute('gen_ai.request.model', model);
       active.span.setAttribute('mitzo.command.id', command.id);
