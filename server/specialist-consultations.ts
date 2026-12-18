@@ -571,8 +571,12 @@ export class SpecialistConsultations {
           ? SpecialistContextEnvelopeSchema.parse(previous.receipt.contextEnvelope)
           : undefined;
         if (prior?.head)
-          head = refitSpecialistReviewHead(prior.head, prior.headSection!, (candidate) =>
-            buildSpecialistContextEnvelope(draft, input, previous?.contributions, candidate),
+          head = refitSpecialistReviewHead(
+            prior.head,
+            prior.headSection!,
+            (candidate) =>
+              buildSpecialistContextEnvelope(draft, input, previous?.contributions, candidate),
+            policy.maxContextBytes,
           );
       } else {
         head = await this.resolveFreshHead(a, policy, input, draft, undefined, noStart);

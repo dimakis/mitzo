@@ -340,7 +340,7 @@ it('keeps the truncation marker when re-fitting an already-truncated reviewed di
 it('re-renders a head without a diff unchanged and omits the diff when the review budget is exhausted', () => {
   const build = (contributions: unknown[]) => reviewBuild(reviewInput, contributions);
   // A head whose diff was never requested or already omitted is reused as-is.
-  const reused = refitSpecialistReviewHead(head, specialistHeadSection(head), build([]));
+  const reused = refitSpecialistReviewHead(head, specialistHeadSection(head), build([]), 40000);
   expect(reused.head).toEqual(head);
   expect(reused.headSection).toBe(specialistHeadSection(head));
   // When the reviewed contributions leave no headroom, the review keeps the
