@@ -380,6 +380,23 @@ it('refuses a comparison for an unknown branch or an unavailable commit', async 
     code: 'ref_not_found',
     message: 'Commit is not available from GitHub',
   });
+  // A commit the remote still serves by ID after its branch is gone, like any
+  // fork-network commit, cannot anchor a review either: no branch of the
+  // repository reaches it.
+  git(f.work, 'checkout', '-q', 'feature');
+  await writeFile(join(f.work, 'file.txt'), 'dangling change\n');
+  git(f.work, 'commit', '-qam', 'dangling');
+  git(f.work, 'push', '-q', f.remote, 'feature');
+  const dangling = git(f.work, 'rev-parse', 'HEAD');
+  git(f.work, 'checkout', '-q', 'main');
+  execFileSync('git', ['-C', f.remote, 'config', 'uploadpack.allowAnySHA1InWant', 'true'], {
+    env: baseEnv,
+  });
+  execFileSync('git', ['-C', f.remote, 'branch', '-D', 'feature'], { env: baseEnv });
+  await expect(f.compare('main', dangling)).rejects.toMatchObject({
+    code: 'ref_not_found',
+    message: 'Commit is not reachable from any branch of the repository',
+  });
 });
 
 it('reads a bounded diff between the merge base and the head', async () => {
@@ -430,6 +447,43 @@ it('reads a bounded diff between the merge base and the head', async () => {
       root: join(f.root, 'other-mirrors'),
     }),
   ).rejects.toMatchObject({ code: 'ref_not_found' });
+});
+
+it('never decodes partial UTF-8 at the diff cap boundary', async () => {
+  const f = await fixture();
+  const baseTip = git(f.work, 'rev-parse', 'main');
+  git(f.work, 'checkout', '-q', 'feature');
+  const content = '界'.repeat(300);
+  await writeFile(join(f.work, 'file.txt'), content);
+  git(f.work, 'commit', '-qam', 'utf8 feature');
+  git(f.work, 'push', '-q', f.remote, 'feature');
+  const head = git(f.work, 'rev-parse', 'HEAD');
+  await f.compare('main', head);
+  const read = (capBytes: number) =>
+    readMirrorDiff({
+      repository: 'example/repo',
+      baseOid: baseTip,
+      headOid: head,
+      capBytes,
+      run: f.run,
+      signal: f.signal,
+      root: f.mirrors,
+    });
+  const full = await read(64 * 1024);
+  expect(full.truncated).toBe(false);
+  // A cap one byte into the first multi-byte character drops the whole
+  // partial sequence instead of decoding a dangling lead byte to U+FFFD.
+  const contentStart = Buffer.byteLength(full.text.slice(0, full.text.indexOf(content)), 'utf8');
+  const cut = await read(contentStart + 1);
+  expect(cut.truncated).toBe(true);
+  expect(cut.text).not.toContain('�');
+  expect(Buffer.byteLength(cut.text, 'utf8')).toBe(contentStart);
+  // A cap landing on a whole character keeps it exactly.
+  const aligned = await read(contentStart + 3);
+  expect(aligned.truncated).toBe(true);
+  expect(aligned.text).not.toContain('�');
+  expect(Buffer.byteLength(aligned.text, 'utf8')).toBe(contentStart + 3);
+  expect(aligned.text.endsWith('界')).toBe(true);
 });
 
 it('seeds a single-branch checkout at a commit with only the also-ref beside it', async () => {

@@ -44,6 +44,8 @@ import {
   measureSpecialistContextEnvelope,
   specialistHeadSection,
   fitSpecialistHeadDiff,
+  refitSpecialistReviewHead,
+  DIFF_MIN_SECTION_BYTES,
   ConsultationHeadUnavailableError,
   SpecialistContextLimitError,
   type SpecialistContextEnvelope,
@@ -58,9 +60,6 @@ import {
 import { runGithubRepositoryCommand } from './github-repository-source.js';
 
 const log = createLogger('specialist-consultation');
-/** Smallest diff worth reading below the header: below this the envelope names
- * omitted_no_budget instead of a token sliver. */
-const DIFF_MIN_SECTION_BYTES = 256;
 export type SpecialistApproval = (
   display: Record<string, unknown>,
 ) => Promise<boolean | Record<string, unknown>>;
@@ -563,12 +562,18 @@ export class SpecialistConsultations {
           noStart,
         );
       } else if (input.reviewOf) {
-        // A review of a completed consultation reviews the same head and the
-        // same rendered diff verbatim, with no mirror work.
+        // A review of a completed consultation reviews the same head facts with
+        // no repository or mirror work, but its diff is re-fitted to THIS
+        // envelope: the review adds the reviewed contributions and its own
+        // assignment, so the original fitted section would overflow the
+        // approved limit in a way the lead cannot fix by narrowing selection.
         const prior = previous?.receipt.contextEnvelope
           ? SpecialistContextEnvelopeSchema.parse(previous.receipt.contextEnvelope)
           : undefined;
-        if (prior?.head) head = { head: prior.head, headSection: prior.headSection! };
+        if (prior?.head)
+          head = refitSpecialistReviewHead(prior.head, prior.headSection!, (candidate) =>
+            buildSpecialistContextEnvelope(draft, input, previous?.contributions, candidate),
+          );
       } else {
         head = await this.resolveFreshHead(a, policy, input, draft, undefined, noStart);
       }

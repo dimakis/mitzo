@@ -333,7 +333,7 @@
     "id": "mitzo:SymposiumConsult",
     "version": 1,
     "name": "SymposiumConsult",
-    "description": "Consult saved specialists in ordinary shared conversations. Catalog profiles/routes and repository connection IDs first. Authorize requires requestId, repository, connectionId and routes for operator review. Consult requires policyId, requestId, role and assignment with selected public context. reviewOf requests independent review of a completed contribution. Read/recover/stop require the original requestId; revoke requires policyId. Read returns attributed results without model work. Retain policyId/requestId after interruption. No tools, merge or deployment authority is inherited.",
+    "description": "Consult saved specialists in ordinary shared conversations. Catalog profiles/routes and repository connection IDs first. Authorize requires requestId, repository, connectionId and routes for operator review. Consult requires policyId, requestId, role and assignment with selected public context. Pass headOid (with optional headRef) so the specialist reviews that exact head; without it a repository-task lead's current HEAD is used when available. reviewOf requests independent review of a completed contribution. Read/recover/stop require the original requestId; revoke requires policyId. Read returns attributed results without model work. Retain policyId/requestId after interruption. No tools, merge or deployment authority is inherited.",
     "source": "Agent Library",
     "required": false,
     "behavior": "mixed",

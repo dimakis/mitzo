@@ -590,6 +590,27 @@ export async function resolveMirrorComparison(
       });
     if (!(await hasCommit(mirror, input.headOid, run, signal)))
       throw new GitMirrorError('ref_not_found', 'Commit is not available from GitHub');
+    // GitHub serves any commit in the fork network by ID, so a bare fetch is
+    // not provenance: the head must also be reachable from a branch of this
+    // repository before it can anchor a reviewer's checkout.
+    const reachable = (
+      await run(
+        'git',
+        [
+          `--git-dir=${mirror}`,
+          'for-each-ref',
+          `--contains=${input.headOid}`,
+          '--format=%(refname)',
+          'refs/remotes/origin',
+        ],
+        signal,
+      )
+    ).stdout.trim();
+    if (!reachable)
+      throw new GitMirrorError(
+        'ref_not_found',
+        'Commit is not reachable from any branch of the repository',
+      );
     let mergeBaseOid: string;
     try {
       mergeBaseOid = (
@@ -646,9 +667,21 @@ const defaultBoundedReader: GitMirrorBoundedReader = (mirror, args, capBytes, si
         return;
       }
       const output = Buffer.concat(chunks);
-      // Trim a possibly split multi-byte UTF-8 sequence at the cap boundary.
+      // Trim a possibly split multi-byte UTF-8 sequence at the cap boundary,
+      // backing up to the sequence's lead byte so no partial sequence decodes
+      // to U+FFFD. Untruncated output passes through untouched: a complete
+      // trailing character is never damaged.
       let end = output.length;
-      while (end > 0 && (output[end - 1]! & 0xc0) === 0x80) end--;
+      if (truncated && end > 0) {
+        const sequenceLength = (byte: number) => (byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : 2);
+        const byte = output[end - 1]!;
+        if ((byte & 0xc0) === 0x80) {
+          let lead = end - 1;
+          while (lead > 0 && (output[lead]! & 0xc0) === 0x80) lead--;
+          const leadByte = output[lead]!;
+          if ((leadByte & 0xc0) !== 0xc0 || lead + sequenceLength(leadByte) > end) end = lead;
+        } else if ((byte & 0xc0) === 0xc0 && end - 1 + sequenceLength(byte) > end) end--;
+      }
       resolve({ bytes: output.subarray(0, end), truncated, totalBytesAtLeast: total });
     };
     child.stdout.on('data', (chunk: Buffer) => {

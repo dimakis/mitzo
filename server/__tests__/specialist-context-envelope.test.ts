@@ -7,8 +7,10 @@ import {
   specialistContextSelection,
   specialistHeadSection,
   fitSpecialistHeadDiff,
+  refitSpecialistReviewHead,
   ConsultationHeadUnavailableError,
   SpecialistContextEnvelopeSchema,
+  type SpecialistEnvelopeHead,
 } from '../specialist-context-envelope.js';
 import { snapshotMaterial } from '../collaboration-context-input.js';
 
@@ -247,4 +249,129 @@ it('names the unavailable head refusal with its outcome and detail', () => {
   expect(existing.outcome).toBe('existing_request');
   expect(existing.message).toContain('The existing request is retained');
   expect(existing.detail).toEqual({ reason: 'mirror lookup failed' });
+});
+
+const reviewInput = { ...input, reviewOf: randomUUID(), assignment: 'Review this.' };
+function reviewBuild(review: typeof reviewInput, contributions: unknown[]) {
+  return (candidate: { head: SpecialistEnvelopeHead; headSection: string }) =>
+    buildSpecialistContextEnvelope(draft(review.assignment), review, contributions, candidate);
+}
+it('re-fits a reviewed head diff into the smaller review envelope instead of failing the limit', () => {
+  const raw = 'x'.repeat(31000);
+  const included: SpecialistEnvelopeHead = {
+    ...head,
+    diff: 'included',
+    diffBytes: Buffer.byteLength(raw, 'utf8'),
+  };
+  const first = buildSpecialistContextEnvelope(draft(), input, undefined, {
+    head: included,
+    headSection: specialistHeadSection(included, raw),
+  });
+  const limitBytes = 40000;
+  const contributions = [
+    {
+      text: 'x'.repeat(9000),
+      profileId: 'planner',
+      messageId: 'answer',
+      source: { conversationId: 'planner-chat' },
+    },
+  ];
+  const build = reviewBuild(reviewInput, contributions);
+  // The original consultation fit the whole diff; the review envelope adds the
+  // reviewed contribution, so a verbatim section would exceed the approved
+  // limit with nothing the lead could narrow to fix it.
+  expect(
+    measureSpecialistContextEnvelope(
+      build({ head: included, headSection: first.headSection! }),
+      limitBytes,
+    ).totalBytes,
+  ).toBeGreaterThan(limitBytes);
+  const refit = refitSpecialistReviewHead(included, first.headSection!, build, limitBytes);
+  expect(refit.head.diff).toBe('truncated');
+  expect(refit.head.diffBytes).toBeLessThan(included.diffBytes);
+  expect(refit.head.headOid).toBe(included.headOid);
+  expect(refit.head.mergeBaseOid).toBe(included.mergeBaseOid);
+  const envelope = build(refit);
+  expect(measureSpecialistContextEnvelope(envelope, limitBytes).totalBytes).toBeLessThanOrEqual(
+    limitBytes,
+  );
+  expect(envelope.text).toContain('[diff truncated:');
+  expect(envelope.text).toContain(`Reviewed head: ${included.headOid}`);
+});
+it('keeps the truncation marker when re-fitting an already-truncated reviewed diff', () => {
+  const rawDiff = { text: 'line\n'.repeat(100), truncated: true, totalBytesAtLeast: 900 };
+  const bytesFor = (text: string) => Buffer.byteLength(JSON.stringify(text), 'utf8');
+  const fitted = fitSpecialistHeadDiff(rawDiff, bytesFor('line\n'.repeat(40)), bytesFor);
+  const prior: SpecialistEnvelopeHead = {
+    ...head,
+    diff: 'truncated',
+    diffBytes: fitted.includedBytes,
+  };
+  const section = specialistHeadSection(prior, fitted.text);
+  const contributions = [
+    {
+      text: 'plan',
+      profileId: 'planner',
+      messageId: 'answer',
+      source: { conversationId: 'planner-chat' },
+    },
+  ];
+  const refit = refitSpecialistReviewHead(
+    prior,
+    section,
+    reviewBuild(reviewInput, contributions),
+    40000,
+  );
+  // The whole prior text fits the roomy review envelope, but a diff the
+  // mirror already cut still carries the marker naming the original size.
+  expect(refit.head.diff).toBe('truncated');
+  expect(refit.head.diffBytes).toBe(fitted.includedBytes);
+  expect(refit.headSection).toContain('of at least 900 bytes');
+  // A malformed prior section fails loudly instead of inventing a diff.
+  expect(() =>
+    refitSpecialistReviewHead(
+      prior,
+      'no diff anchor here',
+      reviewBuild(reviewInput, contributions),
+      40000,
+    ),
+  ).toThrow('diff anchor');
+});
+it('re-renders a head without a diff unchanged and omits the diff when the review budget is exhausted', () => {
+  const build = (contributions: unknown[]) => reviewBuild(reviewInput, contributions);
+  // A head whose diff was never requested or already omitted is reused as-is.
+  const reused = refitSpecialistReviewHead(head, specialistHeadSection(head), build([]));
+  expect(reused.head).toEqual(head);
+  expect(reused.headSection).toBe(specialistHeadSection(head));
+  // When the reviewed contributions leave no headroom, the review keeps the
+  // head facts and names the workspace instead of a token sliver.
+  const raw = 'x'.repeat(31000);
+  const included: SpecialistEnvelopeHead = {
+    ...head,
+    diff: 'included',
+    diffBytes: Buffer.byteLength(raw, 'utf8'),
+  };
+  const section = specialistHeadSection(included, raw);
+  const omitted = refitSpecialistReviewHead(
+    included,
+    section,
+    build([
+      {
+        text: 'x'.repeat(45000),
+        profileId: 'planner',
+        messageId: 'answer',
+        source: { conversationId: 'planner-chat' },
+      },
+    ]),
+    40000,
+  );
+  expect(omitted.head).toMatchObject({
+    headOid: included.headOid,
+    baseBranch: included.baseBranch,
+    baseTipOid: included.baseTipOid,
+    mergeBaseOid: included.mergeBaseOid,
+    diff: 'omitted_no_budget',
+    diffBytes: 0,
+  });
+  expect(omitted.headSection).toContain('no room for the diff');
 });

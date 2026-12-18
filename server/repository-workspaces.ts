@@ -1185,10 +1185,13 @@ export class RepositoryWorkspaces {
     };
   }
   /** The lead's live host checkout, when this conversation is the primary of a
-   * claimed, non-sandbox repository task workspace for `repository`. Returns
-   * undefined when the lead has no matching live checkout (a consultation
-   * without an explicit head then keeps the base-branch behaviour); throws
-   * only when a matching checkout exists but its HEAD cannot be read. */
+   * claimed, non-sandbox repository task workspace for `repository`. Source
+   * release only drops the controller seed, not the checkout: the lead's HEAD
+   * stays the consultation default until the workspace itself is retired.
+   * Returns undefined when the lead has no matching live checkout (a
+   * consultation without an explicit head then keeps the base-branch
+   * behaviour); throws only when a matching checkout exists but its HEAD
+   * cannot be read. */
   async leadHostCheckout(conversationId: string, repository: string) {
     this.assertAvailable();
     const row = this.#statement('SELECT id FROM repository_workspaces WHERE conversation_id=?').get(
@@ -1200,23 +1203,39 @@ export class RepositoryWorkspaces {
       primaryConversation(record) !== conversationId ||
       record.repository !== canonicalRepositorySelection(repository) ||
       record.sandbox ||
-      record.sourceReleased ||
       record.state !== 'claimed' ||
       !record.taskIdentity ||
       !record.directory
     )
       return undefined;
     const read = async (...args: readonly string[]) => {
-      const { stdout } = await promisify(execFile)('git', ['-C', record.directory!, ...args], {
-        timeout: 10_000,
-        env: {
-          PATH: process.env.PATH ?? '/usr/bin:/bin',
-          HOME: process.env.HOME ?? '',
-          GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: '/dev/null',
-          GIT_TERMINAL_PROMPT: '0',
+      // The lead's checkout is agent-writable: match the host-side hardening
+      // every other git call uses, so no repository-controlled config, hook or
+      // replaced object can execute or rewrite what is read.
+      const { stdout } = await promisify(execFile)(
+        'git',
+        [
+          '-C',
+          record.directory!,
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-c',
+          'core.fsmonitor=false',
+          '--no-pager',
+          ...args,
+        ],
+        {
+          timeout: 10_000,
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            HOME: process.env.HOME ?? '',
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_NO_REPLACE_OBJECTS: '1',
+          },
         },
-      });
+      );
       return stdout.trim();
     };
     const directory = record.directory;

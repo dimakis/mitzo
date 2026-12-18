@@ -159,6 +159,10 @@ export function assertSpecialistContextLimit(
   return report;
 }
 
+/** Minimum headroom before a requested diff is embedded; below it the section
+ * names the repository workspace instead of squeezing out the assignment. */
+export const DIFF_MIN_SECTION_BYTES = 256;
+
 /** Render the reviewed-head framing the assignment carries. The diff is one
  * way to see the change, never the only one: the reviewer's checkout starts at
  * the head and the section always names where the full context lives. */
@@ -234,6 +238,64 @@ export function fitSpecialistHeadDiff(
   const included = prefix(lo);
   const includedBytes = Buffer.byteLength(included, 'utf8');
   return { text: included + marker(includedBytes), includedBytes };
+}
+
+/** Re-fit a reviewed head's section for an independent review envelope. The
+ * review reuses the head's facts verbatim (same head, base tip and merge base,
+ * with no repository or mirror work), but the prior diff was fitted to the
+ * original consultation's budget: the review envelope adds the reviewed
+ * contributions and its own assignment, so a verbatim section would overflow
+ * the approved limit and the lead could not fix it by narrowing the selection.
+ * `build` composes the candidate envelope exactly the way preflight does. */
+export function refitSpecialistReviewHead(
+  prior: SpecialistEnvelopeHead,
+  priorSection: string,
+  build: (candidate: {
+    head: SpecialistEnvelopeHead;
+    headSection: string;
+  }) => SpecialistContextEnvelope,
+  limitBytes: number,
+): { head: SpecialistEnvelopeHead; headSection: string } {
+  if (prior.diff === 'not_requested' || prior.diff === 'omitted_no_budget')
+    return { head: prior, headSection: specialistHeadSection(prior) };
+  const anchor = `Diff ${prior.mergeBaseOid}..${prior.headOid}:\n`;
+  const at = priorSection.indexOf(anchor);
+  if (at < 0) throw Error('Reviewed-head section lost its diff anchor');
+  let text = priorSection.slice(at + anchor.length);
+  const marked =
+    /\n\n\[diff truncated: (\d+) of at least (\d+) bytes included; the rest of the diff is in the repository workspace\]$/.exec(
+      text,
+    );
+  if (marked) text = text.slice(0, marked.index);
+  const raw = {
+    text,
+    truncated: prior.diff === 'truncated' || Boolean(marked),
+    totalBytesAtLeast: marked ? Number(marked[2]) : prior.diffBytes,
+  };
+  const headerOnly = { ...prior, diff: 'not_requested' as const, diffBytes: 0 };
+  const available =
+    limitBytes -
+    measureSpecialistContextEnvelope(
+      build({ head: headerOnly, headSection: specialistHeadSection(headerOnly) }),
+      limitBytes,
+    ).totalBytes;
+  if (available < DIFF_MIN_SECTION_BYTES) {
+    const omitted = { ...prior, diff: 'omitted_no_budget' as const, diffBytes: 0 };
+    return { head: omitted, headSection: specialistHeadSection(omitted) };
+  }
+  const fitting = { ...prior, diff: 'truncated' as const };
+  const totalBytesFor = (diffText: string) =>
+    measureSpecialistContextEnvelope(
+      build({ head: fitting, headSection: specialistHeadSection(fitting, diffText) }),
+      limitBytes,
+    ).totalBytes;
+  const fitted = fitSpecialistHeadDiff(raw, limitBytes, totalBytesFor);
+  const head: SpecialistEnvelopeHead = {
+    ...prior,
+    diff: fitted.text === raw.text ? 'included' : 'truncated',
+    diffBytes: fitted.includedBytes,
+  };
+  return { head, headSection: specialistHeadSection(head, fitted.text) };
 }
 
 /** Named refusal when a consultation's reviewed head cannot be resolved or its
