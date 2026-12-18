@@ -9,6 +9,8 @@ import {
   attachRepositoryCheckout,
   gitMirrorPath,
   GitMirrorError,
+  readMirrorDiff,
+  resolveMirrorComparison,
   seedGitDirectoryFromMirror,
   type GitMirrorCommand,
 } from '../git-mirror-store.js';
@@ -71,7 +73,16 @@ async function fixture() {
     run.mock.calls.filter(
       ([, args]) => args.includes('fetch') && args.includes('https://github.com/example/repo.git'),
     ).length;
-  return { root, work, remote, run, mirrors, workspaces, push, signal, attach, fetches };
+  const compare = (baseBranch: string, headOid: string) =>
+    resolveMirrorComparison({
+      repository: 'example/repo',
+      baseBranch,
+      headOid,
+      run,
+      signal,
+      root: mirrors,
+    });
+  return { root, work, remote, run, mirrors, workspaces, push, signal, attach, fetches, compare };
 }
 
 it('attaches self-contained checkouts that share one host mirror instead of cloning', async () => {
@@ -320,4 +331,177 @@ it('reclaims a mirror lock left by an exited process', async () => {
   );
   await expect(f.attach('after-crash', 'main')).resolves.toMatchObject({ branch: 'main' });
   expect(existsSync(`${mirror}.lock`)).toBe(false);
+});
+
+it('resolves a head-pinned comparison and pins the reviewed commits in the mirror', async () => {
+  const f = await fixture();
+  const baseTip = git(f.work, 'rev-parse', 'main');
+  // A feature branch diverged from main: one new commit, pushed to the remote.
+  git(f.work, 'checkout', '-q', 'feature');
+  await writeFile(join(f.work, 'file.txt'), 'feature change\n');
+  git(f.work, 'commit', '-qam', 'feature');
+  git(f.work, 'push', '-q', f.remote, 'feature');
+  const head = git(f.work, 'rev-parse', 'HEAD');
+
+  const comparison = await f.compare('main', head);
+  expect(comparison).toEqual({ baseTipOid: baseTip, mergeBaseOid: baseTip });
+  const mirror = gitMirrorPath('example/repo', f.mirrors);
+  // Both pinned refs resolve to the exact commits a later repack must keep.
+  for (const oid of [head, baseTip])
+    expect(
+      execFileSync('git', ['--git-dir', mirror, 'rev-parse', `refs/mitzo/pinned/${oid}`], {
+        env: baseEnv,
+      })
+        .toString()
+        .trim(),
+    ).toBe(oid);
+
+  // A head pushed after the base branch moved reports both the tip and the
+  // merge base, not the naive base-branch tip as the diff base.
+  git(f.work, 'checkout', '-q', 'main');
+  await f.push('main moved\n');
+  const moved = await f.compare('main', head);
+  expect(moved.baseTipOid).not.toBe(baseTip);
+  expect(moved.mergeBaseOid).toBe(baseTip);
+});
+
+it('refuses a comparison for an unknown branch or an unavailable commit', async () => {
+  const f = await fixture();
+  const head = await f.push('on main\n');
+  await expect(f.compare('no-such-branch', head)).rejects.toMatchObject({
+    code: 'ref_not_found',
+    message: expect.stringContaining('no-such-branch'),
+  });
+  // A commit the remote never served cannot anchor a review.
+  await writeFile(join(f.work, 'file.txt'), 'never pushed\n');
+  git(f.work, 'commit', '-qam', 'unpushed');
+  const unpushed = git(f.work, 'rev-parse', 'HEAD');
+  await expect(f.compare('main', unpushed)).rejects.toMatchObject({
+    code: 'ref_not_found',
+    message: 'Commit is not available from GitHub',
+  });
+});
+
+it('reads a bounded diff between the merge base and the head', async () => {
+  const f = await fixture();
+  const baseTip = git(f.work, 'rev-parse', 'main');
+  git(f.work, 'checkout', '-q', 'feature');
+  await writeFile(join(f.work, 'file.txt'), 'the feature change\n');
+  git(f.work, 'commit', '-qam', 'feature');
+  git(f.work, 'push', '-q', f.remote, 'feature');
+  const head = git(f.work, 'rev-parse', 'HEAD');
+  await f.compare('main', head);
+
+  const full = await readMirrorDiff({
+    repository: 'example/repo',
+    baseOid: baseTip,
+    headOid: head,
+    capBytes: 64 * 1024,
+    run: f.run,
+    signal: f.signal,
+    root: f.mirrors,
+  });
+  expect(full.truncated).toBe(false);
+  expect(full.text).toContain('the feature change');
+  expect(full.totalBytesAtLeast).toBeGreaterThanOrEqual(Buffer.byteLength(full.text, 'utf8'));
+
+  const capped = await readMirrorDiff({
+    repository: 'example/repo',
+    baseOid: baseTip,
+    headOid: head,
+    capBytes: 16,
+    run: f.run,
+    signal: f.signal,
+    root: f.mirrors,
+  });
+  expect(capped.truncated).toBe(true);
+  expect(Buffer.byteLength(capped.text, 'utf8')).toBeLessThanOrEqual(16);
+  expect(capped.totalBytesAtLeast).toBeGreaterThanOrEqual(Buffer.byteLength(full.text, 'utf8'));
+
+  // A mirror that never fetched the commits refuses instead of refetching.
+  await expect(
+    readMirrorDiff({
+      repository: 'example/repo',
+      baseOid: baseTip,
+      headOid: head,
+      capBytes: 1024,
+      run: f.run,
+      signal: f.signal,
+      root: join(f.root, 'other-mirrors'),
+    }),
+  ).rejects.toMatchObject({ code: 'ref_not_found' });
+});
+
+it('seeds a single-branch checkout at a commit with only the also-ref beside it', async () => {
+  const f = await fixture();
+  const baseTip = git(f.work, 'rev-parse', 'main');
+  git(f.work, 'checkout', '-q', 'feature');
+  await writeFile(join(f.work, 'file.txt'), 'feature head\n');
+  git(f.work, 'commit', '-qam', 'feature');
+  git(f.work, 'push', '-q', f.remote, 'feature');
+  const head = git(f.work, 'rev-parse', 'HEAD');
+  await f.compare('main', head); // Fetches and pins both commits.
+
+  // An unrelated branch carries an object the seed must not carry over.
+  git(f.work, 'checkout', '-q', 'main');
+  git(f.work, 'checkout', '-q', '-b', 'large');
+  await writeFile(join(f.work, 'large.bin'), Buffer.alloc(1024 * 1024, 7));
+  git(f.work, 'add', 'large.bin');
+  git(f.work, 'commit', '-qm', 'large');
+  git(f.work, 'push', '-q', f.remote, 'large');
+  const large = git(f.work, 'rev-parse', 'HEAD:large.bin');
+  git(f.work, 'checkout', '-q', 'main');
+
+  const gitdir = join(f.workspaces, 'head.git');
+  const seeded = await seedGitDirectoryFromMirror({
+    repository: 'example/repo',
+    ref: head,
+    alsoRef: 'main',
+    selectedRefOnly: true,
+    gitdir,
+    run: f.run,
+    signal: f.signal,
+    root: f.mirrors,
+  });
+  expect(seeded.oid).toBe(head);
+  expect(seeded.packs).toBe(0);
+  expect(
+    execFileSync('git', ['--git-dir', gitdir, 'for-each-ref', '--format=%(refname)'], {
+      env: baseEnv,
+    })
+      .toString()
+      .trim(),
+  ).toBe('refs/remotes/origin/main');
+  const rev = (ref: string) =>
+    execFileSync('git', ['--git-dir', gitdir, 'rev-parse', ref], { env: baseEnv })
+      .toString()
+      .trim();
+  expect(rev('refs/remotes/origin/main')).toBe(baseTip);
+  expect(() =>
+    execFileSync('git', ['--git-dir', gitdir, 'cat-file', '-e', large], { env: baseEnv }),
+  ).toThrow();
+  // The head's tree is fully present: a work-tree checkout would materialize it.
+  expect(() =>
+    execFileSync('git', ['--git-dir', gitdir, 'ls-tree', head], { env: baseEnv }),
+  ).not.toThrow();
+});
+
+it('lets an authorized commit-ref seed reuse a recent fetch instead of refetching', async () => {
+  const f = await fixture();
+  const head = await f.push('reusable\n');
+  const seed = (name: string) =>
+    seedGitDirectoryFromMirror({
+      repository: 'example/repo',
+      ref: head,
+      selectedRefOnly: true,
+      reuseRecentFetch: true,
+      gitdir: join(f.workspaces, name),
+      run: f.run,
+      signal: f.signal,
+      root: f.mirrors,
+    });
+  const [first, second] = await Promise.all([seed('first.git'), seed('second.git')]);
+  expect(first.oid).toBe(head);
+  expect(second.oid).toBe(head);
+  expect(f.fetches()).toBe(1);
 });
