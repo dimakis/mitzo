@@ -5,11 +5,21 @@ import {
 import { afterAll, expect, it, vi } from 'vitest';
 import { createApplicationJourney } from './fixtures/symposium-application-journey.js';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+import { execFile, execFileSync } from 'node:child_process';
+import { SpecialistContextEnvelopeSchema } from '../specialist-context-envelope.js';
+import type { GitMirrorCommand } from '../git-mirror-store.js';
+import { externalGitCalls } from './fixtures/symposium-application-target.js';
 
 const journey = createApplicationJourney();
 const approveAdmission = async () => true;
 afterAll(() => journey.close());
+afterAll(async () => {
+  for (const root of mirrorRoots.splice(0)) await rm(root, { recursive: true, force: true });
+});
 
 it('serves operator settings, persists overrides and rejects stale edits through HTTP', async () => {
   const h = await journey.getApplicationUiJourney();
@@ -49,6 +59,55 @@ it('serves operator settings, persists overrides and rejects stale edits through
 }, 30000);
 
 const authorizationFixture = (role?: string) => specialistAuthorizationFixture(journey, role);
+
+const mirrorRoots: string[] = [];
+const mirrorEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: mirrorEnv }).trim();
+/** A local stand-in for github.com plus a mirror command whose fetches and
+ * ls-remotes redirect there. The synthetic application source pins its own
+ * fixed commit, so a head-pinned consultation stops after the reviewer's
+ * preview: exactly the boundary these tests verify. */
+async function offlineMirror() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'specialist-head-')));
+  mirrorRoots.push(root);
+  const work = join(root, 'work');
+  execFileSync('git', ['init', '-q', '-b', 'main', work], { env: mirrorEnv });
+  git(work, 'config', 'user.name', 'Offline');
+  git(work, 'config', 'user.email', 'offline@example.invalid');
+  await writeFile(join(work, 'reviewed.txt'), 'base\n');
+  git(work, 'add', '.');
+  git(work, 'commit', '-qm', 'base');
+  const base = git(work, 'rev-parse', 'HEAD');
+  git(work, 'checkout', '-qb', 'mitzo/lead-head-1');
+  await writeFile(join(work, 'reviewed.txt'), 'reviewed change\n');
+  git(work, 'commit', '-qam', 'reviewed change');
+  const head = git(work, 'rev-parse', 'HEAD');
+  git(work, 'checkout', '-q', 'main');
+  const remote = join(root, 'remote', 'example', 'acceptance.git');
+  await mkdir(dirname(remote), { recursive: true });
+  execFileSync('git', ['clone', '-q', '--bare', work, remote], { env: mirrorEnv });
+  const env = {
+    ...mirrorEnv,
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: `url.${join(root, 'remote')}/.insteadOf`,
+    GIT_CONFIG_VALUE_0: 'https://github.com/',
+  };
+  const run: GitMirrorCommand = async (command, args, signal) => {
+    const { stdout, stderr } = await promisify(execFile)(command, [...args], { env, signal });
+    return { stdout: String(stdout), stderr: String(stderr) };
+  };
+  return { run, base, head, mirrors: join(root, 'mirrors') };
+}
+/** Route reviewed-head resolution through the offline mirror for one test. */
+function injectMirror(service: unknown, mirror: Awaited<ReturnType<typeof offlineMirror>>) {
+  const owners = (service as unknown as { owners: { mirror?: unknown } }).owners;
+  const previous = owners.mirror;
+  owners.mirror = { run: mirror.run, root: mirror.mirrors };
+  return () => {
+    owners.mirror = previous;
+  };
+}
 
 it('replays an exact authorization outside the recent-policy catalog without another approval', async () => {
   const { service, authority, input, approve } = await authorizationFixture();
@@ -297,6 +356,138 @@ it('refuses an oversized UTF-8 envelope before reserving a consultation or works
     prepare.mockRestore();
   }
 }, 30000);
+
+it('refuses an unresolvable consultation head before reserving a consultation or workspace', async () => {
+  const { service, authority, input, approve } = await authorizationFixture();
+  const restore = injectMirror(service, await offlineMirror());
+  const reserve = vi.spyOn(service.receipts, 'reserve');
+  const { getRepositoryWorkspaces } = await import('../repository-workspace-runtime.js');
+  const preview = vi.spyOn(getRepositoryWorkspaces(true), 'preview');
+  const calls = externalGitCalls.length;
+  const missing = 'e'.repeat(40);
+  const requestId = crypto.randomUUID();
+  const policy = await service.authorize(authority, input, approve);
+  try {
+    await expect(
+      service.consult(authority, policy.policyId, {
+        requestId,
+        role: input.routes[0].role,
+        assignment: 'Review the pinned head.',
+        headOid: missing,
+      }),
+    ).rejects.toMatchObject({
+      code: 'consultation_head_unavailable',
+      outcome: 'not_started',
+      detail: { headOid: missing, reason: 'Commit is not available from GitHub' },
+    });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(service.receipts.find(authority.leadSessionId, requestId)).toBeUndefined();
+    expect(preview).not.toHaveBeenCalled();
+    expect(externalGitCalls.slice(calls)).not.toContain('inspect');
+  } finally {
+    restore();
+    reserve.mockRestore();
+    preview.mockRestore();
+  }
+}, 30000);
+
+it('consults at the reviewed head with its diff and a head-pinned reviewer workspace', async () => {
+  const mirror = await offlineMirror();
+  const role = 'diff-reviewer';
+  const { getAgentLibrary } = await import('../agent-library-runtime.js');
+  const library = getAgentLibrary();
+  if (!library.version('user', role, 1)) {
+    library.saveDraft('user', {
+      profileId: role,
+      expectedVersion: 0,
+      expectedRevision: 0,
+      idempotencyKey: `draft-${role}`,
+      definition: {
+        name: 'Diff reviewer',
+        role,
+        modelPolicyRole: role,
+        instructions: 'Review the reviewed head.',
+        expectedOutput: 'Findings',
+        acceptanceCriteria: ['Cite the reviewed head'],
+        recipe: {
+          version: 1,
+          context: { include: ['diff'], sources: ['workspace'] },
+          skillRefs: [],
+          toolDefaults: { mode: 'read-only', preferredTools: [] },
+          compatibleProviders: ['openai-codex'],
+          reviewerTemplate: 'general',
+        },
+      },
+    });
+    library.publish('user', {
+      profileId: role,
+      expectedVersion: 1,
+      idempotencyKey: `publish-${role}`,
+    });
+  }
+  const { service, authority, input, approve } = await authorizationFixture(role);
+  const restore = injectMirror(service, mirror);
+  const { getRepositoryWorkspaces } = await import('../repository-workspace-runtime.js');
+  const workspace = getRepositoryWorkspaces(true);
+  const preview = vi.spyOn(workspace, 'preview');
+  const calls = externalGitCalls.length;
+  try {
+    const policy = await service.authorize(authority, input, approve);
+    const result = await service.consult(
+      authority,
+      policy.policyId,
+      {
+        requestId: crypto.randomUUID(),
+        role,
+        assignment: 'Review the change at the named head.',
+        headOid: mirror.head,
+        headRef: 'mitzo/lead-head-1',
+      },
+      approveAdmission,
+    );
+    // The synthetic source pins its own fixed commit, so preparation refuses
+    // right after the reviewer's head-pinned preview; every step before that
+    // boundary ran through the real service, store and workspace owners.
+    expect(result.status).toBe('uncertain');
+    expect(result.reviewedHead).toMatchObject({
+      headOid: mirror.head,
+      headRef: 'mitzo/lead-head-1',
+      baseBranch: 'main',
+      baseTipOid: mirror.base,
+      mergeBaseOid: mirror.base,
+      diff: 'included',
+    });
+    expect(result.reviewedHead?.diffBytes).toBeGreaterThan(0);
+    const envelope = SpecialistContextEnvelopeSchema.parse(result.receipt.contextEnvelope);
+    expect(envelope.head).toEqual(result.reviewedHead);
+    expect(envelope.text).toContain(`Diff ${mirror.base}..${mirror.head}:`);
+    expect(envelope.text).toContain('reviewed change');
+    // The reviewer's workspace starts at the reviewed head, never the default
+    // branch, and no REST inspection ran to learn it.
+    const record = workspace.get(result.receipt.workspaceId);
+    expect(record.baseOid).toBe(mirror.head);
+    expect(record.comparison).toEqual({
+      baseTipOid: mirror.base,
+      mergeBaseOid: mirror.base,
+      headRef: 'mitzo/lead-head-1',
+    });
+    expect(preview).toHaveBeenCalledOnce();
+    expect(preview.mock.calls[0][6]).toMatchObject({
+      repository: 'example/acceptance',
+      baseBranch: 'main',
+      baseTipOid: mirror.base,
+      headOid: mirror.head,
+      headRef: 'mitzo/lead-head-1',
+      mergeBaseOid: mirror.base,
+    });
+    // No REST inspection of the default branch ran: the resolved head carried
+    // the base branch, its tip and the merge base.
+    expect(externalGitCalls.slice(calls)).not.toContain('inspect');
+  } finally {
+    restore();
+    preview.mockRestore();
+  }
+}, 60000);
 
 it('lets an ordinary lead recruit a saved planner, read its attributed result and request independent review without replay', async () => {
   const h = await journey.getApplicationUiJourney();

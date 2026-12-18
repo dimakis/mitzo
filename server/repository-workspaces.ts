@@ -1227,7 +1227,13 @@ export class RepositoryWorkspaces {
       if (!/^[a-f0-9]{40}$/.test(headOid)) throw new Error('HEAD is not a commit');
       if (headRef !== featureBranch)
         throw new Error(`Lead branch is ${headRef}, expected ${featureBranch}`);
-      return { repository: record.repository, headOid, headRef, directory };
+      return {
+        repository: record.repository,
+        baseBranch: record.baseBranch,
+        headOid,
+        headRef,
+        directory,
+      };
     } catch (cause) {
       log.warn('Lead checkout head could not be read for a consultation default', {
         code: 'lead_head_unreadable',
