@@ -1,0 +1,27 @@
+# Gate files. A change to any of these needs the owner's approval.
+#
+# Enforced only once the protected-paths ruleset (.github/rulesets/
+# protected-paths.json) is applied to main by the owner: code-owner review,
+# with the owner's admin bypass in pull_request mode. Until then this file is
+# advisory. See docs/operations/ci-delivery.md, "Gate-file code owners".
+#
+# Workflows, composite actions, rulesets and this file:
+/.github/                              @dimakis
+#
+# Scripts that decide a required check or a merge: the landing script, the
+# CI selector whose outputs the gates trust, every gate entry point that feeds
+# the required `ci` job, and the full closure of local modules they import.
+# Recompute the closure when a gate changes (docs/operations/ci-delivery.md,
+# "Gate-file code owners").
+/scripts/pr-landing.mjs                @dimakis
+/scripts/ci-selection.mjs              @dimakis
+/scripts/ci-required-gate.mjs          @dimakis
+/scripts/ci-unit-gate.mjs              @dimakis
+/scripts/ci-unit-duration-budget.mjs   @dimakis
+/scripts/ci-prepared-consumer-gate.mjs @dimakis
+/scripts/ci-prepared-consumers.mjs     @dimakis
+/scripts/ci-joined-gate.mjs            @dimakis
+/scripts/ci-browser-gate.mjs           @dimakis
+/scripts/ci-browser-run.mjs            @dimakis
+/scripts/ci-native-gate.mjs            @dimakis
+/tests/integration/telos-s9/integrated-candidate/joined-shards.mjs @dimakis
