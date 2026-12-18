@@ -4628,8 +4628,41 @@ describe('runQueryLoop', () => {
         inputTokens: 105,
         outputTokens: 40,
         turnIndex: 0,
+        triggerKind: 'user_message',
       });
       expect(turnUsageLogs.some((l) => l.level === 'warn')).toBe(false);
+    });
+
+    it('classifies what woke the turn from its command id', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'trigger-turn', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-trigger', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'session-prompt:t1' }),
+          turnTriggerLookups: {
+            deliveryKind: (id) => (id === 'session-prompt:t1' ? ('timer' as const) : undefined),
+            agentCommunicationCommand: (id) => id === 'peer-1',
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      expect(line.context).toMatchObject({
+        commandId: 'session-prompt:t1',
+        triggerKind: 'timer',
+      });
     });
 
     it('marks a turn that fails before completion as partial', async () => {

@@ -2616,7 +2616,9 @@ it('sums per-response usage on the codex turn span and drops replays', async () 
   vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
     name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
   );
-  const { c, callbacks } = await setup();
+  const { c, callbacks, conversationOptions } = await setup();
+  const turnTriggerKind = vi.fn(() => 'timer' as const);
+  conversationOptions.turnTriggerKind = turnTriggerKind;
   await c.send({ id: 'usage-turn', prompt: 'private prompt' });
   expect(span.attributes['session.id']).toBe('app');
   const usage = (last: Record<string, number>, totalTokens: number) => ({
@@ -2638,6 +2640,7 @@ it('sums per-response usage on the codex turn span and drops replays', async () 
     usage({ inputTokens: 40, cachedInputTokens: 15, outputTokens: 12, totalTokens: 52 }, 130),
   );
   expect(span.attributes['mitzo.usage.status']).toBe('observed');
+  expect(turnTriggerKind).toHaveBeenCalledWith('usage-turn');
   expect(span.attributes['gen_ai.usage.input_tokens']).toBe(40);
   expect(span.attributes['gen_ai.usage.output_tokens']).toBe(12);
   callbacks.onNotification(

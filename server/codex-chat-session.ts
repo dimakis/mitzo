@@ -91,6 +91,8 @@ import {
 } from './telos-work-control-tools.js';
 import { sessionAgentTaskTools, agentTaskToolDefinitions } from './session-agent-task-tools.js';
 import { sessionPromptTools } from './session-prompt-tools.js';
+import { peekSessionPrompts } from './session-prompt-runtime.js';
+import { classifyTurnTrigger } from './turn-usage-telemetry.js';
 import { sessionToolOperatorConnection } from './native-host-tool-operator.js';
 import { watchAgentMessageTranscript } from './agent-message-transcript.js';
 import { createAgentMessageApprover } from './agent-communication-permission.js';
@@ -2769,6 +2771,13 @@ async function openCodexChatBound(
     storedBinding: options.binding,
     route,
     store: privateStorage,
+    // What woke each turn: session-prompt command ids carry their delivery
+    // kind; collaboration and retry commands carry their own prefixes.
+    turnTriggerKind: (commandId) =>
+      classifyTurnTrigger(commandId, {
+        deliveryKind: (id) => peekSessionPrompts()?.store.deliveryKindForCommand(id),
+        agentCommunicationCommand: (id) => !!options.eventStore.agentCommunication.forCommand(id),
+      }),
     deferToolSurfaceReplacement: !!runtimeManager || !!options.ownedLocal,
     enableCapacityRecovery: !options.ownedLocal && !options.ownedOpenShell,
     enableNativeSubagents: nativeExecutionEnabled && !options.adviserScope,

@@ -66,6 +66,7 @@ import { codexToolFailureResult, CodexDiagnosticIdentitySchema } from './codex-t
 import {
   recordTurnUsage,
   type CodexResponseUsage,
+  type TurnTriggerKind,
   type TurnUsageCounts,
 } from './turn-usage-telemetry.js';
 import { CodexUserInput } from './codex-user-input.js';
@@ -226,6 +227,9 @@ export interface CodexConversationOptions {
   adviserScope?: AdviserTaskScope;
   /** Read-only idle health deadline; never changes model RPC timeouts. */
   idleProbeTimeoutMs?: number;
+  /** Classifies what woke each turn from its command id, for the usage log
+   * line. Absent keeps the line without a trigger kind. */
+  turnTriggerKind?: (commandId: string) => TurnTriggerKind;
   route?: 'openai-api' | 'chatgpt-subscription';
   /** An enrolled route's existing command owner rejects unadmitted sends before
    * private queue mutation. No default gate is imposed on legacy conversations. */
@@ -3033,6 +3037,9 @@ export class CodexConversation {
         ...(this.binding ? { accountId: this.binding.accountId } : {}),
         route: this.opts.route ?? 'chatgpt-subscription',
         ...(this.binding ? { model: this.binding.model } : {}),
+        ...(active && this.opts.turnTriggerKind
+          ? { triggerKind: this.opts.turnTriggerKind(active.command.id) }
+          : {}),
         turnId: usage.turnId,
         ...(!onActiveTurn ? { late: true } : {}),
       },
@@ -3077,6 +3084,9 @@ export class CodexConversation {
           ...(this.binding ? { accountId: this.binding.accountId } : {}),
           route: this.opts.route ?? 'chatgpt-subscription',
           ...(this.binding ? { model: this.binding.model } : {}),
+          ...(this.opts.turnTriggerKind
+            ? { triggerKind: this.opts.turnTriggerKind(this.active!.command.id) }
+            : {}),
           ...(this.active!.turnId ? { turnId: this.active!.turnId } : {}),
         },
         this.turnUsageSessionKey,

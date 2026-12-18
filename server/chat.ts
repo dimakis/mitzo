@@ -97,7 +97,7 @@ import { PEER_MESSAGE_INSTRUCTIONS } from './peer-message-instructions.js';
 import { TASK_EXECUTION_INSTRUCTIONS } from './task-execution-definitions.js';
 import { sessionAgentCommunicationTools } from './agent-communication-tools.js';
 import { createAgentMessageApprover } from './agent-communication-permission.js';
-import { getOrdinarySessionPromptPort } from './session-prompt-runtime.js';
+import { getOrdinarySessionPromptPort, peekSessionPrompts } from './session-prompt-runtime.js';
 import { agentMessagePrompt } from '@mitzo/protocol';
 import type { AccountBinding, OrdinaryLocalCommandAdmission } from '@mitzo/protocol';
 import { OrdinaryLocalVertexSdkAuthority } from './ordinary-local-vertex-sdk-authority.js';
@@ -4113,7 +4113,18 @@ async function _startChatInner(
         onTurnEnd: notifyTurnEnd,
         isCommandInputEcho,
         ...(sdkTurnAttribution
-          ? { turnTraceAttributes: sdkTurnAttribution.attributes.bind(sdkTurnAttribution) }
+          ? {
+              turnTraceAttributes: sdkTurnAttribution.attributes.bind(sdkTurnAttribution),
+              // What woke each turn: timers, PR Watches, peer messages and
+              // rotations carry session-prompt command ids; collaboration and
+              // retry commands carry their own prefixes.
+              turnTriggerLookups: {
+                deliveryKind: (commandId: string) =>
+                  peekSessionPrompts()?.store.deliveryKindForCommand(commandId),
+                agentCommunicationCommand: (commandId: string) =>
+                  !!eventStore.agentCommunication.forCommand(commandId),
+              },
+            }
           : {}),
         onUserInput: (cId, inputUuid) => {
           const active = registry.get(cId);

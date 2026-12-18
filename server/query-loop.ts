@@ -33,7 +33,14 @@ import { extractSnippet } from './notification-helpers.js';
 import { NOTIFY_SNIPPET_MAX_CHARS } from './constants.js';
 import { createGoal, reportUsage, deriveGoalTitle } from './goal-client.js';
 import { tracer } from './tracing.js';
-import { TurnUsageTracker, recordTurnUsage, type TurnUsageMeta } from './turn-usage-telemetry.js';
+import {
+  TurnUsageTracker,
+  classifyTurnTrigger,
+  recordTurnUsage,
+  type TurnTriggerKind,
+  type TurnTriggerLookups,
+  type TurnUsageMeta,
+} from './turn-usage-telemetry.js';
 import { recordRuntimeFailure, retainRuntimeFailure } from './runtime-failure-diagnostics.js';
 import { ClaudeProviderSignals, claudeRuntimeNotice } from './claude-runtime-notices.js';
 import { context, trace, SpanStatusCode, type Span } from '@opentelemetry/api';
@@ -292,6 +299,8 @@ export interface QueryLoopOptions {
   onTurnStart?: (clientId: string) => void;
   /** Allowlisted trace-only identity from the resolved runtime/command owner. */
   turnTraceAttributes?: () => Readonly<Record<string, string>>;
+  /** Lookups that classify what woke each turn, for its usage log line. */
+  turnTriggerLookups?: TurnTriggerLookups;
   /** Called at the provider's terminal result, after all renderer messages. */
   onTurnEnd?: (clientId: string) => void;
   /** Owned SDK queries qualify replays against their exact submitted input. */
@@ -873,12 +882,22 @@ async function _runQueryLoopInner(
     span.setStatus({ code: SpanStatusCode.OK });
     if (tracker) {
       const attribution = currentTurnAttribution ?? {};
+      const commandId = attribution['mitzo.command.id'];
+      // An owned session classifies from its command id; an unresolved owner
+      // is unknown; an interactive session has no command and was a user
+      // message by definition.
+      const triggerKind: TurnTriggerKind =
+        commandId && commandId !== 'unknown'
+          ? options?.turnTriggerLookups
+            ? classifyTurnTrigger(commandId, options.turnTriggerLookups)
+            : 'unknown'
+          : currentTurnAttribution
+            ? 'unknown'
+            : 'user_message';
       const meta: TurnUsageMeta = {
         runtime: 'claude-sdk',
         ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
-        ...(attribution['mitzo.command.id'] && attribution['mitzo.command.id'] !== 'unknown'
-          ? { commandId: attribution['mitzo.command.id'] }
-          : {}),
+        ...(commandId && commandId !== 'unknown' ? { commandId } : {}),
         ...(attribution['mitzo.account.id'] && attribution['mitzo.account.id'] !== 'unknown'
           ? { accountId: attribution['mitzo.account.id'] }
           : {}),
@@ -886,6 +905,7 @@ async function _runQueryLoopInner(
           ? { route: attribution['mitzo.route'] }
           : {}),
         ...(tokenModel ? { model: tokenModel } : {}),
+        triggerKind,
         turnIndex: currentTurnStartIndex,
       };
       const usage = tracker.finish();
