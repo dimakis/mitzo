@@ -153,7 +153,8 @@ export function sessionLedgerTools(
             reason: request.reason,
             predecessors: request.predecessors,
           });
-          if (!replayed) {
+          // An already-bound chat gets a receipt; only a real request raises an approval.
+          if (!replayed && binding.status === 'pending') {
             try {
               selected!.bindingRequested?.(binding);
             } catch (cause) {
@@ -177,7 +178,9 @@ export function sessionLedgerTools(
                   ? 'Waiting for the operator to approve this in Mitzo. Retry this exact call (same requestId) to check its status; do not act as the seat until it is approved.'
                   : binding.status === 'approved'
                     ? 'Approved. Read the ledgers with action read.'
-                    : 'Declined by the operator.',
+                    : binding.status === 'already_bound'
+                      ? "This chat already holds this binding (as a worker or as the seat's term), so no approval is needed; any predecessors were recorded. Read the ledgers with action read."
+                      : 'Declined by the operator.',
             }),
             isError: false,
           };

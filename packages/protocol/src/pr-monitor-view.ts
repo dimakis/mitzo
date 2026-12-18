@@ -384,7 +384,7 @@ function authorityControl(
       state: 'expired',
       label: 'Expired',
       detail:
-        'Watch expired: the sign-in it wakes this chat under has ended, so CI and review wakes are blocked. Renew watch to resume them.',
+        'Watch expired: the sign-in it wakes this chat under has ended, so CI and review wakes are blocked. It renews by itself under your current Mitzo sign-in; if you are signed out, sign in (or Renew watch) to resume them.',
       expiresAt,
     };
   return {
@@ -413,13 +413,24 @@ function connectionLostControl(
           'Watch stopped reading: its GitHub connection changed after this Watch started (not just an added repository), so Renew cannot resume it. Review the change in Connections, or stop watching.',
         expiresAt,
       }
-    : {
-        state: 'unavailable',
-        label: 'Connection unavailable',
-        detail:
-          'Watch stopped reading: its GitHub connection was unavailable. If it is back, Renew resumes the Watch; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
-        expiresAt,
-      };
+    : diagnostic?.nextRefreshAt === null
+      ? // No recovery check is scheduled (normally: the automatic retries,
+        // PR_MONITOR_AUTO_RESUME_LIMIT, are used up), so never promise that it
+        // resumes by itself, nor claim how many checks ran.
+        {
+          state: 'unavailable',
+          label: 'Connection unavailable',
+          detail:
+            'Watch stopped retrying: its GitHub connection was unavailable and no automatic check is scheduled. Once the connection is back, Renew resumes it, as does its chat publishing or pushing this PR again; if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
+          expiresAt,
+        }
+      : {
+          state: 'unavailable',
+          label: 'Connection unavailable',
+          detail:
+            'Watch paused reading: its GitHub connection was unavailable. It resumes by itself when the same connection is back (checked again after a growing delay of up to 30 minutes); if it was revoked, archived, reassigned or no longer covers this repository, review it in Connections or stop watching.',
+          expiresAt,
+        };
 }
 /** Stop always stays possible (revocation needs no connection). Renew is
  * offered only when no recorded cause rules it out. */

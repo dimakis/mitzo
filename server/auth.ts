@@ -91,6 +91,7 @@ export const {
   hasPersistentRevocationAuthority,
   isAuthenticatedOperatorSessionId,
   authenticatedOperatorSession,
+  newestOperatorSession,
 } = interactive;
 const { isSessionRevoked } = interactive;
 export type { AuthSession } from './interactive-auth-core.js';

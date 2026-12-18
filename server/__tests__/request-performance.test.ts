@@ -5,7 +5,11 @@ import { describe, expect, it, vi } from 'vitest';
 const span = vi.hoisted(() => ({ setAttribute: vi.fn(), setStatus: vi.fn(), end: vi.fn() }));
 const startSpan = vi.hoisted(() => vi.fn());
 vi.mock('../tracing.js', () => ({ tracer: { startSpan } }));
-import { requestPerformance, mountObservedRouter } from '../request-performance.js';
+import {
+  clientAttribution,
+  requestPerformance,
+  mountObservedRouter,
+} from '../request-performance.js';
 import {
   invalidateWorkspaceChecks,
   reuseWorkspaceCheck,
@@ -206,4 +210,88 @@ it('preserves authentication ordering and clears mount labels on router fallthro
   });
   await request(app).get('/api/empty/fallback').expect(200);
   expect(span.setAttribute).not.toHaveBeenCalledWith('http.router.mount', expect.anything());
+});
+
+describe('client attribution on request spans', () => {
+  const boot = '0123456789abcdef';
+  it('reads platform, build and boot id from the client header, else a native origin', () => {
+    expect(clientAttribution(`ios;6c34e38e19f0;${boot}`, 'capacitor://localhost')).toEqual({
+      platform: 'ios',
+      platformSource: 'header',
+      build: '6c34e38e19f0',
+      bootId: boot,
+    });
+    expect(clientAttribution(`web;unknown;${boot}`, undefined)).toMatchObject({
+      platform: 'web',
+      build: 'unknown',
+    });
+    // An older native bundle sends no header: its WebView origin still says iOS.
+    expect(clientAttribution(undefined, 'capacitor://localhost')).toEqual({
+      platform: 'ios',
+      platformSource: 'origin',
+    });
+    expect(clientAttribution(undefined, 'https://localhost')?.platform).toBe('android');
+    for (const header of [
+      'ios;6c34e38e19f0',
+      `desktop;6c34e38e19f0;${boot}`,
+      `ios;NOT-A-SHA;${boot}`,
+      'ios;6c34e38e19f0;0123',
+      `ios;6c34e38e19f0;${boot};extra`,
+    ])
+      expect(clientAttribution(header, undefined)).toBeNull();
+    for (const origin of ['https://evil.example.com', 'constructor', '__proto__', 'toString'])
+      expect(clientAttribution(undefined, origin)).toBeNull();
+  });
+
+  it('labels the span and a slow-request warning with the client and the full route', async () => {
+    vi.clearAllMocks();
+    startSpan.mockReturnValue(span);
+    const warn = vi.fn();
+    const app = express();
+    let t = 0;
+    app.use(requestPerformance(warn, () => (t += 1000)));
+    const seats = express.Router();
+    seats.get('/:id/needs-you', (_req, res) => {
+      res.json({});
+    });
+    mountObservedRouter(app, '/api/seats', seats);
+    await request(app)
+      .get('/api/seats/mitzo/needs-you?scope=all')
+      .set('X-Mitzo-Client', `ios;6c34e38e19f0;${boot}`)
+      .expect(200);
+    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.client.platform', 'ios');
+    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.client.platform_source', 'header');
+    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.client.build', '6c34e38e19f0');
+    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.client.boot_id', boot);
+    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.route', '/api/seats/:id/needs-you');
+    expect(warn).toHaveBeenCalledWith(
+      'Slow API request',
+      expect.objectContaining({
+        route: '/:id/needs-you',
+        fullRoute: '/api/seats/:id/needs-you',
+        platform: 'ios',
+        platformSource: 'header',
+        clientBuild: '6c34e38e19f0',
+        bootId: boot,
+      }),
+    );
+    // Neither the seat id nor the query value is recorded.
+    expect(JSON.stringify([span.setAttribute.mock.calls, warn.mock.calls])).not.toMatch(
+      /mitzo\/needs|scope=all/,
+    );
+  });
+
+  it('adds no client fields for an unattributed same-origin request', async () => {
+    vi.clearAllMocks();
+    startSpan.mockReturnValue(span);
+    const app = express();
+    app.use(requestPerformance(vi.fn()));
+    app.get('/api/version', (_req, res) => {
+      res.json({});
+    });
+    await request(app).get('/api/version').set('X-Mitzo-Client', 'free text').expect(200);
+    const names = span.setAttribute.mock.calls.map(([name]) => name);
+    expect(names.filter((name) => String(name).startsWith('mitzo.client.'))).toEqual([]);
+    expect(span.setAttribute).toHaveBeenCalledWith('mitzo.route', '/api/version');
+  });
 });

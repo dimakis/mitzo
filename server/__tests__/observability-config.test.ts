@@ -19,6 +19,17 @@ describe('observability stack config', () => {
     }
   });
 
+  it('keeps Mitzo logs when the podman VM clock lags the host after sleep', () => {
+    const loki = yaml.load(readFileSync(resolve(ROOT, 'infra/loki-config.yaml'), 'utf8')) as {
+      limits_config: { creation_grace_period?: string };
+    };
+    // Default 10m rejected every line as "timestamp too new" until the VM clock
+    // was resynced. The lag was not measured; a guest clock paused during sleep
+    // lags by up to the sleep length, so cover a week rather than a guessed 2h.
+    const grace = /^(\d+)h$/.exec(loki.limits_config.creation_grace_period ?? '');
+    expect(Number(grace?.[1])).toBeGreaterThanOrEqual(168);
+  });
+
   it('ensure-observability.sh verifies all expected services', () => {
     const script = readFileSync(resolve(ROOT, 'scripts/ensure-observability.sh'), 'utf-8');
     for (const svc of EXPECTED_SERVICES) {

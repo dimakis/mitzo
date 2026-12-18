@@ -125,6 +125,39 @@ it('binds agent-publish auto-Watch to the chat owner login, live runtime owner f
   }
 });
 
+it('renews lapsed and parked Watches on every passive tick, and a failed pass never stops observation', async () => {
+  const { createApplicationPrMonitor } = await import('../pr-monitor-application.js');
+  const { EventStore } = await import('../../packages/protocol/src/event-store.js');
+  const eventStore = new EventStore(':memory:');
+  const monitor = createApplicationPrMonitor({
+    eventStore,
+    registry: { findBySessionId: () => undefined } as never,
+    accounts: () => ({ resume: (b) => b }),
+    connections: () => null,
+    auth: {
+      hasPersistentRevocationAuthority: () => true,
+      isLoginCurrent: () => true,
+      isInteractive: () => true,
+    },
+    read: vi.fn(),
+    eligibleAuthors: ['owner'],
+    operatorLogin: () => undefined,
+  });
+  const renew = vi.spyOn(monitor, 'renewWatches');
+  try {
+    await monitor.reconcileDue();
+    expect(renew).toHaveBeenCalledTimes(1);
+    renew.mockImplementationOnce(() => {
+      throw Error('store_unavailable');
+    });
+    await expect(monitor.reconcileDue()).resolves.toBeUndefined();
+    expect(renew).toHaveBeenCalledTimes(2);
+  } finally {
+    await monitor.close();
+    eventStore.close();
+  }
+});
+
 it('scans live chats for pushed branches on the passive tick and looks them up as the owner', async () => {
   const { createApplicationPrMonitor } = await import('../pr-monitor-application.js');
   const { EventStore } = await import('../../packages/protocol/src/event-store.js');

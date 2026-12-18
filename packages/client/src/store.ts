@@ -582,9 +582,9 @@ export function createMitzoStore(options: MitzoStoreOptions): StoreApi<MitzoStor
    */
   const exceedsWsFrame = (msg: Record<string, unknown>) =>
     !options.sseConfig && chatWsFrameExceedsLimit(JSON.stringify(msg));
-  const WS_FRAME_TOO_LARGE_ERROR = `This message is larger than the ${
-    CHAT_MAX_WS_FRAME_BYTES / (1024 * 1024)
-  } MB send limit. Remove some attachments or text and send it again.`;
+  const WS_FRAME_TOO_LARGE_ERROR = `This message is larger than the ${Math.floor(
+    CHAT_MAX_WS_FRAME_BYTES / (1024 * 1024),
+  )} MB send limit. Remove some attachments or text and send it again.`;
 
   function retainSessionInterest(id: string) {
     if (!sessionInterests.has(id))

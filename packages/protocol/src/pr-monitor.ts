@@ -109,6 +109,23 @@ export const PrMonitorAuthoritySchema = z
       ctx.addIssue({ code: 'custom', message: 'Invalid monitor authority bounds' });
   });
 export type PrMonitorAuthority = z.infer<typeof PrMonitorAuthoritySchema>;
+/** Why a Watch was renewed under another login (durable audit). */
+export type PrMonitorRenewalReason = 'login_expired' | 'login_revoked' | 'legacy_time_box_expired';
+/** One durable Watch renewal record: the Watch, both logins and the reason. */
+export type PrMonitorRenewalAudit = {
+  kind: 'watch_renewed';
+  subscriptionId: string;
+  conversationId: string;
+  authorityId: string;
+  fromRevision: number;
+  toRevision: number;
+  reason: PrMonitorRenewalReason;
+  trigger: 'tick' | 'agent_activity';
+  fromIssuer: PrMonitorAuthority['issuer'];
+  toIssuer: PrMonitorAuthority['issuer'];
+  fromExpiresAt: number | null;
+  scope: PrMonitorAuthority['scope'];
+};
 export const PrMonitorReferenceSchema = z.strictObject({
   kind: z.enum(['job', 'check', 'review', 'comment']),
   id: reference,

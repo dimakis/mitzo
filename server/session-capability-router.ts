@@ -195,7 +195,9 @@ export function createSessionCapabilityRouter(options: {
               code: 'watch_login_unavailable',
               error: 'Sign in again to start Watch.',
             });
-          // Name the refusal; only a stable code-shaped message is reported.
+          // Name the actual refusal (scope_changed, revocation_pending,
+          // revision_conflict, ...) instead of reporting every failure as a
+          // scope change; only a stable code-shaped message is logged.
           const cause =
             error instanceof Error && /^[a-z_]{1,64}$/.test(error.message)
               ? error.message

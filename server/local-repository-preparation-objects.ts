@@ -526,7 +526,8 @@ export async function captureLocalRepositoryPreparationObjects(
       });
     });
     Object.freeze(entries);
-    await access.verify();
+    // No source read follows. The single outward verification below runs after
+    // this private view is built, on success and failure alike.
     check();
     const privateAuthority = new AuthoritySnapshot();
     for (const file of [
