@@ -100,7 +100,8 @@ only workspaces that actually free space get a decision.
 Caches are dropped even when they hold read-only directories (package stores,
 dependency clones): only the cache's own directories are made writable, and links
 are not followed. A repository Git cannot read is never retired
-(`retire-refused:git_command_failed`); its other caches still go.
+(`retire-refused:git_command_failed`); its other caches still go. Every sweep logs
+it as `disk retention workspace unreadable`, even when nothing is left to drop.
 
 A stopped chat without a recorded execution phase predates the execution ledger.
 It can retire once its native owner proves there is no pending work. A refusal by
