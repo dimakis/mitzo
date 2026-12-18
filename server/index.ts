@@ -204,7 +204,11 @@ import {
 } from './repository-maintenance.js';
 import { contextFromTraceparent } from './trace-context.js';
 import { mountApplicationChatTransport } from './chat-rest-handler.js';
-import { initializeSessionPrompts, closeSessionPrompts } from './session-prompt-runtime.js';
+import {
+  initializeSessionPrompts,
+  closeSessionPrompts,
+  stopSessionPromptDispatch,
+} from './session-prompt-runtime.js';
 import { initializeTaskExecution, closeTaskExecution } from './task-execution-runtime.js';
 import { persistPermissionAudit } from './permission-audit.js';
 import { createSessionPromptRouter } from './session-prompt-router.js';
@@ -1445,7 +1449,10 @@ async function shutdown(signal: string) {
   shuttingDown = true;
   closeTelosMainPublicationRuntime();
   stopSeatRotation();
-  await closeSessionPrompts();
+  // Stop timers and dispatch now; the prompt store stays open until live
+  // turns are interrupted and settled, so their stopped-chat follow-up can
+  // still queue the requester wake (#1617) for the next process to deliver.
+  await stopSessionPromptDispatch();
   deploymentRuntime.close();
   closeTaskExecution();
   releasePermissionAudit();
@@ -1493,6 +1500,8 @@ async function shutdown(signal: string) {
         sseRegistry.destroy();
         chatSseRegistry.destroy();
         connRegistry.dispose(); // Stop periodic sync + clear state
+        // After the live turns' settlement (and its requester wakes) above.
+        await closeSessionPrompts();
         registry.dispose();
         await eventStore.closeSearchIndex();
         for (const client of wss.clients) {

@@ -2,12 +2,15 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type {
+  PrMonitorAuthority,
   PrMonitorDeliveryReceipt,
+  PrMonitorObservation,
   PrMonitorProjection,
+  PrMonitorRenewalReason,
   PrMonitorSubscription,
 } from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
-import type { AuthSession } from './interactive-auth-core.js';
+import { authLoginRef, type AuthSession } from './interactive-auth-core.js';
 import type { Connection } from './connections-store.js';
 import type { GitHubReadResponse } from './github-read-response.js';
 import { githubMonitorPullSchema } from './pr-monitor-github.js';
@@ -82,6 +85,10 @@ type Options = {
   ): { delivery: PrMonitorDeliveryReceipt | null; wakes: number } | undefined;
   /** Agent-publish auto-start: the chat's current operator login, if any. */
   ownerLogin?(conversationId: string): AuthSession | undefined;
+  /** The newest current login of the same operator (any device). Watch
+   * renewal falls back to it when the chat's own login has ended; absent or
+   * undefined, a lapsed Watch waits for the chat's login. */
+  operatorLogin?(): AuthSession | undefined;
   /** Agent-publish auto-start: candidate operator connection IDs. */
   connectionIds?(): string[];
   /** The stored connection without the change-in-progress fence, used only to
@@ -104,7 +111,48 @@ export type PrMonitorScopeReconcile = {
   resumed: string[];
   refused: Array<{ subscriptionId: string; connectionId: string; reason: string }>;
 };
+/** One renewal pass (renewWatches): Watches renewed under a current login,
+ * parked Watches resumed, and Watches that still cannot renew, with why. */
+export type PrMonitorRenewal = {
+  rebound: string[];
+  resumed: string[];
+  waiting: Array<{ subscriptionId: string; reason: PrMonitorRenewWaiting }>;
+};
+export type PrMonitorRenewWaiting =
+  | 'owner_login_unavailable'
+  | 'connection_unavailable'
+  | 'connection_busy'
+  | 'covered_by_other_chat'
+  | 'renew_failed';
 type GrantedBy = 'agent-publish' | 'operator';
+/** The connection port's expected refusals while renewing: a plain
+ * `connection_unavailable`/`connection_busy` Error, or a typed known failure
+ * with one of those codes. Undefined for anything else (for example a store
+ * I/O error), which must surface as a renewal failure, not as an outage. */
+function expectedConnectionRefusal(
+  error: unknown,
+): { reason: 'connection_unavailable' | 'connection_busy'; cause?: string } | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const reason =
+    error.message === 'connection_unavailable' || error.message === 'connection_busy'
+      ? error.message
+      : undefined;
+  if (!reason) return undefined;
+  if (error instanceof PrMonitorKnownFailure) return { reason, cause: error.diagnosticCause };
+  return Object.getPrototypeOf(error) === Error.prototype ? { reason } : undefined;
+}
+/** A sanitized renewal failure: the error class, a stable code when the error
+ * carries one (e.g. SQLITE_IOERR), and its message only when it is itself a
+ * code-like token. Free text (paths, SQL, payloads) is never logged. */
+function renewFailureDiagnostic(error: unknown) {
+  if (!(error instanceof Error)) return { errorName: typeof error, cause: 'non_error_thrown' };
+  const code = (error as { code?: unknown }).code;
+  return {
+    errorName: /^[A-Za-z][\w$]{0,63}$/.test(error.name) ? error.name : 'Error',
+    cause: /^[a-z][a-z0-9_]{0,63}$/.test(error.message) ? error.message : 'unexpected_error',
+    ...(typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? { errorCode: code } : {}),
+  };
+}
 /** Application-owned registration/observation only. No browser attachment, model
  * process or command is created to reconcile a retained explicit Watch. */
 export function createPrMonitorController(options: Options) {
@@ -252,12 +300,172 @@ export function createPrMonitorController(options: Options) {
       expiresAt: authority.issuer.authExpiresAt,
     });
   };
+  /** Whether a Watch authority admits wakes now: unrevoked, unexpired, no
+   * Stop pending, and its owner login current (the delivery owner's check). */
+  const authorityLive = (
+    subscriptionId: string,
+    authority: PrMonitorAuthority | null,
+    now = Date.now(),
+  ): authority is PrMonitorAuthority =>
+    !!authority &&
+    authority.revokedAt === null &&
+    (authority.expiresAt === null || authority.expiresAt > now) &&
+    !options.eventStore.prMonitor.pendingWatchRevocation(subscriptionId) &&
+    options.auth.isLoginCurrent({
+      id: authority.issuer.authSessionId,
+      expiresAt: authority.issuer.authExpiresAt,
+    });
+  /** Whether a Watch wakes its chat now: running, with its current authority live. */
+  const watchLive = (view: PrMonitorObservation, now = Date.now()) => {
+    const s = view.subscription;
+    if (s.lifecycle !== 'watching' || !s.watch) return false;
+    const authority = options.eventStore.prMonitor.authority(s.id, 'pr-watch');
+    return (
+      authority?.id === s.watch.id &&
+      authority.revision === s.watch.revision &&
+      authorityLive(s.id, authority, now)
+    );
+  };
+  /** Another chat's running Watch of the same PR (same operator) whose
+   * authority is live: it receives the PR's wakes. Shared by the renewal
+   * guard, the projection's coveredBy and former-owner retirement. */
+  const liveWatchInOtherChat = (s: PrMonitorSubscription, now = Date.now()) =>
+    options.eventStore.prMonitor
+      .samePrWatches(s)
+      .find(
+        (peer) =>
+          peer.conversationId !== s.conversationId && authorityLive(peer.id, peer.authority, now),
+      );
+  /** Another chat's live Watch of the same PR, when this Watch is not live. */
+  const coveredBy = (view: PrMonitorObservation): PrMonitorProjection['coveredBy'] => {
+    if (!view.subscription.watch || watchLive(view)) return null;
+    const peer = liveWatchInOtherChat(view.subscription);
+    return peer ? { conversationId: peer.conversationId, subscriptionId: peer.id } : null;
+  };
+  /**
+   * The PR changed owner chat: `keep` started because its chat pushed the PR.
+   * Former owners' agent-publish Watches are retired so they neither take the
+   * PR's wakes nor ask for renewal (an operator-granted Watch in another chat
+   * is the operator's and stays). `startup` retires only those that are no
+   * longer live, because which live Watch is the owner is then unknown.
+   */
+  function retireFormerOwners(
+    keep: { conversationId: string; subscriptionId: string },
+    trigger: 'agent_publish_start' | 'startup',
+  ) {
+    const store = options.eventStore.prMonitor;
+    const now = Date.now();
+    const retired = store.retireSuperseded({
+      operatorId: 'ordinary:user',
+      keep,
+      now,
+      retire: (view, authority) =>
+        authority.issuer.realm === 'standing' &&
+        authority.issuer.grantedBy === 'agent-publish' &&
+        (trigger === 'agent_publish_start' || !watchLive(view, now)),
+    });
+    if (!retired.length) return retired;
+    const s = store.read('ordinary:user', keep.conversationId, keep.subscriptionId).subscription;
+    for (const r of retired) {
+      // Owner-keyed consumers (the Merge queue) move the PR to the new owner.
+      try {
+        options.published?.(store.read('ordinary:user', r.conversationId, r.subscriptionId));
+      } catch (error) {
+        log.error('Retired PR Watch could not be forwarded', {
+          stage: 'retire',
+          code: 'pr_watch_retire_forward_failed',
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          subscriptionId: r.subscriptionId,
+          conversationId: r.conversationId,
+        });
+      }
+      log.info('PR Watch retired: another chat took the PR over', {
+        stage: 'retire',
+        code: 'pr_watch_superseded',
+        trigger,
+        repository: `${s.github.owner}/${s.github.name}`,
+        pr: s.github.pr,
+        subscriptionId: r.subscriptionId,
+        conversationId: r.conversationId,
+        supersededBySubscriptionId: keep.subscriptionId,
+        supersededByConversationId: keep.conversationId,
+      });
+    }
+    return retired;
+  }
+  /**
+   * Retire lapsed former-owner Watches of PRs another chat watches live,
+   * from stored state only (no GitHub read): the rows that predate owner-change
+   * retirement, and any left by an interrupted start. Each PR is reconciled
+   * independently; a failure is logged and the next PR continues.
+   */
+  function retireLapsedFormerOwners() {
+    const store = options.eventStore.prMonitor;
+    const seen = new Set<string>();
+    let retired = 0;
+    for (const pin of store.connectionPins()) {
+      const view = store.find(pin.operatorId, pin.conversationId, pin.subscriptionId);
+      if (!view) continue;
+      const pr = JSON.stringify([
+        view.subscription.github.repositoryId,
+        view.subscription.github.prNodeId,
+      ]);
+      if (seen.has(pr)) continue;
+      seen.add(pr);
+      try {
+        // Every running Watch of the PR: this one (when running) and the
+        // other chats' (samePrWatches).
+        const s = view.subscription;
+        const watches = [
+          ...(s.lifecycle === 'watching'
+            ? [
+                {
+                  conversationId: s.conversationId,
+                  id: s.id,
+                  authority: store.authority(s.id, 'pr-watch'),
+                },
+              ]
+            : []),
+          ...store.samePrWatches(s),
+        ];
+        if (new Set(watches.map((w) => w.conversationId)).size < 2) continue;
+        // The owner: a live agent-publish Watch, most recently granted first.
+        const owner = watches
+          .filter((w) => authorityLive(w.id, w.authority))
+          .flatMap((w) =>
+            w.authority?.issuer.realm === 'standing' &&
+            w.authority.issuer.grantedBy === 'agent-publish'
+              ? [{ w, grantedAt: w.authority.issuer.grantedAt }]
+              : [],
+          )
+          .sort((a, b) => b.grantedAt - a.grantedAt)[0]?.w;
+        if (!owner) continue;
+        retired += retireFormerOwners(
+          { conversationId: owner.conversationId, subscriptionId: owner.id },
+          'startup',
+        ).length;
+      } catch (error) {
+        log.error('Former PR owner Watches could not be retired', {
+          stage: 'retire',
+          code: 'pr_watch_retire_failed',
+          cause: error instanceof Error ? error.message.slice(0, 120) : typeof error,
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          repository: `${view.subscription.github.owner}/${view.subscription.github.name}`,
+          pr: view.subscription.github.pr,
+          subscriptionId: view.subscription.id,
+        });
+      }
+    }
+    return retired;
+  }
   const withDelivery = (projection: PrMonitorProjection): PrMonitorProjection => {
     const receipt = options.deliveryReceipt?.(projection.subscription.id);
     const ownerCurrent = watchOwnerCurrent(projection);
+    const covered = coveredBy(projection);
     return {
       ...projection,
       ...(ownerCurrent === undefined ? {} : { watchOwnerCurrent: ownerCurrent }),
+      coveredBy: covered,
       ...(receipt
         ? {
             delivery: receipt.delivery,
@@ -436,8 +644,6 @@ export function createPrMonitorController(options: Options) {
    * registered in this chat, including one the operator stopped, is left as
    * it is; repeated pushes reuse one deterministic registration. */
   async function autoRegister(input: { conversationId: string; repository: string; pr: number }) {
-    const owner = options.ownerLogin?.(input.conversationId);
-    if (!owner) throw Error('owner_login_unavailable');
     const parts = input.repository.split('/');
     const [repoOwner, name] = parts;
     if (
@@ -456,16 +662,82 @@ export function createPrMonitorController(options: Options) {
           v.subscription.github.name.toLowerCase() === name.toLowerCase() &&
           v.subscription.github.pr === input.pr,
       );
+    // The start is confirmed first; a failed retirement is reported and the
+    // next start or the periodic pass retries it.
+    const keep = (subscriptionId: string) => {
+      try {
+        retireFormerOwners(
+          { conversationId: input.conversationId, subscriptionId },
+          'agent_publish_start',
+        );
+      } catch (error) {
+        log.error('Former PR owner Watches could not be retired', {
+          stage: 'retire',
+          code: 'pr_watch_retire_failed',
+          cause: error instanceof Error ? error.message.slice(0, 120) : typeof error,
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          repository: input.repository,
+          pr: input.pr,
+          subscriptionId,
+          conversationId: input.conversationId,
+        });
+      }
+    };
     if (existing) {
       const s = existing.subscription;
+      // A Watch retired because another chat took the PR over resumes when
+      // this chat pushes the PR again: it is the owner again (and the other
+      // chat's Watch is retired in turn). A Watch the operator stopped has no
+      // supersededBy and stays stopped.
+      const authority =
+        s.watch && existing.supersededBy
+          ? options.eventStore.prMonitor.authority(s.id, 'pr-watch')
+          : null;
+      if (
+        authority &&
+        authority.revokedAt !== null &&
+        s.lifecycle !== 'merged' &&
+        s.lifecycle !== 'removed'
+      ) {
+        const owner = options.ownerLogin?.(input.conversationId);
+        if (!owner) throw Error('owner_login_unavailable');
+        authorize(owner);
+        runtime.consent.startStanding(owner, {
+          requestId: `pr-resume-superseded:${s.id}:${authority.revision}`,
+          conversationId: input.conversationId,
+          subscriptionId: s.id,
+          expectedRevision: s.revision,
+          expectedAuthorityRevision: authority.revision,
+          grantedBy: 'agent-publish',
+        });
+        log.info('PR Watch resumed: this chat pushed the PR again', {
+          stage: 'retire',
+          code: 'pr_watch_owner_resumed',
+          repository: input.repository,
+          pr: input.pr,
+          subscriptionId: s.id,
+          conversationId: input.conversationId,
+        });
+        keep(s.id);
+        return { subscriptionId: s.id, started: true };
+      }
       // Finish a start that did not complete (paused with no Watch yet). A Watch
-      // the operator stopped has a reference and stays stopped.
-      if (s.watch !== null || s.lifecycle !== 'paused')
+      // the operator stopped has a reference and stays stopped. A live Watch
+      // whose login ended, or that its connection parked, renews now (the same
+      // pass the scheduler runs each tick), never with new scope.
+      if (s.watch !== null || s.lifecycle !== 'paused') {
+        if (s.watch !== null) renewWatches(s.id, true);
         return { subscriptionId: s.id, started: false };
+      }
+      const owner = options.ownerLogin?.(input.conversationId);
+      if (!owner) throw Error('owner_login_unavailable');
       authorize(owner);
       startRegisteredWatch(owner, input.conversationId, s.id, 'agent-publish');
+      keep(s.id);
       return { subscriptionId: s.id, started: true };
     }
+    const owner = options.ownerLogin?.(input.conversationId);
+    if (!owner) throw Error('owner_login_unavailable');
     const execution = options.execution(input.conversationId);
     const connection = soleConnection(`${repoOwner}/${name}`, execution);
     const registeredPr = await register(
@@ -482,6 +754,7 @@ export function createPrMonitorController(options: Options) {
       },
       'agent-publish',
     );
+    keep(registeredPr.projection.subscription.id);
     return { subscriptionId: registeredPr.projection.subscription.id, started: true };
   }
   /** Active, verified read-only operator connections assigned to this account,
@@ -789,8 +1062,261 @@ export function createPrMonitorController(options: Options) {
     }
     return result;
   }
+  /** Last reported reason a Watch could not renew, so a persistent reason is
+   * logged once per change rather than on every tick. */
+  const reportedWaits = new Map<string, PrMonitorRenewWaiting>();
+  /**
+   * Keep every live Watch on an open PR running without an operator card:
+   *
+   * - A Watch whose login has ended (expiry, logout on that device, secret
+   *   rotation) is renewed under a current login of the same operator: the
+   *   chat's own login, else the newest current one.
+   * - A Watch parked because its connection was unavailable resumes when its
+   *   bounded backoff is due and the same connection is usable again; while it
+   *   is not, the next check moves forward on the same backoff. Automatic
+   *   resumption stops after PR_MONITOR_AUTO_RESUME_LIMIT failed observations.
+   *
+   * `activity` (the chat's agent published or pushed the PR again, the same
+   * trigger that starts a standing Watch on a new PR) also converts a legacy
+   * time-boxed Watch into the standing Watch, and resumes a parked Watch once
+   * regardless of its schedule. The passive tick never extends the operator's
+   * time-boxed consent.
+   *
+   * Every change requires the Watch's recorded scope to equal its live
+   * connection (same connection, revision, principal, repository and PR), so
+   * nothing gains scope: a revoked, reassigned or otherwise changed connection,
+   * or a repository no longer in scope, stays the operator's (Connections). A
+   * stopped Watch stays stopped. No GitHub read happens here; a resumed
+   * Watch's next observation reads through the shared quota owner.
+   */
+  function renewWatch(
+    pin: { operatorId: string; conversationId: string; subscriptionId: string },
+    now: number,
+    result: PrMonitorRenewal,
+    activity: boolean,
+  ) {
+    const store = options.eventStore.prMonitor;
+    const view = store.find(pin.operatorId, pin.conversationId, pin.subscriptionId);
+    if (!view) return;
+    const s = view.subscription;
+    const authority = store.authority(s.id, 'pr-watch');
+    if (
+      ['removed', 'merged', 'closed'].includes(s.lifecycle) ||
+      !authority ||
+      authority.revokedAt !== null ||
+      s.watch?.id !== authority.id ||
+      s.watch.revision !== authority.revision ||
+      store.pendingWatchRevocation(s.id)
+    )
+      return; // Not a live Watch: Stop and Watch this PR are the operator's.
+    // A legacy time-boxed Watch is the operator's bounded consent: only the
+    // chat's own PR activity turns it into a standing Watch.
+    if (authority.issuer.realm !== 'standing' && !activity) return;
+    const lapsed =
+      !options.auth.isLoginCurrent({
+        id: authority.issuer.authSessionId,
+        expiresAt: authority.issuer.authExpiresAt,
+      }) ||
+      (authority.expiresAt !== null && authority.expiresAt <= now);
+    // Parked by a lost connection and due for its recovery check (including a
+    // row parked before recovery checks were scheduled: see parkedConnectionDue).
+    const parked =
+      s.lifecycle === 'unavailable' &&
+      view.diagnostic?.code === 'connection_unavailable' &&
+      (activity || store.parkedConnectionDue(view, now));
+    if (!lapsed && !parked) {
+      reportedWaits.delete(s.id);
+      return;
+    }
+    const wait = (reason: PrMonitorRenewWaiting, cause?: string) => {
+      result.waiting.push({ subscriptionId: s.id, reason });
+      if (reportedWaits.get(s.id) === reason) return;
+      reportedWaits.set(s.id, reason);
+      log.warn('PR Watch cannot renew yet', {
+        stage: 'renew',
+        code: 'pr_watch_renew_waiting',
+        reason,
+        ...(cause ? { cause } : {}),
+        loginLapsed: lapsed,
+        connectionParked: parked,
+        subscriptionId: s.id,
+        conversationId: s.conversationId,
+        connectionId: s.github.connectionId,
+      });
+    };
+    // A PR that moved to another owner chat keeps the old chat's lapsed Watch
+    // registered. Renewing it would wake both chats, so the passive tick leaves
+    // its login lapsed while another chat holds a live Watch on the same PR.
+    // The old chat's own publish or push (activity) still renews it. Being
+    // covered skips only the login renewal: a parked connection is still
+    // checked, deferred or resumed below, so its schedule is never left
+    // showing a past check that nothing will run (wakes stay blocked while
+    // its login is lapsed).
+    const coveredBy = lapsed && !activity ? liveWatchInOtherChat(s, now) : undefined;
+    const reportCovered = (peer: NonNullable<typeof coveredBy>) => {
+      result.waiting.push({ subscriptionId: s.id, reason: 'covered_by_other_chat' });
+      if (reportedWaits.get(s.id) === 'covered_by_other_chat') return;
+      reportedWaits.set(s.id, 'covered_by_other_chat');
+      log.info('PR Watch not renewed: another chat holds a live Watch on this PR', {
+        stage: 'renew',
+        code: 'pr_watch_renew_skipped_covered',
+        connectionParked: parked,
+        subscriptionId: s.id,
+        conversationId: s.conversationId,
+        coveredBySubscriptionId: peer.id,
+        coveredByConversationId: peer.conversationId,
+      });
+    };
+    if (coveredBy && !parked) return reportCovered(coveredBy);
+    /** Still unusable: a parked Watch's next check moves forward (or, for a
+     * changed connection, is no longer scheduled), so it is never shown as
+     * due when nothing will run. */
+    const unusable = (
+      reason: 'connection_busy' | 'connection_unavailable',
+      revisionChanged: boolean,
+      cause?: string,
+    ) => {
+      if (parked)
+        store.deferParkedConnection({
+          operatorId: s.operatorId,
+          conversationId: s.conversationId,
+          subscriptionId: s.id,
+          now,
+          revisionChanged,
+        });
+      wait(reason, cause);
+    };
+    let live: ReturnType<typeof scope>;
+    try {
+      live = scope(s);
+    } catch (error) {
+      // Only the connection port's own refusals mean "not usable yet". Anything
+      // else (a store or I/O failure) is a renewal failure: it propagates to
+      // renewWatches' handler with its cause, and no schedule or authority moves.
+      const refusal = expectedConnectionRefusal(error);
+      if (!refusal) throw error;
+      return unusable(
+        refusal.reason,
+        refusal.cause === PR_MONITOR_CONNECTION_REVISION_CHANGED,
+        refusal.cause,
+      );
+    }
+    // The Watch was granted for a different connection revision than its
+    // subscription now pins: that change is the operator's.
+    if (!isDeepStrictEqual(live, authority.scope))
+      return unusable('connection_unavailable', true, PR_MONITOR_CONNECTION_REVISION_CHANGED);
+    let resumed = false;
+    if (lapsed && !coveredBy) {
+      // Only a current, authenticated operator login: the verified `user`
+      // subject of this signing realm (isInteractive is the auth owner's own
+      // registry of such logins). Never another subject or a bare session ID.
+      const owner = [options.ownerLogin?.(s.conversationId), options.operatorLogin?.()].find(
+        (login): login is AuthSession =>
+          !!login &&
+          options.auth.hasPersistentRevocationAuthority() &&
+          options.auth.isLoginCurrent(login) &&
+          options.auth.isInteractive(login.id),
+      );
+      if (!owner) return wait('owner_login_unavailable');
+      const reason: PrMonitorRenewalReason =
+        authority.issuer.realm !== 'standing'
+          ? 'legacy_time_box_expired'
+          : authority.issuer.authExpiresAt <= now
+            ? 'login_expired'
+            : 'login_revoked';
+      const rebound = store.rebindWatchOwner({
+        operatorId: s.operatorId,
+        conversationId: s.conversationId,
+        subscriptionId: s.id,
+        expectedAuthorityRevision: authority.revision,
+        owner,
+        now,
+        reason,
+        trigger: activity ? 'agent_activity' : 'tick',
+        ...(activity ? { legacyGrantedBy: 'agent-publish' as const } : {}),
+      });
+      if (!rebound) return;
+      result.rebound.push(s.id);
+      resumed = rebound.resumed;
+      // Login references (hashed, never the session IDs themselves).
+      log.info('PR Watch renewed under a current operator login', {
+        stage: 'renew',
+        code: 'pr_watch_renewed',
+        reason,
+        trigger: activity ? 'agent_activity' : 'tick',
+        fromLoginRef: authLoginRef(rebound.previous.issuer.authSessionId),
+        toLoginRef: authLoginRef(owner.id),
+        ownChatLogin: owner.id === options.ownerLogin?.(s.conversationId)?.id,
+        authorityId: rebound.next.id,
+        fromRevision: rebound.previous.revision,
+        toRevision: rebound.next.revision,
+        resumed,
+        subscriptionId: s.id,
+        conversationId: s.conversationId,
+      });
+    }
+    if (parked) {
+      const current = store.find(pin.operatorId, pin.conversationId, pin.subscriptionId);
+      if (
+        current &&
+        store.resumeParkedConnection({
+          operatorId: s.operatorId,
+          conversationId: s.conversationId,
+          subscriptionId: s.id,
+          expectedRevision: current.subscription.revision,
+          now,
+          activity,
+        })
+      ) {
+        resumed = true;
+        // Reported once per outage; repeated retries of a failing read are
+        // already reported by the observer's own failure log.
+        const resumedLog = {
+          stage: 'renew',
+          code: 'pr_watch_connection_resumed',
+          failureCount: view.failureCount,
+          activity,
+          subscriptionId: s.id,
+          conversationId: s.conversationId,
+          connectionId: s.github.connectionId,
+        };
+        if (view.failureCount <= 1 || activity)
+          log.info('PR Watch resumed: its connection is usable again', resumedLog);
+        else log.debug('PR Watch resumed again after a failed observation', resumedLog);
+      }
+    }
+    if (resumed) result.resumed.push(s.id);
+    if (coveredBy) return reportCovered(coveredBy);
+    reportedWaits.delete(s.id);
+  }
+  function renewWatches(subscriptionId?: string, activity = false): PrMonitorRenewal {
+    const result: PrMonitorRenewal = { rebound: [], resumed: [], waiting: [] };
+    if (closed) return result;
+    const now = Date.now();
+    for (const pin of options.eventStore.prMonitor.connectionPins()) {
+      if (subscriptionId && pin.subscriptionId !== subscriptionId) continue;
+      try {
+        renewWatch(pin, now, result, activity);
+      } catch (error) {
+        // One Watch's failure never stops the others; it retries next tick.
+        result.waiting.push({ subscriptionId: pin.subscriptionId, reason: 'renew_failed' });
+        if (reportedWaits.get(pin.subscriptionId) === 'renew_failed') continue;
+        reportedWaits.set(pin.subscriptionId, 'renew_failed');
+        log.error('PR Watch renewal failed', {
+          stage: 'renew',
+          code: 'pr_watch_renew_failed',
+          ...renewFailureDiagnostic(error),
+          subscriptionId: pin.subscriptionId,
+          conversationId: pin.conversationId,
+        });
+      }
+    }
+    return result;
+  }
   return {
     reconcileConnectionScope,
+    retireLapsedFormerOwners,
+    renewWatches: () => renewWatches(),
     consent: runtime.consent,
     context,
     register,
