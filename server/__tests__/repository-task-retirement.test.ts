@@ -22,7 +22,7 @@ function fixture(implementation = 'codex') {
     repositoryWorkspaceId: record.id,
     accountBinding: binding,
     isActive: false,
-    executionPhase: 'TERMINAL',
+    executionPhase: 'TERMINAL' as string | null,
   };
   const owners = {
     events: {
@@ -49,23 +49,40 @@ it('allows an exact stopped local task only after its native owner proves no pen
   f.owners.assertNativeStopped.mockImplementation(() => {
     throw Error('unsettled native turn');
   });
-  expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).toThrow();
+  expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).toThrow(
+    expect.objectContaining({ code: 'native_work_unsettled', message: 'unsettled native turn' }),
+  );
 });
-it.each(['active', 'live', 'uncertain', 'external', 'wrong-workspace', 'release'])(
-  'protects a task when its current state is %s',
-  (reason) => {
-    const f = fixture();
-    if (reason === 'active') f.session.isActive = true;
-    if (reason === 'live') f.owners.registry.findBySessionId.mockReturnValue({});
-    if (reason === 'uncertain') f.owners.events.hasUncertainOrdinaryCommand.mockReturnValue(true);
-    if (reason === 'external')
-      f.owners.events.getEventsOfType.mockReturnValue([{ payload: { policy: 'external-owner' } }]);
-    if (reason === 'wrong-workspace') f.session.repositoryWorkspaceId = 'other';
-    if (reason === 'release') f.owners.protectedDirectories = ['/tasks/checkout/runtime'];
-    expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).toThrow();
-    expect(f.owners.assertNativeStopped).not.toHaveBeenCalled();
-  },
-);
+it('allows a stopped task whose chat predates the execution ledger', () => {
+  const f = fixture();
+  f.session.executionPhase = null;
+  expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).not.toThrow();
+  // The native owner still has to prove there is no pending work.
+  expect(f.owners.assertNativeStopped).toHaveBeenCalledWith(f.record);
+});
+it.each([
+  ['active', 'session_active'],
+  ['executing', 'execution_not_terminal'],
+  ['live', 'session_running'],
+  ['uncertain', 'command_uncertain'],
+  ['external', 'external_owner'],
+  ['wrong-workspace', 'workspace_mismatch'],
+  ['release', 'protected_directory'],
+])('protects a task when its current state is %s and says why (%s)', (reason, code) => {
+  const f = fixture();
+  if (reason === 'active') f.session.isActive = true;
+  if (reason === 'executing') f.session.executionPhase = 'STOPPING';
+  if (reason === 'live') f.owners.registry.findBySessionId.mockReturnValue({});
+  if (reason === 'uncertain') f.owners.events.hasUncertainOrdinaryCommand.mockReturnValue(true);
+  if (reason === 'external')
+    f.owners.events.getEventsOfType.mockReturnValue([{ payload: { policy: 'external-owner' } }]);
+  if (reason === 'wrong-workspace') f.session.repositoryWorkspaceId = 'other';
+  if (reason === 'release') f.owners.protectedDirectories = ['/tasks/checkout/runtime'];
+  expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).toThrow(
+    expect.objectContaining({ code }),
+  );
+  expect(f.owners.assertNativeStopped).not.toHaveBeenCalled();
+});
 it('checks the durable Vertex queue and refuses unknown provider owners', () => {
   const f = fixture('claude-sdk');
   expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).not.toThrow();

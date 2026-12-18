@@ -1,7 +1,8 @@
-import { lstat, readdir, rm } from 'node:fs/promises';
+import { chmod, lstat, readdir, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { measureBucket } from './disk-guard.js';
 import {
+  GitRetirementError,
   REGENERABLE_DIRECTORY_NAMES,
   gitIgnoredDirectories,
   inspectGitWorkspace,
@@ -75,7 +76,8 @@ export interface RetentionDecision {
   reason: string;
   /** Why the owner counts as live or uncertain, on keeps decided by the owner. */
   ownerReason?: string;
-  outcome?: 'applied' | 'reported' | 'failed';
+  /** `unchanged`: an apply sweep found no cache to drop. */
+  outcome?: 'applied' | 'unchanged' | 'reported' | 'failed';
   /** Which policy and mode acted, for example `disk-retention:apply`. */
   policy?: string;
   /** Exactly what was deleted. */
@@ -138,9 +140,10 @@ export function planWorkspaceRetention(
   if (facts.idleDays < policy.retireIdleDays) return { action: 'drop-caches', reason: 'idle' };
   if (target.retirement === 'none')
     return { action: 'drop-caches', reason: 'retirement-unsupported' };
+  // A refused inspection cannot tell whether the workspace is merged.
+  if (facts.refusal) return { action: 'drop-caches', reason: `retire-refused:${facts.refusal}` };
   if (!target.closed && !facts.merged)
     return { action: 'drop-caches', reason: 'idle-not-merged-or-closed' };
-  if (facts.refusal) return { action: 'drop-caches', reason: `retire-refused:${facts.refusal}` };
   return { action: 'retire', reason: target.closed ? 'closed-and-idle' : 'merged-and-idle' };
 }
 
@@ -184,17 +187,24 @@ async function idleDays(
  * Mitzo's own setup output. Any other cache-named or tagged build-output
  * directory must be ignored by the Git repository that contains it: tracked
  * lookalikes and directories outside any repository are kept. With
- * `buildOutputOnly`, only tagged build output (Cargo's target/) is returned. */
+ * `buildOutputOnly`, only tagged build output (Cargo's target/) is returned.
+ * A repository Git cannot read keeps its own candidates (`error`) without
+ * protecting caches elsewhere in the workspace. */
 async function findCaches(
   directory: string,
   { buildOutputOnly = false }: { buildOutputOnly?: boolean } = {},
-): Promise<string[]> {
+): Promise<{ paths: string[]; error?: GitRetirementError }> {
   const devtools: string[] = [];
   const candidates = new Map<string, string[]>();
   const walk = async (path: string, depth: number, repository: string | undefined) => {
     if (depth > CACHE_SCAN_DEPTH) return;
     const entries = await readdir(path, { withFileTypes: true });
-    const owner = entries.some((entry) => entry.name === '.git') ? path : repository;
+    // An empty .git directory is not a repository.
+    const git = entries.find((entry) => entry.name === '.git');
+    const isRepository =
+      git &&
+      (!git.isDirectory() || !!(await lstat(join(path, '.git', 'HEAD')).catch(() => undefined)));
+    const owner = isRepository ? path : repository;
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name === '.git') continue;
       const child = join(path, entry.name);
@@ -208,12 +218,36 @@ async function findCaches(
   };
   await walk(directory, 0, undefined);
   const ignored: string[] = [];
+  let unreadable: GitRetirementError | undefined;
   for (const [repository, paths] of candidates) {
     const relative = paths.map((path) => path.slice(repository.length + 1));
-    for (const path of await gitIgnoredDirectories(repository, relative))
-      ignored.push(join(repository, path));
+    try {
+      for (const path of await gitIgnoredDirectories(repository, relative))
+        ignored.push(join(repository, path));
+    } catch (error) {
+      if (!(error instanceof GitRetirementError)) throw error;
+      unreadable ??= error;
+    }
   }
-  return [...devtools, ...ignored];
+  return { paths: [...devtools, ...ignored], ...(unreadable ? { error: unreadable } : {}) };
+}
+
+/** Delete a cache. Package stores and dependency clones hold read-only
+ * directories, so on EACCES the cache's own directories are made writable and
+ * the delete is retried once. Links are never followed out of the cache. */
+async function removeCache(cache: string): Promise<void> {
+  const unlock = async (directory: string) => {
+    await chmod(directory, 0o700);
+    for (const entry of await readdir(directory, { withFileTypes: true }))
+      if (entry.isDirectory()) await unlock(join(directory, entry.name));
+  };
+  try {
+    await rm(cache, { recursive: true, force: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EACCES') throw error;
+    await unlock(cache);
+    await rm(cache, { recursive: true, force: true });
+  }
 }
 
 async function sizeOf(path: string): Promise<number> {
@@ -250,10 +284,10 @@ export async function runRetentionSweep(input: {
   const decisions: RetentionDecision[] = [];
   const record = (decision: RetentionDecision) => {
     decisions.push(decision);
-    if (decision.action === 'keep') return;
     const fields = { ...decision };
     if (decision.outcome === 'failed') logger.warn('disk retention decision failed', fields);
-    else logger.info('disk retention decision', fields);
+    else if (decision.action !== 'keep' && decision.outcome !== 'unchanged')
+      logger.info('disk retention decision', fields);
   };
 
   for (const target of input.targets) {
@@ -272,7 +306,7 @@ export async function runRetentionSweep(input: {
       if (inBuildOutputWindow(target, idle, input.policy)) {
         // Only a workspace that has build output gets a decision in this window.
         const buildOutput = await findCaches(target.directory, { buildOutputOnly: true });
-        facts = { ...facts, hasBuildOutput: buildOutput.length > 0 };
+        facts = { ...facts, hasBuildOutput: buildOutput.paths.length > 0 };
       }
       if (
         idle >= input.policy.retireIdleDays &&
@@ -280,7 +314,13 @@ export async function runRetentionSweep(input: {
         target.owner !== 'live' &&
         target.owner !== 'uncertain'
       ) {
-        const inspection = await inspectGitWorkspace(target.inspectDirectory ?? target.directory);
+        // A repository Git cannot read is never retired, but its caches still go.
+        const inspection = await inspectGitWorkspace(
+          target.inspectDirectory ?? target.directory,
+        ).catch((error: unknown) => {
+          if (error instanceof GitRetirementError) return { merged: false, refusal: error };
+          throw error;
+        });
         facts = { ...facts, merged: inspection.merged, refusal: inspection.refusal?.code };
       }
     } catch (error) {
@@ -314,13 +354,15 @@ export async function runRetentionSweep(input: {
       await input.assertStillEligible(target);
       if (plan.action === 'drop-caches') {
         const buildOutputOnly = plan.reason === BUILD_OUTPUT_REASON;
-        for (const cache of await findCaches(target.directory, { buildOutputOnly })) {
+        const caches = await findCaches(target.directory, { buildOutputOnly });
+        for (const cache of caches.paths) {
           await input.assertStillEligible(target);
           const bytes = await sizeOf(cache);
-          await rm(cache, { recursive: true, force: true });
+          await removeCache(cache);
           deletedPaths.push(cache);
           freed += bytes;
         }
+        if (caches.error) throw caches.error;
       } else {
         const bytes = await sizeOf(target.directory);
         if (target.retirement === 'owned') await target.retire!();
@@ -340,7 +382,7 @@ export async function runRetentionSweep(input: {
       }
       record({
         ...effect,
-        outcome: 'applied',
+        outcome: deletedPaths.length ? 'applied' : 'unchanged',
         freedBytes: freed,
         deletedPaths,
         ...(snapshot ? { snapshot } : {}),
@@ -422,6 +464,7 @@ export async function runRetentionSweep(input: {
     mode: report.mode,
     decisions: decisions.length,
     applied: decisions.filter((decision) => decision.outcome === 'applied').length,
+    unchanged: decisions.filter((decision) => decision.outcome === 'unchanged').length,
     failed: report.failed,
     freedBytes: report.freedBytes,
     kept,

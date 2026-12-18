@@ -1667,7 +1667,7 @@ checkPort(PORT).then(async (inUse) => {
 
     // --- Disk gauge, free-space floor and retention ---
     const retentionRoots: RetentionRoot[] = [
-      ...repoEntries.flatMap(([label, path]): RetentionRoot[] => [
+      ...scanEntries.flatMap(([label, path]): RetentionRoot[] => [
         {
           path: join(path, '.claude', 'worktrees'),
           bucket: `${label}-worktrees`,
