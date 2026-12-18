@@ -76,7 +76,7 @@ it('forwards inspected context through the production UI and recovers a lost con
     fireEvent.change(screen.getByRole('textbox', { name: 'Message Mitzo' }), {
       target: { value: 'Only send this after forwarding.' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
+    fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Review prompt context' }));
     let dialog = await screen.findByRole('dialog', { name: 'Context for this prompt' });
     await waitFor(() =>
@@ -127,7 +127,7 @@ it('forwards inspected context through the production UI and recovers a lost con
     expect(runtime.requests).toEqual([]);
     ui.unmount();
     ui = render(surface());
-    fireEvent.click(await screen.findByRole('button', { name: 'More composer actions' }));
+    fireEvent.click(await screen.findByRole('button', { name: /More composer actions/ }));
     const reviewContext = await screen.findByRole('button', { name: 'Review prompt context' });
     await waitFor(() => expect((reviewContext as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(reviewContext);

@@ -218,6 +218,7 @@ it('adds an agent, edits and refreezes its brief, silently joins and sends an at
         throw Error('Synthetic artifact source storage failure');
       return prepare.call(this, sql);
     });
+    fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Review prompt context' }));
     let context = await screen.findByRole('dialog', { name: 'Context for this prompt' });
     try {
@@ -229,6 +230,7 @@ it('adds an agent, edits and refreezes its brief, silently joins and sends an at
       fault.mockRestore();
     }
     fireEvent.click(within(context).getByRole('button', { name: 'Close prompt context' }));
+    fireEvent.click(screen.getByRole('button', { name: /More composer actions/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Review prompt context' }));
     context = await screen.findByRole('dialog', { name: 'Context for this prompt' });
     await waitFor(() =>
