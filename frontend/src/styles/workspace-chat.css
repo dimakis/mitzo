@@ -2236,3 +2236,199 @@
   max-height: 35vh;
   overflow: auto;
 }
+
+/* ── Compact bar + sheet (direction A) ── */
+.chat-input--bar {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  border-top: 1px solid var(--color-border);
+  padding: 0;
+  background: var(--color-bg);
+}
+.chat-input--bar .chat-input-previews,
+.chat-input--bar .voice-partial,
+.chat-input--bar .chat-input-field-host-notice {
+  margin: 6px 8px 0;
+}
+.composer-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 6px 8px;
+  padding-bottom: max(6px, env(safe-area-inset-bottom));
+  background: var(--color-bg);
+}
+.composer-bar .chat-input-field {
+  flex: 1;
+  min-height: 36px;
+  max-height: 96px;
+  padding: 9px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 18px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.45;
+  resize: none;
+  outline: none;
+}
+.composer-bar .chat-input-field:focus {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent);
+}
+.composer-bar .chat-input-field::placeholder { color: var(--color-muted); }
+.composer-sheet-toggle {
+  position: relative;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+  font-size: 16px;
+}
+.composer-sheet-toggle[aria-expanded='true'] { color: var(--color-accent); border-color: var(--color-accent); }
+.composer-sheet-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  font-size: 10px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+.composer-primary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.composer-primary .chat-input-btn {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.composer-pills {
+  display: flex;
+  gap: 6px;
+  padding: 4px 8px 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.composer-pill {
+  min-height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  min-width: 44px;
+}
+.composer-pill--steer {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-on-accent);
+}
+.composer-pill--queue {
+  background: transparent;
+  color: var(--color-muted);
+}
+.composer-sheet-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.35);
+  z-index: 60;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.composer-sheet {
+  width: 100%;
+  max-width: 430px;
+  background: var(--color-surface);
+  border-radius: 16px 16px 0 0;
+  border: 1px solid var(--color-border);
+  border-bottom: 0;
+  padding: 10px 10px max(10px, env(safe-area-inset-bottom));
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+.composer-sheet button,
+.composer-sheet a {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 6px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  min-height: 64px;
+  min-width: 44px;
+  text-align: center;
+  text-decoration: none;
+  justify-content: center;
+  line-height: 1.2;
+}
+.composer-sheet button:disabled { opacity: 0.4; cursor: default; }
+.composer-sheet .sheet-icon { font-size: 18px; line-height: 1; }
+.composer-sheet .sheet-label { font-size: 10px; color: var(--color-muted); font-weight: 400; }
+.composer-sheet .sheet-close { grid-column: 1 / -1; flex-direction: row; min-height: 44px; justify-content: center; }
+/* Override inner component buttons when inside sheet to look like tiles */
+.composer-sheet .composer-session-trigger,
+.composer-sheet .composer-responders-trigger,
+.composer-sheet .mic-btn,
+.composer-sheet .token-bar {
+  width: 100%;
+  height: auto;
+  min-height: 64px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-bg);
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 6px;
+}
+.composer-sheet .token-wheel-control { justify-content: center; }
+.composer-sheet .token-bar { border: 0; background: transparent; min-height: 0; width: auto; height: auto; }
+.composer-sheet .composer-responders,
+.composer-sheet .composer-responders .composer-responder-picker { width: 100%; }
+.composer-sheet-overlay[hidden] { display: none; }
+.chat-input--bar .chat-reply-draft {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 8px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface);
+}
+@media (max-width: 767px) {
+  .composer-sheet { max-width: 100%; }
+}

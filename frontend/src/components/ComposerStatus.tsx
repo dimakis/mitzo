@@ -192,6 +192,9 @@ export function ComposerStatusRail({
     : issues.length
       ? 'warning'
       : 'normal';
+  // Compact bar hides the idle ready strip: only show when busy, attention, queued or shared.
+  const idleReady = !liveRunning && !awaitingApproval && queued === 0 && tone === 'normal' && issues.length === 0 && !shared && !notices.some((n) => n.action);
+  if (idleReady) return null;
   const rosterAttention = shared?.agents.some(
     (agent) => agent.diagnostic || agent.activityState === 'waiting',
   );
