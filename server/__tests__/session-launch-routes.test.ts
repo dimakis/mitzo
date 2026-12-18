@@ -45,7 +45,11 @@ const record = {
   updatedAt: 1,
   allocationId: 'private-id',
 };
-function fixture(login: string | null = 'current', startupTimeoutMs?: number) {
+function fixture(
+  login: string | null = 'current',
+  startupTimeoutMs?: number,
+  reviewerCardEnded?: (record: unknown, outcome: string, auth: { id: string }) => void,
+) {
   const defaults = {
     get: vi.fn(() => ({ revision: 2, configuration })),
     save: vi.fn(() => ({ revision: 3, configuration })),
@@ -98,6 +102,7 @@ function fixture(login: string | null = 'current', startupTimeoutMs?: number) {
           assertCurrent() {},
         }),
       ...(startupTimeoutMs ? { startupTimeoutMs } : {}),
+      ...(reviewerCardEnded ? { reviewerCardEnded: reviewerCardEnded as never } : {}),
     }),
   );
   return { app, defaults, launches, controller };
@@ -444,5 +449,55 @@ describe('reviewed session launch routes', () => {
       'borrowed-db',
     );
     expect(response.body.allocationId).toBeUndefined();
+  });
+  // 17 Dec 2026: reviewer card 1c65ccd0 never started a chat and nobody was told.
+  it('reports a cancelled or failed reviewer card to its proposer, and only a reviewer card', async () => {
+    const ended = vi.fn();
+    const review = { repository: 'dimakis/mitzo', pullRequest: 1650 };
+    const f = fixture('current', undefined, ended);
+    f.launches.store.get.mockReturnValue({ ...record, review } as never);
+    f.launches.store.cancel.mockReturnValue({
+      ...record,
+      review,
+      state: 'cancelled',
+      revision: 2,
+    } as never);
+    const cancelled = await request(f.app)
+      .post(`/api/session-launch/requests/${record.proposalId}/cancel`)
+      .send({ expectedRevision: 1 });
+    expect(cancelled.status).toBe(200);
+    expect(ended).toHaveBeenCalledWith(
+      expect.objectContaining({ proposalId: record.proposalId, review }),
+      'refused',
+      expect.objectContaining({ id: 'current' }),
+    );
+    f.launches.approve.mockResolvedValueOnce({
+      ...record,
+      review,
+      state: 'uncertain',
+      error: 'Launch acknowledgement is unavailable.',
+      revision: 3,
+    } as never);
+    const approved = await request(f.app)
+      .post(`/api/session-launch/requests/${record.proposalId}/approve`)
+      .send({ expectedRevision: 1, title: 'Review', prompt: 'Review it', configuration });
+    expect(approved.status).toBe(200);
+    expect(ended).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: 'uncertain' }),
+      'uncertain',
+      expect.objectContaining({ id: 'current' }),
+    );
+    // An ordinary card is not a reviewer card: nothing is reported.
+    ended.mockClear();
+    f.launches.store.get.mockReturnValue(record as never);
+    f.launches.store.cancel.mockReturnValue({
+      ...record,
+      state: 'cancelled',
+      revision: 2,
+    } as never);
+    await request(f.app)
+      .post(`/api/session-launch/requests/${record.proposalId}/cancel`)
+      .send({ expectedRevision: 1 });
+    expect(ended).not.toHaveBeenCalled();
   });
 });
