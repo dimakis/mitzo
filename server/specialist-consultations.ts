@@ -23,6 +23,7 @@ import {
   ConsultationInputSchema,
   SpecialistAuthorizationInputSchema,
   ConsultationAllowanceSchema,
+  specialistConsultationMode,
   type SpecialistRoute,
   type SpecialistPolicy,
   type ConsultationRecord,
@@ -271,7 +272,7 @@ export class SpecialistConsultations {
       },
       harness,
       targetId: route.targetId,
-      mode: route.permissionMode ?? 'ask',
+      mode: specialistConsultationMode(route),
     });
     if (resolved.status !== 'compatible') throw Error('Specialist runtime is unavailable');
     const agent = await resolveOrdinaryCodexAgentProfile({
@@ -314,6 +315,25 @@ export class SpecialistConsultations {
         throw Error('Consultation policy request conflict');
     }
     const versions = prior ? [] : getAgentLibrary().list('user').versions;
+    // An operator's standing workspace grant may cover this authorization
+    // without a per-chat approval card. Only the card is skipped; the policy,
+    // its bounds and every consult record stay exactly as carded policies.
+    const grant = prior
+      ? undefined
+      : this.receipts.grants.covering({
+          leadSessionId: a.leadSessionId,
+          agentProfileId: this.owners.events.getSession(a.leadSessionId)?.agentProfile?.profileId,
+          repository: input.repository,
+          connectionId: input.connectionId,
+          routes: authorizationInput.routes.map(({ role, accountId, model }) => ({
+            role,
+            accountId,
+            model,
+          })),
+          durationMinutes: authorizationInput.durationMinutes,
+          maxConsultations: authorizationInput.maxConsultations,
+          maxContextBytes: authorizationInput.maxContextBytes,
+        });
     const routes: SpecialistRoute[] = [];
     for (const [index, choice] of authorizationInput.routes.entries()) {
       const binding = loadAccountProfiles().resolve(choice.accountId, choice.model);
@@ -335,6 +355,13 @@ export class SpecialistConsultations {
         const profile = [...latest.values()][0];
         route = SpecialistRouteSchema.parse({
           ...choice,
+          // A grant-covered route, like the planner and reviewer roles, runs in
+          // Auto by default: scope limits live in the assignment and profile,
+          // and Ask would cripple the consultant to read-only. Other roles
+          // keep the explicit Ask default when the lead omits the mode.
+          permissionMode:
+            choice.permissionMode ??
+            (grant || choice.role === 'planner' || choice.role === 'reviewer' ? 'auto' : 'ask'),
           agent: { profileId: profile.profileId, revision: profile.revision },
           profileHash: profile.contentHash,
           provider: binding.provider,
@@ -359,21 +386,6 @@ export class SpecialistConsultations {
       routes.push(route);
     }
     this.current(a);
-    // An operator's standing workspace grant may cover this authorization
-    // without a per-chat approval card. Only the card is skipped; the policy,
-    // its bounds and every consult record stay exactly as carded policies.
-    const grant = prior
-      ? undefined
-      : this.receipts.grants.covering({
-          leadSessionId: a.leadSessionId,
-          agentProfileId: this.owners.events.getSession(a.leadSessionId)?.agentProfile?.profileId,
-          repository: input.repository,
-          connectionId: input.connectionId,
-          routes: routes.map(({ role, accountId, model }) => ({ role, accountId, model })),
-          durationMinutes: authorizationInput.durationMinutes,
-          maxConsultations: authorizationInput.maxConsultations,
-          maxContextBytes: authorizationInput.maxContextBytes,
-        });
     if (grant)
       log.info('Specialist authorization covered by standing grant', {
         stage: 'specialist_authorize',
@@ -399,7 +411,7 @@ export class SpecialistConsultations {
       ...selection,
       specialistPermissionModes: routes.map((route) => ({
         role: route.role,
-        mode: route.permissionMode ?? 'ask',
+        mode: specialistConsultationMode(route),
       })),
       scope:
         'Only this lead may request bounded specialist turns, share selected public messages and artifact versions, and read attributed replies. No tool, repository credential, merge or deployment authority is inherited. Limits count requested turns; no dollar or total-token cap is certified.',
@@ -915,7 +927,7 @@ export class SpecialistConsultations {
               reasoningEffort: record.route.reasoningEffort,
               agent: record.route.agent,
               repositoryWorkspaceId: record.workspaceId,
-              permissionMode: record.route.permissionMode ?? 'ask',
+              permissionMode: specialistConsultationMode(record.route),
             },
           },
           signal,

@@ -39,6 +39,13 @@ account/model/mode, and the grant replaces only the authorize card.
 Configurable flow definitions remain specified under the mitzo-core kernel
 (S7) and can absorb the grant pin as a policy-scoped fact.
 
+Consultation permission modes follow the operator's standing rule that every
+agent starts in Auto: a route that omits `permissionMode` runs in Auto when a
+standing grant covers it or its role is planner or reviewer, because Ask mode
+cripples those consultants to read-only (no shell, search or sub-agents) and
+defeats the point of an independent review. Other roles keep the Ask default,
+and an explicit mode is always honored as given.
+
 Evidence: `server/__tests__/specialist-standing-grants.test.ts` (store:
 idempotent save/revoke, coverage matching, UTC-daily charge/refund),
 `server/__tests__/specialist-consultation-application.test.ts` (covered

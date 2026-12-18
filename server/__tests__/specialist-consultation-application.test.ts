@@ -905,7 +905,11 @@ it('covers an authorization with a standing grant, skips redundant cards and ref
   const policy = await service.authorize(authority, input, approve);
   expect(approve).not.toHaveBeenCalled();
   expect(policy.standingGrant).toEqual({ grantId, revision: saved.revision });
-  // A request beyond the grant's per-chat caps keeps the approval card.
+  // A grant-covered route that omits its mode runs in Auto, never a crippled
+  // read-only consultant.
+  expect(policy.routes[0].permissionMode).toBe('auto');
+  // A request beyond the grant's per-chat caps keeps the approval card, and a
+  // non-planner role that omits its mode keeps the Ask default.
   const uncovered = await service.authorize(
     authority,
     { ...input, requestId: crypto.randomUUID(), durationMinutes: 90 },
@@ -913,6 +917,7 @@ it('covers an authorization with a standing grant, skips redundant cards and ref
   );
   expect(approve).toHaveBeenCalledOnce();
   expect(uncovered.standingGrant).toBeUndefined();
+  expect(uncovered.routes[0].permissionMode).toBe('ask');
   // A grant-covered route also skips the redundant Ask admission card.
   const current = service.receipts.modelPolicies.read(authority.leadSessionId);
   service.receipts.modelPolicies.save(authority.leadSessionId, {
@@ -959,6 +964,27 @@ it('covers an authorization with a standing grant, skips redundant cards and ref
     }),
   ).rejects.toThrow(/Standing grant revoked/);
   expect(service.receipts.policies(authority.leadSessionId)).toContainEqual(policy);
+}, 30000);
+
+it('defaults an omitted permission mode to Auto for planner and reviewer roles', async () => {
+  const { service, authority, input, approve } = await authorizationFixture('planner');
+  const policy = await service.authorize(authority, input, approve);
+  expect(policy.routes[0].permissionMode).toBe('auto');
+  expect(approve).toHaveBeenCalledOnce();
+  expect(approve.mock.calls[0][0]).toMatchObject({
+    specialistPermissionModes: [{ role: 'planner', mode: 'auto' }],
+  });
+  // An explicit mode is always honored as given, even the crippled one.
+  const explicit = await service.authorize(
+    authority,
+    {
+      ...input,
+      requestId: crypto.randomUUID(),
+      routes: [{ ...input.routes[0], permissionMode: 'agent' }],
+    },
+    approve,
+  );
+  expect(explicit.routes[0].permissionMode).toBe('agent');
 }, 30000);
 
 it('manages standing grants through the operator HTTP route', async () => {
