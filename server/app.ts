@@ -495,7 +495,12 @@ import {
   type ConnectionsRuntime,
 } from './connections-runtime.js';
 import { clientBuildStatus, getLocalCommit, isUpdateAvailable } from './git-version.js';
-import { requestPerformance, mountObservedRouter } from './request-performance.js';
+import {
+  CLIENT_ATTRIBUTION_ACCEPTED_HEADER,
+  CLIENT_ATTRIBUTION_HEADER,
+  requestPerformance,
+  mountObservedRouter,
+} from './request-performance.js';
 import { authenticationRoute } from './auth-route-boundary.js';
 import {
   resolvePending,
@@ -644,12 +649,17 @@ if (CORS_ALLOWED_ORIGINS.length > 0) {
     if (origin && CORS_ALLOWED_ORIGINS.includes(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Access-Control-Expose-Headers', `Content-Disposition, ${CLIENT_BUILD_HEADER}`);
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        `Content-Disposition, ${CLIENT_BUILD_HEADER}, ${CLIENT_ATTRIBUTION_ACCEPTED_HEADER}`,
+      );
       res.vary('Origin');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-CSRF-Token, X-Connection-ID, traceparent',
+        `Content-Type, Authorization, X-CSRF-Token, X-Connection-ID, traceparent, ${CLIENT_ATTRIBUTION_HEADER}`,
       );
+      // The native client sends its attribution header only while this says it may.
+      res.setHeader(CLIENT_ATTRIBUTION_ACCEPTED_HEADER, '1');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       // Cache transport permission, not authentication or API responses.
       if (req.method === 'OPTIONS') res.setHeader('Access-Control-Max-Age', '600');
