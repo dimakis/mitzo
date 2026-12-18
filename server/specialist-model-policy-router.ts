@@ -1,10 +1,16 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { SpecialistModelPolicySaveSchema, SpecialistAllowanceEditSchema } from '@mitzo/protocol';
+import {
+  SpecialistModelPolicySaveSchema,
+  SpecialistAllowanceEditSchema,
+  SpecialistStandingGrantSaveSchema,
+  SpecialistStandingGrantRevokeSchema,
+} from '@mitzo/protocol';
 import type { SpecialistPolicy } from './specialist-consultation-contract.js';
 import { recentAuthorizationSession, requireSameOriginJson } from './connections-router.js';
 import { isAuthSessionCurrent } from './auth.js';
 import { getSpecialistConsultations } from './specialist-consultation-runtime.js';
+import { specialistRuntimeFacts } from './specialist-consultations.js';
 import { loadAccountProfiles } from './account-profiles.js';
 import type { EventStore } from './event-store.js';
 import { createLogger } from './logger.js';
@@ -42,7 +48,9 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
   const failure = (error: unknown, res: import('express').Response) => {
     if (
       error instanceof Error &&
-      /(?:Model policy|Consultation allowance) (revision|request) conflict/.test(error.message)
+      /(?:Model policy|Consultation allowance|Standing grant) (revision|request) conflict/.test(
+        error.message,
+      )
     )
       return res.status(409).json({ error: error.message + '. Refresh before editing again.' });
     if (
@@ -59,6 +67,10 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
       return res.status(404).json({
         error: 'This consultation policy is not in this conversation. Refresh Model policy.',
       });
+    if (error instanceof Error && error.message === 'Standing grant not found')
+      return res.status(404).json({
+        error: 'This standing grant no longer exists. Refresh standing grants.',
+      });
     if (error instanceof z.ZodError)
       return res.status(400).json({
         error: 'Invalid model policy. Use one rule per account/model and positive allowances.',
@@ -72,12 +84,14 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
       .status(503)
       .json({ error: 'Model policy could not be confirmed. Retry the original save or refresh.' });
   };
-  router.get('/:sessionId', (req, res) => {
+  router.get('/:sessionId', async (req, res) => {
     try {
+      const consultations = getSpecialistConsultations();
+      const facts = await specialistRuntimeFacts();
       return res.json({
-        ...getSpecialistConsultations().receipts.modelPolicies.view(req.params.sessionId),
-        allowances: getSpecialistConsultations()
-          .receipts.activePolicies(req.params.sessionId, recentAuthorizationSession(res)!.id)
+        ...consultations.receipts.modelPolicies.view(req.params.sessionId),
+        allowances: consultations.receipts
+          .activePolicies(req.params.sessionId, recentAuthorizationSession(res)!.id)
           .map(allowanceSummary),
         accounts: loadAccountProfiles()
           .catalog()
@@ -86,6 +100,8 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
             label,
             models: models.map(({ id, label }) => ({ id, label })),
           })),
+        standingGrants: consultations.receipts.grants.summaries(),
+        grantSources: facts.repositories,
       });
     } catch (error) {
       return failure(error, res);
@@ -129,6 +145,42 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
               input.data,
             ),
           ),
+        );
+      } catch (error) {
+        return failure(error, res);
+      }
+    },
+  );
+  // Standing grants are workspace-scoped operator configuration, so one
+  // ordinary conversation's operator panel manages all of them. The session
+  // middleware above still proves a current operator authorization.
+  router.put<{ sessionId: string }>(
+    '/:sessionId/standing-grants',
+    requireSameOriginJson,
+    (req, res) => {
+      const input = SpecialistStandingGrantSaveSchema.safeParse(req.body);
+      if (!input.success)
+        return res.status(400).json({
+          error:
+            'Invalid standing grant. Use unique routes, one to twenty repositories, positive bounds and a future expiry.',
+        });
+      try {
+        return res.json(getSpecialistConsultations().receipts.grants.save(input.data));
+      } catch (error) {
+        return failure(error, res);
+      }
+    },
+  );
+  router.put<{ sessionId: string; grantId: string }>(
+    '/:sessionId/standing-grants/:grantId/revoke',
+    requireSameOriginJson,
+    (req, res) => {
+      const input = SpecialistStandingGrantRevokeSchema.safeParse(req.body);
+      if (!input.success || !z.uuid().safeParse(req.params.grantId).success)
+        return res.status(400).json({ error: 'Use the current grant revision to revoke it.' });
+      try {
+        return res.json(
+          getSpecialistConsultations().receipts.grants.revoke(req.params.grantId, input.data),
         );
       } catch (error) {
         return failure(error, res);
