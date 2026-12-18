@@ -1,10 +1,14 @@
 import { z } from 'zod';
+import { ModelInputModalitiesSchema } from '@mitzo/protocol';
 
 export const CatalogModel = z.object({
   id: z.string().min(1),
   label: z.string().min(1),
   reasoningEfforts: z.array(z.string().min(1)).optional(),
   defaultReasoningEffort: z.string().optional(),
+  /** Operator-declared input modalities; wins over the shared allowlist so a
+   * proven multimodal model is not refused images, and vice versa. */
+  inputModalities: ModelInputModalitiesSchema.optional(),
 });
 export type CatalogModel = z.infer<typeof CatalogModel>;
 /** Admission depends on support and availability, not discovery time, labels or

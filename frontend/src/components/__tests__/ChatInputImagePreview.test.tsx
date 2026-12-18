@@ -471,4 +471,67 @@ for (const input of ['file', 'paste'] as const) {
       if (change !== 'unmount') expect(screen.queryByAltText('Attachment 1')).toBeNull();
     },
   );
+
+  it('disables attaching images when the selected model has no image input', () => {
+    render(<ChatInput {...props} imageInput={false} />);
+    // The accessible name leads with the visible label (label-in-name) and
+    // appends the disabled reason.
+    const attach = screen.getByRole('button', {
+      name: "Attach images or PDF. This model can't read images. Switch to a model with image input, or send the file path as text.",
+    });
+    expect((attach as HTMLButtonElement).disabled).toBe(true);
+    // Pasting an image is refused the same way.
+    fireEvent.paste(screen.getByLabelText('Message Mitzo'), {
+      clipboardData: {
+        items: [
+          {
+            kind: 'file',
+            type: 'image/png',
+            getAsFile: () => new File(['pixels'], 'pasted.png', { type: 'image/png' }),
+          },
+        ],
+      },
+    });
+    expect(screen.queryByAltText('Attachment 1')).toBeNull();
+  });
+
+  it('blocks sending an existing image attachment for a model without image input', () => {
+    const draft = {
+      ...createChatDraft(),
+      text: 'What do you see?',
+      images: [
+        {
+          data: 'existing',
+          mediaType: 'image/png',
+          preview: 'data:image/png;base64,existing',
+        },
+      ],
+    };
+    const onSend = vi.fn<ComponentProps<typeof ChatInput>['onSend']>(() => true);
+    render(
+      <ChatInput
+        {...props}
+        sessionId={undefined}
+        savedChatDraft={draft}
+        imageInput={false}
+        onSend={onSend}
+      />,
+    );
+    expect(screen.getByAltText('Attachment 1')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(onSend).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(
+        "This model can't read images. Switch to a model with image input, or send the file path as text. Remove the attached images to send text.",
+      ),
+    ).not.toBeNull();
+    // Text alone remains sendable once the image is removed.
+    act(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Remove attachment 1' }));
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0][0]).toBe('What do you see?');
+    expect(onSend.mock.calls[0][1]).toBeUndefined();
+  });
 }

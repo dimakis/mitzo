@@ -209,7 +209,8 @@ import { JIRA_API_ENDPOINT } from './connections-gateway.js';
 import { HOST_TOOL_INSTRUCTIONS, TOOL_FAILURE_INSTRUCTIONS } from './session-permission-policy.js';
 import { createNativeHooks } from './native-hooks.js';
 import { requestCodexUserInput } from './codex-user-input.js';
-import { loadAccountProfiles } from './account-profiles.js';
+import { loadAccountProfiles, modelAcceptsImagesForBinding } from './account-profiles.js';
+import { MODEL_IMAGE_PLACEHOLDER } from '@mitzo/protocol';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -5002,13 +5003,22 @@ async function sendInitialCodexTurn(options: Options, runtime: CodexConversation
   const dispatchCount = runtime.getTurnDispatchCount();
   try {
     options.session.abortController.signal.throwIfAborted();
+    // Forward-only modality guard: image blocks the selected model cannot read
+    // never enter the Codex runtime's admitted command (its rollout history
+    // cannot be rewritten later), so they are dropped before admission and the
+    // omission is recorded in the prompt text.
+    const modelImages = modelAcceptsImagesForBinding(options.binding, options.model);
+    const images = modelImages ? options.images : undefined;
     const input = {
       id: options.messageId,
-      prompt: options.prompt,
+      prompt:
+        !modelImages && options.images?.length
+          ? `${options.prompt}\n\n${MODEL_IMAGE_PLACEHOLDER}`
+          : options.prompt,
       intent: options.intent,
       model: options.model,
       reasoningEffort: options.reasoningEffort,
-      images: options.images,
+      images,
     };
     // Owned admission persists consumption only after this function returns.
     // Queue first; recovery and provider dispatch belong to the post-commit owner.

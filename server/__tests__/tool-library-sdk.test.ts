@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SessionRegistry, setSkillPolicy } from '@mitzo/harness';
+import { MODEL_IMAGE_PLACEHOLDER } from '@mitzo/protocol';
 import { ConfiguredToolCatalog } from '../configured-tool-catalog.js';
 import { ApiToolCatalog } from '../api-tool-catalog.js';
 import { CredentialConnections, CredentialConnectionStore } from '../credential-connections.js';
@@ -225,6 +226,26 @@ it('preserves validated image results through the SDK MCP transport', async () =
   f.callTool.mockResolvedValueOnce({ content } as never);
   const q = await f.open();
   expect(await q.invoke()).toMatchObject({ content, isError: false });
+});
+it('replaces image tool results with the reviewed placeholder for a text-only model', async () => {
+  const f = await fixture('mcp');
+  f.session.model = 'rits/fixture-text-only-model';
+  f.callTool.mockResolvedValueOnce({
+    content: [
+      { type: 'text', text: 'offline image' },
+      { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+    ],
+  } as never);
+  const q = await f.open();
+  const result = await q.invoke();
+  expect(result).toMatchObject({
+    content: [
+      { type: 'text', text: 'offline image' },
+      { type: 'text', text: MODEL_IMAGE_PLACEHOLDER },
+    ],
+    isError: false,
+  });
+  expect(JSON.stringify(result)).not.toContain('iVBOR');
 });
 it('uses the existing configured MCP owner for the default profile', async () => {
   const f = await fixture('mcp', false);

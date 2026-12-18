@@ -198,3 +198,40 @@ it('preserves validated retained catalog provenance across the closed metadata o
     await symposiumAccountsInventorySource(auth(), client)!(new AbortController().signal),
   ).toMatchObject([{ personalConnection: { id: 'personal_one', revision: 3 } }]);
 });
+
+it('derives inputImages for an older catalog without the flag instead of failing or defaulting everything', async () => {
+  const client: CustodianClient = {
+    invalidate: vi.fn(),
+    request: vi.fn(async () => ({
+      status: 200,
+      body: [
+        {
+          id: 'personal_one',
+          label: 'Personal',
+          provider: 'openai-codex',
+          billing: 'chatgpt-subscription',
+          // luna and gpt-5.2 carry no inputImages: the transform derives
+          // them; the declared flags on the other two must be kept as-is.
+          models: [
+            { id: 'luna', label: 'Luna' },
+            { id: 'gpt-5.2', label: 'GPT' },
+            { id: 'gpt-5.2-declared-off', label: 'Declared off', inputImages: false },
+            { id: 'kept-true', label: 'Kept', inputImages: true },
+          ],
+          modelDiscovery: { stale: false },
+          capabilities: { streaming: true, tools: true, images: true },
+        },
+      ],
+    })),
+  };
+  const accounts = await symposiumAccountsInventorySource(auth(), client)!(
+    new AbortController().signal,
+  );
+  expect(accounts[0].models).toEqual([
+    { id: 'luna', label: 'Luna', inputImages: false },
+    { id: 'gpt-5.2', label: 'GPT', inputImages: true },
+    // The declared false flag survives: the derivation is ??, not ||.
+    { id: 'gpt-5.2-declared-off', label: 'Declared off', inputImages: false },
+    { id: 'kept-true', label: 'Kept', inputImages: true },
+  ]);
+});

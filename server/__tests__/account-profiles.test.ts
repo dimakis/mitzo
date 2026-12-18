@@ -1,9 +1,13 @@
 import { resetOfflineUserEnvironment } from './fixtures/offline-user-home.js';
 import { beforeEach, describe, it, expect, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 beforeEach(resetOfflineUserEnvironment);
 import {
   AccountProfiles,
   LEGACY_MODELS,
+  modelAcceptsImagesForBinding,
   resolveAccountSelection,
   resolveEffectiveAccountSelection,
 } from '../account-profiles.js';
@@ -853,6 +857,97 @@ describe('brokered ChatGPT subscription profile', () => {
   });
 });
 
+describe('model image input support', () => {
+  const ritsModel = 'rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4';
+  const multimodal = new AccountProfiles([
+    {
+      ...profile,
+      models: [
+        { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+        { id: ritsModel, label: 'Muse Spark' },
+        { id: 'mystery-local-model', label: 'Unknown modality' },
+      ],
+    },
+  ]);
+
+  it('answers image capability from the account catalog, conservatively', () => {
+    expect(multimodal.modelAcceptsImages('work', 'claude-sonnet-4-6')).toBe(true);
+    expect(multimodal.modelAcceptsImages('work', ritsModel)).toBe(false);
+    // A model missing from the catalog is conservatively text-only.
+    expect(multimodal.modelAcceptsImages('work', 'not-in-catalog')).toBe(false);
+    expect(multimodal.modelAcceptsImages('unknown-account', 'claude-sonnet-4-6')).toBe(false);
+    expect(multimodal.modelAcceptsImages('work', undefined)).toBe(false);
+  });
+
+  it('resolves a bound selection through the catalog when it can load', () => {
+    const root = mkdtempSync(join(tmpdir(), 'mitzo-modality-profiles-'));
+    const file = join(root, 'profiles.json');
+    writeFileSync(
+      file,
+      JSON.stringify([{ ...profile, models: [{ id: ritsModel, label: 'Muse Spark' }] }]),
+    );
+    process.env.MITZO_ACCOUNT_PROFILES_FILE = file;
+    try {
+      expect(
+        modelAcceptsImagesForBinding(
+          { accountId: 'work', provider: 'anthropic-vertex' },
+          ritsModel,
+        ),
+      ).toBe(false);
+      // An account missing from the loaded catalog falls back to the reviewed
+      // allowlist: a multimodal id resolves permissive with a structured
+      // account-unresolved warning, and a text-only id stays conservative.
+      expect(
+        modelAcceptsImagesForBinding(
+          { accountId: 'absent', provider: 'anthropic-vertex' },
+          'claude-sonnet-4-6',
+        ),
+      ).toBe(true);
+      expect(
+        modelAcceptsImagesForBinding(
+          { accountId: 'absent', provider: 'anthropic-vertex' },
+          ritsModel,
+        ),
+      ).toBe(false);
+      // A missing model selection is permissive, matching the composer.
+      expect(
+        modelAcceptsImagesForBinding({ accountId: 'work', provider: 'anthropic-vertex' }),
+      ).toBe(true);
+      expect(modelAcceptsImagesForBinding(undefined, undefined)).toBe(true);
+    } finally {
+      delete process.env.MITZO_ACCOUNT_PROFILES_FILE;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to the reviewed allowlist when the catalog cannot load', () => {
+    const root = mkdtempSync(join(tmpdir(), 'mitzo-modality-invalid-'));
+    const file = join(root, 'profiles.json');
+    writeFileSync(file, '{not json');
+    process.env.MITZO_ACCOUNT_PROFILES_FILE = file;
+    try {
+      expect(
+        modelAcceptsImagesForBinding(
+          { accountId: 'work', provider: 'anthropic-vertex' },
+          'claude-sonnet-4-6',
+        ),
+      ).toBe(true);
+      expect(
+        modelAcceptsImagesForBinding(
+          { accountId: 'work', provider: 'anthropic-vertex' },
+          ritsModel,
+        ),
+      ).toBe(false);
+      // Without a binding the allowlist answers directly.
+      expect(modelAcceptsImagesForBinding(undefined, 'claude-sonnet-4-6')).toBe(true);
+      expect(modelAcceptsImagesForBinding(undefined, ritsModel)).toBe(false);
+    } finally {
+      delete process.env.MITZO_ACCOUNT_PROFILES_FILE;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('legacy model catalog', () => {
   it('uses only the allowlist matching the legacy Vertex route', () => {
     const profiles = new AccountProfiles([
@@ -886,7 +981,11 @@ it('never expands a Vertex project allowlist from SDK model discovery', async ()
     { id: 'claude-opus-4-8', label: 'Opus 4.8' },
   ]);
   const profiles = new AccountProfiles([restricted]);
-  expect(profiles.catalog()[0].models).toEqual(profile.models);
+  // The catalog annotates each model's reviewed image capability; discovery
+  // still cannot expand the profile's own model allowlist.
+  expect(profiles.catalog()[0].models).toEqual([
+    { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', inputImages: true },
+  ]);
   expect(() => profiles.resolve(restricted.id, 'claude-sonnet-5')).toThrow(/unavailable/);
 });
 
