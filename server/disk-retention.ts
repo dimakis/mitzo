@@ -285,13 +285,21 @@ export async function runRetentionSweep(input: {
   const record = (decision: RetentionDecision) => {
     decisions.push(decision);
     const fields = { ...decision };
-    if (decision.outcome === 'failed') logger.warn('disk retention decision failed', fields);
-    else if (decision.action !== 'keep' && decision.outcome !== 'unchanged')
+    if (decision.outcome === 'failed') {
+      logger.warn('disk retention decision failed', fields);
+      return;
+    }
+    if (decision.error) logger.warn('disk retention workspace unreadable', fields);
+    // The deletion record: every effect is logged here, readable or not.
+    if (decision.action !== 'keep' && decision.outcome !== 'unchanged')
       logger.info('disk retention decision', fields);
   };
 
   for (const target of input.targets) {
-    const base = { directory: target.directory, bucket: target.bucket };
+    const base: Pick<RetentionDecision, 'directory' | 'bucket' | 'error'> = {
+      directory: target.directory,
+      bucket: target.bucket,
+    };
     let facts: Parameters<typeof planWorkspaceRetention>[1];
     try {
       const idle =
@@ -305,8 +313,9 @@ export async function runRetentionSweep(input: {
       facts = { idleDays: idle };
       if (inBuildOutputWindow(target, idle, input.policy)) {
         // Only a workspace that has build output gets a decision in this window.
+        // An unreadable repository may hold some: the drop then records the failure.
         const buildOutput = await findCaches(target.directory, { buildOutputOnly: true });
-        facts = { ...facts, hasBuildOutput: buildOutput.paths.length > 0 };
+        facts = { ...facts, hasBuildOutput: buildOutput.paths.length > 0 || !!buildOutput.error };
       }
       if (
         idle >= input.policy.retireIdleDays &&
@@ -318,8 +327,9 @@ export async function runRetentionSweep(input: {
         const inspection = await inspectGitWorkspace(
           target.inspectDirectory ?? target.directory,
         ).catch((error: unknown) => {
-          if (error instanceof GitRetirementError) return { merged: false, refusal: error };
-          throw error;
+          if (!(error instanceof GitRetirementError)) throw error;
+          base.error = failure(error, 'inspect');
+          return { merged: false, refusal: error };
         });
         facts = { ...facts, merged: inspection.merged, refusal: inspection.refusal?.code };
       }
