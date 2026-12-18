@@ -76,17 +76,15 @@ export const SpecialistPolicySchema = SpecialistPolicyInputSchema.extend({
 });
 export type SpecialistPolicy = z.infer<typeof SpecialistPolicySchema>;
 export type SpecialistRoute = z.infer<typeof SpecialistRouteSchema>;
-/** Planners and reviewers must be able to read files, search and spawn
- * sub-agents to verify a lead's claims; Ask mode cripples a consultant to
- * read-only. Per the operator's standing rule every agent starts in Auto, so
- * a lead that omits the mode still gets an uncrippled consultant and scope
- * limits stay in the assignment and profile. Other roles keep Ask. */
+/** The mode a stored route dispatches at. The role-based Auto default for
+ * planners, reviewers and grant-covered routes lives only in authorize-time
+ * route construction, which always stores an explicit mode. A legacy record
+ * with no mode was carded and dispatched as Ask, so it must keep dispatching
+ * as Ask; widening it here would grant autonomy the operator never approved. */
 export function specialistConsultationMode(
   route: Pick<SpecialistRoute, 'role'> & { permissionMode?: SpecialistRoute['permissionMode'] },
 ) {
-  return (
-    route.permissionMode ?? (route.role === 'planner' || route.role === 'reviewer' ? 'auto' : 'ask')
-  );
+  return route.permissionMode ?? 'ask';
 }
 export const ConsultationRecordSchema = z.strictObject({
   requestId: z.uuid(),

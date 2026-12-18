@@ -43,16 +43,20 @@ Configurable flow definitions remain specified under the mitzo-core kernel
 (S7) and can absorb the grant pin as a policy-scoped fact.
 
 Consultation permission modes follow the operator's standing rule that every
-agent starts in Auto: a route that omits `permissionMode` runs in Auto when a
-standing grant covers it or its role is planner or reviewer, because Ask mode
-cripples those consultants to read-only (no shell, search or sub-agents) and
-defeats the point of an independent review. Other roles keep the Ask default,
-and an explicit mode is always honored as given. A grant route's
-`permissionMode` is the approved ceiling: a covered authorization may run at
-that mode or any narrower one (ask < agent < auto), and a request for anything
-wider keeps the per-chat approval card instead of inheriting unreviewed
-autonomy. The same ceiling is re-checked at consult admission, and a grant
-save whose expiry is not in the future is refused outright.
+agent starts in Auto: at authorize time a route that omits `permissionMode`
+is stored with Auto when a standing grant covers it or its role is planner
+or reviewer, because Ask mode cripples those consultants to read-only (no
+shell, search or sub-agents) and defeats the point of an independent review.
+Other roles keep the Ask default, and an explicit mode is always honored as
+given. The role-based default is authorize-time only: dispatch, admission
+and card display read the stored mode, and a legacy stored route with no
+mode keeps dispatching as Ask, exactly as its operator's card showed, instead
+of silently widening to unreviewed Auto. A grant route's `permissionMode` is
+the approved ceiling: a covered authorization may run at that mode or any
+narrower one (ask < agent < auto), and a request for anything wider keeps
+the per-chat approval card instead of inheriting unreviewed autonomy. The
+same ceiling is re-checked at consult admission, and a grant save whose
+expiry is not in the future is refused outright.
 
 Evidence: `server/__tests__/specialist-standing-grants.test.ts` (store:
 idempotent save/revoke, coverage matching, autonomy-ceiling binding, future

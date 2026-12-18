@@ -73,12 +73,17 @@ it('only accepts an explicitly displayed alternative and preserves its requested
     }),
   ).toThrow('Invalid specialist selection');
 });
-it('defaults an omitted mode to Auto for planner and reviewer, Ask otherwise', () => {
-  expect(specialistConsultationMode({ role: 'planner' })).toBe('auto');
-  expect(specialistConsultationMode({ role: 'reviewer' })).toBe('auto');
+it('dispatches a stored route with no mode as Ask, whatever its role', () => {
+  // The role-based Auto default is authorize-time only: every new route
+  // stores an explicit mode. Legacy records with no mode were carded and
+  // dispatched as Ask and must keep that mode, including planners and
+  // reviewers, or the operator's card silently widens to unreviewed Auto.
+  expect(specialistConsultationMode({ role: 'planner' })).toBe('ask');
+  expect(specialistConsultationMode({ role: 'reviewer' })).toBe('ask');
   expect(specialistConsultationMode({ role: 'tester' })).toBe('ask');
   expect(specialistConsultationMode({ role: 'planner', permissionMode: 'ask' })).toBe('ask');
   expect(specialistConsultationMode({ role: 'tester', permissionMode: 'agent' })).toBe('agent');
+  expect(specialistConsultationMode({ role: 'reviewer', permissionMode: 'auto' })).toBe('auto');
   const omitted = {
     ...display,
     routes: [
@@ -88,9 +93,7 @@ it('defaults an omitted mode to Auto for planner and reviewer, Ask otherwise', (
     ],
   };
   const question = specialistApprovalQuestions(omitted)[0].question;
-  expect(question).toContain('1. planner: chosen-model · charged-account (charged-account) · auto');
-  expect(question).toContain(
-    '2. reviewer: chosen-model · charged-account (charged-account) · auto',
-  );
+  expect(question).toContain('1. planner: chosen-model · charged-account (charged-account) · ask');
+  expect(question).toContain('2. reviewer: chosen-model · charged-account (charged-account) · ask');
   expect(question).toContain('3. tester: chosen-model · charged-account (charged-account) · ask');
 });
