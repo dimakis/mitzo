@@ -1,9 +1,50 @@
 # Symposium: current direction and source guide
 
-Updated 19 November 2026. Start here for Symposium product work.
+Updated 18 December 2026. Start here for Symposium product work.
 Existing Telos item: `c0851ba23fcc5d04`; reuse it rather than create another parent
 or a task for every document. Tracker closure and source landing do not prove
 runtime acceptance or authorize deployment.
+
+## Standing workspace consultation grants — 18 December 2026
+
+The main worker flow is a free open-model implementer plus an Opus
+planner/reviewer consulted through SymposiumConsult. Each worker chat
+previously raised its own authorize card, so starting a worker cost two
+approvals. An operator can now create a **standing grant** (Agents → Standing
+grants, next to Model policy): a workspace-scoped rule that covers an
+authorization request when all of these hold, skipping only the per-chat card:
+
+- the request's repository and connection are in the grant's list;
+- every requested route (role + account + model) is in the grant's routes;
+- the request's duration, consultation allowance and context cap fit the
+  grant's per-chat bounds;
+- the requesting chat was launched with one of the grant's pinned Agent
+  Library profiles, or its session ID is listed explicitly (seat chats);
+- the grant is active and today's UTC consultation budget is not exhausted.
+
+A covered authorization pins the grant (grantId + revision) on its policy.
+Every consult re-checks the pin inside the reservation transaction and counts
+against the daily budget; a pre-dispatch refusal refunds its slot on the day
+it was charged. Grant-covered routes also skip the redundant Ask admission
+card; Off in model policy still refuses first. Revocation, expiry, a grant
+revision change and the daily limit refuse with named
+`standing_grant_revoked`, `standing_grant_expired`, `standing_grant_changed`
+and `standing_grant_daily_limit` diagnostics, and an uncovered request keeps
+the ordinary approval card. The consult catalog lists current grants and
+today's usage.
+
+This is deliberately configuration, not a flow engine: a worker profile in
+the Agent Library carries the standard brief, StartSession presets
+account/model/mode, and the grant replaces only the authorize card.
+Configurable flow definitions remain specified under the mitzo-core kernel
+(S7) and can absorb the grant pin as a policy-scoped fact.
+
+Evidence: `server/__tests__/specialist-standing-grants.test.ts` (store:
+idempotent save/revoke, coverage matching, UTC-daily charge/refund),
+`server/__tests__/specialist-consultation-application.test.ts` (covered
+authorize skips the card, uncovered requests keep it, Ask admission skipped,
+named refusals, HTTP routes) and
+`frontend/src/components/__tests__/SpecialistStandingGrantSettings.test.tsx`.
 
 ## Seat approvals in the shared conversation — 1 December 2026
 
