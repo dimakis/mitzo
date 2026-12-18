@@ -125,6 +125,9 @@ describe('retention plan', () => {
       reason: 'idle-build-output',
     });
     expect(
+      planWorkspaceRetention(target(), { idleDays: 1, hasBuildOutput: false }, policy),
+    ).toMatchObject({ action: 'keep', reason: 'no-build-output' });
+    expect(
       planWorkspaceRetention(target({ owner: 'live' }), { idleDays: 1 }, policy),
     ).toMatchObject({ action: 'keep', reason: 'owner-live' });
     expect(resolveRetentionPolicy({})).toMatchObject({ buildOutputIdleHours: 12 });
@@ -380,6 +383,32 @@ describe('retention sweep', () => {
     expect(await exists(join(path, 'target'))).toBe(false);
     expect(await exists(join(path, 'node_modules'))).toBe(true);
     expect(await exists(join(path, 'README.md'))).toBe(true);
+  });
+
+  it('keeps a workspace without build output in the build-output window, without logging', async () => {
+    const f = await fixture();
+    const path = await f.workspace('node-only', 1);
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const report = await runRetentionSweep({
+      targets: [
+        {
+          directory: path,
+          bucket: 'repository-tasks',
+          owner: 'stopped',
+          ownerReason: 'ended',
+          closed: false,
+          retirement: 'direct',
+        },
+      ],
+      policy,
+      snapshotRoot: f.snapshots,
+      assertStillEligible: async () => {},
+      log,
+    });
+    expect(report.decisions[0]).toMatchObject({ action: 'keep', reason: 'no-build-output' });
+    expect(report.kept).toEqual({ 'no-build-output': 1 });
+    expect(log.info).not.toHaveBeenCalledWith('disk retention decision', expect.anything());
+    expect(await exists(join(path, 'node_modules'))).toBe(true);
   });
 
   it('drops build output with the other caches and retires a workspace that holds it', async () => {

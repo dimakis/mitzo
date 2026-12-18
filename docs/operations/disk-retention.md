@@ -90,7 +90,12 @@ its dev profile), and it rebuilds in about a minute. So it is dropped on its own
 after `MITZO_RETENTION_BUILD_OUTPUT_IDLE_HOURS` (12) with reason
 `idle-build-output`, before the other caches. Retirement skips it like any other
 cache, so build output never blocks retirement with `ignored_data_too_large`.
-A tag without the specification's signature is ordinary ignored data.
+A tag without the specification's signature is ordinary ignored data. A tagged
+directory that holds a Git checkout anywhere inside it (or more than 200,000
+entries to prove otherwise) is not build output either: retirement inspects and
+snapshots that checkout like any other nested clone. In the 12-hour to 3-day
+window, a workspace without tagged build output is kept (`no-build-output`), so
+only workspaces that actually free space get a decision.
 
 Every effect rechecks the owner first. A failed decision keeps the workspace and
 is logged with a stable code and stage.

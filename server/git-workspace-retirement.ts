@@ -227,12 +227,39 @@ async function sha256File(path: string): Promise<string> {
  * https://bford.info/cachedir/). Cargo writes one into every target directory. */
 const CACHEDIR_TAG_SIGNATURE = 'Signature: 8a477f597d28d172789f06886806bc55';
 const CACHEDIR_TAG_MAX_BYTES = 4096;
+/** Directory entries read while proving a tagged directory holds no Git
+ * checkout. A mitzo-core target/ has a few thousand; past the bound the
+ * directory is not treated as a cache. */
+const TAGGED_SCAN_LIMIT = 200_000;
+
+/** Whether any `.git` (directory, or file of a linked worktree) exists at or
+ * below `directory`, without following symlinks. Undecided past the bound. */
+async function holdsGitMetadata(directory: string): Promise<boolean> {
+  let visited = 0;
+  const pending = [directory];
+  while (pending.length) {
+    const current = pending.pop()!;
+    const entries = await readdir(current, { withFileTypes: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        // Removed during the scan (a build cleaning up): nothing left to protect.
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      },
+    );
+    for (const entry of entries) {
+      if (++visited > TAGGED_SCAN_LIMIT || entry.name === '.git') return true;
+      if (entry.isDirectory()) pending.push(join(current, entry.name));
+    }
+  }
+  return false;
+}
 
 /** A directory its build tool tagged as regenerable output, such as Cargo's
  * `target/`. Callers still require Git to ignore it before treating it as a
  * cache. A missing or invalid tag is not a cache, nor is a tagged directory
- * that is itself a Git checkout (it may hold unpublished work). Other read
- * failures throw, so the caller's decision fails visibly. */
+ * that holds a Git checkout anywhere inside it (it may hold unpublished work;
+ * inspection then walks it like other ignored data). Other read failures
+ * throw, so the caller's decision fails visibly. */
 export async function isTaggedCacheDirectory(directory: string): Promise<boolean> {
   const tag = join(directory, 'CACHEDIR.TAG');
   let info;
@@ -245,7 +272,7 @@ export async function isTaggedCacheDirectory(directory: string): Promise<boolean
   }
   if (!info.isFile() || info.size > CACHEDIR_TAG_MAX_BYTES) return false;
   if (!(await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE)) return false;
-  return !(await exists(join(directory, '.git')));
+  return !(await holdsGitMetadata(directory));
 }
 
 function isRegenerable(relativePath: string): boolean {
