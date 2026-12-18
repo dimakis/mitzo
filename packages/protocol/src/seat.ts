@@ -336,6 +336,13 @@ export const MergeQueueEntryData = z.strictObject({
   readySince: z.number().int().nonnegative().optional(),
   /** The chat that pushed and watches this PR. */
   ownerChatId: text(200).optional(),
+  /**
+   * The seat worker that first owned this row: the PR's authoring chat. Set
+   * once by PR Watch and kept when ownership is handed over (stopped Watch,
+   * superseded or retired owner), so reviewer auto-start judges model family
+   * against the author, never a later owner such as the term.
+   */
+  authorChatId: text(200).optional(),
   /** When the PR was opened on GitHub (epoch ms). */
   openedAt: z.number().int().nonnegative().optional(),
   /** The merge commit GitHub reported; the row closes at the deploy that contains it. */

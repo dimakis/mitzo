@@ -89,7 +89,8 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function queue(number: number, ownerChatId: string) {
+/** A Merge queue row as PR Watch writes it: authored by the first worker owner. */
+function queue(number: number, ownerChatId: string, authorChatId: string | null = ownerChatId) {
   seats.append({
     seatId: 'mitzo',
     ledger: 'merge_queue',
@@ -101,7 +102,11 @@ function queue(number: number, ownerChatId: string) {
     entries: [
       {
         key: `dimakis/mitzo#${number}`,
-        data: { pr: { repo: 'dimakis/mitzo', number }, ownerChatId },
+        data: {
+          pr: { repo: 'dimakis/mitzo', number },
+          ownerChatId,
+          ...(authorChatId ? { authorChatId } : {}),
+        },
       },
     ],
   });
@@ -172,6 +177,23 @@ describe('reviewer auto-start eligibility', () => {
     expect(decideReviewerAutoStart(ports, source, target(number))).toMatchObject({
       eligible: false,
       reason,
+    });
+  });
+
+  // Centaur CEN-8F5472897B70: PR Watch hand-overs move ownerChatId (even to
+  // the term); the family check must use the recorded author, not the owner.
+  it('judges family against the recorded author after the row was handed to the term', () => {
+    // A Codex worker's PR, now owned by the (Claude) term after its Watch stopped.
+    queue(1670, 'term', 'codex-worker');
+    expect(decideReviewerAutoStart(ports, 'claude-worker', target(1670))).toMatchObject({
+      eligible: false,
+      reason: 'same_family',
+    });
+    // A row with no recorded author (older rows, or only the term owned it) gets a card.
+    queue(1671, 'claude-worker', null);
+    expect(decideReviewerAutoStart(ports, 'claude-worker', target(1671))).toMatchObject({
+      eligible: false,
+      reason: 'author_unknown',
     });
   });
 

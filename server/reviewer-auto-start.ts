@@ -194,9 +194,12 @@ export function decideReviewerAutoStart(
       ?.data.prs?.some((pr) => same(pr, key));
     if (queued || own) {
       chosen = { seatId: seat.id, policy: seat.reviewerAutoStart ?? null };
-      // A queued PR's author is the chat PR Watch saw push it; one listed only
-      // in the proposer's own row is the proposer's.
-      authorChatId = queued ? (queued.data.ownerChatId ?? null) : sourceSessionId;
+      // A queued PR's author is the first worker that owned its row, which
+      // PR Watch records and hand-overs keep. ownerChatId is not used: hand-overs
+      // pass it to other members, even the term. A row without a recorded author
+      // (older rows, or one only the term has owned) is author_unknown, so a card.
+      // One listed only in the proposer's own row is the proposer's.
+      authorChatId = queued ? (queued.data.authorChatId ?? null) : sourceSessionId;
       break;
     }
   }

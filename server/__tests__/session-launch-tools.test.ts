@@ -539,7 +539,11 @@ describe('StartSession reviewer proposals', () => {
       entries: [
         {
           key: 'dimakis/mitzo#1650',
-          data: { pr: { repo: 'dimakis/mitzo', number: 1650 }, ownerChatId: 'source' },
+          data: {
+            pr: { repo: 'dimakis/mitzo', number: 1650 },
+            ownerChatId: 'source',
+            authorChatId: 'source',
+          },
         },
       ],
     });

@@ -580,7 +580,9 @@ seat that owns the PR's chat:
   but cannot decide readiness either way; a ready label ends "review-thread
   resolution not verified", and the merge gate checks resolution.
 - **Only PR Watch sets the ready signal:** `threads`, `mergeable`, `gateReady`,
-  `gateLabel`, `readySince`, `ownerChatId` and `openedAt` are PR Watch's. Any other writer
+  `gateLabel`, `readySince`, `ownerChatId`, `authorChatId` and `openedAt` are
+  PR Watch's. `authorChatId` is the first seat worker to own the row (the PR's
+  author); hand-overs move `ownerChatId` but never it. Any other writer
   (a term annotating order or a note on a copy of the row) keeps the row's
   current values for them, or none on a hand-written row. Only `gateReady`
   earns the "gate ready" badge. A row is the feed's when it carries
@@ -1193,7 +1195,9 @@ while nobody was told. Code: `server/reviewer-auto-start.ts`.
   own Workers row `prs`; the seat has `reviewerAutoStart`; that reviewer
   account is Local Mac Codex; and its model family (provider protocol:
   `anthropic-*` or `openai*`) differs from the PR author's. The author is the
-  queue row's `ownerChatId`, or the proposer for a PR only in its own row.
+  queue row's `authorChatId` (not `ownerChatId`, which hand-overs move, even to
+  the term; a row without one is `author_unknown`), or the proposer for a PR
+  only in its own row.
   Refusal codes: `not_seat_worker`, `auto_start_off`, `pr_not_in_seat`,
   `author_unknown`, `same_family`, `reviewer_route_unqualified`,
   `seat_cap_reached`, `pr_reviewer_live`.

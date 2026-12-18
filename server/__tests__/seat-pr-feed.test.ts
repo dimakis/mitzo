@@ -604,6 +604,8 @@ describe('PR Watch feed', () => {
     feed.observed(retired);
     expect(queue('mitzo').entries[0]!.data).toMatchObject({
       ownerChatId: 'w2',
+      // The superseding pusher takes ownership; the recorded author stays w1.
+      authorChatId: 'w1',
       order: 3,
       note: 'after #1650',
     });
@@ -679,10 +681,19 @@ describe('PR Watch feed', () => {
     worker('mitzo', 'w');
     const feed = createSeatPrFeed({ seats: store });
     feed.observed(observation('t', 1));
+    // Only the term has owned it so far: no author is recorded.
+    expect(queue('mitzo').entries[0]!.data.authorChatId).toBeUndefined();
     feed.observed(observation('w', 1));
-    expect(queue('mitzo').entries[0]!.data.ownerChatId).toBe('w');
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', authorChatId: 'w' });
     feed.observed(observation('w', 1, {}, 'paused'));
-    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 't', gateReady: true });
+    // The hand-over moves the owner, never the author (reviewer auto-start reads it).
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 't',
+      authorChatId: 'w',
+      gateReady: true,
+    });
+    feed.observed(observation('t', 1, { ci: 'pending' }));
+    expect(queue('mitzo').entries[0]!.data.authorChatId).toBe('w');
     // A merged or closed PR keeps today's behavior: its row closes on Stop.
     feed.observed(observation('w', 2));
     feed.observed(observation('w', 2, { state: 'closed' }, 'paused'));

@@ -172,6 +172,7 @@ export const MERGE_QUEUE_PR_WATCH_FIELDS = [
   'gateReady',
   'readySince',
   'ownerChatId',
+  'authorChatId',
   'openedAt',
   'gateLabel',
   'mergedSha',
