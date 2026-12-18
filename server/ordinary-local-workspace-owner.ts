@@ -9,6 +9,7 @@ import type {
 } from './repository-workspaces.js';
 import type { OrdinaryWorkspaceRecord } from './ordinary-workspace-custody.js';
 import { tallyPhysicalWorkspaceCheck } from './workspace-check-tally.js';
+import { reuseWorkspaceCheck } from './workspace-check-scope.js';
 
 export type LocalWorkspaceKind = 'repository' | 'ordinary';
 export type LocalWorkspaceRecord<K extends LocalWorkspaceKind = 'repository'> = K extends 'ordinary'
@@ -208,7 +209,15 @@ export class OrdinaryLocalWorkspaceOwner<K extends LocalWorkspaceKind = 'reposit
       } else await this.workspace.reserveHostTask({ ...structuredClone(this.reservation), signal });
       this.assertCurrentSync(record.directory!);
       check = 'workspace.validate';
-      if (record.state === 'claimed') await this.validate(record.directory!);
+      // The physical validation is reused only within the current request
+      // (workspace-check-scope), as for tool admission; reservation, credential
+      // and synchronous fences above and below run on every call. Deploy-12: one
+      // send revalidated 14 times, about 1 s of repeated validation.
+      if (record.state === 'claimed') {
+        const cwd = record.directory!;
+        await reuseWorkspaceCheck(this, cwd, record, signal, () => this.validate(cwd, signal));
+        this.assertCurrentSync(cwd);
+      }
     } catch (error) {
       throw annotateAuthorityFailure(error, check);
     }
