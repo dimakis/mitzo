@@ -26,6 +26,8 @@ import { agentToolAllowed, bindConfiguredAgentTools } from './agent-tool-selecti
 import { copyCallbackOutcome, type TurnCallbackRunner } from './turn-callbacks.js';
 import { reportToolFailure } from './tool-failure-reporting.js';
 import { codexToolResultContentItems } from './codex-tool-result.js';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
+import { MODEL_IMAGE_PLACEHOLDER } from '@mitzo/protocol';
 
 const prefix = 'mcp__mitzo-tool-library__';
 interface Boundary {
@@ -304,9 +306,18 @@ export async function createSdkToolLibrary(
             await authority.assertCurrent(callSignal);
             current(authority);
             callSignal.throwIfAborted();
+            // A tool result's image blocks flow into the serving model's own
+            // history, where they cannot be rewritten afterwards on every
+            // runtime: a text-only model receives the reviewed placeholder
+            // instead of the bytes.
+            const modelImages = modelAcceptsImagesForBinding(
+              options.session.accountBinding,
+              options.session.model ?? options.session.accountBinding?.model,
+            );
             return copyCallbackOutcome(result, {
               content: codexToolResultContentItems(result).map((item) => {
                 if (item.type === 'inputText') return { type: 'text' as const, text: item.text };
+                if (!modelImages) return { type: 'text' as const, text: MODEL_IMAGE_PLACEHOLDER };
                 const [, mimeType, data] = /^data:([^;]+);base64,(.*)$/.exec(item.imageUrl)!;
                 return { type: 'image' as const, mimeType, data };
               }),

@@ -202,21 +202,36 @@ describe('ClaudeProviderSignals', () => {
         modelTextOnly,
       });
 
-    it('classifies a generic refusal with images in history for a text-only model', () => {
-      for (const error of ['invalid_request', 'PRIVATE_UNKNOWN', 'unknown'] as const) {
+    it('classifies an invalid_request refusal with images in history for a text-only model', () => {
+      const signals = new ClaudeProviderSignals();
+      signals.observe(syntheticLimitReply('invalid_request'), LIMIT_SESSION, 'anthropic-api');
+      expect(classifyModality(signals, true, true)).toEqual({
+        category: 'input_modality',
+        code: 'model_input_modality_unsupported',
+        retryable: false,
+        ambiguous: false,
+        attempt: 1,
+        correlationId: 'turn-1',
+        message:
+          "This model can't read images. Switch to a model with image input, or send the file path as text.",
+      });
+    });
+
+    it.each(['PRIVATE_UNKNOWN', 'unknown', 'other'])(
+      'does not attribute a generic %s refusal to the model modality',
+      (error) => {
         const signals = new ClaudeProviderSignals();
         signals.observe(syntheticLimitReply(error), LIMIT_SESSION, 'anthropic-api');
-        expect(classifyModality(signals, true, true)).toEqual({
-          category: 'input_modality',
-          code: 'model_input_modality_unsupported',
-          retryable: false,
-          ambiguous: false,
-          attempt: 1,
-          correlationId: 'turn-1',
-          message:
-            "This model can't read images. Switch to a model with image input, or send the file path as text.",
-        });
-      }
+        expect(classifyModality(signals, true, true)).toBeUndefined();
+      },
+    );
+
+    it('does not attribute a refusal without an assistant error to the modality', () => {
+      const signals = new ClaudeProviderSignals();
+      const event = syntheticLimitReply('invalid_request');
+      delete event.error;
+      signals.observe(event, LIMIT_SESSION, 'anthropic-api');
+      expect(classifyModality(signals, true, true)).toBeUndefined();
     });
 
     it('classifies a 400/422 retry refusal without an assistant error', () => {

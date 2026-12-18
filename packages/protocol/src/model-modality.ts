@@ -31,6 +31,7 @@ const CLAUDE_ALIASES = new Set([
   'opus',
   'haiku',
   'fable',
+  'opusplan',
   'claude-opus',
   'claude-sonnet',
   'claude-haiku',
@@ -45,11 +46,20 @@ const MULTIMODAL_MODEL_PATTERNS: RegExp[] = [
   /^o\d/i,
   /(^|[/\-.])gemini/i,
   /(^|[/\-.])anthropic[.\-/]?(?:claude)?/i,
+  /^codex-mini-latest$/i,
 ];
 
 /** Reviewed text-only model namespaces. Listed explicitly so the conservative
- * default below cannot silently drift for them. */
-const TEXT_ONLY_MODEL_PATTERNS: RegExp[] = [/^rits\//i];
+ * default below cannot silently drift for them. These are checked BEFORE the
+ * multimodal patterns so a family prefix cannot rescue a text-only member. */
+const TEXT_ONLY_MODEL_PATTERNS: RegExp[] = [/^rits\//i, /^gpt-oss/i, /^o[13]-mini/i];
+
+/** Context-window suffixes the SDK model list can append to an alias or id
+ * (e.g. `opus[1m]`). They never change a model's input modalities. */
+function stripModelSuffix(id: string): string {
+  const bracket = id.indexOf('[');
+  return bracket === -1 ? id : id.slice(0, bracket);
+}
 
 /** Resolve one model's input modalities. Pure and shared by the server
  * (admission, runtimes) and the frontend (composer gating). */
@@ -69,7 +79,9 @@ export function resolveModelInputModalities(input: {
   if (!id) return { image: false, text: true, source: 'unknown' };
   if (TEXT_ONLY_MODEL_PATTERNS.some((pattern) => pattern.test(id)))
     return { image: false, text: true, source: 'allowlist' };
-  if (CLAUDE_ALIASES.has(id.toLowerCase())) return { image: true, text: true, source: 'allowlist' };
+  const bare = stripModelSuffix(id);
+  if (CLAUDE_ALIASES.has(bare.toLowerCase()) || CLAUDE_ALIASES.has(id.toLowerCase()))
+    return { image: true, text: true, source: 'allowlist' };
   if (MULTIMODAL_MODEL_PATTERNS.some((pattern) => pattern.test(id)))
     return { image: true, text: true, source: 'allowlist' };
   return { image: false, text: true, source: 'unknown' };

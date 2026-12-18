@@ -34,16 +34,22 @@ describe('resolveModelInputModalities', () => {
     ).toBe('allowlist');
   });
 
-  it.each(['default', 'sonnet', 'opus', 'haiku', 'claude-opus', 'claude-sonnet', 'claude-haiku'])(
-    'treates Claude alias %s as multimodal via the reviewed allowlist',
-    (id) => {
-      expect(resolveModelInputModalities({ modelId: id })).toEqual({
-        image: true,
-        text: true,
-        source: 'allowlist',
-      });
-    },
-  );
+  it.each([
+    'default',
+    'sonnet',
+    'opus',
+    'haiku',
+    'opusplan',
+    'claude-opus',
+    'claude-sonnet',
+    'claude-haiku',
+  ])('treates Claude alias %s as multimodal via the reviewed allowlist', (id) => {
+    expect(resolveModelInputModalities({ modelId: id })).toEqual({
+      image: true,
+      text: true,
+      source: 'allowlist',
+    });
+  });
 
   it.each([
     'claude-sonnet-4-5',
@@ -52,6 +58,7 @@ describe('resolveModelInputModalities', () => {
     'gpt-5.2',
     'chatgpt-4x',
     'o4-mini',
+    'codex-mini-latest',
     'gemini-3-pro',
     'google/gemini-2.5-flash',
   ])('recognizes reviewed multimodal family %s', (id) => {
@@ -66,7 +73,11 @@ describe('resolveModelInputModalities', () => {
     'rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4',
     'rits/some-other-model',
     'RITS/uppercase-namespace',
-  ])('treats the reviewed text-only namespace %s as text-only', (id) => {
+    'gpt-oss-120b',
+    'gpt-oss-20b',
+    'o1-mini',
+    'o3-mini',
+  ])('treats the reviewed text-only family %s as text-only', (id) => {
     expect(resolveModelInputModalities({ modelId: id })).toEqual({
       image: false,
       text: true,
@@ -74,7 +85,7 @@ describe('resolveModelInputModalities', () => {
     });
   });
 
-  it.each(['', '   ', 'codex-mini-latest', 'deepseek-r2', 'some/internal-llm'])(
+  it.each(['', '   ', 'deepseek-r2', 'some/internal-llm'])(
     'resolves unrecognized id %j conservatively to text-only',
     (id) => {
       expect(resolveModelInputModalities({ modelId: id })).toEqual({
@@ -84,6 +95,20 @@ describe('resolveModelInputModalities', () => {
       });
     },
   );
+
+  it('strips a bracketed thinking suffix before matching aliases and families', () => {
+    for (const id of ['opus[1m]', 'sonnet[1m]', 'fable[1m]', 'claude-sonnet-4-6[1m]']) {
+      expect(resolveModelInputModalities({ modelId: id })).toMatchObject({
+        image: true,
+        source: 'allowlist',
+      });
+    }
+    // The text-only families stay text-only with the suffix too.
+    expect(resolveModelInputModalities({ modelId: 'rits/some-model[1m]' })).toMatchObject({
+      image: false,
+      source: 'allowlist',
+    });
+  });
 
   it('trims the id before resolving', () => {
     expect(resolveModelInputModalities({ modelId: '  claude-sonnet-4-5  ' }).source).toBe(

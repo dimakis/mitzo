@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { registerAuthSession, type AuthSession } from './auth.js';
 import { CatalogModel } from './model-catalog.js';
+import { modelAcceptsImages, modelCatalogProviderImages } from './model-input-modality.js';
 import type { CustodianClient } from './symposium-custodian-proxy.js';
 import type { ConnectionsAccessSources } from './connections-access.js';
 
@@ -50,7 +51,10 @@ const accountCatalog = z
         })
         .strict()
         .optional(),
-      models: z.array(CatalogModel.extend({ inputImages: z.boolean().default(false) })),
+      // `inputImages` is optional so an older catalog without it derives image
+      // support from the declared modalities/allowlist downstream instead of
+      // silently marking every model text-only.
+      models: z.array(CatalogModel.extend({ inputImages: z.boolean().optional() })),
       modelDiscovery: z.object({
         updatedAt: z.number().optional(),
         stale: z.boolean(),
@@ -64,6 +68,15 @@ const accountCatalog = z
   .transform((accounts) =>
     accounts.map((account) => ({
       ...account,
+      // An older remote catalog without `inputImages` derives the capability
+      // from the shared resolver here, so downstream consumers keep seeing the
+      // same always-boolean flag the local catalog publishes.
+      models: account.models.map((model) => ({
+        ...model,
+        inputImages:
+          model.inputImages ??
+          modelAcceptsImages({ images: modelCatalogProviderImages(account.provider) }, model),
+      })),
       modelDiscovery: {
         updatedAt: account.modelDiscovery.updatedAt,
         stale: account.modelDiscovery.stale,

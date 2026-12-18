@@ -247,19 +247,17 @@ export class ClaudeProviderSignals {
         { code: 'authentication_error' },
         { correlationId: context.correlationId },
       );
-    // A generic provider refusal while images are in the history a text-only
-    // model re-receives is the modality failure, not an unclassified error:
-    // the provider rejects the request on every turn until the history is
-    // repaired. Definitive reviewed causes above keep their classification.
+    // A provider rejection of multimodal input while images are in the history
+    // a text-only model re-receives is the modality failure, not an
+    // unclassified error: the provider rejects the request on every turn until
+    // the history is repaired. Only an explicit invalid_request classification
+    // or a reviewed 400/422 status qualifies, so an unrelated failure that
+    // merely coincides with an image in history keeps its own diagnosis.
+    // Definitive reviewed causes above keep their classification.
     if (
       context.imageInTurn &&
       context.modelTextOnly &&
-      (error === 'invalid_request' ||
-        error === 'unknown' ||
-        error === 'other' ||
-        error === undefined ||
-        this.#retryStatus === 400 ||
-        this.#retryStatus === 422)
+      (error === 'invalid_request' || this.#retryStatus === 400 || this.#retryStatus === 422)
     )
       return modelInputModalityFailure(context.correlationId);
     return undefined;

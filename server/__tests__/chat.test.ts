@@ -462,6 +462,50 @@ describe('resume resolves SDK session ID', () => {
   });
 });
 
+// Structural tests: image-block recovery from a saved SDK transcript requires
+// the full Agent SDK query() pipeline, so we assert the wiring against the
+// source. The repair itself is covered by model-input-history.test.ts and the
+// per-turn hook invocation by the query-factory suites.
+describe('resumed history image repair wiring', () => {
+  let chatSource: string;
+
+  beforeAll(async () => {
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    chatSource = readFileSync(join(import.meta.dirname, '..', 'chat.ts'), 'utf-8');
+  });
+
+  it('repairs the cold-resume path before the first query reads the transcript', () => {
+    const gate = 'if (resolvedResume && !modelImageSupport(options.model))';
+    const gateIdx = chatSource.indexOf(gate);
+    expect(gateIdx).toBeGreaterThan(-1);
+    const repairIdx = chatSource.indexOf('await repairSdkSessionHistory({', gateIdx);
+    expect(repairIdx).toBeGreaterThan(gateIdx);
+    expect(chatSource.slice(repairIdx, repairIdx + 300)).toContain('sdkSessionId: resolvedResume');
+  });
+
+  it('repairs every later turn of the legacy turn-query path with the session SDK id', () => {
+    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: async () => {');
+    expect(hookIdx).toBeGreaterThan(-1);
+    expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
+      'sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!',
+    );
+    // The repair is not gated on a cold resume: a fresh session's own history
+    // is repaired too.
+    expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
+      'if (modelImageSupport(options.model)) return;',
+    );
+  });
+
+  it('repairs every later turn of the owned-runtime path with its own SDK id', () => {
+    const hookIdx = chatSource.indexOf('repairHistoryBeforeResume: async (selection) => {');
+    expect(hookIdx).toBeGreaterThan(-1);
+    expect(chatSource.slice(hookIdx, hookIdx + 700)).toContain(
+      'options.ordinarySdkAuthority!.sdkSessionId()',
+    );
+  });
+});
+
 describe('isIsolationEnabled', () => {
   let originalEnv: string | undefined;
 

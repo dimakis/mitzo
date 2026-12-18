@@ -901,6 +901,11 @@ describe('model image input support', () => {
           'claude-sonnet-4-6',
         ),
       ).toBe(false);
+      // A missing model selection is permissive, matching the composer.
+      expect(
+        modelAcceptsImagesForBinding({ accountId: 'work', provider: 'anthropic-vertex' }),
+      ).toBe(true);
+      expect(modelAcceptsImagesForBinding(undefined, undefined)).toBe(true);
     } finally {
       delete process.env.MITZO_ACCOUNT_PROFILES_FILE;
       rmSync(root, { recursive: true, force: true });

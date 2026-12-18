@@ -5,7 +5,8 @@ const log = createLogger('model-input-modality');
 
 /** File extensions the Read tool renders as image/document content blocks. A
  * text-only model must never receive these; the permission layer denies the
- * Read instead, keeping the block out of the turn's saved history. */
+ * Read instead, keeping the block out of the turn's saved history. Notebooks
+ * are included: the Read tool renders their image outputs as image blocks. */
 export const MODEL_READ_IMAGE_EXTENSIONS = new Set([
   'png',
   'jpg',
@@ -19,6 +20,7 @@ export const MODEL_READ_IMAGE_EXTENSIONS = new Set([
   'tif',
   'tiff',
   'pdf',
+  'ipynb',
 ]);
 
 /** Provider-level image support from the account catalog capabilities. The

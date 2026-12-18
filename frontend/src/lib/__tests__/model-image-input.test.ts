@@ -49,8 +49,14 @@ describe('modelAcceptsImageAttachments', () => {
     expect(
       modelAcceptsImageAttachments({ provider: 'google-vertex', modelId: 'gemini-2.5-pro' }),
     ).toBe(false);
+  });
+
+  it('keeps an unbound chat permissive so the composer matches the server', () => {
     expect(
       modelAcceptsImageAttachments({ provider: undefined, modelId: 'claude-sonnet-4-6' }),
+    ).toBe(true);
+    expect(
+      modelAcceptsImageAttachments({ provider: undefined, modelId: 'mystery-local-llm' }),
     ).toBe(false);
   });
 

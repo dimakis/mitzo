@@ -1195,6 +1195,10 @@ async function _runQueryLoopInner(
           let resultDiagnosticId: string | undefined;
           if (result.is_error === true && resultTopLevel) {
             resultDiagnosticId = randomUUID();
+            // The serving model's id when the turn produced one, else the bound
+            // selection: a first-turn rejection carries no assistant message
+            // that would report the API's full model id.
+            const servingModel = tokenModel ?? currentSession.accountBinding?.model;
             const classified =
               !result.provider_failure &&
               currentSession.userInterruptRequested !== true &&
@@ -1205,8 +1209,8 @@ async function _runQueryLoopInner(
                     accountLabel: currentSession.accountBinding?.accountLabel,
                     imageInTurn: imagesInConversationHistory,
                     modelTextOnly:
-                      !!tokenModel &&
-                      !modelAcceptsImagesForBinding(currentSession.accountBinding, tokenModel),
+                      !!servingModel &&
+                      !modelAcceptsImagesForBinding(currentSession.accountBinding, servingModel),
                   })
                 : undefined;
             if (classified) result.provider_failure = classified;

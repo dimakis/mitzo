@@ -10,9 +10,11 @@ export interface ModelImageInputSource {
 
 /** Providers whose runtime can carry image blocks to a model at all. Gemini
  * (google-vertex) refuses images at admission today, so its models cannot
- * accept them regardless of the model family. */
+ * accept them regardless of the model family. An unbound legacy chat has no
+ * provider gate: the server accepts its images, so the composer must not
+ * block attaching before an account is selected. */
 function providerSupportsImages(provider: string | undefined): boolean {
-  return !!provider && provider !== 'google-vertex' && provider !== 'gemini';
+  return !provider || (provider !== 'google-vertex' && provider !== 'gemini');
 }
 
 /**

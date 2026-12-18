@@ -116,6 +116,21 @@ describe('findSdkSessionHistoryFile', () => {
       }),
     ).toBeUndefined();
   });
+
+  it('honors the session env CLAUDE_CONFIG_DIR when no directory is given', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'mitzo-modality-'));
+    const projectDir = join(root, 'projects', '-Users-demo-repo');
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(projectDir, { recursive: true });
+    await writeFile(join(projectDir, 'session-1.jsonl'), '{}\n');
+    expect(
+      await findSdkSessionHistoryFile({
+        sdkSessionId: 'session-1',
+        cwd: '/Users/demo/repo',
+        env: { CLAUDE_CONFIG_DIR: root },
+      }),
+    ).toBe(join(projectDir, 'session-1.jsonl'));
+  });
 });
 
 describe('repairSdkSessionHistory', () => {
@@ -211,5 +226,40 @@ describe('repairSdkSessionHistory', () => {
     expect(JSON.parse(lines[0]).message.content[1].type).toBe('image');
     expect(existsSync(`${sessionFile()}.mitzo-modality-backup`)).toBe(false);
     expect((await readdir(projectDir)).filter((name) => name.includes('tmp'))).toEqual([]);
+  });
+
+  it('serializes concurrent repairs of the same session file', async () => {
+    await writeHistory([userTurn(), assistantTurn(), toolResultTurn()]);
+    const input = () => ({
+      sdkSessionId: 'session-1',
+      cwd: '/Users/demo/repo',
+      configDirectory: root,
+    });
+    const repairs = await Promise.all([
+      repairSdkSessionHistory(input()),
+      repairSdkSessionHistory(input()),
+    ]);
+    // Both complete; the second sees the redacted history and stays unchanged.
+    expect(repairs.some((repair) => repair.outcome === 'repaired')).toBe(true);
+    expect(repairs.some((repair) => repair.outcome === 'unchanged')).toBe(true);
+    const repaired = (await readFile(sessionFile(), 'utf8')).trim().split('\n');
+    expect(JSON.parse(repaired[0]).message.content[1].text).toBe(MODEL_IMAGE_PLACEHOLDER);
+    expect(await readFile(sessionFile(), 'utf8')).not.toContain('PRIVATE_BYTES');
+    expect((await readdir(projectDir)).filter((name) => name.includes('tmp'))).toEqual([]);
+  });
+
+  it('uses a unique temporary file per repair attempt', async () => {
+    await writeHistory([userTurn(), assistantTurn()]);
+    const repair = await repairSdkSessionHistory({
+      sdkSessionId: 'session-1',
+      cwd: '/Users/demo/repo',
+      configDirectory: root,
+    });
+    expect(repair.outcome).toBe('repaired');
+    // Nothing besides the history and the reviewed backup remains.
+    expect((await readdir(projectDir)).sort()).toEqual([
+      'session-1.jsonl',
+      'session-1.jsonl.mitzo-modality-backup',
+    ]);
   });
 });

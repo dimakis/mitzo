@@ -22,7 +22,10 @@ const modalityLog = createLogger('account-profiles');
 
 /** Whether the bound account's selected model accepts image input blocks.
  * Falls back to the reviewed allowlist when the account catalog is
- * unavailable, so a catalog outage cannot send images to a text-only model. */
+ * unavailable, so a catalog outage cannot send images to a text-only model.
+ * A missing selection is permissive (matching the composer): the account's
+ * default model applies, and the runtime repair paths still guard a
+ * text-only default on its first resolved turn. */
 export function modelAcceptsImagesForBinding(
   binding: { accountId: string; provider?: string } | undefined,
   model?: string,
@@ -39,9 +42,10 @@ export function modelAcceptsImagesForBinding(
       });
     }
   }
+  if (!model) return true;
   return modelAcceptsImages(
     { images: modelCatalogProviderImages(binding?.provider ?? 'anthropic-api') },
-    { id: model ?? '' },
+    { id: model },
   );
 }
 import { CredentialReferenceSchema, credentials } from './credentials.js';
@@ -1261,8 +1265,11 @@ export class AccountProfiles {
   }
 
   /** Whether the account's selected model accepts image input blocks. A model
-   * missing from the catalog is conservatively text-only; `resolve` owns the
-   * model-availability refusal, so this answers capability, not existence. */
+   * missing from the catalog falls back to the shared reviewed allowlist (the
+   * API can report a full id for an alias selection, which the catalog lists
+   * under its alias); a model unknown to both is conservatively text-only.
+   * `resolve` owns the model-availability refusal, so this answers capability,
+   * not existence. */
   modelAcceptsImages(accountId: string, model?: string): boolean {
     const profile = this.profiles.find((p) => p.id === accountId);
     if (!profile || !model) return false;
@@ -1270,7 +1277,10 @@ export class AccountProfiles {
       profile,
       cachedModels(JSON.stringify(profile))?.models ?? profile.models,
     ).find((candidate) => candidate.id === model);
-    return entry?.inputImages ?? false;
+    return (
+      entry?.inputImages ??
+      modelAcceptsImages({ images: modelCatalogProviderImages(profile.provider) }, { id: model })
+    );
   }
 
   resume(binding: AccountBinding): AccountBinding {

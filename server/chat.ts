@@ -1904,11 +1904,10 @@ async function _startChatInner(
         ...resolveEffectiveAccountSelection(options, storedMeta, accountBinding),
       };
       // Refuse image attachments the selected model cannot read, before any
-      // credential preflight, workspace creation, or prompt staging.
-      if (
-        options.images?.length &&
-        !profiles!.modelAcceptsImages(accountBinding.accountId, options.model)
-      )
+      // credential preflight, workspace creation, or prompt staging. A missing
+      // selection is permissive (matching the composer) and still guarded by
+      // the history-repair paths.
+      if (options.images?.length && !modelAcceptsImagesForBinding(accountBinding, options.model))
         throw new ProviderFailureError(modelInputModalityFailure(randomUUID()));
       if (
         accountBinding.provider === 'openai' ||
@@ -3941,7 +3940,9 @@ async function _startChatInner(
             );
             const message =
               id === initialMessageId
-                ? fullPrompt
+                ? omitRestagedImages
+                  ? `${fullPrompt}\n\n${MODEL_IMAGE_PLACEHOLDER}`
+                  : fullPrompt
                 : omitRestagedImages
                   ? `${assemblePrompt(restagedCommandText, cwd, undefined, undefined, undefined)}\n\n${MODEL_IMAGE_PLACEHOLDER}`
                   : assemblePrompt(
@@ -4051,9 +4052,13 @@ async function _startChatInner(
           create: (request) => startGatedSdkQuery(request.options, () => query(request)),
           adapt: adaptSdkQuery,
           repairHistoryBeforeResume: async () => {
-            if (!resolvedResume || modelImageSupport(options.model)) return;
+            // Every later turn resumes this session's own SDK transcript, so
+            // the repair is not gated on a cold resume: an image that entered
+            // a fresh session through a tool result is removed before the next
+            // turn replays it.
+            if (modelImageSupport(options.model)) return;
             await repairSdkSessionHistory({
-              sdkSessionId: resolvedResume,
+              sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!,
               cwd,
               env: sessionEnv,
             });
@@ -6212,11 +6217,12 @@ export async function sendToChat(
       return false;
     }
     // Refuse image attachments the chat's selected model cannot read, before
-    // they enter the prompt or the persisted history.
+    // they enter the prompt or the persisted history. The requested model
+    // selection (committed below) decides, not the previously selected one.
     if (
       images?.length &&
       session.accountBinding &&
-      !loadAccountProfiles().modelAcceptsImages(session.accountBinding.accountId, session.model)
+      !modelAcceptsImagesForBinding(session.accountBinding, model ?? session.model)
     ) {
       const failure = modelInputModalityFailure(randomUUID());
       log.warn('Image attachments refused for a model without image input', {
@@ -6224,7 +6230,7 @@ export async function sendToChat(
         stage: 'chat.send',
         clientId,
         ...(session.sessionId ? { sessionId: session.sessionId } : {}),
-        model: session.model,
+        model: model ?? session.model,
         ...providerFailureTelemetry(failure),
       });
       send(session.transport, {
@@ -6652,11 +6658,12 @@ export async function interruptChat(
       }
     }
     // Refuse image attachments the chat's selected model cannot read, before
-    // they enter the prompt or the persisted history.
+    // they enter the prompt or the persisted history. The requested model
+    // selection (committed below) decides, not the previously selected one.
     if (
       images?.length &&
       session.accountBinding &&
-      !loadAccountProfiles().modelAcceptsImages(session.accountBinding.accountId, session.model)
+      !modelAcceptsImagesForBinding(session.accountBinding, model ?? session.model)
     ) {
       const failure = modelInputModalityFailure(randomUUID());
       log.warn('Image attachments refused for a model without image input', {
@@ -6664,7 +6671,7 @@ export async function interruptChat(
         stage: 'chat.interrupt',
         clientId,
         ...(session.sessionId ? { sessionId: session.sessionId } : {}),
-        model: session.model,
+        model: model ?? session.model,
         ...providerFailureTelemetry(failure),
       });
       send(session.transport, {
