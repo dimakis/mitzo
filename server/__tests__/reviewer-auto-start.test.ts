@@ -8,7 +8,8 @@ import {
   type SeatReviewerAutoStartPolicy,
   type SessionLaunchConfig,
 } from '@mitzo/protocol';
-import { PR_WATCH_AUTHOR, SeatStore } from '../seat-store.js';
+import { EventStore } from '../event-store.js';
+import { PR_WATCH_AUTHOR, SeatError, SeatStore } from '../seat-store.js';
 import { SessionLaunchStore } from '../session-launch-store.js';
 import {
   decideReviewerAutoStart,
@@ -111,6 +112,7 @@ function autoStarted(number: number, source = 'claude-worker') {
     configuration: config(),
     review: target(number),
     reviewerAutoStart: { seatId: 'mitzo', startedAt: Date.now(), idleMinutes: 20 },
+    reviewerAuthSessionId: 'login',
   });
 }
 
@@ -192,6 +194,25 @@ describe('reviewer auto-start eligibility', () => {
     expect(
       reviewerCardLapseMinutes(decideReviewerAutoStart(ports, 'stranger', target(1650))),
     ).toBeUndefined();
+  });
+
+  // Codex review of b30cbeb4d, finding 4: no-card authority is capped at 3 per seat.
+  it('refuses a seat policy above three concurrent reviewers; three admit a fourth only after one ends', () => {
+    for (const maxConcurrent of [4, 5])
+      expect(() =>
+        seats.updateSeat('mitzo', { reviewerAutoStart: { ...policy, maxConcurrent } }),
+      ).toThrow(SeatError);
+    seats.updateSeat('mitzo', { reviewerAutoStart: { ...policy, maxConcurrent: 3 } });
+    const started = [1660, 1661, 1662].map((number) => {
+      queue(number, 'claude-worker');
+      return autoStarted(number);
+    });
+    queue(1663, 'claude-worker');
+    expect(decideReviewerAutoStart(ports, 'claude-worker', target(1663))).toMatchObject({
+      reason: 'seat_cap_reached',
+    });
+    launches.endReviewer(started[0]!.proposalId, 'verdict');
+    expect(decideReviewerAutoStart(ports, 'claude-worker', target(1663)).eligible).toBe(true);
   });
 
   it('bounds live reviewers: one per PR, maxConcurrent per seat; an ended one frees its slot', () => {
@@ -279,28 +300,48 @@ describe('reviewer lifecycle', () => {
   let approve: ReturnType<typeof vi.fn>;
   let clock: number;
   let runtime: Map<string, { state: 'busy' | 'idle' | 'offline'; lastActivityAt: number | null }>;
-  let verdicts: Set<string>;
+  let verdicts: Map<string, 'attempted' | 'delivered'>;
+  let logins: Set<string>;
+  let proposerLogins: Map<string, string>;
+  /** Approve as SessionLaunchService does: the fence runs inside the store
+   * transaction, then the child is prepared and its command confirmed. */
+  const realApprove =
+    (outcome: 'running' | 'uncertain' = 'running') =>
+    async (
+      id: string,
+      _owner: string,
+      edits: never,
+      revision: number,
+      _a: unknown,
+      fence?: () => void,
+    ) => {
+      launches.approve(id, 'user', edits, revision, fence ? () => fence() : undefined);
+      launches.claimStart(id);
+      launches.markPrepared(id, 'reviewer-chat', 'prep');
+      return outcome === 'running'
+        ? launches.markRunning(id)
+        : launches.fail(id, 'Launch acknowledgement is unavailable.', true);
+    };
   beforeEach(() => {
     clock = Date.now();
     runtime = new Map();
-    verdicts = new Set();
-    approve = vi.fn(async (id: string) => {
-      launches.approve(id, 'user', launches.get(id, 'user'), launches.get(id, 'user').revision);
-      launches.claimStart(id);
-      launches.markPrepared(id, 'reviewer-chat', 'prep');
-      return launches.markRunning(id);
-    });
+    verdicts = new Map();
+    logins = new Set(['login']);
+    proposerLogins = new Map();
+    approve = vi.fn(realApprove());
     lifecyclePorts = {
       launches: { approve, store: launches } as never,
       owner: 'user',
       withAuthority: async (_auth, signal, action) =>
-        action({
-          operatorConnectionId: 'c',
-          authSessionId: 'login',
-          signal,
-          assertCurrent() {},
-        }),
-      currentLogin: vi.fn((id: string) => (id === 'login' ? auth : undefined)),
+        action({ operatorConnectionId: 'c', authSessionId: 'login', signal, assertCurrent() {} }),
+      seatPolicy: (seatId) => seats.seat(seatId).reviewerAutoStart,
+      currentLogin: vi.fn((id: string) =>
+        logins.has(id) ? ({ id, expiresAt: clock + 3_600_000 } as never) : undefined,
+      ),
+      proposerLogin: (chatId) => {
+        const id = proposerLogins.get(chatId);
+        return id ? ({ id, expiresAt: clock + 3_600_000 } as never) : undefined;
+      },
       wake: vi.fn(),
       fyi: vi.fn(),
       resolveFyi: vi.fn(),
@@ -308,13 +349,31 @@ describe('reviewer lifecycle', () => {
         title: null,
         ...(runtime.get(chatId) ?? { state: 'offline', lastActivityAt: null }),
       }),
-      verdictSent: (reviewer, proposer) => verdicts.has(`${reviewer}>${proposer}`),
+      verdict: (reviewer, proposer) => verdicts.get(`${reviewer}>${proposer}`) ?? 'none',
       stop: vi.fn(),
       changed: vi.fn(),
       now: () => clock,
     };
     lifecycle = new ReviewerLifecycle(lifecyclePorts);
   });
+  const notices = () => vi.mocked(lifecyclePorts.wake).mock.calls.map(([notice]) => notice);
+  const card = (overrides: Partial<Parameters<SessionLaunchStore['propose']>[0]> = {}) =>
+    launches.propose({
+      operatorId: 'user',
+      sourceSessionId: 'claude-worker',
+      requestId: randomUUID(),
+      title: 'Review #1650',
+      prompt: 'Review it',
+      configuration: config(),
+      review: target(1650),
+      reviewerAuthSessionId: 'login',
+      ...overrides,
+    });
+  const running = (record: ReturnType<typeof autoStarted>, child: string) => {
+    launches.approve(record.proposalId, 'user', record, record.revision);
+    launches.claimStart(record.proposalId);
+    launches.markPrepared(record.proposalId, child, `prep-${child}`);
+  };
 
   it('starts under the proposer login and raises an operator FYI linked to the proposer', async () => {
     const record = autoStarted(1650);
@@ -325,6 +384,7 @@ describe('reviewer lifecycle', () => {
       { title: record.title, prompt: record.prompt, configuration: record.configuration },
       record.revision,
       expect.objectContaining({ authSessionId: 'login' }),
+      expect.any(Function),
     );
     expect(started).toMatchObject({ state: 'running', childSessionId: 'reviewer-chat' });
     expect(lifecyclePorts.fyi).toHaveBeenCalledWith(
@@ -337,14 +397,15 @@ describe('reviewer lifecycle', () => {
     expect(lifecyclePorts.wake).not.toHaveBeenCalled();
   });
 
-  it('a start that fails frees the slot and wakes the proposer with card id, reason and next step', async () => {
+  it('a start refused before allocation is cancelled, frees its slot and wakes the proposer', async () => {
     approve.mockRejectedValueOnce(Object.assign(Error('account unavailable'), { status: 409 }));
     const record = autoStarted(1650);
     await lifecycle.start(record, auth);
-    // Refused before allocation: never left as an approvable card outside the caps.
-    expect(launches.get(record.proposalId, 'user').state).toBe('cancelled');
-    expect(launches.get(record.proposalId, 'user').reviewerAutoStart).toMatchObject({
-      endReason: 'start_failed',
+    // Never left as an approvable card outside the caps.
+    expect(launches.get(record.proposalId, 'user')).toMatchObject({
+      state: 'cancelled',
+      reviewerAutoStart: { endReason: 'start_failed' },
+      reviewerNotice: { outcome: 'failed', deliveredAt: expect.any(Number) },
     });
     expect(launches.liveReviewers('mitzo')).toHaveLength(0);
     const [notice, login] = vi.mocked(lifecyclePorts.wake).mock.calls[0]!;
@@ -363,7 +424,30 @@ describe('reviewer lifecycle', () => {
     expect(lifecyclePorts.fyi).not.toHaveBeenCalled();
   });
 
-  it('frees the slot of a start that never reported a chat and tells the proposer', () => {
+  // Codex review of b30cbeb4d, finding 1: an uncertain start may have a running child.
+  it('keeps an uncertain start counted and monitored; a second request for the PR is refused', async () => {
+    approve.mockImplementationOnce(realApprove('uncertain'));
+    const record = autoStarted(1650);
+    const result = await lifecycle.start(record, auth);
+    expect(result).toMatchObject({ state: 'uncertain', childSessionId: 'reviewer-chat' });
+    expect(launches.liveReviewers('mitzo').map((r) => r.proposalId)).toEqual([record.proposalId]);
+    expect(decideReviewerAutoStart(ports, 'claude-worker', target(1650))).toMatchObject({
+      reason: 'pr_reviewer_live',
+    });
+    // The operator still sees it, and the proposer is told not to replace it.
+    expect(lifecyclePorts.fyi).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'reviewer-chat' }),
+    );
+    expect(notices()[0]!.text).toMatch(/may or may not have started.+do not propose a replacement/);
+    // The sweep still monitors the possibly running child.
+    runtime.set('reviewer-chat', { state: 'busy', lastActivityAt: clock });
+    clock += 21 * MIN;
+    lifecycle.sweep();
+    expect(lifecyclePorts.stop).toHaveBeenCalledWith('reviewer-chat');
+    expect(launches.liveReviewers('mitzo')).toHaveLength(0);
+  });
+
+  it('keeps a start that never reported a chat counted and tells the proposer once', () => {
     const lost = launches.propose({
       operatorId: 'user',
       sourceSessionId: 'claude-worker',
@@ -376,88 +460,164 @@ describe('reviewer lifecycle', () => {
       reviewerAuthSessionId: 'login',
     });
     lifecycle.sweep();
-    expect(launches.liveReviewers('mitzo')).toHaveLength(1);
+    expect(notices()).toHaveLength(0);
     clock += 20 * MIN;
     lifecycle.sweep();
-    expect(launches.liveReviewers('mitzo')).toHaveLength(0);
-    const [notice] = vi.mocked(lifecyclePorts.wake).mock.calls[0]!;
-    expect(notice.text).toContain(lost.proposalId);
-    expect(notice.text).toMatch(
-      /may or may not have started.+Next step: do not propose a replacement/,
-    );
+    lifecycle.sweep();
+    expect(launches.liveReviewers('mitzo')).toHaveLength(1);
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.text).toContain(lost.proposalId);
+    expect(notices()[0]!.text).toMatch(/may or may not have started.+do not propose a replacement/);
+  });
+
+  // Finding 2: a policy replaced after proposal never starts the old account.
+  it.each([
+    ['before startup', false],
+    ['inside the approval transaction', true],
+  ])('fences the seat policy %s', async (_when, duringApproval) => {
+    const record = autoStarted(1650);
+    const replace = () =>
+      seats.updateSeat('mitzo', {
+        reviewerAutoStart: { ...policy, account: { ...policy.account, model: 'gpt-other' } },
+      });
+    if (duringApproval)
+      approve.mockImplementationOnce(
+        async (...args: Parameters<ReturnType<typeof realApprove>>) => {
+          replace(); // after the service's async validation, before the store applies
+          return realApprove()(...args);
+        },
+      );
+    else replace();
+    await lifecycle.start(record, auth);
+    expect(launches.get(record.proposalId, 'user')).toMatchObject({
+      state: 'cancelled',
+      childSessionId: null,
+      reviewerAutoStart: { endReason: 'start_failed' },
+    });
+    expect(notices()[0]!.text).toMatch(/seat reviewer policy changed/);
   });
 
   it('lapses an unapproved reviewer card once and wakes its proposer while the login is current', () => {
-    const card = launches.propose({
-      operatorId: 'user',
-      sourceSessionId: 'claude-worker',
-      requestId: randomUUID(),
-      title: 'Review #1650',
-      prompt: 'Review it',
-      configuration: config(),
-      review: target(1650),
-      lapsesAt: clock + 30 * MIN,
-      reviewerAuthSessionId: 'login',
-    });
+    const lapsing = card({ lapsesAt: clock + 30 * MIN });
     lifecycle.sweep();
-    expect(launches.get(card.proposalId, 'user').state).toBe('pending');
+    expect(launches.get(lapsing.proposalId, 'user').state).toBe('pending');
     clock += 30 * MIN;
     lifecycle.sweep();
     lifecycle.sweep();
-    expect(launches.get(card.proposalId, 'user')).toMatchObject({
+    expect(launches.get(lapsing.proposalId, 'user')).toMatchObject({
       state: 'cancelled',
       error: expect.stringMatching(/^Lapsed/),
     });
-    expect(lifecyclePorts.wake).toHaveBeenCalledTimes(1);
-    const [notice] = vi.mocked(lifecyclePorts.wake).mock.calls[0]!;
-    expect(notice.text).toContain(`card ${card.proposalId}`);
-    expect(notice.text).toMatch(/not approved within 30 minutes.+Next step: /);
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.text).toContain(`card ${lapsing.proposalId}`);
+    expect(notices()[0]!.text).toMatch(/not approved within 30 minutes.+Next step: /);
   });
 
-  it('keeps a lapse visible in diagnostics when no login can wake the proposer', () => {
-    launches.propose({
-      operatorId: 'user',
-      sourceSessionId: 'claude-worker',
-      requestId: randomUUID(),
-      title: 'Review #1650',
-      prompt: 'Review it',
-      configuration: config(),
-      review: target(1650),
-      lapsesAt: clock,
-      reviewerAuthSessionId: 'expired-login',
-    });
+  // Finding 3: an owed notice survives a logged-out lapse and a failed wake.
+  it('retries an owed notice after the operator signs in again, and after a failed wake', () => {
+    logins.clear();
+    const lapsing = card({ lapsesAt: clock });
     lifecycle.sweep();
-    expect(lifecyclePorts.wake).not.toHaveBeenCalled();
+    expect(launches.get(lapsing.proposalId, 'user').state).toBe('cancelled');
+    expect(notices()).toHaveLength(0);
     expect(log.warn).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ code: 'reviewer_card_wake_deferred', outcome: 'lapsed' }),
     );
+    // The operator signs in again; the proposer chat runs under the new login.
+    proposerLogins.set('claude-worker', 'new-login');
+    vi.mocked(lifecyclePorts.wake).mockImplementationOnce(() => {
+      throw Error('prompt store busy');
+    });
+    lifecycle.sweep();
+    expect(launches.get(lapsing.proposalId, 'user').reviewerNotice?.deliveredAt).toBeUndefined();
+    lifecycle.sweep();
+    lifecycle.sweep();
+    expect(lifecyclePorts.wake).toHaveBeenCalledTimes(2);
+    const [notice, login] = vi.mocked(lifecyclePorts.wake).mock.calls[1]!;
+    expect(login).toMatchObject({ id: 'new-login' });
+    expect(notice.text).toMatch(/has lapsed/);
+    expect(launches.get(lapsing.proposalId, 'user').reviewerNotice).toMatchObject({
+      outcome: 'lapsed',
+      deliveredAt: expect.any(Number),
+    });
   });
 
-  it('ends a reviewer once it is idle after its verdict, and stops one idle past the timeout', () => {
-    const done = autoStarted(1650);
-    launches.approve(done.proposalId, 'user', done, done.revision);
-    launches.claimStart(done.proposalId);
-    launches.markPrepared(done.proposalId, 'reviewer-a', 'prep-a');
-    queue(1660, 'claude-worker');
-    const stuck = autoStarted(1660);
-    launches.approve(stuck.proposalId, 'user', stuck, stuck.revision);
-    launches.claimStart(stuck.proposalId);
-    launches.markPrepared(stuck.proposalId, 'reviewer-b', 'prep-b');
-    runtime.set('reviewer-a', { state: 'busy', lastActivityAt: clock });
-    runtime.set('reviewer-b', { state: 'busy', lastActivityAt: clock });
-    verdicts.add('reviewer-a>claude-worker');
+  it('abandons an owed notice after its retry window with a diagnostic', () => {
+    logins.clear();
+    const lapsing = card({ lapsesAt: clock });
     lifecycle.sweep();
-    // Still writing its verdict turn: not stopped mid-turn.
+    clock += 24 * 60 * MIN + MIN;
+    lifecycle.sweep();
+    expect(launches.get(lapsing.proposalId, 'user').reviewerNotice?.abandonedAt).toBeDefined();
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ code: 'reviewer_card_notice_abandoned' }),
+    );
+  });
+
+  // Finding 5: only a delivered verdict ends a reviewer early.
+  it('ends a reviewer idle after a delivered verdict; an undelivered one waits and is reported', () => {
+    const done = autoStarted(1650);
+    running(done, 'reviewer-a');
+    queue(1660, 'claude-worker');
+    const failedSend = autoStarted(1660);
+    running(failedSend, 'reviewer-b');
+    runtime.set('reviewer-a', { state: 'busy', lastActivityAt: clock });
+    runtime.set('reviewer-b', { state: 'idle', lastActivityAt: clock });
+    verdicts.set('reviewer-a>claude-worker', 'delivered');
+    verdicts.set('reviewer-b>claude-worker', 'attempted');
+    lifecycle.sweep();
+    // a: still in its verdict turn; b: its send failed, so it is not done.
     expect(launches.liveReviewers('mitzo')).toHaveLength(2);
     runtime.set('reviewer-a', { state: 'idle', lastActivityAt: clock });
+    lifecycle.sweep();
+    expect(launches.get(done.proposalId, 'user').reviewerAutoStart?.endReason).toBe('verdict');
+    expect(launches.liveReviewers('mitzo').map((r) => r.proposalId)).toEqual([
+      failedSend.proposalId,
+    ]);
     clock += 21 * MIN;
     lifecycle.sweep();
-    expect(launches.liveReviewers('mitzo')).toHaveLength(0);
-    expect(launches.get(done.proposalId, 'user').reviewerAutoStart?.endReason).toBe('verdict');
-    expect(launches.get(stuck.proposalId, 'user').reviewerAutoStart?.endReason).toBe('idle');
-    expect(lifecyclePorts.stop).toHaveBeenCalledExactlyOnceWith('reviewer-b');
+    expect(launches.get(failedSend.proposalId, 'user').reviewerAutoStart?.endReason).toBe('idle');
+    expect(lifecyclePorts.stop).not.toHaveBeenCalled();
     expect(lifecyclePorts.resolveFyi).toHaveBeenCalledWith(done.proposalId);
-    expect(lifecyclePorts.resolveFyi).toHaveBeenCalledWith(stuck.proposalId);
+    expect(lifecyclePorts.resolveFyi).toHaveBeenCalledWith(failedSend.proposalId);
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.text).toMatch(/without a delivered verdict.+reviewer-b/);
+  });
+
+  it('stops a reviewer still running past the idle timeout', () => {
+    const stuck = autoStarted(1650);
+    running(stuck, 'reviewer-b');
+    runtime.set('reviewer-b', { state: 'busy', lastActivityAt: clock });
+    clock += 21 * MIN;
+    lifecycle.sweep();
+    expect(lifecyclePorts.stop).toHaveBeenCalledExactlyOnceWith('reviewer-b');
+    expect(launches.get(stuck.proposalId, 'user').reviewerAutoStart?.endReason).toBe('idle');
+  });
+});
+
+describe('reviewer verdict delivery receipt', () => {
+  it('counts only a provider-acknowledged message as a delivered verdict', () => {
+    const events = new EventStore(':memory:');
+    try {
+      for (const id of ['reviewer', 'proposer']) events.upsertSession({ sessionId: id });
+      const send = (text: string) =>
+        events.agentCommunication.reserve(
+          'reviewer',
+          'operator',
+          { turnId: 'turn', callId: randomUUID() },
+          { requestId: randomUUID(), recipientConversationId: 'proposer', text },
+        );
+      expect(events.agentCommunication.verdictDelivery('reviewer', 'proposer')).toBe('none');
+      const failed = send('verdict, first try');
+      events.agentCommunication.recordForHost(failed.messageId, 'failed', 'recipient_unavailable');
+      expect(events.agentCommunication.verdictDelivery('reviewer', 'proposer')).toBe('attempted');
+      const acknowledged = send('verdict, second try');
+      events.agentCommunication.recordForHost(acknowledged.messageId, 'delivered');
+      expect(events.agentCommunication.verdictDelivery('reviewer', 'proposer')).toBe('delivered');
+    } finally {
+      events.close();
+    }
   });
 });

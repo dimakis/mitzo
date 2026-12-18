@@ -34,6 +34,7 @@ export type SessionLaunchEdits = {
   configuration: SessionLaunchConfig;
 };
 export type SessionLaunchApprovalEffect = (database: Database.Database) => void;
+export type ReviewerNoticeOutcome = NonNullable<SessionLaunchRecord['reviewerNotice']>['outcome'];
 export type RetainedSessionLaunch = SessionLaunchRecord & {
   allocationId: string | null;
   commandId: string | null;
@@ -528,6 +529,46 @@ export class SessionLaunchStore {
         updatedAt: Date.now(),
       });
     });
+  }
+  /** Record the proposer notice owed for this reviewer. The same outcome is
+   * recorded once; a different later outcome replaces an undelivered one or
+   * owes a new notice. Returns the notice to deliver, or undefined if already
+   * delivered or abandoned. */
+  recordReviewerNotice(id: string, outcome: ReviewerNoticeOutcome) {
+    const record = this.mutate(id, (entry) => {
+      const previous = entry.record.reviewerNotice;
+      if (previous?.outcome === outcome) return;
+      entry.record.reviewerNotice = { outcome, recordedAt: Date.now() };
+      entry.record.revision++;
+      entry.record.updatedAt = Date.now();
+    });
+    const notice = record.reviewerNotice!;
+    return notice.deliveredAt === undefined && notice.abandonedAt === undefined
+      ? record
+      : undefined;
+  }
+  /** Close the owed notice: delivered to the proposer, or abandoned after its retry window. */
+  settleReviewerNotice(id: string, outcome: ReviewerNoticeOutcome, how: 'delivered' | 'abandoned') {
+    return this.mutate(id, (entry) => {
+      const notice = entry.record.reviewerNotice;
+      if (
+        notice?.outcome !== outcome ||
+        notice.deliveredAt !== undefined ||
+        notice.abandonedAt !== undefined
+      )
+        return;
+      notice[how === 'delivered' ? 'deliveredAt' : 'abandonedAt'] = Date.now();
+      entry.record.revision++;
+      entry.record.updatedAt = Date.now();
+    });
+  }
+  /** Reviewer notices recorded but neither delivered nor abandoned. */
+  pendingReviewerNotices(): RetainedSessionLaunch[] {
+    return this.reviewerRows(
+      `json_extract(data,'$.record.reviewerNotice.outcome') IS NOT NULL
+       AND json_extract(data,'$.record.reviewerNotice.deliveredAt') IS NULL
+       AND json_extract(data,'$.record.reviewerNotice.abandonedAt') IS NULL`,
+    );
   }
   /** Only after canonical allocation/role owners return a retained release. */
   markReleased(id: string) {

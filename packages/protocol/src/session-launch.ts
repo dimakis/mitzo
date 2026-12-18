@@ -177,6 +177,16 @@ export const SessionLaunchRecordSchema = z.strictObject({
     .optional(),
   /** A reviewer card that falls back to approval lapses (is cancelled) at this time. */
   lapsesAt: z.number().int().nonnegative().optional(),
+  /** The proposer notice owed for a reviewer that did not start or ended
+   * without a delivered verdict; retried until delivered under a current login. */
+  reviewerNotice: z
+    .strictObject({
+      outcome: z.enum(['refused', 'lapsed', 'failed', 'uncertain', 'ended_without_verdict']),
+      recordedAt: z.number().int().nonnegative(),
+      deliveredAt: z.number().int().nonnegative().optional(),
+      abandonedAt: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
   revision: z.number().int().positive(),
   state: SessionLaunchStateSchema,
   childSessionId: reference.nullable(),

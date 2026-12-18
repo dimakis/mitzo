@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   ORDINARY_COMMAND_STARTUP_TIMEOUT_MS,
   READONLY_REVIEWER_PROFILE_ID,
@@ -13,7 +14,12 @@ import { createLogger } from './logger.js';
 import type { WorkerLiveState } from './seat-pr-feed.js';
 import type { SeatStore } from './seat-store.js';
 import type { SessionLaunchAuthority, SessionLaunchService } from './session-launch-service.js';
-import type { RetainedSessionLaunch, SessionLaunchStore } from './session-launch-store.js';
+import {
+  SessionLaunchError,
+  type RetainedSessionLaunch,
+  type ReviewerNoticeOutcome,
+  type SessionLaunchStore,
+} from './session-launch-store.js';
 
 const log = createLogger('reviewer-auto-start');
 
@@ -47,7 +53,8 @@ export type ReviewerAutoStartRefusal =
   | 'same_family'
   | 'reviewer_route_unqualified'
   | 'seat_cap_reached'
-  | 'pr_reviewer_live';
+  | 'pr_reviewer_live'
+  | 'policy_changed';
 
 const REFUSALS: Record<ReviewerAutoStartRefusal, string> = {
   not_seat_worker: 'only a registered seat worker can start a reviewer without a card',
@@ -60,6 +67,7 @@ const REFUSALS: Record<ReviewerAutoStartRefusal, string> = {
     'the seat reviewer account is not a Local Mac Codex account, where read-only enforcement is qualified',
   seat_cap_reached: "the seat's live reviewer limit is reached",
   pr_reviewer_live: 'an auto-started reviewer for this PR is still live',
+  policy_changed: 'the seat reviewer policy changed while this proposal was resolved',
 };
 
 export type ReviewerAutoStartDecision =
@@ -242,10 +250,16 @@ export function reviewerNoticeRequestId(proposalId: string, outcome: string): st
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-export type ReviewerCardOutcome = 'refused' | 'lapsed' | 'failed' | 'uncertain';
+export type ReviewerCardOutcome = ReviewerNoticeOutcome;
+
+/** An owed proposer notice is retried each sweep for this long, then abandoned (logged). */
+export const REVIEWER_NOTICE_RETRY_MS = 24 * 60 * 60_000;
 
 export function reviewerCardNotice(
-  record: Pick<RetainedSessionLaunch, 'proposalId' | 'review' | 'error' | 'lapsesAt' | 'createdAt'>,
+  record: Pick<
+    RetainedSessionLaunch,
+    'proposalId' | 'review' | 'error' | 'lapsesAt' | 'createdAt' | 'childSessionId'
+  > & { reviewerAutoStart?: { idleMinutes: number } },
   outcome: ReviewerCardOutcome,
   autoStarted = false,
 ): string {
@@ -268,15 +282,40 @@ export function reviewerCardNotice(
     case 'failed':
       return `${card} did not start: ${record.error ?? 'startup failed'}. Next step: tell the seat's current term; propose again with a new requestId only after it confirms.`;
     case 'uncertain':
-      return `${card} may or may not have started: ${record.error ?? 'startup is unconfirmed'}. Next step: do not propose a replacement; ask the operator to check the card and recover it.`;
+      return `${card} may or may not have started: ${record.error ?? 'startup is unconfirmed'}. It still counts as this PR's live reviewer. Next step: do not propose a replacement; ask the operator to check the card and recover it.`;
+    case 'ended_without_verdict':
+      return `${card} ended after ${record.reviewerAutoStart?.idleMinutes ?? 'its'} idle minutes without a delivered verdict to you. Next step: read its chat ${record.childSessionId ?? '(unknown)'} for any findings; propose a new reviewer with a new requestId if the review is incomplete.`;
   }
+}
+
+/** Whether a reviewer's retained configuration is still the seat's policy. */
+export function reviewerPolicyMatches(
+  policy: SeatReviewerAutoStartPolicy | null | undefined,
+  configuration: SessionLaunchConfig,
+): boolean {
+  if (!policy) return false;
+  const expected = reviewerLaunchConfig(policy);
+  return (
+    isDeepStrictEqual(expected.runtime.account, configuration.runtime.account) &&
+    isDeepStrictEqual(expected.runtime.accountReference, configuration.runtime.accountReference) &&
+    isDeepStrictEqual(expected.runtime.agentProfile, configuration.runtime.agentProfile) &&
+    expected.mode === configuration.mode
+  );
 }
 
 export interface ReviewerLifecyclePorts {
   launches: Pick<SessionLaunchService, 'approve'> & {
     store: Pick<
       SessionLaunchStore,
-      'get' | 'cancel' | 'liveReviewers' | 'lapsedReviewCards' | 'lapse' | 'endReviewer'
+      | 'get'
+      | 'cancel'
+      | 'liveReviewers'
+      | 'lapsedReviewCards'
+      | 'lapse'
+      | 'endReviewer'
+      | 'recordReviewerNotice'
+      | 'settleReviewerNotice'
+      | 'pendingReviewerNotices'
     >;
   };
   owner: string;
@@ -286,8 +325,13 @@ export interface ReviewerLifecyclePorts {
     signal: AbortSignal,
     action: (authority: SessionLaunchAuthority) => Promise<T>,
   ): Promise<T>;
+  /** The seat's current reviewer policy (the startup fence). */
+  seatPolicy(seatId: string): SeatReviewerAutoStartPolicy | null | undefined;
   /** The login, only while it is still current. */
   currentLogin(authSessionId: string): AuthSession | undefined;
+  /** The current login of the proposer chat's live runtime, used when the
+   * proposing login has ended (for example after the operator signs in again). */
+  proposerLogin(chatId: string): AuthSession | undefined;
   /** Queue a Mitzo notice to a chat (SessionPromptStore.notice). */
   wake(raw: { requestId: string; sessionId: string; text: string }, auth: AuthSession): void;
   /** Operator FYI for an auto-started reviewer (Needs you, linked to the proposer). */
@@ -301,8 +345,8 @@ export interface ReviewerLifecyclePorts {
   resolveFyi(proposalId: string): void;
   /** Live runtime state of a chat. */
   state(chatId: string): WorkerLiveState;
-  /** Whether the reviewer (a new chat) has sent the proposer an agent message. */
-  verdictSent(reviewerChatId: string, proposerChatId: string): boolean;
+  /** The reviewer's (a new chat's) verdict delivery to its proposer. */
+  verdict(reviewerChatId: string, proposerChatId: string): 'none' | 'attempted' | 'delivered';
   /** Stop a running turn. */
   stop(chatId: string): void;
   changed(sessionId: string): void;
@@ -322,19 +366,29 @@ export class ReviewerLifecycle {
   }
 
   /** Start an auto-started reviewer's retained proposal in the background,
-   * under the proposer's operator login. The proposer is told if it does not
-   * start; the operator gets an FYI if it does. */
+   * under the proposer's operator login. The seat policy it was resolved from
+   * is fenced before startup and again inside the approval transaction. The
+   * proposer is told if it does not start; the operator gets an FYI when a
+   * chat exists. An uncertain start keeps its slot until it is reconciled. */
   async start(record: RetainedSessionLaunch, auth: AuthSession): Promise<RetainedSessionLaunch> {
+    const seatId = record.reviewerAutoStart?.seatId;
     const fields = {
       proposalId: record.proposalId,
       sourceSessionId: record.sourceSessionId,
-      seatId: record.reviewerAutoStart?.seatId,
+      seatId,
+    };
+    const fence = () => {
+      if (!seatId || !reviewerPolicyMatches(this.ports.seatPolicy(seatId), record.configuration))
+        throw new SessionLaunchError(
+          'the seat reviewer policy changed before startup; propose the reviewer again',
+        );
     };
     const signal = AbortSignal.timeout(
       this.ports.startupTimeoutMs ?? ORDINARY_COMMAND_STARTUP_TIMEOUT_MS,
     );
     let result: RetainedSessionLaunch;
     try {
+      fence();
       result = await this.ports.withAuthority(auth, signal, (authority) =>
         this.ports.launches.approve(
           record.proposalId,
@@ -342,6 +396,7 @@ export class ReviewerLifecycle {
           { title: record.title, prompt: record.prompt, configuration: record.configuration },
           record.revision,
           authority,
+          fence,
         ),
       );
     } catch (err) {
@@ -360,31 +415,44 @@ export class ReviewerLifecycle {
           this.guard('reviewer_cancel_failed', fields, () =>
             this.ports.launches.store.cancel(result.proposalId, this.ports.owner, result.revision),
           ) ?? result;
-      const outcome: ReviewerCardOutcome = result.state === 'uncertain' ? 'uncertain' : 'failed';
-      this.endAndNotify(
-        { ...result, error: result.error ?? 'its startup was refused' },
-        outcome,
-        auth,
-      );
+      const reason = err instanceof SessionLaunchError ? err.message : 'its startup was refused';
+      this.settleStart({ ...result, error: result.error ?? reason }, auth, fields);
       return result;
     } finally {
       this.changed(record.sourceSessionId);
     }
-    if (result.state === 'failed' || result.state === 'uncertain') {
-      this.endAndNotify(result, result.state, auth);
-      return result;
-    }
+    this.settleStart(result, auth, fields);
+    return result;
+  }
+
+  /** Failed and cancelled starts free their slot; anything that may have
+   * allocated (uncertain, or still starting) keeps it and stays monitored. */
+  private settleStart(
+    result: RetainedSessionLaunch,
+    auth: AuthSession,
+    fields: Record<string, unknown>,
+  ) {
+    const ended = result.state === 'failed' || result.state === 'cancelled';
+    if (ended)
+      this.guard('reviewer_end_failed', fields, () =>
+        this.ports.launches.store.endReviewer(result.proposalId, 'start_failed'),
+      );
     if (result.childSessionId) {
       this.changed(result.childSessionId);
-      this.guard('reviewer_fyi_failed', fields, () =>
-        this.ports.fyi({
-          proposalId: result.proposalId,
-          sessionId: result.childSessionId!,
-          relatedSessionId: result.sourceSessionId,
-          title: `Reviewer started for ${result.review!.repository}#${result.review!.pullRequest}`,
-          body: `A worker started a read-only reviewer without a card (seat ${result.reviewerAutoStart!.seatId}). It stops after its verdict or when idle. Open it to watch or stop it.`,
-        }),
-      );
+      if (!ended)
+        this.guard('reviewer_fyi_failed', fields, () =>
+          this.ports.fyi({
+            proposalId: result.proposalId,
+            sessionId: result.childSessionId!,
+            relatedSessionId: result.sourceSessionId,
+            title: `Reviewer started for ${result.review!.repository}#${result.review!.pullRequest}`,
+            body: `A worker started a read-only reviewer without a card (seat ${result.reviewerAutoStart!.seatId}). It stops after its verdict or when idle. Open it to watch or stop it.`,
+          }),
+        );
+    }
+    if (ended || result.state === 'uncertain' || result.state === 'starting') {
+      this.cardEnded(result, ended ? 'failed' : 'uncertain', auth);
+      return;
     }
     log.info('Auto-started reviewer started', {
       code: 'reviewer_auto_started',
@@ -393,35 +461,57 @@ export class ReviewerLifecycle {
       childSessionId: result.childSessionId,
       state: result.state,
     });
-    return result;
   }
 
-  /** A reviewer card that will not start: wake its proposer. */
+  /** A reviewer that did not start or ended without a delivered verdict: the
+   * proposer is owed a notice. It is recorded first, then delivered now or by a
+   * later sweep once a current login can wake the proposer. */
   cardEnded(record: RetainedSessionLaunch, outcome: ReviewerCardOutcome, auth?: AuthSession) {
     if (!record.review) return;
-    const login =
-      auth ??
-      (record.reviewerAuthSessionId
-        ? this.guard('reviewer_login_lookup_failed', { proposalId: record.proposalId }, () =>
-            this.ports.currentLogin(record.reviewerAuthSessionId!),
-          )
-        : undefined);
     const fields = {
       proposalId: record.proposalId,
       sourceSessionId: record.sourceSessionId,
       outcome,
     };
+    const owed = this.guard('reviewer_card_notice_record_failed', fields, () =>
+      this.ports.launches.store.recordReviewerNotice(record.proposalId, outcome),
+    );
+    if (owed) this.deliver({ ...owed, error: record.error ?? owed.error }, outcome, auth, false);
+  }
+
+  private deliver(
+    record: RetainedSessionLaunch,
+    outcome: ReviewerCardOutcome,
+    auth: AuthSession | undefined,
+    retry: boolean,
+  ) {
+    const fields = {
+      proposalId: record.proposalId,
+      sourceSessionId: record.sourceSessionId,
+      outcome,
+    };
+    const login =
+      auth ??
+      this.guard('reviewer_login_lookup_failed', fields, () =>
+        record.reviewerAuthSessionId
+          ? this.ports.currentLogin(record.reviewerAuthSessionId)
+          : undefined,
+      ) ??
+      this.guard('reviewer_login_lookup_failed', fields, () =>
+        this.ports.proposerLogin(record.sourceSessionId),
+      );
     if (!login) {
-      // Nothing can wake a chat without a current login; the card itself stays
-      // visible in the proposer's chat until the operator signs in again.
-      log.warn('Reviewer card outcome not delivered: no current operator login', {
+      // Nothing can wake a chat without a current login. The notice stays owed
+      // and each sweep retries it once the operator signs in again.
+      const level = retry ? 'debug' : 'warn';
+      log[level]('Reviewer card outcome not delivered yet: no current operator login', {
         code: 'reviewer_card_wake_deferred',
         stage: 'reviewer_card_notice',
         ...fields,
       });
       return;
     }
-    const delivered = this.guard('reviewer_card_wake_failed', fields, () => {
+    const woken = this.guard('reviewer_card_wake_failed', fields, () => {
       this.ports.wake(
         {
           requestId: reviewerNoticeRequestId(record.proposalId, outcome),
@@ -432,16 +522,20 @@ export class ReviewerLifecycle {
       );
       return true;
     });
-    if (delivered)
-      log.info('Reviewer card outcome delivered to its proposer', {
-        code: 'reviewer_card_proposer_woken',
-        stage: 'reviewer_card_notice',
-        ...fields,
-      });
+    if (!woken) return;
+    this.guard('reviewer_card_notice_settle_failed', fields, () =>
+      this.ports.launches.store.settleReviewerNotice(record.proposalId, outcome, 'delivered'),
+    );
+    log.info('Reviewer card outcome delivered to its proposer', {
+      code: 'reviewer_card_proposer_woken',
+      stage: 'reviewer_card_notice',
+      retry,
+      ...fields,
+    });
   }
 
-  /** One pass: lapse unapproved reviewer cards, end reviewers after their
-   * verdict or idle timeout. */
+  /** One pass: lapse unapproved reviewer cards; end reviewers after a
+   * delivered verdict or the idle timeout; retry owed proposer notices. */
   sweep(): void {
     const now = this.now();
     const store = this.ports.launches.store;
@@ -465,17 +559,15 @@ export class ReviewerLifecycle {
       const child = reviewer.childSessionId;
       if (!reviewer.reviewerAutoStart) continue;
       if (!child) {
-        // A start this process lost (for example to a restart) never reports;
-        // after the idle period it frees its slot and the proposer is told.
+        // A start that never reported a chat (for example lost to a restart) may
+        // still have allocated: it keeps its slot until the operator reconciles
+        // it, and the proposer is told once.
         const { startedAt, idleMinutes } = reviewer.reviewerAutoStart;
-        if (now - startedAt < idleMinutes * 60_000) continue;
-        this.guard('reviewer_end_failed', { proposalId: reviewer.proposalId }, () =>
-          store.endReviewer(reviewer.proposalId, 'start_failed'),
-        );
-        this.cardEnded(
-          { ...reviewer, error: reviewer.error ?? 'its startup never reported a chat' },
-          'uncertain',
-        );
+        if (now - startedAt >= idleMinutes * 60_000 && !reviewer.reviewerNotice)
+          this.cardEnded(
+            { ...reviewer, error: reviewer.error ?? 'its startup never reported a chat' },
+            'uncertain',
+          );
         continue;
       }
       const fields = {
@@ -486,14 +578,15 @@ export class ReviewerLifecycle {
       this.guard('reviewer_sweep_failed', fields, () => {
         const state = this.ports.state(child);
         const busy = state.state === 'busy';
-        const verdict = this.ports.verdictSent(child, reviewer.sourceSessionId);
+        const verdict = this.ports.verdict(child, reviewer.sourceSessionId);
         const idleMs = reviewer.reviewerAutoStart!.idleMinutes * 60_000;
         const quiet =
           now - Math.max(state.lastActivityAt ?? 0, reviewer.reviewerAutoStart!.startedAt);
-        const reason = verdict && !busy ? 'verdict' : quiet >= idleMs ? 'idle' : undefined;
+        const reason =
+          verdict === 'delivered' && !busy ? 'verdict' : quiet >= idleMs ? 'idle' : undefined;
         if (!reason) return;
         if (busy) this.ports.stop(child);
-        store.endReviewer(reviewer.proposalId, reason);
+        const ended = store.endReviewer(reviewer.proposalId, reason);
         this.guard('reviewer_fyi_resolve_failed', fields, () =>
           this.ports.resolveFyi(reviewer.proposalId),
         );
@@ -502,10 +595,33 @@ export class ReviewerLifecycle {
           code: 'reviewer_auto_stopped',
           stage: 'reviewer_sweep',
           reason,
+          verdict,
           stoppedTurn: busy,
           ...fields,
         });
+        // Its verdict never reached the proposer (none, or a failed send).
+        if (verdict !== 'delivered') this.cardEnded(ended, 'ended_without_verdict');
       });
+    }
+    const owed = this.guard('reviewer_notice_read_failed', {}, () =>
+      store.pendingReviewerNotices(),
+    );
+    for (const record of owed ?? []) {
+      const notice = record.reviewerNotice!;
+      const fields = { proposalId: record.proposalId, outcome: notice.outcome };
+      if (now - notice.recordedAt >= REVIEWER_NOTICE_RETRY_MS) {
+        this.guard('reviewer_card_notice_settle_failed', fields, () =>
+          store.settleReviewerNotice(record.proposalId, notice.outcome, 'abandoned'),
+        );
+        log.warn('Reviewer card outcome abandoned: no current login reached its proposer', {
+          code: 'reviewer_card_notice_abandoned',
+          stage: 'reviewer_card_notice',
+          sourceSessionId: record.sourceSessionId,
+          ...fields,
+        });
+        continue;
+      }
+      this.deliver(record, notice.outcome, undefined, true);
     }
   }
 
@@ -518,17 +634,6 @@ export class ReviewerLifecycle {
   close() {
     if (this.clock) clearInterval(this.clock);
     this.clock = undefined;
-  }
-
-  private endAndNotify(
-    record: RetainedSessionLaunch,
-    outcome: ReviewerCardOutcome,
-    auth: AuthSession,
-  ) {
-    this.guard('reviewer_end_failed', { proposalId: record.proposalId }, () =>
-      this.ports.launches.store.endReviewer(record.proposalId, 'start_failed'),
-    );
-    this.cardEnded(record, outcome, auth);
   }
 
   private readOr(record: RetainedSessionLaunch): RetainedSessionLaunch {

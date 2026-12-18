@@ -198,7 +198,7 @@ export const SeatReviewerAutoStartPolicy = z.strictObject({
     model: z.string().min(1).max(200).regex(/^\S+$/),
     reasoningEffort: z.string().min(1).max(200).regex(/^\S+$/).nullable().optional(),
   }),
-  maxConcurrent: z.number().int().min(1).max(5).default(3),
+  maxConcurrent: z.number().int().min(1).max(3).default(3),
   idleMinutes: z.number().int().min(5).max(240).default(30),
   cardLapseMinutes: z
     .number()

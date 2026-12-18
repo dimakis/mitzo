@@ -225,16 +225,22 @@ export class AgentCommunicationStore {
       throw Error('Conversation is not authorized for this agent message');
     return message;
   }
-  /** Whether `sender` has reserved any message to `recipient` (an auto-started
-   * reviewer's verdict). Indexed by the sender's unique request key. */
-  hasSentTo(sender: string, recipient: string): boolean {
+  /** An auto-started reviewer's verdict to `recipient`: `delivered` once any
+   * message was acknowledged by the recipient's provider, `attempted` when
+   * messages were reserved but none is delivered (queued, failed, uncertain or
+   * unavailable), `none` otherwise. */
+  verdictDelivery(sender: string, recipient: string): 'none' | 'attempted' | 'delivered' {
     id.parse(sender);
     id.parse(recipient);
-    return !!this.db
+    const rows = this.db
       .prepare(
-        'SELECT 1 FROM agent_communication_messages WHERE sender_id=? AND recipient_id=? LIMIT 1',
+        'SELECT data FROM agent_communication_messages WHERE sender_id=? AND recipient_id=? ORDER BY sequence LIMIT 50',
       )
-      .get(sender, recipient);
+      .all(sender, recipient) as { data: string }[];
+    if (!rows.length) return 'none';
+    return rows.some((row) => Retained.parse(JSON.parse(row.data)).message.status === 'delivered')
+      ? 'delivered'
+      : 'attempted';
   }
   inbox(conversationId: string, after = 0) {
     id.parse(conversationId);

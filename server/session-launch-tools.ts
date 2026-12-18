@@ -214,24 +214,49 @@ export async function proposeReviewer(args: {
           detail: 'reviewer auto-start is unavailable on this server',
         };
   let decision = decide();
-  if (decision.eligible && runtime) {
-    const route = await resolveSessionLaunchProposalRoute(reviewerLaunchConfig(decision.policy), {
-      scope: 'session',
-      targetSupplied: true,
-    });
+  // The route is resolved from one policy across an await. The write below
+  // requires the fresh decision to hold that same seat and policy; a policy
+  // replaced meanwhile is resolved again (bounded), never started from the old one.
+  for (let attempt = 0; decision.eligible && runtime && attempt < 2; attempt++) {
+    const resolvedFrom = decision;
+    const route = await resolveSessionLaunchProposalRoute(
+      reviewerLaunchConfig(resolvedFrom.policy),
+      { scope: 'session', targetSupplied: true },
+    );
     args.assertCurrent();
-    // Caps are rechecked after the route read, with no await before the write.
-    const fresh = route.blocker ? decision : decide();
-    if (route.blocker)
+    if (route.blocker) {
       decision = {
         eligible: false,
         reason: 'reviewer_route_unqualified',
         detail: route.blocker,
-        seatId: decision.seatId,
-        policy: decision.policy,
+        seatId: resolvedFrom.seatId,
+        policy: resolvedFrom.policy,
       };
-    else if (!fresh.eligible) decision = fresh;
-    else {
+      break;
+    }
+    // Caps and policy are rechecked after the route read, with no await before the write.
+    const fresh = decide();
+    if (!fresh.eligible) {
+      decision = fresh;
+      break;
+    }
+    if (
+      fresh.seatId !== resolvedFrom.seatId ||
+      !isDeepStrictEqual(fresh.policy, resolvedFrom.policy)
+    ) {
+      decision =
+        attempt === 0
+          ? fresh
+          : {
+              eligible: false,
+              reason: 'policy_changed',
+              detail: 'the seat reviewer policy kept changing while this proposal was resolved',
+              seatId: fresh.seatId,
+              policy: fresh.policy,
+            };
+      continue;
+    }
+    {
       const record = store.propose({
         ...retained,
         prompt: reviewerPrompt({

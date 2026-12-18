@@ -1522,7 +1522,13 @@ const reviewerLifecycle = new ReviewerLifecycle({
   fyi: recordReviewerAutoStartNotification,
   resolveFyi: resolveReviewerAutoStartNotification,
   state: (chatId) => seatRuntimeViews.retirementPorts.state(chatId),
-  verdictSent: (reviewer, proposer) => eventStore.agentCommunication.hasSentTo(reviewer, proposer),
+  verdict: (reviewer, proposer) =>
+    eventStore.agentCommunication.verdictDelivery(reviewer, proposer),
+  seatPolicy: (seatId) => seatStore.seat(seatId).reviewerAutoStart,
+  proposerLogin: (chatId) => {
+    const id = registry.findBySessionId(chatId)?.session.ordinaryRuntimeOwner?.authSessionId;
+    return id ? authenticatedOperatorSession(id) : undefined;
+  },
   stop: (chatId) => {
     const found = registry.findBySessionId(chatId);
     if (!found) return;

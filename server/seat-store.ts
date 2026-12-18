@@ -576,7 +576,7 @@ export class SeatStore {
     if (!parsed.success)
       throw new SeatError(
         'seat_invalid',
-        'Reviewer auto-start needs an account {accountId, provider, profileRevision, model}, at most 5 concurrent reviewers, 5 to 240 idle minutes and a card lapse of 5 minutes to 1 day',
+        'Reviewer auto-start needs an account {accountId, provider, profileRevision, model}, at most 3 concurrent reviewers, 5 to 240 idle minutes and a card lapse of 5 minutes to 1 day',
         { field: 'reviewerAutoStart' },
       );
     return JSON.stringify(parsed.data);

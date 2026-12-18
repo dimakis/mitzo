@@ -1201,7 +1201,10 @@ while nobody was told. Code: `server/reviewer-auto-start.ts`.
   Codex host New chat uses for it, Auto mode and the built-in profile
   `mitzo-readonly-reviewer` (`packages/protocol/src/readonly-reviewer-profile.ts`).
   The caller's runtime overrides are ignored. The host prepends the scope and
-  the reply address to the caller's brief.
+  the reply address to the caller's brief. The proposal is written only if a
+  fresh decision after the route read holds the same seat policy (a replaced
+  policy is resolved again, then refused as `policy_changed`), and startup
+  re-checks that policy before and inside the approval transaction.
 - **Read-only enforcement.** The profile's tool selection is bound to the chat
   at startup and cannot change: Read, GitHubRead (GET only), PrStatus,
   AgentCommunication, ReadToolOutput and AskUserQuestion. Without Bash, Write
@@ -1210,18 +1213,23 @@ while nobody was told. Code: `server/reviewer-auto-start.ts`.
   are not selected. Auto mode admits the verdict send (Ask would refuse it).
   A Claude reviewer is not yet qualified (GitHubRead is not on the Claude SDK
   route), so a Codex-authored PR keeps the card.
-- **Bounds.** At most `maxConcurrent` live reviewers per seat (default 3) and
-  one per PR. A 60 s sweep ends a reviewer once it is idle after sending its
-  proposer an agent message (`verdict`), or stops and ends one quiet for
-  `idleMinutes` (default 30). Each start raises a Needs you FYI linked to the
-  proposer; it resolves when the reviewer ends. The operator stops a reviewer
-  from its chat like any other.
+- **Bounds.** At most `maxConcurrent` live reviewers per seat (1 to 3, default 3) and one per PR. A start that failed or was refused before allocation frees
+  its slot; an uncertain start (or one that never reported a chat) may have a
+  running child, so it keeps its slot and stays monitored until the operator
+  reconciles it. A 60 s sweep ends a reviewer once it is idle after a verdict
+  its proposer's runtime acknowledged (`delivered`), or stops and ends one quiet
+  for `idleMinutes` (default 30); ending without a delivered verdict tells the
+  proposer (`ended_without_verdict`). Each start raises a Needs you FYI linked
+  to the proposer; it resolves when the reviewer ends. The operator stops a
+  reviewer from its chat like any other.
 - **Cards that never start.** Every reviewer card keeps its review target. When
   the operator cancels it, when startup fails or is uncertain, and when a seat
   worker's card is not approved within `cardLapseMinutes` (default 30; it is
-  then cancelled), the proposer gets a Mitzo notice with the card id, the
-  reason and the next step. Without a current operator login the notice is
-  deferred and logged (`reviewer_card_wake_deferred`).
+  then cancelled), the proposer is owed a Mitzo notice with the card id, the
+  reason and the next step (`reviewerNotice` on the request). It is delivered
+  under the proposing login or the proposer chat's current login; without one
+  (`reviewer_card_wake_deferred`) or after a failed wake, each sweep retries it
+  for 24 hours, then abandons it with `reviewer_card_notice_abandoned`.
 - **Configure.** `PATCH /api/seats/:id` with `reviewerAutoStart:
 {account: {accountId, provider, profileRevision, model, reasoningEffort?},
 maxConcurrent?, idleMinutes?, cardLapseMinutes?}` (use an account listed by

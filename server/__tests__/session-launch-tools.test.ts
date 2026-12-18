@@ -32,7 +32,10 @@ const host = vi.hoisted(() => {
     { account: accounts.enmaas, harness: 'codex', targetId: 'host-mac-codex', modes },
     { account: accounts.claude, harness: 'claude-sdk', targetId: 'host-mac-vertex', modes },
   ];
-  return { ref, accounts, routes };
+  // Runs during route resolution (an await in production): a test seam for
+  // seat policy changes that race a proposal.
+  const inventoryRead = { hook: undefined as (() => void) | undefined };
+  return { ref, accounts, routes, inventoryRead };
 });
 vi.mock('../account-profiles.js', () => ({
   loadAccountProfiles: () => ({
@@ -45,6 +48,7 @@ vi.mock('../account-profiles.js', () => ({
 }));
 vi.mock('../ordinary-local-codex-entry.js', () => ({
   ordinaryRepositoryRuntimeInventory: (location: string, harness: string) => {
+    host.inventoryRead.hook?.();
     if (location !== 'local') throw Error('unavailable');
     return { result: { routes: host.routes.filter((route) => route.harness === harness) } };
   },
@@ -675,5 +679,47 @@ describe('StartSession reviewer proposals', () => {
     expect(proposed.reviewerAutoStart).toBeUndefined();
     expect(start).not.toHaveBeenCalled();
     expect(result.autoStart).toMatchObject({ started: false, reason: 'not_seat_worker' });
+  });
+
+  // Codex review of b30cbeb4d, finding 2: the route is resolved across an await
+  // from one policy; a policy replaced meanwhile must not start the old account.
+  describe('a seat policy replaced while the route resolves', () => {
+    afterEach(() => {
+      host.inventoryRead.hook = undefined;
+    });
+    const replaceWith = (model: string) =>
+      seats.updateSeat('mitzo', {
+        reviewerAutoStart: { ...policy, account: { ...policy.account, model } },
+      });
+
+    it('resolves again and starts the replacement policy', async () => {
+      seats.updateSeat('mitzo', { reviewerAutoStart: policy });
+      host.inventoryRead.hook = () => {
+        host.inventoryRead.hook = undefined;
+        replaceWith('gpt-replacement');
+      };
+      const f = fixture();
+      await f.tools.execute(caller, new AbortController().signal, call);
+      const proposed = f.store.propose.mock.calls.at(-1)![0];
+      expect(proposed.configuration.runtime.account.model).toBe('gpt-replacement');
+      expect(start).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls back to the card when the policy keeps changing', async () => {
+      seats.updateSeat('mitzo', { reviewerAutoStart: policy });
+      let model = 0;
+      host.inventoryRead.hook = () => replaceWith(`gpt-${++model}`);
+      const f = fixture();
+      const result = (await f.tools.execute(
+        caller,
+        new AbortController().signal,
+        call,
+      )) as unknown as { autoStart: { started: boolean; reason: string } };
+      const proposed = f.store.propose.mock.calls.at(-1)![0];
+      expect(proposed.reviewerAutoStart).toBeUndefined();
+      expect(proposed.configuration.runtime.account.accountId).toBe('claude');
+      expect(start).not.toHaveBeenCalled();
+      expect(result.autoStart).toMatchObject({ started: false, reason: 'policy_changed' });
+    });
   });
 });
