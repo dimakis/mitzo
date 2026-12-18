@@ -301,7 +301,7 @@ async function syncFileAndDirectory(
     log.info('SDK session history sync unavailable after modality repair', {
       code: 'model_input_history_sync_unavailable',
       stage: 'history_repair',
-      target: kind,
+      targetKind: kind,
       sdkSessionId,
       correlationId,
       causeType: error instanceof Error ? error.name : typeof error,

@@ -233,14 +233,23 @@ describe('repairSdkSessionHistory', () => {
   });
 
   it('fails the read-only pre-scan loudly on an unreadable candidate line, leaving the original intact', async () => {
+    const { chmod } = await import('node:fs/promises');
     await writeHistory([assistantTurn(), '{not json at all "type":"image"']);
-    await expect(
-      repairSdkSessionHistory({
-        sdkSessionId: 'session-1',
-        cwd: '/Users/demo/repo',
-        configDirectory: root,
-      }),
-    ).rejects.toThrow(/could not be prepared for this model/);
+    await chmod(projectDir, 0o500);
+    try {
+      // A write pass would fail EACCES creating its temp file here; only the
+      // read-only pre-scan can reach the parse error first, so this asserts
+      // which stage failed, not just that something did.
+      await expect(
+        repairSdkSessionHistory({
+          sdkSessionId: 'session-1',
+          cwd: '/Users/demo/repo',
+          configDirectory: root,
+        }),
+      ).rejects.toThrow(/could not be prepared for this model/);
+    } finally {
+      await chmod(projectDir, 0o700);
+    }
     // The failure happens before any temp file or backup exists.
     const lines = (await readFile(sessionFile(), 'utf8')).trim().split('\n');
     expect(JSON.parse(lines[0]).message.content[0].type).toBe('text');
