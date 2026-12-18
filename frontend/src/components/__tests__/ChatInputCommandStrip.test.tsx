@@ -150,14 +150,23 @@ describe('ChatInput command strip', () => {
       />,
     );
     // Primary running controls are on the bar (Stop) and pills (Steer/Queue)
-    expect(screen.getByRole('button', { name: 'Stop generation' }).closest('.composer-bar') || screen.getByRole('button', { name: 'Stop generation' }).closest('.chat-input')).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Stop generation' }).closest('.composer-bar') ||
+        screen.getByRole('button', { name: 'Stop generation' }).closest('.chat-input'),
+    ).toBeTruthy();
     expect(screen.getByTestId('composer-steer')).toBeTruthy();
     expect(screen.getByTestId('composer-queue')).toBeTruthy();
     // Secondary running controls live in the sheet
     fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
-    expect(screen.getByRole('button', { name: 'Open session tray' }).closest('.composer-sheet')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Record voice message' }).closest('.composer-sheet')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Workspace details' }).closest('.composer-sheet')).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Open session tray' }).closest('.composer-sheet'),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Record voice message' }).closest('.composer-sheet'),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Workspace details' }).closest('.composer-sheet'),
+    ).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Workspace details' }));
     expect(screen.getByText('session/123abc')).toBeTruthy();
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(
