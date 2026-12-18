@@ -1940,21 +1940,12 @@ function ChatInputContent({
           onClose={() => setTimerScope(null)}
         />
       )}
-      {/* Sheet always in DOM so legacy tests find context/terminal even when visually closed; offscreen when closed keeps a11y */}
+      {/* Sheet always in DOM so legacy tests find context/terminal even when visually closed; hidden overlay must not block clicks */}
       <div
         className="composer-sheet-overlay"
-        style={
-          sheetOpen
-            ? undefined
-            : {
-                position: 'absolute',
-                left: '-9999px',
-                top: 'auto',
-                width: 1,
-                height: 1,
-                overflow: 'hidden',
-              }
-        }
+        hidden={!sheetOpen}
+        aria-hidden={!sheetOpen || undefined}
+        style={sheetOpen ? undefined : { display: 'none' }}
         onClick={(e) => {
           if (e.target === e.currentTarget) closeSheet();
         }}
