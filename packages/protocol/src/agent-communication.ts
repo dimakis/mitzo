@@ -11,6 +11,29 @@ export const AgentMessageSendSchema = z.strictObject({
     .refine((text) => text.trim().length > 0),
   replyTo: z.uuid().optional(),
 });
+/** Why a receipt ended failed or uncertain, beneath its outer `reason` stage
+ * (for example `before_provider_submission`). Bounded constants only: private
+ * provider errors stay in the host's internal diagnostics. */
+export const AgentMessageCauseSchema = z.enum([
+  /** The busy turn the steer targeted ended before the input reached stdin. */
+  'stale_target',
+  /** The sender's chat, login, tool policy or owner changed. */
+  'sender_authority_changed',
+  /** The recipient's owner or operator login changed. */
+  'recipient_owner_changed',
+  'recipient_unavailable',
+  'recipient_stopped',
+  /** The sender's tool call or the recipient session was cancelled. */
+  'aborted',
+  /** The recipient's native process or query ended before it acknowledged the input. */
+  'query_ended',
+  /** A native command failed with positive evidence that it was never dispatched. */
+  'command_failed_before_dispatch',
+  /** The guarded next-input fallback after a stale target could not be admitted. */
+  'fallback_admission_failed',
+  'unclassified',
+]);
+export type AgentMessageCause = z.infer<typeof AgentMessageCauseSchema>;
 export const AgentMessageSchema = z.strictObject({
   messageId: z.uuid(),
   commandId: id,
@@ -28,6 +51,8 @@ export const AgentMessageSchema = z.strictObject({
       'before_provider_submission',
     ])
     .nullable(),
+  /** Specific cause; absent on receipts recorded before causes were retained. */
+  cause: AgentMessageCauseSchema.nullable().optional(),
   sequence: z.number().int().positive().safe(),
   createdAt: z.number().int().nonnegative().optional(),
 });

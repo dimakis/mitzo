@@ -516,6 +516,8 @@ export interface ServiceHealthPayload {
 /** Optional logger interface — keeps the protocol package free of server dependencies. */
 export interface EventStoreLogger {
   info(msg: string, meta?: Record<string, unknown>): void;
+  /** Unexpected failures; loggers without it report through info. */
+  warn?(msg: string, meta?: Record<string, unknown>): void;
 }
 
 export interface StoredEvent {
