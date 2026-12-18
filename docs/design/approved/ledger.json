@@ -281,7 +281,7 @@
           "approval": {
             "thread": "01a14b56-e8c7-7e21-aafb-e9b5b63ae917",
             "quote": "Fine. That works. Implement this and only this.",
-            "scope": "Replace the binary priority affordance with a 1–10 selector in the existing item header and show the selected value as a compact P<n> badge in the existing Work tree. Preserve the rest of the approved Telos interface."
+            "scope": "Replace the binary priority affordance with a 1\u201310 selector in the existing item header and show the selected value as a compact P<n> badge in the existing Work tree. Preserve the rest of the approved Telos interface."
           },
           "references": [
             {
@@ -471,7 +471,7 @@
           "approvedOn": "2026-10-16",
           "approval": {
             "thread": "01a13ea4-6c32-7af0-b635-c3f5f56aecb5",
-            "quote": "Looks decent. Let’s update telos and give a handover to start",
+            "quote": "Looks decent. Let\u2019s update telos and give a handover to start",
             "scope": "Fresh ordinary agent setup, reviewed joining brief, compact participant header, one Agents view and shared composer. Existing-chat import removed; Fork remains separate. Canonical Telos approval d2b5bce4090c39a595457335763271b5 revision 1."
           },
           "references": [
@@ -487,7 +487,7 @@
           "invariants": [
             "Ordinary chat first, compact participant header, one Agents dialog and the existing shared composer with stable recipient attribution.",
             "Add agent is fresh editable setup with Agent, name, Account/Model/Thinking, Mac host then OpenShell runtime choices, real repository and full or selected starting context.",
-            "Add agent retains Cancel and Fresh session · starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
+            "Add agent retains Cancel and Fresh session \u00b7 starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
             "Before joining retains Back/title/close, separate boot guidance, exact attributed context and saved artifact filenames/versions, editable refrozen brief on the same screen, flat Agents policy row, and Back / Join conversation.",
             "No extra Freeze step, existing-chat import, cross-group enrollment or substitute recipient form; Fork remains separate.",
             "Setup, review, joining and reading alone invoke no model; unavailable authority, stale review and uncertain recovery retain editable intent or original join identity.",
@@ -531,7 +531,7 @@
           "approvedOn": "2026-10-18",
           "approval": {
             "thread": "01a13ea4-6c32-7af0-b635-c3f5f56aecb5",
-            "quote": "Looks decent. Let’s update telos and give a handover to start",
+            "quote": "Looks decent. Let\u2019s update telos and give a handover to start",
             "scope": "Fresh ordinary agent setup, reviewed joining brief, compact participant header, one Agents view and shared composer. Existing-chat import removed; Fork remains separate. Canonical Telos approval d2b5bce4090c39a595457335763271b5 revision 1."
           },
           "references": [
@@ -547,7 +547,7 @@
           "invariants": [
             "Ordinary chat first, compact participant header, one Agents dialog and the existing shared composer with stable recipient attribution.",
             "Add agent is fresh editable setup with Agent, name, Account/Model/Thinking, Mac host then OpenShell runtime choices, real repository and full or selected starting context.",
-            "Add agent retains Cancel and Fresh session · starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
+            "Add agent retains Cancel and Fresh session \u00b7 starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
             "Before joining retains Back/title/close, separate boot guidance, exact attributed context and saved artifact filenames/versions, editable refrozen brief on the same screen, flat Agents policy row, and Back / Join conversation.",
             "No extra Freeze step, existing-chat import, cross-group enrollment or substitute recipient form; Fork remains separate.",
             "Setup, review, joining and reading alone invoke no model; unavailable authority, stale review and uncertain recovery retain editable intent or original join identity.",
@@ -601,7 +601,7 @@
     },
     {
       "id": "chat-status",
-      "activeRevision": "server-queue-handoff-2026-12-06",
+      "activeRevision": "compact-bar-sheet-2026-12-18",
       "revisions": [
         {
           "id": "above-composer-2026-11-04",
@@ -667,7 +667,7 @@
           "approvedOn": "2026-11-06",
           "approval": {
             "thread": "Originating Mitzo chat, MGMT task repo-ac8d1e1d-5617-8629-8a32-b83f31ae4d92; conversation ID unavailable to this runtime",
-            "quote": "a second … menu with a single button? Wtf is this. Let’s dig and fix; I also don’t want the text. Just give me an icon like the rest of the composer; It actually seems I can’t interrupt with a screenshot/ image",
+            "quote": "a second \u2026 menu with a single button? Wtf is this. Let\u2019s dig and fix; I also don\u2019t want the text. Just give me an icon like the rest of the composer; It actually seems I can\u2019t interrupt with a screenshot/ image",
             "scope": "Replace only the one-item Send options overflow with a direct icon-only lightning action beside Queue and Stop, and support screenshots/images through native correction delivery. Preserve the approved status row, other composer tools and all runtime/delivery boundaries."
           },
           "references": [
@@ -747,7 +747,7 @@
           "approvedOn": "2026-11-12",
           "approval": {
             "thread": "Mitzo chat in MGMT task repo-129e0088-815f-8b2b-a064-053790a2b1cf; conversation ID unavailable to this runtime",
-            "quote": "I love this. Let’s build and open a or",
+            "quote": "I love this. Let\u2019s build and open a or",
             "scope": "Build the approved compact revision 3: inline queue above the composer, bounded scrolling, retained information, minimize, direct dispatch ordering across shared engine/runtime owners. Preserve toolbar, settings, ownership, capability and delivery boundaries."
           },
           "references": [
@@ -866,6 +866,78 @@
             }
           ],
           "validation": "docs/features/compact-chat-queue.md"
+        },
+        {
+          "id": "compact-bar-sheet-2026-12-18",
+          "approvedBy": "Dimitri (explicit pick \"A\" in MGMT task repo-c116d707-cca7-8266-b861-a1af0546c690, 18 December 2026)",
+          "approvedOn": "2026-12-18",
+          "approval": {
+            "thread": "MGMT task repo-c116d707-cca7-8266-b861-a1af0546c690 and Mitzo chat ed9106ab-91ac-8e1f-8158-23bdbfb22d47",
+            "quote": "A",
+            "scope": "Compact bar+sheet composer: single-row bar (textarea + plus More actions + send/stop 44pt, safe-area, expand 480px), thin status (0px idle hidden but in DOM for a11y, 28px busy with ActivityBars/elapsed/agents/(i), warning/danger auto), steer/queue pills while running (icon-only steer with tooltip), 4-col sheet More actions behind plus holding Attach, Context, To, Collaboration, Schedule, Terminal (Link vs <a>), Voice, Usage, Commands, Expand, Isolation, Workspace, Close. Preserve all capabilities and a11y/test contracts."
+          },
+          "references": [
+            {
+              "path": "docs/design/approved/chat-status/status-above-composer.html",
+              "sha256": "7b4cce395218cb1766272e9f567b7b19c9d512c1e9cc6cf1e95cb40770526739"
+            },
+            {
+              "path": "docs/design/approved/chat-status/compact-bar-sheet-2026-12-18.md",
+              "sha256": "a160e131bb4f5b4514e418869d1186c576ea49889370e4f89a4183030fa653eb"
+            },
+            {
+              "path": "mockups/composer-compact/v001.html",
+              "sha256": "c6147aeefc0118175b8192097ff48e4ac914e41048769282b9f9df76042f1987"
+            }
+          ],
+          "invariants": [
+            "One compact bar above the composer: single row textarea + plus (More composer actions) + send/stop, 44pt targets, safe-area inset, focus in field, expand to 480px.",
+            "Status is thin and progressive: 0px idle (kept in DOM as hidden region+status for a11y/tests) and 28px while busy (ActivityBars, elapsed, agents chip, (i)); warning/danger wrap to auto height.",
+            "Pills steer/queue appear only while running (icon-only steer with Interrupt and send now tooltip, queue pill), 44px min-height, guarded by canSend/targetedSteering/correction.",
+            "Sheet More actions is 4-col grid behind plus (overlay var(--color-overlay), 16px top radius, 70vh max, 44pt tiles) holding Attach, Context, To, Collaboration, Schedule, Terminal (Link in router else <a>), Voice (MicButton), Usage (TokenBar/ConversationContextUsage), Commands, Expand, Isolation, Workspace, Close; offscreen when closed but queryable (Select context) without being a dialog.",
+            "Keep every capability: @ responder inline picker with keyboard focus, Choose who replies, context ring, workspace details, Terminal router preservation, voice recording feedback, token usage, slash commands, image attach/preview, reply quote, queued tray ordering, and all delivery/recovery fences.",
+            "Preserve appearance tokens, motion, keyboard, VoiceOver labels (44pt), placeholder Message\u2026 @ to choose who replies, and test IDs composer-plus/send/stop/steer/queue/file-input/attach/schedule/commands/terminal.",
+            "Routine autosaving stays quiet; failures/approvals remain visible; queued editing, reorder, pause/resume, attachments, cancellation and recovery remain through details with owners and dispatch semantics unchanged.",
+            "Use semantic tokens, shared MotionPresence and overlay; no palette literals."
+          ],
+          "sources": [
+            "frontend/src/components/ChatInput.tsx",
+            "frontend/src/components/ComposerStatus.tsx",
+            "frontend/src/components/ComposerStatus.css",
+            "frontend/src/styles/workspace-chat.css",
+            "frontend/src/styles/tokens.css",
+            "frontend/src/lib/composer-status-context.ts",
+            "frontend/src/pages/ChatView.tsx",
+            "frontend/src/pages/DesktopChatView.tsx"
+          ],
+          "checks": [
+            "frontend/src/components/__tests__/ComposerStatus.test.tsx",
+            "frontend/src/components/__tests__/ChatInputStatus.test.tsx",
+            "tests/offline/chat-queue-steering.spec.ts",
+            "tests/browser/composer-layout.spec.ts",
+            "frontend/src/components/__tests__/ChatInputCommandStrip.test.tsx",
+            "frontend/src/components/__tests__/ChatInputDirectInterrupt.test.tsx",
+            "frontend/src/components/__tests__/ChatInputResponders.test.tsx"
+          ],
+          "protectedChecks": [
+            {
+              "path": "frontend/src/components/__tests__/ComposerStatus.test.tsx",
+              "sha256": "179462e6870f6bab5317c49a663e656da5bf637353344fbfa2938ee20c06cca0"
+            },
+            {
+              "path": "frontend/src/components/__tests__/ChatInputStatus.test.tsx",
+              "sha256": "d3595c1cc7a489d65f98ab0888bbd1801b2e6e3c97eba3743234315e86eac606"
+            },
+            {
+              "path": "tests/browser/composer-layout.spec.ts",
+              "sha256": "e59eaed938c64b870e844a179874499cd68570ef2ca63ffcd62b76350db40d7c"
+            },
+            {
+              "path": "tests/offline/chat-queue-steering.spec.ts",
+              "sha256": "a19f4d734ed5303c65efca5e5f424f5f15cad25636a3997835733e51f9ce5e51"
+            }
+          ],
+          "validation": "docs/design/approved/chat-status/VALIDATION.md"
         }
       ]
     },
@@ -938,7 +1010,7 @@
           "approvedOn": "2026-11-10",
           "approval": {
             "thread": "Mitzo conversation e137e614-dff3-8059-b715-7fca773fa2b7",
-            "quote": "This is fire. 🔥 let’s build this and open a pr and let’s get it merged",
+            "quote": "This is fire. \ud83d\udd25 let\u2019s build this and open a pr and let\u2019s get it merged",
             "scope": "Design A compact session review; Links & access; retained Symposium robot entry; implicit exact-source reply navigation; quiet peer events and Drafts rows. Subsequent explicit direction covers unboxed accent header actions/search focus, actionable approvals, compact deletable timers and stable initial Chats hydration. The derived public reference anonymizes sample identifiers and paths; prior approval references remain intact."
           },
           "references": [
@@ -1046,7 +1118,7 @@
           "approvedOn": "2026-11-16",
           "approval": {
             "thread": "b7a4e1b1-b452-8ed5-a280-d0b109c0e87c",
-            "quote": "I also want the @ button to work without the popup. ... I don’t want to lose the default repo work. Let’s incorporate all of that together.",
+            "quote": "I also want the @ button to work without the popup. ... I don\u2019t want to lose the default repo work. Let\u2019s incorporate all of that together.",
             "scope": "Inline recipient selection while agents run; one selected-agent Stop and Steer with independent outcomes; restore screenshot previews, recorded timestamps and agent name/color within reply bubbles; stable composer status and configured default repository at agent setup. Preserve the existing context wheel and its actual usage owner pending its separate unfinished redesign."
           },
           "references": [
@@ -1062,7 +1134,7 @@
           "invariants": [
             "Ordinary chat first, compact participant header, one Agents dialog and the existing shared composer with stable recipient attribution.",
             "Add agent is fresh editable setup with Agent, name, Account/Model/Thinking, Mac host then OpenShell runtime choices, real repository and full or selected starting context.",
-            "Add agent retains Cancel and Fresh session · starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
+            "Add agent retains Cancel and Fresh session \u00b7 starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
             "Before joining retains Back/title/close, separate boot guidance, exact attributed context and saved artifact filenames/versions, editable refrozen brief on the same screen, flat Agents policy row, and Back / Join conversation.",
             "No extra Freeze step, existing-chat import, cross-group enrollment or substitute recipient form; Fork remains separate.",
             "Setup, review, joining and reading alone invoke no model; unavailable authority, stale review and uncertain recovery retain editable intent or original join identity.",
@@ -1119,7 +1191,7 @@
           "approvedOn": "2026-11-16",
           "approval": {
             "thread": "b7a4e1b1-b452-8ed5-a280-d0b109c0e87c",
-            "quote": "We should be able to see what the agents are at in the top button but also still add new agents. I don’t like how the agents in the composer isn’t collapsible and I don’t want you to replace the existing composer icons. I also don’t want text in the composer buttons. ... The running status is known by the send button changing to a stop button.",
+            "quote": "We should be able to see what the agents are at in the top button but also still add new agents. I don\u2019t like how the agents in the composer isn\u2019t collapsible and I don\u2019t want you to replace the existing composer icons. I also don\u2019t want text in the composer buttons. ... The running status is known by the send button changing to a stop button.",
             "scope": "Preserve top Agents options and add activity there; collapsible inline recipient selection, existing icon-only lightning/Queue/Send-Stop controls, one line where possible with a collapsible second line on phone. Fix shared-chat scroll jumps during composer typing. Mock revision 2 is a proposal, not additional implementation approval."
           },
           "references": [
@@ -1135,7 +1207,7 @@
           "invariants": [
             "Ordinary chat first, compact participant header, one Agents dialog and the existing shared composer with stable recipient attribution.",
             "Add agent is fresh editable setup with Agent, name, Account/Model/Thinking, Mac host then OpenShell runtime choices, real repository and full or selected starting context.",
-            "Add agent retains Cancel and Fresh session · starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
+            "Add agent retains Cancel and Fresh session \u00b7 starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
             "Before joining retains Back/title/close, separate boot guidance, exact attributed context and saved artifact filenames/versions, editable refrozen brief on the same screen, flat Agents policy row, and Back / Join conversation.",
             "No extra Freeze step, existing-chat import, cross-group enrollment or substitute recipient form; Fork remains separate.",
             "Setup, review, joining and reading alone invoke no model; unavailable authority, stale review and uncertain recovery retain editable intent or original join identity.",
@@ -1198,7 +1270,7 @@
           "approvedOn": "2026-11-16",
           "approval": {
             "thread": "b7a4e1b1-b452-8ed5-a280-d0b109c0e87c",
-            "quote": "Perfect. One last thing I notice in symposium chats is that when I send a message it doesn’t clear from the composer. Let’s fix this, stick up that pr awesome work",
+            "quote": "Perfect. One last thing I notice in symposium chats is that when I send a message it doesn\u2019t clear from the composer. Let\u2019s fix this, stick up that pr awesome work",
             "scope": "Approve mockups/multi-agent-controls/v003.html: retain above-composer information, addressed reading, individual context popup from rainbow wheel, all message dates/actions and reviewed forwarding. Also fix accepted shared sends restoring the submitted composer text."
           },
           "references": [
@@ -1218,7 +1290,7 @@
           "invariants": [
             "Ordinary chat first, compact participant header, one Agents dialog and the existing shared composer with stable recipient attribution.",
             "Add agent is fresh editable setup with Agent, name, Account/Model/Thinking, Mac host then OpenShell runtime choices, real repository and full or selected starting context.",
-            "Add agent retains Cancel and Fresh session · starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
+            "Add agent retains Cancel and Fresh session \u00b7 starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
             "Before joining retains Back/title/close, separate boot guidance, exact attributed context and saved artifact filenames/versions, editable refrozen brief on the same screen, flat Agents policy row, and Back / Join conversation.",
             "No extra Freeze step, existing-chat import, cross-group enrollment or substitute recipient form; Fork remains separate.",
             "Setup, review, joining and reading alone invoke no model; unavailable authority, stale review and uncertain recovery retain editable intent or original join identity.",
@@ -1306,7 +1378,7 @@
           "invariants": [
             "Ordinary chat first, compact participant header, one Agents dialog and the existing shared composer with stable recipient attribution.",
             "Add agent is fresh editable setup with Agent, name, Account/Model/Thinking, Mac host then OpenShell runtime choices, real repository and full or selected starting context.",
-            "Add agent retains Cancel and Fresh session · starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
+            "Add agent retains Cancel and Fresh session \u00b7 starts with a prompt. in its reachable footer; returning to Agents preserves the editable draft.",
             "Before joining retains Back/title/close, separate boot guidance, exact attributed context and saved artifact filenames/versions, editable refrozen brief on the same screen, flat Agents policy row, and Back / Join conversation.",
             "No extra Freeze step, existing-chat import, cross-group enrollment or substitute recipient form; Fork remains separate.",
             "Setup, review, joining and reading alone invoke no model; unavailable authority, stale review and uncertain recovery retain editable intent or original join identity.",

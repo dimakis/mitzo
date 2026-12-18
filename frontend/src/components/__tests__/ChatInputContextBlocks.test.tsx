@@ -107,6 +107,7 @@ describe('ChatInput with externalContextBlocks', () => {
       <ChatInput {...baseProps} externalContextBlocks={['boot-context']} />,
     );
 
+    fireEvent.click(screen.getByTestId('composer-plus'));
     expect(screen.getByTitle('Attach images or PDF')).toBeTruthy();
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
     fireEvent.change(input, { target: { files: [new File(['image'], 'image.png')] } });
@@ -135,6 +136,7 @@ describe('ChatInput with externalContextBlocks', () => {
 
   it('shows the session tray while keeping image attachment in the input strip', () => {
     const { container } = render(<ChatInput {...baseProps} />);
+    fireEvent.click(screen.getByTestId('composer-plus'));
     expect(container.querySelector('[data-testid="session-tray"]')).toBeTruthy();
     expect(container.querySelector('.chat-input-btn--context')).toBeNull();
     expect(screen.getByRole('button', { name: 'Attach images or PDF' })).toBeTruthy();

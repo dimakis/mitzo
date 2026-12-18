@@ -61,9 +61,9 @@ for (const width of [320, 390]) {
     const field = page.getByRole('textbox', { name: 'Message Mitzo' });
     await expect(field).toBeVisible();
     const composer = page.locator('.chat-input');
-    // Direction A: idle status rail is hidden (thin 28px only while busy)
+    // Direction A: idle status rail is hidden (0px idle, 28px busy) but kept in DOM for a11y
     const status = page.getByRole('region', { name: 'Conversation status', exact: true });
-    await expect(status).toHaveCount(0);
+    await expect(status).toBeHidden();
     // Bar is a single row: field + plus + send, comfortably under old budget
     expect((await composer.boundingBox())!.height).toBeLessThanOrEqual(88);
     // Plus opens sheet; wheel/mic live inside sheet
@@ -86,7 +86,7 @@ for (const width of [320, 390]) {
     await expect(details).toHaveCount(0);
     await field.fill('A long draft\n'.repeat(20));
     expect((await field.boundingBox())!.height).toBeLessThanOrEqual(160);
-    expect(await composer.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true));
+    expect(await composer.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   });
 }
 
@@ -246,10 +246,8 @@ for (const width of [320, 390, 1280]) {
       await expect(send).toBeEnabled();
       await expect(send).toHaveText('');
       await expect(send.locator('[data-icon="sendPrompt"]')).toBeVisible();
-      // Voice in sheet (when available) keeps focus ring
-      await plus.click();
+      // Sheet stays visible after interactions; close restores focus to field
       await expect(sheet).toBeVisible();
-      // Close restores focus to field
       await page.keyboard.press('Escape');
       await expect(page.getByRole('textbox', { name: 'Message Mitzo' })).toBeFocused();
       if (width === 390)

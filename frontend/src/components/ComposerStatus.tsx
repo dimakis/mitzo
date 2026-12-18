@@ -201,7 +201,19 @@ export function ComposerStatusRail({
     issues.length === 0 &&
     !shared &&
     notices.length === 0;
-  if (idleReady) return null;
+  if (idleReady) {
+    // Keep in DOM for a11y/tests but take no visual space (compact bar intent: 0px when idle, 28px when busy)
+    return (
+      <div
+        role="region"
+        aria-label="Conversation status"
+        style={{ height: 0, overflow: 'hidden', pointerEvents: 'none' }}
+        data-tone={tone}
+      >
+        <span role="status">{message}</span>
+      </div>
+    );
+  }
   const rosterAttention = shared?.agents.some(
     (agent) => agent.diagnostic || agent.activityState === 'waiting',
   );

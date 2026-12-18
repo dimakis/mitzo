@@ -159,6 +159,7 @@ it('keeps cancel and removal separate from preview, with sibling buttons', async
 it('edits a Sources image through the same editor', async () => {
   const { container } = render(<ChatInput {...props} />);
   await attach(container);
+  fireEvent.click(screen.getByTestId('composer-plus'));
   fireEvent.click(screen.getByRole('button', { name: 'Open session tray' }));
   fireEvent.click(screen.getByRole('tab', { name: 'Sources' }));
   const opener = screen.getByRole('button', { name: 'Preview pasted image 2' });
