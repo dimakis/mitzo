@@ -23,6 +23,7 @@ import { createCodexQueueRouter } from '../codex-queue-routes.js';
 import { lateSteerHold } from '../sdk-late-steer-hold.js';
 import { AgentCommunicationError } from '../agent-message-runtime.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
+import { sessionPromptText } from '../session-prompt-dispatch.js';
 import {
   agentMessageOutcomeRequestId,
   createAgentMessageOutcomeNotices,
@@ -1226,7 +1227,8 @@ describe('a steer that cannot reach stdin after it was reported queued', () => {
     expect(queued[0]).toMatchObject({
       kind: 'agent',
       attribution: 'mitzo',
-      senderSessionId: 'worker',
+      senderSessionId: null,
+      aboutSessionId: 'worker',
       recipientSessionId: 'sender',
     });
   });
@@ -1370,6 +1372,57 @@ describe('a steer that cannot reach stdin after it was reported queued', () => {
       );
       expect(f.enqueue).not.toHaveBeenCalled();
       await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+    },
+  );
+
+  it.each(['before the notice is queued', 'after it is queued'] as const)(
+    'still wakes the sender exactly once when the failed recipient is removed %s',
+    async (when) => {
+      const f = fixture();
+      const { prompts, wake, notices } = senderNotices(f, () => auth());
+      const refuseLater = { now: false };
+      const runtime = await queuedSteer(f, () => {
+        if (refuseLater.now)
+          throw new AgentCommunicationError('sender_authority_changed', 'delivery_guard', 'auth');
+      });
+      // The recipient ('worker') is attribution only for the sender's notice.
+      if (when === 'before the notice is queued') prompts.cancelSession('worker');
+      refuseLater.now = true;
+      expect(runtime.beforeInput(f.push.mock.calls[0][0])).toBe(false);
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+      if (when === 'after it is queued') prompts.cancelSession('worker');
+      notices.reconcile();
+      expect(wake).toHaveBeenCalledOnce();
+      expect(f.events.agentCommunication.owedSenderNotices()).toEqual([]);
+      const [notice, ...others] = prompts.deliveries(['pending']);
+      expect(others).toEqual([]);
+      expect(notice).toMatchObject({ recipientSessionId: 'sender', aboutSessionId: 'worker' });
+      expect(() => prompts.assertDeliveryCurrent(notice!.id)).not.toThrow();
+      expect(sessionPromptText(notice!)).toMatch(/^Mitzo system notice about session worker\n/);
+    },
+  );
+
+  it.each(['before the notice is queued', 'after it is queued'] as const)(
+    'never delivers a notice to a sender chat removed %s',
+    async (when) => {
+      const f = fixture();
+      const { prompts, wake, notices } = senderNotices(f, () => auth());
+      const refuseLater = { now: false };
+      const runtime = await queuedSteer(f, () => {
+        if (refuseLater.now)
+          throw new AgentCommunicationError('sender_authority_changed', 'delivery_guard', 'auth');
+      });
+      if (when === 'before the notice is queued') prompts.cancelSession('sender');
+      refuseLater.now = true;
+      expect(runtime.beforeInput(f.push.mock.calls[0][0])).toBe(false);
+      await Promise.resolve();
+      if (when === 'after it is queued') {
+        await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+        prompts.cancelSession('sender');
+      } else expect(wake).not.toHaveBeenCalled();
+      notices.reconcile();
+      expect(f.events.agentCommunication.owedSenderNotices()).toEqual([]);
+      expect(prompts.deliveries(['pending'])).toEqual([]);
     },
   );
 

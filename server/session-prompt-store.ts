@@ -52,10 +52,14 @@ export interface SessionPromptDelivery {
   recipientSessionId: string;
   text: string;
   workId: string | null;
-  /** 'mitzo': Mitzo wrote this agent delivery about `senderSessionId` (for
+  /** 'mitzo': Mitzo wrote this agent delivery about `aboutSessionId` (for
    * example a chat it started that stopped). That chat did not send it, and
    * the recipient is not invited to reply to it. */
   attribution?: 'mitzo';
+  /** The chat a Mitzo notice is about: attribution only, never a lifecycle
+   * participant. Notices recorded before this field named it in
+   * `senderSessionId`. */
+  aboutSessionId?: string;
   /** 'blocked' is only recorded for PR wakes refused before admission. */
   state: 'pending' | 'dispatching' | 'accepted' | 'failed' | 'uncertain' | 'cancelled' | 'blocked';
   error: string | null;
@@ -484,7 +488,9 @@ export class SessionPromptStore {
     const operation = attribution ? 'notice' : 'message';
     return this.request(input.requestId, [operation, input, senderSessionId], () => {
       this.assertSessionOpen(input.sessionId);
-      this.assertSessionOpen(senderSessionId);
+      // A Mitzo notice has no sending chat. The chat it is about is attribution
+      // only: removing that chat must not refuse or cancel the notice.
+      if (!attribution) this.assertSessionOpen(senderSessionId);
       const id = randomUUID();
       const delivery: SessionPromptDelivery = {
         id,
@@ -493,7 +499,9 @@ export class SessionPromptStore {
         timerId: null,
         timerRevision: null,
         manual: false,
-        senderSessionId,
+        ...(attribution
+          ? { senderSessionId: null, aboutSessionId: senderSessionId }
+          : { senderSessionId }),
         recipientSessionId: input.sessionId,
         text: input.text,
         workId: input.workId ?? null,
