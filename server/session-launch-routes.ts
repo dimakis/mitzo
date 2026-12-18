@@ -17,6 +17,7 @@ import {
 import type { SessionLaunchController } from './session-launch-controller.js';
 import type { SessionLaunchAuthority } from './session-launch-service.js';
 import { createLogger } from './logger.js';
+import { withWorkspaceCheckScope } from './workspace-check-scope.js';
 
 const reference = z.string().min(1).max(200).regex(/^\S+$/);
 const log = createLogger('session-launch');
@@ -184,9 +185,12 @@ export function createSessionLaunchRouter(deps: {
    * Telos effects. A phone backgrounding mid-request is not a cancellation:
    * aborting there leaves an unconfirmed command that blocks the child chat.
    * Login revocation and New chat's startup deadline still bound the work, and
-   * the retained record reports its outcome on the client's next read. */
+   * the retained record reports its outcome on the client's next read.
+   * Each is one workspace-check scope, as an ordinary command request is: an
+   * approval prepares the workspace and starts the first command, repeating the
+   * same checks about 25 times (deploy-12). */
   const commit = (req: Request, res: Response, action: Action) =>
-    perform(req, res, action, { lifetime: 'startup' });
+    withWorkspaceCheckScope(() => perform(req, res, action, { lifetime: 'startup' }));
   const withAuthority = <T>(
     auth: AuthSession,
     signal: AbortSignal,

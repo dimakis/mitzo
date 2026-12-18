@@ -15,7 +15,10 @@ import {
   type PrMonitorDiagnostic,
   type PrMonitorEvent,
   type PrMonitorProjection,
+  type PrMonitorRenewalAudit,
+  type PrMonitorRenewalReason,
 } from './pr-monitor.js';
+import { PR_MONITOR_CONNECTION_REVISION_CHANGED } from './pr-monitor-view.js';
 
 export const prMonitorDigest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -29,6 +32,15 @@ const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
 /** Bounds on the observer-chosen interval between observations of an open PR. */
 export const PR_MONITOR_MIN_REFRESH_MS = 30_000;
 export const PR_MONITOR_MAX_REFRESH_MS = 900_000;
+/** Consecutive failed observations after which a Watch parked on its
+ * connection is no longer resumed automatically (each resume costs a GitHub
+ * read). The operator's Renew or the chat's agent pushing the PR again still
+ * resumes it. 1+2+4+8+16+30+30 minutes: about two hours of retries. */
+export const PR_MONITOR_AUTO_RESUME_LIMIT = 8;
+/** Delay before the next check after `failureCount` consecutive failures:
+ * 1, 2, 4, 8, 16, then 30 minutes. */
+export const prMonitorFailureBackoff = (failureCount: number) =>
+  Math.min(1_800_000, 60_000 * 2 ** Math.min(5, Math.max(0, failureCount - 1)));
 /** A merged/closed PR's final wake is normally decided within minutes, which
  * retires its outbox. Older finished outboxes are never offered for delivery,
  * so a wake that could not be decided cannot slow collection indefinitely. */
@@ -57,6 +69,8 @@ export class PrMonitorStore {
       CREATE TABLE IF NOT EXISTS pr_monitor_requests (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pr_monitor_authorities (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(subscription_id,kind));
       CREATE TABLE IF NOT EXISTS pr_monitor_revocations (subscription_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS pr_monitor_authority_audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id TEXT NOT NULL, authority_id TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS pr_monitor_authority_audit_subscription ON pr_monitor_authority_audit(subscription_id, seq);
       CREATE INDEX IF NOT EXISTS pr_monitor_conversation ON pr_monitor_subscriptions(operator_id,conversation_id);`);
     this.leases = new PrMonitorLeases(db);
   }
@@ -198,6 +212,31 @@ export class PrMonitorStore {
       )
       .get(id, operatorId, conversationId);
     return exists ? this.read(operatorId, conversationId, id) : undefined;
+  }
+  /** Other chats' watching subscriptions of the same operator on the same PR
+   * (repository and PR node), with their current Watch authority. */
+  samePrWatches(
+    subscription: PrMonitorSubscription,
+  ): Array<{ conversationId: string; id: string; authority: PrMonitorAuthority | null }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT conversation_id, id FROM pr_monitor_subscriptions
+           WHERE operator_id=? AND repository_id=? AND pr_node_id=? AND id<>?
+             AND json_extract(data,'$.subscription.lifecycle')='watching'
+           ORDER BY id`,
+        )
+        .all(
+          subscription.operatorId,
+          subscription.github.repositoryId,
+          subscription.github.prNodeId,
+          subscription.id,
+        ) as Array<{ conversation_id: string; id: string }>
+    ).map((r) => ({
+      conversationId: r.conversation_id,
+      id: r.id,
+      authority: this.authority(r.id, 'pr-watch'),
+    }));
   }
   projection(operatorId: string, conversationId: string, id: string): PrMonitorProjection {
     const view = this.read(operatorId, conversationId, id);
@@ -681,13 +720,23 @@ export class PrMonitorStore {
                 : 'partial';
       view.subscription.lastAttemptAt = now;
       view.failureCount++;
+      const backoff = now + prMonitorFailureBackoff(view.failureCount);
+      // A lost connection parks the Watch (lifecycle unavailable). The
+      // controller's renewal pass checks it again at this time and resumes it
+      // once the same connection is usable (renewWatches). Nothing is
+      // scheduled when the connection changed by more than an added
+      // repository (only #1640's re-pin or the operator resumes that), or
+      // after PR_MONITOR_AUTO_RESUME_LIMIT consecutive failed observations.
+      const recheck =
+        diagnostic.code === 'connection_unavailable' &&
+        diagnostic.cause !== PR_MONITOR_CONNECTION_REVISION_CHANGED &&
+        view.failureCount < PR_MONITOR_AUTO_RESUME_LIMIT;
       view.subscription.nextRefreshAt =
         diagnostic.nextRefreshAt === null
-          ? null
-          : Math.max(
-              diagnostic.nextRefreshAt,
-              now + Math.min(1800000, 60000 * 2 ** Math.min(5, view.failureCount - 1)),
-            );
+          ? recheck
+            ? backoff
+            : null
+          : Math.max(diagnostic.nextRefreshAt, backoff);
       view.diagnostic.nextRefreshAt = view.subscription.nextRefreshAt;
       if (diagnostic.code.endsWith('unavailable')) view.subscription.lifecycle = 'unavailable';
       if (diagnostic.code === 'retention_limit') {
@@ -806,6 +855,225 @@ export class PrMonitorStore {
       this.save(view);
       this.leases.invalidate(s.id);
       return { resumed };
+    })();
+  }
+  /**
+   * Renew a live Watch under a current login of the same operator, so wakes
+   * resume after the login it was issued under ended. The caller proves the
+   * Watch's scope still equals its live connection; this owner applies the
+   * change atomically and refuses anything else:
+   *
+   * - same authority id, scope and grant (`grantedBy`, `grantedAt`); a new
+   *   authority revision with the new login, so wakes blocked while the old
+   *   login was lapsed are collected again (never a new baseline: evidence and
+   *   pending events are kept);
+   * - a legacy time-boxed (ordinary) Watch is the operator's explicitly bounded
+   *   consent: it is converted only with `legacyGrantedBy` (the chat's agent
+   *   published or pushed the PR again, which starts a standing Watch on any
+   *   new PR since v008), into the standing read-only Watch with no expiry;
+   * - a stopped (revoked) Watch, a Stop in progress, a terminal or closed
+   *   subscription, or a stale authority revision is left alone (null).
+   *
+   * A converted Watch the observer parked because its time-boxed authority
+   * expired resumes observation.
+   */
+  rebindWatchOwner(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    expectedAuthorityRevision: number;
+    owner: { id: string; expiresAt: number };
+    now: number;
+    legacyGrantedBy?: 'agent-publish';
+    /** Why, recorded in the durable renewal audit with both logins. */
+    reason: PrMonitorRenewalReason;
+    trigger: 'tick' | 'agent_activity';
+  }): { resumed: boolean; previous: PrMonitorAuthority; next: PrMonitorAuthority } | null {
+    return this.db.transaction(() => {
+      const view = this.find(input.operatorId, input.conversationId, input.subscriptionId);
+      if (!view) return null;
+      const s = view.subscription;
+      const watch = this.authority(s.id, 'pr-watch');
+      if (
+        !watch ||
+        watch.revision !== input.expectedAuthorityRevision ||
+        watch.revokedAt !== null ||
+        s.watch?.id !== watch.id ||
+        s.watch.revision !== watch.revision ||
+        ['removed', 'merged', 'closed'].includes(s.lifecycle) ||
+        this.pendingWatchRevocation(s.id) ||
+        input.owner.expiresAt <= input.now ||
+        (watch.issuer.realm !== 'standing' && !input.legacyGrantedBy)
+      )
+        return null;
+      const issuer: PrMonitorAuthority['issuer'] =
+        watch.issuer.realm === 'standing'
+          ? {
+              ...watch.issuer,
+              authSessionId: input.owner.id,
+              authExpiresAt: input.owner.expiresAt,
+            }
+          : {
+              realm: 'standing',
+              subject: 'pr-owner-chat',
+              grantedBy: input.legacyGrantedBy!,
+              grantedAt: input.now,
+              authSessionId: input.owner.id,
+              authExpiresAt: input.owner.expiresAt,
+            };
+      const next = PrMonitorAuthoritySchema.parse({
+        ...watch,
+        revision: watch.revision + 1,
+        issuer,
+        expiresAt: null,
+      });
+      this.db
+        .prepare('UPDATE pr_monitor_authorities SET data=? WHERE id=?')
+        .run(JSON.stringify(next), next.id);
+      // Durable audit in the same transaction: no renewal without its record.
+      const audit: PrMonitorRenewalAudit = {
+        kind: 'watch_renewed',
+        subscriptionId: s.id,
+        conversationId: s.conversationId,
+        authorityId: next.id,
+        fromRevision: watch.revision,
+        toRevision: next.revision,
+        reason: input.reason,
+        trigger: input.trigger,
+        fromIssuer: watch.issuer,
+        toIssuer: next.issuer,
+        fromExpiresAt: watch.expiresAt,
+        scope: next.scope,
+      };
+      this.db
+        .prepare(
+          'INSERT INTO pr_monitor_authority_audit (subscription_id, authority_id, at, data) VALUES (?,?,?,?)',
+        )
+        .run(s.id, next.id, input.now, JSON.stringify(audit));
+      s.watch = { id: next.id, revision: next.revision, expiresAt: next.expiresAt };
+      let resumed = false;
+      if (s.lifecycle === 'unavailable' && view.diagnostic?.code === 'authority_unavailable') {
+        s.lifecycle = 'watching';
+        s.nextRefreshAt = input.now;
+        view.refreshState = 'stale';
+        view.diagnostic = null;
+        resumed = true;
+      }
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      return { resumed, previous: watch, next };
+    })();
+  }
+  /** Durable renewal audit of one subscription's Watch, oldest first. */
+  authorityAudit(subscriptionId: string): Array<PrMonitorRenewalAudit & { at: number }> {
+    return (
+      this.db
+        .prepare(
+          'SELECT at, data FROM pr_monitor_authority_audit WHERE subscription_id=? ORDER BY seq',
+        )
+        .all(subscriptionId) as Array<{ at: number; data: string }>
+    ).map((row) => ({ ...(JSON.parse(row.data) as PrMonitorRenewalAudit), at: row.at }));
+  }
+  /**
+   * Resume observation of a Watch the observer parked because its connection
+   * was unavailable, once its recovery check is due (bounded backoff from
+   * `fail`) and the caller has proved the Watch's scope equals the live
+   * connection again. `failureCount` is kept, so a connection that fails again
+   * backs off further; a complete observation resets it. `activity` (the
+   * chat's agent published or pushed the PR again) resumes once regardless of
+   * the schedule, including after the automatic retries ran out. Null when
+   * nothing qualifies (not parked on the connection, not due, stopped, or
+   * terminal).
+   */
+  resumeParkedConnection(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    expectedRevision: number;
+    now: number;
+    activity?: boolean;
+  }): true | null {
+    return this.db.transaction(() => {
+      const view = this.find(input.operatorId, input.conversationId, input.subscriptionId);
+      if (!view) return null;
+      const s = view.subscription;
+      const watch = this.authority(s.id, 'pr-watch');
+      if (
+        s.revision !== input.expectedRevision ||
+        s.lifecycle !== 'unavailable' ||
+        view.diagnostic?.code !== 'connection_unavailable' ||
+        (!input.activity && !this.parkedConnectionDue(view, input.now)) ||
+        !watch ||
+        watch.revokedAt !== null ||
+        (watch.expiresAt !== null && watch.expiresAt <= input.now) ||
+        s.watch?.id !== watch.id ||
+        s.watch.revision !== watch.revision ||
+        this.pendingWatchRevocation(s.id)
+      )
+        return null;
+      s.lifecycle = 'watching';
+      s.nextRefreshAt = input.now;
+      view.refreshState = 'stale';
+      view.diagnostic = null;
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      return true;
+    })();
+  }
+  /**
+   * Whether a Watch parked by a lost connection is due for its recovery check
+   * (no read, no write). Due when its scheduled check has passed, or when it
+   * has no check scheduled although fail() would schedule one today: a row
+   * parked before recovery checks existed (no connection_revision_changed
+   * cause and fewer than PR_MONITOR_AUTO_RESUME_LIMIT failures). Its first
+   * check then resumes it or schedules the next one, so it is never left
+   * unscheduled while automatic retries remain.
+   */
+  parkedConnectionDue(view: PrMonitorObservation, now: number): boolean {
+    const s = view.subscription;
+    if (s.lifecycle !== 'unavailable' || view.diagnostic?.code !== 'connection_unavailable')
+      return false;
+    if (s.nextRefreshAt !== null) return s.nextRefreshAt <= now;
+    return (
+      view.diagnostic.cause !== PR_MONITOR_CONNECTION_REVISION_CHANGED &&
+      view.failureCount < PR_MONITOR_AUTO_RESUME_LIMIT
+    );
+  }
+  /**
+   * A parked Watch's recovery check found its connection still unusable: move
+   * the check forward by the current backoff (failureCount is unchanged: no
+   * GitHub read happened), so the displayed next check is always in the
+   * future. A connection changed by more than an added repository gets no
+   * next check and records that cause, so the view says Renew cannot resume
+   * it. Returns the new next check, or undefined when nothing qualifies.
+   */
+  deferParkedConnection(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    now: number;
+    revisionChanged: boolean;
+  }): number | null | undefined {
+    return this.db.transaction(() => {
+      const view = this.find(input.operatorId, input.conversationId, input.subscriptionId);
+      const s = view?.subscription;
+      if (!view || !s || s.lifecycle !== 'unavailable' || !view.diagnostic) return undefined;
+      if (view.diagnostic.code !== 'connection_unavailable') return undefined;
+      const next = input.revisionChanged
+        ? null
+        : input.now + prMonitorFailureBackoff(view.failureCount);
+      s.nextRefreshAt = next;
+      view.diagnostic = {
+        ...view.diagnostic,
+        nextRefreshAt: next,
+        ...(input.revisionChanged ? { cause: PR_MONITOR_CONNECTION_REVISION_CHANGED } : {}),
+      };
+      this.save(view);
+      return next;
     })();
   }
   /**

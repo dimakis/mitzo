@@ -37,6 +37,7 @@ import {
   hasPersistentRevocationAuthority,
   isAuthSessionCurrent,
   isAuthenticatedOperatorSessionId,
+  newestOperatorSession,
 } from './auth.js';
 import { createApplicationPrMonitor, installPrWatchScopeRepin } from './pr-monitor-application.js';
 import { createPrMonitorOverviewRouter } from './pr-monitor-overview-router.js';
@@ -63,7 +64,11 @@ import { createSessionRemovalRouter, sessionNeedsSandboxReview } from './session
 import { createSessionRemovalRuntime } from './session-removal-runtime.js';
 import { SessionResourceRemovalService } from './session-resource-removal.js';
 import { createLocalSessionRemoval } from './local-session-removal.js';
-import { getSessionPrompts, peekSessionPrompts } from './session-prompt-runtime.js';
+import {
+  getSessionPrompts,
+  getSessionPromptStore,
+  peekSessionPrompts,
+} from './session-prompt-runtime.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
 import { summarizeSandboxInventory } from './sandbox-inventory.js';
 import {
@@ -1510,7 +1515,9 @@ export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
   launches: () => sessionLaunchController.launches.store,
   sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
   currentLogin: (id) => authenticatedOperatorSession(id),
-  prompts: () => getSessionPrompts().store,
+  // The store, not the service: shutdown stops dispatch before it interrupts
+  // live turns, and a wake queued then is delivered after the restart.
+  prompts: () => getSessionPromptStore(),
 });
 // Read-only cross-family reviewers that seat workers start without a card, and
 // the proposer notice for reviewer cards that never start (17 Dec 2026).
@@ -4224,6 +4231,8 @@ export const prMonitorController = createApplicationPrMonitor({
   // Absent before the prompt queue starts: clients show wake status unavailable.
   deliveryReceipt: (id) => peekSessionPrompts()?.store.prReceipt(id),
   operatorSession: (id) => authenticatedOperatorSession(id),
+  // A Watch whose own login ended renews under the operator's newest login.
+  operatorLogin: () => newestOperatorSession(),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
   // One approval card per pushed repository the read-only connection omits;

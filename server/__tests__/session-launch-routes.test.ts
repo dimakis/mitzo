@@ -5,6 +5,7 @@ import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createSessionLaunchRouter } from '../session-launch-routes.js';
 import { SessionLaunchError } from '../session-launch-store.js';
+import { reuseCredentialCheck } from '../workspace-check-scope.js';
 
 const log = vi.hoisted(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock('../logger.js', () => ({ createLogger: () => log }));
@@ -373,6 +374,21 @@ describe('reviewed session launch routes', () => {
     expect(list.status).toBe(200);
     expect(list.body.requests[0].allocationId).toBeUndefined();
     expect(f.launches.approve).not.toHaveBeenCalled();
+  });
+  it('runs an approval in one check scope, so repeated sign-in checks within it are reused', async () => {
+    const f = fixture();
+    const check = vi.fn(async () => {});
+    f.launches.approve.mockImplementationOnce(async (_id, _owner, _edits, _revision, authority) => {
+      const signal = signalOf(authority);
+      await reuseCredentialCheck({ account: 'personal' }, signal, check);
+      await reuseCredentialCheck({ account: 'personal' }, signal, check);
+      return { ...record, state: 'created', revision: 2 };
+    });
+    await request(f.app)
+      .post(`/api/session-launch/requests/${record.proposalId}/approve`)
+      .send({ expectedRevision: 1, title: 'T', prompt: 'P', configuration })
+      .expect(200);
+    expect(check).toHaveBeenCalledOnce();
   });
   it('logs a refused or failed launch with a stable code and proposal ID, never prompts or causes', async () => {
     const f = fixture();
