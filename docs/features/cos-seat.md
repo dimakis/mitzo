@@ -1211,6 +1211,10 @@ while nobody was told. Code: `server/reviewer-auto-start.ts`.
   and Edit the Codex native shell is off; without RequestWebAccess web search
   is off; publication, TaskExecution, session creation, Ledger and Telos tools
   are not selected. Auto mode admits the verdict send (Ask would refuse it).
+  Because the reviewer reads untrusted PR content without operator review,
+  AgentCommunication refuses any send from it except to its proposer
+  (`recipient_not_permitted`, reason `reviewer_recipient`; it fails closed if
+  the reviewer lookup fails).
   A Claude reviewer is not yet qualified (GitHubRead is not on the Claude SDK
   route), so a Codex-authored PR keeps the card.
 - **Bounds.** At most `maxConcurrent` live reviewers per seat (1 to 3, default 3) and one per PR. A start that failed or was refused before allocation frees
@@ -1226,11 +1230,17 @@ while nobody was told. Code: `server/reviewer-auto-start.ts`.
   the operator cancels it, when startup fails or is uncertain, and when a seat
   worker's card is not approved within `cardLapseMinutes` (default 30; it is
   then cancelled), the proposer is owed a Mitzo notice with the card id, the
-  reason and the next step (`reviewerNotice` on the request). It is delivered
-  under the proposing login or the proposer chat's current login; without one
-  (`reviewer_card_wake_deferred`) or after a failed wake, each sweep retries it
-  for 24 hours, then abandons it with `reviewer_card_notice_abandoned`.
-- **Configure.** `PATCH /api/seats/:id` with `reviewerAutoStart:
+  reason and the next step (`reviewerNotice` on the request, with its exact
+  text). It is a Mitzo notice that names no other chat
+  (`SessionPromptStore.notice` with a null about-session), delivered under the
+  proposing login or the proposer chat's current login. Without one
+  (`reviewer_card_wake_deferred`) or after a failed wake
+  (`reviewer_card_wake_failed`, warned once, then debug), each sweep retries the
+  same request for 24 hours, then abandons it with
+  `reviewer_card_notice_abandoned`. A reviewer settled failed or cancelled
+  outside the lifecycle (operator recovery) is ended on the next sweep, its FYI
+  resolved and its proposer told.
+- **Configure.** `PATCH /api/seats/:id` (or `POST /api/seats`) with `reviewerAutoStart:
 {account: {accountId, provider, profileRevision, model, reasoningEffort?},
 maxConcurrent?, idleMinutes?, cardLapseMinutes?}` (use an account listed by
   `SessionAccounts`); `null` turns it off. Off is the default.

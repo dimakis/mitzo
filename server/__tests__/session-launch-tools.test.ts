@@ -554,6 +554,7 @@ describe('StartSession reviewer proposals', () => {
         codexProvider: (provider) => provider === 'openai-codex',
       },
       lifecycle: { start } as never,
+      reviewerOf: () => undefined,
     });
   });
   afterEach(() => {

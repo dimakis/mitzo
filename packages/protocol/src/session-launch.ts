@@ -182,6 +182,8 @@ export const SessionLaunchRecordSchema = z.strictObject({
   reviewerNotice: z
     .strictObject({
       outcome: z.enum(['refused', 'lapsed', 'failed', 'uncertain', 'ended_without_verdict']),
+      /** The exact text owed, so every retry repeats the same request identity. */
+      text: z.string().min(1).max(4000),
       recordedAt: z.number().int().nonnegative(),
       deliveredAt: z.number().int().nonnegative().optional(),
       abandonedAt: z.number().int().nonnegative().optional(),

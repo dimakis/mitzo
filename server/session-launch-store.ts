@@ -493,6 +493,22 @@ export class SessionLaunchStore {
         !['failed', 'cancelled'].includes(record.state),
     );
   }
+  /** Auto-started reviewers that settled failed or cancelled (for example
+   * through operator recovery of an uncertain start) but were never ended. */
+  settledUnendedReviewers(): RetainedSessionLaunch[] {
+    return this.reviewerRows(
+      `json_extract(data,'$.record.reviewerAutoStart.seatId') IS NOT NULL
+       AND json_extract(data,'$.record.reviewerAutoStart.endedAt') IS NULL
+       AND json_extract(data,'$.record.state') IN ('failed','cancelled')`,
+    );
+  }
+  /** The auto-started reviewer whose chat is `childSessionId`, if any. */
+  reviewerByChild(childSessionId: string): RetainedSessionLaunch | undefined {
+    return this.reviewerRows(
+      `child_session_id=? AND json_extract(data,'$.record.reviewerAutoStart.seatId') IS NOT NULL`,
+      childSessionId,
+    )[0];
+  }
   /** Reviewer cards (not auto-started) still pending at or after their lapse time. */
   lapsedReviewCards(now: number): RetainedSessionLaunch[] {
     return this.reviewerRows(
@@ -534,11 +550,19 @@ export class SessionLaunchStore {
    * recorded once; a different later outcome replaces an undelivered one or
    * owes a new notice. Returns the notice to deliver, or undefined if already
    * delivered or abandoned. */
-  recordReviewerNotice(id: string, outcome: ReviewerNoticeOutcome) {
+  recordReviewerNotice(
+    id: string,
+    outcome: ReviewerNoticeOutcome,
+    text: (record: RetainedSessionLaunch) => string,
+  ) {
     const record = this.mutate(id, (entry) => {
       const previous = entry.record.reviewerNotice;
       if (previous?.outcome === outcome) return;
-      entry.record.reviewerNotice = { outcome, recordedAt: Date.now() };
+      entry.record.reviewerNotice = {
+        outcome,
+        text: text(entry.record).slice(0, 4000),
+        recordedAt: Date.now(),
+      };
       entry.record.revision++;
       entry.record.updatedAt = Date.now();
     });

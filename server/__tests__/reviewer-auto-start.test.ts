@@ -11,12 +11,17 @@ import {
 import { EventStore } from '../event-store.js';
 import { PR_WATCH_AUTHOR, SeatError, SeatStore } from '../seat-store.js';
 import { SessionLaunchStore } from '../session-launch-store.js';
+import { SessionPromptStore } from '../session-prompt-store.js';
+import { sessionPromptText } from '../session-prompt-dispatch.js';
 import {
   decideReviewerAutoStart,
+  installReviewerAutoStart,
   modelFamily,
   ReviewerLifecycle,
   reviewerCardLapseMinutes,
   reviewerLaunchConfig,
+  reviewerNoticeWake,
+  reviewerRecipientRefusal,
   type ReviewerEligibilityPorts,
   type ReviewerLifecyclePorts,
 } from '../reviewer-auto-start.js';
@@ -619,5 +624,188 @@ describe('reviewer verdict delivery receipt', () => {
     } finally {
       events.close();
     }
+  });
+});
+
+// Centaur review of 28681a487, CEN-B674002184F2: the production wake must
+// reach the proposer through the real SessionPromptStore.notice adapter.
+describe('reviewer notices through the real prompt store', () => {
+  it('delivers a card notice to the proposer, once, with the same text on retry', () => {
+    const prompts = new SessionPromptStore(join(dir, 'prompts.db'));
+    try {
+      const login = { id: 'login', expiresAt: Date.now() + 3_600_000 } as never;
+      let settleFails = true;
+      const store = {
+        ...Object.fromEntries(
+          [
+            'get',
+            'cancel',
+            'liveReviewers',
+            'lapsedReviewCards',
+            'lapse',
+            'endReviewer',
+            'recordReviewerNotice',
+            'pendingReviewerNotices',
+            'settledUnendedReviewers',
+          ].map((name) => [
+            name,
+            (launches as unknown as Record<string, () => unknown>)[name]!.bind(launches),
+          ]),
+        ),
+        settleReviewerNotice: (...args: Parameters<SessionLaunchStore['settleReviewerNotice']>) => {
+          // The wake succeeded but its settlement was lost once.
+          if (settleFails) {
+            settleFails = false;
+            throw Error('database busy');
+          }
+          return launches.settleReviewerNotice(...args);
+        },
+      };
+      const lifecycle = new ReviewerLifecycle({
+        launches: { approve: vi.fn(), store } as never,
+        owner: 'user',
+        withAuthority: vi.fn() as never,
+        seatPolicy: () => policy,
+        currentLogin: (id) => (id === 'login' ? login : undefined),
+        proposerLogin: () => undefined,
+        wake: reviewerNoticeWake(prompts),
+        fyi: vi.fn(),
+        resolveFyi: vi.fn(),
+        state: () => ({ title: null, state: 'offline', lastActivityAt: null }),
+        verdict: () => 'none',
+        stop: vi.fn(),
+        changed: vi.fn(),
+      });
+      const card = launches.propose({
+        operatorId: 'user',
+        sourceSessionId: 'claude-worker',
+        requestId: randomUUID(),
+        title: 'Review #1650',
+        prompt: 'Review it',
+        configuration: config(),
+        review: target(1650),
+        lapsesAt: Date.now(),
+        reviewerAuthSessionId: 'login',
+      });
+      lifecycle.sweep();
+      lifecycle.sweep();
+      const delivered = prompts
+        .deliveries()
+        .filter((delivery) => delivery.recipientSessionId === 'claude-worker');
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({ attribution: 'mitzo', senderSessionId: null });
+      const text = sessionPromptText(delivered[0]!);
+      expect(text).toMatch(/^Mitzo system notice\n/);
+      expect(text).toContain(`card ${card.proposalId}`);
+      expect(text).toMatch(/has lapsed.+Next step: /);
+      expect(launches.get(card.proposalId, 'user').reviewerNotice?.deliveredAt).toBeDefined();
+    } finally {
+      prompts.close();
+    }
+  });
+
+  it('still refuses an agent message without a sending chat', () => {
+    const prompts = new SessionPromptStore(join(dir, 'prompts.db'));
+    try {
+      const raw = { requestId: randomUUID(), sessionId: 'claude-worker', text: 'hi' };
+      const login = { id: 'login', expiresAt: Date.now() + 3_600_000 } as never;
+      expect(() => prompts.message(raw, login, null as never)).toThrow(/sending session/);
+      expect(() => prompts.notice(raw, login, 'claude-worker')).toThrow(/another session/);
+    } finally {
+      prompts.close();
+    }
+  });
+});
+
+// CEN-F466E1733FD6: a reviewer that reads untrusted PR content may message only its proposer.
+describe('reviewer recipient policy', () => {
+  afterEach(() => installReviewerAutoStart(undefined));
+  const install = (reviewerOf: (chatId: string) => { sourceSessionId: string } | undefined) =>
+    installReviewerAutoStart({
+      eligibility: ports,
+      lifecycle: {} as never,
+      reviewerOf,
+    });
+
+  it('lets a reviewer message only the chat that proposed it; others are unaffected', () => {
+    const record = autoStarted(1650);
+    launches.approve(record.proposalId, 'user', record, record.revision);
+    launches.claimStart(record.proposalId);
+    launches.markPrepared(record.proposalId, 'reviewer-chat', 'prep');
+    install((chatId) => launches.reviewerByChild(chatId));
+    expect(reviewerRecipientRefusal('reviewer-chat', 'claude-worker')).toBeUndefined();
+    expect(reviewerRecipientRefusal('reviewer-chat', 'term')).toMatch(
+      /may message only the chat that requested it \(claude-worker\)/,
+    );
+    // Still bound after it ended.
+    launches.endReviewer(record.proposalId, 'verdict');
+    expect(reviewerRecipientRefusal('reviewer-chat', 'codex-worker')).toBeDefined();
+    expect(reviewerRecipientRefusal('claude-worker', 'term')).toBeUndefined();
+  });
+
+  it('fails closed when the reviewer lookup fails', () => {
+    install(() => {
+      throw Error('store closed');
+    });
+    expect(reviewerRecipientRefusal('any-chat', 'term')).toMatch(/unavailable/);
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ code: 'reviewer_recipient_lookup_failed' }),
+    );
+  });
+});
+
+// CEN-F1B162815A66: a policy given at seat creation is kept, not silently dropped.
+describe('seat creation with a reviewer policy', () => {
+  it('persists a valid policy and refuses an invalid one', () => {
+    expect(
+      seats.createSeat({ id: 'other', title: 'Other', reviewerAutoStart: policy })
+        .reviewerAutoStart,
+    ).toEqual(policy);
+    expect(() =>
+      seats.createSeat({
+        id: 'bad',
+        title: 'Bad',
+        reviewerAutoStart: { ...policy, maxConcurrent: 4 } as never,
+      }),
+    ).toThrow(SeatError);
+    expect(() => seats.seat('bad')).toThrow();
+  });
+});
+
+// CEN-397D61E3C914: a reviewer reconciled to failed outside the lifecycle ends,
+// resolves its FYI and tells its proposer.
+describe('reviewer settled outside the lifecycle', () => {
+  it('ends it on the next sweep', () => {
+    const wake = vi.fn();
+    const resolveFyi = vi.fn();
+    const lifecycle = new ReviewerLifecycle({
+      launches: { approve: vi.fn(), store: launches } as never,
+      owner: 'user',
+      withAuthority: vi.fn() as never,
+      seatPolicy: () => policy,
+      currentLogin: (id) => (id === 'login' ? ({ id } as never) : undefined),
+      proposerLogin: () => undefined,
+      wake,
+      fyi: vi.fn(),
+      resolveFyi,
+      state: () => ({ title: null, state: 'idle', lastActivityAt: Date.now() }),
+      verdict: () => 'none',
+      stop: vi.fn(),
+      changed: vi.fn(),
+    });
+    const record = autoStarted(1650);
+    launches.approve(record.proposalId, 'user', record, record.revision);
+    launches.claimStart(record.proposalId);
+    launches.markPrepared(record.proposalId, 'reviewer-chat', 'prep');
+    launches.fail(record.proposalId, 'Startup failed after operator recovery.');
+    lifecycle.sweep();
+    expect(launches.get(record.proposalId, 'user').reviewerAutoStart?.endReason).toBe(
+      'start_failed',
+    );
+    expect(resolveFyi).toHaveBeenCalledWith(record.proposalId);
+    expect(wake.mock.calls[0]![0].text).toMatch(
+      /did not start: Startup failed after operator recovery/,
+    );
   });
 });

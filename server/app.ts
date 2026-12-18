@@ -357,7 +357,11 @@ import {
 } from './session-launch-runtime.js';
 import { createSessionLaunchRouter, withOperatorLaunchAuthority } from './session-launch-routes.js';
 import { SESSION_LAUNCH_OWNER } from './session-launch-defaults.js';
-import { ReviewerLifecycle, installReviewerAutoStart } from './reviewer-auto-start.js';
+import {
+  ReviewerLifecycle,
+  installReviewerAutoStart,
+  reviewerNoticeWake,
+} from './reviewer-auto-start.js';
 import {
   recordReviewerAutoStartNotification,
   resolveReviewerAutoStartNotification,
@@ -1516,9 +1520,7 @@ const reviewerLifecycle = new ReviewerLifecycle({
   owner: SESSION_LAUNCH_OWNER,
   withAuthority: withOperatorLaunchAuthority,
   currentLogin: (id) => authenticatedOperatorSession(id),
-  wake: (raw, auth) => {
-    getSessionPrompts().store.notice(raw, auth, raw.sessionId);
-  },
+  wake: (raw, auth) => reviewerNoticeWake(getSessionPrompts().store)(raw, auth),
   fyi: recordReviewerAutoStartNotification,
   resolveFyi: resolveReviewerAutoStartNotification,
   state: (chatId) => seatRuntimeViews.retirementPorts.state(chatId),
@@ -1551,6 +1553,7 @@ installReviewerAutoStart({
     codexProvider: isLocalCodexLaunchProvider,
   },
   lifecycle: reviewerLifecycle,
+  reviewerOf: (chatId) => sessionLaunchController.launches.store.reviewerByChild(chatId),
 });
 app.use(
   createTelosSessionProposalRouter({

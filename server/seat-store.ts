@@ -1185,11 +1185,17 @@ export class SeatStore {
     rotation?: SeatRotationPolicy;
     workerRotation?: SeatWorkerRotationPolicy;
     workerRetirement?: SeatWorkerRetirementPolicy;
+    reviewerAutoStart?: SeatReviewerAutoStartPolicy | null;
     symposiumProfileId?: string | null;
     charter?: string | null;
     workerCharter?: string | null;
     repositories?: SeatRepository[];
   }): SeatRecord {
+    // Validated before the transaction, like the other policies.
+    const reviewerAutoStart =
+      input.reviewerAutoStart === undefined
+        ? null
+        : this.reviewerAutoStartColumn(input.reviewerAutoStart);
     const seatClass = input.seatClass ?? 'work';
     const repositories = this.repositoriesFor(input.repositories ?? []);
     const labels = this.labelPolicy(seatClass, input.readableLabels);
@@ -1242,6 +1248,10 @@ export class SeatStore {
             workerRetirement,
           ).changes;
         if (!created) throw new SeatError('seat_exists', 'Seat already exists', { seat: id });
+        if (reviewerAutoStart !== null)
+          this.db
+            .prepare('UPDATE seats SET reviewer_auto_start=? WHERE id=?')
+            .run(reviewerAutoStart, id);
         return this.seat(id);
       })
       .immediate();

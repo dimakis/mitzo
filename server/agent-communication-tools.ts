@@ -43,6 +43,7 @@ import {
   AgentCommunicationError,
   agentCommunicationDiagnostic,
 } from './agent-message-runtime.js';
+import { reviewerRecipientRefusal } from './reviewer-auto-start.js';
 const log = createLogger('agent-communication');
 
 /** The successful cancellation boundary owns projection even without a live
@@ -705,6 +706,21 @@ export function sessionAgentCommunicationTools(owners: Owners) {
           );
         }
         eligible(input.recipientConversationId);
+        // An auto-started reviewer reads untrusted PR content and runs without
+        // operator review: it may message only the chat that proposed it.
+        const reviewerRefusal = reviewerRecipientRefusal(
+          owners.conversationId,
+          input.recipientConversationId,
+        );
+        if (reviewerRefusal)
+          throw new AgentCommunicationError(
+            'recipient_not_permitted',
+            'approval',
+            reviewerRefusal,
+            {
+              reason: 'reviewer_recipient',
+            },
+          );
         if (!liveRecipient(input.recipientConversationId)) throw recipientNotLive();
         assertSupported(input.recipientConversationId);
         // Ask is a read-only ceiling: a send is refused without a card, so name

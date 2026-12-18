@@ -12,6 +12,7 @@ import {
 import type { AuthSession } from './auth.js';
 import { createLogger } from './logger.js';
 import type { WorkerLiveState } from './seat-pr-feed.js';
+import type { SessionPromptStore } from './session-prompt-store.js';
 import type { SeatStore } from './seat-store.js';
 import type { SessionLaunchAuthority, SessionLaunchService } from './session-launch-service.js';
 import {
@@ -100,6 +101,8 @@ export function reviewerCardLapseMinutes(decision: ReviewerAutoStartDecision): n
 export interface ReviewerAutoStartRuntime {
   eligibility: ReviewerEligibilityPorts;
   lifecycle: ReviewerLifecycle;
+  /** The auto-started reviewer whose chat this is, if any (ended ones included). */
+  reviewerOf(chatId: string): Pick<RetainedSessionLaunch, 'sourceSessionId'> | undefined;
 }
 let installed: ReviewerAutoStartRuntime | undefined;
 /** Server composition installs it; without it every reviewer proposal is a card. */
@@ -108,6 +111,31 @@ export function installReviewerAutoStart(runtime: ReviewerAutoStartRuntime | und
 }
 export function reviewerAutoStartRuntime(): ReviewerAutoStartRuntime | undefined {
   return installed;
+}
+
+/**
+ * An auto-started reviewer runs without operator review and reads untrusted PR
+ * content, so a prompt injection there must not reach other chats: it may
+ * send AgentCommunication only to the chat that proposed it. Returns the
+ * refusal for any other recipient, and fails closed if the lookup fails.
+ * Chats that are not auto-started reviewers are never affected.
+ */
+export function reviewerRecipientRefusal(sender: string, recipient: string): string | undefined {
+  if (!installed) return undefined;
+  let reviewer: Pick<RetainedSessionLaunch, 'sourceSessionId'> | undefined;
+  try {
+    reviewer = installed.reviewerOf(sender);
+  } catch (err) {
+    log.warn('Reviewer recipient policy could not be read', {
+      code: 'reviewer_recipient_lookup_failed',
+      stage: 'reviewer_recipient',
+      sender,
+      err,
+    });
+    return 'The reviewer recipient policy is unavailable, so this send was refused. Try again shortly.';
+  }
+  if (!reviewer || reviewer.sourceSessionId === recipient) return undefined;
+  return `This read-only reviewer may message only the chat that requested it (${reviewer.sourceSessionId}). Send your verdict there.`;
 }
 
 export interface ReviewerEligibilityPorts {
@@ -243,6 +271,14 @@ export function reviewerPrompt(input: {
   return (head + input.brief).slice(0, 32000);
 }
 
+/** The production wake: a Mitzo notice to the proposer. It concerns a card,
+ * not another chat (a card may never have started one), so it names none. */
+export function reviewerNoticeWake(prompts: Pick<SessionPromptStore, 'notice'>) {
+  return (raw: { requestId: string; sessionId: string; text: string }, auth: AuthSession) => {
+    prompts.notice(raw, auth, null);
+  };
+}
+
 /** One stable notice id per card and outcome, so a repeated sweep never wakes twice. */
 export function reviewerNoticeRequestId(proposalId: string, outcome: string): string {
   const h = createHash('sha256').update(`reviewer-card:${proposalId}:${outcome}`).digest('hex');
@@ -316,6 +352,7 @@ export interface ReviewerLifecyclePorts {
       | 'recordReviewerNotice'
       | 'settleReviewerNotice'
       | 'pendingReviewerNotices'
+      | 'settledUnendedReviewers'
     >;
   };
   owner: string;
@@ -473,10 +510,19 @@ export class ReviewerLifecycle {
       sourceSessionId: record.sourceSessionId,
       outcome,
     };
+    // The text is fixed when the notice is recorded, so a retry repeats the
+    // exact request (same id, same text) and never conflicts with a delivery
+    // that succeeded but was not settled.
     const owed = this.guard('reviewer_card_notice_record_failed', fields, () =>
-      this.ports.launches.store.recordReviewerNotice(record.proposalId, outcome),
+      this.ports.launches.store.recordReviewerNotice(record.proposalId, outcome, (stored) =>
+        reviewerCardNotice(
+          { ...stored, error: record.error ?? stored.error },
+          outcome,
+          !!stored.reviewerAutoStart,
+        ),
+      ),
     );
-    if (owed) this.deliver({ ...owed, error: record.error ?? owed.error }, outcome, auth, false);
+    if (owed) this.deliver(owed, outcome, auth, false);
   }
 
   private deliver(
@@ -511,18 +557,29 @@ export class ReviewerLifecycle {
       });
       return;
     }
-    const woken = this.guard('reviewer_card_wake_failed', fields, () => {
+    try {
       this.ports.wake(
         {
           requestId: reviewerNoticeRequestId(record.proposalId, outcome),
           sessionId: record.sourceSessionId,
-          text: reviewerCardNotice(record, outcome, !!record.reviewerAutoStart),
+          text:
+            record.reviewerNotice?.text ??
+            reviewerCardNotice(record, outcome, !!record.reviewerAutoStart),
         },
         login,
       );
-      return true;
-    });
-    if (!woken) return;
+    } catch (err) {
+      // The first failure is a warning; retries every sweep stay at debug, and
+      // the 24 h abandonment warns again, so a stuck notice is not log noise.
+      log[retry ? 'debug' : 'warn']('Reviewer card outcome could not be delivered; it is retried', {
+        code: 'reviewer_card_wake_failed',
+        stage: 'reviewer_card_notice',
+        retry,
+        ...fields,
+        err,
+      });
+      return;
+    }
     this.guard('reviewer_card_notice_settle_failed', fields, () =>
       this.ports.launches.store.settleReviewerNotice(record.proposalId, outcome, 'delivered'),
     );
@@ -553,6 +610,24 @@ export class ReviewerLifecycle {
       });
       this.changed(card.sourceSessionId);
       this.cardEnded(result, 'lapsed');
+    }
+    // A reviewer reconciled to failed or cancelled outside this lifecycle (for
+    // example operator recovery of an uncertain start) leaves liveReviewers
+    // without ending: end it here so its FYI resolves and its proposer is told.
+    const settled = this.guard('reviewer_settled_read_failed', {}, () =>
+      store.settledUnendedReviewers(),
+    );
+    for (const reviewer of settled ?? []) {
+      const fields = { proposalId: reviewer.proposalId, sourceSessionId: reviewer.sourceSessionId };
+      const ended = this.guard('reviewer_end_failed', fields, () =>
+        store.endReviewer(reviewer.proposalId, 'start_failed'),
+      );
+      if (!ended) continue;
+      this.guard('reviewer_fyi_resolve_failed', fields, () =>
+        this.ports.resolveFyi(reviewer.proposalId),
+      );
+      this.changed(reviewer.sourceSessionId);
+      this.cardEnded(ended, 'failed');
     }
     const live = this.guard('reviewer_live_read_failed', {}, () => store.liveReviewers());
     for (const reviewer of live ?? []) {
