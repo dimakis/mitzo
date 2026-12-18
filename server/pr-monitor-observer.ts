@@ -589,7 +589,7 @@ export class PrMonitorObserver {
         });
       const openedAt = closing.createdAt ?? opening.createdAt;
       stage = 'publish';
-      const published = this.options.store.publish({
+      const { view: published, fanout } = this.options.store.publishShared({
         claim,
         now: this.now,
         operatorId: s.operatorId,
@@ -627,6 +627,21 @@ export class PrMonitorObserver {
         assertCurrent,
       });
       this.notifyPublished(published);
+      // One read serves every Watch of the PR: each one that took it is
+      // forwarded like the reader's own, so owner-keyed consumers (the Merge
+      // queue) follow whichever chat owns the PR, never a stale row.
+      for (const sibling of fanout.siblings) this.notifyPublished(sibling);
+      for (const failure of fanout.failures)
+        log.warn('A Watch of this PR could not take the shared observation', {
+          stage: 'fanout',
+          code: 'pr_watch_fanout_failed',
+          cause: failure.code,
+          repository: `${s.github.owner}/${s.github.name}`,
+          pr: s.github.pr,
+          readerSubscriptionId: s.id,
+          subscriptionId: failure.subscriptionId,
+          conversationId: failure.conversationId,
+        });
     } catch (error) {
       operationError = error;
       if (lostCustody(error)) return;
@@ -651,21 +666,26 @@ export class PrMonitorObserver {
         ].includes(message)
           ? (message as PrMonitorDiagnostic['code'])
           : undefined;
+      // This Watch's retained evidence could not take the read (stage
+      // publish): a Watch-owned failure, like a sibling's in the fan-out,
+      // never the PR's shared read state.
       const failure =
         error instanceof ObservationFailure
           ? error
-          : new ObservationFailure(
-              known ?? 'incomplete',
-              known?.endsWith('unavailable') ? null : 60000,
-              known
-                ? knownFailureCause(error)
-                : {
-                    cause: 'unclassified',
-                    ...prMonitorIncompleteCause(error),
-                  },
-            );
+          : message === 'event_conflict'
+            ? new ObservationFailure('incomplete', 60000, { cause: 'event_conflict' })
+            : new ObservationFailure(
+                known ?? 'incomplete',
+                known?.endsWith('unavailable') ? null : 60000,
+                known
+                  ? knownFailureCause(error)
+                  : {
+                      cause: 'unclassified',
+                      ...prMonitorIncompleteCause(error),
+                    },
+              );
       try {
-        this.options.store.fail({
+        const failed = this.options.store.fail({
           operatorId: s.operatorId,
           conversationId: s.conversationId,
           subscriptionId: s.id,
@@ -692,6 +712,12 @@ export class PrMonitorObserver {
           subscriptionId: s.id,
           conversationId: s.conversationId,
         });
+        // A failure that ended observation (lost connection, authority or
+        // chat; retention) is forwarded at once, so owner-keyed consumers
+        // stop showing this Watch's evidence as current (the Merge queue marks
+        // the row watch-lost) without waiting for a sync. Transient read
+        // failures keep the Watch running and are not forwarded.
+        if (failed.subscription.lifecycle !== s.lifecycle) this.notifyPublished(failed);
       } catch (persistenceError) {
         if (lostCustody(persistenceError)) return;
         log.error('PR observation failure could not be persisted', {

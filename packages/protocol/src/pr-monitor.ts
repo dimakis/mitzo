@@ -252,6 +252,25 @@ export type PrMonitorDiagnostic = {
   /** The response field the cause refers to, e.g. "check_runs[3].head_sha". */
   field?: string;
 };
+/** Diagnostics about reading the pull request itself. They describe the one
+ * shared observation of a PR, so every Watch of that PR reports the same one.
+ * All other codes are about one Watch (its authority, chat, connection or
+ * retained evidence) and stay with that Watch. */
+export const PR_MONITOR_SHARED_DIAGNOSTIC_CODES = [
+  'rate_limited',
+  'read_failed',
+  'head_changed',
+  'incomplete',
+  'quota_delayed',
+] as const satisfies readonly PrMonitorDiagnostic['code'][];
+/** A read failure of the PR itself (shared by every Watch of it). The same
+ * codes at the publish stage describe applying evidence to one Watch (for
+ * example an event conflict in its retained history) and stay with it. */
+export const isSharedPrMonitorDiagnostic = (
+  diagnostic: Pick<PrMonitorDiagnostic, 'code' | 'stage'>,
+) =>
+  diagnostic.stage === 'read' &&
+  (PR_MONITOR_SHARED_DIAGNOSTIC_CODES as readonly string[]).includes(diagnostic.code);
 export const PR_MONITOR_CAUSE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 export const PR_MONITOR_FIELD_PATTERN = /^[A-Za-z0-9_.[\]]{1,120}$/;
 /** Observation outbox only. Delivery owns command allocation and native receipts. */
@@ -272,9 +291,40 @@ export type PrMonitorObservation = {
     firstObservedAt: number;
     overflow: number;
   } | null;
-  refreshState: 'current' | 'partial' | 'stale' | 'quota_delayed' | 'backoff' | 'blocked';
+  refreshState: PrMonitorRefreshState;
   diagnostic: PrMonitorDiagnostic | null;
   counters: { observations: number; distinctEvents: number; modelTurns: 0 };
+  /** Set when this Watch was retired because another chat took the PR over
+   * (it pushed the PR's branch and started its own Watch). Absent on rows
+   * stored before retirement existed. */
+  supersededBy?: { conversationId: string; at: number } | null;
+};
+export type PrMonitorRefreshState =
+  'current' | 'partial' | 'stale' | 'quota_delayed' | 'backoff' | 'blocked';
+/**
+ * The one observation of a pull request, shared by every Watch of it (same
+ * operator, repository and PR). It is read once per refresh and fanned out to
+ * each Watch's wake state; per-Watch state is limited to the subscription,
+ * wake routing (head generation, events, outbox) and authority.
+ */
+export type PrMonitorSharedObservation = {
+  version: 1;
+  operatorId: string;
+  repositoryId: string;
+  prNodeId: string;
+  snapshot: PrMonitorSnapshot | null;
+  refreshState: PrMonitorRefreshState;
+  /** Only shared (read) diagnostics; see PR_MONITOR_SHARED_DIAGNOSTIC_CODES. */
+  diagnostic: PrMonitorDiagnostic | null;
+  failureCount: number;
+  lastAttemptAt: number | null;
+  lastSuccessfulRefreshAt: number | null;
+  /** When the PR is next due. Each Watch keeps its own nextRefreshAt as the
+   * earliest time it may be the reader (its own backoff). */
+  nextRefreshAt: number | null;
+  observations: number;
+  /** The Watch whose read produced the current snapshot. */
+  readerSubscriptionId: string | null;
 };
 /** Durable wake receipt, keyed to canonical event identities on one head
  * generation. Owned by the ordinary prompt queue, not by observation. */
@@ -326,6 +376,11 @@ export type PrMonitorProjection = Omit<PrMonitorObservation, 'counters'> & {
    * the application with the same check that admits wakes. Absent where the
    * application does not report it (store-only projections, older servers). */
   watchOwnerCurrent?: boolean;
+  /** Another chat's live Watch of the same PR (same operator), when this
+   * Watch is not live itself. That Watch receives the PR's wakes, so this one
+   * needs nothing from the operator. Absent where the application does not
+   * report it. */
+  coveredBy?: { conversationId: string; subscriptionId: string } | null;
   /** Optional until every server exposes delivery: absent means unavailable. */
   delivery?: PrMonitorDeliveryReceipt | null;
   counters: PrMonitorObservation['counters'] & { wakes?: number };

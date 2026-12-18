@@ -3,6 +3,7 @@ import request from 'supertest';
 import { expect, it } from 'vitest';
 import { capabilityFixture } from './fixtures/session-capabilities.js';
 import { createSessionCapabilityRouter } from '../session-capability-router.js';
+import type { SessionCapabilityGrants } from '../session-capability-grants.js';
 function fixture(auth = true) {
   const { grants } = capabilityFixture();
   const app = express();
@@ -84,4 +85,46 @@ it('creates and revokes one explicit grant for selected same-operator conversati
     ).status,
   ).toBe(204);
   expect(grants.list('operator', 'two')).toEqual([]);
+});
+it('names why a Watch start or Renew was refused, and confirms one without a GitHub read', async () => {
+  let refusal: Error | null = Error('revocation_pending');
+  const authority = { kind: 'pr-watch', revision: 3, subscriptionId: 'sub' };
+  const grants = {
+    list: () => [],
+    candidates: () => [],
+    prWatchAvailable: true,
+    startPrWatch: () => {
+      if (refusal) throw refusal;
+      return authority;
+    },
+  } as unknown as SessionCapabilityGrants;
+  const app = express();
+  app.use(express.json());
+  app.use((_req, res, next) => {
+    res.locals.authSession = { id: 'operator', expiresAt: Date.now() + 60000 };
+    next();
+  });
+  app.use(
+    '/api/sessions/:id/access-grants',
+    createSessionCapabilityRouter({ grants, hasSession: () => true }),
+  );
+  const renew = () =>
+    request(app)
+      .post('/api/sessions/one/access-grants/pr-watch/9c6bb0d4-081f-4f55-86f8-60c703452053')
+      .set('X-Mitzo-Access-Intent', 'manage-grants')
+      .send({ requestId: 'renew', expectedRevision: 2, expectedAuthorityRevision: 2 });
+  const refused = await renew();
+  expect(refused.status).toBe(409);
+  expect(refused.body).toEqual({
+    code: 'watch_scope_changed',
+    cause: 'revocation_pending',
+    error: 'A Stop for this Watch is still finishing. Try again once it completes.',
+  });
+  // An unexpected failure never leaks its message.
+  refusal = Error('SQLITE_BUSY: database is locked');
+  expect((await renew()).body).toMatchObject({ cause: 'unclassified' });
+  refusal = null;
+  const confirmed = await renew();
+  expect(confirmed.status).toBe(201);
+  expect(confirmed.body).toEqual(authority);
 });
