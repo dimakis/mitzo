@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionRegistry, type ManagedSession } from '@mitzo/harness';
 import type { PrMonitorObservation, PrMonitorSnapshot, SessionActivity } from '@mitzo/protocol';
 import { bindAgentLibraryTransport } from '../agent-library-transport.js';
@@ -12,6 +12,7 @@ import { sessionCredentialTools } from '../session-credential-tools.js';
 import { installSeatLedgerRuntime } from '../session-ledger-tools.js';
 import { sessionPromptText } from '../session-prompt-dispatch.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
+import { SessionPromptService, type SessionPromptPort } from '../session-prompt-service.js';
 
 /**
  * The landing train through its owning adapters: real seat and prompt
@@ -32,7 +33,26 @@ let train: SeatLandingTrain;
 let clock = 1_000_000;
 let live: Set<string>;
 let authority: typeof AUTH | null;
+let promptsStarted: boolean;
 const uuid = () => crypto.randomUUID();
+
+/** The real prompt dispatcher over the same store, with the train's admission fence. */
+function dispatcher() {
+  const port = {
+    authorized: vi.fn(() => true),
+    inspect: vi.fn<SessionPromptPort['inspect']>(async () => ({ busy: false })),
+    deliver: vi.fn<SessionPromptPort['deliver']>(async (_delivery, _signal, current) => {
+      current();
+    }),
+    receipt: vi.fn(() => 'absent' as 'absent' | 'accepted' | 'uncertain'),
+    close: vi.fn(),
+  };
+  const service = new SessionPromptService(prompts, port);
+  service.setSeatPromptFence((delivery) => train.promptFence(delivery));
+  services.push(service);
+  return { service, port };
+}
+const services: SessionPromptService[] = [];
 
 /** A published PR Watch observation of `chatId`'s PR, gate-ready unless overridden. */
 function observation(
@@ -122,6 +142,7 @@ beforeEach(() => {
   prompts = new SessionPromptStore(join(dir, 'prompts.db'));
   live = new Set(['term-1', 'w-a', 'w-b', 'w-c']);
   authority = AUTH;
+  promptsStarted = true;
   seats.startTerm({
     seatId: 'mitzo',
     chatId: 'term-1',
@@ -141,7 +162,7 @@ beforeEach(() => {
       session: () => undefined,
       context: () => null,
     },
-    prompts: () => prompts,
+    prompts: () => (promptsStarted ? prompts : undefined),
     authority: () => authority,
     now: () => clock,
   });
@@ -178,6 +199,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  for (const service of services.splice(0)) service.close();
   release();
   unbind();
   registry.dispose();
@@ -321,6 +343,9 @@ describe('landing train', () => {
     openTrain();
     const pause = await ledger('term-1', { action: 'landing', landing: { op: 'pause' } });
     expect(pause.body.train.paused).toMatchObject({ by: 'term-1' });
+    // A pause stops future calls only: the open turn and its prompt stay.
+    expect(pause.body.train.turn).toMatchObject({ pr: KEY(1) });
+    expect(seatPrompts('w-a')[0]!.state).toBe('pending');
     feed.observed(merged('w-a', 1));
     expect(train.status('mitzo').turn).toBeNull();
     expect(seatPrompts('w-b')).toHaveLength(0);
@@ -392,6 +417,199 @@ describe('landing train', () => {
     feed.observed(merged('w-c', 3));
     expect(workerRow('w-c').data.landing).toBeUndefined();
     expect(train.status('mitzo').turn).toMatchObject({ pr: KEY(1), ownerChatId: 'w-a' });
+  });
+});
+
+describe('stale prompts, hand-backs, replays and the term override', () => {
+  it('withdraws a queued prompt whose PR merged or closed first; only the next turn is delivered', async () => {
+    openTrain();
+    const first = seatPrompts('w-a')[0]!;
+    feed.observed(merged('w-a', 1));
+    expect(prompts.delivery(first.id).state).toBe('cancelled');
+    feed.observed(observation('w-b', 2, { state: 'closed' }));
+    expect(prompts.delivery(seatPrompts('w-b')[0]!.id).state).toBe('cancelled');
+    expect(train.status('mitzo')).toMatchObject({
+      last: { pr: KEY(2), outcome: 'closed' },
+      turn: { pr: KEY(3) },
+    });
+    const { service, port } = dispatcher();
+    await service.tick();
+    expect(port.deliver.mock.calls.map(([d]) => d.recipientSessionId)).toEqual(['w-c']);
+  });
+
+  it('withdraws a waiting prompt when the PR goes red while its owner is busy', async () => {
+    openTrain();
+    const { service, port } = dispatcher();
+    port.inspect.mockResolvedValue({ busy: true });
+    await service.tick();
+    feed.observed(observation('w-a', 1, { ci: 'failed' }));
+    expect(train.status('mitzo')).toMatchObject({
+      last: { pr: KEY(1), outcome: 'withdrawn' },
+      turn: { pr: KEY(2) },
+    });
+    port.inspect.mockResolvedValue({ busy: false });
+    await service.tick();
+    expect(port.deliver.mock.calls.map(([d]) => d.recipientSessionId)).toEqual(['w-b']);
+    expect(workerRow('w-a').data.landing).toBeUndefined();
+  });
+
+  it('fences admission: a head change during inspect cancels the prompt before delivery', async () => {
+    openTrain();
+    // PR Watch's write lands between the train's last evaluation and admission.
+    const unhooked = createSeatPrFeed({ seats, now: () => clock });
+    const { service, port } = dispatcher();
+    port.inspect.mockImplementation(async (sessionId) => {
+      if (sessionId === 'w-a')
+        unhooked.observed(observation('w-a', 1, { headSha: 'a'.repeat(40) }));
+      return { busy: false };
+    });
+    await service.tick();
+    expect(port.deliver).not.toHaveBeenCalled();
+    expect(prompts.delivery(seatPrompts('w-a')[0]!.id)).toMatchObject({ state: 'cancelled' });
+    train.tick();
+    expect(train.status('mitzo')).toMatchObject({
+      last: { pr: KEY(1), outcome: 'withdrawn' },
+      turn: { pr: KEY(2), ownerChatId: 'w-b' },
+    });
+  });
+
+  it('moves on from a blocked PR in default order instead of calling it again', async () => {
+    feed.observed(observation('w-a', 1));
+    feed.observed(observation('w-b', 2));
+    await ledger('w-a', {
+      action: 'report',
+      requestId: uuid(),
+      report: { kind: 'blocked', pr: KEY(1), reason: 'Centaur asked for a fix' },
+    });
+    expect(train.status('mitzo')).toMatchObject({
+      turn: { pr: KEY(2) },
+      held: [{ pr: KEY(1), head: HEAD(1), outcome: 'blocked' }],
+    });
+    train.tick();
+    expect(seatPrompts('w-a')).toHaveLength(1);
+  });
+
+  it('holds a lone blocked PR until a new head; a replayed report never ends the later turn', async () => {
+    feed.observed(observation('w-a', 1));
+    const blocked = {
+      action: 'report',
+      requestId: uuid(),
+      report: { kind: 'blocked', pr: KEY(1), reason: 'Centaur asked for a fix' },
+    };
+    await ledger('w-a', blocked);
+    expect(train.status('mitzo').turn).toBeNull();
+    const asked = await ledger('w-a', {
+      action: 'report',
+      requestId: uuid(),
+      report: { kind: 'turn_request', pr: KEY(1), head: HEAD(1) },
+    });
+    expect(asked.body.turn).toBe('held_after_hand_back');
+    expect(seatPrompts('w-a')).toHaveLength(1);
+
+    // The fix is a new head: a fresh readiness, so the train calls it again.
+    feed.observed(observation('w-a', 1, { headSha: 'a'.repeat(40) }));
+    const second = train.status('mitzo').turn!;
+    expect(second).toMatchObject({ pr: KEY(1), head: 'a'.repeat(40) });
+    const replay = await ledger('w-a', blocked);
+    expect(replay.body).toMatchObject({ status: 'replayed', turn: 'handed_back' });
+    expect(train.status('mitzo').turn).toMatchObject({ deliveryId: second.deliveryId });
+    expect(seatPrompts('w-a')).toHaveLength(2);
+    // One blocker notice, however often the report is retried.
+    expect(seatPrompts('term-1')).toHaveLength(1);
+    const changed = await ledger('w-a', {
+      ...blocked,
+      report: { kind: 'blocked', pr: KEY(1), reason: 'something else' },
+    });
+    expect(changed).toMatchObject({ isError: true, body: { code: 'landing_request_conflict' } });
+  });
+
+  it('replays a term release without touching a later turn of the same PR', async () => {
+    feed.observed(observation('w-a', 1));
+    const release = {
+      action: 'landing',
+      requestId: uuid(),
+      landing: { op: 'release', pr: KEY(1) },
+    };
+    await ledger('term-1', release);
+    expect(train.status('mitzo')).toMatchObject({
+      turn: null,
+      held: [{ pr: KEY(1), outcome: 'released' }],
+    });
+    const call = await ledger('term-1', {
+      action: 'landing',
+      requestId: uuid(),
+      landing: { op: 'call', pr: KEY(1) },
+    });
+    expect(call.body.train.turn).toMatchObject({ pr: KEY(1), calledBy: 'term' });
+    const replay = await ledger('term-1', release);
+    expect(replay.body.train).toMatchObject({
+      replayed: true,
+      turn: { pr: KEY(1), calledBy: 'term' },
+    });
+  });
+
+  it('lets the term change the order, never the gate or the owner rules', async () => {
+    feed.observed(observation('w-a', 1));
+    feed.observed(observation('w-b', 2, { ci: 'failed' }));
+    feed.observed(observation('w-c', 3));
+    await ledger('term-1', { action: 'landing', landing: { op: 'pause' } });
+    await ledger('term-1', {
+      action: 'landing',
+      requestId: uuid(),
+      landing: { op: 'release', pr: KEY(1) },
+    });
+    const red = await ledger('term-1', {
+      action: 'landing',
+      requestId: uuid(),
+      landing: { op: 'call', pr: KEY(2) },
+    });
+    expect(red).toMatchObject({ isError: true, body: { code: 'landing_pr_not_ready' } });
+    live.delete('w-c');
+    const offline = await ledger('term-1', {
+      action: 'landing',
+      requestId: uuid(),
+      landing: { op: 'call', pr: KEY(3) },
+    });
+    expect(offline).toMatchObject({ isError: true, body: { code: 'landing_owner_offline' } });
+    live.add('w-c');
+    const ok = await ledger('term-1', {
+      action: 'landing',
+      requestId: uuid(),
+      landing: { op: 'call', pr: KEY(3) },
+    });
+    expect(ok.body.train.turn).toMatchObject({ pr: KEY(3), calledBy: 'term' });
+  });
+
+  it('records the turn before its prompt and queues the prompt once the queue starts', () => {
+    promptsStarted = false;
+    feed.observed(observation('w-a', 1));
+    expect(train.status('mitzo').turn).toMatchObject({ pr: KEY(1), delivery: 'none' });
+    expect(workerRow('w-a').data.landing).toMatchObject({ pr: KEY(1) });
+    expect(prompts.deliveries()).toHaveLength(0);
+    promptsStarted = true;
+    train.tick();
+    train.tick();
+    expect(seatPrompts('w-a')).toHaveLength(1);
+    expect(train.status('mitzo').turn).toMatchObject({ delivery: 'queued' });
+  });
+
+  it('holds and tells the term when the prompt cannot be queued, then retries it', () => {
+    const enqueue = prompts.enqueueSeat.bind(prompts);
+    let failures = 1;
+    vi.spyOn(prompts, 'enqueueSeat').mockImplementation((input, at) => {
+      if (input.seat.purpose === 'landing' && failures-- > 0) throw new Error('disk I/O error');
+      return enqueue(input, at);
+    });
+    feed.observed(observation('w-a', 1));
+    expect(train.status('mitzo').turn).toMatchObject({
+      delivery: 'failed',
+      deliveryError: 'disk I/O error',
+    });
+    train.tick();
+    expect(seatPrompts('term-1')).toHaveLength(1);
+    expect(seatPrompts('w-a')).toHaveLength(1);
+    train.tick();
+    expect(train.status('mitzo')).toMatchObject({ waiting: null, turn: { delivery: 'queued' } });
   });
 });
 

@@ -920,9 +920,18 @@ export const SeatLandingCommand = z.strictObject({
   reason: text(500).optional(),
 });
 export type SeatLandingCommand = z.infer<typeof SeatLandingCommand>;
-/** Delivery of a landing-turn prompt, from its session prompt receipt. */
+/**
+ * Delivery of a landing-turn prompt, from its session prompt receipt. `none`:
+ * the turn is recorded and its prompt is not queued yet (the train queues it
+ * right after the record commits, or at the next reconciliation).
+ */
 export type SeatLandingDelivery =
   'queued' | 'delivered' | 'failed' | 'uncertain' | 'cancelled' | 'none';
+/**
+ * How a landing turn ended. withdrawn: its PR changed (head, owner or
+ * readiness) before the prompt was admitted, so the prompt was withdrawn.
+ */
+export type SeatLandingOutcome = 'merged' | 'closed' | 'released' | 'blocked' | 'withdrawn';
 /** The one open landing turn of a repository. */
 export interface SeatLandingTurn {
   /** Merge queue key, `owner/repo#N`. */
@@ -957,9 +966,14 @@ export interface SeatLandingTrainView {
   } | null;
   /** PRs passed over this round (owner away under `skip`), by key and head. */
   skipped: Array<{ pr: string; head: string | null }>;
+  /**
+   * PRs whose turn was handed back (blocked) or released at this head: not
+   * called again until the head changes or the term calls them.
+   */
+  held: Array<{ pr: string; head: string | null; outcome: 'blocked' | 'released' }>;
   last: {
     pr: string;
-    outcome: 'merged' | 'closed' | 'released' | 'blocked';
+    outcome: SeatLandingOutcome;
     at: number;
     mergedSha?: string;
   } | null;

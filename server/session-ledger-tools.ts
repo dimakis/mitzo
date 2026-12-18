@@ -199,7 +199,15 @@ export function sessionLedgerTools(
           const result =
             request.action === 'report'
               ? train.report(membership.seat, sessionId, request.requestId, request.report)
-              : { status: 'ok', train: train.command(membership.seat, sessionId, request.command) };
+              : {
+                  status: 'ok',
+                  train: train.command(
+                    membership.seat,
+                    sessionId,
+                    request.command,
+                    request.requestId,
+                  ),
+                };
           assert(writes);
           return { content: JSON.stringify(result), isError: false };
         }

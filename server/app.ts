@@ -6461,6 +6461,8 @@ export function startSeatRotation(prompts: SessionPromptService) {
     changed: () => sseRegistry.broadcast('seats_changed', {}),
   });
   prompts.setSeatHooks(runtime.hooks);
+  // Landing prompts are admitted only while their turn and PR are current.
+  prompts.setSeatPromptFence((delivery) => seatLandingTrain.promptFence(delivery));
   seatRotation = runtime.service;
   seatRotation.start();
   // Retirement reads timers from the same prompt queue, so it starts with it.

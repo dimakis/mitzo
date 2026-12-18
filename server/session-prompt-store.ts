@@ -68,6 +68,8 @@ export interface SessionPromptDelivery {
   updatedAt?: number;
   /** Automatic retries already used after refusals that admitted nothing. */
   refusals?: number;
+  /** `seat` prompts: what it is for, so its owner can fence it at admission. */
+  seat?: { purpose: 'landing' | 'notice'; seatId: string; repo?: string };
   /** A retried delivery is not offered again before this time. */
   notBefore?: number;
 }
@@ -543,7 +545,13 @@ export class SessionPromptStore {
    * It follows a seat term or rotated worker like a queued message.
    */
   enqueueSeat(
-    input: { id: string; recipientSessionId: string; text: string; auth: AuthSession },
+    input: {
+      id: string;
+      recipientSessionId: string;
+      text: string;
+      auth: AuthSession;
+      seat: NonNullable<SessionPromptDelivery['seat']>;
+    },
     now = Date.now(),
   ): SessionPromptDelivery {
     return this.db
@@ -557,6 +565,7 @@ export class SessionPromptStore {
           id: input.id,
           commandId: `session-prompt:${input.id}`,
           kind: 'seat',
+          seat: { ...input.seat },
           timerId: null,
           timerRevision: null,
           manual: false,

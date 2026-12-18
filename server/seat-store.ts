@@ -109,7 +109,8 @@ export type SeatErrorCode =
   | 'ledger_revision_compacted'
   | 'seat_compaction_conflict'
   | 'decision_not_found'
-  | 'seat_charter_full';
+  | 'seat_charter_full'
+  | 'landing_request_conflict';
 
 export class SeatError extends Error {
   constructor(
@@ -449,6 +450,13 @@ export class SeatStore {
         seat_id TEXT NOT NULL REFERENCES seats(id), repo TEXT NOT NULL,
         data TEXT NOT NULL, revision INTEGER NOT NULL, updated_at INTEGER NOT NULL,
         PRIMARY KEY (seat_id, repo)
+      );
+      -- Receipts of typed worker reports and term landing commands: one per
+      -- requestId, so a retry returns the original result and repeats nothing.
+      CREATE TABLE IF NOT EXISTS seat_landing_requests (
+        seat_id TEXT NOT NULL REFERENCES seats(id), request_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL,
+        at INTEGER NOT NULL, PRIMARY KEY (seat_id, request_id)
       );
     `);
     // Backfill durable join history from terms and every workers write so far.
@@ -1475,6 +1483,7 @@ export class SeatStore {
           this.db.prepare('DELETE FROM seat_compactions WHERE seat_id=?').run(id);
           // Train state of a seat that never held a term is a setting too.
           this.db.prepare('DELETE FROM seat_landing_trains WHERE seat_id=?').run(id);
+          this.db.prepare('DELETE FROM seat_landing_requests WHERE seat_id=?').run(id);
           this.db.prepare('DELETE FROM seats WHERE id=?').run(id);
         } catch (error) {
           // A table added later (for example rotation state) still references it.
@@ -1826,18 +1835,6 @@ export class SeatStore {
   }
 
   /** The expectedRevision an earlier write used, so its exact retry replays. */
-  /**
-   * The expectedRevision a recorded write was made at, or null when no write
-   * used this requestId. A host write derived from a caller's requestId (a
-   * typed report) replays its exact original payload with it.
-   */
-  recordedExpectedRevision(seatId: string, requestId: string): number | null {
-    const row = this.db
-      .prepare('SELECT revision FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
-      .get(seatId, requestId) as { revision: number } | undefined;
-    return row ? row.revision - 1 : null;
-  }
-
   private priorExpectedRevision(seatId: string, requestId: string): number {
     const row = this.db
       .prepare('SELECT revision FROM seat_ledger_writes WHERE seat_id=? AND request_id=?')
@@ -3591,6 +3588,57 @@ export class SeatStore {
           )
           .run(seatId, repo.toLowerCase(), JSON.stringify(next), revision, this.now());
         return { data: next, revision, changed: true };
+      })
+      .immediate();
+  }
+
+  /**
+   * Run a landing request (typed report or term command) once per requestId.
+   * The fingerprint covers the caller and its exact payload: a retry returns
+   * the stored result without running `apply` again, and reusing the id for a
+   * different caller or payload is refused (`landing_request_conflict`). The
+   * result is stored in the same transaction as the request's effects.
+   */
+  landingRequest<T>(
+    input: { seatId: string; requestId: string; chatId: string; payload: unknown },
+    apply: () => T,
+  ): { result: T; replayed: boolean } {
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify([input.chatId, input.payload]))
+      .digest('hex');
+    return this.db
+      .transaction(() => {
+        const prior = this.db
+          .prepare(
+            'SELECT fingerprint, result FROM seat_landing_requests WHERE seat_id=? AND request_id=?',
+          )
+          .get(input.seatId, input.requestId) as
+          { fingerprint: string; result: string } | undefined;
+        if (prior) {
+          if (prior.fingerprint !== fingerprint)
+            throw new SeatError(
+              'landing_request_conflict',
+              'requestId was already used for a different report or command',
+              { seat: input.seatId, requestId: input.requestId },
+            );
+          return { result: JSON.parse(prior.result) as T, replayed: true };
+        }
+        const result = apply();
+        // Retries come within minutes; a month of receipts bounds the table.
+        this.db
+          .prepare('DELETE FROM seat_landing_requests WHERE seat_id=? AND at < ?')
+          .run(input.seatId, this.now() - 30 * 86_400_000);
+        this.db
+          .prepare('INSERT INTO seat_landing_requests VALUES (?,?,?,?,?,?)')
+          .run(
+            input.seatId,
+            input.requestId,
+            input.chatId,
+            fingerprint,
+            JSON.stringify(result),
+            this.now(),
+          );
+        return { result, replayed: false };
       })
       .immediate();
   }
