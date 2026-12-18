@@ -885,10 +885,13 @@ The new chat's first message reads
 `Term N started automatically · <reason> · handover h-xxxxxxxx`.
 
 **Authority.** Creating the seat, binding or approving a term, or tapping Start
-it now records that operator login as the seat's rotation authority; the logins
-behind the check-in timers (old term, or the new one once they moved) are a
-fallback. Only a current login is used. With
-none, the rotation fails with `login_required`.
+it now records that operator login as the seat's rotation consent; the logins
+behind the check-in timers (old term, or the new one once they moved) are
+consent too. With consent, the rotation acts under the operator's newest current
+login on any device (see [Seat authority](seat-authority.md)), so a consent login
+that merely expired does not stop it. With no current login (for example after
+signing out everywhere) the rotation fails with `login_required` and retries on
+its own once the operator signs in again.
 
 **Failure.** Any failure (`login_required`, `launch_unavailable`,
 `launch_failed`, `seat_snapshot_failed`, ...) is logged with its stage and code,
@@ -902,7 +905,8 @@ rotation `superseded`.
 
 - **Timers:** every live timer of the old term re-points at the new chat under
   a new revision, keeping its consent and login. A timer blocked only by the old
-  chat resumes if its login is current. A queued check-in follows under its
+  chat resumes if its login is current; a seat check-in blocked by its login
+  then resumes under the newest login ([Seat authority](seat-authority.md)). A queued check-in follows under its
   original id; a dispatching/uncertain one keeps its receipt in the old chat and
   is detached from the timer, never resent.
 - **Queued messages** (SendSessionMessage) follow under their original ids.

@@ -96,6 +96,41 @@ interface TimerEnvelope {
   deleted?: true;
   /** Blocked only because its automatic retries ran out (operator one-tap resume). */
   retriesExhausted?: true;
+  /** Blocked because its login was no longer current (expired or revoked) when
+   * a check was refused. A seat check-in resumes under a newer current login. */
+  loginLapsed?: true;
+}
+
+/** Refusals of a timer's login (session-prompt-service and its dispatch port).
+ * Matched only for timers blocked before `loginLapsed` was recorded. */
+export const TIMER_LOGIN_REFUSALS: readonly string[] = [
+  'Timer authorization expired or was revoked. Sign in and resume the timer.',
+  'Session authorization expired or was revoked.',
+];
+
+/** A live timer's login and who created it (seat consent, seat-authority.ts). */
+export interface SessionTimerConsent {
+  auth: AuthSession;
+  createdBy: 'user' | 'agent';
+  sourceSessionId: string | null;
+}
+
+/** A seat check-in timer whose login is no longer current. */
+export interface SeatCheckInCandidate {
+  timerId: string;
+  sessionId: string;
+  sourceSessionId: string | null;
+  createdBy: 'user' | 'agent';
+}
+
+/** One seat check-in timer moved to a newer current login. */
+export interface SeatCheckInRenewal {
+  timerId: string;
+  sessionId: string;
+  from: AuthSession;
+  to: AuthSession;
+  /** It was blocked because its login lapsed and is active again. */
+  resumed: boolean;
 }
 type JsonRow = { data: string };
 
@@ -314,8 +349,12 @@ export class SessionPromptStore {
         );
       timer.revision++;
       timer.updatedAt = now;
-      // Resume, pause, cancel or delete ends the "retries ran out" state.
-      if (input.action !== 'update') delete envelope.retriesExhausted;
+      // Resume, pause, cancel or delete ends the "retries ran out" and
+      // "login lapsed" block states.
+      if (input.action !== 'update') {
+        delete envelope.retriesExhausted;
+        delete envelope.loginLapsed;
+      }
       if (['cancel', 'pause', 'update', 'delete'].includes(input.action)) {
         if (previous?.state === 'pending') {
           previous.state = 'cancelled';
@@ -852,6 +891,8 @@ export class SessionPromptStore {
     /** The caller classified this last refusal as retryable (nothing admitted,
      * recipient not ready). A final refusal is never marked as exhausted. */
     retryableRefusal = false,
+    /** The refusal was the delivery's login no longer being current. */
+    loginLapsed = false,
   ) {
     this.db
       .transaction(() => {
@@ -898,9 +939,13 @@ export class SessionPromptStore {
               (delivery.refusals ?? 0) >= SESSION_PROMPT_RETRY_DELAYS_MS.length
             )
               envelope.retriesExhausted = true;
+            if (state === 'failed' && loginLapsed) envelope.loginLapsed = true;
           }
         }
-        if (state === 'accepted') delete envelope.retriesExhausted;
+        if (state === 'accepted') {
+          delete envelope.retriesExhausted;
+          delete envelope.loginLapsed;
+        }
         this.save(envelope);
       })
       .immediate();
@@ -947,6 +992,7 @@ export class SessionPromptStore {
             timer.lastError = null;
             timer.nextRunAt = now + timer.intervalMinutes * 60_000;
             delete envelope.retriesExhausted;
+            delete envelope.loginLapsed;
           }
           if (envelope.deliveryId) {
             const delivery = this.delivery(envelope.deliveryId);
@@ -1001,9 +1047,106 @@ export class SessionPromptStore {
   /** Logins behind this chat's live timers: the operator's standing consent to
    * automated prompts there. Read-only; the caller rechecks currency. */
   timerAuths(sessionId: string): AuthSession[] {
+    return this.timerConsents(sessionId).map((consent) => consent.auth);
+  }
+  /** The same logins with who created each timer (the operator, or an agent
+   * in `sourceSessionId`), so a seat counts only its own timers as consent. */
+  timerConsents(sessionId: string): SessionTimerConsent[] {
     return this.list(sessionId)
       .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status))
-      .map((timer) => ({ ...this.envelope(timer.id).auth }));
+      .map((timer) => ({
+        auth: { ...this.envelope(timer.id).auth },
+        createdBy: timer.createdBy,
+        sourceSessionId: timer.sourceSessionId,
+      }));
+  }
+  /** Why a seat check-in may move to a newer login now, or null (seat-authority.ts). */
+  private renewableCheckIn(
+    envelope: TimerEnvelope,
+    isCurrent: (auth: AuthSession) => boolean,
+  ): { blocked: boolean; previous?: SessionPromptDelivery } | null {
+    const timer = envelope.timer;
+    if (envelope.deleted || !timer.seatCheckIn) return null;
+    if (timer.status !== 'active' && timer.status !== 'blocked') return null;
+    const blocked = timer.status === 'blocked';
+    // Blocked for any reason but its login: unchanged. Timers blocked before
+    // `loginLapsed` existed are recognised by their login refusal.
+    if (blocked && !envelope.loginLapsed && !TIMER_LOGIN_REFUSALS.includes(timer.lastError ?? ''))
+      return null;
+    const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
+    // Dispatching or uncertain: its own receipt decides; never re-identified.
+    if (previous && ['dispatching', 'uncertain'].includes(previous.state)) return null;
+    if (isCurrent(envelope.auth)) return null;
+    return { blocked, previous };
+  }
+  /**
+   * Seat check-in timers whose login is no longer current and that could move
+   * to a newer one (renewSeatCheckInLogin). A read: no transaction, so a tick
+   * with nothing to renew writes nothing.
+   */
+  seatCheckInRenewalCandidates(isCurrent: (auth: AuthSession) => boolean): SeatCheckInCandidate[] {
+    const rows = this.db
+      .prepare(
+        "SELECT data FROM session_prompt_timers WHERE json_extract(data, '$.timer.seatCheckIn') = 1 AND json_extract(data, '$.timer.status') IN ('active','blocked')",
+      )
+      .all() as JsonRow[];
+    return rows
+      .map((row) => JSON.parse(row.data) as TimerEnvelope)
+      .filter((envelope) => this.renewableCheckIn(envelope, isCurrent))
+      .map(({ timer }) => ({
+        timerId: timer.id,
+        sessionId: timer.sessionId,
+        sourceSessionId: timer.sourceSessionId,
+        createdBy: timer.createdBy,
+      }));
+  }
+  /**
+   * Seat check-ins act under the operator's newest current login
+   * (seat-authority.ts), not the login they were created under. This moves one
+   * candidate to `to` under a new revision, rechecked in its own transaction:
+   * an active check-in keeps running, one blocked only because its login
+   * lapsed resumes and checks in now, and a queued check-in keeps its identity
+   * under the new login and revision. Returns null when it no longer applies.
+   */
+  renewSeatCheckInLogin(
+    timerId: string,
+    to: AuthSession,
+    isCurrent: (auth: AuthSession) => boolean,
+    now = Date.now(),
+  ): SeatCheckInRenewal | null {
+    return this.db
+      .transaction(() => {
+        const envelope = this.envelope(timerId);
+        const renewable = this.renewableCheckIn(envelope, isCurrent);
+        if (!renewable || to.id === envelope.auth.id || !isCurrent(to)) return null;
+        const { blocked, previous } = renewable;
+        const timer = envelope.timer;
+        const from = envelope.auth;
+        envelope.auth = { id: to.id, expiresAt: to.expiresAt };
+        timer.revision++;
+        timer.updatedAt = now;
+        if (blocked) {
+          timer.status = 'active';
+          timer.lastError = null;
+          timer.nextRunAt = now;
+          delete envelope.loginLapsed;
+          delete envelope.retriesExhausted;
+        }
+        if (previous?.state === 'pending') {
+          previous.auth = { ...envelope.auth };
+          previous.timerRevision = timer.revision;
+          this.saveDelivery(previous);
+        }
+        this.save(envelope);
+        return {
+          timerId: timer.id,
+          sessionId: timer.sessionId,
+          from,
+          to: { ...envelope.auth },
+          resumed: blocked,
+        };
+      })
+      .immediate();
   }
   /**
    * End a due check-in without a model turn (its seat's ledgers are unchanged
