@@ -1,5 +1,15 @@
 import { execFileSync } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -71,7 +81,7 @@ describe('retention plan', () => {
   });
 
   it('drops caches when idle and retires only merged or closed idle workspaces', () => {
-    expect(planWorkspaceRetention(target(), { idleDays: 1 }, policy)).toMatchObject({
+    expect(planWorkspaceRetention(target(), { idleDays: 0.25 }, policy)).toMatchObject({
       action: 'keep',
       reason: 'recently-active',
     });
@@ -103,6 +113,27 @@ describe('retention plan', () => {
         policy,
       ),
     ).toMatchObject({ action: 'drop-caches', reason: 'retire-refused:git_config_not_allowlisted' });
+  });
+
+  it('drops only build output between the build-output and cache idle times', () => {
+    expect(planWorkspaceRetention(target(), { idleDays: 0.25 }, policy)).toMatchObject({
+      action: 'keep',
+      reason: 'recently-active',
+    });
+    expect(planWorkspaceRetention(target(), { idleDays: 1 }, policy)).toMatchObject({
+      action: 'drop-caches',
+      reason: 'idle-build-output',
+    });
+    expect(
+      planWorkspaceRetention(target(), { idleDays: 1, hasBuildOutput: false }, policy),
+    ).toMatchObject({ action: 'keep', reason: 'no-build-output' });
+    expect(
+      planWorkspaceRetention(target({ owner: 'live' }), { idleDays: 1 }, policy),
+    ).toMatchObject({ action: 'keep', reason: 'owner-live' });
+    expect(resolveRetentionPolicy({})).toMatchObject({ buildOutputIdleHours: 12 });
+    expect(resolveRetentionPolicy({ MITZO_RETENTION_BUILD_OUTPUT_IDLE_HOURS: '48' })).toMatchObject(
+      { buildOutputIdleHours: 48 },
+    );
   });
 
   it('reports by default, makes apply an explicit opt-in and reads overrides', () => {
@@ -305,6 +336,153 @@ describe('retention sweep', () => {
     expect(await exists(join(path, '.mitzo-devtools', 'cache'))).toBe(false);
     expect(await exists(join(path, 'coverage', 'source.txt'))).toBe(true);
     expect(await exists(join(plain, 'node_modules', 'file.js'))).toBe(true);
+  });
+
+  /** Cargo's target/: ignored, tagged per the Cache Directory Tagging Specification. */
+  async function addBuildOutput(path: string) {
+    await writeFile(join(path, '.git', 'info', 'exclude'), 'target/\n');
+    await mkdir(join(path, 'target', 'debug'), { recursive: true });
+    await writeFile(
+      join(path, 'target', 'CACHEDIR.TAG'),
+      'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
+    );
+    await writeFile(join(path, 'target', 'debug', 'app'), 'x'.repeat(4096));
+  }
+
+  it('drops tagged build output after the shorter build-output idle time, keeping other caches', async () => {
+    const f = await fixture();
+    const path = await f.workspace('cargo', 0);
+    await addBuildOutput(path);
+    await age(path, 1);
+    // A build moments ago is not editing activity: the source is a day old.
+    await utimes(join(path, 'target', 'debug', 'app'), new Date(), new Date());
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const report = await runRetentionSweep({
+      targets: [
+        {
+          directory: path,
+          bucket: 'repository-tasks',
+          owner: 'stopped',
+          ownerReason: 'ended',
+          closed: false,
+          retirement: 'direct',
+        },
+      ],
+      policy,
+      snapshotRoot: f.snapshots,
+      assertStillEligible: async () => {},
+      log,
+    });
+    expect(report.decisions[0]).toMatchObject({
+      action: 'drop-caches',
+      reason: 'idle-build-output',
+      outcome: 'applied',
+      deletedPaths: [join(path, 'target')],
+      freedBytes: expect.any(Number),
+    });
+    expect(await exists(join(path, 'target'))).toBe(false);
+    expect(await exists(join(path, 'node_modules'))).toBe(true);
+    expect(await exists(join(path, 'README.md'))).toBe(true);
+  });
+
+  it('keeps a workspace without build output in the build-output window, without logging', async () => {
+    const f = await fixture();
+    const path = await f.workspace('node-only', 1);
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const report = await runRetentionSweep({
+      targets: [
+        {
+          directory: path,
+          bucket: 'repository-tasks',
+          owner: 'stopped',
+          ownerReason: 'ended',
+          closed: false,
+          retirement: 'direct',
+        },
+      ],
+      policy,
+      snapshotRoot: f.snapshots,
+      assertStillEligible: async () => {},
+      log,
+    });
+    expect(report.decisions[0]).toMatchObject({ action: 'keep', reason: 'no-build-output' });
+    expect(report.kept).toEqual({ 'no-build-output': 1 });
+    expect(log.info).not.toHaveBeenCalledWith('disk retention decision', expect.anything());
+    expect(await exists(join(path, 'node_modules'))).toBe(true);
+  });
+
+  it('drops build output with the other caches and retires a workspace that holds it', async () => {
+    const f = await fixture();
+    const idle = await f.workspace('cargo-idle', 0);
+    const merged = await f.workspace('cargo-merged', 0);
+    for (const path of [idle, merged]) await addBuildOutput(path);
+    await age(idle, 5);
+    await age(merged, 20);
+    const target = (directory: string, closed: boolean): RetentionTarget => ({
+      directory,
+      bucket: 'worktrees',
+      owner: 'stopped',
+      ownerReason: 'ended',
+      closed,
+      retirement: 'direct',
+    });
+    const report = await runRetentionSweep({
+      targets: [target(idle, false), target(merged, true)],
+      policy,
+      snapshotRoot: f.snapshots,
+      assertStillEligible: async () => {},
+    });
+    const byDir = Object.fromEntries(report.decisions.map((d) => [d.directory, d]));
+    expect(byDir[idle]).toMatchObject({
+      action: 'drop-caches',
+      reason: 'idle',
+      outcome: 'applied',
+    });
+    expect(byDir[idle].deletedPaths).toEqual(
+      expect.arrayContaining([join(idle, 'node_modules'), join(idle, 'target')]),
+    );
+    expect(byDir[merged]).toMatchObject({ action: 'retire', outcome: 'applied' });
+    expect(await exists(merged)).toBe(false);
+  });
+
+  it('logs a structured failure and keeps the rest when build output cannot be deleted', async () => {
+    const f = await fixture();
+    const path = await f.workspace('cargo-locked', 0);
+    await addBuildOutput(path);
+    await age(path, 1);
+    await chmod(join(path, 'target', 'debug'), 0o500);
+    const log = { info: vi.fn(), warn: vi.fn() };
+    try {
+      const report = await runRetentionSweep({
+        targets: [
+          {
+            directory: path,
+            bucket: 'repository-tasks',
+            owner: 'stopped',
+            ownerReason: 'ended',
+            closed: false,
+            retirement: 'direct',
+          },
+        ],
+        policy,
+        snapshotRoot: f.snapshots,
+        assertStillEligible: async () => {},
+        log,
+      });
+      expect(report.failed).toBe(1);
+      expect(log.warn).toHaveBeenCalledWith(
+        'disk retention decision failed',
+        expect.objectContaining({
+          directory: path,
+          reason: 'idle-build-output',
+          outcome: 'failed',
+          error: { code: 'EACCES', stage: 'drop-caches' },
+        }),
+      );
+      expect(await exists(join(path, 'README.md'))).toBe(true);
+    } finally {
+      await chmod(join(path, 'target', 'debug'), 0o700);
+    }
   });
 
   it('logs every deletion with what was removed, why, the policy and the bytes freed', async () => {
