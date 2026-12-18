@@ -6,6 +6,7 @@ import {
   type DiskFloorReading,
   type MitzoNotification,
   type NeedsYouItem,
+  type NeedsYouView,
 } from '@mitzo/protocol';
 import { approvalPresentation } from './approval-presentation';
 import { inboxSource, inboxTitle } from './unified-inbox';
@@ -50,6 +51,18 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   seat_authority: 'Sign-in',
   disk: 'Disk',
 };
+
+const UNAVAILABLE_COPY: Record<NonNullable<NeedsYouView['unavailable']>[number], string> = {
+  merge_ready: 'ready PRs couldn’t be checked',
+  orphaned_prs: 'offline workers’ PRs couldn’t be checked',
+  worker_held: 'held workers couldn’t be checked',
+  seat_authority: 'seat sign-in couldn’t be checked',
+};
+
+/** The Needs you provenance suffix naming each seat source that failed this read. */
+export function needsYouUnavailableCopy(unavailable: NeedsYouView['unavailable']): string {
+  return (unavailable ?? []).map((source) => ` · ${UNAVAILABLE_COPY[source]}`).join('');
+}
 
 const DISK_TARGET_LABEL = 'See what can be reclaimed';
 

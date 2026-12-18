@@ -20,7 +20,7 @@ import {
   formatClock,
   shortId,
 } from '../lib/cos-seat';
-import { formatAge } from '../lib/needs-you';
+import { formatAge, needsYouUnavailableCopy } from '../lib/needs-you';
 import { recordTitle } from '../lib/record-title';
 import '../styles/cos-seat.css';
 
@@ -315,7 +315,7 @@ function provenance(
 ) {
   if (ledger === 'needs_you') {
     const needs = view as NeedsYouView;
-    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}${needs.unavailable?.includes('merge_ready') ? ' · ready PRs couldn’t be checked' : ''}${needs.unavailable?.includes('orphaned_prs') ? ' · offline workers’ PRs couldn’t be checked' : ''}${needs.unavailable?.includes('worker_held') ? ' · held workers couldn’t be checked' : ''}${needs.unavailable?.includes('seat_authority') ? ' · seat sign-in couldn’t be checked' : ''}`;
+    return `View of Inbox${needs.scope === 'seat' ? ', limited to this seat’s chats' : ' across every chat'} · live · ${formatClock(needs.generatedAt, now)}${needsYouUnavailableCopy(needs.unavailable)}`;
   }
   const stored = view as SeatLedgerView;
   if (!stored.revision) return 'No writes yet. Agents append through the Ledger tool.';

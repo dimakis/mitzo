@@ -104,6 +104,21 @@ export const TIMER_LOGIN_REFUSALS: readonly string[] = [
   'Session authorization expired or was revoked.',
 ];
 
+/** A live timer's login and who created it (seat consent, seat-authority.ts). */
+export interface SessionTimerConsent {
+  auth: AuthSession;
+  createdBy: 'user' | 'agent';
+  sourceSessionId: string | null;
+}
+
+/** A seat check-in timer whose login is no longer current. */
+export interface SeatCheckInCandidate {
+  timerId: string;
+  sessionId: string;
+  sourceSessionId: string | null;
+  createdBy: 'user' | 'agent';
+}
+
 /** One seat check-in timer moved to a newer current login. */
 export interface SeatCheckInRenewal {
   timerId: string;
@@ -993,73 +1008,104 @@ export class SessionPromptStore {
   /** Logins behind this chat's live timers: the operator's standing consent to
    * automated prompts there. Read-only; the caller rechecks currency. */
   timerAuths(sessionId: string): AuthSession[] {
+    return this.timerConsents(sessionId).map((consent) => consent.auth);
+  }
+  /** The same logins with who created each timer (the operator, or an agent
+   * in `sourceSessionId`), so a seat counts only its own timers as consent. */
+  timerConsents(sessionId: string): SessionTimerConsent[] {
     return this.list(sessionId)
       .filter((timer) => ['active', 'paused', 'blocked'].includes(timer.status))
-      .map((timer) => ({ ...this.envelope(timer.id).auth }));
+      .map((timer) => ({
+        auth: { ...this.envelope(timer.id).auth },
+        createdBy: timer.createdBy,
+        sourceSessionId: timer.sourceSessionId,
+      }));
+  }
+  /** Why a seat check-in may move to a newer login now, or null (seat-authority.ts). */
+  private renewableCheckIn(
+    envelope: TimerEnvelope,
+    isCurrent: (auth: AuthSession) => boolean,
+  ): { blocked: boolean; previous?: SessionPromptDelivery } | null {
+    const timer = envelope.timer;
+    if (envelope.deleted || !timer.seatCheckIn) return null;
+    if (timer.status !== 'active' && timer.status !== 'blocked') return null;
+    const blocked = timer.status === 'blocked';
+    // Blocked for any reason but its login: unchanged. Timers blocked before
+    // `loginLapsed` existed are recognised by their login refusal.
+    if (blocked && !envelope.loginLapsed && !TIMER_LOGIN_REFUSALS.includes(timer.lastError ?? ''))
+      return null;
+    const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
+    // Dispatching or uncertain: its own receipt decides; never re-identified.
+    if (previous && ['dispatching', 'uncertain'].includes(previous.state)) return null;
+    if (isCurrent(envelope.auth)) return null;
+    return { blocked, previous };
+  }
+  /**
+   * Seat check-in timers whose login is no longer current and that could move
+   * to a newer one (renewSeatCheckInLogin). A read: no transaction, so a tick
+   * with nothing to renew writes nothing.
+   */
+  seatCheckInRenewalCandidates(isCurrent: (auth: AuthSession) => boolean): SeatCheckInCandidate[] {
+    const rows = this.db
+      .prepare(
+        "SELECT data FROM session_prompt_timers WHERE json_extract(data, '$.timer.seatCheckIn') = 1 AND json_extract(data, '$.timer.status') IN ('active','blocked')",
+      )
+      .all() as JsonRow[];
+    return rows
+      .map((row) => JSON.parse(row.data) as TimerEnvelope)
+      .filter((envelope) => this.renewableCheckIn(envelope, isCurrent))
+      .map(({ timer }) => ({
+        timerId: timer.id,
+        sessionId: timer.sessionId,
+        sourceSessionId: timer.sourceSessionId,
+        createdBy: timer.createdBy,
+      }));
   }
   /**
    * Seat check-ins act under the operator's newest current login
-   * (seat-authority.ts), not the login they were created under. An active seat
-   * check-in timer whose login is no longer current moves to `login(chatId)`
-   * under a new revision; one blocked only because its login lapsed resumes
-   * and checks in now. A queued check-in keeps its identity under the new
-   * login; a dispatching or uncertain one is left to its own receipt. Other
-   * timers, paused ones and timers blocked for any other reason are unchanged.
+   * (seat-authority.ts), not the login they were created under. This moves one
+   * candidate to `to` under a new revision, rechecked in its own transaction:
+   * an active check-in keeps running, one blocked only because its login
+   * lapsed resumes and checks in now, and a queued check-in keeps its identity
+   * under the new login and revision. Returns null when it no longer applies.
    */
-  renewSeatCheckInLogins(
-    login: (sessionId: string) => AuthSession | undefined,
+  renewSeatCheckInLogin(
+    timerId: string,
+    to: AuthSession,
     isCurrent: (auth: AuthSession) => boolean,
     now = Date.now(),
-  ): SeatCheckInRenewal[] {
+  ): SeatCheckInRenewal | null {
     return this.db
       .transaction(() => {
-        const renewed: SeatCheckInRenewal[] = [];
-        const rows = this.db
-          .prepare(
-            "SELECT data FROM session_prompt_timers WHERE json_extract(data, '$.timer.status') IN ('active','blocked')",
-          )
-          .all() as JsonRow[];
-        for (const row of rows) {
-          const envelope = JSON.parse(row.data) as TimerEnvelope;
-          const timer = envelope.timer;
-          if (envelope.deleted || !timer.seatCheckIn || isCurrent(envelope.auth)) continue;
-          const blocked = timer.status === 'blocked';
-          if (
-            blocked &&
-            !envelope.loginLapsed &&
-            !TIMER_LOGIN_REFUSALS.includes(timer.lastError ?? '')
-          )
-            continue;
-          const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
-          if (previous && ['dispatching', 'uncertain'].includes(previous.state)) continue;
-          const to = login(timer.sessionId);
-          if (!to || to.id === envelope.auth.id || !isCurrent(to)) continue;
-          const from = envelope.auth;
-          envelope.auth = { id: to.id, expiresAt: to.expiresAt };
-          timer.revision++;
-          timer.updatedAt = now;
-          if (blocked) {
-            timer.status = 'active';
-            timer.lastError = null;
-            timer.nextRunAt = now;
-            delete envelope.loginLapsed;
-            delete envelope.retriesExhausted;
-          }
-          if (previous?.state === 'pending') {
-            previous.auth = { ...envelope.auth };
-            previous.timerRevision = timer.revision;
-            this.saveDelivery(previous);
-          }
-          this.save(envelope);
-          renewed.push({
-            timerId: timer.id,
-            sessionId: timer.sessionId,
-            from,
-            to: { ...envelope.auth },
-            resumed: blocked,
-          });
+        const envelope = this.envelope(timerId);
+        const renewable = this.renewableCheckIn(envelope, isCurrent);
+        if (!renewable || to.id === envelope.auth.id || !isCurrent(to)) return null;
+        const { blocked, previous } = renewable;
+        const timer = envelope.timer;
+        const from = envelope.auth;
+        envelope.auth = { id: to.id, expiresAt: to.expiresAt };
+        timer.revision++;
+        timer.updatedAt = now;
+        if (blocked) {
+          timer.status = 'active';
+          timer.lastError = null;
+          timer.nextRunAt = now;
+          delete envelope.loginLapsed;
+          delete envelope.retriesExhausted;
         }
-        return renewed;
+        if (previous?.state === 'pending') {
+          previous.auth = { ...envelope.auth };
+          previous.timerRevision = timer.revision;
+          this.saveDelivery(previous);
+        }
+        this.save(envelope);
+        return {
+          timerId: timer.id,
+          sessionId: timer.sessionId,
+          from,
+          to: { ...envelope.auth },
+          resumed: blocked,
+        };
       })
       .immediate();
   }

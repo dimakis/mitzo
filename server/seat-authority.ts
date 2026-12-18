@@ -1,14 +1,20 @@
 import type { NeedsYouItem } from '@mitzo/protocol';
 import type { AuthSession } from './interactive-auth-core.js';
 import type { SeatStore } from './seat-store.js';
+import type { SessionTimerConsent } from './session-prompt-store.js';
 
 /**
  * Seat automation authority (docs/features/seat-authority.md).
  *
  * The seat's consent record says the operator enabled its automatic work: the
  * login pinned when they created, bound or started the seat
- * (`seat_rotation_authority`), or the login behind a live check-in timer in
- * the seat's chats. That record is consent, not the identity used to act.
+ * (`seat_rotation_authority`), or the login behind a live timer in the seat's
+ * chats that the operator or one of the seat's term chats created
+ * (seatOwnsTimer). That record is consent, not the identity used to act.
+ *
+ * Term rotation, worker rotation (launch and flush) and seat check-ins share
+ * this authority: worker rotation is seat automation too, under the operator's
+ * approval of the worker's registration.
  *
  * Seat work acts under the newest current login of the same operator: the
  * verified `user` subject, never expired or revoked (`newestOperatorSession`,
@@ -20,12 +26,47 @@ import type { SeatStore } from './seat-store.js';
 export interface SeatAuthorityPorts {
   /** The login pinned as the seat's rotation consent, if any. */
   pinned(seatId: string): AuthSession | null;
-  /** Logins behind the live timers of a chat (its check-in consent). */
-  timerAuths(chatId: string): AuthSession[];
+  /** Logins behind the seat's own live timers in a chat (seatOwnsTimer). */
+  timerAuths(seatId: string, chatId: string): AuthSession[];
   /** The operator's newest current login (any device), if any. */
   newest(): AuthSession | undefined;
   /** Not expired and not revoked, with durable revocation authority. */
   isCurrent(auth: AuthSession): boolean;
+}
+
+/**
+ * A timer is the seat's own consent when the operator created it or one of
+ * the seat's term chats did (a check-in follows the term lineage). A timer any
+ * other chat scheduled, even into a term chat or flagged `seatCheckIn`,
+ * grants the seat nothing.
+ */
+export function seatOwnsTimer(
+  seats: Pick<SeatStore, 'terms'>,
+  seatId: string,
+  timer: Pick<SessionTimerConsent, 'createdBy' | 'sourceSessionId'>,
+): boolean {
+  if (timer.createdBy === 'user') return true;
+  const source = timer.sourceSessionId;
+  return !!source && seats.terms(seatId).some((term) => term.chatId === source);
+}
+
+/** The production ports over the seat store and a chat's timers. */
+export function seatAuthorityPorts(input: {
+  seats: Pick<SeatStore, 'rotationAuthority' | 'terms'>;
+  timers(chatId: string): SessionTimerConsent[];
+  newest(): AuthSession | undefined;
+  isCurrent(auth: AuthSession): boolean;
+}): SeatAuthorityPorts {
+  return {
+    pinned: (seatId) => input.seats.rotationAuthority(seatId),
+    timerAuths: (seatId, chatId) =>
+      input
+        .timers(chatId)
+        .filter((timer) => seatOwnsTimer(input.seats, seatId, timer))
+        .map((timer) => timer.auth),
+    newest: input.newest,
+    isCurrent: input.isCurrent,
+  };
 }
 
 export interface SeatAuthority {
@@ -44,7 +85,7 @@ export function resolveSeatAuthority(
 ): SeatAuthority {
   const consent = [
     ports.pinned(seatId),
-    ...chatIds.flatMap((chatId) => ports.timerAuths(chatId)),
+    ...chatIds.flatMap((chatId) => ports.timerAuths(seatId, chatId)),
   ].filter((auth): auth is AuthSession => !!auth);
   // No consent record: the operator never enabled this seat's automation, so
   // a login elsewhere grants nothing.

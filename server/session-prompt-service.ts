@@ -10,6 +10,7 @@ import { authLoginRef } from './interactive-auth-core.js';
 import type { PrWakeSource } from './pr-monitor-delivery.js';
 import {
   SessionPromptError,
+  type SeatCheckInCandidate,
   type SessionPromptDelivery,
   type SessionPromptStore,
 } from './session-prompt-store.js';
@@ -108,11 +109,13 @@ export interface SessionPromptSeatHooks {
   /** The recipient is a worker held for its rotation and this is not its
    * flush prompt: the delivery waits (it moves to the successor at commit). */
   held?(delivery: Pick<SessionPromptDelivery, 'id' | 'recipientSessionId'>): boolean;
-  /** The login a seat check-in in this chat acts under: the seat's newest
-   * current operator login (seat-authority.ts), or undefined when the chat is
-   * not a seat term or no login is current. */
-  checkInLogin?(sessionId: string): AuthSession | undefined;
+  /** The login a seat check-in timer acts under: the seat's newest current
+   * operator login (seat-authority.ts), or undefined when its chat is not a
+   * current seat term, the seat did not create it, or no login is current. */
+  checkInLogin?(timer: SeatCheckInCandidate): AuthSession | undefined;
 }
+/** renewFailures key for the candidate scan itself (not a timer id). */
+const RENEW_SCAN = 'scan';
 
 /** One durable scheduler, shared by human and agent entry points. Timers never
  * keep a model alive; the ordinary command owner admits each eventual prompt. */
@@ -364,29 +367,63 @@ export class SessionPromptService {
   private renewSeatCheckIns() {
     const login = this.seatHooks?.checkInLogin;
     if (!login || this.closed) return;
-    let renewed: ReturnType<SessionPromptStore['renewSeatCheckInLogins']>;
+    const isCurrent = (auth: AuthSession) => this.port.authorized(auth);
+    let candidates: SeatCheckInCandidate[];
     try {
-      renewed = this.store.renewSeatCheckInLogins(
-        (sessionId) => login(sessionId),
-        (auth) => this.port.authorized(auth),
-      );
+      // A read: a tick with nothing to renew opens no write transaction.
+      candidates = this.store.seatCheckInRenewalCandidates(isCurrent);
+      this.renewRecovered(RENEW_SCAN);
     } catch (error) {
-      log.warn('Seat check-in login renewal unavailable', {
-        stage: 'seat_checkin',
-        code: 'seat_checkin_renew_failed',
-        cause: diagnosticCause(error),
-      });
+      this.renewFailed(RENEW_SCAN, error, {});
       return;
     }
-    for (const renewal of renewed)
-      log.info('Seat check-in moved to the operator’s newest login', {
-        stage: 'seat_checkin',
-        code: renewal.resumed ? 'seat_checkin_login_resumed' : 'seat_checkin_login_renewed',
-        timerId: renewal.timerId,
-        sessionId: renewal.sessionId,
-        fromLogin: authLoginRef(renewal.from.id),
-        toLogin: authLoginRef(renewal.to.id),
-      });
+    // Forget failures of timers that no longer need renewal.
+    const pending = new Set(candidates.map((candidate) => candidate.timerId));
+    for (const key of this.renewFailures.keys())
+      if (key !== RENEW_SCAN && !pending.has(key)) this.renewFailures.delete(key);
+    // Each timer on its own: one unreadable timer never holds back the others.
+    for (const candidate of candidates) {
+      const fields = { timerId: candidate.timerId, sessionId: candidate.sessionId };
+      try {
+        const to = login(candidate);
+        // Not the seat's own check-in, or no current login: unchanged (a
+        // lapsed check-in is refused and blocks with its ordinary error).
+        const renewal = to && this.store.renewSeatCheckInLogin(candidate.timerId, to, isCurrent);
+        this.renewRecovered(candidate.timerId, fields);
+        if (!renewal) continue;
+        log.info('Seat check-in moved to the operator’s newest login', {
+          stage: 'seat_checkin',
+          code: renewal.resumed ? 'seat_checkin_login_resumed' : 'seat_checkin_login_renewed',
+          ...fields,
+          fromLogin: authLoginRef(renewal.from.id),
+          toLogin: authLoginRef(renewal.to.id),
+        });
+      } catch (error) {
+        this.renewFailed(candidate.timerId, error, fields);
+      }
+    }
+  }
+  /** Last renewal failure cause per timer (or the scan), so a persistent
+   * failure is logged once per change, not on every 5 s tick. */
+  private readonly renewFailures = new Map<string, string>();
+  private renewFailed(key: string, error: unknown, fields: Record<string, string>) {
+    const cause = diagnosticCause(error);
+    if (this.renewFailures.get(key) === cause) return;
+    this.renewFailures.set(key, cause);
+    log.warn('Seat check-in login renewal failed', {
+      stage: 'seat_checkin',
+      code: 'seat_checkin_renew_failed',
+      ...fields,
+      cause,
+    });
+  }
+  private renewRecovered(key: string, fields: Record<string, string> = {}) {
+    if (!this.renewFailures.delete(key)) return;
+    log.info('Seat check-in login renewal recovered', {
+      stage: 'seat_checkin',
+      code: 'seat_checkin_renew_recovered',
+      ...fields,
+    });
   }
   /** Synchronous SQLite reads/writes only: no provider call, no model turn. With
    * nothing actionable this records nothing and dispatches nothing. */

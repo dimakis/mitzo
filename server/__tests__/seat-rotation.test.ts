@@ -24,7 +24,7 @@ import {
   type SeatTermObservation,
 } from '../seat-rotation.js';
 import { seatCheckInVerdict, observeSeatTerm } from '../seat-rotation-runtime.js';
-import { resolveSeatAuthority } from '../seat-authority.js';
+import { resolveSeatAuthority, seatAuthorityPorts } from '../seat-authority.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
 import { SessionPromptService, type SessionPromptPort } from '../session-prompt-service.js';
 import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
@@ -602,13 +602,13 @@ describe('automatic term rotation', () => {
       auth.expiresAt > f.clock.value && !revoked.has(auth.id);
     f.ports.authority = (seatId, chatIds) =>
       resolveSeatAuthority(
-        {
-          pinned: (id) => f.seats.rotationAuthority(id),
-          timerAuths: (chatId) => f.prompts.timerAuths(chatId),
+        seatAuthorityPorts({
+          seats: f.seats,
+          timers: (chatId) => f.prompts.timerConsents(chatId),
           newest: () =>
             operator.newest && isCurrent(operator.newest) ? operator.newest : undefined,
           isCurrent,
-        },
+        }),
         seatId,
         chatIds,
       ).auth;

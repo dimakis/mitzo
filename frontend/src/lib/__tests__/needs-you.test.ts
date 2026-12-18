@@ -6,6 +6,7 @@ import {
   formatAge,
   formatExpiry,
   needsYouType,
+  needsYouUnavailableCopy,
   respondFailureCopy,
   resumeOutcomeCopy,
   sortNeedsYou,
@@ -106,6 +107,13 @@ describe('entryFromSeatItem', () => {
       respond: null,
     });
     expect(needsYouType(entry)).toBe('Sign-in');
+  });
+
+  it('names each seat source that could not be checked, including seat sign-in', () => {
+    expect(needsYouUnavailableCopy(undefined)).toBe('');
+    expect(needsYouUnavailableCopy(['worker_held', 'seat_authority'])).toBe(
+      ' · held workers couldn’t be checked · seat sign-in couldn’t be checked',
+    );
   });
 });
 

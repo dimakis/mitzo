@@ -11,7 +11,7 @@ import type { SessionRegistry } from './session-registry.js';
 import type { AuthSession } from './interactive-auth-core.js';
 import type { SeatStore } from './seat-store.js';
 import { handoverSeat, type SeatSnapshotSink } from './seat-snapshot.js';
-import { resolveSeatAuthority, type SeatAuthorityPorts } from './seat-authority.js';
+import { resolveSeatAuthority, seatAuthorityPorts, seatOwnsTimer } from './seat-authority.js';
 import type { SeatTelosItems } from './seat-telos-item.js';
 import {
   derivedUuid,
@@ -395,12 +395,12 @@ export interface SeatRotationRuntimeDeps {
 /** Compose rotation, routing and the check-in gate for the running server. */
 export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
   const { seats, events, registry, prompts } = deps;
-  const authorityPorts: SeatAuthorityPorts = {
-    pinned: (seatId) => seats.rotationAuthority(seatId),
-    timerAuths: (chatId) => prompts.store.timerAuths(chatId),
+  const authorityPorts = seatAuthorityPorts({
+    seats,
+    timers: (chatId) => prompts.store.timerConsents(chatId),
     newest: () => deps.operatorLogin?.(),
     isCurrent: deps.isLoginCurrent,
-  };
+  });
   const service = new SeatRotationService({
     seats,
     launcher: createSeatTermLauncher({
@@ -503,11 +503,13 @@ export function createSeatRotationRuntime(deps: SeatRotationRuntimeDeps) {
     held: (delivery) => seatWorkerHeld(seats, delivery),
     prFollows: (subscriptionId, chatId) =>
       !!events.prMonitor.find('ordinary:user', chatId, subscriptionId),
-    // Only a current seat term's check-ins (the chats the check-in gate covers).
-    checkInLogin: (chatId) => {
-      const role = seats.chatRole(chatId);
-      if (!role || role.role !== 'term') return undefined;
-      return resolveSeatAuthority(authorityPorts, role.seat, [chatId]).auth ?? undefined;
+    // Only the seat's own check-ins of its current term: the chats the
+    // check-in gate covers, and timers the operator or a term chat created.
+    checkInLogin: (timer) => {
+      const role = seats.chatRole(timer.sessionId);
+      if (!role || role.role !== 'term' || !seatOwnsTimer(seats, role.seat, timer))
+        return undefined;
+      return resolveSeatAuthority(authorityPorts, role.seat, [timer.sessionId]).auth ?? undefined;
     },
     checkIn: (delivery) =>
       seatCheckInVerdict({

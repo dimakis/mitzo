@@ -8,20 +8,41 @@ import {
   resolveSeatAuthority,
   SEAT_AUTHORITY_WARNING_MS,
   seatAuthorityItems,
+  seatAuthorityPorts,
+  seatOwnsTimer,
   type SeatAuthorityPorts,
 } from '../seat-authority.js';
+import { needsYouView } from '../seat-needs-you.js';
 import { SeatStore } from '../seat-store.js';
-import { SessionPromptError, SessionPromptStore } from '../session-prompt-store.js';
+import {
+  SessionPromptError,
+  SessionPromptStore,
+  TIMER_LOGIN_REFUSALS,
+  type SeatCheckInCandidate,
+} from '../session-prompt-store.js';
 import { SessionPromptService } from '../session-prompt-service.js';
+
+const promptWarn = vi.hoisted(() => vi.fn());
+vi.mock('../logger.js', async (original) => {
+  const actual = await original<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) =>
+      module === 'session-prompts'
+        ? { ...actual.createLogger(module), warn: promptWarn }
+        : actual.createLogger(module),
+  };
+});
 
 const HOUR = 3_600_000;
 const cleanup: Array<() => void> = [];
-afterEach(() =>
+afterEach(() => {
+  promptWarn.mockClear();
   cleanup
     .splice(0)
     .reverse()
-    .forEach((fn) => fn()),
-);
+    .forEach((fn) => fn());
+});
 
 /** Logins of one operator: current unless expired or revoked. */
 function logins(now: () => number) {
@@ -38,6 +59,12 @@ function logins(now: () => number) {
       newest && newest.expiresAt > now() && !revoked.has(newest.id) ? newest : undefined,
   };
 }
+
+/** A seat whose only term chat is term-1. */
+const oneTerm = { terms: () => [{ chatId: 'term-1' }] } as unknown as Pick<
+  SeatStore,
+  'terms' | 'rotationAuthority'
+>;
 
 describe('resolveSeatAuthority', () => {
   const now = 1_000_000_000;
@@ -76,12 +103,28 @@ describe('resolveSeatAuthority', () => {
       auth: null,
     });
   });
-  it('treats a check-in timer login as consent, like the pinned login', () => {
-    expect(
-      resolveSeatAuthority(ports({ timerAuths: () => [expired], newest: () => newer }), 'cos', [
-        'a',
-      ]).auth,
-    ).toEqual(newer);
+  it('counts only timers the operator or a seat term created as consent', () => {
+    const timer = (createdBy: 'user' | 'agent', sourceSessionId: string | null) => ({
+      auth: expired,
+      createdBy,
+      sourceSessionId,
+    });
+    const resolve = (timers: ReturnType<typeof timer>[]) =>
+      resolveSeatAuthority(
+        seatAuthorityPorts({
+          seats: { ...oneTerm, rotationAuthority: () => null },
+          timers: () => timers,
+          newest: () => newer,
+          isCurrent: (auth) => auth.expiresAt > now,
+        }),
+        'cos',
+        ['term-1'],
+      ).auth;
+    expect(resolve([timer('user', null)])).toEqual(newer);
+    expect(resolve([timer('agent', 'term-1')])).toEqual(newer);
+    // A worker (or any other chat) scheduling into the term grants nothing.
+    expect(resolve([timer('agent', 'worker-1')])).toBeNull();
+    expect(resolve([timer('agent', null)])).toBeNull();
   });
 });
 
@@ -101,23 +144,18 @@ describe('seatAuthorityItems', () => {
       requestId: randomUUID(),
     });
     const operator = logins(() => clock.value);
-    const items = () =>
-      seatAuthorityItems({
-        seats,
-        seatId: 'cos',
-        now: clock.value,
-        resolve: (id, chats) =>
-          resolveSeatAuthority(
-            {
-              pinned: (s) => seats.rotationAuthority(s),
-              timerAuths: () => [],
-              newest: operator.newest,
-              isCurrent: operator.isCurrent,
-            },
-            id,
-            chats,
-          ),
-      });
+    const resolve = (id: string, chats: string[]) =>
+      resolveSeatAuthority(
+        seatAuthorityPorts({
+          seats,
+          timers: () => [],
+          newest: operator.newest,
+          isCurrent: operator.isCurrent,
+        }),
+        id,
+        chats,
+      );
+    const items = () => seatAuthorityItems({ seats, seatId: 'cos', now: clock.value, resolve });
     return { seats, clock, operator, items };
   }
 
@@ -165,6 +203,22 @@ describe('seatAuthorityItems', () => {
     f.operator.signIn({ id: 'login-1', expiresAt: f.clock.value + HOUR });
     expect(f.items()).toEqual([]);
   });
+
+  it('keeps Needs you readable and marks seat sign-in unavailable when its source fails', () => {
+    const f = seat();
+    const view = needsYouView({
+      seatId: 'cos',
+      seats: f.seats,
+      inbox: { reconcile: () => undefined, store: { inboxFeed: () => ({ items: [], total: 0 }) } },
+      sessionTitle: () => undefined,
+      authorityItems: () => {
+        throw new Error('prompt store unreadable');
+      },
+      now: f.clock.value,
+    } as Parameters<typeof needsYouView>[0]);
+    expect(view.items).toEqual([]);
+    expect(view.unavailable).toEqual(['seat_authority']);
+  });
 });
 
 describe('seat check-in timers', () => {
@@ -186,13 +240,19 @@ describe('seat check-in timers', () => {
     };
     const service = new SessionPromptService(store, port);
     cleanup.push(() => service.close());
-    service.setSeatHooks({
-      route: () => null,
-      checkIn: () => 'deliver',
-      // The runtime resolves this only for a current seat term (seat-rotation-runtime).
-      checkInLogin: (chatId) => (chatId === 'term-1' ? operator.newest() : undefined),
-    });
-    const create = (sessionId: string, auth: AuthSession, seatCheckIn: boolean) =>
+    const checkInLogin = vi.fn((timer: SeatCheckInCandidate): AuthSession | undefined =>
+      // As the runtime: only the current term's own check-ins.
+      timer.sessionId === 'term-1' && seatOwnsTimer(oneTerm, 'cos', timer)
+        ? operator.newest()
+        : undefined,
+    );
+    service.setSeatHooks({ route: () => null, checkIn: () => 'deliver', checkInLogin });
+    const create = (
+      sessionId: string,
+      auth: AuthSession,
+      seatCheckIn: boolean,
+      source: string | null = 'term-1',
+    ) =>
       service.create(
         {
           requestId: randomUUID(),
@@ -205,9 +265,10 @@ describe('seat check-in timers', () => {
         },
         auth,
         'agent',
-        null,
+        source,
       );
-    return { store, service, port, operator, clock, create };
+    const isCurrent = (auth: AuthSession) => operator.isCurrent(auth);
+    return { store, service, port, operator, clock, create, checkInLogin, isCurrent };
   }
 
   it('blocks on a lapsed login, then resumes by itself under a newer login', async () => {
@@ -250,6 +311,18 @@ describe('seat check-in timers', () => {
     expect(f.port.deliver.mock.calls[0]![0]).toMatchObject({ auth: { id: 'login-2' } });
   });
 
+  it('never renews a seat check-in another chat scheduled into the term', async () => {
+    const f = fixture();
+    const first = { id: 'login-1', expiresAt: f.clock.value + 60 * 60_000 };
+    f.operator.signIn(first);
+    const planted = await f.create('term-1', first, true, 'worker-1');
+    f.operator.signIn({ id: 'login-2', expiresAt: f.clock.value + 72 * HOUR });
+    f.clock.value = first.expiresAt + 1;
+    await f.service.tick();
+    expect(f.store.get(planted.id)).toMatchObject({ status: 'blocked' });
+    expect(f.port.deliver).not.toHaveBeenCalled();
+  });
+
   it('leaves a check-in blocked for another reason blocked', async () => {
     const f = fixture();
     const first = { id: 'login-1', expiresAt: f.clock.value + 60 * 60_000 };
@@ -266,5 +339,92 @@ describe('seat check-in timers', () => {
       lastError: 'This chat was stopped.',
     });
     expect(f.port.deliver).not.toHaveBeenCalled();
+  });
+
+  it('keeps a queued check-in’s identity under the new login and timer revision', async () => {
+    const f = fixture();
+    const first = { id: 'login-1', expiresAt: f.clock.value + 60 * 60_000 };
+    f.operator.signIn(first);
+    const checkIn = await f.create('term-1', first, true);
+    const [queued] = f.store.due();
+    f.clock.value = first.expiresAt + 1;
+    const to = { id: 'login-2', expiresAt: f.clock.value + 72 * HOUR };
+    expect(f.store.seatCheckInRenewalCandidates(f.isCurrent).map((c) => c.timerId)).toEqual([
+      checkIn.id,
+    ]);
+    expect(f.store.renewSeatCheckInLogin(checkIn.id, to, f.isCurrent)).toMatchObject({
+      resumed: false,
+      to: { id: 'login-2' },
+    });
+    const timer = f.store.get(checkIn.id);
+    expect(f.store.delivery(queued!.id)).toMatchObject({
+      id: queued!.id,
+      state: 'pending',
+      auth: { id: 'login-2' },
+      timerRevision: timer.revision,
+    });
+  });
+
+  it('never re-identifies a dispatching or uncertain check-in', async () => {
+    const f = fixture();
+    const first = { id: 'login-1', expiresAt: f.clock.value + 60 * 60_000 };
+    f.operator.signIn(first);
+    const checkIn = await f.create('term-1', first, true);
+    const [queued] = f.store.due();
+    expect(f.store.claim(queued!.id, 'term-1')).toBe(true);
+    f.clock.value = first.expiresAt + 1;
+    const to = { id: 'login-2', expiresAt: f.clock.value + 72 * HOUR };
+    expect(f.store.seatCheckInRenewalCandidates(f.isCurrent)).toEqual([]);
+    expect(f.store.renewSeatCheckInLogin(checkIn.id, to, f.isCurrent)).toBeNull();
+    f.store.finish(queued!.id, 'uncertain', 'Interrupted.');
+    expect(f.store.renewSeatCheckInLogin(checkIn.id, to, f.isCurrent)).toBeNull();
+    expect(f.store.delivery(queued!.id)).toMatchObject({ auth: { id: 'login-1' } });
+  });
+
+  it('resumes a check-in blocked by its login before the lapse was recorded', async () => {
+    const f = fixture();
+    const first = { id: 'login-1', expiresAt: f.clock.value + 60 * 60_000 };
+    f.operator.signIn(first);
+    const checkIn = await f.create('term-1', first, true);
+    const [queued] = f.store.due();
+    // Blocked by an earlier release: its refusal message, no loginLapsed flag.
+    f.store.finish(queued!.id, 'failed', TIMER_LOGIN_REFUSALS[0]!);
+    expect(f.store.get(checkIn.id)).toMatchObject({ status: 'blocked' });
+    f.clock.value = first.expiresAt + 1;
+    const to = { id: 'login-2', expiresAt: f.clock.value + 72 * HOUR };
+    expect(f.store.renewSeatCheckInLogin(checkIn.id, to, f.isCurrent)).toMatchObject({
+      resumed: true,
+    });
+    expect(f.store.get(checkIn.id)).toMatchObject({ status: 'active', lastError: null });
+  });
+
+  it('logs a failing renewal once per cause and keeps other timers renewing', async () => {
+    const f = fixture();
+    const first = { id: 'login-1', expiresAt: f.clock.value + 60 * 60_000 };
+    f.operator.signIn(first);
+    const broken = await f.create('term-1', first, true);
+    const healthy = await f.create('term-1', first, true);
+    f.operator.signIn({ id: 'login-2', expiresAt: f.clock.value + 72 * HOUR });
+    f.clock.value = first.expiresAt + 1;
+    f.checkInLogin.mockImplementation((timer) => {
+      if (timer.timerId === broken.id) throw new Error('SQLITE_IOERR');
+      return f.operator.newest();
+    });
+    // Busy recipient: nothing is dispatched, so only the renewal pass runs.
+    f.port.inspect.mockResolvedValue({ busy: true });
+    await f.service.tick();
+    await f.service.tick();
+    const failures = promptWarn.mock.calls.filter(
+      ([, fields]) => (fields as { code?: string }).code === 'seat_checkin_renew_failed',
+    );
+    expect(failures).toHaveLength(1);
+    expect(failures[0]![1]).toMatchObject({ timerId: broken.id, cause: 'Error: SQLITE_IOERR' });
+    expect(f.store.get(healthy.id)).toMatchObject({ status: 'active' });
+    expect(
+      f.store
+        .timerConsents('term-1')
+        .map((c) => c.auth.id)
+        .sort(),
+    ).toEqual(['login-1', 'login-2']);
   });
 });
