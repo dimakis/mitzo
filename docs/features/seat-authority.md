@@ -21,7 +21,10 @@ logins the operator had.
 - **Consent** stays pinned. The seat's `seat_rotation_authority` login, plus
   the logins behind the seat's **own** live timers in its chats, record that the
   operator enabled the seat's automatic work. A timer is the seat's own when the
-  operator created it, or one of the seat's term chats did (`seatOwnsTimer`).
+  operator created it, or a chat of the seat's term lineage did
+  (`seatOwnsTimer`): any current or former term, or a recorded predecessor.
+  Rotation moves a term's own check-in together with its source, so a check-in
+  keeps its consent across rotations (the live seat check-in is one).
   A timer that a worker or any other chat scheduled grants the seat nothing,
   even when it targets the term chat or is flagged `seatCheckIn`. Without
   consent, no login acts for the seat.

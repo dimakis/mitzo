@@ -35,24 +35,30 @@ export interface SeatAuthorityPorts {
 }
 
 /**
- * A timer is the seat's own consent when the operator created it or one of
- * the seat's term chats did (a check-in follows the term lineage). A timer any
- * other chat scheduled, even into a term chat or flagged `seatCheckIn`,
- * grants the seat nothing.
+ * A timer is the seat's own consent when the operator created it or a chat of
+ * the seat's term lineage did: any current or former term, or a predecessor
+ * that held the role before the seat existed. Rotation moves a term's own
+ * check-in with its source (retargetSession), and a former term still counts,
+ * so a check-in keeps its consent across rotations. A timer any other chat
+ * scheduled, even into a term chat or flagged `seatCheckIn`, grants nothing.
  */
 export function seatOwnsTimer(
-  seats: Pick<SeatStore, 'terms'>,
+  seats: Pick<SeatStore, 'terms' | 'predecessors'>,
   seatId: string,
   timer: Pick<SessionTimerConsent, 'createdBy' | 'sourceSessionId'>,
 ): boolean {
   if (timer.createdBy === 'user') return true;
   const source = timer.sourceSessionId;
-  return !!source && seats.terms(seatId).some((term) => term.chatId === source);
+  if (!source) return false;
+  return (
+    seats.terms(seatId).some((term) => term.chatId === source) ||
+    seats.predecessors(seatId).some((predecessor) => predecessor.chatId === source)
+  );
 }
 
 /** The production ports over the seat store and a chat's timers. */
 export function seatAuthorityPorts(input: {
-  seats: Pick<SeatStore, 'rotationAuthority' | 'terms'>;
+  seats: Pick<SeatStore, 'rotationAuthority' | 'terms' | 'predecessors'>;
   timers(chatId: string): SessionTimerConsent[];
   newest(): AuthSession | undefined;
   isCurrent(auth: AuthSession): boolean;

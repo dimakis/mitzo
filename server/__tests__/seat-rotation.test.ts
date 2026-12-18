@@ -24,7 +24,7 @@ import {
   type SeatTermObservation,
 } from '../seat-rotation.js';
 import { seatCheckInVerdict, observeSeatTerm } from '../seat-rotation-runtime.js';
-import { resolveSeatAuthority, seatAuthorityPorts } from '../seat-authority.js';
+import { resolveSeatAuthority, seatAuthorityPorts, seatOwnsTimer } from '../seat-authority.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
 import { SessionPromptService, type SessionPromptPort } from '../session-prompt-service.js';
 import { assertSeatTermWritable, installSeatTermGuard, routeSeatSend } from '../seat-term-guard.js';
@@ -633,6 +633,44 @@ describe('automatic term rotation', () => {
     expect(f.seats.terms('cos')).toHaveLength(2);
     // The pinned record stays the operator's consent; the acting login is not stored.
     expect(f.seats.rotationAuthority('cos')).toEqual(pinned);
+  });
+
+  it('keeps the seat’s own check-in as consent across rotations, with no pinned login', async () => {
+    const f = fixture();
+    f.seat();
+    // Only consent: a check-in the first term scheduled for itself (as eed7d882).
+    const first = { id: 'first', expiresAt: f.clock.value + HOUR };
+    const checkIn = f.prompts.create(
+      {
+        requestId: randomUUID(),
+        sessionId: 'chat-a',
+        prompt: 'Seat check-in',
+        intervalMinutes: 30,
+        startImmediately: false,
+        maxRuns: null,
+        seatCheckIn: true,
+      },
+      first,
+      'agent',
+      'chat-a',
+    );
+    const logins = newestLoginAuthority(f);
+    logins.operator.newest = { id: 'newer', expiresAt: f.clock.value + 72 * HOUR };
+    f.clock.value += 3 * HOUR; // The check-in's own login expired.
+    f.observe({ context: 0.8 });
+    await f.service.tick();
+    expect(f.launcher.start.mock.calls[0]![0].auth.id).toBe('newer');
+    // The check-in moved to the new term with its source, and still consents.
+    const term2 = f.seats.seat('cos').currentTerm!.chatId;
+    expect(f.prompts.get(checkIn.id)).toMatchObject({ sessionId: term2, sourceSessionId: term2 });
+    expect(f.ports.authority('cos', [term2])).toMatchObject({ id: 'newer' });
+    // A check-in still sourced from the former term counts as well.
+    expect(seatOwnsTimer(f.seats, 'cos', { createdBy: 'agent', sourceSessionId: 'chat-a' })).toBe(
+      true,
+    );
+    expect(seatOwnsTimer(f.seats, 'cos', { createdBy: 'agent', sourceSessionId: 'worker-1' })).toBe(
+      false,
+    );
   });
 
   it('fails with login_required when every login is expired or revoked, then retries on its own after sign-in', async () => {

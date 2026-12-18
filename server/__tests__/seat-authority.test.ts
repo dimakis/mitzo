@@ -61,10 +61,10 @@ function logins(now: () => number) {
 }
 
 /** A seat whose only term chat is term-1. */
-const oneTerm = { terms: () => [{ chatId: 'term-1' }] } as unknown as Pick<
-  SeatStore,
-  'terms' | 'rotationAuthority'
->;
+const oneTerm = {
+  terms: () => [{ chatId: 'term-1' }],
+  predecessors: () => [{ chatId: 'by-hand' }],
+} as unknown as Pick<SeatStore, 'terms' | 'predecessors' | 'rotationAuthority'>;
 
 describe('resolveSeatAuthority', () => {
   const now = 1_000_000_000;
@@ -122,6 +122,8 @@ describe('resolveSeatAuthority', () => {
       ).auth;
     expect(resolve([timer('user', null)])).toEqual(newer);
     expect(resolve([timer('agent', 'term-1')])).toEqual(newer);
+    // A predecessor that held the role before the seat existed is lineage too.
+    expect(resolve([timer('agent', 'by-hand')])).toEqual(newer);
     // A worker (or any other chat) scheduling into the term grants nothing.
     expect(resolve([timer('agent', 'worker-1')])).toBeNull();
     expect(resolve([timer('agent', null)])).toBeNull();
