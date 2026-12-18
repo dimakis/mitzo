@@ -665,6 +665,7 @@ function ChatInputContent({
   const [queueEditorOpen, setQueueEditorOpen] = useState(false);
   const inRouter = useInRouterContext();
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [showWorkspaceDetails, setShowWorkspaceDetails] = useState(false);
   const [deliveryRevision, settleDelivery] = useState(0);
   const [queueBusy, setQueueBusy] = useState(false);
   const queueOperation = useRef<object | null>(null);
@@ -1310,6 +1311,13 @@ function ChatInputContent({
   }, []);
   useEffect(() => {
     if (!sheetOpen) return;
+    const sheet = document.getElementById('composer-sheet');
+    const first = sheet?.querySelector('button, a') as HTMLElement | null;
+    first?.focus();
+  }, [sheetOpen]);
+
+  useEffect(() => {
+    if (!sheetOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement;
       if (
@@ -1877,6 +1885,24 @@ function ChatInputContent({
           )}
         </div>
       </div>
+      {(voice?.recording || voice?.transcribing) && micProps && (
+        <div
+          className="composer-voice-bar"
+          role="status"
+          aria-live="polite"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '6px 8px',
+            background: 'var(--color-surface)',
+            borderTop: '1px solid var(--color-border)',
+          }}
+        >
+          <MicButton {...micProps} />
+          <span>{voice.recording ? 'Recording — tap to stop' : 'Transcribing…'}</span>
+        </div>
+      )}
       {running && (
         <div className="composer-pills">
           {(canSend || !!sharedControl) &&
@@ -1955,6 +1981,7 @@ function ChatInputContent({
           className="composer-sheet"
           role={sheetOpen ? 'dialog' : undefined}
           aria-label={sheetOpen ? 'More actions' : undefined}
+          aria-modal={sheetOpen ? true : undefined}
           aria-hidden={!sheetOpen || undefined}
         >
           <button
@@ -2011,7 +2038,14 @@ function ChatInputContent({
           )}
           {responders && (
             <div className="composer-sheet-cell">
-              <button type="button" aria-label="To" onClick={() => textareaRef.current?.focus()}>
+              <button
+                type="button"
+                aria-label="To"
+                onClick={() => {
+                  closeSheet();
+                  chooseResponders();
+                }}
+              >
                 <UiIcon name="agents" size={16} /> To
               </button>
             </div>
@@ -2078,7 +2112,20 @@ function ChatInputContent({
                 </a>
               )
             ) : (
-              <button type="button" aria-label="Terminal" disabled title="Terminal unavailable">
+              <button
+                type="button"
+                aria-label="Terminal"
+                disabled
+                title={
+                  boundedFirstCommand
+                    ? 'Terminal unavailable during setup'
+                    : guardedConversation
+                      ? 'Terminal unavailable for this runtime'
+                      : !sessionId
+                        ? 'Terminal unavailable before a supported session'
+                        : 'Terminal unavailable for this runtime'
+                }
+              >
                 <UiIcon name="terminal" size={16} /> Terminal{' '}
                 <span className="sheet-label">Unavailable</span>
               </button>
@@ -2166,10 +2213,46 @@ function ChatInputContent({
             </button>
           )}
           {(branch || isWorktree || wtId) && (
-            <button type="button" aria-label="Workspace details" onClick={closeSheet}>
-              <UiIcon name="worktree" size={16} /> Workspace{' '}
-              <span className="sheet-label">{branch || wtId || 'Details'}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                aria-label="Workspace details"
+                aria-expanded={showWorkspaceDetails}
+                onClick={() => setShowWorkspaceDetails((v) => !v)}
+              >
+                <UiIcon name="worktree" size={16} /> Workspace{' '}
+                <span className="sheet-label">{branch || wtId || 'Details'}</span>
+              </button>
+              {showWorkspaceDetails && (
+                <div
+                  className="composer-sheet-details"
+                  role="region"
+                  aria-label="Workspace details"
+                  style={{ gridColumn: '1 / -1' }}
+                >
+                  <dl>
+                    {branch && (
+                      <>
+                        <dt>Branch</dt>
+                        <dd>{branch}</dd>
+                      </>
+                    )}
+                    {wtId && (
+                      <>
+                        <dt>Worktree</dt>
+                        <dd>{wtId}</dd>
+                      </>
+                    )}
+                    {isWorktree && (
+                      <>
+                        <dt>Type</dt>
+                        <dd>Isolated workspace</dd>
+                      </>
+                    )}
+                  </dl>
+                </div>
+              )}
+            </>
           )}
           <button
             type="button"

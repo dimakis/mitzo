@@ -168,7 +168,7 @@ describe('ChatInput command strip', () => {
       screen.getByRole('button', { name: 'Workspace details' }).closest('.composer-sheet'),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Workspace details' }));
-    expect(screen.getByText('session/123abc')).toBeTruthy();
+    expect(screen.getAllByText('session/123abc').length).toBeGreaterThan(0);
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(
       'Keep a readable draft',
     );
