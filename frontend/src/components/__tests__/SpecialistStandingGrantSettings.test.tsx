@@ -104,7 +104,9 @@ it('creates a grant from the minimal form with the parsed draft', async () => {
     grantId: body.requestId,
     grant: {
       label: 'Team workers',
-      routes: [{ role: 'planner', accountId: 'personal', model: 'test-model' }],
+      routes: [
+        { role: 'planner', accountId: 'personal', model: 'test-model', permissionMode: 'auto' },
+      ],
       repositories: [{ connectionId: 'connection', repository: 'example/project' }],
       perChat: { durationMinutes: 60, maxConsultations: null, maxContextBytes: 32000 },
       dailyConsultations: 10,

@@ -45,11 +45,24 @@ const coverage = (overrides: Partial<SpecialistStandingGrantCoverage> = {}) => (
   agentProfileId: 'worker-profile',
   repository: 'example/project',
   connectionId: 'connection',
-  routes: [{ role: 'planner', accountId: 'configured-account', model: 'configured-model' }],
+  routes: [
+    {
+      role: 'planner',
+      accountId: 'configured-account',
+      model: 'configured-model',
+      permissionMode: 'auto' as const,
+    },
+  ],
   durationMinutes: 30,
   maxConsultations: 4,
   maxContextBytes: 32_000,
   ...overrides,
+});
+const plannerRoute = (permissionMode: 'ask' | 'agent' | 'auto') => ({
+  role: 'planner',
+  accountId: 'configured-account',
+  model: 'configured-model',
+  permissionMode,
 });
 
 it('saves a new grant idempotently and refuses conflicting or stale revisions', () => {
@@ -112,7 +125,14 @@ it('covers a request only when repository, routes, caps and eligibility all hold
   expect(
     store.covering(
       coverage({
-        routes: [{ role: 'critic', accountId: 'configured-account', model: 'configured-model' }],
+        routes: [
+          {
+            role: 'critic',
+            accountId: 'configured-account',
+            model: 'configured-model',
+            permissionMode: 'auto',
+          },
+        ],
       }),
       at,
     ),
@@ -170,6 +190,7 @@ it('refuses admission with a named reason when the covering grant no longer hold
         role: 'planner',
         accountId: 'configured-account',
         model: 'configured-model',
+        permissionMode: 'auto',
       },
     ),
   ).toBe(true);
@@ -180,9 +201,60 @@ it('refuses admission with a named reason when the covering grant no longer hold
         role: 'critic',
         accountId: 'configured-account',
         model: 'configured-model',
+        permissionMode: 'auto',
       },
     ),
   ).toBe(false);
+});
+
+it("binds each route's approved autonomy ceiling", () => {
+  const store = grantStore();
+  const grantId = randomUUID();
+  const at = Date.now();
+  store.save(
+    saveRequest(grantId, 0, {
+      ...grantDraft(),
+      routes: [plannerRoute('agent')],
+    }),
+  );
+  // A request wider than the approved ceiling keeps its per-chat approval card.
+  expect(store.covering(coverage({ routes: [plannerRoute('auto')] }), at)).toBeUndefined();
+  // The approved mode and anything narrower are covered.
+  expect(store.covering(coverage({ routes: [plannerRoute('agent')] }), at)?.grantId).toBe(grantId);
+  expect(store.covering(coverage({ routes: [plannerRoute('ask')] }), at)?.grantId).toBe(grantId);
+  // Consult admission re-checks the same ceiling, not just the route identity.
+  expect(store.admitsRoute({ grantId, revision: 1 }, plannerRoute('auto'))).toBe(false);
+  expect(store.admitsRoute({ grantId, revision: 1 }, plannerRoute('agent'))).toBe(true);
+  // Grants saved before the field existed covered Auto routes; the default keeps that.
+  const legacy = randomUUID();
+  store.save(saveRequest(legacy, 0, grantDraft()));
+  expect(store.covering(coverage({ routes: [plannerRoute('auto')] }), at)?.grantId).toBe(legacy);
+});
+
+it('refuses a grant save whose expiry is not in the future', () => {
+  const store = grantStore();
+  expect(() =>
+    store.save(saveRequest(randomUUID(), 0, grantDraft({ expiresAt: Date.now() - 1 }))),
+  ).toThrow(/future/);
+  expect(store.list()).toHaveLength(0);
+});
+
+it('keeps an old active grant findable with no row cap in the way', () => {
+  const store = grantStore();
+  const target = randomUUID();
+  store.save(saveRequest(target, 0, grantDraft()));
+  for (let index = 0; index < 60; index += 1)
+    store.save(
+      saveRequest(
+        randomUUID(),
+        0,
+        grantDraft({
+          repositories: [{ connectionId: 'connection', repository: `other/repo-${index}` }],
+        }),
+      ),
+    );
+  expect(store.list()).toHaveLength(61);
+  expect(store.covering(coverage(), Date.now())?.grantId).toBe(target);
 });
 
 it('charges the UTC-daily budget atomically and refunds released slots on their charged day', () => {

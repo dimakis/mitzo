@@ -4,6 +4,8 @@ import {
   SpecialistStandingGrantRevokeSchema,
   SpecialistStandingGrantSaveSchema,
   SpecialistStandingGrantSchema,
+  specialistGrantModeAdmits,
+  type SpecialistGrantMode,
   type SpecialistStandingGrant,
   type SpecialistStandingGrantPin,
   type SpecialistStandingGrantSummary,
@@ -20,7 +22,14 @@ export type SpecialistStandingGrantCoverage = {
   agentProfileId?: string;
   repository: string;
   connectionId: string;
-  routes: readonly { role: string; accountId: string; model: string }[];
+  /** The autonomy each route will actually run at under this grant; a request
+   * above a route's approved ceiling keeps its per-chat approval card. */
+  routes: readonly {
+    role: string;
+    accountId: string;
+    model: string;
+    permissionMode: SpecialistGrantMode;
+  }[];
   durationMinutes: number;
   maxConsultations: number | null;
   maxContextBytes: number;
@@ -58,10 +67,12 @@ export class SpecialistStandingGrantStore {
     return row ? this.parse(JSON.parse(row.body)) : undefined;
   }
   list(): SpecialistStandingGrant[] {
+    // No row cap: covering() walks this list, so an active grant must stay
+    // findable no matter how many revoked or expired grants precede it.
     return (
-      this.db
-        .prepare('SELECT body FROM specialist_standing_grants ORDER BY rowid DESC LIMIT 50')
-        .all() as { body: string }[]
+      this.db.prepare('SELECT body FROM specialist_standing_grants ORDER BY rowid DESC').all() as {
+        body: string;
+      }[]
     ).map((row) => this.parse(JSON.parse(row.body)));
   }
   private write(grant: SpecialistStandingGrant) {
@@ -157,7 +168,8 @@ export class SpecialistStandingGrantStore {
             (covered) =>
               covered.role === route.role &&
               covered.accountId === route.accountId &&
-              covered.model === route.model,
+              covered.model === route.model &&
+              specialistGrantModeAdmits(covered.permissionMode, route.permissionMode),
           ),
         )
       )
@@ -197,17 +209,24 @@ export class SpecialistStandingGrantStore {
     return grant;
   }
   /** True when the grant is active and its routes include this consultation
-   * route, so an Ask admission card is redundant. Off still refuses first. */
+   * route at its effective autonomy, so an Ask admission card is redundant.
+   * Off still refuses first. The caller passes the route's effective mode. */
   admitsRoute(
     pin: SpecialistStandingGrantPin,
-    route: { role: string; accountId: string; model: string },
+    route: {
+      role: string;
+      accountId: string;
+      model: string;
+      permissionMode: SpecialistGrantMode;
+    },
   ) {
     const grant = this.assertAdmission(pin);
     return grant.routes.some(
       (covered) =>
         covered.role === route.role &&
         covered.accountId === route.accountId &&
-        covered.model === route.model,
+        covered.model === route.model &&
+        specialistGrantModeAdmits(covered.permissionMode, route.permissionMode),
     );
   }
   /** Count one consultation against today's UTC budget, atomically with the

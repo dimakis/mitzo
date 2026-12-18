@@ -87,7 +87,23 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
   router.get('/:sessionId', async (req, res) => {
     try {
       const consultations = getSpecialistConsultations();
-      const facts = await specialistRuntimeFacts();
+      // Repository sources are one panel section; a runtime gap must not take
+      // the whole model policy view down. An empty list is surfaced as a
+      // named refusal instead of a silent one.
+      let grantSources: Awaited<ReturnType<typeof specialistRuntimeFacts>>['repositories'] = [];
+      let grantSourcesUnavailable = false;
+      try {
+        grantSources = (await specialistRuntimeFacts({ sessionId: req.params.sessionId }))
+          .repositories;
+      } catch (cause) {
+        grantSourcesUnavailable = true;
+        log.warn('Standing grant repository sources unavailable', {
+          stage: 'model_policy',
+          code: 'grant_sources_unavailable',
+          sessionId: req.params.sessionId,
+          err: cause,
+        });
+      }
       return res.json({
         ...consultations.receipts.modelPolicies.view(req.params.sessionId),
         allowances: consultations.receipts
@@ -101,7 +117,8 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
             models: models.map(({ id, label }) => ({ id, label })),
           })),
         standingGrants: consultations.receipts.grants.summaries(),
-        grantSources: facts.repositories,
+        grantSources,
+        ...(grantSourcesUnavailable ? { grantSourcesUnavailable: true } : {}),
       });
     } catch (error) {
       return failure(error, res);

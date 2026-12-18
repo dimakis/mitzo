@@ -93,8 +93,10 @@ async function ordinaryRepositoryRuntime() {
 
 /** Shared runtime facts: eligible local specialist routes plus each account's
  * repository sources and named refusals. The consult catalog and the operator
- * standing-grant editor show the same repository options from one owner. */
-export async function specialistRuntimeFacts() {
+ * standing-grant editor show the same repository options from one owner. The
+ * optional context only names the conversation in refusals so a runtime gap is
+ * traceable to the panel that hit it. */
+export async function specialistRuntimeFacts(context?: { sessionId?: string }) {
   const ordinaryRepositoryRuntimeInventory = await ordinaryRepositoryRuntime();
   const routes: {
     accountId: string;
@@ -145,12 +147,16 @@ export async function specialistRuntimeFacts() {
         sourceFacts.push({ harness, accountId: binding.accountId, inventory: sources });
         for (const source of sources.repositories) {
           if (source.connectionId === 'local') continue;
+          // Keyed by the connection+repository pair: the same repository under
+          // two connections stays two selectable sources, while two accounts
+          // bound to one connection must not duplicate it.
           const item = {
             connectionId: source.connectionId,
             repository: source.repository,
             accountId: binding.accountId,
           };
-          repositories.set(JSON.stringify(item), item);
+          const pair = JSON.stringify([source.connectionId, source.repository]);
+          if (!repositories.has(pair)) repositories.set(pair, item);
         }
       }
     } catch (cause) {
@@ -159,6 +165,7 @@ export async function specialistRuntimeFacts() {
         stage: 'catalog',
         code: 'specialist_route_unavailable',
         harness,
+        ...(context?.sessionId ? { sessionId: context.sessionId } : {}),
       });
       unavailable.push({ harness, code: 'route_unavailable' });
     }
@@ -227,7 +234,7 @@ export class SpecialistConsultations {
     for (const version of versions)
       if ((latest.get(version.profileId)?.revision ?? 0) < version.revision)
         latest.set(version.profileId, version);
-    const facts = await specialistRuntimeFacts();
+    const facts = await specialistRuntimeFacts({ sessionId: a.leadSessionId });
     this.current(a);
     return {
       profiles: [...latest.values()].map((p) => ({
@@ -325,10 +332,15 @@ export class SpecialistConsultations {
           agentProfileId: this.owners.events.getSession(a.leadSessionId)?.agentProfile?.profileId,
           repository: input.repository,
           connectionId: input.connectionId,
-          routes: authorizationInput.routes.map(({ role, accountId, model }) => ({
-            role,
-            accountId,
-            model,
+          // A grant-covered route runs at the requested mode or, when the lead
+          // omits it, Auto. The operator approved a per-route autonomy ceiling,
+          // so a request above it keeps the per-chat approval card instead of
+          // inheriting an unreviewed wider permission mode.
+          routes: authorizationInput.routes.map((choice) => ({
+            role: choice.role,
+            accountId: choice.accountId,
+            model: choice.model,
+            permissionMode: choice.permissionMode ?? 'auto',
           })),
           durationMinutes: authorizationInput.durationMinutes,
           maxConsultations: authorizationInput.maxConsultations,
@@ -733,7 +745,11 @@ export class SpecialistConsultations {
     // A policy authorized by a standing grant already carries the operator's
     // route decision, so an Ask admission card for its routes is redundant.
     const grantAdmits =
-      policy.standingGrant && this.receipts.grants.admitsRoute(policy.standingGrant, proposed);
+      policy.standingGrant &&
+      this.receipts.grants.admitsRoute(policy.standingGrant, {
+        ...proposed,
+        permissionMode: specialistConsultationMode(proposed),
+      });
     if (settings.admission === 'ask' && !grantAdmits) {
       // The proposed route must be usable. An alternative that cannot resolve
       // or has no allowance left is omitted from the options, so one stale

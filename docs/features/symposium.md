@@ -15,7 +15,10 @@ grants, next to Model policy): a workspace-scoped rule that covers an
 authorization request when all of these hold, skipping only the per-chat card:
 
 - the request's repository and connection are in the grant's list;
-- every requested route (role + account + model) is in the grant's routes;
+- every requested route (role + account + model) is in the grant's routes, and
+  the autonomy each route will run at is within that route's approved
+  `permissionMode` ceiling (grants saved before the field existed default to
+  Auto, which is what they covered);
 - the request's duration, consultation allowance and context cap fit the
   grant's per-chat bounds;
 - the requesting chat was launched with one of the grant's pinned Agent
@@ -44,10 +47,16 @@ agent starts in Auto: a route that omits `permissionMode` runs in Auto when a
 standing grant covers it or its role is planner or reviewer, because Ask mode
 cripples those consultants to read-only (no shell, search or sub-agents) and
 defeats the point of an independent review. Other roles keep the Ask default,
-and an explicit mode is always honored as given.
+and an explicit mode is always honored as given. A grant route's
+`permissionMode` is the approved ceiling: a covered authorization may run at
+that mode or any narrower one (ask < agent < auto), and a request for anything
+wider keeps the per-chat approval card instead of inheriting unreviewed
+autonomy. The same ceiling is re-checked at consult admission, and a grant
+save whose expiry is not in the future is refused outright.
 
 Evidence: `server/__tests__/specialist-standing-grants.test.ts` (store:
-idempotent save/revoke, coverage matching, UTC-daily charge/refund),
+idempotent save/revoke, coverage matching, autonomy-ceiling binding, future
+expiry refusal, uncapped grant lookup, UTC-daily charge/refund),
 `server/__tests__/specialist-consultation-application.test.ts` (covered
 authorize skips the card, uncovered requests keep it, Ask admission skipped,
 named refusals, HTTP routes) and

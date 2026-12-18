@@ -21,9 +21,15 @@ const ViewSchema = z.object({
   grantSources: z
     .array(z.object({ connectionId: z.string(), repository: z.string(), accountId: z.string() }))
     .default([]),
+  grantSourcesUnavailable: z.boolean().optional(),
 });
 type View = z.infer<typeof ViewSchema>;
 type Save = z.infer<typeof SpecialistStandingGrantSaveSchema>;
+type GrantMode = 'ask' | 'agent' | 'auto';
+/** The same repository can be reachable through more than one connection, so
+ * the connection+repository pair is the option identity, never the name alone. */
+const sourceKey = (entry: { connectionId: string; repository: string }) =>
+  JSON.stringify([entry.connectionId, entry.repository]);
 
 /** A standing grant replaces the per-chat authorize card for covered requests.
  * Creating one is operator configuration, so this editor stays deliberately
@@ -61,7 +67,10 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
   const [days, setDays] = useState(30);
   const [profileIds, setProfileIds] = useState('');
   const [sessionIds, setSessionIds] = useState('');
-  const [routes, setRoutes] = useState<{ role: string; accountId: string; model: string }[]>([]);
+  const [routeMode, setRouteMode] = useState<'ask' | 'agent' | 'auto'>('auto');
+  const [routes, setRoutes] = useState<
+    { role: string; accountId: string; model: string; permissionMode: 'ask' | 'agent' | 'auto' }[]
+  >([]);
   const lifetime = useRef({ generation: 0 });
   const endpoint = `/api/specialist-model-policy/${encodeURIComponent(sessionId)}`;
   const recoveryKey = `mitzo-standing-grant-save:${sessionId}`;
@@ -85,7 +94,7 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
       if (current !== lifetime.current.generation) return;
       setView(value);
       setAccount((old) => old || value.accounts[0]?.id || '');
-      setSource((old) => old || value.grantSources[0]?.repository || '');
+      setSource((old) => old || (value.grantSources[0] ? sourceKey(value.grantSources[0]) : ''));
     } catch (cause) {
       if (current === lifetime.current.generation)
         setError(cause instanceof Error ? cause.message : 'Standing grants unavailable.');
@@ -209,7 +218,7 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
       .split(',')
       .map((entry) => entry.trim())
       .filter(Boolean);
-  const selectedSource = view?.grantSources.find((entry) => entry.repository === source);
+  const selectedSource = view?.grantSources.find((entry) => sourceKey(entry) === source);
   const draftGrant = (): Save['grant'] | undefined => {
     if (!selectedSource || !label.trim() || !routes.length) return undefined;
     const grant = {
@@ -242,7 +251,8 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
       <p>
         A standing grant covers eligible Symposium authorizations without a per-chat approval card.
         Chats launched with an eligible Agent Library profile, or named sessions, may use it within
-        these bounds and a daily consultation budget.
+        these bounds and a daily consultation budget. Each route names the autonomy its covered
+        authorizations may run at; a request for anything wider keeps the card.
       </p>
       {error && <p role="alert">{error}</p>}
       {status && <p role="status">{status}</p>}
@@ -300,20 +310,30 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
           <label className="conversation-agent-field">
             Repository
             <select value={source} onChange={(event) => setSource(event.target.value)}>
-              {view.grantSources.map((entry) => (
-                <option key={`${entry.connectionId}:${entry.repository}`} value={entry.repository}>
-                  {entry.repository}
-                </option>
-              ))}
+              {view.grantSources.map((entry) => {
+                const duplicated = view.grantSources.some(
+                  (other) => other !== entry && other.repository === entry.repository,
+                );
+                return (
+                  <option key={sourceKey(entry)} value={sourceKey(entry)}>
+                    {duplicated ? `${entry.repository} · ${entry.connectionId}` : entry.repository}
+                  </option>
+                );
+              })}
             </select>
           </label>
+          {view.grantSourcesUnavailable && (
+            <p role="alert">
+              Repository sources are unavailable right now. Refresh standing grants to retry.
+            </p>
+          )}
           {routes.map((route, index) => (
             <div
               className="conversation-agent-identity"
               key={`${route.role}:${route.accountId}:${route.model}`}
             >
               <strong>
-                {route.role} · {route.model}
+                {route.role} · {route.model} · {route.permissionMode}
               </strong>
               <button
                 type="button"
@@ -361,6 +381,21 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
                 </option>
               ))}
           </datalist>
+          <label className="conversation-agent-field">
+            Route autonomy
+            <select
+              value={routeMode}
+              onChange={(event) => setRouteMode(event.target.value as GrantMode)}
+            >
+              <option value="auto">Auto</option>
+              <option value="agent">Agent</option>
+              <option value="ask">Ask</option>
+            </select>
+          </label>
+          <small>
+            The approved autonomy ceiling for this route. A covered authorization running at this
+            mode or narrower skips its approval card; a wider request keeps the card.
+          </small>
           <button
             type="button"
             className="conversation-agents-row"
@@ -378,10 +413,16 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
             onClick={() => {
               setRoutes([
                 ...routes,
-                { role: role.trim(), accountId: account, model: model.trim() },
+                {
+                  role: role.trim(),
+                  accountId: account,
+                  model: model.trim(),
+                  permissionMode: routeMode,
+                },
               ]);
               setRole('');
               setModel('');
+              setRouteMode('auto');
             }}
           >
             Add route
