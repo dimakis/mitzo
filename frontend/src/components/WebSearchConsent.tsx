@@ -1,4 +1,4 @@
-import { sessionRoutes } from '@mitzo/client';
+import { sessionRoutes, webSearchConsentRoutes } from '@mitzo/client';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import type { MitzoMode } from '@mitzo/protocol';
@@ -68,10 +68,10 @@ export function WebSearchConsent({
         if (controller.signal.aborted) throw controller.signal.reason;
         let response: Response;
         try {
-          response = await apiFetch(
-            `/api/chat/web-search-consent/${encodeURIComponent(sessionId)}`,
-            { signal: controller.signal, headers: { 'X-Connection-ID': connectionId } },
-          );
+          response = await apiFetch(webSearchConsentRoutes.read(sessionId), {
+            signal: controller.signal,
+            headers: { 'X-Connection-ID': connectionId },
+          });
         } catch {
           if (controller.signal.aborted) throw controller.signal.reason;
           transientFailure = new WebAccessLoadError(
@@ -189,7 +189,7 @@ export function WebSearchConsent({
     setSaving(true);
     setError('');
     try {
-      const response = await apiFetch('/api/chat/web-search-consent', {
+      const response = await apiFetch(webSearchConsentRoutes.update(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Connection-ID': connectionId },
         body: JSON.stringify({ sessionId, expectedRevision: consent.revision, grant }),
