@@ -473,6 +473,63 @@ describe('stale prompts, hand-backs, replays and the term override', () => {
     });
   });
 
+  it('never admits a prompt whose fence becomes unreadable after inspect or after claim', async () => {
+    openTrain();
+    const id = seatPrompts('w-a')[0]!.id;
+    const { service, port } = dispatcher();
+    let calls = 0;
+    let failAt = 3; // initial check, before inspect, then after inspect
+    service.setSeatPromptFence((delivery) => {
+      if (++calls === failAt) throw new Error('seat store unreadable after await');
+      return train.promptFence(delivery);
+    });
+    await service.tick();
+    expect(port.deliver).not.toHaveBeenCalled();
+    expect(prompts.delivery(id).state).toBe('pending');
+    // After the claim: the prompt returns to pending; nothing was admitted.
+    calls = 0;
+    failAt = 4;
+    await service.tick();
+    expect(port.deliver).not.toHaveBeenCalled();
+    expect(prompts.delivery(id).state).toBe('pending');
+    failAt = 0;
+    await service.tick();
+    expect(port.deliver).toHaveBeenCalledTimes(1);
+    expect(prompts.delivery(id).state).toBe('accepted');
+  });
+
+  it("never lets a worker's own landing for another's PR stall the train or hold that PR", async () => {
+    openTrain();
+    // w-c names w-b's PR in its own row (workers write their landing freely).
+    const row = workerRow('w-c');
+    await ledger('w-c', {
+      action: 'append',
+      ledger: 'workers',
+      expectedRevision: seats.ledger('mitzo', 'workers').revision,
+      requestId: uuid(),
+      source: 'self landing',
+      entries: [
+        {
+          key: 'w-c',
+          data: { ...row.data, landing: { pr: KEY(2), calledAt: '2026-12-17T22:00:00Z' } },
+        },
+      ],
+    });
+    feed.observed(merged('w-a', 1));
+    expect(train.status('mitzo').turn).toMatchObject({ pr: KEY(2), ownerChatId: 'w-b' });
+    const foreign = await ledger('w-c', {
+      action: 'report',
+      requestId: uuid(),
+      report: { kind: 'blocked', pr: KEY(2), reason: 'not mine' },
+    });
+    expect(foreign.body.turn).toBeUndefined();
+    expect(train.status('mitzo')).toMatchObject({
+      turn: { pr: KEY(2), ownerChatId: 'w-b' },
+      held: [],
+    });
+    expect(workerRow('w-b').data.landing).toMatchObject({ pr: KEY(2) });
+  });
+
   it('moves on from a blocked PR in default order instead of calling it again', async () => {
     feed.observed(observation('w-a', 1));
     feed.observed(observation('w-b', 2));

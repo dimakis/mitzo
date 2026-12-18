@@ -46,6 +46,12 @@ class WorkerHeld extends Error {
 }
 /** The owner of a seat prompt withdrew it (an ended or stale landing turn). */
 class SeatPromptCancelled extends Error {}
+/** The seat prompt's fence could not be read after an await: keep it queued. */
+class SeatPromptDeferred extends Error {
+  constructor() {
+    super('The seat prompt fence is unavailable.');
+  }
+}
 /**
  * The owner's admission fence for `seat` prompts (seat-landing-train.ts):
  * `ready`, `defer` (keep it queued), or `cancel` with a reason.
@@ -69,7 +75,9 @@ export type SessionPromptDeferral =
   | 'maintenance'
   | 'seat_rotation'
   /** The recipient worker is held while it is rotated. */
-  | 'worker_rotation';
+  | 'worker_rotation'
+  /** A seat prompt's admission fence could not be read; it waits, unadmitted. */
+  | 'seat_fence';
 /** Stable per-timer request ID derived from one operator request (UUID form). */
 function derivedRequestId(requestId: string, timerId: string) {
   const hex = createHash('sha256').update(`${requestId}:${timerId}`).digest('hex');
@@ -611,7 +619,11 @@ export class SessionPromptService {
       if (pr !== 'ready') throw new PrWakeCancelled(pr.cancel);
       // A seat prompt its owner no longer wants (an ended or stale landing turn).
       const fence = this.seatVerdict(delivery);
-      if (fence === 'defer') return;
+      if (fence === 'defer') {
+        this.noteDeferral(delivery, 'seat_fence');
+        deferred = true;
+        return;
+      }
       if (fence !== 'ready') throw new SeatPromptCancelled(fence.cancel);
       if (seat.routed) {
         this.noteDeferral(delivery, 'seat_rotation');
@@ -629,6 +641,8 @@ export class SessionPromptService {
         if (typeof verdict === 'object') throw new PrWakeCancelled(verdict.cancel);
         const fenced = this.seatVerdict(delivery);
         if (typeof fenced === 'object') throw new SeatPromptCancelled(fenced.cancel);
+        // Unverifiable (an unreadable fence) is never admitted: it waits.
+        if (fenced === 'defer') throw new SeatPromptDeferred();
         this.authorize(delivery.auth);
         this.store.assertDeliveryCurrent(delivery.id);
       };
@@ -666,6 +680,17 @@ export class SessionPromptService {
       }
       // Fenced before anything was admitted: the prompt ends cancelled (a
       // claimed one goes back to pending first), never retried or delivered.
+      // A fence that became unverifiable after an await keeps an unadmitted
+      // prompt queued (a claimed one returns to pending only when nothing was
+      // admitted); admitted or uncertain evidence takes the general path below.
+      if (
+        error instanceof SeatPromptDeferred &&
+        (!claimed || (this.receipt(delivery) === 'absent' && this.store.requeue(delivery.id)))
+      ) {
+        this.noteDeferral(delivery, 'seat_fence');
+        deferred = true;
+        return;
+      }
       if (
         error instanceof SeatPromptCancelled &&
         (!claimed || (this.receipt(delivery) === 'absent' && this.store.requeue(delivery.id)))

@@ -405,11 +405,19 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
   }
 
   /** A PR a worker's own `landing` names (a turn called by hand), still open. */
+  /**
+   * A PR whose owner named it in its own `landing` (a turn the term called by
+   * hand), still open. A worker writes its own landing freely, so only the
+   * PR's owner in the Merge queue counts: a landing naming someone else's PR
+   * never stalls the train.
+   */
   function handCalled(seatId: string, repo: string, rows: Map<string, QueueRow>, except?: string) {
     for (const worker of workerRows(seatId)) {
       const pr = worker.data.landing?.pr;
       if (!pr || pr === except || !sameRepo(repoOf(pr), repo)) continue;
-      if (!finished(rows.get(pr))) return { pr, ownerChatId: worker.key };
+      const row = rows.get(pr);
+      if (!finished(row) && row!.data.ownerChatId === worker.key)
+        return { pr, ownerChatId: worker.key };
     }
     return null;
   }
@@ -1095,7 +1103,16 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
                 head: rows.get(key)?.data.head ?? null,
               });
             }).changed;
-            const hand = !ended && row.data.landing?.pr === key;
+            // A hand-called turn counts only when the reporter owns the PR's
+            // row and named it in its own landing before this report (the
+            // train respects exactly that landing, see handCalled). A landing
+            // a worker wrote for someone else's PR holds nothing.
+            const hand =
+              !ended &&
+              t.seatId === seatId &&
+              row.data.landing?.pr === key &&
+              rows.get(key)?.data.ownerChatId === chatId &&
+              !finished(rows.get(key));
             if (hand)
               seats.updateLandingTrain<TrainRecord>(t.seatId, t.repo, (stored) => {
                 const current = { ...EMPTY, ...stored };
