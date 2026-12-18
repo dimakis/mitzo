@@ -337,7 +337,7 @@ export const MergeQueueEntryData = z.strictObject({
   /** The chat that pushed and watches this PR. */
   ownerChatId: text(200).optional(),
   /**
-   * The seat worker that first owned this row: the PR's authoring chat. Set
+   * The seat worker that created this row: the PR's authoring chat. Set
    * once by PR Watch and kept when ownership is handed over (stopped Watch,
    * superseded or retired owner), so reviewer auto-start judges model family
    * against the author, never a later owner such as the term.

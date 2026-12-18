@@ -581,7 +581,7 @@ seat that owns the PR's chat:
   resolution not verified", and the merge gate checks resolution.
 - **Only PR Watch sets the ready signal:** `threads`, `mergeable`, `gateReady`,
   `gateLabel`, `readySince`, `ownerChatId`, `authorChatId` and `openedAt` are
-  PR Watch's. `authorChatId` is the first seat worker to own the row (the PR's
+  PR Watch's. `authorChatId` is the seat worker that created the row (the PR's
   author); hand-overs move `ownerChatId` but never it. Any other writer
   (a term annotating order or a note on a copy of the row) keeps the row's
   current values for them, or none on a hand-written row. Only `gateReady`

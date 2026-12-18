@@ -501,13 +501,15 @@ export function createSeatPrFeed(deps: {
       // Hand-set fields survive; optional PR Watch fields are replaced or cleared.
       const kept: Partial<MergeQueueRow> = { ...existing?.data };
       for (const field of FED_OPTIONAL_FIELDS) delete kept[field];
-      // The author is the first seat worker to own the row; it never changes
-      // (hand-overs keep it), and a term owner never becomes the author.
-      const authorChatId =
-        existing?.data.authorChatId ??
-        (deps.seats.memberships(chatId).some((m) => m.seat === seatId && m.role === 'worker')
+      // The author is recorded only when a seat worker creates the row, and it
+      // never changes (hand-overs keep it). A row created by the term, or one
+      // created before authors were recorded, never gets one: its owner may
+      // have arrived by hand-over, so reviewer auto-start falls back to a card.
+      const authorChatId = existing
+        ? existing.data.authorChatId
+        : deps.seats.memberships(chatId).some((m) => m.seat === seatId && m.role === 'worker')
           ? chatId
-          : undefined);
+          : undefined;
       const data: MergeQueueRow = {
         ...kept,
         ...live,

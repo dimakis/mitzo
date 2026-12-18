@@ -591,6 +591,42 @@ describe('PR Watch feed', () => {
     expect(store.unarchiveSeat('work-cos').archivedAt).toBeNull();
   });
 
+  // Reviewer auto-start (dimakis/mitzo#1663) judges model family against the
+  // PR's author. Centaur CEN-8F5472897B70 and CEN-ACB947744984: an author is
+  // recorded only when a worker creates the row, and a hand-over never moves it.
+  it('records the author only when a worker creates the row, and keeps it through hand-overs', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    worker('mitzo', 'w2');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    feed.observed(observation('t', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', authorChatId: 'w' });
+    feed.observed(observation('w', 1, {}, 'paused'));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 't', authorChatId: 'w' });
+    // A row written before authors were recorded, now owned by w2 after a hand-over:
+    // its next write leaves it without an author rather than naming w2.
+    store.append({
+      seatId: 'mitzo',
+      ledger: 'merge_queue',
+      chatId: PR_WATCH_AUTHOR,
+      system: PR_WATCH_AUTHOR,
+      expectedRevision: queue('mitzo').revision,
+      requestId: uuid(),
+      source: 'PR Watch: older row',
+      entries: [
+        {
+          key: 'dimakis/mitzo#2',
+          data: { pr: { repo: 'dimakis/mitzo', number: 2 }, ownerChatId: 'w2', gate: 'waiting' },
+        },
+      ],
+    });
+    feed.observed(observation('w2', 2, { ci: 'pending' }));
+    const older = queue('mitzo').entries.find((row) => row.key === 'dimakis/mitzo#2')!.data;
+    expect(older).toMatchObject({ ownerChatId: 'w2', ci: 'pending' });
+    expect(older.authorChatId).toBeUndefined();
+  });
+
   it('hands a row to the chat that took the PR over, keeping hand-set fields', () => {
     term('mitzo', 't');
     worker('mitzo', 'w1');
@@ -681,19 +717,15 @@ describe('PR Watch feed', () => {
     worker('mitzo', 'w');
     const feed = createSeatPrFeed({ seats: store });
     feed.observed(observation('t', 1));
-    // Only the term has owned it so far: no author is recorded.
+    // The term created the row: no author is recorded, and none is added when
+    // a worker takes it (reviewer auto-start then keeps the card).
     expect(queue('mitzo').entries[0]!.data.authorChatId).toBeUndefined();
     feed.observed(observation('w', 1));
-    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', authorChatId: 'w' });
+    expect(queue('mitzo').entries[0]!.data.ownerChatId).toBe('w');
+    expect(queue('mitzo').entries[0]!.data.authorChatId).toBeUndefined();
     feed.observed(observation('w', 1, {}, 'paused'));
-    // The hand-over moves the owner, never the author (reviewer auto-start reads it).
-    expect(queue('mitzo').entries[0]!.data).toMatchObject({
-      ownerChatId: 't',
-      authorChatId: 'w',
-      gateReady: true,
-    });
-    feed.observed(observation('t', 1, { ci: 'pending' }));
-    expect(queue('mitzo').entries[0]!.data.authorChatId).toBe('w');
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 't', gateReady: true });
+    expect(queue('mitzo').entries[0]!.data.authorChatId).toBeUndefined();
     // A merged or closed PR keeps today's behavior: its row closes on Stop.
     feed.observed(observation('w', 2));
     feed.observed(observation('w', 2, { state: 'closed' }, 'paused'));
