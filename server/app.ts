@@ -356,11 +356,22 @@ import { resolveTelosRepositoryChatSelection } from './telos-repository-chat-sel
 import type { TelosOrdinaryWorkRoleSetupInput } from '@mitzo/protocol';
 import { createTelosSessionProposalRouter } from './telos-session-launch-adapters.js';
 import {
+  isLocalCodexLaunchProvider,
   qualifySessionLaunchConfig,
   qualifyTelosSessionLaunchConfig,
   prepareTelosSessionSettings,
 } from './session-launch-runtime.js';
-import { createSessionLaunchRouter } from './session-launch-routes.js';
+import { createSessionLaunchRouter, withOperatorLaunchAuthority } from './session-launch-routes.js';
+import { SESSION_LAUNCH_OWNER } from './session-launch-defaults.js';
+import {
+  ReviewerLifecycle,
+  installReviewerAutoStart,
+  reviewerNoticeWake,
+} from './reviewer-auto-start.js';
+import {
+  recordReviewerAutoStartNotification,
+  resolveReviewerAutoStartNotification,
+} from './notification-center.js';
 import { createSymposiumProfileProposalRouter } from './symposium-profile-proposal-routes.js';
 import {
   readCodexQueue,
@@ -462,6 +473,7 @@ import {
   renameSessionById,
   startChat,
   stopChat,
+  stopOrdinaryChat,
   sendToChat,
   continueOwnedLocalCodexQueue,
   AVAILABLE_MODELS,
@@ -1508,6 +1520,51 @@ export const stoppedChatFollowUp = createStoppedChatFollowUpRuntime({
   // live turns, and a wake queued then is delivered after the restart.
   prompts: () => getSessionPromptStore(),
 });
+// Read-only cross-family reviewers that seat workers start without a card, and
+// the proposer notice for reviewer cards that never start (17 Dec 2026).
+// Sources resolve lazily; the sweep starts with the seat runtime.
+const reviewerLifecycle = new ReviewerLifecycle({
+  launches: sessionLaunchController.launches,
+  owner: SESSION_LAUNCH_OWNER,
+  withAuthority: withOperatorLaunchAuthority,
+  currentLogin: (id) => authenticatedOperatorSession(id),
+  // The store, as for stoppedChatFollowUp: a notice queued during shutdown is
+  // delivered after the restart.
+  wake: (raw, auth) => reviewerNoticeWake(getSessionPromptStore())(raw, auth),
+  fyi: recordReviewerAutoStartNotification,
+  resolveFyi: resolveReviewerAutoStartNotification,
+  state: (chatId) => seatRuntimeViews.retirementPorts.state(chatId),
+  verdict: (reviewer, proposer) =>
+    eventStore.agentCommunication.verdictDelivery(reviewer, proposer),
+  seatPolicy: (seatId) => seatStore.seat(seatId).reviewerAutoStart,
+  proposerLogin: (chatId) => {
+    const id = registry.findBySessionId(chatId)?.session.ordinaryRuntimeOwner?.authSessionId;
+    return id ? authenticatedOperatorSession(id) : undefined;
+  },
+  stop: (chatId) => {
+    const found = registry.findBySessionId(chatId);
+    if (!found) return;
+    if (found.session.ordinaryRuntimeOwner?.sdkTurns) stopOrdinaryChat(found.clientId);
+    else stopChat(found.clientId);
+  },
+  changed: (sessionId) => sessionLaunchController.changed(sessionId),
+});
+installReviewerAutoStart({
+  eligibility: {
+    // The seat store is created later in this module; read it at decision time.
+    get seats() {
+      return seatStore;
+    },
+    launches: sessionLaunchController.launches.store,
+    provider: (chatId) => {
+      const binding = eventStore.getSession(chatId)?.accountBinding;
+      return binding && typeof binding.provider === 'string' ? binding.provider : undefined;
+    },
+    codexProvider: isLocalCodexLaunchProvider,
+  },
+  lifecycle: reviewerLifecycle,
+  reviewerOf: (chatId) => sessionLaunchController.launches.store.reviewerByChild(chatId),
+});
 // A peer message reported queued that then fails (or becomes unknown) owes its
 // sender a wake (17 Dec 2026, 22:24 incident), recorded with the receipt. The
 // same Mitzo notice queue as above delivers it once a login is current.
@@ -1574,6 +1631,8 @@ mountObservedRouter(
         ? { title: session.summary || 'Originating chat' }
         : undefined;
     },
+    reviewerCardEnded: (record, outcome, auth) =>
+      reviewerLifecycle.cardEnded(record, outcome, auth),
   }),
 );
 mountObservedRouter(
@@ -6489,6 +6548,8 @@ export function startSeatRotation(prompts: SessionPromptService) {
   // Retirement reads timers from the same prompt queue, so it starts with it.
   seatRetirement = new SeatWorkerRetirementService(seatRetirementPorts);
   seatRetirement.start();
+  // Reviewer lapses wake proposers through the same prompt queue.
+  reviewerLifecycle.startSweep();
   return seatRotation;
 }
 export function stopSeatRotation() {
@@ -6496,6 +6557,7 @@ export function stopSeatRotation() {
   seatRotation = undefined;
   seatRetirement?.close();
   seatRetirement = undefined;
+  reviewerLifecycle.close();
 }
 mountObservedRouter(
   app,

@@ -113,7 +113,9 @@ import { mkdir, realpath, rm, readdir, lstat, open, statfs } from 'node:fs/promi
 import { join, resolve, isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { AccountBindingSchema } from '@mitzo/protocol';
-import { isDeepStrictEqual } from 'node:util';
+import { execFile } from 'node:child_process';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import { createLogger } from './logger.js';
 import type { SessionRuntimeBindingV2, AccountBinding } from '@mitzo/protocol';
 import { registerWorkspaceMutationSource } from './workspace-check-scope.js';
 import {
@@ -121,10 +123,12 @@ import {
   GithubRepositoryPreviewSchema,
   inspectGithubRepositorySource,
   prepareGithubRepositorySource,
+  ResolvedRepositorySourceSchema,
   MAX_REPOSITORY_CHECKOUT_BYTES,
   RepositorySourceLimitError,
   RepositorySpaceError,
   type GithubRepositoryPreview,
+  type ResolvedRepositorySource,
 } from './github-repository-source.js';
 
 /** Fresh operator authority for explicit retirement. Native unused preparations
@@ -143,6 +147,9 @@ export interface RepositoryWorkspace extends GithubRepositoryPreview {
   connectionRevision: number;
   binding: AccountBinding;
   featureBranch: string;
+  /** baseOid is the starting commit: the baseBranch tip unless `comparison`
+   * is present, when it is the reviewed head and comparison names the base
+   * tip, the merge base and the lead's branch for display. */
   state:
     | 'preview'
     | 'preparing'
@@ -611,6 +618,8 @@ interface Dependencies {
   verify?: (record: RepositoryWorkspace, directory: string) => Promise<void>;
 }
 /** Durable preparations are bound to the exact selected AI account and GitHub connection revision. */
+const log = createLogger('repository-workspaces');
+
 export class RepositoryWorkspaces {
   private db: Database.Database;
   /** Fixed SQL programs on the synchronous owner-fence reads, compiled once per
@@ -1174,6 +1183,88 @@ export class RepositoryWorkspaces {
       ...record,
       ...(!record.localSource && !record.sourceReleased ? { seed: this.source(record) } : {}),
     };
+  }
+  /** The lead's live host checkout, when this conversation is the primary of a
+   * claimed, non-sandbox repository task workspace for `repository`. Source
+   * release only drops the controller seed, not the checkout: the lead's HEAD
+   * stays the consultation default until the workspace itself is retired.
+   * Returns undefined when the lead has no matching live checkout (a
+   * consultation without an explicit head then keeps the base-branch
+   * behaviour); throws only when a matching checkout exists but its HEAD
+   * cannot be read. */
+  async leadHostCheckout(conversationId: string, repository: string) {
+    this.assertAvailable();
+    const row = this.#statement('SELECT id FROM repository_workspaces WHERE conversation_id=?').get(
+      conversationId,
+    ) as { id: string } | undefined;
+    if (!row) return undefined;
+    const record = this.getHostRecord(row.id);
+    if (
+      primaryConversation(record) !== conversationId ||
+      record.repository !== canonicalRepositorySelection(repository) ||
+      record.sandbox ||
+      record.state !== 'claimed' ||
+      !record.taskIdentity ||
+      !record.directory
+    )
+      return undefined;
+    const read = async (...args: readonly string[]) => {
+      // The lead's checkout is agent-writable: match the host-side hardening
+      // every other git call uses, so no repository-controlled config, hook or
+      // replaced object can execute or rewrite what is read.
+      const { stdout } = await promisify(execFile)(
+        'git',
+        [
+          '-C',
+          record.directory!,
+          '-c',
+          'core.hooksPath=/dev/null',
+          '-c',
+          'core.fsmonitor=false',
+          '--no-pager',
+          ...args,
+        ],
+        {
+          timeout: 10_000,
+          env: {
+            PATH: process.env.PATH ?? '/usr/bin:/bin',
+            HOME: process.env.HOME ?? '',
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_TERMINAL_PROMPT: '0',
+            GIT_NO_REPLACE_OBJECTS: '1',
+          },
+        },
+      );
+      return stdout.trim();
+    };
+    const directory = record.directory;
+    const featureBranch = record.taskIdentity.featureBranch;
+    try {
+      const headOid = await read('rev-parse', 'HEAD');
+      const headRef = await read('rev-parse', '--abbrev-ref', 'HEAD');
+      if (!/^[a-f0-9]{40}$/.test(headOid)) throw new Error('HEAD is not a commit');
+      if (headRef !== featureBranch)
+        throw new Error(`Lead branch is ${headRef}, expected ${featureBranch}`);
+      return {
+        repository: record.repository,
+        baseBranch: record.baseBranch,
+        headOid,
+        headRef,
+        directory,
+      };
+    } catch (cause) {
+      log.warn('Lead checkout head could not be read for a consultation default', {
+        code: 'lead_head_unreadable',
+        conversationId,
+        repository: record.repository,
+        err: cause,
+      });
+      throw new Error(
+        "The consultation head could not be read from the lead's live workspace checkout. Push the head to GitHub and pass headOid explicitly, then retry.",
+        { cause },
+      );
+    }
   }
   async validateHostTask(conversationId: string, directory: string) {
     return this.runOperation(async () => {
@@ -2927,6 +3018,7 @@ export class RepositoryWorkspaces {
     signal: AbortSignal,
     ordinaryRuntime?: OrdinaryRepositoryRuntimeSelection,
     requestId?: string,
+    resolvedSource?: ResolvedRepositorySource,
   ) {
     return this.runOperation(async () => {
       // Persist the caller-known identity in this existing owner row. Snapshot
@@ -2939,11 +3031,34 @@ export class RepositoryWorkspaces {
           ? undefined
           : OrdinaryRepositoryRuntimeSelectionSchema.parse(ordinaryRuntime);
       const repository = canonicalRepositorySelection(selected);
+      // A resolved head pins the reviewer's checkout to the lead's commit and
+      // skips the default-branch REST inspect; the head and comparison join
+      // the preview intent so a retried preview cannot silently swap heads.
+      const resolved =
+        resolvedSource === undefined
+          ? undefined
+          : ResolvedRepositorySourceSchema.parse(resolvedSource);
+      if (resolved) {
+        if (canonicalRepositorySelection(resolved.repository) !== repository)
+          throw new Error('Repository preview selection changed');
+        // A head ref equal to the base branch carries no display value.
+        if (resolved.headRef === resolved.baseBranch) resolved.headRef = undefined;
+      }
       const fingerprint = ordinaryPreparationFingerprint({
         binding,
         connectionId,
         repository,
         ordinaryRuntime: ordinaryRuntime ?? null,
+        ...(resolved
+          ? {
+              head: {
+                headOid: resolved.headOid,
+                baseTipOid: resolved.baseTipOid,
+                mergeBaseOid: resolved.mergeBaseOid,
+                headRef: resolved.headRef ?? null,
+              },
+            }
+          : {}),
       });
       const assertIntent = (record: RepositoryWorkspace) => {
         if (
@@ -2953,6 +3068,15 @@ export class RepositoryWorkspaces {
           record.connectionId !== connectionId ||
           record.repository !== repository ||
           !isDeepStrictEqual(record.binding, binding) ||
+          (resolved
+            ? record.baseOid !== resolved.headOid ||
+              record.baseBranch !== resolved.baseBranch ||
+              !isDeepStrictEqual(record.comparison, {
+                baseTipOid: resolved.baseTipOid,
+                mergeBaseOid: resolved.mergeBaseOid,
+                ...(resolved.headRef ? { headRef: resolved.headRef } : {}),
+              })
+            : record.comparison !== undefined) ||
           (ordinaryRuntime === undefined
             ? record.ordinaryPreparation !== undefined
             : !record.ordinaryPreparation ||
@@ -2981,9 +3105,22 @@ export class RepositoryWorkspaces {
         if (retained) return recover(this.getHostRecord(id));
       }
       const authorized = await this.deps.authorize(binding, connectionId, repository, signal);
-      const preview = GithubRepositoryPreviewSchema.parse(
-        await (this.deps.inspect ?? inspectGithubRepositorySource)(repository, signal),
-      );
+      // A resolved head already knows the base branch and its tip: no REST
+      // inspect runs, so the reviewer's preview never silently lands on main.
+      const preview: GithubRepositoryPreview = resolved
+        ? {
+            repository,
+            baseBranch: resolved.baseBranch,
+            baseOid: resolved.headOid,
+            comparison: {
+              baseTipOid: resolved.baseTipOid,
+              mergeBaseOid: resolved.mergeBaseOid,
+              ...(resolved.headRef ? { headRef: resolved.headRef } : {}),
+            },
+          }
+        : GithubRepositoryPreviewSchema.parse(
+            await (this.deps.inspect ?? inspectGithubRepositorySource)(repository, signal),
+          );
       if (preview.repository !== repository)
         throw new Error('Repository preview selection changed');
       const record: RepositoryWorkspace = {
@@ -3052,7 +3189,12 @@ export class RepositoryWorkspaces {
       try {
         await mkdir(join(this.directory, id), { mode: 0o700 });
         await (this.deps.prepare ?? prepareGithubRepositorySource)(
-          { repository: record.repository, baseBranch: record.baseBranch, baseOid: record.baseOid },
+          {
+            repository: record.repository,
+            baseBranch: record.baseBranch,
+            baseOid: record.baseOid,
+            ...(record.comparison ? { comparison: record.comparison } : {}),
+          },
           this.source(record),
           record.featureBranch,
           signal,

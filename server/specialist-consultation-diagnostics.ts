@@ -58,6 +58,16 @@ export function specialistDiagnostic(cause: unknown) {
       'Selected context exceeds the approved byte limit. Narrow the selection explicitly.',
     ],
     [
+      /^The consultation head/,
+      'consultation_head_unavailable',
+      'The reviewed consultation head could not be resolved or its diff read. Push the head to GitHub and pass headOid explicitly, then retry the original request.',
+    ],
+    [
+      /^GitHub REST quota wait/,
+      'github_quota_wait',
+      'The shared GitHub REST quota is temporarily waiting. Retain the original request and retry the same consultation after the wait.',
+    ],
+    [
       /^Consultation call budget/,
       'budget_exhausted',
       'The approved consultation allowance is exhausted. Edit or remove it in Agents → Model policy before more model work.',

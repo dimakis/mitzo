@@ -21,7 +21,10 @@ import { getSpecialistConsultations } from './specialist-consultation-runtime.js
 import { createLogger } from './logger.js';
 import { specialistDiagnostic } from './specialist-consultation-diagnostics.js';
 import type { ProfileToolCall } from './session-profile-tools.js';
-import { SpecialistContextLimitError } from './specialist-context-envelope.js';
+import {
+  ConsultationHeadUnavailableError,
+  SpecialistContextLimitError,
+} from './specialist-context-envelope.js';
 
 const log = createLogger('specialist-tool');
 export function sessionSpecialistTools(
@@ -133,6 +136,8 @@ export function sessionSpecialistTools(
               ...(input.messageIds !== undefined ? { messageIds: input.messageIds } : {}),
               ...(input.artifacts !== undefined ? { artifacts: input.artifacts } : {}),
               ...(input.reviewOf !== undefined ? { reviewOf: input.reviewOf } : {}),
+              ...(input.headOid !== undefined ? { headOid: input.headOid } : {}),
+              ...(input.headRef !== undefined ? { headRef: input.headRef } : {}),
             },
             approve,
           );
@@ -184,6 +189,37 @@ export function sessionSpecialistTools(
                 (cause.outcome === 'not_started'
                   ? ' No consultation, workspace or dispatch was started.'
                   : ' The existing request is retained; inspect it before recovery. Earlier effects are not cleared.'),
+            }),
+            isError: true,
+          };
+          return cause.outcome === 'not_started'
+            ? retainCallbackOutcome(result, 'settled')
+            : result;
+        }
+        if (
+          cause instanceof ConsultationHeadUnavailableError &&
+          !externalSignal.aborted &&
+          !session.abortController.signal.aborted &&
+          !operation?.signal.aborted
+        ) {
+          log.info('Specialist consultation head refused', {
+            sessionId,
+            requestId,
+            callId: call?.callId,
+            stage: 'context_preflight',
+            code: cause.code,
+            outcome: cause.outcome,
+            head: cause.detail,
+          });
+          const result = {
+            content: JSON.stringify({
+              error: cause.code,
+              outcome: cause.outcome,
+              stage: 'context_preflight',
+              sessionId,
+              requestId,
+              head: cause.detail,
+              message: cause.message,
             }),
             isError: true,
           };

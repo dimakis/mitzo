@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -7,6 +8,7 @@ import {
   readdir,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -16,6 +18,8 @@ import {
   gitIgnoredDirectories,
   inspectGitWorkspace,
   isPublishedRemoteUrl,
+  isTaggedCacheDirectory,
+  removeTree,
   restoreGitWorkspaceSnapshot,
   retireGitWorkspace,
 } from '../git-workspace-retirement.js';
@@ -87,6 +91,24 @@ describe('published remotes', () => {
     expect(isPublishedRemoteUrl('/Users/me/source')).toBe(false);
     expect(isPublishedRemoteUrl('file:///Users/me/source')).toBe(false);
     expect(isPublishedRemoteUrl('../sibling')).toBe(false);
+  });
+});
+
+describe('tree removal', () => {
+  it('never unlocks the target of a link it cannot delete', async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-remove-tree-')));
+    const outside = join(root, 'outside', 'child');
+    const locked = join(root, 'locked');
+    await mkdir(outside, { recursive: true });
+    await mkdir(locked);
+    await symlink(join(root, 'outside'), join(locked, 'link'));
+    for (const directory of [outside, locked]) await chmod(directory, 0o500);
+    try {
+      await expect(removeTree(join(locked, 'link'))).rejects.toMatchObject({ code: 'EACCES' });
+      expect((await lstat(outside)).mode & 0o777).toBe(0o500);
+    } finally {
+      for (const directory of [outside, locked]) await chmod(directory, 0o700);
+    }
   });
 });
 
@@ -314,6 +336,75 @@ describe('git workspace retirement', () => {
     ]);
   });
 
+  it('never treats an ignored directory holding tracked files as a cache', async () => {
+    const f = await fixture();
+    const path = await f.clone('forced');
+    await addCaches(path);
+    git(path, 'add', '-f', 'node_modules/dep/index.js');
+    git(path, 'commit', '-qm', 'vendored dependency');
+    expect(await gitIgnoredDirectories(path, ['node_modules'])).toEqual([]);
+  });
+
+  it('treats an ignored directory with a cache directory tag as regenerable build output', async () => {
+    const f = await fixture();
+    const path = await f.clone('cargo');
+    // Cargo writes this tag into target/ (Cache Directory Tagging Specification).
+    await mkdir(join(path, 'build-output', 'debug'), { recursive: true });
+    await writeFile(
+      join(path, 'build-output', 'CACHEDIR.TAG'),
+      'Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo\n',
+    );
+    await writeFile(join(path, 'build-output', 'debug', 'app'), 'x'.repeat(4096));
+    expect(await isTaggedCacheDirectory(join(path, 'build-output'))).toBe(true);
+    const inspection = await inspectGitWorkspace(path);
+    expect(inspection.refusal).toBeUndefined();
+    expect(inspection.ignoredFiles).toEqual([]);
+    expect(inspection).toMatchObject({ cleanAndPushed: true });
+
+    // A tag without the specification's signature is ordinary ignored data.
+    await writeFile(join(path, 'build-output', 'CACHEDIR.TAG'), 'not a cache\n');
+    expect(await isTaggedCacheDirectory(join(path, 'build-output'))).toBe(false);
+    expect((await inspectGitWorkspace(path)).ignoredFiles).toEqual([
+      'build-output/CACHEDIR.TAG',
+      'build-output/debug/app',
+    ]);
+    expect(await isTaggedCacheDirectory(join(path, 'missing'))).toBe(false);
+  });
+
+  it('never treats a tagged directory that is a Git checkout as build output', async () => {
+    const f = await fixture();
+    const outer = await f.clone('tagged-outer');
+    const nested = join(outer, '.nested');
+    execFileSync('git', ['clone', '-q', f.upstream, nested], { env });
+    git(nested, 'remote', 'set-url', 'origin', 'https://example.invalid/team/repo.git');
+    await writeFile(join(nested, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n');
+    await writeFile(join(nested, 'work.txt'), 'unpublished\n');
+    git(nested, 'add', 'work.txt');
+    git(nested, 'commit', '-qm', 'nested work');
+    expect(await isTaggedCacheDirectory(nested)).toBe(false);
+    expect((await inspectGitWorkspace(outer)).nested).toEqual([
+      expect.objectContaining({ path: '.nested', unpushedCommits: 1 }),
+    ]);
+  });
+
+  it('inspects a Git checkout nested deep inside tagged build output instead of skipping it', async () => {
+    const f = await fixture();
+    const outer = await f.clone('deep-outer');
+    const output = join(outer, 'build-output');
+    await mkdir(join(output, 'tmp'), { recursive: true });
+    await writeFile(join(output, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n');
+    const inner = join(output, 'tmp', 'fixture');
+    execFileSync('git', ['clone', '-q', f.upstream, inner], { env });
+    git(inner, 'remote', 'set-url', 'origin', 'https://example.invalid/team/repo.git');
+    await writeFile(join(inner, 'work.txt'), 'unpublished\n');
+    git(inner, 'add', 'work.txt');
+    git(inner, 'commit', '-qm', 'deep work');
+    expect(await isTaggedCacheDirectory(output)).toBe(false);
+    expect((await inspectGitWorkspace(outer)).nested).toEqual([
+      expect.objectContaining({ path: 'build-output/tmp/fixture', unpushedCommits: 1 }),
+    ]);
+  });
+
   it('retains a workspace whose repository config could execute commands', async () => {
     const f = await fixture();
     const path = await f.clone('filtered');
@@ -345,5 +436,59 @@ describe('git workspace retirement', () => {
     ).rejects.toMatchObject({ code: 'workspace_changed_during_retirement' });
     expect(raced).toBe(true);
     expect(await readFile(join(path, 'README.md'), 'utf8')).toBe('edit after snapshot\n');
+  });
+});
+
+describe('keeping the workspace directory', () => {
+  it('empties an independent checkout but keeps its directory identity, and restores it', async () => {
+    const f = await fixture();
+    const path = await f.clone('kept');
+    git(path, 'switch', '-qc', 'feature');
+    await writeFile(join(path, 'work.txt'), 'unpushed\n');
+    git(path, 'add', '.');
+    git(path, 'commit', '-qm', 'unpushed');
+    await writeFile(join(path, 'draft.txt'), 'uncommitted\n');
+    const before = await lstat(path);
+    const { snapshot } = await retireGitWorkspace(path, {
+      archiveRoot: f.archives,
+      operationId: 'kept',
+      keepDirectory: true,
+    });
+    const after = await lstat(path);
+    expect([after.ino, after.dev, after.mode]).toEqual([before.ino, before.dev, before.mode]);
+    expect(await readdir(path)).toEqual([]);
+    const restored = join(root!, 'restored');
+    await restoreGitWorkspaceSnapshot(snapshot.directory, restored, { source: f.upstream });
+    expect(await readFile(join(restored, 'work.txt'), 'utf8')).toBe('unpushed\n');
+    expect(await readFile(join(restored, 'draft.txt'), 'utf8')).toBe('uncommitted\n');
+  });
+
+  it('refuses a repository that still owns a worktree elsewhere, and a linked root it cannot empty', async () => {
+    const f = await fixture();
+    const path = await f.clone('owner');
+    const linked = join(root!, 'linked');
+    git(path, 'worktree', 'add', '-q', '-b', 'side', linked);
+    expect((await inspectGitWorkspace(path)).refusal?.code).toBe('linked_worktrees_elsewhere');
+    expect(
+      (await inspectGitWorkspace(path, { allowWorktrees: new Set([linked]) })).refusal,
+    ).toBeUndefined();
+    const retire = (directory: string, operationId: string) =>
+      retireGitWorkspace(directory, {
+        archiveRoot: f.archives,
+        operationId,
+        keepDirectory: true,
+      });
+    await expect(retire(path, 'owner')).rejects.toMatchObject({
+      code: 'linked_worktrees_elsewhere',
+    });
+    await expect(retire(linked, 'linked')).rejects.toMatchObject({
+      code: 'linked_directory_not_keepable',
+    });
+    // Refused before anything is written or deleted.
+    expect(await readdir(f.archives)).toEqual([]);
+    expect(await exists(join(linked, 'README.md'))).toBe(true);
+    // A registration whose directory is gone protects nothing.
+    await rm(linked, { recursive: true });
+    expect((await inspectGitWorkspace(path)).refusal).toBeUndefined();
   });
 });

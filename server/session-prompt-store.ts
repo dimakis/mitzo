@@ -479,12 +479,14 @@ export class SessionPromptStore {
   ): SessionPromptDelivery {
     return this.queueMessage(raw, auth, senderSessionId, undefined, now);
   }
-  /** A Mitzo notice to another chat about `aboutSessionId`, queued and
-   * delivered like an agent message but attributed to Mitzo, not that chat. */
+  /** A Mitzo notice to another chat, queued and delivered like an agent
+   * message but attributed to Mitzo, not a chat. `aboutSessionId` names the
+   * chat it concerns; null when it concerns no other chat (for example a
+   * reviewer card that never started a chat). */
   notice(
     raw: unknown,
     auth: AuthSession,
-    aboutSessionId: string,
+    aboutSessionId: string | null,
     now = Date.now(),
   ): SessionPromptDelivery {
     return this.queueMessage(raw, auth, aboutSessionId, 'mitzo', now);
@@ -492,11 +494,13 @@ export class SessionPromptStore {
   private queueMessage(
     raw: unknown,
     auth: AuthSession,
-    senderSessionId: string,
+    senderSessionId: string | null,
     attribution: SessionPromptDelivery['attribution'],
     now: number,
   ): SessionPromptDelivery {
     const input = SessionMessageSendSchema.parse(raw);
+    if (senderSessionId === null && attribution !== 'mitzo')
+      throw new SessionPromptError('A sending session is required.', 422);
     if (input.sessionId === senderSessionId)
       throw new SessionPromptError('Select another session.', 422);
     const operation = attribution ? 'notice' : 'message';
@@ -514,7 +518,10 @@ export class SessionPromptStore {
         timerRevision: null,
         manual: false,
         ...(attribution
-          ? { senderSessionId: null, aboutSessionId: senderSessionId }
+          ? {
+              senderSessionId: null,
+              ...(senderSessionId !== null ? { aboutSessionId: senderSessionId } : {}),
+            }
           : { senderSessionId }),
         recipientSessionId: input.sessionId,
         text: input.text,
