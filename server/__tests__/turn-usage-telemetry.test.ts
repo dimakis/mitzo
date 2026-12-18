@@ -128,6 +128,7 @@ describe('TurnUsageTracker (Anthropic-shaped usage)', () => {
 
 describe('parseCodexResponseUsage', () => {
   const base = {
+    threadId: 'provider-thread',
     turnId: 'turn-1',
     tokenUsage: {
       total: {
@@ -150,12 +151,17 @@ describe('parseCodexResponseUsage', () => {
 
   it('maps one provider response with inclusive input tokens', () => {
     expect(parseCodexResponseUsage(base)).toEqual({
+      threadId: 'provider-thread',
       turnId: 'turn-1',
       inputTokens: 40,
       outputTokens: 12,
       cacheReadTokens: 15,
       totalTokens: 130,
     });
+    // Legacy payloads without a thread id still parse; the thread is absent.
+    const { threadId, ...legacy } = base;
+    expect(threadId).toBe('provider-thread');
+    expect(parseCodexResponseUsage(legacy)).not.toHaveProperty('threadId');
   });
 
   it('omits the cache creation attribute when the provider does not report it', () => {
@@ -174,6 +180,7 @@ describe('parseCodexResponseUsage', () => {
       },
     });
     expect(parsed).toEqual({
+      threadId: 'provider-thread',
       turnId: 'turn-1',
       inputTokens: 40,
       outputTokens: 12,
@@ -315,14 +322,21 @@ describe('classifyTurnTrigger', () => {
     expect(classifyTurnTrigger('session-prompt:a1', lookups)).toBe('peer_message');
     expect(classifyTurnTrigger('agent-message:m1', lookups)).toBe('peer_message');
     expect(classifyTurnTrigger('peer-1', lookups)).toBe('peer_message');
+    // Bare prefix, matching isOperatorCommandId's automated-collaboration rule.
     expect(classifyTurnTrigger('collaboration:x', lookups)).toBe('collaboration');
+    expect(classifyTurnTrigger('collaboration-stop:y', lookups)).toBe('collaboration');
     expect(classifyTurnTrigger('sdk-retry:abc', lookups)).toBe('retry');
-    // Every command id outside the automated prefixes came from the operator.
+    // Only ids the operator actually typed classify as user messages.
     expect(classifyTurnTrigger('plain-command', lookups)).toBe('user_message');
-    expect(classifyTurnTrigger(undefined, lookups)).toBe('user_message');
   });
 
-  it('reports unknown when a session-prompt record or a lookup fails', () => {
+  it('reports unknown when the command id is unavailable or the producer is automated', () => {
+    // Missing, unselected ('unknown') attribution is not proof of an operator
+    // turn: unsupported-provider attribution lands here too.
+    expect(classifyTurnTrigger(undefined, lookups)).toBe('unknown');
+    expect(classifyTurnTrigger('unknown', lookups)).toBe('unknown');
+    // An automated producer without a known trigger kind never guesses user.
+    expect(classifyTurnTrigger('worker-command:op1', lookups)).toBe('unknown');
     // An automated id whose delivery record is gone is unknown, not user.
     expect(classifyTurnTrigger('session-prompt:missing', lookups)).toBe('unknown');
     expect(

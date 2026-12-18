@@ -305,6 +305,8 @@ export interface QueryLoopOptions {
   turnTraceAttributes?: () => Readonly<Record<string, string>>;
   /** Lookups that classify what woke each turn, for its usage log line. */
   turnTriggerLookups?: TurnTriggerLookups;
+  /** Runtime label for usage lines; omitted when the caller leaves it unset. */
+  usageRuntime?: 'claude-sdk' | 'openai-responses' | 'google-vertex';
   /** Called at the provider's terminal result, after all renderer messages. */
   onTurnEnd?: (clientId: string) => void;
   /** Owned SDK queries qualify replays against their exact submitted input. */
@@ -872,7 +874,7 @@ async function _runQueryLoopInner(
       session.currentSnapshot = null;
       // Rendering-only flush. The turn span stays open: the SDK emits its
       // normalized assistant envelope per content block, before the final
-      // message_delta usage, so the span ends at message_stop instead.
+      // message_delta usage, so the span ends at the parent message_delta.
     }
   }
 
@@ -884,7 +886,9 @@ async function _runQueryLoopInner(
     const attribution = attributionSource ?? currentTurnAttribution ?? {};
     const commandId = attribution['mitzo.command.id'];
     return {
-      runtime: 'claude-sdk',
+      // The runtime label comes from the call site: this loop also serves
+      // OpenAI Responses and Gemini harness streams, not just the Claude SDK.
+      ...(options?.usageRuntime ? { runtime: options.usageRuntime } : {}),
       ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
       ...(commandId && commandId !== 'unknown' ? { commandId } : {}),
       ...(attribution['mitzo.account.id'] && attribution['mitzo.account.id'] !== 'unknown'
@@ -908,13 +912,12 @@ async function _runQueryLoopInner(
     span.setStatus({ code: SpanStatusCode.OK });
     if (tracker) {
       const attribution = currentTurnAttribution ?? {};
-      const commandId = attribution['mitzo.command.id'];
-      // An unselected command id ('unknown') or no attribution at all is an
-      // interactive turn; owned commands classify from their command id.
-      const triggerKind: TurnTriggerKind =
-        commandId && commandId !== 'unknown'
-          ? classifyTurnTrigger(commandId, options?.turnTriggerLookups ?? {})
-          : 'user_message';
+      // Missing or unselected attribution is not proof of an operator turn;
+      // classifyTurnTrigger records unknown instead of guessing.
+      const triggerKind: TurnTriggerKind = classifyTurnTrigger(
+        attribution['mitzo.command.id'],
+        options?.turnTriggerLookups ?? {},
+      );
       const meta: TurnUsageMeta = {
         ...usageMeta(tokenModel),
         triggerKind,
@@ -1279,6 +1282,10 @@ async function _runQueryLoopInner(
           // evidence before any consumer settles it. A Stop, steer or abort also
           // ends in an error result and is never relabelled as a provider limit.
           const resultTopLevel = !msg.parent_tool_use_id;
+          // Backstop for streams whose runtime emits neither message_delta nor
+          // message_stop for a parent turn (e.g. unstreamed assistant replay):
+          // a top-level result proves the turn completed.
+          if (resultTopLevel) endCurrentTurnSpan();
           const resultToolsStarted = claudeSignals.toolsStarted;
           let resultDiagnosticId: string | undefined;
           if (result.is_error === true && resultTopLevel) {
@@ -1858,6 +1865,13 @@ async function _runQueryLoopInner(
                   ...compactionFields(),
                 });
               }
+              // Harness streams (Responses, Gemini, adviser replay) have no
+              // message_stop: the parent message_delta is their terminal
+              // per-turn event. The Claude SDK emits its final message_delta
+              // after the last assistant envelope, before message_stop, so
+              // ending here captures completion usage on every runtime;
+              // message_stop and the result handler are idempotent backstops.
+              endCurrentTurnSpan();
             } else {
               // Subagent completion usage: the per-subagent turn span records
               // its own usage; the parent tracker must not absorb it.
@@ -2234,9 +2248,9 @@ async function _runQueryLoopInner(
             turnBlockCount++;
             tryFlushMessageEnd(currentSession);
           } else if (evt?.type === 'message_stop') {
-            // message_stop follows the final message_delta, so this is where
-            // the provider's usage is complete. Subagent streams end their own
-            // turn spans; nothing to do for child messages.
+            // Backstop: the span normally ends at the parent message_delta,
+            // which already carries the complete usage. Claude-SDK-only event;
+            // subagent streams end their own turn spans.
             if (!msg.parent_tool_use_id) endCurrentTurnSpan();
           }
         } else if (msg.type === 'system') {

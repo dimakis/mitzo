@@ -19,6 +19,7 @@ import { revokeAuthSession } from '../auth.js';
 import { reportRetainedRuntimeFailure } from '../retained-runtime-failure.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
 import * as runtimeDiagnostics from '../codex-runtime-diagnostics.js';
+import * as turnUsageTelemetry from '../turn-usage-telemetry.js';
 import { codexRuntimeDiagnostic } from '../codex-runtime-diagnostics.js';
 import { codexRolloverHistory, codexRolloverSources } from '../codex-rollover-context.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -2769,6 +2770,170 @@ it('records no usage line when dispatch failed before reaching the provider', as
     },
   });
   expect(span.setAttribute).not.toHaveBeenCalled();
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('labels codex usage lines with the model the turn actually ran with', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks } = await setup();
+  const record = turnUsageTelemetry.recordTurnUsage;
+  const metas: Record<string, unknown>[] = [];
+  const spy = vi
+    .spyOn(turnUsageTelemetry, 'recordTurnUsage')
+    .mockImplementation((...args: Parameters<typeof record>) => {
+      metas.push(args[2] as Record<string, unknown>);
+      return record(...args);
+    });
+  try {
+    await c.send({ id: 'override-turn', prompt: 'private prompt', model: 'other-model' });
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'provider-thread',
+      turnId: 'turn-1',
+      tokenUsage: {
+        total: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+        last: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+      },
+    });
+    // The usage line names the command's override, not the binding model.
+    expect(metas[0]).toMatchObject({ runtime: 'codex', model: 'other-model' });
+    expect(metas[0]).not.toMatchObject({ model: 'test-model' });
+    callbacks.onNotification('turn/completed', {
+      threadId: 'provider-thread',
+      turn: { id: 'turn-1', status: 'completed' },
+    });
+    // Without any provider update, the absent line keeps the same override,
+    // which persists to the next command without restating it.
+    await c.send({ id: 'override-absent', prompt: 'private prompt' });
+    callbacks.onNotification('turn/completed', {
+      threadId: 'provider-thread',
+      turn: { id: 'turn-2', status: 'completed' },
+    });
+    expect(metas.at(-1)).toMatchObject({ runtime: 'codex', model: 'other-model' });
+  } finally {
+    spy.mockRestore();
+  }
+  c.close();
+  expect(span.end).toHaveBeenCalledTimes(2);
+});
+
+it('records native child-thread usage as a late observation without touching the turn span', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks } = await setup();
+  const record = turnUsageTelemetry.recordTurnUsage;
+  const metas: Record<string, unknown>[] = [];
+  const spy = vi
+    .spyOn(turnUsageTelemetry, 'recordTurnUsage')
+    .mockImplementation((...args: Parameters<typeof record>) => {
+      metas.push(args[2] as Record<string, unknown>);
+      return record(...args);
+    });
+  try {
+    await c.send({ id: 'child-usage-turn', prompt: 'private prompt' });
+    span.setAttribute.mockClear();
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'child-thread',
+      turnId: 'child-turn',
+      tokenUsage: {
+        total: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+        last: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+      },
+    });
+    // Child-thread usage is accounting evidence: late, marked, and never
+    // attributed to a command or merged into this turn's span counts.
+    expect(metas.at(-1)).toMatchObject({
+      runtime: 'codex',
+      late: true,
+      nativeChildThread: true,
+      turnId: 'child-turn',
+    });
+    expect(metas.at(-1)).not.toHaveProperty('commandId');
+    expect(span.setAttribute).not.toHaveBeenCalled();
+    expect(span.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    // The child thread keeps its own dedupe key: this turn's responses are
+    // unaffected by the child's high-water mark.
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'provider-thread',
+      turnId: 'turn-1',
+      tokenUsage: {
+        total: {
+          inputTokens: 5,
+          cachedInputTokens: 0,
+          outputTokens: 1,
+          reasoningOutputTokens: 0,
+          totalTokens: 6,
+        },
+        last: {
+          inputTokens: 5,
+          cachedInputTokens: 0,
+          outputTokens: 1,
+          reasoningOutputTokens: 0,
+          totalTokens: 6,
+        },
+      },
+    });
+    expect(span.attributes['gen_ai.usage.input_tokens']).toBe(5);
+  } finally {
+    spy.mockRestore();
+  }
   c.close();
   expect(span.end).toHaveBeenCalledOnce();
 });

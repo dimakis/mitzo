@@ -4608,6 +4608,9 @@ describe('runQueryLoop', () => {
         clientId,
         registry,
         abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
       );
       const turn = recordedSpans.find((s) => s.name === 'turn')!;
       expect(turn.attributes).toMatchObject({
@@ -4628,15 +4631,64 @@ describe('runQueryLoop', () => {
         inputTokens: 105,
         outputTokens: 40,
         turnIndex: 0,
-        triggerKind: 'user_message',
+        // No attribution at all is not proof of an operator turn.
+        triggerKind: 'unknown',
       });
       expect(turnUsageLogs.some((l) => l.level === 'warn')).toBe(false);
     });
 
-    it('keeps the turn span open past the per-block assistant envelope until message_stop', async () => {
+    it('ends the turn span at message_delta for harness streams without message_stop', async () => {
+      // Harness-backed runtimes (Responses, Gemini, adviser replay) never emit
+      // message_stop; their parent message_delta is terminal and must close
+      // the span promptly with the completion usage, not at the next command.
+      registry.setSessionId(clientId, 'sess-usage-harness');
+      let spanEndedBeforeResult = false;
+      async function* harnessStream() {
+        yield {
+          type: 'stream_event',
+          event: {
+            type: 'message_start',
+            message: { id: 'harness-turn', usage: { input_tokens: 50, output_tokens: 1 } },
+          },
+        };
+        yield {
+          type: 'stream_event',
+          event: { type: 'message_delta', usage: { output_tokens: 20 } },
+        };
+        spanEndedBeforeResult = recordedSpans.find((s) => s.name === 'turn')?.ended === true;
+        yield { type: 'result', session_id: 'sess-usage-harness', is_error: false };
+      }
+      await runQueryLoop(
+        harnessStream(),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'openai-responses' },
+      );
+      expect(spanEndedBeforeResult).toBe(true);
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 50,
+        'gen_ai.usage.output_tokens': 20,
+      });
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      // The runtime label comes from the call site, not a claude-sdk default.
+      expect(line.context).toMatchObject({
+        runtime: 'openai-responses',
+        usageStatus: 'reported',
+        inputTokens: 50,
+        outputTokens: 20,
+      });
+    });
+
+    it('keeps the turn span open past the per-block assistant envelope until the completion delta', async () => {
       // Real SDK 0.3.322 order: the normalized assistant envelope arrives per
       // content block, before the final message_delta. The span must not end
-      // at the rendering flush or the completion usage is lost.
+      // at the rendering flush or the completion usage is lost; it ends at the
+      // parent message_delta, with message_stop as an idempotent backstop.
       registry.setSessionId(clientId, 'sess-usage-order');
       await runQueryLoop(
         eventStream([
@@ -4738,7 +4790,7 @@ describe('runQueryLoop', () => {
       });
     });
 
-    it('classifies an owned session whose command was not selected as a user message', async () => {
+    it('reports unknown for an owned session whose command was not selected', async () => {
       await runQueryLoop(
         eventStream([
           {
@@ -4764,8 +4816,9 @@ describe('runQueryLoop', () => {
         },
       );
       const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      // An unselected command id is not proof of an operator turn.
       expect(line.context).toMatchObject({
-        triggerKind: 'user_message',
+        triggerKind: 'unknown',
       });
       expect(line.context).not.toHaveProperty('commandId');
     });
@@ -4838,6 +4891,9 @@ describe('runQueryLoop', () => {
         clientId,
         registry,
         abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
       );
       const turns = recordedSpans.filter((s) => s.name === 'turn');
       expect(turns).toHaveLength(2);
@@ -4921,6 +4977,9 @@ describe('runQueryLoop', () => {
         clientId,
         registry,
         abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
       );
       const subagentTurn = recordedSpans.find((s) => s.name === 'subagent.turn')!;
       expect(subagentTurn.attributes).toMatchObject({

@@ -4076,6 +4076,7 @@ async function _startChatInner(
         : publicCommandText,
       {
         connRegistry: _connRegistry ?? undefined,
+        usageRuntime: gemini ? 'google-vertex' : 'claude-sdk',
         onFirstEventOutcome: options.onFirstEventOutcome,
         onTerminalOutcome: options.onTerminalOutcome,
         onEvent: (event) => {
@@ -8068,6 +8069,7 @@ export async function startOwnedLocalResponsesCommand(
         running = true;
         void runQueryLoop(query!, clientId, registry, controller, eventStore, undefined, {
           connRegistry: _connRegistry ?? undefined,
+          usageRuntime: 'openai-responses',
           initialClientMsgId: commandId,
           onTurnStart: notifyTurnStart,
           onTurnEnd: notifyTurnEnd,

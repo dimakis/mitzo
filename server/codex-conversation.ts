@@ -602,7 +602,8 @@ export class CodexConversation {
   private mapper?: CodexSessionEvents;
   /** Thread scope and last cumulative total for response-usage replay dedupe. */
   private usageDedupeThread?: string;
-  private lastResponseTotalTokens?: number;
+  /** Cumulative totals per provider thread; native subagent threads interleave. */
+  private lastResponseTotalTokensByThread = new Map<string, number>();
   /** Scopes the once-per-conversation absent-usage warning. */
   private readonly turnUsageSessionKey = {};
   private commandContexts = new Map<string, Context>();
@@ -2904,7 +2905,7 @@ export class CodexConversation {
     this.invalidateContextSnapshot('scope_changed');
     if (this.usageDedupeThread !== threadId) {
       this.usageDedupeThread = threadId;
-      this.lastResponseTotalTokens = undefined;
+      this.lastResponseTotalTokensByThread.delete(threadId);
     }
     this.mapper = new CodexSessionEvents(
       this.opts.conversationId,
@@ -3011,18 +3012,20 @@ export class CodexConversation {
    * response, and updates after the turn span ended are recorded as late
    * instead of silently dropped. Late updates cannot be attributed to a
    * command: the active command may already be the next one, so they log
-   * without command or trigger and never touch the ended span.
+   * without command or trigger and never touch the ended span. Usage from
+   * native subagent threads (a different provider thread) is always late and
+   * is marked `nativeChildThread` so child turns leave an accounting trace.
    */
   private handleResponseUsage(usage: CodexResponseUsage): void {
     // Reconnects replay the cumulative thread total; drop non-advancing
-    // snapshots so a replayed response is never counted twice.
+    // snapshots so a replayed response is never counted twice. Totals are
+    // tracked per provider thread: native subagent threads interleave with
+    // this conversation's thread and must not reset its high-water mark.
     if (usage.totalTokens !== undefined) {
-      if (
-        this.lastResponseTotalTokens !== undefined &&
-        usage.totalTokens <= this.lastResponseTotalTokens
-      )
-        return;
-      this.lastResponseTotalTokens = usage.totalTokens;
+      const dedupeKey = usage.threadId ?? this.usageDedupeThread ?? '';
+      const last = this.lastResponseTotalTokensByThread.get(dedupeKey);
+      if (last !== undefined && usage.totalTokens <= last) return;
+      this.lastResponseTotalTokensByThread.set(dedupeKey, usage.totalTokens);
     }
     const active = this.active;
     const onActiveTurn = active?.span !== undefined && active.turnId === usage.turnId;
@@ -3048,10 +3051,19 @@ export class CodexConversation {
         ...(onActiveTurn && active ? { commandId: active.command.id } : {}),
         ...(this.binding ? { accountId: this.binding.accountId } : {}),
         route: this.opts.route ?? 'chatgpt-subscription',
-        ...(this.binding ? { model: this.binding.model } : {}),
+        // A command may override the binding's model; the usage line names the
+        // model the turn actually ran with, like the span does.
+        ...(onActiveTurn && active
+          ? { model: active.command.model ?? this.binding?.model }
+          : this.binding
+            ? { model: this.binding.model }
+            : {}),
         ...(onActiveTurn && active ? { triggerKind: this.safeTriggerKind(active.command.id) } : {}),
         turnId: usage.turnId,
         ...(!onActiveTurn ? { late: true } : {}),
+        ...(usage.threadId && this.threadId && usage.threadId !== this.threadId
+          ? { nativeChildThread: true }
+          : {}),
       },
       this.turnUsageSessionKey,
       spanCounts ? { spanCounts } : undefined,
@@ -3087,6 +3099,8 @@ export class CodexConversation {
     // before the turn ended. A dispatch failure never reached the provider,
     // so it records no usage line at all rather than a false absent.
     if (!this.active!.usageObserved && failureCategory !== 'dispatch') {
+      // The finished command's model, honoring any per-command override.
+      const model = this.active!.command.model ?? this.binding?.model;
       recordTurnUsage(
         span,
         { status: 'absent' },
@@ -3096,7 +3110,7 @@ export class CodexConversation {
           commandId: this.active!.command.id,
           ...(this.binding ? { accountId: this.binding.accountId } : {}),
           route: this.opts.route ?? 'chatgpt-subscription',
-          ...(this.binding ? { model: this.binding.model } : {}),
+          ...(model ? { model } : {}),
           triggerKind: this.safeTriggerKind(this.active!.command.id),
           ...(this.active!.turnId ? { turnId: this.active!.turnId } : {}),
         },
@@ -3888,8 +3902,18 @@ export class CodexConversation {
   }
   private notification(method: string, params: ObjectValue) {
     const children = this.getSubagents();
-    if (children?.notification(method, params) && params.threadId !== this.threadId) return;
-    if (this.closed || params.threadId !== this.threadId) return;
+    // Native subagent threads keep their own usage accounting; the usage
+    // notification is also accounting evidence for this conversation's
+    // recorder, so it passes both thread guards like the mapper's own.
+    const usageFromOtherThread =
+      method === 'thread/tokenUsage/updated' && params.threadId !== this.threadId;
+    if (
+      children?.notification(method, params) &&
+      params.threadId !== this.threadId &&
+      !usageFromOtherThread
+    )
+      return;
+    if (this.closed || (params.threadId !== this.threadId && !usageFromOtherThread)) return;
     if (method === 'item/started' && this.active && params.turnId === this.active.turnId) {
       const identity = z
         .object({ type: z.literal('fileChange'), id: z.string().min(1) })

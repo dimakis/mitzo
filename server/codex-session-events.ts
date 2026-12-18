@@ -176,7 +176,10 @@ export class CodexSessionEvents {
     if (!this.turnFinished) this.options.onContextCompaction?.(params);
   }
   notification(method: string, params: ObjectValue, providerFailure?: ProviderFailure) {
-    if (params.threadId !== this.threadId) return;
+    // Usage from native subagent threads never matches this mapper's thread,
+    // but it still reaches the recorder so child turns leave an accounting
+    // trace; everything else from another thread is not this conversation's.
+    if (params.threadId !== this.threadId && method !== 'thread/tokenUsage/updated') return;
     const isCompactionNotification =
       method === 'thread/compacted' ||
       method === 'contextCompaction' ||
@@ -375,6 +378,9 @@ export class CodexSessionEvents {
       // even after the turn span ended, so a late update stays observable.
       const responseUsage = parseCodexResponseUsage(params);
       if (responseUsage) this.options.onResponseUsage?.(responseUsage);
+      // Native subagent threads keep their own accounting; their usage is
+      // log-only and must not move this conversation's context gauges.
+      if (params.threadId !== this.threadId) return;
       if (this.activeTurnId && params.turnId !== this.activeTurnId) return;
       this.usage.update(params);
       const usage = observedCodexUsage(params);

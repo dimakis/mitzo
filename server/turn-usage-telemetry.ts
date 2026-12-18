@@ -1,6 +1,7 @@
 import { context, trace, type Span } from '@opentelemetry/api';
 import { createLogger } from './logger.js';
 import { timingObservation } from './command-timing-trace.js';
+import { isOperatorCommandId } from './operator-command-id.js';
 
 const log = createLogger('turn-usage');
 
@@ -27,7 +28,8 @@ export interface TurnUsageResult {
 }
 
 export interface TurnUsageMeta {
-  runtime: 'claude-sdk' | 'codex';
+  /** Provider stream that produced the turn; omitted when the runtime is unknown. */
+  runtime?: 'claude-sdk' | 'codex' | 'openai-responses' | 'google-vertex';
   sessionId?: string;
   commandId?: string;
   accountId?: string;
@@ -38,6 +40,8 @@ export interface TurnUsageMeta {
   turnId?: string;
   subagent?: boolean;
   late?: boolean;
+  /** Codex usage from a native subagent thread, not this conversation's thread. */
+  nativeChildThread?: boolean;
 }
 
 export type TurnTriggerKind =
@@ -152,6 +156,8 @@ export interface CodexResponseUsage extends TurnUsageCounts {
   inputTokens: number;
   /** Provider turn that produced this response. */
   turnId: string;
+  /** Provider thread that produced this response; absent on legacy payloads. */
+  threadId?: string;
   /** Cumulative thread total, used to drop reconnect replays. */
   totalTokens?: number;
 }
@@ -170,6 +176,7 @@ export function parseCodexResponseUsage(params: unknown): CodexResponseUsage | u
   const cacheWrite = integer((last as Record<string, unknown>).cacheWriteInputTokens);
   const output = integer((last as Record<string, unknown>).outputTokens);
   const totalTokens = integer((total as Record<string, unknown>).totalTokens);
+  const threadId = (body as Record<string, unknown>).threadId;
   if (input === undefined || cacheRead === undefined || output === undefined) return undefined;
   // Codex `inputTokens` already includes cached input.
   return {
@@ -177,6 +184,7 @@ export function parseCodexResponseUsage(params: unknown): CodexResponseUsage | u
     inputTokens: input,
     outputTokens: output,
     cacheReadTokens: cacheRead,
+    ...(typeof threadId === 'string' ? { threadId } : {}),
     ...(cacheWrite !== undefined ? { cacheCreationTokens: cacheWrite } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
   };
@@ -259,18 +267,20 @@ export interface TurnTriggerLookups {
 }
 
 /**
- * Classify what woke a model turn from its command id. Never guesses: every
- * command id that is not one of the automated prefixes came from the operator
- * (`operator-command-id.ts`), so it classifies as a user message.
+ * Classify what woke a model turn from its command id. Never guesses: an
+ * unavailable or unselected id, and any automated producer without a known
+ * trigger kind, records `unknown` rather than assuming an operator turn. Only
+ * command ids the operator actually typed (`operator-command-id.ts`)
+ * classify as user messages.
  */
 export function classifyTurnTrigger(
   commandId: string | undefined,
   lookups: TurnTriggerLookups,
 ): TurnTriggerKind {
-  if (!commandId) return 'user_message';
-  if (commandId.startsWith('collaboration:')) return 'collaboration';
-  if (commandId.startsWith('agent-message:')) return 'peer_message';
-  if (commandId.startsWith('sdk-retry:')) return 'retry';
+  // No attribution, or an unselected ('unknown') id, is not proof of an
+  // operator turn: unsupported-provider attribution and attribution-free loops
+  // land here too.
+  if (!commandId || commandId === 'unknown') return 'unknown';
   if (commandId.startsWith('session-prompt:')) {
     try {
       const kind = lookups.deliveryKind?.(commandId);
@@ -289,6 +299,14 @@ export function classifyTurnTrigger(
       return 'unknown';
     }
   }
+  if (commandId.startsWith('agent-message:')) return 'peer_message';
+  // Bare prefix, matching isOperatorCommandId's automated-collaboration rule.
+  if (commandId.startsWith('collaboration')) return 'collaboration';
+  if (commandId.startsWith('sdk-retry:')) return 'retry';
+  // The ordinary task worker dispatches on behalf of a task, not the operator;
+  // it is an automated producer like the prefixes above, even though it is
+  // not part of isOperatorCommandId's queue-ordering list.
+  if (commandId.startsWith('worker-command:')) return 'unknown';
   try {
     if (lookups.agentCommunicationCommand?.(commandId)) return 'peer_message';
   } catch (cause) {
@@ -299,5 +317,5 @@ export function classifyTurnTrigger(
     });
     return 'unknown';
   }
-  return 'user_message';
+  return isOperatorCommandId(commandId) ? 'user_message' : 'unknown';
 }
