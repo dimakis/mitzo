@@ -474,8 +474,10 @@ for (const input of ['file', 'paste'] as const) {
 
   it('disables attaching images when the selected model has no image input', () => {
     render(<ChatInput {...props} imageInput={false} />);
+    // The accessible name leads with the visible label (label-in-name) and
+    // appends the disabled reason.
     const attach = screen.getByRole('button', {
-      name: "This model can't read images. Switch to a model with image input, or send the file path as text.",
+      name: "Attach images or PDF. This model can't read images. Switch to a model with image input, or send the file path as text.",
     });
     expect((attach as HTMLButtonElement).disabled).toBe(true);
     // Pasting an image is refused the same way.

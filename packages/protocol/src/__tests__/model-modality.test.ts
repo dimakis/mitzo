@@ -4,6 +4,7 @@ import {
   MODEL_INPUT_MODALITY_UNSUPPORTED_CODE,
   MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
   ModelInputModalitiesSchema,
+  normalizeModelSpecId,
   resolveModelInputModalities,
 } from '../model-modality.js';
 
@@ -113,6 +114,32 @@ describe('resolveModelInputModalities', () => {
       image: false,
       source: 'allowlist',
     });
+  });
+
+  it('strips a legacy :effort suffix with the same parsing as model specs', () => {
+    for (const id of [
+      'opus:max',
+      'sonnet:high',
+      'claude-sonnet-4-5:low',
+      'claude-sonnet-4-6[1m]:high',
+    ]) {
+      expect(resolveModelInputModalities({ modelId: id })).toMatchObject({
+        image: true,
+        source: 'allowlist',
+      });
+    }
+    // A text-only family cannot be rescued by an effort suffix, and an
+    // unrecognized id with a suffix stays conservatively text-only.
+    expect(resolveModelInputModalities({ modelId: 'rits/some-model:high' })).toMatchObject({
+      image: false,
+      source: 'allowlist',
+    });
+    expect(resolveModelInputModalities({ modelId: 'some/internal-llm:low' })).toMatchObject({
+      image: false,
+      source: 'unknown',
+    });
+    expect(normalizeModelSpecId('claude-opus-4-8:max')).toBe('claude-opus-4-8');
+    expect(normalizeModelSpecId('claude-opus-4-8')).toBe('claude-opus-4-8');
   });
 
   it('trims the id before resolving', () => {

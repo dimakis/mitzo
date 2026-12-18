@@ -25,14 +25,17 @@ const modalityLog = createLogger('account-profiles');
  * unavailable, so a catalog outage cannot send images to a text-only model.
  * A missing selection is permissive (matching the composer): the account's
  * default model applies and its modality has not been resolved yet, so the
- * composer cannot reject an attachment it may still accept. */
+ * composer cannot reject an attachment it may still accept. Callers that
+ * already resolved an AccountProfiles instance pass it as `profiles` so this
+ * hot-path check does not reload the catalog per call. */
 export function modelAcceptsImagesForBinding(
   binding: { accountId: string; provider?: string } | undefined,
   model?: string,
+  profiles?: AccountProfiles,
 ): boolean {
   if (binding && model) {
     try {
-      return loadAccountProfiles().modelAcceptsImages(binding.accountId, model);
+      return (profiles ?? loadAccountProfiles()).modelAcceptsImages(binding.accountId, model);
     } catch (error) {
       modalityLog.warn('Account catalog unavailable for model modality; using reviewed allowlist', {
         code: 'model_modality_catalog_unavailable',
@@ -63,7 +66,11 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import { SessionRuntimeBindingV1Schema, type AccountBinding } from '@mitzo/protocol';
+import {
+  SessionRuntimeBindingV1Schema,
+  normalizeModelSpecId,
+  type AccountBinding,
+} from '@mitzo/protocol';
 import type { CodexAccountProfile } from './codex-account.js';
 import type { OrdinarySessionRuntimeCatalog } from './ordinary-session-runtime.js';
 
@@ -481,6 +488,14 @@ export class AccountProfiles {
                   ),
                 }
               : {}),
+            // Publish the resolved image-input capability beside the id, the
+            // same derivation the catalog uses, so the composer gates
+            // attachments for local Claude/Vertex/API chats without
+            // re-deriving modality client-side.
+            inputImages: modelAcceptsImages(
+              { images: modelCatalogProviderImages(profile.provider) },
+              model,
+            ),
           })),
           modelDiscovery: {
             source: discovered?.models ? ('cached' as const) : ('configured' as const),
@@ -502,11 +517,12 @@ export class AccountProfiles {
         planType,
         label: profile.label,
         models: structuredClone(discovered?.models ?? profile.models).map((model) => ({
-          ...model,
-          inputImages: modelAcceptsImages(
-            { images: modelCatalogProviderImages(profile.provider) },
-            model,
-          ),
+          id: model.id,
+          label: model.label,
+          ...(model.reasoningEfforts ? { reasoningEfforts: model.reasoningEfforts } : {}),
+          ...(model.defaultReasoningEffort
+            ? { defaultReasoningEffort: model.defaultReasoningEffort }
+            : {}),
         })),
         modelDiscovery: {
           source: discovered?.models ? ('cached' as const) : ('configured' as const),
@@ -518,9 +534,17 @@ export class AccountProfiles {
     return this.options.codexEnabled
       ? [
           ...subscriptions,
+          // The strict Codex capability contract admits only model identity and
+          // thinking metadata: the derived inputImages flag and any declared
+          // inputModalities are re-derived downstream by consumers that need
+          // them (the connections custodian derives the flag from the shared
+          // resolver), so they never cross this boundary.
           ...this.ordinaryApiInventory().map((account) => ({
             ...account,
             planType: 'api' as const,
+            models: account.models.map(
+              ({ inputImages: _inputImages, inputModalities: _inputModalities, ...model }) => model,
+            ),
           })),
         ]
       : subscriptions;
@@ -1269,14 +1293,19 @@ export class AccountProfiles {
    * API can report a full id for an alias selection, which the catalog lists
    * under its alias); a model unknown to both is conservatively text-only.
    * `resolve` owns the model-availability refusal, so this answers capability,
-   * not existence. */
+   * not existence. A legacy spec's `:effort` suffix is stripped the same way
+   * the server parses model specs, so a raw spec selection resolves like its
+   * parsed model. */
   modelAcceptsImages(accountId: string, model?: string): boolean {
     const profile = this.profiles.find((p) => p.id === accountId);
     if (!profile || !model) return false;
-    const entry = supportedModels(
+    const models = supportedModels(
       profile,
       cachedModels(JSON.stringify(profile))?.models ?? profile.models,
-    ).find((candidate) => candidate.id === model);
+    );
+    const entry =
+      models.find((candidate) => candidate.id === model) ??
+      models.find((candidate) => candidate.id === normalizeModelSpecId(model));
     return (
       entry?.inputImages ??
       modelAcceptsImages({ images: modelCatalogProviderImages(profile.provider) }, { id: model })

@@ -9,7 +9,13 @@ const log = createLogger('model-input-modality');
 /** File extensions the Read tool renders as image/document content blocks. A
  * text-only model must never receive these; the permission layer denies the
  * Read instead, keeping the block out of the turn's saved history. Notebooks
- * are included: the Read tool renders their image outputs as image blocks. */
+ * are included: the Read tool renders their image outputs as image blocks.
+ *
+ * Known capability loss, kept deliberately: a text-only or unrecognized model
+ * therefore cannot Read a notebook at all, even though its cells are mostly
+ * text, because a notebook Read is one document render with no cell-level
+ * image redaction. The denial message names this and points at extracting the
+ * cell sources from the notebook JSON instead. */
 export const MODEL_READ_IMAGE_EXTENSIONS = new Set([
   'png',
   'jpg',

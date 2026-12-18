@@ -1791,6 +1791,9 @@ async function _startChatInner(
   let apiCredentialRef: Parameters<typeof credentials.resolve>[0] | undefined;
   let gemini: GeminiOptions | undefined;
   let accountEnv: Record<string, string> | undefined;
+  // Resolved once per start: the startup modality gate and every per-turn
+  // modelImageSupport check reuse it instead of reloading the catalog.
+  let profiles: AccountProfiles | undefined;
   try {
     if (options.resume && eventStore.getLatestEvent(options.resume, 'adviser_task_scope'))
       throw Error('Adviser history is read-only; ask again with a reviewed snapshot');
@@ -1805,7 +1808,7 @@ async function _startChatInner(
       throw Error('Original scoped adviser context required');
     const storedMeta = options.resume ? eventStore.getSession(options.resume) : undefined;
     const storedBinding = storedMeta?.accountBinding;
-    const profiles =
+    profiles =
       options.accountProfiles ??
       (options.accountId || storedBinding ? loadAccountProfiles() : undefined);
     if (options.ordinarySdkAuthority && storedBinding) {
@@ -1909,7 +1912,10 @@ async function _startChatInner(
       // credential preflight, workspace creation, or prompt staging. A missing
       // selection is permissive (matching the composer) and still guarded by
       // the history-repair paths.
-      if (options.images?.length && !modelAcceptsImagesForBinding(accountBinding, options.model))
+      if (
+        options.images?.length &&
+        !modelAcceptsImagesForBinding(accountBinding, options.model, profiles)
+      )
         throw new ProviderFailureError(modelInputModalityFailure(randomUUID()));
       if (
         accountBinding.provider === 'openai' ||
@@ -2072,7 +2078,14 @@ async function _startChatInner(
     modelAcceptsImagesForBinding(
       accountBinding as AccountBinding | undefined,
       model ?? accountBinding?.model,
+      profiles,
     );
+  // Delivery evidence shared with the query loop: cleared whenever a history
+  // repair proves the resumed transcript no longer carries image blocks, so
+  // later failures are not misclassified as modality refusals.
+  const imagesInConversationHistory = {
+    current: !!imagePreviews(options.images)?.length,
+  };
   const openShellSelected = !!codexProfile && openShellRequested;
   const openShellWorkdir = openShellSelected
     ? process.env.MITZO_OPENSHELL_ENABLED === '1'
@@ -3834,11 +3847,14 @@ async function _startChatInner(
           prepareContext: prepareSdkStartupContext,
           repairHistoryBeforeResume: async (selection) => {
             if (modelImageSupport(selection?.model ?? options.model)) return;
-            await repairSdkSessionHistory({
+            const repair = await repairSdkSessionHistory({
               sdkSessionId: options.ordinarySdkAuthority!.sdkSessionId(),
               cwd,
               env: sessionEnv,
             });
+            // A completed scan proves the resumed transcript carries no image
+            // blocks, so this loop's delivery evidence no longer applies.
+            if (repair.outcome !== 'absent') imagesInConversationHistory.current = false;
           },
           beforeInput: (commandId) => {
             if (!liveOrdinarySdkOwner) throw Error('Original SDK command owner unavailable');
@@ -4068,11 +4084,14 @@ async function _startChatInner(
             // a fresh session through a tool result is removed before the next
             // turn replays it.
             if (modelImageSupport(options.model)) return;
-            await repairSdkSessionHistory({
+            const repair = await repairSdkSessionHistory({
               sdkSessionId: resolvedResume ?? freshAgentSessionId ?? newSdkSessionId!,
               cwd,
               env: sessionEnv,
             });
+            // A completed scan proves the resumed transcript carries no image
+            // blocks, so this loop's delivery evidence no longer applies.
+            if (repair.outcome !== 'absent') imagesInConversationHistory.current = false;
           },
           options: (state) => ({
             ...sdkOptions,
@@ -4224,6 +4243,7 @@ async function _startChatInner(
         },
         initialClientMsgId: initialMessageId,
         initialImages: imagePreviews(options.images),
+        imagesInConversationHistory,
         initialContextBlocks: options.contextBlocks,
         initialSourceSnapshots: options.sourceSnapshots,
         onSessionResolved: (sessionId: string) => {

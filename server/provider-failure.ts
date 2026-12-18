@@ -507,3 +507,16 @@ export class ProviderFailureError extends Error {
     this.name = 'ProviderFailureError';
   }
 }
+
+/** The first reviewed provider failure in an error chain, so an admission
+ * refusal keeps its stable code across runtime wrapper boundaries (an owned
+ * runtime may wrap the refusal before its caller reports it). */
+export function findProviderFailure(error: unknown): ProviderFailure | undefined {
+  const seen = new Set<Error>();
+  for (let depth = 0; depth < 16 && error instanceof Error && !seen.has(error); depth++) {
+    seen.add(error);
+    if (error instanceof ProviderFailureError) return error.failure;
+    error = error.cause as unknown;
+  }
+  return;
+}

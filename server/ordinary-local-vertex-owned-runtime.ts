@@ -7,9 +7,12 @@ import { assertAgentToolRoute } from './agent-tool-selection.js';
 import { readOrdinaryCodexAgentProfile } from './ordinary-codex-agent-profile.js';
 import { readOrdinaryLocalVertexHistory } from './ordinary-local-vertex-native-history.js';
 import { isDeepStrictEqual } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { annotateAuthorityFailure } from './runtime-failure-diagnostics.js';
 import { z } from 'zod';
 import { LocalVertexClaudeFirstCommandSchema, type AccountBinding } from '@mitzo/protocol';
+import { modelAcceptsImagesForBinding, loadAccountProfiles } from './account-profiles.js';
+import { ProviderFailureError, modelInputModalityFailure } from './provider-failure.js';
 import type { EventStore } from './event-store.js';
 import type { AgentLibraryStore } from './agent-library-store.js';
 import type {
@@ -19,7 +22,6 @@ import type {
 } from './repository-workspaces.js';
 import { captureAgentLibraryAuthorization } from './agent-library-transport.js';
 import { retainAgentContextAuthority } from './agent-context-authority.js';
-import { loadAccountProfiles } from './account-profiles.js';
 import { hasPersistentRevocationAuthority } from './auth.js';
 import { ordinaryOperatorOwnsConversation } from './ordinary-operator-identity.js';
 import { custodianControllerMode, custodianOwnerMode } from './symposium-custodian-mode.js';
@@ -410,6 +412,16 @@ export class OrdinaryLocalVertexOwnedRuntime {
     )
       throw unavailable();
     profiles.validateModelSelection(original, request.selection.model, request.selection.thinking);
+    // Refuse image attachments the selected model cannot read before the
+    // command is persisted or echoed. startChat guards the first command the
+    // same way; owned later commands do not pass through sendToChat, so this
+    // admission is their only server-side modality gate. The already-resolved
+    // profiles instance answers the capability check without a second load.
+    if (
+      payload.images?.length &&
+      !modelAcceptsImagesForBinding(request.runtime.account, request.selection.model, profiles)
+    )
+      throw new ProviderFailureError(modelInputModalityFailure(randomUUID()));
     const descriptor = this.owners.workspace.getHostReservation(this.owners.reservation);
     let startWithoutHistory = false;
     if (resume) {

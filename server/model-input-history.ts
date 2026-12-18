@@ -181,6 +181,14 @@ export async function repairSdkSessionHistory(input: {
   // in-flight repair cannot clobber another's partial write.
   const gate = (inFlightRepairs.get(file) ?? Promise.resolve()).catch(() => undefined);
   const run = gate.then(async (): Promise<SdkHistoryRepair> => {
+    // Retention policy: exactly one rolling backup per history file, holding
+    // the most recent pre-repair state. Each later repair overwrites it, so
+    // the first pre-repair state is not kept. That is deliberate: repairs are
+    // idempotent (the redaction is total, so a re-run finds nothing to
+    // change), only the latest rollback point ever matters, and an unbounded
+    // backup chain would retain image bytes indefinitely next to a transcript
+    // that is supposed to be image-free. The backup is never read back
+    // automatically; restoring it is an operator action.
     const backup = `${file}.mitzo-modality-backup`;
     const temporary = `${file}.mitzo-modality-tmp-${randomUUID().slice(0, 8)}`;
     let replaced = 0;

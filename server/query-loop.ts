@@ -259,6 +259,11 @@ export interface QueryLoopOptions {
   resolveTokenLimits?: (provider: string, model: string) => Promise<ModelTokenLimits>;
   initialClientMsgId?: string;
   initialImages?: string[];
+  /** Caller-owned delivery evidence for images this conversation has sent
+   * (initial prompt or tool results). A successful history repair clears it
+   * mid-loop so later failures are not misclassified as image-modality
+   * refusals; when absent, the loop keeps its own evidence for its lifetime. */
+  imagesInConversationHistory?: { current: boolean };
   initialContextBlocks?: string[];
   initialSourceSnapshots?: SourceSnapshot[];
   connRegistry?: ConnectionRegistry;
@@ -894,8 +899,11 @@ async function _runQueryLoopInner(
   const claudeSignals = new ClaudeProviderSignals();
   // Delivery evidence for modality classification: images that entered this
   // conversation's history (initial prompt or tool results) are re-sent by
-  // every later turn, so the flag persists for the loop's lifetime.
-  let imagesInConversationHistory = !!options?.initialImages?.length;
+  // every later turn. The flag persists until a successful history repair
+  // proves the transcript no longer carries image blocks.
+  const imagesInConversationHistory = options?.imagesInConversationHistory ?? {
+    current: !!options?.initialImages?.length,
+  };
   const runtimeNoticeIds = new Set<string>();
   const persistenceNotices = new Set<string>();
   const reportTerminalOutcome = (error?: Error) => {
@@ -1207,7 +1215,7 @@ async function _runQueryLoopInner(
                 ? claudeSignals.classify({
                     correlationId: resultDiagnosticId,
                     accountLabel: currentSession.accountBinding?.accountLabel,
-                    imageInTurn: imagesInConversationHistory,
+                    imageInTurn: imagesInConversationHistory.current,
                     modelTextOnly:
                       !!servingModel &&
                       !modelAcceptsImagesForBinding(currentSession.accountBinding, servingModel),
@@ -2389,7 +2397,7 @@ async function _runQueryLoopInner(
                     if (imgId) imageRefs.push({ id: imgId, mediaType: img.mediaType });
                   }
                   if (imageRefs.length === 0) imageRefs = undefined;
-                  if (imageRefs) imagesInConversationHistory = true;
+                  if (imageRefs) imagesInConversationHistory.current = true;
                 }
 
                 // Check if this is a subagent tool result

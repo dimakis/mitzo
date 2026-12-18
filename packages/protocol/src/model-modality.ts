@@ -68,6 +68,16 @@ function stripModelSuffix(id: string): string {
   return bracket === -1 ? id : id.slice(0, bracket);
 }
 
+/** Legacy model specs carry a `:effort` suffix after the model id (e.g.
+ * `opus:max`), which the server's parseModelSpec strips before use. Shared
+ * here so modality resolution strips the same suffix: a raw spec must not
+ * resolve as an unknown (text-only) id on one path while a parsed id resolves
+ * multimodal on another. */
+export function normalizeModelSpecId(id: string): string {
+  const colon = id.indexOf(':');
+  return colon === -1 ? id : id.slice(0, colon);
+}
+
 /** Resolve one model's input modalities. Pure and shared by the server
  * (admission, runtimes) and the frontend (composer gating). */
 export function resolveModelInputModalities(input: {
@@ -87,10 +97,15 @@ export function resolveModelInputModalities(input: {
   if (TEXT_ONLY_MODEL_PATTERNS.some((pattern) => pattern.test(id)))
     return { image: false, text: true, source: 'allowlist' };
   const bare = stripModelSuffix(id);
-  if (CLAUDE_ALIASES.has(bare.toLowerCase()) || CLAUDE_ALIASES.has(id.toLowerCase()))
-    return { image: true, text: true, source: 'allowlist' };
-  if (MULTIMODAL_MODEL_PATTERNS.some((pattern) => pattern.test(id)))
-    return { image: true, text: true, source: 'allowlist' };
+  const spec = normalizeModelSpecId(bare);
+  const isClaudeAlias = [id, bare, spec].some((candidate) =>
+    CLAUDE_ALIASES.has(candidate.toLowerCase()),
+  );
+  if (isClaudeAlias) return { image: true, text: true, source: 'allowlist' };
+  const isMultimodal = [id, spec].some((candidate) =>
+    MULTIMODAL_MODEL_PATTERNS.some((pattern) => pattern.test(candidate)),
+  );
+  if (isMultimodal) return { image: true, text: true, source: 'allowlist' };
   return { image: false, text: true, source: 'unknown' };
 }
 

@@ -212,6 +212,45 @@ it('admits Messages accounts and blocks continuation after Keychain version drif
   expect(dispatch).toHaveBeenCalledTimes(2);
   expect(f.events.getSendCommand('messages-revoked')).toBeUndefined();
 });
+it('refuses image attachments for a text-only model at owned command admission with the stable code', async () => {
+  const { f, create, dispatch } = await fixture();
+  const owner = create();
+  await expect(owner.admit(f.request)).resolves.toEqual({ dispatched: true });
+  await expect(
+    owner.admitContinuation({
+      ...f.request,
+      clientMsgId: 'images-next',
+      payload: {
+        ...f.request.payload,
+        images: [{ data: 'aGVsbG8=', mediaType: 'image/png' }],
+      },
+    }),
+  ).rejects.toMatchObject({
+    failure: { code: 'model_input_modality_unsupported', category: 'input_modality' },
+  });
+  // The refused command is neither persisted nor dispatched: no silent
+  // placeholder swap for the model to trip over later.
+  expect(f.events.getSendCommand('images-next')).toBeUndefined();
+  expect(dispatch).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(f.events.getSessionEvents(f.reservation.conversationId))).not.toContain(
+    'aGVsbG8=',
+  );
+});
+it('admits image attachments for an image-capable model on the owned route', async () => {
+  const { f, create } = await fixture({
+    modelIds: ['claude-sonnet-4-5', 'claude-opus-4-6'],
+  });
+  const owner = create();
+  await expect(
+    owner.admit({
+      ...f.request,
+      payload: {
+        ...f.request.payload,
+        images: [{ data: 'aGVsbG8=', mediaType: 'image/png' }],
+      },
+    }),
+  ).resolves.toEqual({ dispatched: true });
+});
 it('rechecks the exact peer sender guard after asynchronous selection and before durable continuation admission', async () => {
   const { f, create, dispatch } = await fixture();
   const owner = create();
