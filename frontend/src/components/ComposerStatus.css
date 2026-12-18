@@ -146,3 +146,11 @@
   width: auto;
   max-width: none;
 }
+
+.chat-input--bar .composer-status[data-tone='warning'],
+.chat-input--bar .composer-status[data-tone='danger'] {
+  height: auto;
+  min-height: 28px;
+  flex-wrap: wrap;
+  padding-block: 4px;
+}

@@ -1296,7 +1296,12 @@ function ChatInputContent({
 
   const canSend = displayedText.trim() || displayedImages.length > 0;
   const sheetBadgeCount =
-    displayedImages.length + activeContextBlocks.length + (needsRecipients ? 1 : 0);
+    displayedImages.length +
+    activeContextBlocks.length +
+    (needsRecipients ? 1 : 0) +
+    (replyTarget ? 1 : 0) +
+    (isolation ? 1 : 0) +
+    (timerScope && timerScope.sessionId === sessionId ? 1 : 0);
   const closeSheet = useCallback(() => setSheetOpen(false), []);
   useEffect(() => {
     if (!sheetOpen) return;
@@ -1312,6 +1317,7 @@ function ChatInputContent({
       setSheetOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === 'Escape') {
         setSheetOpen(false);
         textareaRef.current?.focus();
@@ -1605,7 +1611,10 @@ function ChatInputContent({
   }
 
   return (
-    <div className={`chat-input chat-input--compact chat-input--bar${expanded ? ' chat-input--expanded' : ''}`} data-sheet-open={sheetOpen ? '' : undefined}>
+    <div
+      className={`chat-input chat-input--compact chat-input--bar${expanded ? ' chat-input--expanded' : ''}`}
+      data-sheet-open={sheetOpen ? '' : undefined}
+    >
       <ComposerStatusRail
         sessionId={sessionId}
         running={running}
@@ -1797,7 +1806,11 @@ function ChatInputContent({
         <button
           type="button"
           className="chat-input-btn composer-sheet-toggle"
-          aria-label="More composer actions"
+          aria-label={
+            sheetBadgeCount > 0
+              ? `More composer actions, ${sheetBadgeCount} active`
+              : 'More composer actions'
+          }
           aria-expanded={sheetOpen}
           aria-controls="composer-sheet"
           data-testid="composer-plus"
@@ -1859,15 +1872,21 @@ function ChatInputContent({
                 aria-label={sharedControl ? `Steer ${sharedControl.label}` : interruptLabel}
                 title={
                   correctionReason ??
-                  (sharedControl ? `Steer ${sharedControl.label}` : (sendDisabledReason ?? interruptLabel))
+                  (sharedControl
+                    ? `Steer ${sharedControl.label}`
+                    : (sendDisabledReason ?? interruptLabel))
                 }
                 disabled={
-                  !canSend || (!targetedSteering && !!sendDisabledReason) || !!correctionReason || importing
+                  !canSend ||
+                  (!targetedSteering && !!sendDisabledReason) ||
+                  !!correctionReason ||
+                  importing
                 }
                 data-testid="composer-steer"
                 onClick={handleInterrupt}
               >
-                <UiIcon name="interrupt" size={16} /> {sharedControl ? `Steer ${sharedControl.label}` : 'Steer'}
+                <UiIcon name="interrupt" size={16} />{' '}
+                {sharedControl ? `Steer ${sharedControl.label}` : 'Steer'}
               </button>
             )}
           {(canSend || !!sharedControl) && (!boundedFirstCommand || !!sharedControl) && (
@@ -1878,7 +1897,9 @@ function ChatInputContent({
               data-testid="composer-queue"
               onClick={sharedControl ? handleSharedQueue : handleQueue}
               title={
-                sharedControl ? `Queue for ${sharedControl.label} after the current turn` : 'Queue — send after current turn'
+                sharedControl
+                  ? `Queue for ${sharedControl.label} after the current turn`
+                  : 'Queue — send after current turn'
               }
             >
               <UiIcon name="queue" size={16} /> Queue
@@ -1905,16 +1926,33 @@ function ChatInputContent({
         />
       )}
       {sheetOpen && (
-        <div className="composer-sheet-overlay" onClick={(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
-          <div id="composer-sheet" className="composer-sheet" role="dialog" aria-label="More actions">
+        <div
+          className="composer-sheet-overlay"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeSheet();
+          }}
+        >
+          <div
+            id="composer-sheet"
+            className="composer-sheet"
+            role="dialog"
+            aria-label="More actions"
+          >
             <button
               type="button"
               aria-label="Attach images or PDF"
               data-testid="composer-attach"
               disabled={textOnly || importing || displayedImages.length >= MAX_IMAGE_ATTACHMENTS}
-              onClick={() => { fileInputRef.current?.click(); closeSheet(); textareaRef.current?.focus(); }}
+              onClick={() => {
+                fileInputRef.current?.click();
+                closeSheet();
+                textareaRef.current?.focus();
+              }}
             >
-              <span className="sheet-icon"><UiIcon name="plus" size={16} /></span> Attach <span className="sheet-label">Images or PDF</span>
+              <span className="sheet-icon">
+                <UiIcon name="plus" size={16} />
+              </span>{' '}
+              Attach <span className="sheet-label">Images or PDF</span>
             </button>
             {(!useExternal || onExternalContextBlockToggle) && (
               <div className="composer-sheet-cell">
@@ -1936,7 +1974,9 @@ function ChatInputContent({
                     onExternalContextBlockToggle ??
                     ((name) =>
                       setContextBlocks((prev) =>
-                        prev.includes(name) ? prev.filter((value) => value !== name) : [...prev, name],
+                        prev.includes(name)
+                          ? prev.filter((value) => value !== name)
+                          : [...prev, name],
                       ))
                   }
                   onAddImages={() => fileInputRef.current?.click()}
@@ -1944,7 +1984,9 @@ function ChatInputContent({
                   onPreviewImage={previewImage}
                   getDraftImageKey={imageKey}
                 />
-                <span className="sheet-label" aria-hidden="true">Context</span>
+                <span className="sheet-label" aria-hidden="true">
+                  Context
+                </span>
               </div>
             )}
             {responders && (
@@ -1956,67 +1998,164 @@ function ChatInputContent({
                   input={textareaRef}
                   onOpenChange={setRespondersOpen}
                 />
-                <span className="sheet-label" aria-hidden="true">To</span>
+                <span className="sheet-label" aria-hidden="true">
+                  To
+                </span>
               </div>
             )}
             <div className="composer-sheet-cell">
               {collaboration ?? (
-                <button type="button" aria-label="Symposium collaboration" disabled title="Start a supported chat to use Symposium collaboration">
-                  <UiIcon name="agents" size={16} /> Agents <span className="sheet-label">Symposium</span>
+                <button
+                  type="button"
+                  aria-label="Symposium collaboration"
+                  disabled
+                  title="Start a supported chat to use Symposium collaboration"
+                >
+                  <UiIcon name="agents" size={16} /> Agents{' '}
+                  <span className="sheet-label">Symposium</span>
                 </button>
               )}
-              {collaboration && <>{collaboration}<span className="sheet-label" aria-hidden="true">Symposium</span></>}
+              {collaboration && (
+                <>
+                  {collaboration}
+                  <span className="sheet-label" aria-hidden="true">
+                    Symposium
+                  </span>
+                </>
+              )}
             </div>
             {sessionId && !responders && (
-              <button type="button" aria-label="Schedule prompt" data-testid="composer-schedule" onClick={() => { setTimerScope({ sessionId, prompt: displayedText }); closeSheet(); }}>
-                <UiIcon name="clock" size={16} /> Schedule <span className="sheet-label">Later</span>
+              <button
+                type="button"
+                aria-label="Schedule prompt"
+                data-testid="composer-schedule"
+                onClick={() => {
+                  setTimerScope({ sessionId, prompt: displayedText });
+                  closeSheet();
+                }}
+              >
+                <UiIcon name="clock" size={16} /> Schedule{' '}
+                <span className="sheet-label">Later</span>
               </button>
             )}
             {(() => {
-              const href = composerCapabilities ? composerCapabilities.terminalHref : sessionId && !boundedFirstCommand && !guardedConversation ? `/terminal?sessionId=${encodeURIComponent(sessionId)}&returnTo=${encodeURIComponent(`/chat/${sessionId}`)}` : undefined;
+              const href = composerCapabilities
+                ? composerCapabilities.terminalHref
+                : sessionId && !boundedFirstCommand && !guardedConversation
+                  ? `/terminal?sessionId=${encodeURIComponent(sessionId)}&returnTo=${encodeURIComponent(`/chat/${sessionId}`)}`
+                  : undefined;
               return href ? (
-                <a href={href} aria-label="Terminal" data-testid="composer-terminal" onClick={closeSheet}>
-                  <UiIcon name="terminal" size={16} /> Terminal <span className="sheet-label">Open</span>
+                <a
+                  href={href}
+                  aria-label="Terminal"
+                  data-testid="composer-terminal"
+                  onClick={closeSheet}
+                >
+                  <UiIcon name="terminal" size={16} /> Terminal{' '}
+                  <span className="sheet-label">Open</span>
                 </a>
               ) : (
                 <button type="button" aria-label="Terminal" disabled title="Terminal unavailable">
-                  <UiIcon name="terminal" size={16} /> Terminal <span className="sheet-label">Unavailable</span>
+                  <UiIcon name="terminal" size={16} /> Terminal{' '}
+                  <span className="sheet-label">Unavailable</span>
                 </button>
               );
             })()}
             {micProps && (
               <div className="composer-sheet-cell">
                 <MicButton {...micProps} />
-                <span className="sheet-label" aria-hidden="true">Voice</span>
+                <span className="sheet-label" aria-hidden="true">
+                  Voice
+                </span>
               </div>
             )}
             {!micProps && (
-              <button type="button" aria-label="Voice" disabled><UiIcon name="mic" size={16} /> Voice <span className="sheet-label">Unavailable</span></button>
+              <button type="button" aria-label="Voice" disabled>
+                <UiIcon name="mic" size={16} /> Voice{' '}
+                <span className="sheet-label">Unavailable</span>
+              </button>
             )}
             {tokenParticipants && tokenParticipants.length > 1 ? (
-              <div className="composer-sheet-cell"><ConversationContextUsage participants={tokenParticipants} /><span className="sheet-label" aria-hidden="true">Participants</span></div>
+              <div className="composer-sheet-cell">
+                <ConversationContextUsage participants={tokenParticipants} />
+                <span className="sheet-label" aria-hidden="true">
+                  Participants
+                </span>
+              </div>
             ) : tokenState ? (
-              <div className="composer-sheet-cell"><TokenBar sessionId={sessionId} tokenState={tokenState} ownerName={tokenOwnerName} alwaysVisible userTurns={messages.filter((message) => message.role === 'user').length} /><span className="sheet-label" aria-hidden="true">Usage</span></div>
+              <div className="composer-sheet-cell">
+                <TokenBar
+                  sessionId={sessionId}
+                  tokenState={tokenState}
+                  ownerName={tokenOwnerName}
+                  alwaysVisible
+                  userTurns={messages.filter((message) => message.role === 'user').length}
+                />
+                <span className="sheet-label" aria-hidden="true">
+                  Usage
+                </span>
+              </div>
             ) : (
-              <button type="button" disabled><UiIcon name="running" size={16} /> Usage <span className="sheet-label">No data</span></button>
+              <button type="button" disabled>
+                <UiIcon name="running" size={16} /> Usage{' '}
+                <span className="sheet-label">No data</span>
+              </button>
             )}
-            <button type="button" aria-label="Commands" aria-expanded={showSlashPicker} data-testid="composer-commands" disabled={commandsDisabled} onClick={() => { if (!displayedText.trim()) editText('/'); setShowSlashPicker(true); textareaRef.current?.focus(); closeSheet(); }}>
-              <UiIcon name="command" size={16} /> Commands <span className="sheet-label">Slash</span>
+            <button
+              type="button"
+              aria-label="Commands"
+              aria-expanded={showSlashPicker}
+              data-testid="composer-commands"
+              disabled={commandsDisabled}
+              onClick={() => {
+                if (!displayedText.trim()) editText('/');
+                setShowSlashPicker(true);
+                textareaRef.current?.focus();
+                closeSheet();
+              }}
+            >
+              <UiIcon name="command" size={16} /> Commands{' '}
+              <span className="sheet-label">Slash</span>
             </button>
-            <button type="button" aria-label={expanded ? 'Shrink input' : 'Expand input'} aria-pressed={expanded} onClick={() => { setExpanded((v) => !v); closeSheet(); }}>
-              <UiIcon name={expanded ? 'fullscreenExit' : 'fullscreen'} size={16} /> {expanded ? 'Shrink' : 'Expand'} <span className="sheet-label">{expanded ? 'Collapse' : 'Grow'}</span>
+            <button
+              type="button"
+              aria-label={expanded ? 'Shrink input' : 'Expand input'}
+              aria-pressed={expanded}
+              onClick={() => {
+                setExpanded((v) => !v);
+                closeSheet();
+              }}
+            >
+              <UiIcon name={expanded ? 'fullscreenExit' : 'fullscreen'} size={16} />{' '}
+              {expanded ? 'Shrink' : 'Expand'}{' '}
+              <span className="sheet-label">{expanded ? 'Collapse' : 'Grow'}</span>
             </button>
             {onIsolationChange && (
-              <button type="button" aria-label="Worktree isolation" aria-pressed={!!isolation} onClick={() => { onIsolationChange(!isolation); closeSheet(); }}>
-                <UiIcon name="worktree" size={16} /> Isolation <span className="sheet-label">{isolation ? 'On' : 'Off'}</span>
+              <button
+                type="button"
+                aria-label="Worktree isolation"
+                aria-pressed={!!isolation}
+                onClick={() => {
+                  onIsolationChange(!isolation);
+                  closeSheet();
+                }}
+              >
+                <UiIcon name="worktree" size={16} /> Isolation{' '}
+                <span className="sheet-label">{isolation ? 'On' : 'Off'}</span>
               </button>
             )}
             {(branch || isWorktree || wtId) && (
               <button type="button" aria-label="Workspace details" onClick={closeSheet}>
-                <UiIcon name="worktree" size={16} /> Workspace <span className="sheet-label">{branch || wtId || 'Details'}</span>
+                <UiIcon name="worktree" size={16} /> Workspace{' '}
+                <span className="sheet-label">{branch || wtId || 'Details'}</span>
               </button>
             )}
-            <button type="button" className="sheet-close" aria-label="Close sheet" onClick={closeSheet}>
+            <button
+              type="button"
+              className="sheet-close"
+              aria-label="Close sheet"
+              onClick={closeSheet}
+            >
               <UiIcon name="close" size={16} /> Close
             </button>
           </div>

@@ -2279,12 +2279,14 @@
   border-color: var(--color-accent);
   box-shadow: 0 0 0 1px var(--color-accent);
 }
-.composer-bar .chat-input-field::placeholder { color: var(--color-muted); }
+.composer-bar .chat-input-field::placeholder {
+  color: var(--color-muted);
+}
 .composer-sheet-toggle {
   position: relative;
   flex-shrink: 0;
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   border-radius: 50%;
   display: grid;
   place-items: center;
@@ -2294,7 +2296,10 @@
   cursor: pointer;
   font-size: 16px;
 }
-.composer-sheet-toggle[aria-expanded='true'] { color: var(--color-accent); border-color: var(--color-accent); }
+.composer-sheet-toggle[aria-expanded='true'] {
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+}
 .composer-sheet-badge {
   position: absolute;
   top: -2px;
@@ -2317,9 +2322,9 @@
   flex-shrink: 0;
 }
 .composer-primary .chat-input-btn {
-  width: 40px;
-  height: 40px;
-  min-width: 40px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
   border-radius: 50%;
   flex-shrink: 0;
 }
@@ -2354,7 +2359,7 @@
 .composer-sheet-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0,0,0,0.35);
+  background: rgba(0, 0, 0, 0.35);
   z-index: 60;
   display: flex;
   align-items: flex-end;
@@ -2374,8 +2379,7 @@
   max-height: 70vh;
   overflow-y: auto;
 }
-.composer-sheet button,
-.composer-sheet a {
+.composer-sheet :is(button, a) {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2395,10 +2399,25 @@
   justify-content: center;
   line-height: 1.2;
 }
-.composer-sheet button:disabled { opacity: 0.4; cursor: default; }
-.composer-sheet .sheet-icon { font-size: 18px; line-height: 1; }
-.composer-sheet .sheet-label { font-size: 10px; color: var(--color-muted); font-weight: 400; }
-.composer-sheet .sheet-close { grid-column: 1 / -1; flex-direction: row; min-height: 44px; justify-content: center; }
+.composer-sheet button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.composer-sheet .sheet-icon {
+  font-size: 18px;
+  line-height: 1;
+}
+.composer-sheet .sheet-label {
+  font-size: 10px;
+  color: var(--color-muted);
+  font-weight: 400;
+}
+.composer-sheet .sheet-close {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  min-height: 44px;
+  justify-content: center;
+}
 /* Override inner component buttons when inside sheet to look like tiles */
 .composer-sheet .composer-session-trigger,
 .composer-sheet .composer-responders-trigger,
@@ -2414,11 +2433,23 @@
   gap: 4px;
   padding: 12px 6px;
 }
-.composer-sheet .token-wheel-control { justify-content: center; }
-.composer-sheet .token-bar { border: 0; background: transparent; min-height: 0; width: auto; height: auto; }
+.composer-sheet .token-wheel-control {
+  justify-content: center;
+}
+.composer-sheet .token-bar {
+  border: 0;
+  background: transparent;
+  min-height: 0;
+  width: auto;
+  height: auto;
+}
 .composer-sheet .composer-responders,
-.composer-sheet .composer-responders .composer-responder-picker { width: 100%; }
-.composer-sheet-overlay[hidden] { display: none; }
+.composer-sheet .composer-responders .composer-responder-picker {
+  width: 100%;
+}
+.composer-sheet-overlay[hidden] {
+  display: none;
+}
 .chat-input--bar .chat-reply-draft {
   display: flex;
   align-items: center;
@@ -2430,5 +2461,13 @@
   background: var(--color-surface);
 }
 @media (max-width: 767px) {
-  .composer-sheet { max-width: 100%; }
+  .composer-sheet {
+    max-width: 100%;
+  }
+}
+.chat-input--bar.chat-input--expanded .composer-bar .chat-input-field {
+  max-height: 480px;
+}
+.composer-pills {
+  padding-bottom: max(6px, env(safe-area-inset-bottom));
 }
