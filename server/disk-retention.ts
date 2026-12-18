@@ -108,17 +108,33 @@ const BUILD_OUTPUT_REASON = 'idle-build-output';
 const activityHorizonDays = (policy: RetentionPolicy) =>
   Math.min(policy.cacheIdleDays, policy.buildOutputIdleHours / 24);
 
+/** Idle long enough to drop build output, not yet long enough for other caches. */
+const inBuildOutputWindow = (target: RetentionTarget, idleDays: number, policy: RetentionPolicy) =>
+  target.owner !== 'live' &&
+  target.owner !== 'uncertain' &&
+  idleDays < policy.cacheIdleDays &&
+  idleDays * 24 >= policy.buildOutputIdleHours;
+
 export function planWorkspaceRetention(
   target: RetentionTarget,
-  facts: { idleDays: number; merged?: boolean; refusal?: string },
+  facts: {
+    idleDays: number;
+    merged?: boolean;
+    refusal?: string;
+    /** Set in the build-output window: whether tagged build output exists. */
+    hasBuildOutput?: boolean;
+  },
   policy: RetentionPolicy,
 ): { action: RetentionAction; reason: string } {
   if (target.owner === 'live') return { action: 'keep', reason: 'owner-live' };
   if (target.owner === 'uncertain') return { action: 'keep', reason: 'owner-uncertain' };
-  if (facts.idleDays < policy.cacheIdleDays)
-    return facts.idleDays * 24 >= policy.buildOutputIdleHours
-      ? { action: 'drop-caches', reason: BUILD_OUTPUT_REASON }
-      : { action: 'keep', reason: 'recently-active' };
+  if (facts.idleDays < policy.cacheIdleDays) {
+    if (facts.idleDays * 24 < policy.buildOutputIdleHours)
+      return { action: 'keep', reason: 'recently-active' };
+    return facts.hasBuildOutput === false
+      ? { action: 'keep', reason: 'no-build-output' }
+      : { action: 'drop-caches', reason: BUILD_OUTPUT_REASON };
+  }
   if (facts.idleDays < policy.retireIdleDays) return { action: 'drop-caches', reason: 'idle' };
   if (target.retirement === 'none')
     return { action: 'drop-caches', reason: 'retirement-unsupported' };
@@ -253,6 +269,11 @@ export async function runRetentionSweep(input: {
         continue;
       }
       facts = { idleDays: idle };
+      if (inBuildOutputWindow(target, idle, input.policy)) {
+        // Only a workspace that has build output gets a decision in this window.
+        const buildOutput = await findCaches(target.directory, { buildOutputOnly: true });
+        facts = { ...facts, hasBuildOutput: buildOutput.length > 0 };
+      }
       if (
         idle >= input.policy.retireIdleDays &&
         target.retirement !== 'none' &&

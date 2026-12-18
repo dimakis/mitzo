@@ -366,6 +366,24 @@ describe('git workspace retirement', () => {
     ]);
   });
 
+  it('inspects a Git checkout nested deep inside tagged build output instead of skipping it', async () => {
+    const f = await fixture();
+    const outer = await f.clone('deep-outer');
+    const output = join(outer, 'build-output');
+    await mkdir(join(output, 'tmp'), { recursive: true });
+    await writeFile(join(output, 'CACHEDIR.TAG'), 'Signature: 8a477f597d28d172789f06886806bc55\n');
+    const inner = join(output, 'tmp', 'fixture');
+    execFileSync('git', ['clone', '-q', f.upstream, inner], { env });
+    git(inner, 'remote', 'set-url', 'origin', 'https://example.invalid/team/repo.git');
+    await writeFile(join(inner, 'work.txt'), 'unpublished\n');
+    git(inner, 'add', 'work.txt');
+    git(inner, 'commit', '-qm', 'deep work');
+    expect(await isTaggedCacheDirectory(output)).toBe(false);
+    expect((await inspectGitWorkspace(outer)).nested).toEqual([
+      expect.objectContaining({ path: 'build-output/tmp/fixture', unpushedCommits: 1 }),
+    ]);
+  });
+
   it('retains a workspace whose repository config could execute commands', async () => {
     const f = await fixture();
     const path = await f.clone('filtered');
