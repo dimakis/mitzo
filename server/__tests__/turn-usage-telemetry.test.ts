@@ -326,6 +326,10 @@ describe('classifyTurnTrigger', () => {
     expect(classifyTurnTrigger('collaboration:x', lookups)).toBe('collaboration');
     expect(classifyTurnTrigger('collaboration-stop:y', lookups)).toBe('collaboration');
     expect(classifyTurnTrigger('sdk-retry:abc', lookups)).toBe('retry');
+    // Store-queued continuations retry an earlier turn; the operator never
+    // typed their ids.
+    expect(classifyTurnTrigger('tool-recovery-' + 'a'.repeat(64), lookups)).toBe('retry');
+    expect(classifyTurnTrigger('environment-' + 'a'.repeat(64), lookups)).toBe('retry');
     // Only ids the operator actually typed classify as user messages.
     expect(classifyTurnTrigger('plain-command', lookups)).toBe('user_message');
   });

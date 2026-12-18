@@ -303,6 +303,11 @@ export function classifyTurnTrigger(
   // Bare prefix, matching isOperatorCommandId's automated-collaboration rule.
   if (commandId.startsWith('collaboration')) return 'collaboration';
   if (commandId.startsWith('sdk-retry:')) return 'retry';
+  // Tool-failure and integration-environment continuations are queued
+  // automatically by the conversation store, never typed by the operator;
+  // they retry the unfinished part of an earlier turn.
+  if (commandId.startsWith('tool-recovery-') || commandId.startsWith('environment-'))
+    return 'retry';
   // The ordinary task worker dispatches on behalf of a task, not the operator;
   // it is an automated producer like the prefixes above, even though it is
   // not part of isOperatorCommandId's queue-ordering list.

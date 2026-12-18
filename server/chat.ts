@@ -4076,7 +4076,7 @@ async function _startChatInner(
         : publicCommandText,
       {
         connRegistry: _connRegistry ?? undefined,
-        usageRuntime: gemini ? 'google-vertex' : 'claude-sdk',
+        usageRuntime: gemini ? 'google-vertex' : apiKey ? 'openai-responses' : 'claude-sdk',
         onFirstEventOutcome: options.onFirstEventOutcome,
         onTerminalOutcome: options.onTerminalOutcome,
         onEvent: (event) => {
@@ -8069,7 +8069,21 @@ export async function startOwnedLocalResponsesCommand(
         running = true;
         void runQueryLoop(query!, clientId, registry, controller, eventStore, undefined, {
           connRegistry: _connRegistry ?? undefined,
-          usageRuntime: 'openai-responses',
+          usageRuntime:
+            options.reservation.binding.provider === 'google-vertex'
+              ? 'google-vertex'
+              : 'openai-responses',
+          // The owned loop runs provider-backed turns under one reserved
+          // binding: attribute its account/route (and the active command for
+          // trigger classification) like the ordinary SDK loop does.
+          turnTraceAttributes: () => {
+            const active = owner.activeCommandId();
+            return {
+              'mitzo.route': options.reservation.binding.provider,
+              'mitzo.account.id': options.reservation.binding.accountId,
+              ...(active ? { 'mitzo.command.id': active } : {}),
+            };
+          },
           initialClientMsgId: commandId,
           onTurnStart: notifyTurnStart,
           onTurnEnd: notifyTurnEnd,
