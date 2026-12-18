@@ -204,6 +204,7 @@ import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
 import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
+import { createAgentMessageOutcomeNotices } from './agent-message-outcome-notice.js';
 import { launchRequester } from './session-launch-store.js';
 import { notificationRouter } from './notification-routes.js';
 import { SeatStore } from './seat-store.js';
@@ -1527,7 +1528,9 @@ const reviewerLifecycle = new ReviewerLifecycle({
   owner: SESSION_LAUNCH_OWNER,
   withAuthority: withOperatorLaunchAuthority,
   currentLogin: (id) => authenticatedOperatorSession(id),
-  wake: (raw, auth) => reviewerNoticeWake(getSessionPrompts().store)(raw, auth),
+  // The store, as for stoppedChatFollowUp: a notice queued during shutdown is
+  // delivered after the restart.
+  wake: (raw, auth) => reviewerNoticeWake(getSessionPromptStore())(raw, auth),
   fyi: recordReviewerAutoStartNotification,
   resolveFyi: resolveReviewerAutoStartNotification,
   state: (chatId) => seatRuntimeViews.retirementPorts.state(chatId),
@@ -1562,6 +1565,52 @@ installReviewerAutoStart({
   lifecycle: reviewerLifecycle,
   reviewerOf: (chatId) => sessionLaunchController.launches.store.reviewerByChild(chatId),
 });
+// A peer message reported queued that then fails (or becomes unknown) owes its
+// sender a wake (17 Dec 2026, 22:24 incident), recorded with the receipt. The
+// same Mitzo notice queue as above delivers it once a login is current.
+const agentMessageOutcomeNotices = createAgentMessageOutcomeNotices({
+  owed: (after) => eventStore.agentCommunication.owedSenderNotices(after),
+  settle: (messageId, outcome) =>
+    eventStore.agentCommunication.settleSenderNotice(messageId, outcome),
+  alreadyQueued: (requestId) => getSessionPrompts().store.hasRequest(requestId),
+  senderClosed: (id) => getSessionPrompts().store.isSessionClosed(id),
+  sessionTitle: (id) => eventStore.getSession(id)?.summary || undefined,
+  currentLogin: (message) => {
+    const { operatorAuthSessionId } = eventStore.agentCommunication.forHost(message.messageId);
+    const retained = authenticatedOperatorSession(operatorAuthSessionId);
+    if (retained) return retained;
+    // The same operator may have signed in again since the send; use the
+    // sender chat's current owner login only when it is that operator.
+    const owner = registry.findBySessionId(message.senderConversationId)?.session
+      .ordinaryRuntimeOwner?.authSessionId;
+    return owner && ordinaryOperatorOwnsConversation(operatorAuthSessionId, owner)
+      ? authenticatedOperatorSession(owner)
+      : undefined;
+  },
+  wake: (raw, auth, aboutSessionId) => {
+    getSessionPrompts().store.notice(raw, auth, aboutSessionId);
+  },
+});
+/** Installed once by the server entry (like stoppedChatFollowUp), so importing
+ * this module starts no timer or store subscription. */
+export function installAgentMessageOutcomeNotices(): () => void {
+  const reconcile = () => {
+    // The notice queue starts with the server; owed notices simply wait for it.
+    if (peekSessionPrompts()) agentMessageOutcomeNotices.reconcile();
+  };
+  const unsubscribe = eventStore.agentCommunication.onSenderNoticeOwed(reconcile);
+  // Startup recovery owes notices before this owner exists, and a login can
+  // return later: one indexed read per minute retries whatever is still owed.
+  const first = setTimeout(reconcile, 30_000);
+  const every = setInterval(reconcile, 60_000);
+  first.unref?.();
+  every.unref?.();
+  return () => {
+    unsubscribe();
+    clearTimeout(first);
+    clearInterval(every);
+  };
+}
 app.use(
   createTelosSessionProposalRouter({
     controller: sessionLaunchController,

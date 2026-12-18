@@ -16,6 +16,8 @@ import { SessionPromptService } from '../session-prompt-service.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { SeatStore } from '../seat-store.js';
+import { createSeatPrFeed } from '../seat-pr-feed.js';
 
 /** PR Watch warnings, recorded while still written through the real logger. */
 const prMonitorWarn = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
@@ -458,6 +460,166 @@ it('auto-watches a PR the chat agent published under its owner login, once acros
   expect(f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription.lifecycle).toBe(
     'paused',
   );
+  await f.controller.close();
+});
+it('retires the former owner when another chat pushes the PR, and resumes it on its own next push', async () => {
+  const holder: { login?: Awaited<ReturnType<typeof fixture>>['login'] } = {};
+  const f = await fixture(':memory:', { ownerLogin: () => holder.login });
+  holder.login = f.login;
+  f.store.upsertSession({ sessionId: 'chat2' });
+  const pr = { repository: 'owner/repo', pr: 7 };
+  const a = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
+  await f.controller.reconcileDue();
+  const b = await f.controller.autoRegister({ conversationId: 'chat2', ...pr });
+  expect(b.started).toBe(true);
+  const view = (chat: string) => f.controller.list(holder.login!, chat)[0];
+  const status = (chat: string) => describePrMonitor(view(chat), Date.now());
+  // The former owner neither takes wakes nor asks the operator for anything.
+  expect(view('chat').supersededBy?.conversationId).toBe('chat2');
+  expect(status('chat')).toMatchObject({
+    watch: { state: 'superseded' },
+    watchAction: { kind: 'none' },
+    needsYou: false,
+    attention: 'stopped',
+  });
+  expect(status('chat2').watch.state).toBe('on');
+  // #1650's renewal pass (each tick) never revives the retired Watch, even
+  // with the former owner's login lapsed and the operator signed in.
+  f.auth.revokeAuthSession(f.login);
+  const fresh = (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  holder.login = fresh;
+  const renewal = f.controller.renewWatches();
+  expect([...renewal.rebound, ...renewal.resumed]).not.toContain(a.subscriptionId);
+  expect(f.store.prMonitor.authority(a.subscriptionId, 'pr-watch')?.revokedAt).not.toBeNull();
+  expect(f.store.prMonitor.read('ordinary:user', 'chat', a.subscriptionId)).toMatchObject({
+    supersededBy: { conversationId: 'chat2' },
+    subscription: { lifecycle: 'paused' },
+  });
+  // One shared observation: the new owner sees the head read under the old one.
+  expect(view('chat2').snapshot?.headSha).toBe(head);
+  // The former owner pushing again makes it the owner again.
+  expect(await f.controller.autoRegister({ conversationId: 'chat', ...pr })).toEqual({
+    subscriptionId: a.subscriptionId,
+    started: true,
+  });
+  expect(status('chat').watch.state).toBe('on');
+  expect(status('chat2').watch.state).toBe('superseded');
+  await f.controller.close();
+});
+it('retires lapsed former-owner Watches from stored state under the newest live owner only', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const signIn = async () =>
+    (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  const watch = async (
+    chat: string,
+    auth: Awaited<ReturnType<typeof signIn>>,
+    grantedBy: 'agent-publish' | 'operator',
+  ) => {
+    f.store.upsertSession({ sessionId: chat });
+    now += 1000;
+    const registered = await f.controller.register(
+      auth,
+      chat,
+      { ...f.input, requestId: `register-${chat}` },
+      grantedBy,
+    );
+    return registered.projection.subscription.id;
+  };
+  const view = (chat: string, id: string) => f.store.prMonitor.read('ordinary:user', chat, id);
+  const [la, ld] = [await signIn(), await signIn()];
+  const a = await watch('chatA', la, 'agent-publish');
+  const d = await watch('chatD', ld, 'operator');
+  f.auth.revokeAuthSession(la);
+  f.auth.revokeAuthSession(ld);
+  // Every Watch of the PR is lapsed: no live owner, so nothing is retired.
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  const [lb, lc] = [await signIn(), await signIn()];
+  const b = await watch('chatB', lb, 'agent-publish');
+  const c = await watch('chatC', lc, 'agent-publish');
+  expect(f.controller.retireLapsedFormerOwners()).toBe(1);
+  // Only the lapsed agent-publish Watch goes, to the most recently granted owner.
+  expect(view('chatA', a)).toMatchObject({
+    supersededBy: { conversationId: 'chatC' },
+    subscription: { lifecycle: 'paused' },
+  });
+  // Live owners stay (which one owns the PR is not known from stored state),
+  // and an operator-granted Watch is the operator's, lapsed or not.
+  for (const [chat, id] of [
+    ['chatB', b],
+    ['chatC', c],
+    ['chatD', d],
+  ] as const) {
+    expect(view(chat, id).supersededBy ?? null).toBeNull();
+    expect(f.store.prMonitor.authority(id, 'pr-watch')?.revokedAt).toBeNull();
+  }
+  expect(view('chatB', b).subscription.lifecycle).toBe('watching');
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  // One PR's failure is logged and never stops the pass.
+  prMonitorWarn.calls.length = 0;
+  vi.spyOn(f.store.prMonitor, 'samePrWatches').mockImplementationOnce(() => {
+    throw Error('storage_failed');
+  });
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  expect(prMonitorWarn.calls).toContainEqual(
+    expect.objectContaining({
+      level: 'error',
+      code: 'pr_watch_retire_failed',
+      cause: 'storage_failed',
+      repository: 'owner/repo',
+      pr: 7,
+    }),
+  );
+  await f.controller.close();
+});
+it('shows a lapsed operator Watch covered by another chat as watched elsewhere, never Renew', async () => {
+  const f = await fixture();
+  f.store.upsertSession({ sessionId: 'chat2' });
+  const other = (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  // The operator watches the PR in chat (not an owner push, so never retired).
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const owners = { chat2: other };
+  const controller = createPrMonitorController({
+    eventStore: f.store,
+    execution: () => f.execution,
+    connection: () => ({
+      id: connectionId,
+      ownerId: 'operator',
+      templateId: 'github-readonly',
+      status: 'active',
+      revision: 1,
+      identity: 'owner',
+      verifiedAt: 1,
+      archivedAt: null,
+      desiredAccountIds: ['a'],
+      publicConfig: { allowedRepositories: ['owner/repo'] },
+      label: 'GitHub read-only',
+    }),
+    auth: {
+      hasPersistentRevocationAuthority: f.auth.hasPersistentRevocationAuthority,
+      isInteractive: f.auth.isAuthenticatedOperatorSessionId,
+      isLoginCurrent: (a) => a.expiresAt > Date.now() && !f.auth.isSessionRevoked(a),
+    },
+    read: f.read,
+    eligibleAuthors: ['owner'],
+    ownerLogin: (id) => owners[id as 'chat2'],
+    connectionIds: () => [connectionId],
+  });
+  await controller.autoRegister({ conversationId: 'chat2', repository: 'owner/repo', pr: 7 });
+  // chat's login ends (logout on that device); chat2's Watch is live.
+  f.auth.revokeAuthSession(f.login);
+  const covered = controller.list(other, 'chat')[0];
+  expect(covered.subscription.id).toBe(registered.projection.subscription.id);
+  expect(covered.coveredBy?.conversationId).toBe('chat2');
+  expect(covered.supersededBy ?? null).toBeNull();
+  expect(describePrMonitor(covered, Date.now())).toMatchObject({
+    watch: { state: 'superseded' },
+    watchAction: { kind: 'none' },
+    needsYou: false,
+  });
+  expect(controller.list(other, 'chat2')[0].coveredBy).toBeNull();
+  await controller.close();
   await f.controller.close();
 });
 it('auto-watches the open PR of a natively pushed branch through one shared-quota lookup', async () => {
@@ -1190,6 +1352,52 @@ it('resumes a Watch stranded by an earlier repository addition at startup', asyn
   expect(f.read).toHaveBeenCalled();
   expect(f.store.prMonitor.read('ordinary:user', chat, id).refreshState).toBe('current');
   await f.controller.close();
+});
+// Incident pr-watch-dropped-on-connection-scope-change-2026-12-15: adding a
+// repository stranded every Watch of the shared connection and the Merge queue
+// closed the rows of PRs that were still open.
+it('keeps an open PR’s Merge queue row through a repository addition, strand and re-pin', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const dir = mkdtempSync(join(tmpdir(), 'pr-watch-scope-queue-'));
+  directories.push(dir);
+  const seats = new SeatStore(join(dir, 'seats.db'), () => now);
+  try {
+    seats.seedDefaultSeats();
+    seats.registerWorker({
+      seatId: 'mitzo',
+      chatId: 'chat',
+      role: 'implementer',
+      requestId: randomUUID(),
+    });
+    const feed = createSeatPrFeed({ seats });
+    const f = await fixture(':memory:', { published: (view) => feed.observed(view) });
+    const row = () => seats.ledger('mitzo', 'merge_queue').entries[0];
+    const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+    await observeAll(f, 1);
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat', pr: { number: 7 } });
+    // The repository is added and an observation runs before the re-pin.
+    f.addRepository('owner/other');
+    now += 20 * 60_000;
+    await observeAll(f, 1);
+    expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe(
+      'unavailable',
+    );
+    // The open PR keeps its row, as watch-lost and never gate-ready.
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat', gateReady: false });
+    expect(row()?.data.gateLabel).toMatch(/^PR Watch lost/);
+    // The re-pin resumes it and the next observation restores the row.
+    expect(f.controller.reconcileConnectionScope('scope_extended', connectionId)).toMatchObject({
+      resumed: [id],
+    });
+    now += 20 * 60_000;
+    await observeAll(f, 1);
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat' });
+    expect(row()?.data.gateLabel).not.toMatch(/^PR Watch lost/);
+    await f.controller.close();
+  } finally {
+    seats.close();
+  }
 });
 it('still refuses a Watch whose connection changed by more than an added repository', async () => {
   let now = Date.now();

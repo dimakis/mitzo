@@ -64,7 +64,9 @@ describe('session prompt runtime shutdown order', () => {
     expect(others).toEqual([]);
     expect(notice).toMatchObject({
       attribution: 'mitzo',
-      senderSessionId: 'child',
+      // A Mitzo notice's subject is attribution only (#1661).
+      senderSessionId: null,
+      aboutSessionId: 'child',
       recipientSessionId: 'term-1',
       state: 'pending',
     });

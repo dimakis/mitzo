@@ -134,6 +134,8 @@ function fixture(
       updatedInput: input,
     }),
   );
+  /** The sending turn: ending it must not stop a delivery already sent. */
+  const senderTurn = { ended: false };
   const tools = sessionAgentCommunicationTools({
     toolName:
       sourceRuntime === 'claude-sdk'
@@ -146,6 +148,9 @@ function fixture(
     session: registry.get('operator:orchestrator')!,
     assertRuntimeCurrent: async () => {},
     assertRuntimeCurrentSync() {},
+    assertSenderTurnCurrentSync() {
+      if (senderTurn.ended) throw Error('Completed SDK query retired');
+    },
     approve,
     startQueued: vi.fn(async () => {}),
   });
@@ -179,6 +184,7 @@ function fixture(
     approve,
     execute,
     tools,
+    senderTurn,
     install,
     installClaude: (state: 'busy' | 'idle' | 'stopped' = 'busy') =>
       install('claude-worker', 'claude-sdk', state),
@@ -254,6 +260,9 @@ it.each(
       peerMessages: () => runtime,
     });
     let input!: SDKUserMessage;
+    const nextInput = vi.fn<ConstructorParameters<typeof SdkAgentMessageRuntime>[0]['enqueue']>(
+      async () => {},
+    );
     const runtime = new SdkAgentMessageRuntime({
       events: f.events,
       session,
@@ -266,7 +275,7 @@ it.each(
         input = message;
         owner.push(message);
       },
-      enqueue: vi.fn(),
+      enqueue: nextInput,
     });
     cleanups.push(registerAgentMessageRuntime(session, runtime));
     let releaseAdmission!: () => void;
@@ -315,10 +324,18 @@ it.each(
       expect((await iterator.next()).value).toMatchObject({ type: 'sdk_query_retired' });
     }
     expect(controller.signal.aborted).toBe(false);
+    // A steer never released to stdin is positively unsubmitted: its query's
+    // retirement sends it once to guarded next-input admission instead of
+    // leaving it unknown. One released but unacknowledged stays uncertain.
     const settled =
       delivery === 'acknowledged'
         ? { status: 'delivered', reason: null }
-        : { status: 'uncertain', reason: 'admission_uncertain' };
+        : delivery === 'unsubmitted'
+          ? { status: 'queued', reason: null }
+          : { status: 'uncertain', reason: 'admission_uncertain' };
+    const fellBack = delivery === 'unsubmitted' ? 1 : 0;
+    await vi.waitFor(() => expect(nextInput).toHaveBeenCalledTimes(fellBack));
+    if (fellBack) expect(nextInput.mock.calls[0][0]).toMatchObject({ messageId: input.uuid });
     if (retirement === 'during_admission') {
       releaseAdmission();
       expect(await sending).toMatchObject(settled);
@@ -335,11 +352,19 @@ it.each(
       expect((await iterator.next()).value).toMatchObject({ type: 'assistant' });
       expect(await f.execute(sendInput)).toMatchObject(settled);
       expect(query).toHaveBeenCalledTimes(2);
+      expect(nextInput).toHaveBeenCalledTimes(fellBack);
     } else {
-      // An ended query stays retired even though its session has not aborted.
-      expect(
-        await f.execute({ ...sendInput, requestId: randomUUID(), text: 'After retirement' }),
-      ).toMatchObject({ status: 'failed', reason: 'before_provider_submission' });
+      // An ended query stays retired even though its session has not aborted:
+      // nothing reaches its stdin. The steer's target is gone, so the message
+      // goes once to guarded next-input admission instead of failing silently.
+      const after = { ...sendInput, requestId: randomUUID(), text: 'After retirement' };
+      expect(await f.execute(after)).toMatchObject({ status: 'queued', reason: null });
+      expect(nextInput).toHaveBeenCalledTimes(fellBack + 1);
+      expect(nextInput.mock.calls.at(-1)![0]).toMatchObject({ text: 'After retirement' });
+      // An exact retry only inspects the receipt: no second admission.
+      expect(await f.execute(after)).toMatchObject({ status: 'queued', reason: null });
+      expect(await f.execute(sendInput)).toMatchObject(settled);
+      expect(nextInput).toHaveBeenCalledTimes(fellBack + 1);
     }
     owner.query.close();
     await iterator.return?.();
@@ -605,6 +630,56 @@ it('recognizes its own retained custody after an authorized login change, but de
     }),
   ).rejects.toMatchObject({ code: 'recipient_unavailable', stage: 'ownership' });
   expect(foreign.approve).not.toHaveBeenCalled();
+});
+
+it('delivers a queued SDK steer after the sending turn ended, and fails it visibly with its cause once the sender login is revoked', async () => {
+  const auth = await signedOperator();
+  const f = fixture('claude-sdk', auth);
+  const session = f.registry.get('operator:claude-worker')!;
+  const inputs: SDKUserMessage[] = [];
+  const sdk = new SdkAgentMessageRuntime({
+    events: f.events,
+    session,
+    identity: session.ordinaryRuntimeOwner!.identity,
+    operatorAuthSessionId: auth.id,
+    assertCurrent() {},
+    activeCommandId: () => 'active',
+    stopped: () => false,
+    push: (value) => {
+      inputs.push(value);
+    },
+    enqueue: async () => {},
+  });
+  cleanups.push(registerAgentMessageRuntime(session, sdk));
+  const send = (text: string) =>
+    f.execute({
+      operation: 'send',
+      requestId: randomUUID(),
+      recipientConversationId: 'claude-worker',
+      text,
+    }) as Promise<{ messageId: string; status: string }>;
+  const first = await send('Landing turn: you are next.');
+  expect(first.status).toBe('queued');
+  // The sender ends its turn before the recipient's stdin reads the steer.
+  f.senderTurn.ended = true;
+  expect(sdk.beforeInput(inputs[0])).toBe(true);
+  expect(sdk.observe({ type: 'user', uuid: first.messageId, message: inputs[0].message })).toBe(
+    true,
+  );
+  expect(f.events.agentCommunication.read('orchestrator', first.messageId)).toMatchObject({
+    status: 'delivered',
+  });
+  f.senderTurn.ended = false;
+  const second = await send('Second message.');
+  expect(second.status).toBe('queued');
+  // Lasting sender authority is still checked at delivery.
+  revokeAuthSession(auth);
+  expect(sdk.beforeInput(inputs[1])).toBe(false);
+  expect(f.events.agentCommunication.read('orchestrator', second.messageId)).toMatchObject({
+    status: 'failed',
+    reason: 'before_provider_submission',
+    cause: 'sender_authority_changed',
+  });
 });
 
 it('keeps SDK input and ACK receipts correlated across separately authenticated operator logins', async () => {

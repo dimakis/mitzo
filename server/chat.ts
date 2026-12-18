@@ -3193,11 +3193,11 @@ async function _startChatInner(
                 );
                 assertToolCurrent?.();
               },
-              assertRuntimeCurrentSync: () => {
-                assertToolCurrent?.();
-                options.ordinarySdkAuthority!.assertCurrentSync(abortController.signal);
-                assertToolCurrent?.();
-              },
+              assertRuntimeCurrentSync: () =>
+                options.ordinarySdkAuthority!.assertCurrentSync(abortController.signal),
+              // The sending command's frozen tool ceiling, which ends with this
+              // turn: checked during the tool call only, never at delivery.
+              assertSenderTurnCurrentSync: () => assertToolCurrent?.(),
               approve: createAgentMessageApprover({
                 toolName: 'mcp__mitzo-connections__AgentCommunication',
                 events: eventStore,
