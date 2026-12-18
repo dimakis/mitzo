@@ -5,8 +5,11 @@ import {
   SpecialistAllowanceSchema,
   SpecialistStandingGrantPinSchema,
 } from '@mitzo/protocol';
+import { isGitBranchName } from './git-branch.js';
 
 const id = z.string().trim().min(1).max(200);
+const headOid = z.string().regex(/^[a-f0-9]{40}$/);
+const headRef = z.string().trim().min(1).max(255).refine(isGitBranchName);
 export const ConsultationAllowanceSchema = SpecialistAllowanceSchema;
 export const SpecialistRouteInputSchema = z.strictObject({
   role: id,
@@ -25,14 +28,21 @@ export const SpecialistRouteSchema = SpecialistRouteInputSchema.extend({
   provider: id,
   accountRevision: id,
 });
-export const ConsultationInputSchema = z.strictObject({
-  requestId: z.uuid(),
-  role: id,
-  assignment: z.string().trim().min(1).max(16000),
-  messageIds: z.array(id).max(20).default([]),
-  artifacts: CollaborationSnapshotSelectionSchema.shape.artifacts.max(10).default([]),
-  reviewOf: z.uuid().optional(),
-});
+export const ConsultationInputSchema = z
+  .strictObject({
+    requestId: z.uuid(),
+    role: id,
+    assignment: z.string().trim().min(1).max(16000),
+    messageIds: z.array(id).max(20).default([]),
+    artifacts: CollaborationSnapshotSelectionSchema.shape.artifacts.max(10).default([]),
+    reviewOf: z.uuid().optional(),
+    headOid: headOid.optional(),
+    headRef: headRef.optional(),
+  })
+  .refine((value) => value.headRef === undefined || value.headOid !== undefined, {
+    message: 'headRef requires headOid',
+    path: ['headRef'],
+  });
 export type ConsultationInput = z.infer<typeof ConsultationInputSchema>;
 // Retained in the existing policy receipt alongside its resolved profile pins.
 // Defaults make omitted and explicitly defaulted retries the same request.
@@ -123,22 +133,29 @@ export const ConsultationRecordSchema = z.strictObject({
 });
 export type ConsultationRecord = z.infer<typeof ConsultationRecordSchema>;
 
-export const specialistToolSchema = z.strictObject({
-  operation: z.enum(['catalog', 'authorize', 'consult', 'read', 'recover', 'stop', 'revoke']),
-  requestId: z.uuid().optional(),
-  policyId: z.uuid().optional(),
-  role: id.optional(),
-  assignment: z.string().trim().min(1).max(16000).optional(),
-  messageIds: z.array(id).max(20).optional(),
-  artifacts: CollaborationSnapshotSelectionSchema.shape.artifacts.max(10).optional(),
-  reviewOf: z.uuid().optional(),
-  routes: z.array(SpecialistRouteInputSchema).min(1).max(8).optional(),
-  repository: id.optional(),
-  connectionId: id.optional(),
-  durationMinutes: z.number().int().min(1).max(120).optional(),
-  maxConsultations: ConsultationAllowanceSchema.optional(),
-  maxContextBytes: z.number().int().min(1).max(128000).optional(),
-});
+export const specialistToolSchema = z
+  .strictObject({
+    operation: z.enum(['catalog', 'authorize', 'consult', 'read', 'recover', 'stop', 'revoke']),
+    requestId: z.uuid().optional(),
+    policyId: z.uuid().optional(),
+    role: id.optional(),
+    assignment: z.string().trim().min(1).max(16000).optional(),
+    messageIds: z.array(id).max(20).optional(),
+    artifacts: CollaborationSnapshotSelectionSchema.shape.artifacts.max(10).optional(),
+    reviewOf: z.uuid().optional(),
+    headOid: headOid.optional(),
+    headRef: headRef.optional(),
+    routes: z.array(SpecialistRouteInputSchema).min(1).max(8).optional(),
+    repository: id.optional(),
+    connectionId: id.optional(),
+    durationMinutes: z.number().int().min(1).max(120).optional(),
+    maxConsultations: ConsultationAllowanceSchema.optional(),
+    maxContextBytes: z.number().int().min(1).max(128000).optional(),
+  })
+  .refine((value) => value.headRef === undefined || value.headOid !== undefined, {
+    message: 'headRef requires headOid',
+    path: ['headRef'],
+  });
 /** Validation precedes service entry and all approvals, allocation and dispatch.
  * This typed refusal proves no effect started; later service errors do not. */
 export class SpecialistInputError extends Error {
@@ -164,7 +181,7 @@ export function parseSpecialistToolInput(raw: unknown) {
 export const specialistToolDefinition = {
   name: 'SymposiumConsult',
   description:
-    'Consult saved specialists in ordinary shared conversations. Catalog profiles/routes and repository connection IDs first. Authorize requires requestId, repository, connectionId and routes for operator review. Consult requires policyId, requestId, role and assignment with selected public context. reviewOf requests independent review of a completed contribution. Read/recover/stop require the original requestId; revoke requires policyId. Read returns attributed results without model work. Retain policyId/requestId after interruption. No tools, merge or deployment authority is inherited.',
+    "Consult saved specialists in ordinary shared conversations. Catalog profiles/routes and repository connection IDs first. Authorize requires requestId, repository, connectionId and routes for operator review. Consult requires policyId, requestId, role and assignment with selected public context. Pass headOid (with optional headRef) so the specialist reviews that exact head; without it a repository-task lead's current HEAD is used when available. reviewOf requests independent review of a completed contribution. Read/recover/stop require the original requestId; revoke requires policyId. Read returns attributed results without model work. Retain policyId/requestId after interruption. No tools, merge or deployment authority is inherited.",
   input_schema: z.toJSONSchema(specialistToolSchema),
 };
 export const SPECIALIST_INSTRUCTIONS =

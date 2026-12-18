@@ -43,7 +43,22 @@ import {
   specialistContextSelection,
   assertSpecialistContextLimit,
   measureSpecialistContextEnvelope,
+  specialistHeadSection,
+  fitSpecialistHeadDiff,
+  refitSpecialistReviewHead,
+  DIFF_MIN_SECTION_BYTES,
+  ConsultationHeadUnavailableError,
+  SpecialistContextLimitError,
+  type SpecialistContextEnvelope,
+  type SpecialistEnvelopeHead,
 } from './specialist-context-envelope.js';
+import {
+  resolveDefaultBranch,
+  resolveMirrorComparison,
+  readMirrorDiff,
+  type GitMirrorCommand,
+} from './git-mirror-store.js';
+import { runGithubRepositoryCommand } from './github-repository-source.js';
 
 const log = createLogger('specialist-consultation');
 export type SpecialistApproval = (
@@ -203,6 +218,10 @@ export class SpecialistConsultations {
       workspaces(): RepositoryWorkspaces;
       messaging: ApplicationCollaborationMessaging;
       databasePath: string;
+      /** Mirror access for reviewed-head resolution. Defaults to the host Git
+       * command runner and the versioned mirror root; tests inject a failing
+       * run to exercise the consultation_head_unavailable refusal. */
+      mirror?: { run?: GitMirrorCommand; root?: string };
     },
   ) {
     this.receipts = new SpecialistConsultationStore(owners.databasePath);
@@ -560,6 +579,9 @@ export class SpecialistConsultations {
                 ? 'running'
                 : 'pending';
     this.current(a);
+    const envelope = receipt.contextEnvelope
+      ? SpecialistContextEnvelopeSchema.parse(receipt.contextEnvelope)
+      : null;
     return {
       receipt,
       status,
@@ -567,12 +589,9 @@ export class SpecialistConsultations {
       contributions,
       deliveries,
       independence: this.independence(a, receipt),
-      context: receipt.contextEnvelope
-        ? measureSpecialistContextEnvelope(
-            SpecialistContextEnvelopeSchema.parse(receipt.contextEnvelope),
-            policy.maxContextBytes,
-          )
-        : null,
+      context: envelope ? measureSpecialistContextEnvelope(envelope, policy.maxContextBytes) : null,
+      // The exact head this consultation reviewed, when one was pinned.
+      reviewedHead: envelope?.head ?? null,
     };
   }
   private async preflight(
@@ -624,19 +643,203 @@ export class SpecialistConsultations {
       !isDeepStrictEqual(snapshotMaterial(draft), snapshotMaterial(reviewed.snapshot))
     )
       throw Error('Specialist context changed');
-    const envelope = buildSpecialistContextEnvelope(draft, input, previous?.contributions);
+    // Freeze the reviewed head before building the envelope: a head that cannot
+    // be resolved is a typed refusal that consumed no receipt, allowance slot,
+    // workspace preview or dispatch. Legacy messageInput retries replay an
+    // already-dispatched text head-less.
+    const noStart = !original && !this.receipts.find(a.leadSessionId, input.requestId);
+    let head: { head: SpecialistEnvelopeHead; headSection: string } | undefined;
+    if (!original?.messageInput) {
+      if (input.headOid) {
+        head = await this.resolveFreshHead(
+          a,
+          policy,
+          input,
+          draft,
+          previous?.contributions,
+          noStart,
+        );
+      } else if (input.reviewOf) {
+        // A review of a completed consultation reviews the same head facts with
+        // no repository or mirror work, but its diff is re-fitted to THIS
+        // envelope: the review adds the reviewed contributions and its own
+        // assignment, so the original fitted section would overflow the
+        // approved limit in a way the lead cannot fix by narrowing selection.
+        const prior = previous?.receipt.contextEnvelope
+          ? SpecialistContextEnvelopeSchema.parse(previous.receipt.contextEnvelope)
+          : undefined;
+        if (prior?.head)
+          head = refitSpecialistReviewHead(
+            prior.head,
+            prior.headSection!,
+            (candidate) =>
+              buildSpecialistContextEnvelope(draft, input, previous?.contributions, candidate),
+            policy.maxContextBytes,
+          );
+      } else {
+        head = await this.resolveFreshHead(a, policy, input, draft, undefined, noStart);
+      }
+    }
+    const envelope = buildSpecialistContextEnvelope(draft, input, previous?.contributions, head);
     if (original?.messageInput) {
       const retainedText = CollaborationMessageInputSchema.parse(original.messageInput).text;
       if (!retainedText.startsWith(input.assignment)) throw Error('Specialist context changed');
       envelope.text = retainedText;
       envelope.reviewContribution = retainedText.slice(input.assignment.length);
     }
-    assertSpecialistContextLimit(
-      envelope,
-      policy.maxContextBytes,
-      !original && !this.receipts.find(a.leadSessionId, input.requestId),
-    );
+    assertSpecialistContextLimit(envelope, policy.maxContextBytes, noStart);
     return envelope;
+  }
+  /** Mirror access for head resolution, defaulting to the host Git command
+   * runner and the versioned mirror root. */
+  private mirrorOwners() {
+    const injected = this.owners.mirror;
+    return {
+      run: injected?.run ?? runGithubRepositoryCommand,
+      ...(injected?.root ? { root: injected.root } : {}),
+    };
+  }
+  /** Whether any authorized route for this role asks for the reviewed diff in
+   * its advisory context recipe. Over-inclusion across alternative routes is
+   * intentional: the route is selected later, at admission. A recipe that
+   * cannot be resolved now fails closed to no diff; route resolution failure
+   * surfaces separately with its own named error. */
+  private wantsDiff(policy: SpecialistPolicy, role: string): boolean {
+    return policy.routes.some((route) => {
+      if (route.role !== role) return false;
+      try {
+        return (
+          getAgentLibrary()
+            .version('user', route.agent.profileId, route.agent.revision)
+            ?.definition.recipe?.context.include.includes('diff') ?? false
+        );
+      } catch (cause) {
+        log.debug('Specialist recipe unavailable for the diff selection', {
+          stage: 'context_preflight',
+          code: 'specialist_recipe_unavailable',
+          role: route.role,
+          profileId: route.agent.profileId,
+          err: cause,
+        });
+        return false;
+      }
+    });
+  }
+  /** Resolve a fresh reviewed head: an explicit headOid, or the lead's live
+   * repository-task checkout. Returns undefined only on the default path when
+   * the lead has no matching live checkout, keeping base-branch behaviour.
+   * Every other failure is the named consultation_head_unavailable refusal. */
+  private async resolveFreshHead(
+    a: SpecialistAuthority,
+    policy: SpecialistPolicy,
+    input: ConsultationInput,
+    draft: SpecialistContextEnvelope['draft'],
+    contributions: readonly unknown[] | undefined,
+    noStart: boolean,
+  ): Promise<{ head: SpecialistEnvelopeHead; headSection: string } | undefined> {
+    const fail = (cause: unknown): never => {
+      if (
+        cause instanceof SpecialistContextLimitError ||
+        cause instanceof ConsultationHeadUnavailableError
+      )
+        throw cause;
+      a.signal.throwIfAborted();
+      throw new ConsultationHeadUnavailableError(
+        {
+          headOid: input.headOid,
+          reason: cause instanceof Error ? cause.message : 'the repository mirror lookup failed',
+        },
+        noStart,
+        { cause },
+      );
+    };
+    try {
+      const workspaces = this.owners.workspaces();
+      const mirror = this.mirrorOwners();
+      let headOid = input.headOid;
+      let headRef = input.headRef;
+      let baseBranch: string | undefined;
+      if (!headOid) {
+        const lead = await workspaces.leadHostCheckout(a.leadSessionId, policy.repository);
+        if (!lead) return undefined;
+        headOid = lead.headOid;
+        headRef = headRef ?? lead.headRef;
+        baseBranch = lead.baseBranch;
+      } else {
+        // The lead's workspace names the base branch without another lookup;
+        // an unreadable live checkout must not block an explicit head that
+        // already came from GitHub.
+        try {
+          baseBranch = (await workspaces.leadHostCheckout(a.leadSessionId, policy.repository))
+            ?.baseBranch;
+        } catch (cause) {
+          log.debug('Lead checkout unavailable for an explicit consultation head', {
+            stage: 'context_preflight',
+            code: 'lead_head_unreadable',
+            leadSessionId: a.leadSessionId,
+            err: cause,
+          });
+        }
+      }
+      if (!baseBranch)
+        baseBranch = await resolveDefaultBranch(policy.repository, mirror.run, a.signal);
+      const comparison = await resolveMirrorComparison({
+        repository: policy.repository,
+        baseBranch,
+        headOid,
+        run: mirror.run,
+        signal: a.signal,
+        ...(mirror.root ? { root: mirror.root } : {}),
+      });
+      const base: SpecialistEnvelopeHead = {
+        headOid,
+        ...(headRef ? { headRef } : {}),
+        baseBranch,
+        baseTipOid: comparison.baseTipOid,
+        mergeBaseOid: comparison.mergeBaseOid,
+        diff: 'not_requested',
+        diffBytes: 0,
+      };
+      if (!this.wantsDiff(policy, input.role))
+        return { head: base, headSection: specialistHeadSection(base) };
+      // Size the header-only envelope first; the diff fits in what remains.
+      const provisional = buildSpecialistContextEnvelope(draft, input, contributions, {
+        head: base,
+        headSection: specialistHeadSection(base),
+      });
+      const report = assertSpecialistContextLimit(provisional, policy.maxContextBytes, noStart);
+      const available = policy.maxContextBytes - report.totalBytes;
+      if (available < DIFF_MIN_SECTION_BYTES) {
+        const omitted = { ...base, diff: 'omitted_no_budget' as const };
+        return { head: omitted, headSection: specialistHeadSection(omitted) };
+      }
+      const raw = await readMirrorDiff({
+        repository: policy.repository,
+        baseOid: base.mergeBaseOid,
+        headOid: base.headOid,
+        capBytes: available,
+        run: mirror.run,
+        signal: a.signal,
+        ...(mirror.root ? { root: mirror.root } : {}),
+      });
+      const totalBytesFor = (diffText: string) =>
+        measureSpecialistContextEnvelope(
+          buildSpecialistContextEnvelope(draft, input, contributions, {
+            head: { ...base, diff: 'truncated' },
+            headSection: specialistHeadSection({ ...base, diff: 'truncated' }, diffText),
+          }),
+          policy.maxContextBytes,
+        ).totalBytes;
+      const fitted = fitSpecialistHeadDiff(raw, policy.maxContextBytes, totalBytesFor);
+      const final: SpecialistEnvelopeHead = {
+        ...base,
+        diff: fitted.text === raw.text ? 'included' : 'truncated',
+        diffBytes: fitted.includedBytes,
+      };
+      return { head: final, headSection: specialistHeadSection(final, fitted.text) };
+    } catch (cause) {
+      throw fail(cause);
+    }
   }
   async consult(
     a: SpecialistAuthority,
@@ -932,6 +1135,18 @@ export class SpecialistConsultations {
             },
           },
           record.workspaceId,
+          // The reviewer's checkout starts at the reviewed head, not the
+          // default branch. Envelopes without a head keep base-branch previews.
+          envelope.head
+            ? {
+                repository: policy.repository,
+                baseBranch: envelope.head.baseBranch,
+                baseTipOid: envelope.head.baseTipOid,
+                headOid: envelope.head.headOid,
+                ...(envelope.head.headRef ? { headRef: envelope.head.headRef } : {}),
+                mergeBaseOid: envelope.head.mergeBaseOid,
+              }
+            : undefined,
         );
         assertCurrent();
         await workspace.prepare(record.workspaceId, resolved.binding, signal);

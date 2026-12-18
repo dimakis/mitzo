@@ -5,6 +5,7 @@ import {
   REGENERABLE_DIRECTORY_NAMES,
   gitIgnoredDirectories,
   inspectGitWorkspace,
+  isTaggedCacheDirectory,
   retireGitWorkspace,
 } from './git-workspace-retirement.js';
 import { createLogger, type Logger } from './logger.js';
@@ -21,6 +22,9 @@ export interface RetentionPolicy {
   /** apply: act (deploy.sh sets it when the operator has not chosen a mode);
    * report (server fallback): decide and log only; off: do not sweep. */
   mode: 'apply' | 'report' | 'off';
+  /** Idle hours before tagged build output (Cargo's target/) is dropped. It is
+   * the largest cache and rebuilds in about a minute, so it goes before the rest. */
+  buildOutputIdleHours: number;
   cacheIdleDays: number;
   retireIdleDays: number;
   snapshotRetentionDays: number;
@@ -30,17 +34,18 @@ export interface RetentionPolicy {
 export function resolveRetentionPolicy(
   env: Record<string, string | undefined> = process.env,
 ): RetentionPolicy {
-  const days = (name: string, fallback: number) => {
+  const duration = (name: string, fallback: number) => {
     const value = Number(env[name]);
     return Number.isFinite(value) && value >= 0 ? value : fallback;
   };
   const mode = env.MITZO_DISK_RETENTION;
   return {
     mode: mode === 'apply' || mode === 'off' ? mode : 'report',
-    cacheIdleDays: days('MITZO_RETENTION_CACHE_IDLE_DAYS', 3),
-    retireIdleDays: days('MITZO_RETENTION_RETIRE_IDLE_DAYS', 14),
-    snapshotRetentionDays: days('MITZO_RETENTION_SNAPSHOT_DAYS', 180),
-    archivePruneDays: days('MITZO_RETENTION_ARCHIVE_PRUNE_DAYS', 7),
+    buildOutputIdleHours: duration('MITZO_RETENTION_BUILD_OUTPUT_IDLE_HOURS', 12),
+    cacheIdleDays: duration('MITZO_RETENTION_CACHE_IDLE_DAYS', 3),
+    retireIdleDays: duration('MITZO_RETENTION_RETIRE_IDLE_DAYS', 14),
+    snapshotRetentionDays: duration('MITZO_RETENTION_SNAPSHOT_DAYS', 180),
+    archivePruneDays: duration('MITZO_RETENTION_ARCHIVE_PRUNE_DAYS', 7),
   };
 }
 
@@ -96,14 +101,40 @@ export interface RetentionReport {
   failed: number;
 }
 
+/** The drop-caches reason that removes only tagged build output. */
+const BUILD_OUTPUT_REASON = 'idle-build-output';
+
+/** Inactivity, in days, below which no decision changes: the scan stops there. */
+const activityHorizonDays = (policy: RetentionPolicy) =>
+  Math.min(policy.cacheIdleDays, policy.buildOutputIdleHours / 24);
+
+/** Idle long enough to drop build output, not yet long enough for other caches. */
+const inBuildOutputWindow = (target: RetentionTarget, idleDays: number, policy: RetentionPolicy) =>
+  target.owner !== 'live' &&
+  target.owner !== 'uncertain' &&
+  idleDays < policy.cacheIdleDays &&
+  idleDays * 24 >= policy.buildOutputIdleHours;
+
 export function planWorkspaceRetention(
   target: RetentionTarget,
-  facts: { idleDays: number; merged?: boolean; refusal?: string },
+  facts: {
+    idleDays: number;
+    merged?: boolean;
+    refusal?: string;
+    /** Set in the build-output window: whether tagged build output exists. */
+    hasBuildOutput?: boolean;
+  },
   policy: RetentionPolicy,
 ): { action: RetentionAction; reason: string } {
   if (target.owner === 'live') return { action: 'keep', reason: 'owner-live' };
   if (target.owner === 'uncertain') return { action: 'keep', reason: 'owner-uncertain' };
-  if (facts.idleDays < policy.cacheIdleDays) return { action: 'keep', reason: 'recently-active' };
+  if (facts.idleDays < policy.cacheIdleDays) {
+    if (facts.idleDays * 24 < policy.buildOutputIdleHours)
+      return { action: 'keep', reason: 'recently-active' };
+    return facts.hasBuildOutput === false
+      ? { action: 'keep', reason: 'no-build-output' }
+      : { action: 'drop-caches', reason: BUILD_OUTPUT_REASON };
+  }
   if (facts.idleDays < policy.retireIdleDays) return { action: 'drop-caches', reason: 'idle' };
   if (target.retirement === 'none')
     return { action: 'drop-caches', reason: 'retirement-unsupported' };
@@ -117,7 +148,8 @@ const isCache = (name: string, parent: string) =>
   REGENERABLE_DIRECTORY_NAMES.has(name) ||
   (basename(parent) === '.mitzo-devtools' && IDLE_DEVTOOLS_CACHES.has(name));
 
-/** Newest modification outside caches and Git metadata, in days. */
+/** Newest modification outside caches, tagged build output and Git metadata,
+ * in days: a build is not editing activity. */
 async function idleDays(
   directory: string,
   now: number,
@@ -132,6 +164,7 @@ async function idleDays(
       if (++visited > ACTIVITY_SCAN_LIMIT) return 'truncated';
       if (entry.name === '.git' || isCache(entry.name, path)) continue;
       const child = join(path, entry.name);
+      if (entry.isDirectory() && (await isTaggedCacheDirectory(child))) continue;
       const info = await lstat(child).catch(() => undefined);
       if (!info) continue;
       newest = Math.max(newest, info.mtimeMs);
@@ -148,10 +181,14 @@ async function idleDays(
 }
 
 /** Cache directories that are safe to drop. `.mitzo-devtools` caches are
- * Mitzo's own setup output. Any other cache-named directory must be ignored by
- * the Git repository that contains it: tracked lookalikes and directories
- * outside any repository are kept. */
-async function findCaches(directory: string): Promise<string[]> {
+ * Mitzo's own setup output. Any other cache-named or tagged build-output
+ * directory must be ignored by the Git repository that contains it: tracked
+ * lookalikes and directories outside any repository are kept. With
+ * `buildOutputOnly`, only tagged build output (Cargo's target/) is returned. */
+async function findCaches(
+  directory: string,
+  { buildOutputOnly = false }: { buildOutputOnly?: boolean } = {},
+): Promise<string[]> {
   const devtools: string[] = [];
   const candidates = new Map<string, string[]>();
   const walk = async (path: string, depth: number, repository: string | undefined) => {
@@ -161,8 +198,11 @@ async function findCaches(directory: string): Promise<string[]> {
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name === '.git') continue;
       const child = join(path, entry.name);
-      if (!isCache(entry.name, path)) await walk(child, depth + 1, owner);
-      else if (basename(path) === '.mitzo-devtools') devtools.push(child);
+      const tagged = await isTaggedCacheDirectory(child);
+      if (!tagged && !isCache(entry.name, path)) await walk(child, depth + 1, owner);
+      // Named caches are never descended into, even when only build output goes.
+      else if (!tagged && buildOutputOnly) continue;
+      else if (!tagged && basename(path) === '.mitzo-devtools') devtools.push(child);
       else if (owner) candidates.set(owner, [...(candidates.get(owner) ?? []), child]);
     }
   };
@@ -223,12 +263,17 @@ export async function runRetentionSweep(input: {
       const idle =
         target.owner === 'live' || target.owner === 'uncertain'
           ? 0
-          : await idleDays(target.directory, now(), input.policy.cacheIdleDays);
+          : await idleDays(target.directory, now(), activityHorizonDays(input.policy));
       if (idle === undefined) {
         record({ ...base, action: 'keep', reason: 'activity-scan-truncated' });
         continue;
       }
       facts = { idleDays: idle };
+      if (inBuildOutputWindow(target, idle, input.policy)) {
+        // Only a workspace that has build output gets a decision in this window.
+        const buildOutput = await findCaches(target.directory, { buildOutputOnly: true });
+        facts = { ...facts, hasBuildOutput: buildOutput.length > 0 };
+      }
       if (
         idle >= input.policy.retireIdleDays &&
         target.retirement !== 'none' &&
@@ -268,7 +313,8 @@ export async function runRetentionSweep(input: {
     try {
       await input.assertStillEligible(target);
       if (plan.action === 'drop-caches') {
-        for (const cache of await findCaches(target.directory)) {
+        const buildOutputOnly = plan.reason === BUILD_OUTPUT_REASON;
+        for (const cache of await findCaches(target.directory, { buildOutputOnly })) {
           await input.assertStillEligible(target);
           const bytes = await sizeOf(cache);
           await rm(cache, { recursive: true, force: true });
