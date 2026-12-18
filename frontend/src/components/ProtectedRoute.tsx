@@ -30,6 +30,14 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   useEffect(() => noteBootRoute(location.pathname), [location.pathname]);
   const automaticRetries = useRef(0);
   const recoveryRequested = useRef(false);
+  // Event listeners read the check's live phase, not a render's closed-over
+  // state: a foreground or network signal can arrive while a check is still in
+  // flight, or after it failed but before its listeners re-register.
+  const checkPhase = useRef<'checking' | 'unavailable' | 'settled'>('checking');
+  // A recovery signal received during a check that then fails starts one more
+  // attempt; otherwise the last automatic retry would swallow it and leave the
+  // outage on screen until a manual Retry.
+  const recoverAfterCheck = useRef(false);
   const retry = useCallback(() => {
     if (recoveryRequested.current) return;
     recoveryRequested.current = true;
@@ -38,11 +46,14 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   }, []);
   useEffect(() => {
     recoveryRequested.current = false;
+    checkPhase.current = 'checking';
     // The rendered auth status/retry UI must remain visible while the network waits.
     void hideSplash();
     let ignoreCheckResult = false;
     const onAuthLost = () => {
       ignoreCheckResult = true;
+      checkPhase.current = 'settled';
+      recoverAfterCheck.current = false;
       localStorage.removeItem('mitzo_auth_token');
       setAuth('denied');
     };
@@ -64,6 +75,8 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
     restoreCookieAuthentication()
       .then((authenticated) => {
         if (ignoreCheckResult) return;
+        checkPhase.current = 'settled';
+        recoverAfterCheck.current = false;
         setAuth(authenticated ? 'ok' : 'denied');
         if (authenticated) {
           const token = localStorage.getItem('mitzo_auth_token');
@@ -71,14 +84,22 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
         }
       })
       .catch(() => {
-        if (!ignoreCheckResult) setAuth('unavailable');
+        if (ignoreCheckResult) return;
+        checkPhase.current = 'unavailable';
+        if (recoverAfterCheck.current) {
+          recoverAfterCheck.current = false;
+          automaticRetries.current = 0;
+          retry();
+          return;
+        }
+        setAuth('unavailable');
       });
     return () => {
       ignoreCheckResult = true;
       window.removeEventListener(AUTH_LOST_EVENT, onAuthLost);
       window.removeEventListener(AUTH_RESTORED_EVENT, onAuthRestored);
     };
-  }, [attempt]);
+  }, [attempt, retry]);
   useEffect(() => {
     if (auth === 'ok') automaticRetries.current = 0;
     if (auth !== 'unavailable') return;
@@ -93,9 +114,14 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   }, [auth, retry]);
   useEffect(() => {
     const recover = (event: Event) => {
-      if (auth !== 'unavailable') return;
       // The native signal already proves foreground; browser visibility can lag.
       if (event.type !== APP_FOREGROUND_EVENT && document.visibilityState !== 'visible') return;
+      if (checkPhase.current === 'checking') {
+        // Coalesced: at most one further attempt, and only if this check fails.
+        recoverAfterCheck.current = true;
+        return;
+      }
+      if (checkPhase.current !== 'unavailable') return;
       automaticRetries.current = 0;
       retry();
     };
@@ -107,7 +133,7 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
       window.removeEventListener('online', recover);
       document.removeEventListener('visibilitychange', recover);
     };
-  }, [auth, retry]);
+  }, [retry]);
   if (auth === 'denied')
     return (
       <Navigate
