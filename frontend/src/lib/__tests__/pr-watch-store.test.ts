@@ -73,6 +73,159 @@ describe('describePrMonitor', () => {
     });
   });
 
+  it('shows a standing Watch whose wake login lapsed as Expired with Renew, never as On', () => {
+    // The incident: the reference has no expiry, but the login it wakes the
+    // chat under ended, so wakes were blocked while the control said "On".
+    const lapsed = prProjectionFixture({ now });
+    lapsed.watchOwnerExpiresAt = now - 1;
+    const status = describePrMonitor(lapsed, now);
+    expect(status.watch).toMatchObject({ state: 'expired', label: 'Expired' });
+    expect(status.watch.detail).toMatch(/Renew watch/);
+    expect(status.watchAction).toEqual({ kind: 'renew', label: 'Renew watch' });
+    expect(status.needsYouReason).toBe(status.watch.detail);
+    // Older servers without the owner expiry: the blocked wake receipt says so.
+    const blocked = prProjectionFixture({ now });
+    blocked.delivery = {
+      id: 'wake-2',
+      commandId: null,
+      eventIds: ['a'.repeat(64)],
+      headSha: PR_FIXTURE_HEAD,
+      generation: 2,
+      state: 'blocked',
+      reason: 'authority_expired',
+      createdAt: now - 1000,
+      updatedAt: now,
+    };
+    expect(describePrMonitor(blocked, now).watchAction.kind).toBe('renew');
+    // Renewed: a current owner expiry wins over the stale blocked receipt.
+    blocked.watchOwnerExpiresAt = now + 3_600_000;
+    expect(describePrMonitor(blocked, now).watch.state).toBe('on');
+  });
+
+  it('never asks to renew a Watch whose PR another chat now watches live', () => {
+    // mitzo-core#60: the retired owner's lapsed Watch said "Expired · Renew"
+    // and needs-you while the new owner's Watch was On the whole time.
+    const lapsed = prProjectionFixture({ now });
+    lapsed.watchOwnerCurrent = false;
+    lapsed.coveredBy = {
+      conversationId: 'new-owner',
+      subscriptionId: '1f0e6c0a-6b1e-4c4f-9a57-0f6b8f0a2c11',
+    };
+    const covered = describePrMonitor(lapsed, now);
+    expect(covered.watch).toMatchObject({ state: 'superseded', label: 'Watched in another chat' });
+    expect(covered.watchAction).toEqual({ kind: 'none', label: 'Watched in another chat' });
+    expect(covered.needsYou).toBe(false);
+    expect(covered.attention).toBe('stopped');
+    expect(summarizePrMonitors([covered])).toMatchObject({ watched: 0, needsYou: 0 });
+    // A connection-lost Watch covered by another chat is not offered Renew either.
+    const lost = prProjectionFixture({ now });
+    lost.subscription.lifecycle = 'unavailable';
+    lost.diagnostic = { code: 'connection_unavailable', stage: 'read', nextRefreshAt: null };
+    lost.coveredBy = lapsed.coveredBy;
+    expect(describePrMonitor(lost, now)).toMatchObject({
+      watch: { state: 'superseded' },
+      needsYou: false,
+    });
+    // Retired when another chat took the PR over: says so, never "Stopped".
+    const retired = prProjectionFixture({ now });
+    retired.subscription.lifecycle = 'paused';
+    retired.watchRevokedAt = now - 1000;
+    retired.supersededBy = { conversationId: 'new-owner', at: now - 1000 };
+    expect(describePrMonitor(retired, now)).toMatchObject({
+      watch: { state: 'superseded' },
+      watchAction: { kind: 'none' },
+      needsYou: false,
+      attention: 'stopped',
+    });
+    // Not covered: still Expired with Renew.
+    lapsed.coveredBy = null;
+    expect(describePrMonitor(lapsed, now).watchAction.kind).toBe('renew');
+  });
+
+  it('names how long a refresh waits for GitHub quota', () => {
+    const delayed = prProjectionFixture({ now });
+    delayed.refreshState = 'quota_delayed';
+    delayed.diagnostic = { code: 'quota_delayed', stage: 'read', nextRefreshAt: now + 4 * 60_000 };
+    expect(describePrMonitor(delayed, now).freshness.detail).toBe(
+      'Refresh is waiting for its GitHub quota (next try in 4 min).',
+    );
+  });
+
+  it('treats a revoked but unexpired owner login as Expired, and keeps the evidence fresh', () => {
+    // Logout or passphrase rotation revokes the login before its expiry; the
+    // server reports it with delivery's own check.
+    const revoked = prProjectionFixture({ now });
+    revoked.watchOwnerExpiresAt = now + 3_600_000;
+    revoked.watchOwnerCurrent = false;
+    const status = describePrMonitor(revoked, now);
+    expect(status.watch.state).toBe('expired');
+    expect(status.watchAction.kind).toBe('renew');
+    // Only wakes lapsed: GitHub is still observed, so freshness is its own.
+    expect(status.freshness.state).toBe('current');
+    expect(status.needsYouReason).toBe(status.watch.detail);
+    // Current owner: On, even with an older blocked receipt.
+    revoked.watchOwnerCurrent = true;
+    revoked.delivery = {
+      id: 'wake-3',
+      commandId: null,
+      eventIds: ['a'.repeat(64)],
+      headSha: PR_FIXTURE_HEAD,
+      generation: 2,
+      state: 'blocked',
+      reason: 'authority_expired',
+      createdAt: now - 1000,
+      updatedAt: now,
+    };
+    expect(describePrMonitor(revoked, now).watch.state).toBe('on');
+    // A bounded Watch reference that itself expired is not observed any more.
+    const ended = describePrMonitor(prProjectionFixture({ now, watch: 'expired' }), now);
+    expect(ended.freshness.state).toBe('stale');
+    // A legacy bounded Watch (reference with an expiry) whose login was revoked
+    // before that expiry is no longer observed either: its retained evidence
+    // and authority_unavailable diagnostic never read as Current or Blocked.
+    const bounded = prProjectionFixture({ now });
+    bounded.subscription.watch = { ...bounded.subscription.watch!, expiresAt: now + 3_600_000 };
+    bounded.watchOwnerCurrent = false;
+    bounded.refreshState = 'blocked';
+    bounded.diagnostic = { code: 'authority_unavailable', stage: 'read', nextRefreshAt: null };
+    const legacy = describePrMonitor(bounded, now);
+    expect(legacy.watch.state).toBe('expired');
+    expect(legacy.watchAction.kind).toBe('renew');
+    expect(legacy.freshness.state).toBe('stale');
+    expect(legacy.attention).not.toBe('failing');
+  });
+
+  it('names the Watch action, never the state, for every control state', () => {
+    const action = (p: ReturnType<typeof prProjectionFixture>) =>
+      describePrMonitor(p, now).watchAction;
+    expect(action(prProjectionFixture({ now }))).toEqual({
+      kind: 'stop',
+      label: 'Stop watching',
+    });
+    expect(action(prProjectionFixture({ now, watch: 'off' }))).toEqual({
+      kind: 'start',
+      label: 'Watch this PR',
+    });
+    const stopped = prProjectionFixture({ now, watch: 'revoked' });
+    stopped.watchRevokedAt = now - 1000;
+    expect(action(stopped)).toEqual({ kind: 'start', label: 'Watch this PR' });
+    expect(action(prProjectionFixture({ now, watch: 'expired' }))).toEqual({
+      kind: 'renew',
+      label: 'Renew watch',
+    });
+    expect(action(prProjectionFixture({ now, watch: 'paused' }))).toEqual({
+      kind: 'stop',
+      label: 'Stop watching',
+    });
+    const stopping = prProjectionFixture({ now });
+    stopping.revocationPending = {
+      requestId: 'r',
+      expectedRevision: 3,
+      expectedAuthorityRevision: 1,
+    } as never;
+    expect(action(stopping)).toEqual({ kind: 'none', label: 'Stopping…' });
+  });
+
   it('accepts a standing v008 Watch (expiresAt null) on the wire and shows it on', () => {
     const p = prProjectionFixture({ now });
     expect(p.subscription.watch?.expiresAt).toBeNull();
@@ -127,7 +280,7 @@ describe('describePrMonitor', () => {
     const stopping = Object.assign(prProjectionFixture({ now }), {
       revocationPending: { requestId: 'stop-1', expectedRevision: 3, expectedAuthorityRevision: 1 },
     });
-    expect(describePrMonitor(stopping, now).freshness.detail).not.toMatch(/Tap Watch/);
+    expect(describePrMonitor(stopping, now).freshness.detail).not.toMatch(/Watch this PR/);
   });
 
   it('surfaces dependency and stale states instead of healthy status', () => {

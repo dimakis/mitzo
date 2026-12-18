@@ -11,7 +11,7 @@ import type { ToolTier } from './tool-tiers.js';
 import { isDeepStrictEqual } from 'node:util';
 import { recordPermissionAudit } from './permission-audit.js';
 import { createLogger } from './logger.js';
-import { expiredApprovalResult } from './approval-outcome.js';
+import { expiredApprovalResult, type ApprovalPermissionResult } from './approval-outcome.js';
 export { PERMISSION_EXPIRED_MESSAGE } from './approval-outcome.js';
 const log = createLogger('permissions');
 
@@ -44,7 +44,14 @@ const pending = new Map<string, PendingEntry>();
 
 export type PermissionLifecycleEvent =
   | { type: 'requested'; request: PermissionRequest }
-  | { type: 'resolved'; permId: string; resolution: 'allowed' | 'denied' | 'expired' };
+  | {
+      type: 'resolved';
+      permId: string;
+      resolution: 'allowed' | 'denied' | 'expired';
+      /** Cancellation (stop, takeover) also reports `expired`; this tells it
+       * apart from a missed deadline. Present only when true. */
+      cancelled?: true;
+    };
 const lifecycleListeners = new Set<(event: PermissionLifecycleEvent) => void>();
 export function onPermissionLifecycle(
   listener: (event: PermissionLifecycleEvent) => void,
@@ -251,11 +258,11 @@ function applyPendingResult(
       : behavior === 'deny'
         ? 'denied'
         : 'allowed');
-  notifyLifecycle({
-    type: 'resolved',
-    permId,
-    resolution: outcome === 'cancelled' ? 'expired' : outcome,
-  });
+  notifyLifecycle(
+    outcome === 'cancelled'
+      ? { type: 'resolved', permId, resolution: 'expired', cancelled: true }
+      : { type: 'resolved', permId, resolution: outcome },
+  );
   auditResolution(entry, permId, outcome, decision);
 }
 
@@ -421,7 +428,12 @@ export function dismissReviewedTelosSourcePermission(
 export function removePending(permId: string, outcome: 'expired' | 'cancelled' = 'expired') {
   const entry = pending.get(permId);
   if (entry && pending.delete(permId)) {
-    notifyLifecycle({ type: 'resolved', permId, resolution: 'expired' });
+    notifyLifecycle({
+      type: 'resolved',
+      permId,
+      resolution: 'expired',
+      ...(outcome === 'cancelled' ? { cancelled: true as const } : {}),
+    });
     auditResolution(entry, permId, outcome);
   }
 }
@@ -454,17 +466,15 @@ export function denyPendingBySession(sessionId: string): number {
   for (const [permId, entry] of pending) {
     if (entry.sessionId === sessionId) {
       pending.delete(permId);
-      applyPendingResult(
-        entry,
-        permId,
-        {
-          behavior: 'deny',
-          message: 'Session taken over by another device',
-          decisionClassification: 'user_reject',
-        },
-        undefined,
-        'cancelled',
-      );
+      // Not the operator's decision on this card: name it so wrappers do not
+      // report it as an operator denial.
+      const takeover: ApprovalPermissionResult = {
+        behavior: 'deny',
+        message: 'Session taken over by another device',
+        decisionClassification: 'user_reject',
+        denialCause: 'session_takeover',
+      };
+      applyPendingResult(entry, permId, takeover, undefined, 'cancelled');
       denied++;
     }
   }

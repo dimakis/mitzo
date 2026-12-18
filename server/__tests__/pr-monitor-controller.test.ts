@@ -4,8 +4,8 @@ import { EventStore } from '../../packages/protocol/src/event-store.js';
 import { createPrMonitorController } from '../pr-monitor-controller.js';
 import { createPrBranchDiscovery, PR_DISCOVERY_SCAN_MS } from '../pr-monitor-branch-discovery.js';
 import { createPrWatchCoverage } from '../pr-watch-coverage.js';
-import { createInteractiveAuth } from '../interactive-auth-core.js';
-import type { PrMonitorSubscription } from '@mitzo/protocol';
+import { authLoginRef, createInteractiveAuth } from '../interactive-auth-core.js';
+import { describePrMonitor, type PrMonitorSubscription } from '@mitzo/protocol';
 import express from 'express';
 import request from 'supertest';
 import { capabilityFixture } from './fixtures/session-capabilities.js';
@@ -16,6 +16,36 @@ import { SessionPromptService } from '../session-prompt-service.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { SeatStore } from '../seat-store.js';
+import { createSeatPrFeed } from '../seat-pr-feed.js';
+
+/** PR Watch warnings, recorded while still written through the real logger. */
+const prMonitorWarn = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
+vi.mock('../logger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../logger.js')>();
+  return {
+    ...actual,
+    createLogger: (module: string) => {
+      const logger = actual.createLogger(module);
+      if (module !== 'pr-monitor') return logger;
+      return {
+        ...logger,
+        warn: (message: string, ctx?: Record<string, unknown>) => {
+          prMonitorWarn.calls.push({ message, ...ctx });
+          logger.warn(message, ctx);
+        },
+        info: (message: string, ctx?: Record<string, unknown>) => {
+          prMonitorWarn.calls.push({ message, level: 'info', ...ctx });
+          logger.info(message, ctx);
+        },
+        error: (message: string, ctx?: Record<string, unknown>) => {
+          prMonitorWarn.calls.push({ message, level: 'error', ...ctx });
+          logger.error(message, ctx);
+        },
+      };
+    },
+  };
+});
 
 const connectionId = '9c6bb0d4-081f-4f55-86f8-60c703452053';
 const head = 'a'.repeat(40),
@@ -31,6 +61,7 @@ afterEach(() => {
 async function fixture(
   path = ':memory:',
   extra: Partial<Parameters<typeof createPrMonitorController>[0]> = {},
+  settings: { maxAgeHours?: number } = {},
 ) {
   let store = new EventStore(path);
   stores.push(store);
@@ -39,7 +70,7 @@ async function fixture(
     createInteractiveAuth({
       passphrase: 'offline-passphrase',
       secret: 'offline-secret-longer-than-thirty-two-characters',
-      maxAgeHours: 1,
+      maxAgeHours: settings.maxAgeHours ?? 1,
       cookieName: 'offline',
     });
   let auth = newAuth();
@@ -116,8 +147,11 @@ async function fixture(
       },
       // The registered connection, plus a second identical one under its own ID
       // so auto-start can see an ambiguous repository match.
-      connection: (id) =>
-        id === secondConnectionId ? { ...connection, id: secondConnectionId } : connection,
+      connection: (id) => {
+        if (connectionBusy) throw Error('connection_busy');
+        if (connectionFailure) throw connectionFailure;
+        return id === secondConnectionId ? { ...connection, id: secondConnectionId } : connection;
+      },
       auth: {
         hasPersistentRevocationAuthority: auth.hasPersistentRevocationAuthority,
         isInteractive: auth.isAuthenticatedOperatorSessionId,
@@ -127,11 +161,16 @@ async function fixture(
       eligibleAuthors: ['owner'],
       ownerLogin: (conversationId) => (conversationId === 'chat' && ownerKnown ? login : undefined),
       connectionIds: () => connectionIds,
+      connectionAudit: () => audit,
       ...extra,
     });
   const secondConnectionId = randomUUID();
   let ownerKnown = true;
+  let connectionBusy = false;
+  let connectionFailure: Error | undefined;
   let connectionIds = [connectionId];
+  /** The connection's audit trail, as ConnectionStore.audit returns it. */
+  const audit: Array<{ revision: number; operation: string; outcome: string }> = [];
   let controller = makeController();
   const input = {
     requestId: 'register',
@@ -178,8 +217,39 @@ async function fixture(
     forgetOwner: () => {
       ownerKnown = false;
     },
+    /** extendGithubRepositories: one repository added, revision + 1, audited. */
+    addRepository: (repository: string) => {
+      const repositories = connection.publicConfig.allowedRepositories as string[];
+      connection = {
+        ...connection,
+        revision: connection.revision + 1,
+        publicConfig: { allowedRepositories: [...repositories, repository] },
+      };
+      audit.push({
+        revision: connection.revision,
+        operation: 'github_repository',
+        outcome: 'added',
+      });
+    },
+    /** Any other audited change (assignment, rotation, re-verification). */
+    changeConnection: (operation: string, outcome = 'success') => {
+      connection = { ...connection, revision: connection.revision + 1 };
+      audit.push({ revision: connection.revision, operation, outcome });
+    },
     setConnectionIds: (ids: string[]) => {
       connectionIds = ids;
+    },
+    /** A transient outage of the same connection (no revision change). */
+    setConnectionStatus: (status: string) => {
+      connection = { ...connection, status } as typeof connection;
+    },
+    /** A Connections change in progress (assignment, probe or candidate). */
+    setConnectionBusy: (busy: boolean) => {
+      connectionBusy = busy;
+    },
+    /** The connection port itself fails unexpectedly (e.g. a store I/O error). */
+    setConnectionFailure: (error: Error | undefined) => {
+      connectionFailure = error;
     },
     /** Replace the connection's repository scope (a Connections change). */
     setScope: (repositories: string[]) => {
@@ -258,6 +328,85 @@ it('registers a canonical PR and starts standing read-only Watch at once without
   expect(view.counters.modelTurns).toBe(0);
   await f.controller.close();
 });
+it('reports the Watch owner login as delivery sees it: expiry, revocation before expiry, and renewal', async () => {
+  const f = await fixture();
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const id = registered.projection.subscription.id;
+  const projection = () =>
+    f.controller.cachedOverview(() => true).find((r) => r.projection.subscription.id === id)!
+      .projection;
+  expect(projection()).toMatchObject({
+    watchOwnerExpiresAt: f.login.expiresAt,
+    watchOwnerCurrent: true,
+  });
+  expect(describePrMonitor(projection(), Date.now()).watchAction.kind).toBe('stop');
+  // Logged out before the login expires: wakes are refused (authority_expired),
+  // so the Watch must read Expired with Renew, not On.
+  f.auth.revokeAuthSession(f.login);
+  expect(projection()).toMatchObject({
+    watchOwnerExpiresAt: f.login.expiresAt,
+    watchOwnerCurrent: false,
+  });
+  expect(f.login.expiresAt).toBeGreaterThan(Date.now());
+  const lapsed = describePrMonitor(projection(), Date.now());
+  expect(lapsed.watch.state).toBe('expired');
+  expect(lapsed.watchAction).toEqual({ kind: 'renew', label: 'Renew watch' });
+  // Renew under a current login: the owner moves to it and is current again.
+  const renewed = (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  const s = projection().subscription;
+  f.controller.consent.startStanding(renewed, {
+    requestId: 'renew-1',
+    conversationId: 'chat',
+    subscriptionId: id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: s.watch!.revision,
+    grantedBy: 'operator',
+  });
+  expect(projection()).toMatchObject({
+    watchOwnerExpiresAt: renewed.expiresAt,
+    watchOwnerCurrent: true,
+  });
+  expect(describePrMonitor(projection(), Date.now()).watch.state).toBe('on');
+  await f.controller.close();
+});
+it('exposes no Watch owner for a subscription without a Watch', async () => {
+  const f = await fixture();
+  f.store.prMonitor.create('bare', {
+    version: 1,
+    id: randomUUID(),
+    revision: 1,
+    operatorId: 'ordinary:user',
+    conversationId: 'chat',
+    github: {
+      connectionId,
+      identityRevision: '1',
+      principalId: 'github:42',
+      repositoryId: 'repo-node',
+      prNodeId: 'other-pr-node',
+      owner: 'owner',
+      name: 'repo',
+      pr: 8,
+    },
+    execution: f.execution,
+    head: null,
+    watch: null,
+    autoFix: null,
+    merge: null,
+    lifecycle: 'paused',
+    lastAttemptAt: null,
+    lastSuccessfulRefreshAt: null,
+    nextRefreshAt: null,
+    snapshotRevision: 0,
+    eligibilityRevision: 0,
+    eligibilityDigest: 'a'.repeat(64),
+  });
+  const bare = f.controller
+    .cachedOverview(() => true)
+    .find((r) => r.projection.subscription.github.pr === 8)!.projection;
+  expect(bare.watchOwnerExpiresAt).toBeNull();
+  expect(bare.watchOwnerCurrent).toBeUndefined();
+  await f.controller.close();
+});
 it('does not restart a stopped Watch when the same registration is retried', async () => {
   const f = await fixture();
   const registered = await f.controller.register(f.login, 'chat', f.input);
@@ -311,6 +460,166 @@ it('auto-watches a PR the chat agent published under its owner login, once acros
   expect(f.store.prMonitor.read('ordinary:user', 'chat', s.id).subscription.lifecycle).toBe(
     'paused',
   );
+  await f.controller.close();
+});
+it('retires the former owner when another chat pushes the PR, and resumes it on its own next push', async () => {
+  const holder: { login?: Awaited<ReturnType<typeof fixture>>['login'] } = {};
+  const f = await fixture(':memory:', { ownerLogin: () => holder.login });
+  holder.login = f.login;
+  f.store.upsertSession({ sessionId: 'chat2' });
+  const pr = { repository: 'owner/repo', pr: 7 };
+  const a = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
+  await f.controller.reconcileDue();
+  const b = await f.controller.autoRegister({ conversationId: 'chat2', ...pr });
+  expect(b.started).toBe(true);
+  const view = (chat: string) => f.controller.list(holder.login!, chat)[0];
+  const status = (chat: string) => describePrMonitor(view(chat), Date.now());
+  // The former owner neither takes wakes nor asks the operator for anything.
+  expect(view('chat').supersededBy?.conversationId).toBe('chat2');
+  expect(status('chat')).toMatchObject({
+    watch: { state: 'superseded' },
+    watchAction: { kind: 'none' },
+    needsYou: false,
+    attention: 'stopped',
+  });
+  expect(status('chat2').watch.state).toBe('on');
+  // #1650's renewal pass (each tick) never revives the retired Watch, even
+  // with the former owner's login lapsed and the operator signed in.
+  f.auth.revokeAuthSession(f.login);
+  const fresh = (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  holder.login = fresh;
+  const renewal = f.controller.renewWatches();
+  expect([...renewal.rebound, ...renewal.resumed]).not.toContain(a.subscriptionId);
+  expect(f.store.prMonitor.authority(a.subscriptionId, 'pr-watch')?.revokedAt).not.toBeNull();
+  expect(f.store.prMonitor.read('ordinary:user', 'chat', a.subscriptionId)).toMatchObject({
+    supersededBy: { conversationId: 'chat2' },
+    subscription: { lifecycle: 'paused' },
+  });
+  // One shared observation: the new owner sees the head read under the old one.
+  expect(view('chat2').snapshot?.headSha).toBe(head);
+  // The former owner pushing again makes it the owner again.
+  expect(await f.controller.autoRegister({ conversationId: 'chat', ...pr })).toEqual({
+    subscriptionId: a.subscriptionId,
+    started: true,
+  });
+  expect(status('chat').watch.state).toBe('on');
+  expect(status('chat2').watch.state).toBe('superseded');
+  await f.controller.close();
+});
+it('retires lapsed former-owner Watches from stored state under the newest live owner only', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const signIn = async () =>
+    (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  const watch = async (
+    chat: string,
+    auth: Awaited<ReturnType<typeof signIn>>,
+    grantedBy: 'agent-publish' | 'operator',
+  ) => {
+    f.store.upsertSession({ sessionId: chat });
+    now += 1000;
+    const registered = await f.controller.register(
+      auth,
+      chat,
+      { ...f.input, requestId: `register-${chat}` },
+      grantedBy,
+    );
+    return registered.projection.subscription.id;
+  };
+  const view = (chat: string, id: string) => f.store.prMonitor.read('ordinary:user', chat, id);
+  const [la, ld] = [await signIn(), await signIn()];
+  const a = await watch('chatA', la, 'agent-publish');
+  const d = await watch('chatD', ld, 'operator');
+  f.auth.revokeAuthSession(la);
+  f.auth.revokeAuthSession(ld);
+  // Every Watch of the PR is lapsed: no live owner, so nothing is retired.
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  const [lb, lc] = [await signIn(), await signIn()];
+  const b = await watch('chatB', lb, 'agent-publish');
+  const c = await watch('chatC', lc, 'agent-publish');
+  expect(f.controller.retireLapsedFormerOwners()).toBe(1);
+  // Only the lapsed agent-publish Watch goes, to the most recently granted owner.
+  expect(view('chatA', a)).toMatchObject({
+    supersededBy: { conversationId: 'chatC' },
+    subscription: { lifecycle: 'paused' },
+  });
+  // Live owners stay (which one owns the PR is not known from stored state),
+  // and an operator-granted Watch is the operator's, lapsed or not.
+  for (const [chat, id] of [
+    ['chatB', b],
+    ['chatC', c],
+    ['chatD', d],
+  ] as const) {
+    expect(view(chat, id).supersededBy ?? null).toBeNull();
+    expect(f.store.prMonitor.authority(id, 'pr-watch')?.revokedAt).toBeNull();
+  }
+  expect(view('chatB', b).subscription.lifecycle).toBe('watching');
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  // One PR's failure is logged and never stops the pass.
+  prMonitorWarn.calls.length = 0;
+  vi.spyOn(f.store.prMonitor, 'samePrWatches').mockImplementationOnce(() => {
+    throw Error('storage_failed');
+  });
+  expect(f.controller.retireLapsedFormerOwners()).toBe(0);
+  expect(prMonitorWarn.calls).toContainEqual(
+    expect.objectContaining({
+      level: 'error',
+      code: 'pr_watch_retire_failed',
+      cause: 'storage_failed',
+      repository: 'owner/repo',
+      pr: 7,
+    }),
+  );
+  await f.controller.close();
+});
+it('shows a lapsed operator Watch covered by another chat as watched elsewhere, never Renew', async () => {
+  const f = await fixture();
+  f.store.upsertSession({ sessionId: 'chat2' });
+  const other = (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+  // The operator watches the PR in chat (not an owner push, so never retired).
+  const registered = await f.controller.register(f.login, 'chat', f.input);
+  const owners = { chat2: other };
+  const controller = createPrMonitorController({
+    eventStore: f.store,
+    execution: () => f.execution,
+    connection: () => ({
+      id: connectionId,
+      ownerId: 'operator',
+      templateId: 'github-readonly',
+      status: 'active',
+      revision: 1,
+      identity: 'owner',
+      verifiedAt: 1,
+      archivedAt: null,
+      desiredAccountIds: ['a'],
+      publicConfig: { allowedRepositories: ['owner/repo'] },
+      label: 'GitHub read-only',
+    }),
+    auth: {
+      hasPersistentRevocationAuthority: f.auth.hasPersistentRevocationAuthority,
+      isInteractive: f.auth.isAuthenticatedOperatorSessionId,
+      isLoginCurrent: (a) => a.expiresAt > Date.now() && !f.auth.isSessionRevoked(a),
+    },
+    read: f.read,
+    eligibleAuthors: ['owner'],
+    ownerLogin: (id) => owners[id as 'chat2'],
+    connectionIds: () => [connectionId],
+  });
+  await controller.autoRegister({ conversationId: 'chat2', repository: 'owner/repo', pr: 7 });
+  // chat's login ends (logout on that device); chat2's Watch is live.
+  f.auth.revokeAuthSession(f.login);
+  const covered = controller.list(other, 'chat')[0];
+  expect(covered.subscription.id).toBe(registered.projection.subscription.id);
+  expect(covered.coveredBy?.conversationId).toBe('chat2');
+  expect(covered.supersededBy ?? null).toBeNull();
+  expect(describePrMonitor(covered, Date.now())).toMatchObject({
+    watch: { state: 'superseded' },
+    watchAction: { kind: 'none' },
+    needsYou: false,
+  });
+  expect(controller.list(other, 'chat2')[0].coveredBy).toBeNull();
+  await controller.close();
   await f.controller.close();
 });
 it('auto-watches the open PR of a natively pushed branch through one shared-quota lookup', async () => {
@@ -929,5 +1238,909 @@ it('attaches the queue-owned wake receipt to list and registration projections, 
   const absent = f.controller.list(f.login, 'chat')[0]!;
   expect(absent).not.toHaveProperty('delivery');
   expect(absent.counters).not.toHaveProperty('wakes');
+  await f.controller.close();
+});
+
+/** Several chats watching the same PR through one connection (revision 1). */
+async function watchedInChats(f: Awaited<ReturnType<typeof fixture>>, chats: string[]) {
+  const ids: Array<[string, string]> = [];
+  for (const chat of chats) {
+    f.store.upsertSession({ sessionId: chat });
+    const registered = await f.controller.register(f.login, chat, {
+      ...f.input,
+      requestId: `register-${chat}`,
+    });
+    ids.push([chat, registered.projection.subscription.id]);
+  }
+  return ids;
+}
+/** Observe every due subscription (the store hands out two per tick). */
+async function observeAll(f: Awaited<ReturnType<typeof fixture>>, rounds = 3) {
+  for (let i = 0; i < rounds; i++) await f.controller.reconcileDue();
+}
+it('keeps every Watch on a connection live when a repository is added to it, and Renew still works', async () => {
+  // The observer keeps the Date.now it was built with: mock it first.
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const ids = await watchedInChats(f, ['chat', 'chat2', 'chat3']);
+  await observeAll(f);
+  // The deploy-9 incident: one repository added to the shared connection.
+  f.addRepository('owner/other');
+  const result = f.controller.reconcileConnectionScope('scope_extended', connectionId);
+  expect(result.repinned.sort()).toEqual(ids.map(([, id]) => id).sort());
+  expect(result.refused).toEqual([]);
+  expect(result.resumed).toEqual([]);
+  for (const [chat, id] of ids) {
+    const view = f.store.prMonitor.read('ordinary:user', chat, id);
+    expect(view.subscription).toMatchObject({
+      lifecycle: 'watching',
+      github: { identityRevision: '2' },
+      watch: { revision: 2 },
+    });
+    expect(f.store.prMonitor.authority(id, 'pr-watch')).toMatchObject({
+      revision: 2,
+      revokedAt: null,
+      expiresAt: null,
+      scope: { connectionId, connectionRevision: '2' },
+    });
+  }
+  // Observation continues on the new revision.
+  now += 20 * 60_000;
+  f.read.mockClear();
+  await observeAll(f);
+  expect(f.read).toHaveBeenCalled();
+  for (const [chat, id] of ids)
+    expect(f.store.prMonitor.read('ordinary:user', chat, id)).toMatchObject({
+      refreshState: 'current',
+      diagnostic: null,
+      subscription: { lifecycle: 'watching' },
+    });
+  // Renew is admitted under the current connection (no scope_changed).
+  const [chat, id] = ids[0]!;
+  const s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  expect(
+    f.controller.consent.startStanding(f.login, {
+      requestId: 'renew-after-add',
+      conversationId: chat,
+      subscriptionId: id,
+      expectedRevision: s.revision,
+      expectedAuthorityRevision: s.watch!.revision,
+      grantedBy: 'operator',
+    }),
+  ).toMatchObject({ revision: 3, scope: { connectionRevision: '2' } });
+  // Idempotent: nothing left to re-pin.
+  expect(f.controller.reconcileConnectionScope('scope_extended', connectionId)).toEqual({
+    repinned: [],
+    resumed: [],
+    refused: [],
+  });
+  await f.controller.close();
+});
+it('resumes a Watch stranded by an earlier repository addition at startup', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  // Added before this release (no re-pin): the next observation strands it.
+  f.addRepository('owner/other');
+  f.addRepository('owner/third');
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  const stranded = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(stranded.subscription.lifecycle).toBe('unavailable');
+  expect(stranded.diagnostic).toMatchObject({
+    code: 'connection_unavailable',
+    cause: 'connection_revision_changed',
+  });
+  // The UI names the cause instead of offering a Renew that cannot work, and
+  // keeps Stop so the operator can still revoke the Watch.
+  const lost = describePrMonitor(f.controller.cachedOverview(() => true)[0]!.projection, now);
+  expect(lost.watch).toMatchObject({ state: 'unavailable', label: 'Connection changed' });
+  expect(lost.watchAction.kind).toBe('stop');
+  expect(lost.needsYouReason).toContain('Connections');
+  const result = f.controller.reconcileConnectionScope('startup');
+  expect(result).toEqual({ repinned: [id], resumed: [id], refused: [] });
+  expect(f.store.prMonitor.read('ordinary:user', chat, id)).toMatchObject({
+    diagnostic: null,
+    failureCount: 0,
+    subscription: { lifecycle: 'watching', github: { identityRevision: '3' } },
+  });
+  f.read.mockClear();
+  await observeAll(f, 1);
+  expect(f.read).toHaveBeenCalled();
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).refreshState).toBe('current');
+  await f.controller.close();
+});
+// Incident pr-watch-dropped-on-connection-scope-change-2026-12-15: adding a
+// repository stranded every Watch of the shared connection and the Merge queue
+// closed the rows of PRs that were still open.
+it('keeps an open PR’s Merge queue row through a repository addition, strand and re-pin', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const dir = mkdtempSync(join(tmpdir(), 'pr-watch-scope-queue-'));
+  directories.push(dir);
+  const seats = new SeatStore(join(dir, 'seats.db'), () => now);
+  try {
+    seats.seedDefaultSeats();
+    seats.registerWorker({
+      seatId: 'mitzo',
+      chatId: 'chat',
+      role: 'implementer',
+      requestId: randomUUID(),
+    });
+    const feed = createSeatPrFeed({ seats });
+    const f = await fixture(':memory:', { published: (view) => feed.observed(view) });
+    const row = () => seats.ledger('mitzo', 'merge_queue').entries[0];
+    const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+    await observeAll(f, 1);
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat', pr: { number: 7 } });
+    // The repository is added and an observation runs before the re-pin.
+    f.addRepository('owner/other');
+    now += 20 * 60_000;
+    await observeAll(f, 1);
+    expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe(
+      'unavailable',
+    );
+    // The open PR keeps its row, as watch-lost and never gate-ready.
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat', gateReady: false });
+    expect(row()?.data.gateLabel).toMatch(/^PR Watch lost/);
+    // The re-pin resumes it and the next observation restores the row.
+    expect(f.controller.reconcileConnectionScope('scope_extended', connectionId)).toMatchObject({
+      resumed: [id],
+    });
+    now += 20 * 60_000;
+    await observeAll(f, 1);
+    expect(row()?.data).toMatchObject({ ownerChatId: 'chat' });
+    expect(row()?.data.gateLabel).not.toMatch(/^PR Watch lost/);
+    await f.controller.close();
+  } finally {
+    seats.close();
+  }
+});
+it('still refuses a Watch whose connection changed by more than an added repository', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  f.addRepository('owner/other');
+  f.changeConnection('assign');
+  const refused = f.controller.reconcileConnectionScope('startup');
+  expect(refused).toEqual({
+    repinned: [],
+    resumed: [],
+    refused: [{ subscriptionId: id, connectionId, reason: 'non_additive_change' }],
+  });
+  // A repeated reconcile (a startup retry) reports the same refusal once.
+  const refusalWarnings = () =>
+    prMonitorWarn.calls.filter(
+      (c) => c.code === 'pr_watch_scope_repin_refused' && c.subscriptionId === id,
+    );
+  expect(refusalWarnings()).toHaveLength(1);
+  expect(f.controller.reconcileConnectionScope('startup').refused).toHaveLength(1);
+  expect(refusalWarnings()).toHaveLength(1);
+  // An unaudited revision (a gap in the trail) is refused too.
+  const g = await fixture();
+  const [[gChat, gId]] = (await watchedInChats(g, ['chat'])) as [[string, string]];
+  g.setScope(['owner/repo', 'owner/other']);
+  expect(g.controller.reconcileConnectionScope('startup').refused).toEqual([
+    { subscriptionId: gId, connectionId, reason: 'non_additive_change' },
+  ]);
+  expect(
+    g.store.prMonitor.read('ordinary:user', gChat, gId).subscription.github.identityRevision,
+  ).toBe('1');
+  await g.controller.close();
+  // The original strict check stands: observation stops and Renew is refused.
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  const view = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(view.subscription).toMatchObject({
+    lifecycle: 'unavailable',
+    github: { identityRevision: '1' },
+  });
+  expect(() =>
+    f.controller.consent.startStanding(f.login, {
+      requestId: 'renew-after-change',
+      conversationId: chat,
+      subscriptionId: id,
+      expectedRevision: view.subscription.revision,
+      expectedAuthorityRevision: view.subscription.watch!.revision,
+      grantedBy: 'operator',
+    }),
+  ).toThrow('connection_unavailable');
+  expect(f.store.prMonitor.authority(id, 'pr-watch')!.scope.connectionRevision).toBe('1');
+  // Stop stays available: the UI offers it, and revocation needs no connection.
+  expect(
+    describePrMonitor(f.controller.cachedOverview(() => true)[0]!.projection, now),
+  ).toMatchObject({ watch: { label: 'Connection changed' }, watchAction: { kind: 'stop' } });
+  f.controller.consent.revoke(f.login, {
+    requestId: 'stop-after-change',
+    conversationId: chat,
+    subscriptionId: id,
+    expectedRevision: view.subscription.revision,
+    expectedAuthorityRevision: view.subscription.watch!.revision,
+  });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')!.revokedAt).not.toBeNull();
+  await f.controller.close();
+});
+it('re-pins a stopped Watch without resuming it, so Watch this PR works after a repository is added', async () => {
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  let s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  f.controller.consent.revoke(f.login, {
+    requestId: 'stop',
+    conversationId: chat,
+    subscriptionId: id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: s.watch!.revision,
+  });
+  f.addRepository('owner/other');
+  expect(f.controller.reconcileConnectionScope('scope_extended', connectionId)).toEqual({
+    repinned: [id],
+    resumed: [],
+    refused: [],
+  });
+  s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  expect(s).toMatchObject({ lifecycle: 'paused', github: { identityRevision: '2' } });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toMatchObject({
+    revokedAt: expect.any(Number),
+    scope: { connectionRevision: '2' },
+  });
+  expect(
+    f.controller.consent.startStanding(f.login, {
+      requestId: 'watch-again',
+      conversationId: chat,
+      subscriptionId: id,
+      expectedRevision: s.revision,
+      expectedAuthorityRevision: s.watch!.revision,
+      grantedBy: 'operator',
+    }),
+  ).toMatchObject({ revokedAt: null, scope: { connectionRevision: '2' } });
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe('watching');
+  await f.controller.close();
+});
+
+/** A further real sign-in of the same operator (another device). */
+async function signIn(f: Awaited<ReturnType<typeof fixture>>) {
+  return (await f.auth.authenticateToken((await f.auth.login('offline-passphrase'))!))!;
+}
+/** The Watch row as the PR Watch UI and the agent PrStatus tool render it. */
+function watchState(f: Awaited<ReturnType<typeof fixture>>, now = Date.now()) {
+  return describePrMonitor(f.controller.cachedOverview(() => true)[0]!.projection, now).watch;
+}
+type Login = Awaited<ReturnType<typeof fixture>>['login'];
+it('renews a standing Watch whose sign-in ended under a current sign-in of the same operator, with no operator card', async () => {
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', { operatorLogin: () => signedIn.login });
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  const before = f.store.prMonitor.authority(id, 'pr-watch')!;
+  expect(before.issuer).toMatchObject({ realm: 'standing', authSessionId: f.login.id });
+  // The chat's own sign-in ends (expiry, logout on that device, rotation).
+  f.auth.revokeAuthSession(f.login);
+  expect(watchState(f)).toMatchObject({ state: 'expired', label: 'Expired' });
+  // Nobody signed in yet: it waits, says why once, and changes nothing.
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id, reason: 'owner_login_unavailable' }],
+  });
+  f.controller.renewWatches();
+  expect(
+    prMonitorWarn.calls.filter(
+      (c) => c.code === 'pr_watch_renew_waiting' && c.subscriptionId === id,
+    ),
+  ).toHaveLength(1);
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toEqual(before);
+  // Only an authenticated operator login (the verified `user` subject) counts:
+  // a session that the auth owner never authenticated is refused.
+  signedIn.login = { id: 'forged-or-other-subject', expiresAt: Date.now() + 3_600_000 };
+  expect(f.controller.renewWatches().waiting).toEqual([
+    { subscriptionId: id, reason: 'owner_login_unavailable' },
+  ]);
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toEqual(before);
+  expect(f.store.prMonitor.authorityAudit(id)).toEqual([]);
+  // The operator signs in again (any device): the Watch follows that sign-in.
+  const current = await signIn(f);
+  signedIn.login = current;
+  const s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  expect(f.controller.renewWatches()).toEqual({ rebound: [id], resumed: [], waiting: [] });
+  const after = f.store.prMonitor.authority(id, 'pr-watch')!;
+  expect(after).toEqual({
+    ...before,
+    revision: before.revision + 1,
+    issuer: { ...before.issuer, authSessionId: current.id, authExpiresAt: current.expiresAt },
+  });
+  // Audited durably with the Watch, both logins and the reason, and logged
+  // with hashed login references (never the session IDs).
+  expect(f.store.prMonitor.authorityAudit(id)).toEqual([
+    {
+      kind: 'watch_renewed',
+      subscriptionId: id,
+      conversationId: chat,
+      authorityId: before.id,
+      fromRevision: before.revision,
+      toRevision: after.revision,
+      reason: 'login_revoked',
+      trigger: 'tick',
+      fromIssuer: before.issuer,
+      toIssuer: after.issuer,
+      fromExpiresAt: null,
+      scope: before.scope,
+      at: expect.any(Number),
+    },
+  ]);
+  const renewedLog = prMonitorWarn.calls.find(
+    (c) => c.code === 'pr_watch_renewed' && c.subscriptionId === id,
+  );
+  expect(renewedLog).toMatchObject({
+    level: 'info',
+    reason: 'login_revoked',
+    trigger: 'tick',
+    fromLoginRef: authLoginRef(f.login.id),
+    toLoginRef: authLoginRef(current.id),
+    authorityId: before.id,
+    fromRevision: before.revision,
+    toRevision: after.revision,
+  });
+  expect(JSON.stringify(renewedLog)).not.toContain(current.id);
+  const renewed = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(renewed.subscription).toMatchObject({
+    lifecycle: 'watching',
+    watch: { id: before.id, revision: after.revision },
+    revision: s.revision + 1,
+  });
+  // Same scope, same baseline: evidence and pending events are kept, so the
+  // wakes that were blocked are delivered under the new watch revision.
+  expect(renewed.baselinePending).toBe(false);
+  expect(watchState(f)).toMatchObject({ state: 'on' });
+  // Idempotent.
+  expect(f.controller.renewWatches()).toEqual({ rebound: [], resumed: [], waiting: [] });
+  await f.controller.close();
+});
+it('prefers the chat’s own current sign-in when renewing a Watch', async () => {
+  const logins: { chat?: Login; newest?: Login } = {};
+  const f = await fixture(':memory:', {
+    operatorLogin: () => logins.newest,
+    ownerLogin: () => logins.chat,
+  });
+  const [[, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  f.auth.revokeAuthSession(f.login);
+  const own = await signIn(f);
+  logins.chat = own;
+  logins.newest = await signIn(f);
+  expect(f.controller.renewWatches().rebound).toEqual([id]);
+  expect(f.store.prMonitor.authority(id, 'pr-watch')!.issuer.authSessionId).toBe(own.id);
+  await f.controller.close();
+});
+it('never renews a stopped Watch or a Watch whose connection changed', async () => {
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', { operatorLogin: () => signedIn.login });
+  signedIn.login = await signIn(f);
+  const [[chat, id], [chat2, id2]] = (await watchedInChats(f, ['chat', 'chat2'])) as [
+    [string, string],
+    [string, string],
+  ];
+  const s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  f.controller.consent.revoke(f.login, {
+    requestId: 'stop',
+    conversationId: chat,
+    subscriptionId: id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: s.watch!.revision,
+  });
+  const stopped = f.store.prMonitor.authority(id, 'pr-watch');
+  f.auth.revokeAuthSession(f.login);
+  // A connection change other than an added repository is the operator's.
+  f.changeConnection('assign');
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id2, reason: 'connection_unavailable' }],
+  });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toEqual(stopped);
+  expect(f.store.prMonitor.authority(id2, 'pr-watch')!.issuer.authSessionId).toBe(f.login.id);
+  expect(f.store.prMonitor.read('ordinary:user', chat2, id2).subscription.lifecycle).toBe(
+    'watching',
+  );
+  await f.controller.close();
+});
+it('resumes a Watch parked by a transient connection outage by itself, with a bounded backoff', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  f.setConnectionStatus('unverified');
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  const parked = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(parked.subscription.lifecycle).toBe('unavailable');
+  expect(parked.diagnostic).toMatchObject({ code: 'connection_unavailable' });
+  // The next recovery check is scheduled and visible, never "no next refresh".
+  expect(parked.subscription.nextRefreshAt).toBe(now + 60_000);
+  expect(parked.diagnostic!.nextRefreshAt).toBe(now + 60_000);
+  // While a check is scheduled, the view says it resumes by itself.
+  expect(watchState(f, now)).toMatchObject({
+    label: 'Connection unavailable',
+    detail: expect.stringContaining('resumes by itself'),
+  });
+  expect(f.controller.renewWatches().waiting).toEqual([]);
+  // Still down at the check: it waits, says why, and moves the next check
+  // forward, so it is never displayed as due when nothing will run.
+  now += 60_000;
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id, reason: 'connection_unavailable' }],
+  });
+  const deferred = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(deferred.subscription.nextRefreshAt).toBe(now + 60_000);
+  expect(deferred.diagnostic).toMatchObject({
+    code: 'connection_unavailable',
+    nextRefreshAt: now + 60_000,
+  });
+  expect(deferred.failureCount).toBe(1);
+  expect(f.controller.renewWatches().waiting).toEqual([]);
+  // The connection is back on the same revision, at the next check.
+  now += 60_000;
+  f.setConnectionStatus('active');
+  expect(f.controller.renewWatches().resumed).toEqual([id]);
+  expect(f.store.prMonitor.read('ordinary:user', chat, id)).toMatchObject({
+    diagnostic: null,
+    subscription: { lifecycle: 'watching', nextRefreshAt: now },
+  });
+  f.read.mockClear();
+  await observeAll(f, 1);
+  expect(f.read).toHaveBeenCalled();
+  expect(f.store.prMonitor.read('ordinary:user', chat, id)).toMatchObject({
+    refreshState: 'current',
+    failureCount: 0,
+    subscription: { lifecycle: 'watching' },
+  });
+  await f.controller.close();
+});
+it('backs off a Watch whose connection keeps failing, up to 30 minutes', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  // The backoff (and the day after it) outlasts a one-hour login.
+  const f = await fixture(':memory:', {}, { maxAgeHours: 7 * 24 });
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  // The connection looks usable, but the authenticated identity check fails.
+  f.read.mockImplementation(async (endpoint: string, _signal: AbortSignal, current: () => void) => {
+    current();
+    throw Error('connection_unavailable');
+  });
+  now += 20 * 60_000;
+  const delays: number[] = [];
+  for (let i = 0; i < 7; i++) {
+    await observeAll(f, 1);
+    const view = f.store.prMonitor.read('ordinary:user', chat, id);
+    expect(view.subscription.lifecycle).toBe('unavailable');
+    delays.push(view.subscription.nextRefreshAt! - now);
+    // Before the backoff: nothing resumes.
+    expect(f.controller.renewWatches().resumed).toEqual([]);
+    now = view.subscription.nextRefreshAt!;
+    expect(f.controller.renewWatches().resumed).toEqual([id]);
+  }
+  expect(delays).toEqual([60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000]);
+  // PR_MONITOR_AUTO_RESUME_LIMIT (8) failed reads: no further automatic
+  // retries (each costs a GitHub read), shown honestly as not scheduled.
+  f.read.mockClear();
+  await observeAll(f, 1);
+  const exhausted = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(exhausted).toMatchObject({
+    failureCount: 8,
+    subscription: { lifecycle: 'unavailable', nextRefreshAt: null },
+    diagnostic: { code: 'connection_unavailable', nextRefreshAt: null },
+  });
+  // The view no longer promises an automatic resume: it names Renew and the
+  // chat's next push instead.
+  const shown = watchState(f, now);
+  expect(shown).toMatchObject({ state: 'unavailable', label: 'Connection unavailable' });
+  expect(shown.detail).toContain('stopped retrying');
+  expect(shown.detail).toContain('Renew resumes it');
+  expect(shown.detail).not.toContain('resumes by itself');
+  now += 24 * 3_600_000;
+  expect(f.controller.renewWatches()).toEqual({ rebound: [], resumed: [], waiting: [] });
+  await observeAll(f, 1);
+  expect(f.read).toHaveBeenCalledTimes(1);
+  // The chat's agent pushing the PR again resumes it once.
+  await f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 });
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe('watching');
+  await f.controller.close();
+});
+it('stops scheduling checks for a parked Watch whose connection changed by more than an added repository', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  f.setConnectionStatus('unverified');
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  f.setConnectionStatus('active');
+  f.changeConnection('assign');
+  now += 60_000;
+  expect(f.controller.renewWatches().waiting).toEqual([
+    { subscriptionId: id, reason: 'connection_unavailable' },
+  ]);
+  const view = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(view.subscription).toMatchObject({ lifecycle: 'unavailable', nextRefreshAt: null });
+  expect(view.diagnostic).toMatchObject({
+    code: 'connection_unavailable',
+    cause: 'connection_revision_changed',
+    nextRefreshAt: null,
+  });
+  // The view agrees: Renew cannot resume it; review it in Connections or stop.
+  expect(watchState(f, now)).toMatchObject({ state: 'unavailable', label: 'Connection changed' });
+  // No check is pending, so later passes do nothing and report nothing new
+  // (within the fixture login's lifetime).
+  now += 10 * 60_000;
+  expect(f.controller.renewWatches()).toEqual({ rebound: [], resumed: [], waiting: [] });
+  await f.controller.close();
+});
+it('waits for a connection change in progress, and never renews a Watch with a Stop in progress', async () => {
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', { operatorLogin: () => signedIn.login });
+  const next = await signIn(f);
+  signedIn.login = next;
+  const [[chat, id], [chat2, id2]] = (await watchedInChats(f, ['chat', 'chat2'])) as [
+    [string, string],
+    [string, string],
+  ];
+  // Stop begun but not completed (its second write failed).
+  const s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  f.store.prMonitor.beginWatchRevocation({
+    requestId: 'stop-in-progress',
+    fingerprint: 'stop-in-progress',
+    operatorId: 'ordinary:user',
+    conversationId: chat,
+    subscriptionId: id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: s.watch!.revision,
+    assertCurrent: () => undefined,
+  });
+  const stopping = f.store.prMonitor.authority(id, 'pr-watch');
+  f.auth.revokeAuthSession(f.login);
+  f.setConnectionBusy(true);
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id2, reason: 'connection_busy' }],
+  });
+  f.setConnectionBusy(false);
+  expect(f.controller.renewWatches()).toEqual({ rebound: [id2], resumed: [], waiting: [] });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toEqual(stopping);
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe('paused');
+  expect(f.store.prMonitor.authority(id2, 'pr-watch')!.issuer.authSessionId).toBe(next.id);
+  expect(f.store.prMonitor.read('ordinary:user', chat2, id2).subscription.lifecycle).toBe(
+    'watching',
+  );
+  await f.controller.close();
+});
+it('leaves a former owner’s lapsed Watch alone while another chat holds a live Watch on the same PR', async () => {
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', { operatorLogin: () => signedIn.login });
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  // The PR moved: a new owner chat watches it under a newer login.
+  const newer = await signIn(f);
+  signedIn.login = newer;
+  f.store.upsertSession({ sessionId: 'owner2' });
+  const moved = await f.controller.register(newer, 'owner2', {
+    ...f.input,
+    requestId: 'register-owner2',
+  });
+  const id2 = moved.projection.subscription.id;
+  f.auth.revokeAuthSession(f.login);
+  const lapsed = f.store.prMonitor.authority(id, 'pr-watch');
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id, reason: 'covered_by_other_chat' }],
+  });
+  f.controller.renewWatches();
+  expect(
+    prMonitorWarn.calls.filter(
+      (c) => c.code === 'pr_watch_renew_skipped_covered' && c.subscriptionId === id,
+    ),
+  ).toEqual([
+    expect.objectContaining({
+      level: 'info',
+      coveredBySubscriptionId: id2,
+      coveredByConversationId: 'owner2',
+    }),
+  ]);
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toEqual(lapsed);
+  expect(f.store.prMonitor.authorityAudit(id)).toEqual([]);
+  // The former owner's own publish or push reclaims it.
+  await f.controller.autoRegister({ conversationId: chat, repository: 'owner/repo', pr: 7 });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')!.issuer.authSessionId).toBe(newer.id);
+  await f.controller.close();
+});
+it('schedules a recovery check for a Watch parked before recovery checks existed, and resumes it', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture();
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  f.setConnectionStatus('unverified');
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  // Parked by the previous release: its fail() never scheduled a check.
+  (
+    f.store.prMonitor as unknown as {
+      db: { prepare(sql: string): { run(...args: unknown[]): unknown } };
+    }
+  ).db
+    .prepare(
+      `UPDATE pr_monitor_subscriptions SET data=json_set(data,
+         '$.subscription.nextRefreshAt', json('null'),
+         '$.diagnostic.nextRefreshAt', json('null')) WHERE id=?`,
+    )
+    .run(id);
+  const legacy = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(legacy).toMatchObject({
+    failureCount: 1,
+    subscription: { lifecycle: 'unavailable', nextRefreshAt: null },
+    diagnostic: { code: 'connection_unavailable', nextRefreshAt: null },
+  });
+  // Still down at the first pass: it gets a scheduled check (never left unscheduled).
+  now += 60_000;
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id, reason: 'connection_unavailable' }],
+  });
+  const scheduled = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(scheduled.subscription.nextRefreshAt).toBe(now + 60_000);
+  expect(scheduled.diagnostic).toMatchObject({ nextRefreshAt: now + 60_000 });
+  expect(watchState(f, now).detail).toContain('resumes by itself');
+  // Back at that check: it resumes by itself.
+  now += 60_000;
+  f.setConnectionStatus('active');
+  expect(f.controller.renewWatches().resumed).toEqual([id]);
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe('watching');
+  await f.controller.close();
+});
+it('still checks and resumes a former owner’s parked connection while another chat covers the PR, without renewing its login', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', { operatorLogin: () => signedIn.login });
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  // The former owner's Watch is parked by an outage ...
+  f.setConnectionStatus('unverified');
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription).toMatchObject({
+    lifecycle: 'unavailable',
+    nextRefreshAt: now + 60_000,
+  });
+  // ... then the PR moves to a new owner chat, watching under a newer login,
+  // and the former owner's login lapses.
+  f.setConnectionStatus('active');
+  const newer = await signIn(f);
+  signedIn.login = newer;
+  f.store.upsertSession({ sessionId: 'owner2' });
+  const moved = await f.controller.register(newer, 'owner2', {
+    ...f.input,
+    requestId: 'register-owner2',
+  });
+  expect(moved.projection.subscription.lifecycle).toBe('watching');
+  f.auth.revokeAuthSession(f.login);
+  const lapsed = f.store.prMonitor.authority(id, 'pr-watch');
+  // Due while the connection is down again: covered skips the renewal, but
+  // the check moves forward instead of staying in the past ('Due now').
+  f.setConnectionStatus('unverified');
+  now += 60_000;
+  const down = f.controller.renewWatches();
+  expect(down.rebound).toEqual([]);
+  expect(down.waiting).toContainEqual({ subscriptionId: id, reason: 'connection_unavailable' });
+  const deferred = f.store.prMonitor.read('ordinary:user', chat, id);
+  expect(deferred.subscription.nextRefreshAt).toBe(now + 60_000);
+  expect(deferred.diagnostic).toMatchObject({ nextRefreshAt: now + 60_000 });
+  // Not due yet: only reported as covered, nothing changes.
+  expect(f.controller.renewWatches().waiting).toContainEqual({
+    subscriptionId: id,
+    reason: 'covered_by_other_chat',
+  });
+  expect(f.store.prMonitor.read('ordinary:user', chat, id)).toEqual(deferred);
+  // Back at the check: the connection resumes; the lapsed login stays lapsed.
+  now += 60_000;
+  f.setConnectionStatus('active');
+  const back = f.controller.renewWatches();
+  expect(back.resumed).toContain(id);
+  expect(back.rebound).toEqual([]);
+  expect(back.waiting).toContainEqual({ subscriptionId: id, reason: 'covered_by_other_chat' });
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe('watching');
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toEqual(lapsed);
+  expect(f.store.prMonitor.authorityAudit(id)).toEqual([]);
+  await f.controller.close();
+});
+it('keeps renewing the other Watches when one renewal fails, and reports that failure once', async () => {
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', { operatorLogin: () => signedIn.login });
+  signedIn.login = await signIn(f);
+  const [[, id], [, id2]] = (await watchedInChats(f, ['chat', 'chat2'])) as [
+    [string, string],
+    [string, string],
+  ];
+  f.auth.revokeAuthSession(f.login);
+  // The first read of one Watch fails (before any other check), so the
+  // outcome does not depend on the order the two Watches are visited in.
+  const find = f.store.prMonitor.find.bind(f.store.prMonitor);
+  const spy = vi
+    .spyOn(f.store.prMonitor, 'find')
+    .mockImplementation((operatorId, conversationId, subscriptionId) => {
+      if (subscriptionId === id) throw Error('disk_io');
+      return find(operatorId, conversationId, subscriptionId);
+    });
+  const failures = () =>
+    prMonitorWarn.calls.filter(
+      (c) => c.code === 'pr_watch_renew_failed' && c.subscriptionId === id,
+    );
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [id2],
+    resumed: [],
+    waiting: [{ subscriptionId: id, reason: 'renew_failed' }],
+  });
+  expect(f.controller.renewWatches().waiting).toEqual([
+    { subscriptionId: id, reason: 'renew_failed' },
+  ]);
+  expect(failures()).toEqual([
+    expect.objectContaining({ level: 'error', cause: 'disk_io', errorName: 'Error' }),
+  ]);
+  spy.mockRestore();
+  // Both chats watch the same PR, and the other one now holds a live Watch.
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id, reason: 'covered_by_other_chat' }],
+  });
+  await f.controller.close();
+});
+it('reports an unexpected connection-port failure as a renewal failure, not an outage, and changes nothing', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', { operatorLogin: () => signedIn.login });
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  await observeAll(f, 1);
+  // Parked by a transient outage and now due for its check ...
+  f.setConnectionStatus('unverified');
+  now += 20 * 60_000;
+  await observeAll(f, 1);
+  f.setConnectionStatus('active');
+  now += 60_000;
+  // ... and lapsed, with a current sign-in of the same operator available.
+  signedIn.login = await signIn(f);
+  f.auth.revokeAuthSession(f.login);
+  const snapshot = () => ({
+    authority: f.store.prMonitor.authority(id, 'pr-watch'),
+    view: f.store.prMonitor.find('ordinary:user', chat, id),
+  });
+  const before = snapshot();
+  expect(before.view!.subscription.lifecycle).toBe('unavailable');
+  // The connection port throws a store I/O error carrying free text.
+  const io = Object.assign(new Error('disk I/O error at /private/path/mitzo.db'), {
+    code: 'SQLITE_IOERR',
+  });
+  io.name = 'SqliteError';
+  f.setConnectionFailure(io);
+  const logged = prMonitorWarn.calls.length;
+  expect(f.controller.renewWatches()).toEqual({
+    rebound: [],
+    resumed: [],
+    waiting: [{ subscriptionId: id, reason: 'renew_failed' }],
+  });
+  // Sanitized structured diagnostic: class and stable code, never the text.
+  const calls = prMonitorWarn.calls.slice(logged);
+  const failures = calls.filter(
+    (c) => c.code === 'pr_watch_renew_failed' && c.subscriptionId === id,
+  );
+  expect(failures).toEqual([
+    expect.objectContaining({
+      level: 'error',
+      stage: 'renew',
+      errorName: 'SqliteError',
+      errorCode: 'SQLITE_IOERR',
+      cause: 'unexpected_error',
+      conversationId: chat,
+    }),
+  ]);
+  expect(JSON.stringify(failures)).not.toContain('/private/path');
+  // Not misreported as an outage: no wait logged, no authority change, and
+  // the parked Watch's next check is not deferred.
+  expect(calls.filter((c) => c.code === 'pr_watch_renew_waiting')).toEqual([]);
+  expect(snapshot()).toEqual(before);
+  expect(f.store.prMonitor.authorityAudit(id)).toEqual([]);
+  // Once the port recovers, the next pass renews and resumes as usual.
+  f.setConnectionFailure(undefined);
+  expect(f.controller.renewWatches()).toEqual({ rebound: [id], resumed: [id], waiting: [] });
+  await f.controller.close();
+});
+it('turns an expired legacy time-boxed Watch into a standing Watch only when its chat pushes the PR again', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const f = await fixture(':memory:', { operatorLogin: () => undefined });
+  const [[chat, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  let s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  // Before v008 a Watch was time-boxed consent (at most 8 hours).
+  f.controller.consent.issue(f.login, {
+    requestId: 'legacy',
+    conversationId: chat,
+    subscriptionId: id,
+    expectedRevision: s.revision,
+    expectedAuthorityRevision: s.watch!.revision,
+    durationMinutes: 1,
+    reviewedScope: f.store.prMonitor.authority(id, 'pr-watch')!.scope,
+  });
+  await observeAll(f, 1);
+  now += 2 * 60_000;
+  await observeAll(f, 1);
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle).toBe(
+    'unavailable',
+  );
+  expect(watchState(f, now)).toMatchObject({ label: 'Expired' });
+  const legacy = f.store.prMonitor.authority(id, 'pr-watch')!;
+  // The passive tick never extends the operator's explicitly bounded consent.
+  expect(f.controller.renewWatches()).toEqual({ rebound: [], resumed: [], waiting: [] });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toEqual(legacy);
+  // The chat's agent publishing or pushing the PR again is the same trigger
+  // that starts a standing Watch on a new PR (v008).
+  await expect(
+    f.controller.autoRegister({ conversationId: chat, repository: 'owner/repo', pr: 7 }),
+  ).resolves.toEqual({ subscriptionId: id, started: false });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')).toMatchObject({
+    id: legacy.id,
+    revision: legacy.revision + 1,
+    scope: legacy.scope,
+    expiresAt: null,
+    revokedAt: null,
+    issuer: {
+      realm: 'standing',
+      subject: 'pr-owner-chat',
+      grantedBy: 'agent-publish',
+      authSessionId: f.login.id,
+    },
+  });
+  expect(f.store.prMonitor.authorityAudit(id)).toEqual([
+    expect.objectContaining({
+      reason: 'legacy_time_box_expired',
+      trigger: 'agent_activity',
+      fromIssuer: legacy.issuer,
+      fromExpiresAt: legacy.expiresAt,
+    }),
+  ]);
+  s = f.store.prMonitor.read('ordinary:user', chat, id).subscription;
+  expect(s).toMatchObject({ lifecycle: 'watching', watch: { expiresAt: null } });
+  await observeAll(f, 1);
+  expect(f.store.prMonitor.read('ordinary:user', chat, id).refreshState).toBe('current');
+  expect(watchState(f, now)).toMatchObject({ state: 'on' });
+  await f.controller.close();
+});
+it('renews a lapsed Watch when the chat’s agent publishes or pushes its PR again', async () => {
+  const signedIn: { login?: Login } = {};
+  const f = await fixture(':memory:', {
+    operatorLogin: () => signedIn.login,
+    // The chat still runs under the sign-in that ended.
+    ownerLogin: () => undefined,
+  });
+  const [[, id]] = (await watchedInChats(f, ['chat'])) as [[string, string]];
+  f.auth.revokeAuthSession(f.login);
+  const next = await signIn(f);
+  signedIn.login = next;
+  await expect(
+    f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 }),
+  ).resolves.toEqual({ subscriptionId: id, started: false });
+  expect(f.store.prMonitor.authority(id, 'pr-watch')!.issuer.authSessionId).toBe(next.id);
+  expect(f.store.prMonitor.authorityAudit(id)).toEqual([
+    expect.objectContaining({ reason: 'login_revoked', trigger: 'agent_activity' }),
+  ]);
   await f.controller.close();
 });

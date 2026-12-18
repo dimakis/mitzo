@@ -70,6 +70,7 @@ export function AgentMessageCard({ projection }: { projection: AgentMessageProje
           </p>
         )}
         {message.reason && <p>Reason: {message.reason.replaceAll('_', ' ')}</p>}
+        {message.cause && <p>Cause: {message.cause.replaceAll('_', ' ')}</p>}
       </details>
     </article>
   );

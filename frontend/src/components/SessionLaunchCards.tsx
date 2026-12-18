@@ -168,6 +168,15 @@ export function LaunchReview({
   }, []);
   const checking = checkFrom !== null;
   const pending = request.state === 'pending';
+  // One condition for the editor and its summary hint: the hint never invites
+  // a change the editor would refuse.
+  const settingsLocked =
+    Boolean(request.telos?.adoption) ||
+    busy ||
+    attempted ||
+    Boolean(frozen.current) ||
+    disabled ||
+    !pending;
   const configurationReason =
     (request.telos && !reviewedWorkContext(request)
       ? 'Reviewed work context is unavailable. Check the original request before approving.'
@@ -345,19 +354,15 @@ export function LaunchReview({
             <details className="session-launch-settings">
               <summary>
                 <span>Session settings</span>
+                {!settingsLocked && (
+                  <span className="session-launch-settings-action">Change account or model</span>
+                )}
                 <ConfigSummary configuration={frozen.current?.configuration ?? configuration} />
               </summary>
               <SessionLaunchConfigEditor
                 configuration={frozen.current?.configuration ?? configuration}
                 onChange={updateConfiguration}
-                disabled={
-                  Boolean(request.telos?.adoption) ||
-                  busy ||
-                  attempted ||
-                  Boolean(frozen.current) ||
-                  disabled ||
-                  !pending
-                }
+                disabled={settingsLocked}
                 onValidityChange={setInvalid}
               />
             </details>

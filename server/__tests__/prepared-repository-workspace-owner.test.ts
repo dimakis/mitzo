@@ -24,6 +24,7 @@ import { LocalRepositoryReadAccess } from '../local-repository-read-access.js';
 import { fixtureReadAnchor } from './fixtures/local-repository-read-owner.js';
 import { assertPreparedRepositoryTaskTopology } from '../prepared-repository-workspace-owner.js';
 import { captureNativeTopologyAssertion } from '../local-repository-native-reader.js';
+import { newWorkspaceCheckTally, withWorkspaceCheckTally } from '../workspace-check-tally.js';
 
 vi.setConfig({ testTimeout: 20000 }); // Two sequential real descriptor-read checks plus disposable Git setup.
 const cleanups: Array<() => Promise<void>> = [];
@@ -420,7 +421,10 @@ it('retains persisted adoption and current owner around fresh physical validatio
   };
   // Synthetic owner ports qualify only this component, not native authority.
   const owner = new PreparedRepositoryWorkspaceOwner(service as never, facts, 'child', ports);
-  await owner.validate(f.task);
+  // Each physical validation is counted for the serving request's log line.
+  const tally = newWorkspaceCheckTally();
+  await withWorkspaceCheckTally(tally, () => owner.validate(f.task));
+  expect(tally.physical).toBe(1);
   expect(service.observePreparedRepositoryTransitionAdopted).toHaveBeenCalledWith(facts, 'child');
   await writeFile(join(f.task, 'task.txt'), 'New work');
   git(f.task, 'add', '.');

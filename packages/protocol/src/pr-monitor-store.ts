@@ -7,7 +7,10 @@ import {
   PrMonitorFindingSchema,
   PrMonitorAuthoritySchema,
   PR_MONITOR_TERMINAL_KINDS,
+  isSharedPrMonitorDiagnostic,
   type PrMonitorAuthority,
+  type PrMonitorRefreshState,
+  type PrMonitorSharedObservation,
   type PrMonitorSubscription,
   type PrMonitorObservation,
   type PrMonitorSnapshot,
@@ -15,7 +18,10 @@ import {
   type PrMonitorDiagnostic,
   type PrMonitorEvent,
   type PrMonitorProjection,
+  type PrMonitorRenewalAudit,
+  type PrMonitorRenewalReason,
 } from './pr-monitor.js';
+import { PR_MONITOR_CONNECTION_REVISION_CHANGED } from './pr-monitor-view.js';
 
 export const prMonitorDigest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -29,6 +35,15 @@ const TERMINAL_LIFECYCLES_SQL = "'removed','merged'";
 /** Bounds on the observer-chosen interval between observations of an open PR. */
 export const PR_MONITOR_MIN_REFRESH_MS = 30_000;
 export const PR_MONITOR_MAX_REFRESH_MS = 900_000;
+/** Consecutive failed observations after which a Watch parked on its
+ * connection is no longer resumed automatically (each resume costs a GitHub
+ * read). The operator's Renew or the chat's agent pushing the PR again still
+ * resumes it. 1+2+4+8+16+30+30 minutes: about two hours of retries. */
+export const PR_MONITOR_AUTO_RESUME_LIMIT = 8;
+/** Delay before the next check after `failureCount` consecutive failures:
+ * 1, 2, 4, 8, 16, then 30 minutes. */
+export const prMonitorFailureBackoff = (failureCount: number) =>
+  Math.min(1_800_000, 60_000 * 2 ** Math.min(5, Math.max(0, failureCount - 1)));
 /** A merged/closed PR's final wake is normally decided within minutes, which
  * retires its outbox. Older finished outboxes are never offered for delivery,
  * so a wake that could not be decided cannot slow collection indefinitely. */
@@ -48,6 +63,21 @@ function boundedEvents(events: PrMonitorEvent[]): PrMonitorEvent[] {
   }
   return selected;
 }
+/** Refresh state of a failed read of the PR itself. */
+const sharedFailureState = (code: PrMonitorDiagnostic['code']): PrMonitorRefreshState =>
+  code === 'rate_limited' ? 'backoff' : code === 'quota_delayed' ? 'quota_delayed' : 'partial';
+/** A Watch-owned blocker (authority, chat, connection, retained evidence or a
+ * Stop) is shown instead of the shared PR freshness. */
+const ownBlocked = (view: PrMonitorObservation) =>
+  view.refreshState === 'blocked' ||
+  (view.diagnostic !== null && !isSharedPrMonitorDiagnostic(view.diagnostic));
+/** One Watch's share of a fanned-out publication, or why it was not applied. */
+export type PrMonitorFanout = {
+  /** Every other watching Watch of the PR that took the observation. */
+  siblings: PrMonitorObservation[];
+  /** Watches that kept their previous state, with a stable code. */
+  failures: Array<{ subscriptionId: string; conversationId: string; code: string }>;
+};
 /** Borrows EventStore's existing SQLite owner/transaction lifetime. No second DB,
  * provider client, timer or execution ledger. Callers own authorization fences. */
 export class PrMonitorStore {
@@ -57,8 +87,191 @@ export class PrMonitorStore {
       CREATE TABLE IF NOT EXISTS pr_monitor_requests (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pr_monitor_authorities (id TEXT PRIMARY KEY, subscription_id TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(subscription_id,kind));
       CREATE TABLE IF NOT EXISTS pr_monitor_revocations (subscription_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, data TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS pr_monitor_conversation ON pr_monitor_subscriptions(operator_id,conversation_id);`);
+      CREATE TABLE IF NOT EXISTS pr_monitor_authority_audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id TEXT NOT NULL, authority_id TEXT NOT NULL, at INTEGER NOT NULL, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS pr_monitor_authority_audit_subscription ON pr_monitor_authority_audit(subscription_id, seq);
+      CREATE INDEX IF NOT EXISTS pr_monitor_conversation ON pr_monitor_subscriptions(operator_id,conversation_id);
+      CREATE INDEX IF NOT EXISTS pr_monitor_pull_request ON pr_monitor_subscriptions(operator_id,repository_id,pr_node_id);
+      CREATE TABLE IF NOT EXISTS pr_monitor_observations (operator_id TEXT NOT NULL, repository_id TEXT NOT NULL, pr_node_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(operator_id,repository_id,pr_node_id));`);
     this.leases = new PrMonitorLeases(db);
+    this.migrateSharedObservations();
+  }
+  /**
+   * One-time move from per-Watch observations to one shared observation per
+   * PR. A PR without a shared row takes the freshest complete observation any
+   * of its Watches holds (latest lastSuccessfulRefreshAt), so a Watch that
+   * fell behind (for example waiting for quota) now shows the newer evidence.
+   * Its read diagnostic moves with it; Watch-owned blockers stay on each
+   * Watch. Watch rows are not rewritten: views read the shared row (compose),
+   * and each Watch row keeps a rollback copy of its last snapshot, which
+   * publishes keep current, so the previous release still reads them.
+   * Idempotent: a PR that already has a shared row is left alone. Returns the
+   * PRs migrated.
+   */
+  migrateSharedObservations(): number {
+    return this.db.transaction(() => {
+      const groups = this.db
+        .prepare(
+          `SELECT DISTINCT s.operator_id, s.repository_id, s.pr_node_id FROM pr_monitor_subscriptions s
+           WHERE NOT EXISTS (SELECT 1 FROM pr_monitor_observations o WHERE o.operator_id=s.operator_id
+             AND o.repository_id=s.repository_id AND o.pr_node_id=s.pr_node_id)`,
+        )
+        .all() as { operator_id: string; repository_id: string; pr_node_id: string }[];
+      for (const g of groups) {
+        const views = (
+          this.db
+            .prepare(
+              'SELECT data FROM pr_monitor_subscriptions WHERE operator_id=? AND repository_id=? AND pr_node_id=? ORDER BY id',
+            )
+            .all(g.operator_id, g.repository_id, g.pr_node_id) as { data: string }[]
+        ).map((r) => JSON.parse(r.data) as PrMonitorObservation);
+        const freshest = views
+          .filter((v) => v.snapshot && v.subscription.lastSuccessfulRefreshAt !== null)
+          .sort(
+            (a, b) =>
+              b.subscription.lastSuccessfulRefreshAt! - a.subscription.lastSuccessfulRefreshAt! ||
+              b.snapshot!.observedAt - a.snapshot!.observedAt,
+          )[0];
+        const readDiagnostic =
+          freshest?.diagnostic && isSharedPrMonitorDiagnostic(freshest.diagnostic)
+            ? freshest.diagnostic
+            : null;
+        const due = views
+          .filter((v) => v.subscription.lifecycle === 'watching')
+          .map((v) => v.subscription.nextRefreshAt)
+          .filter((t): t is number => t !== null);
+        const attempts = views
+          .map((v) => v.subscription.lastAttemptAt)
+          .filter((t): t is number => t !== null);
+        this.saveShared({
+          version: 1,
+          operatorId: g.operator_id,
+          repositoryId: g.repository_id,
+          prNodeId: g.pr_node_id,
+          snapshot: freshest?.snapshot ?? null,
+          refreshState: readDiagnostic ? freshest!.refreshState : freshest ? 'current' : 'stale',
+          diagnostic: readDiagnostic,
+          failureCount: readDiagnostic ? freshest!.failureCount : 0,
+          lastAttemptAt: attempts.length ? Math.max(...attempts) : null,
+          lastSuccessfulRefreshAt: freshest?.subscription.lastSuccessfulRefreshAt ?? null,
+          nextRefreshAt: due.length ? Math.min(...due) : null,
+          observations: Math.max(0, ...views.map((v) => v.counters.observations)),
+          readerSubscriptionId: freshest?.subscription.id ?? null,
+        });
+      }
+      return groups.length;
+    })();
+  }
+  private sharedRow(
+    operatorId: string,
+    repositoryId: string,
+    prNodeId: string,
+  ): PrMonitorSharedObservation | undefined {
+    const saved = row(
+      this.db
+        .prepare(
+          'SELECT data FROM pr_monitor_observations WHERE operator_id=? AND repository_id=? AND pr_node_id=?',
+        )
+        .get(operatorId, repositoryId, prNodeId),
+    );
+    return saved ? (JSON.parse(saved.data) as PrMonitorSharedObservation) : undefined;
+  }
+  /** The shared observation of a Watch's PR, created empty when absent. */
+  private shared(s: PrMonitorSubscription): PrMonitorSharedObservation {
+    return (
+      this.sharedRow(s.operatorId, s.github.repositoryId, s.github.prNodeId) ?? {
+        version: 1,
+        operatorId: s.operatorId,
+        repositoryId: s.github.repositoryId,
+        prNodeId: s.github.prNodeId,
+        snapshot: null,
+        refreshState: 'stale',
+        diagnostic: null,
+        failureCount: 0,
+        lastAttemptAt: null,
+        lastSuccessfulRefreshAt: null,
+        nextRefreshAt: null,
+        observations: 0,
+        readerSubscriptionId: null,
+      }
+    );
+  }
+  /** Read-only: the shared observation of one PR, if any Watch has one. */
+  sharedObservation(
+    operatorId: string,
+    repositoryId: string,
+    prNodeId: string,
+  ): PrMonitorSharedObservation | undefined {
+    return this.sharedRow(operatorId, repositoryId, prNodeId);
+  }
+  private saveShared(shared: PrMonitorSharedObservation) {
+    this.db
+      .prepare(
+        'INSERT INTO pr_monitor_observations VALUES (?,?,?,?) ON CONFLICT(operator_id,repository_id,pr_node_id) DO UPDATE SET data=excluded.data',
+      )
+      .run(shared.operatorId, shared.repositoryId, shared.prNodeId, JSON.stringify(shared));
+  }
+  /** Every Watch row of the same PR (same operator), raw, the given one included. */
+  private prSiblings(s: PrMonitorSubscription): PrMonitorObservation[] {
+    return (
+      this.db
+        .prepare(
+          'SELECT data FROM pr_monitor_subscriptions WHERE operator_id=? AND repository_id=? AND pr_node_id=? ORDER BY id',
+        )
+        .all(s.operatorId, s.github.repositoryId, s.github.prNodeId) as { data: string }[]
+    ).map((r) => {
+      const view = JSON.parse(r.data) as PrMonitorObservation;
+      view.compactedEvents ??= 0;
+      return view;
+    });
+  }
+  /** The stored Watch row without the shared observation (store-internal). */
+  private raw(operatorId: string, conversationId: string, id: string): PrMonitorObservation {
+    const saved = row(
+      this.db
+        .prepare(
+          'SELECT data FROM pr_monitor_subscriptions WHERE id=? AND operator_id=? AND conversation_id=?',
+        )
+        .get(id, operatorId, conversationId),
+    );
+    if (!saved) throw Error('subscription_unavailable');
+    const view = JSON.parse(saved.data) as PrMonitorObservation;
+    view.compactedEvents ??= 0;
+    PrMonitorSubscriptionSchema.parse(view.subscription);
+    return view;
+  }
+  private rawFind(
+    operatorId: string,
+    conversationId: string,
+    id: string,
+  ): PrMonitorObservation | undefined {
+    try {
+      return this.raw(operatorId, conversationId, id);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'subscription_unavailable') return undefined;
+      throw error;
+    }
+  }
+  /**
+   * A Watch as every consumer sees it: its own subscription, wake and
+   * authority state, with the PR's shared snapshot and last successful
+   * refresh. Freshness and read diagnostics are the shared ones unless the
+   * Watch itself is blocked (stopped, authority, chat or connection).
+   */
+  private compose(view: PrMonitorObservation): PrMonitorObservation {
+    const s = view.subscription;
+    const shared = this.sharedRow(s.operatorId, s.github.repositoryId, s.github.prNodeId);
+    if (!shared) return view;
+    const composed: PrMonitorObservation = {
+      ...view,
+      snapshot: shared.snapshot,
+      subscription: { ...s, lastSuccessfulRefreshAt: shared.lastSuccessfulRefreshAt },
+    };
+    if (!ownBlocked(view)) {
+      composed.refreshState = shared.refreshState;
+      composed.diagnostic = shared.diagnostic;
+      composed.failureCount = shared.failureCount;
+    }
+    return composed;
   }
   create(requestId: string, input: PrMonitorSubscription): PrMonitorObservation {
     const subscription = PrMonitorSubscriptionSchema.parse(input);
@@ -137,25 +350,24 @@ export class PrMonitorStore {
           subscription.github.prNodeId,
           JSON.stringify(result),
         );
+      // A PR another chat already watches keeps its shared observation.
+      if (
+        !this.sharedRow(
+          subscription.operatorId,
+          subscription.github.repositoryId,
+          subscription.github.prNodeId,
+        )
+      )
+        this.saveShared(this.shared(subscription));
       this.db
         .prepare('INSERT INTO pr_monitor_requests VALUES (?,?,?)')
         .run(requestId, fingerprint, JSON.stringify(result));
       return result;
     })();
   }
+  /** A Watch with its PR's shared observation (see compose). */
   read(operatorId: string, conversationId: string, id: string): PrMonitorObservation {
-    const saved = row(
-      this.db
-        .prepare(
-          'SELECT data FROM pr_monitor_subscriptions WHERE id=? AND operator_id=? AND conversation_id=?',
-        )
-        .get(id, operatorId, conversationId),
-    );
-    if (!saved) throw Error('subscription_unavailable');
-    const view = JSON.parse(saved.data) as PrMonitorObservation;
-    view.compactedEvents ??= 0;
-    PrMonitorSubscriptionSchema.parse(view.subscription);
-    return view;
+    return this.compose(this.raw(operatorId, conversationId, id));
   }
   /** Every renewable subscription (at most the per-conversation cap), then up
    * to PR_MONITOR_LIST_HISTORY terminal rows. A running Watch can therefore
@@ -181,9 +393,12 @@ export class PrMonitorStore {
   ): { conversationId: string; id: string; truncated: boolean }[] {
     const rows = this.db
       .prepare(
-        `SELECT id, conversation_id AS conversationId FROM pr_monitor_subscriptions WHERE operator_id=?
-         ORDER BY json_extract(data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}),
-           json_extract(data,'$.subscription.lastSuccessfulRefreshAt') DESC, id
+        `SELECT s.id, s.conversation_id AS conversationId FROM pr_monitor_subscriptions s
+         LEFT JOIN pr_monitor_observations o ON o.operator_id=s.operator_id
+           AND o.repository_id=s.repository_id AND o.pr_node_id=s.pr_node_id
+         WHERE s.operator_id=?
+         ORDER BY json_extract(s.data,'$.subscription.lifecycle') IN (${TERMINAL_LIFECYCLES_SQL}),
+           json_extract(o.data,'$.lastSuccessfulRefreshAt') DESC, s.id
          LIMIT ?`,
       )
       .all(operatorId, limit + 1) as { id: string; conversationId: string }[];
@@ -199,8 +414,34 @@ export class PrMonitorStore {
       .get(id, operatorId, conversationId);
     return exists ? this.read(operatorId, conversationId, id) : undefined;
   }
+  /** Other chats' watching subscriptions of the same operator on the same PR
+   * (repository and PR node), with their current Watch authority. */
+  samePrWatches(
+    subscription: PrMonitorSubscription,
+  ): Array<{ conversationId: string; id: string; authority: PrMonitorAuthority | null }> {
+    return (
+      this.db
+        .prepare(
+          `SELECT conversation_id, id FROM pr_monitor_subscriptions
+           WHERE operator_id=? AND repository_id=? AND pr_node_id=? AND id<>?
+             AND json_extract(data,'$.subscription.lifecycle')='watching'
+           ORDER BY id`,
+        )
+        .all(
+          subscription.operatorId,
+          subscription.github.repositoryId,
+          subscription.github.prNodeId,
+          subscription.id,
+        ) as Array<{ conversation_id: string; id: string }>
+    ).map((r) => ({
+      conversationId: r.conversation_id,
+      id: r.id,
+      authority: this.authority(r.id, 'pr-watch'),
+    }));
+  }
   projection(operatorId: string, conversationId: string, id: string): PrMonitorProjection {
     const view = this.read(operatorId, conversationId, id);
+    const watch = view.subscription.watch ? this.authority(id, 'pr-watch') : null;
     const byId = new Map(view.events.map((event) => [event.id, event]));
     const events = boundedEvents(
       view.outbox ? view.outbox.eventIds.map((id) => byId.get(id)!) : [...view.events].reverse(),
@@ -213,9 +454,10 @@ export class PrMonitorStore {
       revocationPending: this.pendingWatchRevocation(id),
       // Stop and a stopped chat both leave the row paused; consumers need the
       // Watch authority's own revocation to tell them apart.
-      watchRevokedAt: view.subscription.watch
-        ? (this.authority(id, 'pr-watch')?.revokedAt ?? null)
-        : null,
+      watchRevokedAt: view.subscription.watch ? (watch?.revokedAt ?? null) : null,
+      // A standing Watch has no expiry of its own; wakes are admitted under
+      // its issuer login, so that login's expiry is when the Watch lapses.
+      watchOwnerExpiresAt: view.subscription.watch ? (watch?.issuer.authExpiresAt ?? null) : null,
     };
   }
   pendingWatchRevocation(id: string): PrMonitorProjection['revocationPending'] {
@@ -257,7 +499,7 @@ export class PrMonitorStore {
           throw Error('revocation_pending');
         return;
       }
-      const view = this.read(input.operatorId, input.conversationId, input.subscriptionId);
+      const view = this.raw(input.operatorId, input.conversationId, input.subscriptionId);
       const authority = this.authority(input.subscriptionId, 'pr-watch');
       if (
         view.subscription.revision !== input.expectedRevision ||
@@ -286,17 +528,37 @@ export class PrMonitorStore {
       this.leases.invalidate(input.subscriptionId);
     })();
   }
-  /** Bounded oldest-attempt rotation; caller invokes from the existing scheduler. */
+  /**
+   * Bounded oldest-attempt rotation; caller invokes from the existing
+   * scheduler. One reader per due PR: the PR's shared observation is due and
+   * the reader is a watching Watch past its own backoff. Every other Watch of
+   * that PR takes the result (publish fan-out), so a PR is read once.
+   */
   due(now: number): PrMonitorSubscription[] {
-    return (
-      this.db
-        .prepare(
-          "SELECT data FROM pr_monitor_subscriptions WHERE json_extract(data,'$.subscription.lifecycle')='watching' AND json_extract(data,'$.subscription.nextRefreshAt')<=? ORDER BY COALESCE(json_extract(data,'$.subscription.lastAttemptAt'),0),id LIMIT 2",
-        )
-        .all(now) as { data: string }[]
-    ).map((r) =>
-      PrMonitorSubscriptionSchema.parse((JSON.parse(r.data) as PrMonitorObservation).subscription),
-    );
+    const selected: PrMonitorSubscription[] = [];
+    const prs = new Set<string>();
+    for (const r of this.db
+      .prepare(
+        `SELECT s.data FROM pr_monitor_subscriptions s
+         LEFT JOIN pr_monitor_observations o ON o.operator_id=s.operator_id
+           AND o.repository_id=s.repository_id AND o.pr_node_id=s.pr_node_id
+         WHERE json_extract(s.data,'$.subscription.lifecycle')='watching'
+           AND json_extract(s.data,'$.subscription.nextRefreshAt')<=?
+           AND (o.data IS NULL OR json_extract(o.data,'$.nextRefreshAt') IS NULL
+             OR json_extract(o.data,'$.nextRefreshAt')<=?)
+         ORDER BY COALESCE(json_extract(s.data,'$.subscription.lastAttemptAt'),0), s.id LIMIT 20`,
+      )
+      .all(now, now) as { data: string }[]) {
+      const s = PrMonitorSubscriptionSchema.parse(
+        (JSON.parse(r.data) as PrMonitorObservation).subscription,
+      );
+      const pr = JSON.stringify([s.operatorId, s.github.repositoryId, s.github.prNodeId]);
+      if (prs.has(pr)) continue;
+      prs.add(pr);
+      selected.push(s);
+      if (selected.length >= 2) break;
+    }
+    return selected;
   }
   /** Bounded read of current outboxes whose settle delay has elapsed. Delivery
    * owns every authority/head fence; this grants nothing and never mutates. */
@@ -331,7 +593,7 @@ export class PrMonitorStore {
         .prepare('SELECT operator_id,id FROM pr_monitor_subscriptions WHERE conversation_id=?')
         .all(conversationId) as { operator_id: string; id: string }[];
       for (const r of rows) {
-        const view = this.read(r.operator_id, conversationId, r.id);
+        const view = this.raw(r.operator_id, conversationId, r.id);
         // A reversible stop (removal preparation) must not revive finished rows:
         // merged/removed stay terminal and closed keeps its renew-to-reopen state,
         // so a kept removal cannot make them renewable or count against the caps.
@@ -361,14 +623,25 @@ export class PrMonitorStore {
    * whether the refresh was brought forward. */
   refreshSoon(operatorId: string, conversationId: string, id: string, now: number): boolean {
     return this.db.transaction(() => {
-      const view = this.find(operatorId, conversationId, id);
+      const view = this.rawFind(operatorId, conversationId, id);
       const s = view?.subscription;
       if (!view || !s || s.lifecycle !== 'watching') return false;
-      if (s.nextRefreshAt !== null && s.nextRefreshAt <= now) return false;
-      // A backoff (rate limit, quota, busy chat) keeps its own schedule.
+      const shared = this.shared(s);
+      const ownDue = s.nextRefreshAt !== null && s.nextRefreshAt <= now;
+      const sharedDue = shared.nextRefreshAt === null || shared.nextRefreshAt <= now;
+      if (ownDue && sharedDue) return false;
+      // A backoff (rate limit, quota, busy chat) keeps its own schedule,
+      // whether it is this Watch's or the PR's shared one.
       if (view.refreshState !== 'current' && view.refreshState !== 'stale') return false;
-      s.nextRefreshAt = now;
-      this.save(view);
+      if (shared.refreshState !== 'current' && shared.refreshState !== 'stale') return false;
+      if (!ownDue) {
+        s.nextRefreshAt = now;
+        this.save(view);
+      }
+      if (!sharedDue) {
+        shared.nextRefreshAt = now;
+        this.saveShared(shared);
+      }
       return true;
     })();
   }
@@ -383,7 +656,7 @@ export class PrMonitorStore {
     eventIds: readonly string[],
   ): boolean {
     return this.db.transaction(() => {
-      const view = this.find(operatorId, conversationId, id);
+      const view = this.rawFind(operatorId, conversationId, id);
       const lifecycle = view?.subscription.lifecycle;
       if (!view?.outbox || (lifecycle !== 'merged' && lifecycle !== 'closed')) return false;
       if (
@@ -432,7 +705,7 @@ export class PrMonitorStore {
         if (prior.fingerprint !== input.fingerprint) throw Error('request_conflict');
         return PrMonitorAuthoritySchema.parse(JSON.parse(prior.result));
       }
-      const view = this.read(input.operatorId, input.conversationId, input.subscriptionId);
+      const view = this.raw(input.operatorId, input.conversationId, input.subscriptionId);
       const previous = this.authority(input.subscriptionId, input.kind);
       if (
         view.subscription.revision !== input.expectedRevision ||
@@ -482,6 +755,24 @@ export class PrMonitorStore {
           if (event.disposition === 'actionable') event.disposition = 'superseded';
         view.subscription.eligibilityRevision++;
         view.subscription.eligibilityDigest = prMonitorDigest([]);
+        // An explicit start or Stop replaces any earlier retirement.
+        view.supersededBy = null;
+        // Starting reads the PR now unless its shared read is backing off for
+        // quota or a rate limit: the subscription change never waits on, or
+        // adds, a GitHub read the shared schedule would refuse.
+        if (authority.revokedAt === null && !terminal) {
+          // A started Watch no longer carries a blocker it owned before (a
+          // Stop, a lapsed login, a lost connection, retention): the shared
+          // observation describes it until its next read, which a shared
+          // backoff may delay, so a stale blocker must not linger as Blocked.
+          view.diagnostic = null;
+          view.failureCount = 0;
+          const shared = this.shared(view.subscription);
+          if (shared.refreshState !== 'quota_delayed' && shared.refreshState !== 'backoff') {
+            shared.nextRefreshAt = 0;
+            this.saveShared(shared);
+          }
+        }
       } else view.subscription.autoFix = ref;
       view.subscription.revision++;
       input.assertCurrent();
@@ -513,12 +804,27 @@ export class PrMonitorStore {
     refreshAfterMs?: number;
     assertCurrent(): void;
   }): PrMonitorObservation {
+    return this.publishShared(input).view;
+  }
+  /**
+   * Publish one complete read of a PR, made under the reader Watch's claim:
+   * the PR's shared observation takes the snapshot and schedule once, and
+   * every other watching Watch of the PR (same operator) takes the findings
+   * into its own wake state (head generation, events, outbox), each with its
+   * own baseline. A Watch whose own evidence cannot take the update is left as
+   * it was and reported in `fanout.failures`; one that exceeded retention is
+   * paused exactly as its own failed read would pause it.
+   */
+  publishShared(input: Parameters<PrMonitorStore['publish']>[0]): {
+    view: PrMonitorObservation;
+    fanout: PrMonitorFanout;
+  } {
     const snapshot = PrMonitorSnapshotSchema.parse(input.snapshot);
     if (!snapshot.complete || input.findings.length > 1000) throw Error('incomplete_observation');
     const findings = input.findings.map((f) => PrMonitorFindingSchema.parse(f));
     return this.leases.withClaim(input, () => {
       input.assertCurrent();
-      const view = this.read(input.operatorId, input.conversationId, input.subscriptionId);
+      const view = this.raw(input.operatorId, input.conversationId, input.subscriptionId);
       const s = view.subscription;
       if (
         s.revision !== input.expectedRevision ||
@@ -526,6 +832,82 @@ export class PrMonitorStore {
       )
         throw Error('revision_conflict');
       if (s.lifecycle === 'removed') throw Error('subscription_unavailable');
+      const now = snapshot.observedAt;
+      const refreshAfterMs = Math.min(
+        PR_MONITOR_MAX_REFRESH_MS,
+        Math.max(PR_MONITOR_MIN_REFRESH_MS, input.refreshAfterMs ?? 60000),
+      );
+      const next = snapshot.state === 'open' ? now + refreshAfterMs : null;
+      this.applyObservation(view, snapshot, findings, input.baseline, next);
+      s.lastAttemptAt = now;
+      const shared = this.shared(s);
+      Object.assign(shared, {
+        snapshot,
+        refreshState: 'current',
+        diagnostic: null,
+        failureCount: 0,
+        lastAttemptAt: now,
+        lastSuccessfulRefreshAt: now,
+        nextRefreshAt: next,
+        observations: shared.observations + 1,
+        readerSubscriptionId: s.id,
+      } satisfies Partial<PrMonitorSharedObservation>);
+      const updated: PrMonitorObservation[] = [];
+      const failures: PrMonitorFanout['failures'] = [];
+      for (const sibling of this.prSiblings(s)) {
+        const t = sibling.subscription;
+        if (t.id === s.id || t.lifecycle !== 'watching' || this.pendingWatchRevocation(t.id))
+          continue;
+        const copy = structuredClone(sibling);
+        try {
+          this.applyObservation(copy, snapshot, findings, copy.baselinePending, next);
+          updated.push(copy);
+        } catch (error) {
+          const code =
+            error instanceof Error && /^[a-z_]{1,64}$/.test(error.message)
+              ? error.message
+              : 'fanout_failed';
+          failures.push({ subscriptionId: t.id, conversationId: t.conversationId, code });
+          if (code === 'retention_limit') {
+            const blocked = structuredClone(sibling);
+            this.blockForRetention(blocked);
+            updated.push(blocked);
+          }
+        }
+      }
+      input.assertCurrent();
+      this.save(view);
+      this.saveShared(shared);
+      for (const sibling of updated) this.save(sibling);
+      return {
+        view: this.compose(view),
+        fanout: { siblings: updated.map((v) => this.compose(v)), failures },
+      };
+    });
+  }
+  /** Retained evidence exceeded its bound: pause the Watch (Watch-owned). */
+  private blockForRetention(view: PrMonitorObservation) {
+    const s = view.subscription;
+    if (s.eligibilityDigest !== prMonitorDigest([])) s.eligibilityRevision++;
+    s.eligibilityDigest = prMonitorDigest([]);
+    view.outbox = null;
+    view.refreshState = 'blocked';
+    view.diagnostic = { code: 'retention_limit', stage: 'publish', nextRefreshAt: null };
+    s.lifecycle = 'paused';
+    s.nextRefreshAt = null;
+  }
+  /** One observation into one Watch's wake state. Throws event_conflict or
+   * retention_limit without a partial write (callers apply it to a copy or
+   * roll back the transaction). */
+  private applyObservation(
+    view: PrMonitorObservation,
+    snapshot: PrMonitorSnapshot,
+    findings: PrMonitorFinding[],
+    baseline: boolean,
+    nextRefreshAt: number | null,
+  ) {
+    const s = view.subscription;
+    {
       const changed = s.head?.sha !== snapshot.headSha;
       const generation = (s.head?.generation ?? 0) + (changed ? 1 : 0);
       s.head = { sha: snapshot.headSha, baseSha: snapshot.baseSha, generation };
@@ -548,7 +930,7 @@ export class PrMonitorStore {
         const evidenceDigest = prMonitorDigest({ ...finding, sourceIds });
         if (prior) {
           if (prior.evidenceDigest !== evidenceDigest) throw Error('event_conflict');
-          if (input.baseline) prior.disposition = 'status_only';
+          if (baseline) prior.disposition = 'status_only';
           else if (prior.disposition === 'recovered') prior.disposition = 'actionable';
         } else {
           view.events.push({
@@ -561,7 +943,7 @@ export class PrMonitorStore {
             headSha: snapshot.headSha,
             generation,
             observedAt: snapshot.observedAt,
-            disposition: input.baseline ? 'status_only' : 'actionable',
+            disposition: baseline ? 'status_only' : 'actionable',
           });
           view.counters.distinctEvents++;
         }
@@ -619,24 +1001,19 @@ export class PrMonitorStore {
           }
         : null;
       s.snapshotRevision++;
-      s.lastAttemptAt = now;
-      s.lastSuccessfulRefreshAt = now;
-      const refreshAfterMs = Math.min(
-        PR_MONITOR_MAX_REFRESH_MS,
-        Math.max(PR_MONITOR_MIN_REFRESH_MS, input.refreshAfterMs ?? 60000),
-      );
-      s.nextRefreshAt = snapshot.state === 'open' ? now + refreshAfterMs : null;
-      if (snapshot.state !== 'open') s.lifecycle = snapshot.state;
+      // Views read the snapshot and last success from the shared observation
+      // (compose). This copy only keeps the row readable by the previous
+      // release after a rollback; nothing in this release reads it.
       view.snapshot = snapshot;
+      s.lastSuccessfulRefreshAt = snapshot.observedAt;
+      s.nextRefreshAt = nextRefreshAt;
+      if (snapshot.state !== 'open') s.lifecycle = snapshot.state;
       view.refreshState = 'current';
       view.diagnostic = null;
       view.baselinePending = false;
       view.failureCount = 0;
       view.counters.observations++;
-      input.assertCurrent();
-      this.save(view);
-      return view;
-    });
+    }
   }
   fail(input: {
     operatorId: string;
@@ -651,20 +1028,56 @@ export class PrMonitorStore {
     return this.leases.withClaim(input, () => {
       const { diagnostic } = input;
       const now = input.now();
-      const view = this.read(input.operatorId, input.conversationId, input.subscriptionId);
+      const view = this.raw(input.operatorId, input.conversationId, input.subscriptionId);
       if (
         view.subscription.revision !== input.expectedRevision ||
         view.subscription.snapshotRevision !== input.expectedSnapshotRevision
       )
         throw Error('revision_conflict');
-      view.diagnostic = diagnostic;
       // Last-success evidence remains visible, but uncertain current state must
       // invalidate every previously captured delivery eligibility fence.
       const emptyDigest = prMonitorDigest([]);
-      if (view.subscription.eligibilityDigest !== emptyDigest)
-        view.subscription.eligibilityRevision++;
-      view.subscription.eligibilityDigest = emptyDigest;
-      view.outbox = null;
+      const invalidate = (target: PrMonitorObservation) => {
+        if (target.subscription.eligibilityDigest !== emptyDigest)
+          target.subscription.eligibilityRevision++;
+        target.subscription.eligibilityDigest = emptyDigest;
+        target.outbox = null;
+      };
+      // A failed read of the PR itself is the PR's: it backs off once for
+      // every Watch of it, and each watching Watch's wake state is invalidated.
+      if (isSharedPrMonitorDiagnostic(diagnostic)) {
+        const shared = this.shared(view.subscription);
+        shared.failureCount++;
+        shared.lastAttemptAt = now;
+        shared.refreshState = sharedFailureState(diagnostic.code);
+        shared.nextRefreshAt =
+          diagnostic.nextRefreshAt === null
+            ? null
+            : Math.max(
+                diagnostic.nextRefreshAt,
+                now + prMonitorFailureBackoff(shared.failureCount),
+              );
+        shared.diagnostic = { ...diagnostic, nextRefreshAt: shared.nextRefreshAt };
+        view.subscription.lastAttemptAt = now;
+        for (const target of [
+          view,
+          ...this.prSiblings(view.subscription).filter(
+            (v) =>
+              v.subscription.id !== view.subscription.id && v.subscription.lifecycle === 'watching',
+          ),
+        ]) {
+          invalidate(target);
+          target.subscription.nextRefreshAt = shared.nextRefreshAt;
+          // A stale Watch-owned read diagnostic gives way to the shared one.
+          if (target.diagnostic && isSharedPrMonitorDiagnostic(target.diagnostic))
+            target.diagnostic = null;
+          this.save(target);
+        }
+        this.saveShared(shared);
+        return this.compose(view);
+      }
+      view.diagnostic = diagnostic;
+      invalidate(view);
       view.refreshState =
         diagnostic.code === 'retention_limit'
           ? 'blocked'
@@ -679,23 +1092,429 @@ export class PrMonitorStore {
                 : 'partial';
       view.subscription.lastAttemptAt = now;
       view.failureCount++;
+      const backoff = now + prMonitorFailureBackoff(view.failureCount);
+      // A lost connection parks the Watch (lifecycle unavailable). The
+      // controller's renewal pass checks it again at this time and resumes it
+      // once the same connection is usable (renewWatches). Nothing is
+      // scheduled when the connection changed by more than an added
+      // repository (only #1640's re-pin or the operator resumes that), or
+      // after PR_MONITOR_AUTO_RESUME_LIMIT consecutive failed observations.
+      const recheck =
+        diagnostic.code === 'connection_unavailable' &&
+        diagnostic.cause !== PR_MONITOR_CONNECTION_REVISION_CHANGED &&
+        view.failureCount < PR_MONITOR_AUTO_RESUME_LIMIT;
       view.subscription.nextRefreshAt =
         diagnostic.nextRefreshAt === null
-          ? null
-          : Math.max(
-              diagnostic.nextRefreshAt,
-              now + Math.min(1800000, 60000 * 2 ** Math.min(5, view.failureCount - 1)),
-            );
-      view.diagnostic.nextRefreshAt = view.subscription.nextRefreshAt;
+          ? recheck
+            ? backoff
+            : null
+          : Math.max(diagnostic.nextRefreshAt, backoff);
+      view.diagnostic!.nextRefreshAt = view.subscription.nextRefreshAt;
       if (diagnostic.code.endsWith('unavailable')) view.subscription.lifecycle = 'unavailable';
       if (diagnostic.code === 'retention_limit') {
         view.subscription.lifecycle = 'paused';
         view.subscription.nextRefreshAt = null;
-        view.diagnostic.nextRefreshAt = null;
+        view.diagnostic!.nextRefreshAt = null;
       }
       this.save(view);
-      return view;
+      return this.compose(view);
     });
+  }
+  /** Renewable subscriptions (not removed or merged) of one GitHub
+   * connection, or of every connection: id, owner chat and pinned revision. */
+  connectionPins(connectionId?: string): Array<{
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    connectionId: string;
+    identityRevision: string;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT operator_id, conversation_id, id,
+                json_extract(data,'$.subscription.github.connectionId') connection_id,
+                json_extract(data,'$.subscription.github.identityRevision') identity_revision
+         FROM pr_monitor_subscriptions
+         WHERE json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})
+           AND (? IS NULL OR json_extract(data,'$.subscription.github.connectionId')=?)
+         ORDER BY id`,
+      )
+      .all(connectionId ?? null, connectionId ?? null) as Array<{
+      operator_id: string;
+      conversation_id: string;
+      id: string;
+      connection_id: string;
+      identity_revision: string;
+    }>;
+    return rows.map((r) => ({
+      operatorId: r.operator_id,
+      conversationId: r.conversation_id,
+      subscriptionId: r.id,
+      connectionId: r.connection_id,
+      identityRevision: String(r.identity_revision),
+    }));
+  }
+  /**
+   * Move one subscription from connection revision `from` to `to`. Callers
+   * prove the change between them was additive only (a repository added to
+   * the same read-only connection), so identity, principal, gateway and
+   * account assignment are unchanged; this owner only applies it atomically:
+   * the subscription pin, and the scope of its current Watch authority (new
+   * authority revision, same id, issuer and expiry). Auto-fix authority is
+   * command consent and is never carried. A Watch that went unavailable on
+   * the old revision resumes observation when its authority is still live.
+   * Idempotent: a subscription no longer pinned to `from` is left alone.
+   */
+  repinConnectionRevision(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    connectionId: string;
+    from: string;
+    to: string;
+    now: number;
+  }): { resumed: boolean } | null {
+    return this.db.transaction(() => {
+      const view = this.rawFind(input.operatorId, input.conversationId, input.subscriptionId);
+      if (!view) return null;
+      const s = view.subscription;
+      if (
+        s.github.connectionId !== input.connectionId ||
+        s.github.identityRevision !== input.from ||
+        input.from === input.to ||
+        s.lifecycle === 'removed' ||
+        s.lifecycle === 'merged' ||
+        // A Stop in progress completes against its recorded authority revision.
+        this.pendingWatchRevocation(s.id)
+      )
+        return null;
+      s.github.identityRevision = input.to;
+      const watch = this.authority(s.id, 'pr-watch');
+      let live = false;
+      if (
+        watch &&
+        s.watch?.id === watch.id &&
+        s.watch.revision === watch.revision &&
+        watch.scope.connectionId === input.connectionId &&
+        watch.scope.connectionRevision === input.from
+      ) {
+        const next = PrMonitorAuthoritySchema.parse({
+          ...watch,
+          revision: watch.revision + 1,
+          scope: { ...watch.scope, connectionRevision: input.to },
+        });
+        this.db
+          .prepare('UPDATE pr_monitor_authorities SET data=? WHERE id=?')
+          .run(JSON.stringify(next), next.id);
+        s.watch = { id: next.id, revision: next.revision, expiresAt: next.expiresAt };
+        live = next.revokedAt === null && (next.expiresAt === null || next.expiresAt > input.now);
+      }
+      let resumed = false;
+      if (
+        s.lifecycle === 'unavailable' &&
+        view.diagnostic?.code === 'connection_unavailable' &&
+        live
+      ) {
+        s.lifecycle = 'watching';
+        s.nextRefreshAt = input.now;
+        view.refreshState = 'stale';
+        view.diagnostic = null;
+        view.failureCount = 0;
+        resumed = true;
+      }
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      return { resumed };
+    })();
+  }
+  /**
+   * The PR changed owner chat: the Watch `keep` started because its chat
+   * pushed the PR's branch. Other chats' Watches of the same PR that the
+   * caller's rule selects are retired in one transaction, so a former owner
+   * neither receives the PR's wakes nor asks the operator to renew a Watch
+   * nobody needs: the Watch authority is revoked (a new revision, like Stop),
+   * the row is paused with its wake state cleared, and `supersededBy` names
+   * the new owner chat. Renewal never revives a revoked Watch; the former
+   * owner's own next push starts it again (and retires this one in turn).
+   * Terminal rows, a Stop in progress and already revoked Watches are left
+   * alone. Returns the retired Watches.
+   */
+  retireSuperseded(input: {
+    operatorId: string;
+    keep: { conversationId: string; subscriptionId: string };
+    now: number;
+    retire(view: PrMonitorObservation, authority: PrMonitorAuthority): boolean;
+  }): Array<{ subscriptionId: string; conversationId: string }> {
+    return this.db.transaction(() => {
+      const keep = this.raw(input.operatorId, input.keep.conversationId, input.keep.subscriptionId);
+      const retired: Array<{ subscriptionId: string; conversationId: string }> = [];
+      for (const view of this.prSiblings(keep.subscription)) {
+        const s = view.subscription;
+        if (
+          s.conversationId === keep.subscription.conversationId ||
+          s.lifecycle === 'removed' ||
+          s.lifecycle === 'merged' ||
+          this.pendingWatchRevocation(s.id)
+        )
+          continue;
+        const watch = this.authority(s.id, 'pr-watch');
+        if (
+          !watch ||
+          watch.revokedAt !== null ||
+          s.watch?.id !== watch.id ||
+          s.watch.revision !== watch.revision ||
+          !input.retire(this.compose(view), watch)
+        )
+          continue;
+        const next = PrMonitorAuthoritySchema.parse({
+          ...watch,
+          revision: watch.revision + 1,
+          revokedAt: input.now,
+        });
+        this.db
+          .prepare('UPDATE pr_monitor_authorities SET data=? WHERE id=?')
+          .run(JSON.stringify(next), next.id);
+        s.watch = { id: next.id, revision: next.revision, expiresAt: next.expiresAt };
+        if (s.lifecycle !== 'closed') s.lifecycle = 'paused';
+        s.nextRefreshAt = null;
+        if (s.eligibilityDigest !== prMonitorDigest([])) s.eligibilityRevision++;
+        s.eligibilityDigest = prMonitorDigest([]);
+        view.outbox = null;
+        view.baselinePending = true;
+        view.refreshState = 'blocked';
+        view.diagnostic = null;
+        for (const event of view.events)
+          if (event.disposition === 'actionable') event.disposition = 'superseded';
+        view.supersededBy = { conversationId: keep.subscription.conversationId, at: input.now };
+        s.revision++;
+        PrMonitorSubscriptionSchema.parse(s);
+        this.save(view);
+        this.leases.invalidate(s.id);
+        retired.push({ subscriptionId: s.id, conversationId: s.conversationId });
+      }
+      return retired;
+    })();
+  }
+  /**
+   * Renew a live Watch under a current login of the same operator, so wakes
+   * resume after the login it was issued under ended. The caller proves the
+   * Watch's scope still equals its live connection; this owner applies the
+   * change atomically and refuses anything else:
+   *
+   * - same authority id, scope and grant (`grantedBy`, `grantedAt`); a new
+   *   authority revision with the new login, so wakes blocked while the old
+   *   login was lapsed are collected again (never a new baseline: evidence and
+   *   pending events are kept);
+   * - a legacy time-boxed (ordinary) Watch is the operator's explicitly bounded
+   *   consent: it is converted only with `legacyGrantedBy` (the chat's agent
+   *   published or pushed the PR again, which starts a standing Watch on any
+   *   new PR since v008), into the standing read-only Watch with no expiry;
+   * - a stopped (revoked) Watch, a Stop in progress, a terminal or closed
+   *   subscription, or a stale authority revision is left alone (null).
+   *
+   * A converted Watch the observer parked because its time-boxed authority
+   * expired resumes observation.
+   */
+  rebindWatchOwner(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    expectedAuthorityRevision: number;
+    owner: { id: string; expiresAt: number };
+    now: number;
+    legacyGrantedBy?: 'agent-publish';
+    /** Why, recorded in the durable renewal audit with both logins. */
+    reason: PrMonitorRenewalReason;
+    trigger: 'tick' | 'agent_activity';
+  }): { resumed: boolean; previous: PrMonitorAuthority; next: PrMonitorAuthority } | null {
+    return this.db.transaction(() => {
+      const view = this.rawFind(input.operatorId, input.conversationId, input.subscriptionId);
+      if (!view) return null;
+      const s = view.subscription;
+      const watch = this.authority(s.id, 'pr-watch');
+      if (
+        !watch ||
+        watch.revision !== input.expectedAuthorityRevision ||
+        watch.revokedAt !== null ||
+        s.watch?.id !== watch.id ||
+        s.watch.revision !== watch.revision ||
+        ['removed', 'merged', 'closed'].includes(s.lifecycle) ||
+        this.pendingWatchRevocation(s.id) ||
+        input.owner.expiresAt <= input.now ||
+        (watch.issuer.realm !== 'standing' && !input.legacyGrantedBy)
+      )
+        return null;
+      const issuer: PrMonitorAuthority['issuer'] =
+        watch.issuer.realm === 'standing'
+          ? {
+              ...watch.issuer,
+              authSessionId: input.owner.id,
+              authExpiresAt: input.owner.expiresAt,
+            }
+          : {
+              realm: 'standing',
+              subject: 'pr-owner-chat',
+              grantedBy: input.legacyGrantedBy!,
+              grantedAt: input.now,
+              authSessionId: input.owner.id,
+              authExpiresAt: input.owner.expiresAt,
+            };
+      const next = PrMonitorAuthoritySchema.parse({
+        ...watch,
+        revision: watch.revision + 1,
+        issuer,
+        expiresAt: null,
+      });
+      this.db
+        .prepare('UPDATE pr_monitor_authorities SET data=? WHERE id=?')
+        .run(JSON.stringify(next), next.id);
+      // Durable audit in the same transaction: no renewal without its record.
+      const audit: PrMonitorRenewalAudit = {
+        kind: 'watch_renewed',
+        subscriptionId: s.id,
+        conversationId: s.conversationId,
+        authorityId: next.id,
+        fromRevision: watch.revision,
+        toRevision: next.revision,
+        reason: input.reason,
+        trigger: input.trigger,
+        fromIssuer: watch.issuer,
+        toIssuer: next.issuer,
+        fromExpiresAt: watch.expiresAt,
+        scope: next.scope,
+      };
+      this.db
+        .prepare(
+          'INSERT INTO pr_monitor_authority_audit (subscription_id, authority_id, at, data) VALUES (?,?,?,?)',
+        )
+        .run(s.id, next.id, input.now, JSON.stringify(audit));
+      s.watch = { id: next.id, revision: next.revision, expiresAt: next.expiresAt };
+      let resumed = false;
+      if (s.lifecycle === 'unavailable' && view.diagnostic?.code === 'authority_unavailable') {
+        s.lifecycle = 'watching';
+        s.nextRefreshAt = input.now;
+        view.refreshState = 'stale';
+        view.diagnostic = null;
+        resumed = true;
+      }
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      return { resumed, previous: watch, next };
+    })();
+  }
+  /** Durable renewal audit of one subscription's Watch, oldest first. */
+  authorityAudit(subscriptionId: string): Array<PrMonitorRenewalAudit & { at: number }> {
+    return (
+      this.db
+        .prepare(
+          'SELECT at, data FROM pr_monitor_authority_audit WHERE subscription_id=? ORDER BY seq',
+        )
+        .all(subscriptionId) as Array<{ at: number; data: string }>
+    ).map((row) => ({ ...(JSON.parse(row.data) as PrMonitorRenewalAudit), at: row.at }));
+  }
+  /**
+   * Resume observation of a Watch the observer parked because its connection
+   * was unavailable, once its recovery check is due (bounded backoff from
+   * `fail`) and the caller has proved the Watch's scope equals the live
+   * connection again. `failureCount` is kept, so a connection that fails again
+   * backs off further; a complete observation resets it. `activity` (the
+   * chat's agent published or pushed the PR again) resumes once regardless of
+   * the schedule, including after the automatic retries ran out. Null when
+   * nothing qualifies (not parked on the connection, not due, stopped, or
+   * terminal).
+   */
+  resumeParkedConnection(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    expectedRevision: number;
+    now: number;
+    activity?: boolean;
+  }): true | null {
+    return this.db.transaction(() => {
+      const view = this.rawFind(input.operatorId, input.conversationId, input.subscriptionId);
+      if (!view) return null;
+      const s = view.subscription;
+      const watch = this.authority(s.id, 'pr-watch');
+      if (
+        s.revision !== input.expectedRevision ||
+        s.lifecycle !== 'unavailable' ||
+        view.diagnostic?.code !== 'connection_unavailable' ||
+        (!input.activity && !this.parkedConnectionDue(view, input.now)) ||
+        !watch ||
+        watch.revokedAt !== null ||
+        (watch.expiresAt !== null && watch.expiresAt <= input.now) ||
+        s.watch?.id !== watch.id ||
+        s.watch.revision !== watch.revision ||
+        this.pendingWatchRevocation(s.id)
+      )
+        return null;
+      s.lifecycle = 'watching';
+      s.nextRefreshAt = input.now;
+      view.refreshState = 'stale';
+      view.diagnostic = null;
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      return true;
+    })();
+  }
+  /**
+   * Whether a Watch parked by a lost connection is due for its recovery check
+   * (no read, no write). Due when its scheduled check has passed, or when it
+   * has no check scheduled although fail() would schedule one today: a row
+   * parked before recovery checks existed (no connection_revision_changed
+   * cause and fewer than PR_MONITOR_AUTO_RESUME_LIMIT failures). Its first
+   * check then resumes it or schedules the next one, so it is never left
+   * unscheduled while automatic retries remain.
+   */
+  parkedConnectionDue(view: PrMonitorObservation, now: number): boolean {
+    const s = view.subscription;
+    if (s.lifecycle !== 'unavailable' || view.diagnostic?.code !== 'connection_unavailable')
+      return false;
+    if (s.nextRefreshAt !== null) return s.nextRefreshAt <= now;
+    return (
+      view.diagnostic.cause !== PR_MONITOR_CONNECTION_REVISION_CHANGED &&
+      view.failureCount < PR_MONITOR_AUTO_RESUME_LIMIT
+    );
+  }
+  /**
+   * A parked Watch's recovery check found its connection still unusable: move
+   * the check forward by the current backoff (failureCount is unchanged: no
+   * GitHub read happened), so the displayed next check is always in the
+   * future. A connection changed by more than an added repository gets no
+   * next check and records that cause, so the view says Renew cannot resume
+   * it. Returns the new next check, or undefined when nothing qualifies.
+   */
+  deferParkedConnection(input: {
+    operatorId: string;
+    conversationId: string;
+    subscriptionId: string;
+    now: number;
+    revisionChanged: boolean;
+  }): number | null | undefined {
+    return this.db.transaction(() => {
+      const view = this.rawFind(input.operatorId, input.conversationId, input.subscriptionId);
+      const s = view?.subscription;
+      if (!view || !s || s.lifecycle !== 'unavailable' || !view.diagnostic) return undefined;
+      if (view.diagnostic.code !== 'connection_unavailable') return undefined;
+      const next = input.revisionChanged
+        ? null
+        : input.now + prMonitorFailureBackoff(view.failureCount);
+      s.nextRefreshAt = next;
+      view.diagnostic = {
+        ...view.diagnostic,
+        nextRefreshAt: next,
+        ...(input.revisionChanged ? { cause: PR_MONITOR_CONNECTION_REVISION_CHANGED } : {}),
+      };
+      this.save(view);
+      return next;
+    })();
   }
   /**
    * Chief of Staff seat rotation: the seat's PR subscriptions follow it from
@@ -744,7 +1563,7 @@ export class PrMonitorStore {
       };
       let execution: PrMonitorSubscription['execution'] | undefined;
       for (const r of rows) {
-        const view = this.read(r.operator_id, input.from, r.id);
+        const view = this.raw(r.operator_id, input.from, r.id);
         const s = view.subscription;
         if (s.lifecycle === 'removed' || s.lifecycle === 'merged') continue;
         const duplicate = this.db

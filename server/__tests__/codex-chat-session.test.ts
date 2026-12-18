@@ -4232,6 +4232,7 @@ it('qualifies owned native, MCP, profile and publishing tools and rejects other 
         'SendSessionMessage',
         'PrStatus',
         'StartSession',
+        'SessionAccounts',
         'TelosCreateSession',
         'ReadToolOutput',
         'SearchSkills',

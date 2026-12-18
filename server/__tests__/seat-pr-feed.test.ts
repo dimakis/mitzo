@@ -303,6 +303,20 @@ describe('PR Watch feed', () => {
     expect(store.feedSeat('term-1')).toBeNull();
   });
 
+  it('counts only current terms and registered workers of active seats as members', () => {
+    term('mitzo', 'term-1');
+    worker('mitzo', 'w');
+    expect(store.isActiveMember('term-1')).toBe(true);
+    expect(store.isActiveMember('w')).toBe(true);
+    expect(store.isActiveMember('ordinary')).toBe(false);
+    term('mitzo', 'term-2', 1);
+    expect(store.isActiveMember('term-1')).toBe(false);
+    expect(store.isActiveMember('term-2')).toBe(true);
+    store.archiveSeat('mitzo');
+    expect(store.isActiveMember('term-2')).toBe(false);
+    expect(store.isActiveMember('w')).toBe(false);
+  });
+
   it('keeps readySince while the PR stays ready and clears it when it is not', () => {
     worker('mitzo', 'w');
     let now = 10;
@@ -315,7 +329,9 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').entries[0]!.data.readySince).toBeUndefined();
   });
 
-  it('keeps a merged row (with its merge commit) for the deploy, closes closed PRs and deleted owners', () => {
+  // Behavior change (term 10, 15 Dec): a deleted owner's open PR used to close
+  // its row; it now stays as watch-lost (see the deleted-chat test below).
+  it('keeps a merged row (with its merge commit) for the deploy, closes closed PRs, keeps a deleted owner’s open PR', () => {
     worker('mitzo', 'w');
     const feed = createSeatPrFeed({ seats: store });
     feed.observed(observation('w', 1));
@@ -326,9 +342,14 @@ describe('PR Watch feed', () => {
     feed.observed(observation('w', 2, { state: 'closed' }));
     feed.observed(observation('w', 3, {}, 'removed'));
     // Merged stays until the deploy that ships it (seat-retention.ts closes it).
-    expect(queue('mitzo').entries.map((row) => [row.key, row.data.gate])).toEqual([
-      ['dimakis/mitzo#1', 'merged'],
+    // The deleted owner's open PR stays, never gate-ready.
+    expect(
+      queue('mitzo').entries.map((row) => [row.key, row.data.gate, row.data.gateReady]),
+    ).toEqual([
+      ['dimakis/mitzo#1', 'merged', false],
+      ['dimakis/mitzo#3', 'waiting', false],
     ]);
+    expect(queue('mitzo').entries[1]!.data.gateLabel).toMatch(/^PR Watch lost \(deleted\)\./);
     const merged = queue('mitzo').entries[0]!.data;
     expect(merged).toMatchObject({
       mergedSha: MERGE,
@@ -343,7 +364,7 @@ describe('PR Watch feed', () => {
     expect(sources).toEqual([
       [`PR Watch: merged at ${HEAD.slice(0, 12)}`, [['dimakis/mitzo#1', 'upsert']]],
       [`PR Watch: closed at ${HEAD.slice(0, 12)}`, [['dimakis/mitzo#2', 'close']]],
-      ['PR Watch: owner chat deleted', [['dimakis/mitzo#3', 'close']]],
+      ['PR Watch: owner chat deleted', [['dimakis/mitzo#3', 'upsert']]],
     ]);
     // A repeated merged observation and a finished PR without a row write nothing.
     feed.observed(observation('w', 1, { state: 'merged', mergeCommit: MERGE }));
@@ -432,6 +453,103 @@ describe('PR Watch feed', () => {
     expect(queue('mitzo').entries[0]!.data).toMatchObject({ gate: 'merged', ownerChatId: 'w' });
   });
 
+  // 9 Dec 13:03Z: closing three hand-retired workers' rows closed seven Merge
+  // queue rows they still owned, although their successors watched those PRs.
+  it("hands a retired worker's rows to the member watching its PRs, keeping the term's fields", () => {
+    term('mitzo', 't');
+    worker('mitzo', 'p');
+    worker('mitzo', 's');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    feed.observed(observation('p', 2));
+    // The successor and the term watch the same PRs; neither displaces a worker owner.
+    for (const chat of ['s', 't']) {
+      feed.observed(observation(chat, 1));
+      feed.observed(observation(chat, 2));
+    }
+    expect(queue('mitzo').entries.map((row) => row.data.ownerChatId)).toEqual(['p', 'p']);
+    annotate('mitzo', 't', 'dimakis/mitzo#1', {
+      order: 5,
+      note: 'after #1590',
+      nextStep: { who: 't', what: 'call the landing turn' },
+    });
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    // The membership sync replays stored Watches, the predecessor's first.
+    feed.sync(['p', 's', 't'].flatMap((chat) => [observation(chat, 1), observation(chat, 2)]));
+    const rows = queue('mitzo').entries;
+    // A worker is preferred over the term, as when a worker takes a row from the term.
+    expect(rows.map((row) => [row.key, row.data.ownerChatId])).toEqual([
+      ['dimakis/mitzo#1', 's'],
+      ['dimakis/mitzo#2', 's'],
+    ]);
+    expect(rows[0]!.data).toMatchObject({
+      order: 5,
+      note: 'after #1590',
+      nextStep: { who: 't', what: 'call the landing turn' },
+    });
+  });
+
+  it("hands a retired worker's row over on its own later observation, without a sync", () => {
+    term('mitzo', 't');
+    worker('mitzo', 'p');
+    worker('mitzo', 's');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    feed.observed(observation('s', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { note: 'rerun used on this head' });
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    feed.observed(observation('p', 1, { ci: 'pending' }));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 's',
+      note: 'rerun used on this head',
+    });
+  });
+
+  it("closes a retired worker's row when no member of the seat watches the PR", () => {
+    worker('mitzo', 'p');
+    worker('mitzo', 's');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    // The other member's Watch of this PR stopped: it is no successor.
+    feed.observed(observation('s', 1));
+    feed.observed(observation('s', 1, {}, 'paused'));
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    feed.sync([observation('p', 1)]);
+    expect(queue('mitzo').entries).toEqual([]);
+  });
+
+  it('never hands a row to a chat whose Watch ended without publishing', () => {
+    worker('mitzo', 'p');
+    worker('mitzo', 'deleted');
+    worker('mitzo', 'stopped');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    feed.observed(observation('deleted', 1));
+    feed.observed(observation('stopped', 1));
+    // Deletion stops its Watches without publishing; its Workers row may outlive it.
+    feed.chatDeleted('deleted');
+    // A stopped Watch absent from the stored subscriptions no longer counts after a sync.
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    feed.sync([observation('p', 1)]);
+    expect(queue('mitzo').entries).toEqual([]);
+  });
+
+  it('prefers a worker over a former term, however recent the former term’s evidence', () => {
+    term('mitzo', 't1');
+    worker('mitzo', 'p');
+    worker('mitzo', 's');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('p', 1));
+    feed.observed(observation('s', 1));
+    term('mitzo', 't2', 1);
+    clock += 10;
+    // The former term's Watch reports after the worker's.
+    feed.observed(observation('t1', 1));
+    store.removeWorker({ seatId: 'mitzo', chatId: 'p', requestId: uuid() });
+    feed.observed(observation('p', 1));
+    expect(queue('mitzo').entries[0]!.data.ownerChatId).toBe('s');
+  });
+
   it("ignores another member's stale closed evidence, so a reopened PR keeps its row", () => {
     term('mitzo', 't');
     worker('mitzo', 'w');
@@ -473,22 +591,217 @@ describe('PR Watch feed', () => {
     expect(store.unarchiveSeat('work-cos').archivedAt).toBeNull();
   });
 
-  it("closes a row when its owner's Watch stops, and a stopped Watch never brings it back", () => {
-    worker('mitzo', 'w');
+  it('hands a row to the chat that took the PR over, keeping hand-set fields', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w1');
+    worker('mitzo', 'w2');
     const feed = createSeatPrFeed({ seats: store });
-    feed.observed(observation('w', 1));
-    feed.observed(observation('w', 2));
-    feed.sync([observation('w', 1, {}, 'paused'), observation('w', 2, {}, 'unavailable')]);
-    expect(queue('mitzo').entries).toEqual([]);
-    expect(store.history('mitzo', 'merge_queue').writes.at(-1)!.source).toBe(
-      'PR Watch: stopped watching',
-    );
+    feed.observed(observation('w1', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 3, note: 'after #1650' });
+    // w2 pushed the PR: w1's Watch was retired as superseded, never Stopped.
+    const retired = observation('w1', 1, {}, 'paused');
+    retired.supersededBy = { conversationId: 'w2', at: clock };
+    feed.observed(retired);
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 'w2',
+      order: 3,
+      note: 'after #1650',
+    });
+    // The new owner's evidence then updates the same row.
+    feed.observed(observation('w2', 1, { ci: 'pending' }));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 'w2',
+      ci: 'pending',
+      order: 3,
+    });
+    // Replaying the retired Watch (sync) changes nothing.
     const revision = queue('mitzo').revision;
-    feed.sync([observation('w', 1, {}, 'paused')]);
+    feed.sync([retired, observation('w2', 1, { ci: 'pending' })]);
     expect(queue('mitzo').revision).toBe(revision);
   });
 
-  it('closes a deleted chat’s rows through the real PR Watch store and on deletion', () => {
+  // Behavior change (term 10, 15 Dec; Dimitri's 14 Dec principle that expiry
+  // or loss never silently ends watching an open PR): a Stop used to close the
+  // row of a PR that was still open. It now keeps it as watch-lost.
+  it("keeps an open PR's row as watch-lost when its owner stops watching, never gate-ready", () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 2 });
+    expect(queue('mitzo').entries[0]!.data.gateReady).toBe(true);
+    feed.sync([observation('w', 1, {}, 'paused')]);
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 'w',
+      order: 2,
+      gate: 'waiting',
+      gateReady: false,
+      gateLabel: expect.stringMatching(/^PR Watch lost \(stopped\)\./),
+    });
+    expect(queue('mitzo').entries[0]!.data.readySince).toBeUndefined();
+    expect(store.history('mitzo', 'merge_queue').writes.at(-1)!.source).toBe(
+      'PR Watch: stopped watching',
+    );
+    // A replayed stopped Watch writes nothing and never brings it back as ready.
+    const revision = queue('mitzo').revision;
+    feed.sync([observation('w', 1, {}, 'paused')]);
+    expect(queue('mitzo').revision).toBe(revision);
+    // A seat member that watches the PR takes the row over, hand-set fields kept.
+    feed.observed(observation('t', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      ownerChatId: 't',
+      order: 2,
+      gateReady: true,
+    });
+  });
+
+  it('labels a Watch PR Watch paused for retention with its real code, never as stopped', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('t', 1));
+    feed.observed(observation('w', 1));
+    const paused = observation('w', 1, {}, 'paused');
+    paused.diagnostic = { code: 'retention_limit', stage: 'publish', nextRefreshAt: null };
+    feed.observed(paused);
+    // Not handed over as if the owner stopped it: the owner keeps the row.
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', gateReady: false });
+    expect(queue('mitzo').entries[0]!.data.gateLabel).toMatch(
+      /^PR Watch lost \(retention_limit\)\./,
+    );
+    expect(store.history('mitzo', 'merge_queue').writes.at(-1)!.source).toBe(
+      'PR Watch: watch lost (retention_limit)',
+    );
+  });
+
+  it('hands a stopped owner’s open PR to a live seat watcher, and closes a finished PR’s row', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('t', 1));
+    feed.observed(observation('w', 1));
+    expect(queue('mitzo').entries[0]!.data.ownerChatId).toBe('w');
+    feed.observed(observation('w', 1, {}, 'paused'));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 't', gateReady: true });
+    // A merged or closed PR keeps today's behavior: its row closes on Stop.
+    feed.observed(observation('w', 2));
+    feed.observed(observation('w', 2, { state: 'closed' }, 'paused'));
+    expect(queue('mitzo').entries.map((row) => row.key)).toEqual(['dimakis/mitzo#1']);
+  });
+
+  it('keeps a row and its hand-set fields when the Watch is lost, never as gate-ready, until it resumes', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', {
+      order: 3,
+      deploy: 'Deploy 10',
+      note: 'land after #1600',
+      nextStep: { who: 'term', what: 'call the landing' },
+    });
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ gate: 'ready', gateReady: true });
+    // The deploy-9 incident: the connection changed under the Watch.
+    const lost = {
+      ...observation('w', 1, {}, 'unavailable'),
+      refreshState: 'blocked',
+      diagnostic: {
+        code: 'connection_unavailable',
+        cause: 'connection_revision_changed',
+        stage: 'read',
+        nextRefreshAt: null,
+      },
+    } as PrMonitorObservation;
+    feed.observed(lost);
+    const row = queue('mitzo').entries[0]!;
+    expect(row.data).toMatchObject({
+      order: 3,
+      deploy: 'Deploy 10',
+      note: 'land after #1600',
+      nextStep: { who: 'term', what: 'call the landing' },
+      gate: 'waiting',
+      gateReady: false,
+      ownerChatId: 'w',
+    });
+    expect(row.data.readySince).toBeUndefined();
+    expect(row.data.gateLabel).toMatch(
+      /^PR Watch lost \(connection_unavailable: connection_revision_changed\)/,
+    );
+    // A restart replays the same stored state: nothing changes.
+    const revision = queue('mitzo').revision;
+    feed.sync([lost]);
+    expect(queue('mitzo').revision).toBe(revision);
+    // The Watch resumes on the same evidence: the lost label clears.
+    feed.observed(observation('w', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({
+      order: 3,
+      note: 'land after #1600',
+      gate: 'ready',
+      gateReady: true,
+    });
+    expect(queue('mitzo').entries[0]!.data.gateLabel).not.toMatch(/^PR Watch lost/);
+    // A lost Watch still closes on merge evidence from anyone.
+    feed.observed(lost);
+    feed.observed(observation('w', 1, { state: 'merged', mergeCommit: 'e'.repeat(40) }, 'merged'));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ gate: 'merged', order: 3 });
+  });
+
+  const lostObservation = (chatId: string, pr: number) =>
+    ({
+      ...observation(chatId, pr, {}, 'unavailable'),
+      refreshState: 'blocked',
+      diagnostic: {
+        code: 'connection_unavailable',
+        cause: 'connection_revision_changed',
+        stage: 'read',
+        nextRefreshAt: null,
+      },
+    }) as PrMonitorObservation;
+
+  it('never marks a merged row as watch-lost when the owner’s Watch is replayed', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 2 });
+    // Another seat member observed the merge; the row keeps its owner.
+    feed.observed(observation('t', 1, { state: 'merged', mergeCommit: 'e'.repeat(40) }, 'merged'));
+    const merged = queue('mitzo').entries[0]!;
+    expect(merged.data).toMatchObject({ gate: 'merged', ownerChatId: 'w', order: 2 });
+    // The owner's stored unavailable Watch is replayed at startup.
+    const revision = queue('mitzo').revision;
+    feed.sync([lostObservation('w', 1)]);
+    expect(queue('mitzo').revision).toBe(revision);
+    expect(queue('mitzo').entries[0]!.data.gateLabel).toBeUndefined();
+  });
+
+  it('lets a live seat watcher take over a row whose owner lost its Watch, keeping hand-set fields', () => {
+    term('mitzo', 't');
+    worker('mitzo', 'w');
+    const feed = createSeatPrFeed({ seats: store });
+    feed.observed(observation('w', 1));
+    annotate('mitzo', 't', 'dimakis/mitzo#1', { order: 4, note: 'next to land' });
+    feed.observed(lostObservation('w', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', gateReady: false });
+    // The term still watches the PR: its live evidence takes the row over.
+    feed.observed(observation('t', 1));
+    const row = queue('mitzo').entries[0]!.data;
+    expect(row).toMatchObject({
+      ownerChatId: 't',
+      order: 4,
+      note: 'next to land',
+      gate: 'ready',
+      gateReady: true,
+    });
+    expect(row.gateLabel).not.toMatch(/^PR Watch lost/);
+    // The worker's Watch resumes: a worker takes its PR back from the term.
+    feed.observed(observation('w', 1));
+    expect(queue('mitzo').entries[0]!.data).toMatchObject({ ownerChatId: 'w', order: 4 });
+  });
+
+  // Behavior change (term 10, 15 Dec): a deleted chat's open PRs used to lose
+  // their rows; they now stay as watch-lost. Finished PRs still close.
+  it('keeps a deleted chat’s open PR rows as watch-lost through the real PR Watch store and on deletion', () => {
     worker('mitzo', 'w');
     const events = new EventStore(':memory:');
     try {
@@ -498,13 +811,24 @@ describe('PR Watch feed', () => {
       const feed = createSeatPrFeed({ seats: store });
       feed.observed(observation('w', 1));
       feed.observed(observation('w', 2));
+      feed.observed(observation('w', 3));
+      feed.observed(observation('w', 3, { state: 'merged', mergeCommit: 'e'.repeat(40) }));
       events.prMonitor.stopConversation('w', 'deleted');
-      // Deletion publishes nothing; a sync of the stored state closes the row.
+      const lost = (key: string) =>
+        queue('mitzo').entries.find((row) => row.key === key)?.data.gateLabel ?? '';
+      // Deletion publishes nothing; a sync of the stored state keeps the open row.
       feed.sync(events.prMonitor.list('ordinary:user', 'w'));
-      expect(queue('mitzo').entries.map((row) => row.key)).toEqual(['dimakis/mitzo#2']);
-      // The deletion hook closes every row the chat owns.
+      expect(lost('dimakis/mitzo#1')).toMatch(/^PR Watch lost \(deleted\)\./);
+      expect(lost('dimakis/mitzo#2')).not.toMatch(/^PR Watch lost/);
+      // The deletion hook releases every row the chat owns: open PRs stay as
+      // watch-lost, never gate-ready; the merged PR's row closes.
       feed.chatDeleted('w');
-      expect(queue('mitzo').entries).toEqual([]);
+      expect(queue('mitzo').entries.map((row) => row.key)).toEqual([
+        'dimakis/mitzo#1',
+        'dimakis/mitzo#2',
+      ]);
+      expect(lost('dimakis/mitzo#2')).toMatch(/^PR Watch lost \(deleted\)\./);
+      expect(queue('mitzo').entries.every((row) => row.data.gateReady === false)).toBe(true);
     } finally {
       events.close();
     }
@@ -610,10 +934,18 @@ const runtime = (states: Record<string, SessionActivity['state'] | undefined>) =
         ? ({ sessionId: chatId, state: states[chatId], lastEventAt: 77 } as SessionActivity)
         : undefined,
     session: (chatId) => ({ title: `Chat ${chatId}`, telosItemId: 'slice-1', lastActivityAt: 33 }),
+    context: (chatId) => (chatId === 'gone' ? null : contextReading),
   }) satisfies SeatChatRuntimeSource;
+const contextReading = {
+  percent: 68,
+  fraction: 0.68,
+  compactions: 2,
+  compactionsTruncated: false,
+  lastCompactedAt: 55,
+};
 
 describe('Workers runtime and Needs you', () => {
-  it('derives busy, idle and offline with last activity, Telos slice and owned PRs', () => {
+  it('derives busy, idle and offline with last activity, context use, Telos slice and owned PRs', () => {
     worker('mitzo', 'busy');
     worker('mitzo', 'idle');
     worker('mitzo', 'gone');
@@ -632,24 +964,30 @@ describe('Workers runtime and Needs you', () => {
         title: 'Chat busy',
         state: 'busy',
         lastActivityAt: 77,
+        context: contextReading,
         telosItemId: 'slice-1',
         prs: ['dimakis/mitzo#1'],
+        predecessors: [],
       },
       idle: {
         chatId: 'idle',
         title: 'Chat idle',
         state: 'idle',
         lastActivityAt: 77,
+        context: contextReading,
         telosItemId: 'slice-1',
         prs: [],
+        predecessors: [],
       },
       gone: {
         chatId: 'gone',
         title: 'Chat gone',
         state: 'offline',
         lastActivityAt: 33,
+        context: null,
         telosItemId: 'slice-1',
         prs: ['dimakis/mitzo#2'],
+        predecessors: [],
       },
     });
   });
@@ -749,5 +1087,22 @@ describe('Workers runtime and Needs you', () => {
     });
     expect(view.items.map((item) => item.id)).toEqual(['n1']);
     expect(view.unavailable).toEqual(['merge_ready']);
+  });
+
+  it('keeps merge-ready items when the orphaned-PR source fails, marking only that one', () => {
+    const ready = { id: 'merge-ready:mitzo:w', kind: 'merge_ready', createdAt: 1 } as never;
+    const view = needsYouView({
+      seatId: 'mitzo',
+      seats: store,
+      inbox: { reconcile: () => undefined, store: { inboxFeed: () => ({ items: [], total: 0 }) } },
+      sessionTitle: () => undefined,
+      seatItems: () => [ready],
+      orphanedItems: () => {
+        throw new Error('PR Watch store unreadable');
+      },
+      now: 10,
+    });
+    expect(view.items.map((item) => item.id)).toEqual(['merge-ready:mitzo:w']);
+    expect(view.unavailable).toEqual(['orphaned_prs']);
   });
 });

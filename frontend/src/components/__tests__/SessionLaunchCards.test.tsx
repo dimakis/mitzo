@@ -77,6 +77,17 @@ afterEach(() => {
   cleanup();
   vi.resetAllMocks();
 });
+it('hides the change hint whenever the settings editor is locked', async () => {
+  // An approval in flight freezes the editor; the summary must not invite edits.
+  vi.mocked(apiFetch).mockReturnValue(new Promise<Response>(() => {}));
+  render(<SessionLaunchCards requests={[proposal]} onUpdate={vi.fn()} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Review new session' }));
+  expect(screen.getByText('Change account or model')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Approve & start' }));
+  await waitFor(() => expect(screen.queryByText('Change account or model')).toBeNull());
+  expect(screen.getByText('Session settings')).toBeTruthy();
+});
+
 it('reviews without starting, then submits explicit edited approval and default choice', async () => {
   vi.mocked(apiFetch).mockResolvedValue(
     new Response(JSON.stringify({ ...proposal, state: 'running', childSessionId: 'child' })),
@@ -91,6 +102,8 @@ it('reviews without starting, then submits explicit edited approval and default 
   fireEvent.click(screen.getByRole('button', { name: 'Review new session' }));
   expect(apiFetch).not.toHaveBeenCalled();
   expect(screen.getByText('Session settings').closest('details')?.open).toBe(false);
+  // The collapsed section names its action, so the account can be found and changed.
+  expect(screen.getByText('Change account or model').closest('summary')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Approve & start' }).closest('fieldset')).toBeNull();
   fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Notifications' } });
   fireEvent.change(screen.getByLabelText('Handoff prompt'), {

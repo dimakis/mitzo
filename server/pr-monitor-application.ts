@@ -3,8 +3,11 @@ import { isDeepStrictEqual } from 'node:util';
 import type { PrMonitorSubscription, AccountBinding } from '@mitzo/protocol';
 import type { SessionRegistry } from '@mitzo/harness';
 import type { EventStore } from './event-store.js';
-import type { ConnectionStore } from './connections-store.js';
-import { createPrMonitorController } from './pr-monitor-controller.js';
+import { onGithubRepositoryScopeExtended, type ConnectionStore } from './connections-store.js';
+import {
+  createPrMonitorController,
+  type PrMonitorScopeReconcile,
+} from './pr-monitor-controller.js';
 import { createPrMonitorDelivery } from './pr-monitor-delivery.js';
 import {
   createPrBranchDiscovery,
@@ -15,6 +18,112 @@ import { createPrWatchCoverage, type PrWatchCoveragePorts } from './pr-watch-cov
 import { createLogger } from './logger.js';
 
 const log = createLogger('pr-monitor');
+
+/** How long startup keeps retrying connections that were mid-change. */
+export const STARTUP_SCOPE_RETRY_WINDOW_MS = 30 * 60_000;
+type ScopeReconcile = (trigger: 'startup', connectionId?: string) => PrMonitorScopeReconcile;
+
+/**
+ * Watches stranded by an earlier additive scope change (before the re-pin
+ * existed, or a restart between the change and its re-pin) resume once the
+ * connection store is available. One full pass; then, on later ticks, only the
+ * connections that were busy (mid-change) are retried, within a bounded window.
+ * Refusals are logged once by the controller. A thrown reconcile stops it.
+ */
+export function createStartupScopeReconciler(options: {
+  available(): boolean;
+  reconcile: ScopeReconcile;
+  now(): number;
+  windowMs?: number;
+}) {
+  const windowMs = options.windowMs ?? STARTUP_SCOPE_RETRY_WINDOW_MS;
+  let state: 'pending' | 'retrying' | 'done' = 'pending';
+  let busy: string[] = [];
+  let startedAt = 0;
+  return {
+    get state() {
+      return state;
+    },
+    tick() {
+      if (state === 'done' || !options.available()) return;
+      const first = state === 'pending';
+      try {
+        if (first) startedAt = options.now();
+        const results = first
+          ? [options.reconcile('startup')]
+          : busy.map((id) => options.reconcile('startup', id));
+        const refused = results.flatMap((r) => r.refused);
+        busy = [
+          ...new Set(
+            refused.filter((r) => r.reason === 'connection_busy').map((r) => r.connectionId),
+          ),
+        ];
+        const repinned = results.reduce((n, r) => n + r.repinned.length, 0);
+        const resumed = results.reduce((n, r) => n + r.resumed.length, 0);
+        const expired = busy.length > 0 && options.now() - startedAt >= windowMs;
+        state = busy.length === 0 || expired ? 'done' : 'retrying';
+        // A retry that changed nothing and is still waiting stays quiet.
+        if (first || repinned > 0 || state === 'done')
+          log.info('PR Watch connection pins reconciled', {
+            stage: 'scope_repin',
+            code: 'pr_watch_scope_reconciled',
+            trigger: 'startup',
+            attempt: first ? 'initial' : 'busy_retry',
+            repinned,
+            resumed,
+            refused: refused.length,
+            busyConnections: busy.length,
+            complete: busy.length === 0,
+          });
+        if (expired)
+          log.warn('PR Watch stopped retrying connections still mid-change', {
+            stage: 'scope_repin',
+            code: 'pr_watch_scope_reconcile_incomplete',
+            trigger: 'startup',
+            busyConnectionIds: busy,
+            windowMs,
+          });
+      } catch (error) {
+        state = 'done'; // Logged once; never retried every tick.
+        log.error('PR Watch connection pins could not be reconciled', {
+          stage: 'scope_repin',
+          code: 'pr_watch_scope_reconcile_failed',
+          trigger: 'startup',
+          cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+        });
+      }
+    },
+  };
+}
+
+/**
+ * Adding a repository to a read-only GitHub connection bumps its revision:
+ * Watches pinned to it follow at once (same process, after the commit). The
+ * startup reconcile covers a restart in between. Returns the uninstaller.
+ */
+export function installPrWatchScopeRepin(controller: {
+  reconcileConnectionScope(
+    trigger: 'scope_extended',
+    connectionId: string,
+  ): PrMonitorScopeReconcile;
+}): () => void {
+  onGithubRepositoryScopeExtended((change) => {
+    const result = controller.reconcileConnectionScope('scope_extended', change.connectionId);
+    log.info('PR Watch connection pins reconciled', {
+      stage: 'scope_repin',
+      code: 'pr_watch_scope_reconciled',
+      trigger: 'scope_extended',
+      connectionId: change.connectionId,
+      fromRevision: change.fromRevision,
+      toRevision: change.toRevision,
+      route: change.route,
+      repinned: result.repinned.length,
+      resumed: result.resumed.length,
+      refused: result.refused.length,
+    });
+  });
+  return () => onGithubRepositoryScopeExtended(undefined);
+}
 
 class PrMonitorTransient extends Error {}
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -94,6 +203,8 @@ export function createApplicationPrMonitor(options: {
   deliveryReceipt?: ControllerOptions['deliveryReceipt'];
   /** Current authenticated operator login by ID (agent-publish auto-start). */
   operatorSession?(id: string): ReturnType<NonNullable<ControllerOptions['ownerLogin']>>;
+  /** The operator's newest current login (Watch renewal after a login ends). */
+  operatorLogin?: ControllerOptions['operatorLogin'];
   /** Pushed-branch reader for a chat directory (tests substitute git). */
   pushedBranches?: PrBranchDiscoveryPorts['pushedBranches'];
   /** Add one repository to a read-only GitHub connection (the audited
@@ -138,6 +249,13 @@ export function createApplicationPrMonitor(options: {
         throw Error('connection_busy');
       return runtime.store.get(id) ?? undefined;
     },
+    connectionAudit: (id) => options.connections()?.store.audit(id) ?? [],
+  });
+  const startupScope = createStartupScopeReconciler({
+    available: () => !!options.connections(),
+    reconcile: (trigger, connectionId) =>
+      controller.reconcileConnectionScope(trigger, connectionId),
+    now: () => options.now?.() ?? Date.now(),
   });
   // One operator approval per repository the read-only connection omits.
   const extend = options.extendConnection;
@@ -186,6 +304,24 @@ export function createApplicationPrMonitor(options: {
   });
   const observe = controller.reconcileDue;
   const closeController = controller.close;
+  // Former-owner retirement from stored state: at the first tick (rows that
+  // predate retirement) and then every ten minutes. No GitHub read.
+  let formerOwnersReconciledAt: number | null = null;
+  const reconcileFormerOwners = () => {
+    const now = options.now?.() ?? Date.now();
+    if (formerOwnersReconciledAt !== null && now - formerOwnersReconciledAt < 600_000) return;
+    formerOwnersReconciledAt = now;
+    try {
+      controller.retireLapsedFormerOwners(); // Logs per-PR failures itself.
+    } catch (error) {
+      log.error('PR Watch former-owner pass failed', {
+        stage: 'retire',
+        code: 'pr_watch_retire_pass_failed',
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
+  };
   return Object.assign(controller, {
     discovery,
     coverage,
@@ -193,6 +329,21 @@ export function createApplicationPrMonitor(options: {
      * self-throttled) branch scan without letting it delay due observations,
      * then observe what is due. */
     reconcileDue: async () => {
+      startupScope.tick(); // Owns and logs its own failures.
+      // Retire former owners first, so renewal never revives one of them.
+      reconcileFormerOwners();
+      // Renew lapsed Watches and resume parked ones before observing what is
+      // due. Local only (no GitHub read); per-Watch failures are logged inside.
+      try {
+        controller.renewWatches();
+      } catch (error) {
+        log.error('PR Watch renewal pass failed', {
+          stage: 'renew',
+          code: 'pr_watch_renewal_pass_failed',
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+        });
+      }
       try {
         coverage.sweep();
       } catch (error) {

@@ -613,6 +613,18 @@ interface Dependencies {
 /** Durable preparations are bound to the exact selected AI account and GitHub connection revision. */
 export class RepositoryWorkspaces {
   private db: Database.Database;
+  /** Fixed SQL programs on the synchronous owner-fence reads, compiled once per
+   * connection. Only the compiled program is retained: every call still reads
+   * the current row and runs its own validation. Cleared on close. */
+  readonly #statements = new Map<string, Database.Statement>();
+  #statement(source: string): Database.Statement {
+    let statement = this.#statements.get(source);
+    if (!statement) {
+      statement = this.db.prepare(source);
+      this.#statements.set(source, statement);
+    }
+    return statement;
+  }
   /** Every row this connection writes voids request-scoped workspace-check reuse. */
   private unregisterWorkspaceMutations: () => void = () => {};
   private readonlyLedgerProjection?: { bytes: string; record: RepositoryWorkspace };
@@ -1107,6 +1119,7 @@ export class RepositoryWorkspaces {
   }
   close() {
     this.unregisterWorkspaceMutations();
+    this.#statements.clear();
     this.db.close();
     this.readonlyLedgerProjection = undefined;
   }
@@ -1137,17 +1150,17 @@ export class RepositoryWorkspaces {
   }
   private assertNoOrdinaryPrimary(conversationId: string) {
     if (
-      this.db
-        .prepare('SELECT id FROM ordinary_workspaces WHERE conversation_id=?')
-        .get(conversationId)
+      this.#statement('SELECT id FROM ordinary_workspaces WHERE conversation_id=?').get(
+        conversationId,
+      )
     )
       throw Error('Ambiguous local workspace primary custody');
   }
   getForConversation(conversationId: string) {
     this.assertAvailable();
-    const row = this.db
-      .prepare('SELECT id FROM repository_workspaces WHERE conversation_id=?')
-      .get(conversationId) as { id: string } | undefined;
+    const row = this.#statement('SELECT id FROM repository_workspaces WHERE conversation_id=?').get(
+      conversationId,
+    ) as { id: string } | undefined;
     if (!row) return undefined;
     this.assertNoOrdinaryPrimary(conversationId);
     const record = this.getHostRecord(row.id);
@@ -3146,9 +3159,9 @@ export class RepositoryWorkspaces {
     return descriptor;
   }
   private getHostRecord(id: string): RepositoryWorkspace {
-    const row = this.db
-      .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
-      .get(id) as { record: string; conversation_id: string | null } | undefined;
+    const row = this.#statement(
+      'SELECT record, conversation_id FROM repository_workspaces WHERE id=?',
+    ).get(id) as { record: string; conversation_id: string | null } | undefined;
     if (!row) throw new Error('Host repository reservation unavailable');
     const parsed: unknown = JSON.parse(row.record);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
@@ -3162,9 +3175,9 @@ export class RepositoryWorkspaces {
    * Every call still reads SQL and checks its current identity/pointer. Public
    * mutable row reads keep the original fresh JSON.parse path above. */
   private getReadonlyHostRecord(id: string): RepositoryWorkspace {
-    const row = this.db
-      .prepare('SELECT record, conversation_id FROM repository_workspaces WHERE id=?')
-      .get(id) as { record: string; conversation_id: string | null } | undefined;
+    const row = this.#statement(
+      'SELECT record, conversation_id FROM repository_workspaces WHERE id=?',
+    ).get(id) as { record: string; conversation_id: string | null } | undefined;
     if (!row) throw new Error('Host repository reservation unavailable');
     const retained =
       typeof row.record === 'string' && this.readonlyLedgerProjection?.bytes === row.record

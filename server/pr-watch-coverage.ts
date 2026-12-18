@@ -209,6 +209,14 @@ export function createPrWatchCoverage(ports: PrWatchCoveragePorts) {
       if (coverage?.state === 'covered') {
         // Added meanwhile (for example in Connections): nothing to change.
         const approved = settle(request, 'approved');
+        log.info('PR Watch approval settled: repository already readable', {
+          stage: 'coverage',
+          code: 'pr_watch_coverage_already_covered',
+          requestId: request.id,
+          conversationId: request.conversationId,
+          repository: request.repository,
+          connectionId: coverage.connectionId,
+        });
         ports.covered(request.repository);
         return approved ?? ports.store.find(request.id)!;
       }

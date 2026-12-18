@@ -4,7 +4,10 @@ import {
   OrdinarySdkTurnAcceptedSchema as Accepted,
   OrdinarySdkTurnSettledSchema as Settled,
   OrdinarySdkInterruptTargetSchema,
+  OrdinarySdkTurnRefusalRecordSchema as RefusalRecord,
   type ExecutionToken,
+  type OrdinarySdkTurnRefusal,
+  type ProviderFailure,
 } from '@mitzo/protocol';
 import type { EventStore } from './event-store.js';
 import {
@@ -17,6 +20,7 @@ const id = z.string().min(1).max(200).regex(/^\S+$/);
 type Store = Pick<
   EventStore,
   | 'getOrdinarySdkTurnEvents'
+  | 'getOrdinarySdkTurnRefusals'
   | 'getSendCommand'
   | 'getOrdinarySdkInputCancellation'
   | 'getOrdinaryCommandExecutionAdmission'
@@ -107,7 +111,12 @@ export class OrdinarySdkTurnEvidence {
       execution,
     );
   }
-  settled(commandId: string, inputUuid: string, status: z.infer<typeof Settled>['status']) {
+  settled(
+    commandId: string,
+    inputUuid: string,
+    status: z.infer<typeof Settled>['status'],
+    refusal?: OrdinarySdkTurnRefusal,
+  ) {
     const previous = retained(this.store, this.sessionId, commandId);
     if (
       !previous.accepted ||
@@ -116,10 +125,18 @@ export class OrdinarySdkTurnEvidence {
     )
       throw Error('Original ordinary SDK result acknowledgment unavailable');
     const next = Settled.parse({ ...previous.accepted, status });
+    // A refusal describes only a failed turn; it never qualifies a success. It
+    // is kept beside the settled record, never in it: see OrdinarySdkTurnSettledSchema.
+    const refused =
+      status === 'failed' && refusal
+        ? RefusalRecord.parse({ version: 1, commandId, refusal })
+        : undefined;
     if (previous.settled && !isDeepStrictEqual(previous.settled, next))
       throw Error('Original ordinary SDK terminal outcome changed');
     this.store.recordOrdinaryProviderTurnTerminal(this.sessionId, commandId, status);
-    if (!previous.settled) this.store.append(this.sessionId, 'ordinary_sdk_turn_settled', next);
+    if (previous.settled) return;
+    this.store.append(this.sessionId, 'ordinary_sdk_turn_settled', next);
+    if (refused) this.store.append(this.sessionId, 'ordinary_sdk_turn_refusal', refused);
   }
 }
 
@@ -150,5 +167,62 @@ export function readOrdinarySdkTurnDiagnostic(store: Store, sessionId: string, c
       : {}),
     ...(cancellation ? { inputCancellation: cancellation } : {}),
     sdkOutcome,
+    ...(sdkOutcome === 'failed' && accepted
+      ? optionalRefusal(retainedRefusal(store, sessionId, commandId))
+      : {}),
   };
+}
+
+function optionalRefusal(refusal: OrdinarySdkTurnRefusal | undefined) {
+  return refusal ? { refusal } : {};
+}
+
+/** A refusal is optional evidence: anything but one exact, valid record for
+ * this command's failed settled turn reads as none, which keeps the repeat
+ * confirmation. The record is written only with the command's first settled
+ * record, so the command id binds it to that turn. */
+function retainedRefusal(
+  store: Store,
+  sessionId: string,
+  commandId: string,
+): OrdinarySdkTurnRefusal | undefined {
+  const records = store.getOrdinarySdkTurnRefusals(sessionId, commandId);
+  if (records.length !== 1) return undefined;
+  const record = RefusalRecord.safeParse(records[0]);
+  return record.success ? record.data.refusal : undefined;
+}
+
+/** The retained refusal for a failed SDK result: only a classified usage
+ * exhaustion, with whether any top-level tool call began during the turn. */
+export function ordinarySdkTurnRefusal(
+  result: { is_error?: boolean; provider_failure?: ProviderFailure },
+  evidence: { toolsStarted: boolean } | undefined,
+): OrdinarySdkTurnRefusal | undefined {
+  const failure = result.provider_failure;
+  if (result.is_error !== true || failure?.category !== 'usage_exhausted' || !evidence) return;
+  return {
+    category: 'usage_exhausted',
+    toolsStarted: evidence.toolsStarted,
+    ...(failure.resetsAt ? { resetsAt: failure.resetsAt } : {}),
+  };
+}
+
+/** The owned SDK route's result settlement, shared by the chat runtime and its
+ * tests: a failed result carries its classified refusal to settled evidence. */
+export function observeOrdinarySdkResult(
+  owner: {
+    resultObserved(
+      inputUuid: string | undefined,
+      failed: boolean,
+      options: { dispatchSuccessor: false; refusal?: OrdinarySdkTurnRefusal },
+    ): Promise<void>;
+  },
+  inputUuid: string | undefined,
+  result: { is_error?: boolean; provider_failure?: ProviderFailure },
+  evidence: { toolsStarted: boolean } | undefined,
+): Promise<void> {
+  return owner.resultObserved(inputUuid, result.is_error === true, {
+    dispatchSuccessor: false,
+    refusal: ordinarySdkTurnRefusal(result, evidence),
+  });
 }
