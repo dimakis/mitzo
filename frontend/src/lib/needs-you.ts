@@ -47,6 +47,7 @@ const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   merge_ready: 'Merge queue',
   orphaned_prs: 'Workers',
   worker_held: 'Workers',
+  landing_turn: 'Merge queue',
   disk: 'Disk',
 };
 

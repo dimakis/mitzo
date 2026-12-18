@@ -191,10 +191,29 @@ export const SEAT_SCOPE_MAX = 500;
  * seat context tells every seat that works in a shared repository which seat
  * calls its landing order.
  */
+/**
+ * Landing train policy of a repository whose landing turns a seat sequences
+ * (docs/features/cos-seat.md, "Landing train"). `mode`: `auto` (the default
+ * with `mergeOrder`) calls the next landing turn when PR Watch observes a
+ * merge; `off` leaves every call to the term. `ownerAway`: when the next
+ * owner is offline, `wait` (the default) holds the train and tells the term;
+ * `skip` passes to the following gate-ready PR.
+ */
+export const SeatLandingTrainPolicy = z.strictObject({
+  mode: z.enum(['auto', 'off']),
+  ownerAway: z.enum(['wait', 'skip']),
+});
+export type SeatLandingTrainPolicy = z.infer<typeof SeatLandingTrainPolicy>;
+export const DEFAULT_SEAT_LANDING_TRAIN_POLICY: SeatLandingTrainPolicy = {
+  mode: 'auto',
+  ownerAway: 'wait',
+};
 export const SeatRepository = z.strictObject({
   repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
   paths: z.array(z.string().trim().min(1).max(200)).max(20).optional(),
   mergeOrder: z.boolean().optional(),
+  /** Only with `mergeOrder`; absent means the default policy. */
+  landingTrain: SeatLandingTrainPolicy.optional(),
 });
 export type SeatRepository = z.infer<typeof SeatRepository>;
 export const SEAT_REPOSITORIES_MAX = 20;
@@ -625,6 +644,8 @@ export interface NeedsYouItem {
    *   period, with no live member watching them to take them over.
    * worker_held: a worker held for its rotation for 15 min or more while its
    *   successor cannot start; `cancel` ends the rotation and releases it.
+   * landing_turn: the landing train is held: the next owner is offline, its
+   *   landing-turn prompt was not delivered, or no operator login can send it.
    */
   kind:
     | 'approval'
@@ -634,7 +655,8 @@ export interface NeedsYouItem {
     | 'disk'
     | 'merge_ready'
     | 'orphaned_prs'
-    | 'worker_held';
+    | 'worker_held'
+    | 'landing_turn';
   /** What is being asked, e.g. "Approve Bash: gh pr merge 1496". */
   title: string;
   detail: string;
@@ -687,7 +709,7 @@ export interface NeedsYouView {
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
-  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held'>;
+  unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held' | 'landing_turn'>;
 }
 export interface SeatSummary {
   seat: SeatRecord;
@@ -834,12 +856,141 @@ export interface SeatLedgerStorage {
   } | null;
 }
 
+const prKey = z.string().regex(/^[\w.-]+\/[\w.-]+#[1-9][0-9]*$/);
+/**
+ * Typed worker reports (docs/features/cos-seat.md, "Typed worker reports").
+ * Mitzo applies each to the worker's own Workers row and the landing train
+ * without a model turn in the term. Only `blocked` and `decision` wake the
+ * term; the rest reach it through the ledger at its next check-in.
+ *
+ * - merged {pr, sha}: you merged your PR through the gate. Clears your
+ *   landing; the train hands the turn on only when PR Watch observes the
+ *   merge commit, never on this report alone.
+ * - turn_request {pr, head}: your PR is gate-ready on `head` apart from base
+ *   freshness; ask the train for a landing turn.
+ * - blocked {pr?, reason}: you cannot continue without the term (a landing
+ *   you hold is handed back).
+ * - result {summary}: work finished or a milestone reached; no wake.
+ * - decision {reason}: a question that needs the term's judgement.
+ */
+export const SEAT_WORKER_REPORT_KINDS = [
+  'merged',
+  'turn_request',
+  'blocked',
+  'result',
+  'decision',
+] as const;
+export const SeatWorkerReport = z.strictObject({
+  kind: z.enum(SEAT_WORKER_REPORT_KINDS),
+  pr: prKey.optional().describe('owner/repo#number (merged, turn_request; blocked optional).'),
+  sha: sha.optional().describe('merged: the merge commit.'),
+  head: sha.optional().describe('turn_request: the PR head you checked.'),
+  reason: text(1000).optional().describe('blocked or decision: what you need from the term.'),
+  summary: text(2000).optional().describe('result: what was done, with links.'),
+});
+export type SeatWorkerReport = z.infer<typeof SeatWorkerReport>;
+/** The per-kind requirements; returns an issue or null. */
+export function seatWorkerReportIssue(report: SeatWorkerReport): string | null {
+  switch (report.kind) {
+    case 'merged':
+      return report.pr && report.sha ? null : 'merged needs pr and sha';
+    case 'turn_request':
+      return report.pr && report.head ? null : 'turn_request needs pr and head';
+    case 'blocked':
+    case 'decision':
+      return report.reason ? null : `${report.kind} needs reason`;
+    case 'result':
+      return report.summary ? null : 'result needs summary';
+  }
+}
+/**
+ * Term commands for the landing train of a repository the seat sequences.
+ * `repo` may be omitted when the seat sequences exactly one repository.
+ * status: read it. pause/resume: hold or restart automatic calls. call {pr}:
+ * give this PR the turn now (refused while another turn is open). release
+ * {pr}: end the open turn without a merge (the train then calls the next).
+ */
+export const SeatLandingCommand = z.strictObject({
+  op: z.enum(['status', 'pause', 'resume', 'call', 'release']),
+  repo: z
+    .string()
+    .regex(/^[\w.-]+\/[\w.-]+$/)
+    .optional(),
+  pr: prKey.optional(),
+  reason: text(500).optional(),
+});
+export type SeatLandingCommand = z.infer<typeof SeatLandingCommand>;
+/**
+ * Delivery of a landing-turn prompt, from its session prompt receipt. `none`:
+ * the turn is recorded and its prompt is not queued yet (the train queues it
+ * right after the record commits, or at the next reconciliation).
+ */
+export type SeatLandingDelivery =
+  'queued' | 'delivered' | 'failed' | 'uncertain' | 'cancelled' | 'none';
+/**
+ * How a landing turn ended. withdrawn: its PR changed (head, owner or
+ * readiness) before the prompt was admitted, so the prompt was withdrawn.
+ */
+export type SeatLandingOutcome = 'merged' | 'closed' | 'released' | 'blocked' | 'withdrawn';
+/** The one open landing turn of a repository. */
+export interface SeatLandingTurn {
+  /** Merge queue key, `owner/repo#N`. */
+  pr: string;
+  ownerChatId: string;
+  /** The head PR Watch reported when the turn was called. */
+  head: string | null;
+  calledAt: number;
+  /** host: the train called it; term: the term called it (Ledger landing call). */
+  calledBy: 'host' | 'term';
+  deliveryId: string | null;
+  delivery: SeatLandingDelivery;
+  deliveryError: string | null;
+}
+/** Why the train holds on a PR it would call. */
+export type SeatLandingWaitReason =
+  | 'owner_offline'
+  | 'owner_not_member'
+  | 'no_authority'
+  | 'delivery_failed'
+  | 'delivery_uncertain'
+  | 'landing_conflict';
+export interface SeatLandingTrainView {
+  seat: string;
+  repo: string;
+  policy: SeatLandingTrainPolicy;
+  paused: { by: string; at: number; reason: string | null } | null;
+  turn: SeatLandingTurn | null;
+  /** A turn opened by hand (a worker's `landing` field) that the train respects. */
+  handCalled: { pr: string; ownerChatId: string; seatId: string } | null;
+  waiting: {
+    pr: string;
+    ownerChatId: string;
+    head: string | null;
+    reason: SeatLandingWaitReason;
+    since: number;
+  } | null;
+  /** PRs passed over this round (owner away under `skip`), by key and head. */
+  skipped: Array<{ pr: string; head: string | null }>;
+  /**
+   * PRs whose turn was handed back (blocked) or released at this head: not
+   * called again until the head changes or the term calls them.
+   */
+  held: Array<{ pr: string; head: string | null; outcome: 'blocked' | 'released' }>;
+  last: {
+    pr: string;
+    outcome: SeatLandingOutcome;
+    at: number;
+    mergedSha?: string;
+  } | null;
+  revision: number;
+}
+
 /**
  * Ledger tool input (agent-facing). A flat object so every runtime can register
  * it; `parseLedgerToolInput` enforces the per-action requirements.
  */
 export const LedgerToolInput = z.strictObject({
-  action: z.enum(['read', 'append', 'request_binding']),
+  action: z.enum(['read', 'append', 'request_binding', 'report', 'landing']),
   seatId: text(80)
     .optional()
     .describe(
@@ -885,8 +1036,26 @@ export const LedgerToolInput = z.strictObject({
     .optional()
     .describe('append: where this came from (PR Watch event, message link, check-in).'),
   entries: z.array(SeatLedgerEntryInput).min(1).max(50).optional(),
+  report: SeatWorkerReport.optional().describe(
+    'report (workers): one typed report; with requestId. Mitzo updates your Workers row and the landing train without a term turn.',
+  ),
+  landing: SeatLandingCommand.optional().describe(
+    'landing: the landing train of a repository this seat sequences. status is open to members; pause, resume, call and release are the term’s (call and release need requestId).',
+  ),
 });
 export type LedgerToolInput = z.infer<typeof LedgerToolInput>;
+export type LedgerReportRequest = {
+  action: 'report';
+  seatId?: string;
+  requestId: string;
+  report: SeatWorkerReport;
+};
+export type LedgerLandingRequest = {
+  action: 'landing';
+  seatId?: string;
+  requestId?: string;
+  command: SeatLandingCommand;
+};
 export type LedgerReadRequest = {
   action: 'read';
   seatId?: string;
@@ -913,15 +1082,64 @@ export type LedgerBindingRequest = {
   requestId: string;
   predecessors: SeatPredecessorInput[];
 };
-export function parseLedgerToolInput(
-  input: unknown,
-):
-  | { ok: true; request: LedgerReadRequest | LedgerAppendRequest | LedgerBindingRequest }
+export function parseLedgerToolInput(input: unknown):
+  | {
+      ok: true;
+      request:
+        | LedgerReadRequest
+        | LedgerAppendRequest
+        | LedgerBindingRequest
+        | LedgerReportRequest
+        | LedgerLandingRequest;
+    }
   | { ok: false; issue: string } {
   const parsed = LedgerToolInput.safeParse(input);
   if (!parsed.success)
     return { ok: false, issue: parsed.error.issues[0]?.message ?? 'Invalid input' };
   const value = parsed.data;
+  if (value.action !== 'report' && value.report)
+    return { ok: false, issue: 'report belongs to action report' };
+  if (value.action !== 'landing' && value.landing)
+    return { ok: false, issue: 'landing belongs to action landing' };
+  if (value.action === 'report' || value.action === 'landing') {
+    if (
+      value.ledger ||
+      value.entries ||
+      value.expectedRevision !== undefined ||
+      value.role ||
+      value.workerRole ||
+      value.predecessors
+    )
+      return { ok: false, issue: `${value.action} takes no ledger, entries or expectedRevision` };
+    if (value.action === 'report') {
+      if (!value.report || !value.requestId)
+        return { ok: false, issue: 'report needs report and requestId' };
+      const issue = seatWorkerReportIssue(value.report);
+      if (issue) return { ok: false, issue };
+      return {
+        ok: true,
+        request: {
+          action: 'report',
+          seatId: value.seatId,
+          requestId: value.requestId,
+          report: value.report,
+        },
+      };
+    }
+    if (!value.landing) return { ok: false, issue: 'landing needs landing {op}' };
+    const { op, pr } = value.landing;
+    if ((op === 'call' || op === 'release') && (!pr || !value.requestId))
+      return { ok: false, issue: `landing ${op} needs pr and requestId` };
+    return {
+      ok: true,
+      request: {
+        action: 'landing',
+        seatId: value.seatId,
+        ...(value.requestId ? { requestId: value.requestId } : {}),
+        command: value.landing,
+      },
+    };
+  }
   if (value.action !== 'request_binding' && (value.role || value.workerRole || value.predecessors))
     return { ok: false, issue: 'role, workerRole and predecessors belong to request_binding' };
   if (value.action === 'request_binding') {

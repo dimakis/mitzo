@@ -162,6 +162,8 @@ export function needsYouView(input: {
   /** Workers held 15 min or more for a rotation whose successor cannot start
    * (seat-rotation.ts heldWorkerItems); its own source, like orphanedItems. */
   heldItems?: (now: number) => NeedsYouItem[];
+  /** A held landing train (seat-landing-train.ts needsYouItems); its own source. */
+  landingItems?: (now: number) => NeedsYouItem[];
   /** Free space against the floor now; an unreadable volume adds no item. */
   diskFloor?: () => DiskFloorReading | undefined;
   scope?: NeedsYouScope;
@@ -180,38 +182,26 @@ export function needsYouView(input: {
   // mark it unavailable in the view instead.
   const unavailable: NonNullable<NeedsYouView['unavailable']> = [];
   let seatItems: NeedsYouItem[] = [];
-  try {
-    seatItems = input.seatItems?.({ termChats, workerChats, now }) ?? [];
-  } catch (error) {
-    unavailable.push('merge_ready');
-    log.error('Merge-ready items unavailable for Needs you', {
-      stage: 'needs_you',
-      code: 'merge_ready_unavailable',
-      seatId: input.seatId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-  try {
-    seatItems = seatItems.concat(input.orphanedItems?.(now) ?? []);
-  } catch (error) {
-    unavailable.push('orphaned_prs');
-    log.error('Orphaned-PR items unavailable for Needs you', {
-      stage: 'needs_you',
-      code: 'orphaned_prs_unavailable',
-      seatId: input.seatId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-  try {
-    seatItems = seatItems.concat(input.heldItems?.(now) ?? []);
-  } catch (error) {
-    unavailable.push('worker_held');
-    log.error('Held-worker items unavailable for Needs you', {
-      stage: 'needs_you',
-      code: 'worker_held_unavailable',
-      seatId: input.seatId,
-      error: error instanceof Error ? error.message : String(error),
-    });
+  const sources: Array<
+    [NonNullable<NeedsYouView['unavailable']>[number], string, () => NeedsYouItem[] | undefined]
+  > = [
+    ['merge_ready', 'Merge-ready', () => input.seatItems?.({ termChats, workerChats, now })],
+    ['orphaned_prs', 'Orphaned-PR', () => input.orphanedItems?.(now)],
+    ['worker_held', 'Held-worker', () => input.heldItems?.(now)],
+    ['landing_turn', 'Landing-train', () => input.landingItems?.(now)],
+  ];
+  for (const [source, label, read] of sources) {
+    try {
+      seatItems = seatItems.concat(read() ?? []);
+    } catch (error) {
+      unavailable.push(source);
+      log.error(`${label} items unavailable for Needs you`, {
+        stage: 'needs_you',
+        code: `${source}_unavailable`,
+        seatId: input.seatId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   input.inbox.reconcile();
   const pending: MitzoNotification[] = [];

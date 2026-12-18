@@ -576,7 +576,7 @@ describe('charter v2: repositories, merge order and cold start', () => {
     // The Mitzo default seat is seeded with dimakis/mitzo and sequences it.
     expect(seats.seat('mitzo').repositories).toEqual([{ repo: 'dimakis/mitzo', mergeOrder: true }]);
     expect(observeSeatContext('term-1')!.instructions).toContain(
-      '  - dimakis/mitzo: you sequence its landing turns',
+      "  - dimakis/mitzo: you set its landing order; Mitzo's landing train calls each turn (Ledger landing to steer)",
     );
     const shared = observeSeatContext('core-term')!.instructions;
     expect(shared).toContain(
@@ -591,7 +591,7 @@ describe('charter v2: repositories, merge order and cold start', () => {
     seats.archiveSeat('mitzo');
     seats.updateSeat(core.id, { repositories: [{ repo: 'dimakis/mitzo', mergeOrder: true }] });
     expect(observeSeatContext('core-term')!.instructions).toContain(
-      '  - dimakis/mitzo: you sequence its landing turns',
+      "  - dimakis/mitzo: you set its landing order; Mitzo's landing train calls each turn (Ledger landing to steer)",
     );
     expect(() => seats.unarchiveSeat('mitzo')).toThrow(/Mitzo Core seat already sequences/);
   });
@@ -600,7 +600,23 @@ describe('charter v2: repositories, merge order and cold start', () => {
     bind('term-1', 0);
     seats.registerWorker({ seatId: 'mitzo', chatId: 'worker-a', role: 'PRs', requestId: uuid() });
     expect(observeSeatContext('worker-a')!.instructions).toContain(
+      "  - dimakis/mitzo: Mitzo's landing train calls its landing turns in the term's order",
+    );
+    // With the train off, the term calls every turn by hand, as before.
+    seats.updateSeat('mitzo', {
+      repositories: [
+        {
+          repo: 'dimakis/mitzo',
+          mergeOrder: true,
+          landingTrain: { mode: 'off', ownerAway: 'wait' },
+        },
+      ],
+    });
+    expect(observeSeatContext('worker-a')!.instructions).toContain(
       '  - dimakis/mitzo: the current term calls its landing turns',
+    );
+    expect(observeSeatContext('term-1')!.instructions).toContain(
+      '  - dimakis/mitzo: you sequence its landing turns (landing train off)',
     );
   });
 

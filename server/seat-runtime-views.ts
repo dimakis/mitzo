@@ -1,5 +1,6 @@
 import type {
   DiskFloorReading,
+  NeedsYouItem,
   NeedsYouScope,
   NeedsYouView,
   SeatLedgerView,
@@ -34,6 +35,8 @@ export interface SeatRuntimeViewDeps {
   liveTimers(chatId: string): number;
   blockedTimers?(seatId: string): SessionTimer[];
   diskFloor?(): DiskFloorReading | undefined;
+  /** Held landing trains (seat-landing-train.ts); absent before the train starts. */
+  landingItems?(seatId: string, now: number): NeedsYouItem[];
   changed?(seatId: string): void;
   now?(): number;
 }
@@ -68,6 +71,10 @@ export function createSeatRuntimeViews(deps: SeatRuntimeViewDeps) {
           withSpan('seat.needs_you.held_workers', {}, () =>
             heldWorkerItems({ seats: deps.seats, seatId, now }),
           ),
+        landingItems: deps.landingItems
+          ? (now) =>
+              withSpan('seat.needs_you.landing_train', {}, () => deps.landingItems!(seatId, now))
+          : undefined,
         blockedTimers: deps.blockedTimers ? () => deps.blockedTimers!(seatId) : undefined,
         diskFloor: deps.diskFloor,
         scope: view,
@@ -86,7 +93,12 @@ export function createSeatRuntimeViews(deps: SeatRuntimeViewDeps) {
     needsYouChats: (seatId) =>
       new Set(
         needsYou(seatId, 'seat')
-          .items.filter((item) => item.kind !== 'merge_ready' && item.kind !== 'orphaned_prs')
+          .items.filter(
+            (item) =>
+              item.kind !== 'merge_ready' &&
+              item.kind !== 'orphaned_prs' &&
+              item.kind !== 'landing_turn',
+          )
           .flatMap((item) => (item.chat ? [item.chat.id] : [])),
       ),
     changed: deps.changed,

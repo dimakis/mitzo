@@ -6,6 +6,7 @@ import {
   SEAT_TITLE_MAX,
   type SeatClass,
   type SeatDetail,
+  type SeatLandingTrainPolicy,
   type SeatLabel,
   type SeatRecord,
   type SeatRotationPolicy,
@@ -340,6 +341,8 @@ interface RepositoryDraft {
   repo: string;
   paths: string;
   mergeOrder: boolean;
+  /** The stored landing train policy, kept as is (no editor control yet). */
+  landingTrain?: SeatLandingTrainPolicy;
 }
 const REPO_PATTERN = /^[\w.-]+\/[\w.-]+$/;
 
@@ -360,6 +363,8 @@ function repositoriesFor(rows: RepositoryDraft[]) {
       repo: row.repo.trim(),
       ...(paths.length ? { paths } : {}),
       ...(row.mergeOrder ? { mergeOrder: true } : {}),
+      // Saving never resets a policy the editor does not show.
+      ...(row.mergeOrder && row.landingTrain ? { landingTrain: row.landingTrain } : {}),
     };
   });
 }
@@ -376,6 +381,7 @@ function draftFrom(seat: SeatRecord | null): Draft {
       repo: entry.repo,
       paths: entry.paths?.join(', ') ?? '',
       mergeOrder: !!entry.mergeOrder,
+      ...(entry.landingTrain ? { landingTrain: entry.landingTrain } : {}),
     })),
   };
 }

@@ -147,6 +147,12 @@ const keyOf = (view: PrMonitorObservation) =>
 export function createSeatPrFeed(deps: {
   seats: SeatStore;
   changed?(seatId: string): void;
+  /**
+   * A Merge queue row of `repo` was written from an observation (a merge, a
+   * readiness change, a new head): the landing train re-evaluates that
+   * repository. Called after the write commits; never throws to the feed.
+   */
+  queueChanged?(repo: string, cause: string): void;
   now?: () => number;
 }) {
   const now = deps.now ?? Date.now;
@@ -326,7 +332,7 @@ export function createSeatPrFeed(deps: {
     const source = finished
       ? `PR Watch: ${live.gate === 'merged' ? 'merged' : 'closed'} at ${head}`
       : `PR Watch: ${live.gate} at ${head}`;
-    write(seatId, source, (rows) => {
+    const written = write(seatId, source, (rows) => {
       const existing = rows.get(key);
       if (finished) {
         if (!existing) return [];
@@ -401,6 +407,8 @@ export function createSeatPrFeed(deps: {
         return [];
       return [{ key, data }];
     });
+    // Committed: the landing train decides whether a turn ends or is called.
+    if (written) deps.queueChanged?.(live.pr.repo, source);
   }
 
   return {

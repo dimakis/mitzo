@@ -43,8 +43,10 @@ export interface SessionPromptDelivery {
   id: string;
   commandId: string;
   /** `rotation`: Mitzo's own host prompt to a worker being rotated (its flush),
-   * under an id the rotation derives; never moved with the worker's check-ins. */
-  kind: 'timer' | 'agent' | 'pr-monitor' | 'rotation';
+   * under an id the rotation derives; never moved with the worker's check-ins.
+   * `seat`: Mitzo's own seat prompt (a landing turn, or a held train or a
+   * worker's blocker for the term), under an id its owner derives. */
+  kind: 'timer' | 'agent' | 'pr-monitor' | 'rotation' | 'seat';
   timerId: string | null;
   timerRevision: number | null;
   manual: boolean;
@@ -66,6 +68,8 @@ export interface SessionPromptDelivery {
   updatedAt?: number;
   /** Automatic retries already used after refusals that admitted nothing. */
   refusals?: number;
+  /** `seat` prompts: what it is for, so its owner can fence it at admission. */
+  seat?: { purpose: 'landing' | 'notice'; seatId: string; repo?: string };
   /** A retried delivery is not offered again before this time. */
   notBefore?: number;
 }
@@ -534,6 +538,74 @@ export class SessionPromptStore {
       })
       .immediate();
   }
+  /**
+   * Mitzo's own seat prompt (seat-landing-train.ts). Idempotent per id: the
+   * owner derives it from the event it reports, so a replayed observation or
+   * a restart never queues a second prompt. A chat being removed is refused.
+   * It follows a seat term or rotated worker like a queued message.
+   */
+  enqueueSeat(
+    input: {
+      id: string;
+      recipientSessionId: string;
+      text: string;
+      auth: AuthSession;
+      seat: NonNullable<SessionPromptDelivery['seat']>;
+    },
+    now = Date.now(),
+  ): SessionPromptDelivery {
+    return this.db
+      .transaction(() => {
+        const existing = this.db
+          .prepare('SELECT data FROM session_prompt_deliveries WHERE id=?')
+          .get(input.id) as JsonRow | undefined;
+        if (existing) return JSON.parse(existing.data) as SessionPromptDelivery;
+        this.assertSessionOpen(input.recipientSessionId);
+        const delivery: SessionPromptDelivery = {
+          id: input.id,
+          commandId: `session-prompt:${input.id}`,
+          kind: 'seat',
+          seat: { ...input.seat },
+          timerId: null,
+          timerRevision: null,
+          manual: false,
+          senderSessionId: null,
+          recipientSessionId: input.recipientSessionId,
+          text: input.text,
+          workId: null,
+          state: 'pending',
+          error: null,
+          createdAt: now,
+          auth: { ...input.auth },
+        };
+        this.saveDelivery(delivery);
+        return delivery;
+      })
+      .immediate();
+  }
+  /** End a seat prompt that has not started; a started one keeps its receipt. */
+  cancelSeat(id: string, reason: string): boolean {
+    return this.db
+      .transaction(() => {
+        const row = this.db
+          .prepare('SELECT data FROM session_prompt_deliveries WHERE id=?')
+          .get(id) as JsonRow | undefined;
+        if (!row) return false;
+        const delivery = JSON.parse(row.data) as SessionPromptDelivery;
+        if (delivery.kind !== 'seat' || delivery.state !== 'pending') return false;
+        delivery.state = 'cancelled';
+        delivery.error = reason;
+        this.saveDelivery(delivery);
+        return true;
+      })
+      .immediate();
+  }
+  /** A delivery by id, or null when none was recorded. */
+  findDelivery(id: string): SessionPromptDelivery | null {
+    const row = this.db.prepare('SELECT data FROM session_prompt_deliveries WHERE id=?').get(id) as
+      JsonRow | undefined;
+    return row ? (JSON.parse(row.data) as SessionPromptDelivery) : null;
+  }
   /** End a rotation prompt that has not started; a started one is left alone. */
   cancelRotation(id: string, reason: string): boolean {
     return this.db
@@ -950,7 +1022,10 @@ export class SessionPromptStore {
     return this.db
       .transaction(() => {
         const delivery = this.delivery(id);
-        if (delivery.state !== 'pending' || !['agent', 'pr-monitor'].includes(delivery.kind))
+        if (
+          delivery.state !== 'pending' ||
+          !['agent', 'pr-monitor', 'seat'].includes(delivery.kind)
+        )
           return false;
         this.assertSessionOpen(to);
         delivery.recipientSessionId = to;
