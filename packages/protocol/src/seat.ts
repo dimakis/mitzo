@@ -948,7 +948,12 @@ export interface SeatLandingTurn {
 }
 /** Why the train holds on a PR it would call. */
 export type SeatLandingWaitReason =
-  'owner_offline' | 'owner_not_member' | 'no_authority' | 'delivery_failed' | 'delivery_uncertain';
+  | 'owner_offline'
+  | 'owner_not_member'
+  | 'no_authority'
+  | 'delivery_failed'
+  | 'delivery_uncertain'
+  | 'landing_conflict';
 export interface SeatLandingTrainView {
   seat: string;
   repo: string;

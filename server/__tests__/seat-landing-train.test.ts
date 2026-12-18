@@ -499,23 +499,30 @@ describe('stale prompts, hand-backs, replays and the term override', () => {
   });
 
   it("never lets a worker's own landing for another's PR stall the train or hold that PR", async () => {
+    const selfLanding = (pr: string) => {
+      const row = workerRow('w-c');
+      return ledger('w-c', {
+        action: 'append',
+        ledger: 'workers',
+        expectedRevision: seats.ledger('mitzo', 'workers').revision,
+        requestId: uuid(),
+        source: 'self landing',
+        entries: [
+          { key: 'w-c', data: { ...row.data, landing: { pr, calledAt: '2026-12-17T22:00:00Z' } } },
+        ],
+      });
+    };
     openTrain();
-    // w-c names w-b's PR in its own row (workers write their landing freely).
-    const row = workerRow('w-c');
-    await ledger('w-c', {
-      action: 'append',
-      ledger: 'workers',
-      expectedRevision: seats.ledger('mitzo', 'workers').revision,
-      requestId: uuid(),
-      source: 'self landing',
-      entries: [
-        {
-          key: 'w-c',
-          data: { ...row.data, landing: { pr: KEY(2), calledAt: '2026-12-17T22:00:00Z' } },
-        },
-      ],
+    // While #1 holds the turn, no hand landing is accepted in the repository.
+    expect(await selfLanding(KEY(2))).toMatchObject({
+      isError: true,
+      body: { code: 'landing_turn_open' },
     });
+    await ledger('term-1', { action: 'landing', landing: { op: 'pause' } });
     feed.observed(merged('w-a', 1));
+    // With no turn open, w-c may write a landing naming w-b's PR; it holds nothing.
+    expect((await selfLanding(KEY(2))).isError).toBe(false);
+    await ledger('term-1', { action: 'landing', landing: { op: 'resume' } });
     expect(train.status('mitzo').turn).toMatchObject({ pr: KEY(2), ownerChatId: 'w-b' });
     const foreign = await ledger('w-c', {
       action: 'report',
@@ -559,60 +566,6 @@ describe('stale prompts, hand-backs, replays and the term override', () => {
     expect(view.last).not.toHaveProperty('mergedSha');
     expect(view.turn).toMatchObject({ pr: KEY(2) });
     expect(seatPrompts('w-b')[0]!.text).not.toContain('· main ');
-  });
-
-  it('respects a turn another seat took by hand in a shared repository', () => {
-    seats.createSeat({
-      id: 'core',
-      title: 'Mitzo Core',
-      seatClass: 'work',
-      repositories: [{ repo: 'dimakis/mitzo', paths: ['server/'] }],
-    });
-    seats.startTerm({
-      seatId: 'core',
-      chatId: 'core-term',
-      reason: 'bound',
-      expectedTerm: 0,
-      requestId: uuid(),
-    });
-    seats.registerWorker({ seatId: 'core', chatId: 'core-w', role: 'core', requestId: uuid() });
-    live.add('core-w');
-    feed.observed(observation('core-w', 5));
-    expect(seats.ledger('core', 'merge_queue').entries.map((row) => row.key)).toEqual([KEY(5)]);
-    // The Mitzo term cannot call a PR filed in another seat, and is told why.
-    expect(() => train.command('mitzo', 'term-1', { op: 'call', pr: KEY(5) }, uuid())).toThrow(
-      expect.objectContaining({ code: 'landing_pr_other_seat' }),
-    );
-    // Core's term gave its worker the turn by hand: the worker sets its own landing.
-    const row = seats.ledger('core', 'workers').entries.find((entry) => entry.key === 'core-w')!;
-    seats.append({
-      seatId: 'core',
-      ledger: 'workers',
-      chatId: 'core-w',
-      expectedRevision: seats.ledger('core', 'workers').revision,
-      requestId: uuid(),
-      source: 'my turn',
-      entries: [
-        {
-          key: 'core-w',
-          data: { ...row.data, landing: { pr: KEY(5), calledAt: '2026-12-17T22:00:00Z' } },
-        },
-      ],
-    });
-    // The Mitzo train sees it and calls nothing concurrent.
-    feed.observed(observation('w-a', 1));
-    expect(train.status('mitzo')).toMatchObject({
-      turn: null,
-      handCalled: { pr: KEY(5), ownerChatId: 'core-w', seatId: 'core' },
-    });
-    expect(seatPrompts()).toHaveLength(0);
-    // A Core worker's turn request is answered honestly.
-    expect(
-      train.report('core', 'core-w', uuid(), { kind: 'turn_request', pr: KEY(5), head: HEAD(5) }),
-    ).toMatchObject({ turn: 'not_in_sequencer_queue' });
-    // Its merge frees the train.
-    feed.observed(merged('core-w', 5));
-    expect(train.status('mitzo').turn).toMatchObject({ pr: KEY(1), ownerChatId: 'w-a' });
   });
 
   it('moves on from a blocked PR in default order instead of calling it again', async () => {
@@ -752,6 +705,149 @@ describe('stale prompts, hand-backs, replays and the term override', () => {
     expect(seatPrompts('w-a')).toHaveLength(1);
     train.tick();
     expect(train.status('mitzo')).toMatchObject({ waiting: null, turn: { delivery: 'queued' } });
+  });
+});
+
+describe('shared repository: one landing turn across seats', () => {
+  /** Mitzo Core works in dimakis/mitzo, which the Mitzo seat sequences; core-w owns #5. */
+  function coreSeat() {
+    seats.createSeat({
+      id: 'core',
+      title: 'Mitzo Core',
+      seatClass: 'work',
+      repositories: [{ repo: 'dimakis/mitzo', paths: ['server/'] }],
+    });
+    seats.startTerm({
+      seatId: 'core',
+      chatId: 'core-term',
+      reason: 'bound',
+      expectedTerm: 0,
+      requestId: uuid(),
+    });
+    seats.registerWorker({ seatId: 'core', chatId: 'core-w', role: 'core', requestId: uuid() });
+    live.add('core-w');
+    feed.observed(observation('core-w', 5));
+    expect(seats.ledger('core', 'merge_queue').entries.map((row) => row.key)).toEqual([KEY(5)]);
+  }
+  const coreRow = () =>
+    seats.ledger('core', 'workers').entries.find((entry) => entry.key === 'core-w')!;
+  /** core-w takes #5 by hand: its own landing, as a worker writes it. */
+  const handLanding = () =>
+    seats.append({
+      seatId: 'core',
+      ledger: 'workers',
+      chatId: 'core-w',
+      expectedRevision: seats.ledger('core', 'workers').revision,
+      requestId: uuid(),
+      source: 'my turn',
+      entries: [
+        {
+          key: 'core-w',
+          data: { ...coreRow().data, landing: { pr: KEY(5), calledAt: '2026-12-17T22:00:00Z' } },
+        },
+      ],
+    });
+  /** A landing written before the guard existed (a host write bypasses it). */
+  const legacyLanding = () =>
+    seats.append({
+      seatId: 'core',
+      ledger: 'workers',
+      chatId: LANDING_AUTHOR,
+      system: LANDING_AUTHOR,
+      expectedRevision: seats.ledger('core', 'workers').revision,
+      requestId: uuid(),
+      source: 'legacy landing',
+      entries: [
+        {
+          key: 'core-w',
+          data: { ...coreRow().data, landing: { pr: KEY(5), calledAt: '2026-12-17T22:00:00Z' } },
+        },
+      ],
+    });
+
+  it('foreign hand-off first: the train sees it in any seat and calls nothing concurrent', () => {
+    coreSeat();
+    handLanding();
+    feed.observed(observation('w-a', 1));
+    expect(train.status('mitzo')).toMatchObject({
+      turn: null,
+      handCalled: { pr: KEY(5), ownerChatId: 'core-w', seatId: 'core' },
+    });
+    expect(seatPrompts()).toHaveLength(0);
+    expect(
+      train.report('core', 'core-w', uuid(), { kind: 'turn_request', pr: KEY(5), head: HEAD(5) }),
+    ).toMatchObject({ turn: 'not_in_sequencer_queue' });
+    feed.observed(merged('core-w', 5));
+    expect(train.status('mitzo').turn).toMatchObject({ pr: KEY(1), ownerChatId: 'w-a' });
+  });
+
+  it('automatic turn first: a hand landing is refused atomically while it is open', () => {
+    coreSeat();
+    feed.observed(observation('w-a', 1));
+    expect(train.status('mitzo').turn).toMatchObject({ pr: KEY(1) });
+    expect(handLanding).toThrow(expect.objectContaining({ code: 'landing_turn_open' }));
+    expect(coreRow().data.landing).toBeUndefined();
+    // Once #1 merges, the Mitzo term reserves Core's PR through the train itself.
+    feed.observed(merged('w-a', 1));
+    // (nothing else is ready in Mitzo's queue, so no automatic turn is open)
+    expect(train.status('mitzo').turn).toBeNull();
+    const call = train.command('mitzo', 'term-1', { op: 'call', pr: KEY(5) }, uuid());
+    expect(call.turn).toMatchObject({ pr: KEY(5), ownerChatId: 'core-w', calledBy: 'term' });
+    expect(coreRow().data.landing).toMatchObject({ pr: KEY(5) });
+    expect(seatPrompts('core-w')).toHaveLength(1);
+    // While it holds, a Mitzo PR that becomes ready is not called.
+    feed.observed(observation('w-b', 2));
+    expect(train.status('mitzo').turn).toMatchObject({ pr: KEY(5) });
+    // Its merge (observed in Core's queue) ends it and frees the train.
+    feed.observed(merged('core-w', 5));
+    expect(coreRow().data.landing).toBeUndefined();
+    expect(train.status('mitzo')).toMatchObject({
+      last: { pr: KEY(5), outcome: 'merged' },
+      turn: { pr: KEY(2), ownerChatId: 'w-b' },
+    });
+  });
+
+  it('a rival hand landing withdraws an unadmitted automatic prompt at the fence', async () => {
+    coreSeat();
+    feed.observed(observation('w-a', 1));
+    legacyLanding();
+    const { service, port } = dispatcher();
+    await service.tick();
+    expect(port.deliver).not.toHaveBeenCalled();
+    expect(prompts.delivery(seatPrompts('w-a')[0]!.id).state).toBe('cancelled');
+    train.tick();
+    expect(train.status('mitzo')).toMatchObject({
+      last: { pr: KEY(1), outcome: 'withdrawn' },
+      turn: null,
+      handCalled: { pr: KEY(5) },
+    });
+  });
+
+  it('a rival after admission is never cancelled silently: the train holds and tells the term', () => {
+    coreSeat();
+    feed.observed(observation('w-a', 1));
+    const id = seatPrompts('w-a')[0]!.id;
+    prompts.claim(id);
+    prompts.finish(id, 'accepted', null);
+    legacyLanding();
+    train.tick();
+    train.tick();
+    expect(train.status('mitzo')).toMatchObject({
+      turn: { pr: KEY(1), delivery: 'delivered' },
+      waiting: { reason: 'landing_conflict' },
+    });
+    expect(workerRow('w-a').data.landing).toMatchObject({ pr: KEY(1) });
+    const notices = seatPrompts('term-1');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.text).toContain(KEY(5));
+    expect(train.needsYouItems('mitzo', clock)[0]).toMatchObject({
+      kind: 'landing_turn',
+      title: 'Two landing turns are open in dimakis/mitzo',
+    });
+    // The term releases the hand landing; the conflict clears.
+    train.command('mitzo', 'term-1', { op: 'release', pr: KEY(5) }, uuid());
+    expect(coreRow().data.landing).toBeUndefined();
+    expect(train.status('mitzo')).toMatchObject({ turn: { pr: KEY(1) }, waiting: null });
   });
 });
 

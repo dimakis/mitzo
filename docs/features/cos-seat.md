@@ -750,14 +750,27 @@ repository a seat sequences (`mergeOrder: true`):
 - **Unchanged:** the exact-head gate is the only merge path. Nothing here
   merges or grants authority. The owner merges in its turn. A host prompt
   grants no permission.
-- **Shared repositories.** The PR feed files a PR under its owner's seat, so
-  the train calls only PRs in the sequencing seat's own Merge queue. A worker
-  of another seat in the same repository asks the sequencing seat's term for
-  its turn and takes it by hand by setting its own `landing`. The train sees
-  that landing in any seat and calls nothing concurrent until PR Watch sees
-  the PR finish. Such a worker's `turn_request` answers
-  `not_in_sequencer_queue`. A term `call` for such a PR is refused with
-  `landing_pr_other_seat`, which names the seat.
+- **One turn per repository, across seats.** The PR feed files a PR under its
+  owner's seat. The train calls automatically only PRs in the sequencing
+  seat's own Merge queue. A worker of another seat in the same repository
+  asks the sequencing seat's term, whose `call` reserves that seat's PR
+  through the same train record: its landing is written in the owner's seat,
+  and the turn ends when PR Watch sees the PR finish there. Such a worker's
+  `turn_request` answers `not_in_sequencer_queue` until it is called.
+- **Hand landings are reservations too.** A worker may still record a turn
+  the term gave it by setting its own `landing`. The seat store checks it in
+  the same transaction (the train's landing guard), and refuses it with
+  `landing_turn_open` while another turn holds the repository. The train's
+  own calls check hand landings, in any seat, inside their transaction. The
+  two can therefore never both be acquired. A landing counts only for the
+  PR's owner in its seat's Merge queue. Host writes (the train, and rotation
+  carrying a held landing to a successor) are exempt.
+- **A rival landing from before the guard.** A landing written before this
+  release is handled safely. An automatic turn whose prompt is not admitted
+  yet is withdrawn, and the admission fence refuses it. An admitted one is
+  never cancelled by clearing a field: the train holds with
+  `landing_conflict`, tells the term and shows Needs you, and the term
+  releases one of the two.
 
 **Native merge queue (#1593).** The spec's GitHub merge queue would replace
 one-at-a-time landing and the update-branch step, and it owns the order (M5

@@ -110,7 +110,8 @@ export type SeatErrorCode =
   | 'seat_compaction_conflict'
   | 'decision_not_found'
   | 'seat_charter_full'
-  | 'landing_request_conflict';
+  | 'landing_request_conflict'
+  | 'landing_turn_open';
 
 export class SeatError extends Error {
   constructor(
@@ -2254,6 +2255,26 @@ export class SeatStore {
                 { seat: seat.id, ledger, key: entry.key },
               );
           }
+        // A landing taken by hand reserves its repository: the landing train's
+        // guard runs in this same transaction, so a hand landing and a turn
+        // the train calls can never both be acquired (one turn per repository).
+        // Host writes are exempt: the train's own, and rotation carrying a
+        // held landing to the successor.
+        if (ledger === 'workers' && !input.system && this.landingGuard)
+          for (const entry of entries) {
+            if (entry.op !== 'upsert') continue;
+            const landing = (entry.data as { landing?: { pr: string } }).landing;
+            if (!landing) continue;
+            const stored = this.db
+              .prepare(
+                "SELECT data FROM seat_ledger_rows WHERE seat_id=? AND ledger='workers' AND key=?",
+              )
+              .get(seat.id, entry.key) as { data: string } | undefined;
+            const before = stored
+              ? (JSON.parse(stored.data) as { landing?: { pr: string } }).landing
+              : undefined;
+            if (before?.pr !== landing.pr) this.landingGuard(seat.id, entry.key, landing.pr);
+          }
         // A term adding worker rows is held to the same class rule as the operator.
         if (ledger === 'workers')
           for (const entry of entries) {
@@ -3547,6 +3568,16 @@ export class SeatStore {
       .prepare('SELECT auth FROM seat_rotation_authority WHERE seat_id=?')
       .get(seatId) as { auth: string } | undefined;
     return row ? (JSON.parse(row.auth) as { id: string; expiresAt: number }) : null;
+  }
+
+  private landingGuard?: (seatId: string, chatId: string, pr: string) => void;
+  /**
+   * Installed by the landing train: called inside the append transaction for
+   * a Workers write that sets or changes a `landing`; it throws a SeatError
+   * (`landing_turn_open`) when another turn holds that PR's repository.
+   */
+  setLandingGuard(guard: ((seatId: string, chatId: string, pr: string) => void) | undefined) {
+    this.landingGuard = guard;
   }
 
   /**

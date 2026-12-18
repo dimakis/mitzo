@@ -29,6 +29,8 @@ interface StoredTurn extends SeatLandingTurn {
   deliveryId: string;
   promptText: string;
   auth: AuthSession;
+  /** The seat whose Merge queue files the PR, when not the sequencer (a shared repository). */
+  rowSeatId?: string;
 }
 /**
  * Stored train state of one sequenced repository (seat_landing_trains): the
@@ -294,7 +296,17 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
     return null;
   }
 
-  /** Call `row`'s turn: record it and the owner's landing; the prompt is queued after commit. */
+  /** The open turn's Merge queue row, in the seat that files it. */
+  const turnRow = (seatId: string, turn: StoredTurn) =>
+    seats
+      .ledger(turn.rowSeatId ?? seatId, 'merge_queue')
+      .entries.find((entry) => entry.key === turn.pr);
+
+  /**
+   * Call `row`'s turn: record it and the owner's landing; the prompt is
+   * queued after commit. `rowSeatId`: the seat filing the row, when the term
+   * reserves another seat's PR in a shared repository.
+   */
   function call(
     seatId: string,
     repo: string,
@@ -302,6 +314,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
     row: QueueRow,
     calledBy: 'host' | 'term',
     auth: AuthSession,
+    rowSeatId: string = seatId,
   ): TrainRecord {
     const owner = row.data.ownerChatId!;
     const seq = current.seq + 1;
@@ -313,7 +326,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
         : null;
     const calledAt = now();
     writeLanding(
-      seatId,
+      rowSeatId,
       owner,
       { pr: row.key, calledAt: new Date(calledAt).toISOString() },
       `Landing train: ${calledBy === 'term' ? 'term' : 'train'} called the turn of ${row.key} at ${short(head)}`,
@@ -348,6 +361,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
         deliveryError: null,
         promptText: landingTurnText({ key: row.key, title: row.data.title, head, main, calledBy }),
         auth: { id: auth.id, expiresAt: auth.expiresAt },
+        ...(rowSeatId !== seatId ? { rowSeatId } : {}),
       },
     };
   }
@@ -361,10 +375,11 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
     extra: { mergedSha?: string; head?: string | null; why?: string } = {},
   ): TrainRecord {
     const turn = current.turn!;
-    const owner = workerRows(seatId).find((entry) => entry.key === turn.ownerChatId);
+    const ownerSeat = turn.rowSeatId ?? seatId;
+    const owner = workerRows(ownerSeat).find((entry) => entry.key === turn.ownerChatId);
     if (owner?.data.landing?.pr === turn.pr)
       writeLanding(
-        seatId,
+        ownerSeat,
         turn.ownerChatId,
         null,
         `Landing train: turn of ${turn.pr} ended (${outcome})`,
@@ -476,6 +491,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
       no_authority: 'no current operator login can send the landing prompt',
       delivery_failed: `the landing prompt to ${owner} was not delivered${detail ? ` (${detail})` : ''}`,
       delivery_uncertain: `the landing prompt to ${owner} may or may not have been admitted${detail ? ` (${detail})` : ''}; it is never resent`,
+      landing_conflict: `two turns are open in this repository: ${pr} (owner ${owner}, prompt already admitted) and ${detail ?? 'a turn taken by hand'}; admitted work is never cancelled automatically`,
     };
     return [
       `Landing train held · ${repo} · ${pr}`,
@@ -508,10 +524,18 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
       // 1. The open turn: finished, stale before admission, or its receipt.
       if (current.turn) {
         const turn = current.turn;
-        const row = rows.get(turn.pr);
+        const row = turnRow(seatId, turn);
         const receipt = prompts?.findDelivery(turn.deliveryId) ?? null;
-        const unadmitted = !receipt || receipt.state === 'pending';
-        const stale = turnStale(turn, row);
+        const unadmitted =
+          !receipt ||
+          receipt.state === 'pending' ||
+          (receipt.state === 'cancelled' && turn.delivery !== 'delivered');
+        // A turn taken by hand while this one was open. The landing guard
+        // refuses that since this release; a rival can only predate it.
+        const rival = handCalled(entry.repo, turn.pr);
+        const stale = rival
+          ? `${rival.pr} holds a turn taken by hand by ${rival.ownerChatId}`
+          : turnStale(turn, row);
         if (row?.data.gate === 'merged') {
           // PR Watch observed the merge. A merge first seen without its commit
           // never gains one (the feed does not rewrite a merged row), so the
@@ -528,13 +552,40 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
           });
         } else if (!row || row.data.gate === 'dropped')
           current = endTurn(seatId, current, 'closed', after);
-        else if (
-          stale &&
-          (unadmitted || (receipt?.state === 'cancelled' && turn.delivery !== 'delivered'))
-        )
-          // Called, but its PR changed before the owner had the prompt.
+        else if (stale && unadmitted)
+          // Called, but its PR changed (or another turn holds the repository)
+          // before the owner had the prompt.
           current = endTurn(seatId, current, 'withdrawn', after, { why: stale });
-        else {
+        else if (rival) {
+          // Both turns are under way: admitted work is never cancelled by
+          // clearing a field. Hold, and let the term release one.
+          current = {
+            ...current,
+            turn: {
+              ...turn,
+              delivery: receipt ? DELIVERY[receipt.state] : turn.delivery,
+              deliveryError: receipt?.error ?? turn.deliveryError,
+            },
+          };
+          current.waiting = {
+            pr: turn.pr,
+            ownerChatId: turn.ownerChatId,
+            head: turn.head,
+            reason: 'landing_conflict',
+            since: current.waiting?.reason === 'landing_conflict' ? current.waiting.since : now(),
+          };
+          after.notices.push({
+            key: `landing_conflict:${turn.deliveryId}:${rival.pr}`,
+            text: waitText(
+              seatId,
+              entry.repo,
+              'landing_conflict',
+              turn.pr,
+              turn.ownerChatId,
+              rival.pr,
+            ),
+          });
+        } else {
           // No receipt yet: still in the outbox, or its last enqueue failed
           // (held and reported; the outbox retries after this commit).
           const delivery: SeatLandingDelivery = receipt
@@ -838,18 +889,17 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
           pr: key,
         },
       );
-    const row = rows.get(key);
-    const elsewhere = row ? null : filedElsewhere(seatId, key);
-    if (elsewhere)
-      throw new LandingTrainError(
-        'landing_pr_other_seat',
-        `${key} is filed in the ${elsewhere} seat's Merge queue; the train calls only this seat's rows. Tell its owner to take the turn by hand (it sets its own landing), which the train respects and waits for.`,
-        { pr: key, seat: elsewhere },
-      );
+    // A shared repository: the term reserves another seat's PR through the
+    // same train record, so the hand-off is as atomic as an automatic turn.
+    const rowSeatId = rows.has(key) ? seatId : (filedElsewhere(seatId, key) ?? seatId);
+    const row =
+      rowSeatId === seatId
+        ? rows.get(key)
+        : queueRows(rowSeatId, repo).find((entry) => entry.key === key);
     if (!row || finished(row) || !row.data.ownerChatId)
       throw new LandingTrainError(
         'landing_pr_unavailable',
-        `${key} is not an open Merge queue row with an owner in this seat`,
+        `${key} is not an open Merge queue row with an owner in any active seat`,
         { pr: key },
       );
     if (!row.data.gateReady)
@@ -859,14 +909,11 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
         { pr: key, gate: row.data.gate ?? null, gateLabel: row.data.gateLabel ?? null },
       );
     const owner = row.data.ownerChatId;
-    if (!memberRole(seatId, owner))
+    if (!memberRole(rowSeatId, owner))
       throw new LandingTrainError(
         'landing_owner_not_member',
-        `${key}'s owner chat is not a member of this seat`,
-        {
-          pr: key,
-          ownerChatId: owner,
-        },
+        `${key}'s owner chat is not a member of the seat that files it`,
+        { pr: key, ownerChatId: owner, seat: rowSeatId },
       );
     if (chatRuntimeState(deps.runtime, owner).state === 'offline')
       throw new LandingTrainError(
@@ -884,7 +931,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
     seats.updateLandingTrain<TrainRecord>(seatId, repo, (stored) => {
       const latest = { ...EMPTY, ...stored };
       if (latest.turn) return undefined;
-      return call(seatId, repo, latest, row, 'term', auth);
+      return call(seatId, repo, latest, row, 'term', auth, rowSeatId);
     });
     log.info('Landing turn called by the term', {
       stage: 'landing_train_command',
@@ -908,7 +955,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
       });
     });
     if (!released) {
-      const hand = handCalled(repo);
+      const hand = handCalled(repo, record(seatId, repo).data.turn?.pr);
       if (hand?.pr !== key)
         throw new LandingTrainError('landing_turn_not_open', `No landing turn is open for ${key}`, {
           pr: key,
@@ -934,6 +981,28 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
     }
     reconcile(seatId, repo, after, 'release');
   }
+
+  /**
+   * One landing turn per repository, enforced where hand landings are
+   * written: the seat store calls this inside the transaction of any Workers
+   * write that sets or changes a `landing`. The train's own calls check hand
+   * landings inside their transaction too, so either order of a hand landing
+   * and an automatic call serializes, and the second is refused or deferred.
+   */
+  seats.setLandingGuard((_seatId, chatId, pr) => {
+    const target = sequencer(repoOf(pr));
+    if (!target) return;
+    const turn = record(target.seatId, target.repo).data.turn;
+    const holder = turn
+      ? { pr: turn.pr, ownerChatId: turn.ownerChatId }
+      : handCalled(target.repo, pr);
+    if (holder && !(holder.pr === pr && holder.ownerChatId === chatId))
+      throw new SeatError(
+        'landing_turn_open',
+        `${holder.pr} holds the landing turn in ${target.repo}; ask the ${target.seatId} seat term for yours (it calls it with Ledger landing call once this turn ends)`,
+        { pr, open: holder.pr, repo: target.repo, seat: target.seatId },
+      );
+  });
 
   const train = {
     /** A Merge queue row of `repo` changed (PR Watch): re-evaluate its sequencer's train. */
@@ -968,8 +1037,11 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
         return { cancel: 'This landing turn has ended; the prompt is no longer current.' };
       if (delivery.recipientSessionId !== turn.ownerChatId)
         return { cancel: 'This landing turn belongs to another chat.' };
-      const row = queueRows(meta.seatId, meta.repo).find((entry) => entry.key === turn.pr);
-      const stale = turnStale(turn, row);
+      // Another turn holding the repository (taken by hand) also fences it.
+      const rival = handCalled(meta.repo, turn.pr);
+      const stale = rival
+        ? `${rival.pr} holds a turn taken by hand`
+        : turnStale(turn, turnRow(meta.seatId, turn));
       return stale ? { cancel: `This landing turn is no longer current: ${stale}.` } : 'ready';
     },
 
@@ -1198,13 +1270,13 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
             };
             if (report.kind === 'turn_request')
               // Another seat sequences this repository and calls only its own
-              // rows: this worker asks that seat's term, or takes the turn by
-              // hand when it is given (the train waits for it).
+              // rows automatically: this worker asks that seat's term, which
+              // reserves it with a landing call.
               outcome.turn =
-                target.seatId !== seatId
-                  ? 'not_in_sequencer_queue'
-                  : state.turn?.pr === key
-                    ? 'called'
+                state.turn?.pr === key
+                  ? 'called'
+                  : target.seatId !== seatId
+                    ? 'not_in_sequencer_queue'
                     : state.paused
                       ? 'train_paused'
                       : state.turn || hand
@@ -1275,6 +1347,7 @@ export function createSeatLandingTrain(deps: SeatLandingTrainDeps) {
           no_authority: 'Landing train waits: sign in so Mitzo can call the next turn',
           delivery_failed: `Landing prompt for ${waiting.pr} was not delivered`,
           delivery_uncertain: `Landing prompt for ${waiting.pr} may not have arrived`,
+          landing_conflict: `Two landing turns are open in ${current.repo}`,
         };
         items.push({
           id: `landing-turn:${seatId}:${current.repo}`,
