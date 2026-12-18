@@ -20,6 +20,7 @@
  * shared mirror and break native commits in OS-sandboxed sessions.
  */
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import {
   chmod,
@@ -78,6 +79,12 @@ const LOCK_WAIT_MS = LOCK_STALE_MS;
 // A fetch this recent may serve queued authorized preparations (see below).
 const FETCH_REUSE_MS = 2 * 60_000;
 const FETCH_STAMP = 'mitzo-fetched-at';
+// Consultation head commits are pinned under refs/mitzo/pinned/<sha> so a
+// repack cannot drop a commit that is reachable only from a by-ID fetch
+// between resolution and seeding. Pins are swept after this window.
+const PIN_STAMPS = 'mitzo-pinned.json';
+const PIN_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const pinRef = (oid: string) => `refs/mitzo/pinned/${oid}`;
 
 /** Fixed host namespace, outside Mitzo's private data, like the dependency store. */
 export function gitMirrorNamespace(home = userInfo().homedir): string {
@@ -417,11 +424,14 @@ async function withFreshMirror<T>(
     await assertMirror(repository, mirror, run, signal);
     const reuse =
       options.reuseRecentFetch === true &&
-      !isCommit &&
       (await recentlyFetched(mirror)) &&
-      (await branchTip(mirror, target.ref, run, signal)) !== null &&
-      (target.expectedOid === undefined ||
-        (await branchTip(mirror, target.ref, run, signal)) === target.expectedOid);
+      (isCommit
+        ? // A commit the mirror already holds needs no refetch; a recent
+          // fetch of the same repository may have brought it in.
+          await hasCommit(mirror, target.ref, run, signal)
+        : (await branchTip(mirror, target.ref, run, signal)) !== null &&
+          (target.expectedOid === undefined ||
+            (await branchTip(mirror, target.ref, run, signal)) === target.expectedOid));
     if (reuse) {
       log.info('reused recent repository mirror fetch', { repository, mirror });
     } else {
@@ -465,6 +475,297 @@ async function withFreshMirror<T>(
   });
 }
 
+/** Pin a commit (and any co-listed pins) under the fixed pin namespace,
+ * sweeping stamps older than the retention window with their refs. Best
+ * effort: a sweep failure never fails the work that holds the lock. */
+async function pinMirrorCommit(
+  mirror: string,
+  oids: readonly string[],
+  run: GitMirrorCommand,
+  signal: AbortSignal,
+) {
+  const stampsFile = join(mirror, PIN_STAMPS);
+  let stamps: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(await readFile(stampsFile, 'utf8')) as unknown;
+    stamps =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'ENOENT')
+      log.warn('repository mirror pin stamps unreadable', {
+        mirror,
+        code: 'mirror_pins_unreadable',
+        err: cause,
+      });
+    stamps = {};
+  }
+  const now = Date.now();
+  const retained: Record<string, number> = {};
+  for (const [pinned, at] of Object.entries(stamps)) {
+    const fresh =
+      commitPattern.test(pinned) &&
+      typeof at === 'number' &&
+      at <= now &&
+      now - at <= PIN_RETENTION_MS;
+    if (fresh) {
+      retained[pinned] = at;
+      continue;
+    }
+    if (commitPattern.test(pinned))
+      await run('git', [`--git-dir=${mirror}`, 'update-ref', '-d', pinRef(pinned)], signal).catch(
+        (cause: unknown) => {
+          log.warn('repository mirror pin sweep failed', {
+            mirror,
+            code: 'mirror_pin_sweep_failed',
+            err: cause,
+          });
+        },
+      );
+  }
+  for (const oid of oids) {
+    if (!(oid in retained)) {
+      await run('git', [`--git-dir=${mirror}`, 'update-ref', pinRef(oid), oid], signal);
+      log.info('pinned repository mirror commit', { mirror, oid });
+    }
+    retained[oid] = now;
+  }
+  await writeFile(stampsFile, JSON.stringify(retained));
+}
+
+export interface MirrorComparisonInput {
+  /** Canonical lower-case `owner/name`. */
+  repository: string;
+  /** Base branch the head is reviewed against. */
+  baseBranch: string;
+  /** Full 40-character commit ID of the reviewed head. */
+  headOid: string;
+  run: GitMirrorCommand;
+  signal: AbortSignal;
+  root?: string;
+}
+export interface MirrorComparison {
+  /** The base branch tip as fetched with the head. */
+  baseTipOid: string;
+  /** merge-base(baseTipOid, headOid): the diff base the review shows. */
+  mergeBaseOid: string;
+}
+
+/** Fetch the repository mirror, make the head commit available in it and
+ * resolve the base-branch tip plus merge base for a head-pinned review.
+ * Both commits are pinned so a later repack cannot drop them before the
+ * caller seeds a checkout. */
+export async function resolveMirrorComparison(
+  input: MirrorComparisonInput,
+): Promise<MirrorComparison> {
+  const repository = canonicalRepository(input.repository);
+  if (!isGitBranchName(input.baseBranch))
+    throw new GitMirrorError('ref_invalid', 'Select a base branch name');
+  if (!commitPattern.test(input.headOid))
+    throw new GitMirrorError('ref_invalid', 'Select a full commit ID');
+  const mirror = gitMirrorPath(repository, input.root);
+  const { run, signal } = input;
+  await mkdir(dirname(mirror), { recursive: true, mode: 0o755 });
+  return withMirrorLock(mirror, signal, async () => {
+    if (!(await exists(mirror))) {
+      await createMirror(repository, mirror, run, signal);
+      log.info('created repository mirror', { repository, mirror });
+    }
+    await assertMirror(repository, mirror, run, signal);
+    await fetchMirror(repository, mirror, run, signal);
+    await writeFile(join(mirror, FETCH_STAMP), String(Date.now()));
+    const baseTipOid = await branchTip(mirror, input.baseBranch, run, signal);
+    if (baseTipOid === null)
+      throw new GitMirrorError(
+        'ref_not_found',
+        `Branch ${input.baseBranch} does not exist on GitHub`,
+      );
+    if (!(await hasCommit(mirror, input.headOid, run, signal)))
+      await fetchMirror(repository, mirror, run, signal, input.headOid).catch((cause: unknown) => {
+        signal.throwIfAborted();
+        throw new GitMirrorError('ref_not_found', 'Commit is not available from GitHub', {
+          cause,
+        });
+      });
+    if (!(await hasCommit(mirror, input.headOid, run, signal)))
+      throw new GitMirrorError('ref_not_found', 'Commit is not available from GitHub');
+    // GitHub serves any commit in the fork network by ID, so a bare fetch is
+    // not provenance: the head must also be reachable from a branch of this
+    // repository before it can anchor a reviewer's checkout.
+    const reachable = (
+      await run(
+        'git',
+        [
+          `--git-dir=${mirror}`,
+          'for-each-ref',
+          `--contains=${input.headOid}`,
+          '--format=%(refname)',
+          'refs/remotes/origin',
+        ],
+        signal,
+      )
+    ).stdout.trim();
+    if (!reachable)
+      throw new GitMirrorError(
+        'ref_not_found',
+        'Commit is not reachable from any branch of the repository',
+      );
+    let mergeBaseOid: string;
+    try {
+      mergeBaseOid = (
+        await run('git', [`--git-dir=${mirror}`, 'merge-base', baseTipOid, input.headOid], signal)
+      ).stdout.trim();
+    } catch (cause) {
+      signal.throwIfAborted();
+      throw new GitMirrorError('ref_not_found', 'Head commit and base branch share no history', {
+        cause,
+      });
+    }
+    if (!commitPattern.test(mergeBaseOid))
+      throw new GitMirrorError(
+        'mirror_invalid',
+        'Repository mirror produced an invalid merge base',
+      );
+    await pinMirrorCommit(mirror, [input.headOid, baseTipOid, mergeBaseOid], run, signal);
+    await consolidateMirror(mirror, run, signal);
+    return { baseTipOid, mergeBaseOid };
+  });
+}
+
+/** Bounded stdout reader for one git command: keeps at most `capBytes` of
+ * output and reports whether more existed. Never decodes partial UTF-8. */
+export type GitMirrorBoundedReader = (
+  mirror: string,
+  args: readonly string[],
+  capBytes: number,
+  signal: AbortSignal,
+) => Promise<{ bytes: Buffer; truncated: boolean; totalBytesAtLeast: number }>;
+
+const defaultBoundedReader: GitMirrorBoundedReader = (mirror, args, capBytes, signal) =>
+  new Promise((resolve, reject) => {
+    const child = spawn('git', [`--git-dir=${mirror}`, ...args], {
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOME: process.env.HOME ?? '',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_TERMINAL_PROMPT: '0',
+      },
+      signal,
+    });
+    const chunks: Buffer[] = [];
+    let kept = 0,
+      total = 0,
+      truncated = false,
+      settled = false;
+    const settle = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (error) {
+        reject(error);
+        return;
+      }
+      const output = Buffer.concat(chunks);
+      // Trim a possibly split multi-byte UTF-8 sequence at the cap boundary,
+      // backing up to the sequence's lead byte so no partial sequence decodes
+      // to U+FFFD. Untruncated output passes through untouched: a complete
+      // trailing character is never damaged.
+      let end = output.length;
+      if (truncated && end > 0) {
+        const sequenceLength = (byte: number) => (byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : 2);
+        const byte = output[end - 1]!;
+        if ((byte & 0xc0) === 0x80) {
+          let lead = end - 1;
+          while (lead > 0 && (output[lead]! & 0xc0) === 0x80) lead--;
+          const leadByte = output[lead]!;
+          if ((leadByte & 0xc0) !== 0xc0 || lead + sequenceLength(leadByte) > end) end = lead;
+        } else if ((byte & 0xc0) === 0xc0 && end - 1 + sequenceLength(byte) > end) end--;
+      }
+      resolve({ bytes: output.subarray(0, end), truncated, totalBytesAtLeast: total });
+    };
+    child.stdout.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (kept >= capBytes) {
+        truncated = true;
+        return;
+      }
+      if (kept + chunk.length > capBytes) {
+        chunks.push(chunk.subarray(0, capBytes - kept));
+        kept = capBytes;
+        truncated = true;
+        return;
+      }
+      chunks.push(chunk);
+      kept += chunk.length;
+    });
+    child.stderr.on('data', () => {
+      /* stderr is not part of the diff; exit status carries failures */
+    });
+    child.on('error', settle);
+    child.on('close', (code) => {
+      if (signal.aborted) settle(new Error('Mirror diff read aborted'));
+      else if (code === 0) settle(undefined);
+      else settle(new Error(`git ${args[0]} exited with code ${code}`));
+    });
+  });
+
+export interface MirrorDiffInput {
+  /** Canonical lower-case `owner/name`. */
+  repository: string;
+  /** Diff base commit, normally the recorded merge base. */
+  baseOid: string;
+  /** Reviewed head commit. */
+  headOid: string;
+  /** Hard byte ceiling for the returned diff text. */
+  capBytes: number;
+  run: GitMirrorCommand;
+  signal: AbortSignal;
+  root?: string;
+  readBounded?: GitMirrorBoundedReader;
+}
+export interface MirrorDiff {
+  /** Diff text (UTF-8 safe); at most `capBytes` bytes before truncation. */
+  text: string;
+  /** True when the diff exceeded the cap and was cut. */
+  truncated: boolean;
+  /** Lower bound on the full diff size: at least this many bytes existed. */
+  totalBytesAtLeast: number;
+}
+
+/** Read the diff `baseOid..headOid` from the mirror under its lock, bounded
+ * by `capBytes`. Assumes resolveMirrorComparison already fetched and pinned
+ * the commits; refuses to fetch here so a diff read never blocks on network. */
+export async function readMirrorDiff(input: MirrorDiffInput): Promise<MirrorDiff> {
+  const repository = canonicalRepository(input.repository);
+  if (!commitPattern.test(input.baseOid) || !commitPattern.test(input.headOid))
+    throw new GitMirrorError('ref_invalid', 'Select full commit IDs for the diff');
+  if (!(input.capBytes >= 0)) throw new GitMirrorError('ref_invalid', 'Select a diff byte cap');
+  const mirror = gitMirrorPath(repository, input.root);
+  const readBounded = input.readBounded ?? defaultBoundedReader;
+  const { run, signal } = input;
+  await mkdir(dirname(mirror), { recursive: true, mode: 0o755 });
+  return withMirrorLock(mirror, signal, async () => {
+    // Under the lock the mirror must already hold both pinned commits; a
+    // missing object here means the mirror was recreated, which the caller
+    // treats as a consultation-head failure rather than a silent fetch.
+    for (const oid of [input.baseOid, input.headOid])
+      if (!(await hasCommit(mirror, oid, run, signal)))
+        throw new GitMirrorError('ref_not_found', 'Commit is not available from GitHub');
+    const {
+      bytes: raw,
+      truncated,
+      totalBytesAtLeast,
+    } = await readBounded(
+      mirror,
+      ['diff', '--no-color', '--no-ext-diff', '--no-textconv', input.baseOid, input.headOid],
+      input.capBytes,
+      signal,
+    );
+    return { text: raw.toString('utf8'), truncated, totalBytesAtLeast };
+  });
+}
+
 /** Copy-on-write clone of every complete mirror pack into a new Git directory. */
 async function clonePacks(mirror: string, gitdir: string): Promise<number> {
   const source = join(mirror, 'objects', 'pack');
@@ -500,6 +801,13 @@ export interface SeedGitDirectoryInput extends MirrorTarget, MirrorAccess {
    * other branches or the mirror's history.
    */
   selectedRefOnly?: boolean;
+  /**
+   * With `selectedRefOnly` and a commit `ref`, additionally transfer this one
+   * branch's remote-tracking ref (for example the base branch a head-pinned
+   * review compares against). Objects still arrive only for the selected ref,
+   * the also-ref and anything fetched by ID, never the whole mirror.
+   */
+  alsoRef?: string;
 }
 
 // Consolidate once fetches have left this many packs: lookups stay fast and new
@@ -527,10 +835,20 @@ export async function seedGitDirectoryFromMirror(input: SeedGitDirectoryInput) {
     throw new GitMirrorError('destination_invalid', 'Git directory must be an absolute path');
   if (await exists(gitdir))
     throw new GitMirrorError('destination_exists', 'Git directory already exists');
+  if (input.alsoRef !== undefined && !isGitBranchName(input.alsoRef))
+    throw new GitMirrorError('ref_invalid', 'Select a valid also-ref branch name');
   return withFreshMirror(input, input, async (mirror, oid) => {
     await run('git', ['init', '--quiet', '--bare', '--template=', gitdir], signal);
     const packs = input.selectedRefOnly ? 0 : await clonePacks(mirror, gitdir);
     // With shared packs every object is present and this transfers refs only.
+    const isCommit = commitPattern.test(input.ref);
+    const refspec = !input.selectedRefOnly
+      ? '+refs/remotes/origin/*:refs/remotes/origin/*'
+      : isCommit && input.alsoRef !== undefined
+        ? `+refs/remotes/origin/${input.alsoRef}:refs/remotes/origin/${input.alsoRef}`
+        : isCommit
+          ? '+refs/remotes/origin/*:refs/remotes/origin/*'
+          : `+refs/remotes/origin/${input.ref}:refs/remotes/origin/${input.ref}`;
     await run(
       'git',
       [
@@ -540,9 +858,7 @@ export async function seedGitDirectoryFromMirror(input: SeedGitDirectoryInput) {
         '--no-tags',
         '--no-write-fetch-head',
         mirror,
-        input.selectedRefOnly && !commitPattern.test(input.ref)
-          ? `+refs/remotes/origin/${input.ref}:refs/remotes/origin/${input.ref}`
-          : '+refs/remotes/origin/*:refs/remotes/origin/*',
+        refspec,
       ],
       signal,
     );

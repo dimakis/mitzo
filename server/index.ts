@@ -106,7 +106,11 @@ import {
   type RetentionOwnerFacts,
   type RetentionRoot,
 } from './disk-retention-targets.js';
-import { assertRepositoryTaskRetirement } from './repository-task-retirement.js';
+import type { WorkspaceLifecycleClaim } from './workspace-lifecycle.js';
+import {
+  assertOrdinaryTaskRetirement,
+  assertRepositoryTaskRetirement,
+} from './repository-task-retirement.js';
 import { getCodexConversationStore } from './codex-chat-session.js';
 import { ordinaryWorkspaceTaskRoot } from './ordinary-workspace-runtime.js';
 import { getWorktreeGuardStats, resetWorktreeGuardStats } from '@mitzo/harness';
@@ -1667,7 +1671,7 @@ checkPort(PORT).then(async (inUse) => {
 
     // --- Disk gauge, free-space floor and retention ---
     const retentionRoots: RetentionRoot[] = [
-      ...repoEntries.flatMap(([label, path]): RetentionRoot[] => [
+      ...scanEntries.flatMap(([label, path]): RetentionRoot[] => [
         {
           path: join(path, '.claude', 'worktrees'),
           bucket: `${label}-worktrees`,
@@ -1713,6 +1717,21 @@ checkPort(PORT).then(async (inUse) => {
         return paths;
       },
     };
+    const taskRetirementOwners: Parameters<typeof assertRepositoryTaskRetirement>[1] = {
+      events: eventStore,
+      registry,
+      assertNativeStopped: (task) => getCodexConversationStore().assertRepositoryTaskStopped(task),
+      protectedDirectories: [process.cwd()],
+    };
+    /** Ordinary chats keep their directory; only checkouts inside it retire. */
+    const ordinaryContentsRetirement = (claim: WorkspaceLifecycleClaim) => {
+      const [conversationId, ...others] = claim.resumeReferences;
+      const meta = conversationId ? eventStore.getSession(conversationId) : null;
+      if (others.length || !meta?.accountBinding || meta.ordinaryWorkspaceId !== claim.id)
+        return undefined;
+      const task = { conversationId, directory: claim.directory, binding: meta.accountBinding };
+      return () => assertOrdinaryTaskRetirement(claim.id, task, taskRetirementOwners);
+    };
     /** Owned tasks retire through their store with the same stopped-owner
      * authority as explicit chat removal. */
     const ownedTaskRetirement = (id: string) => {
@@ -1728,13 +1747,7 @@ checkPort(PORT).then(async (inUse) => {
               throw Error('Workspace account binding changed');
           },
           assertTaskStopped: (current) =>
-            assertRepositoryTaskRetirement(current, {
-              events: eventStore,
-              registry,
-              assertNativeStopped: (workspace) =>
-                getCodexConversationStore().assertRepositoryTaskStopped(workspace),
-              protectedDirectories: [process.cwd()],
-            }),
+            assertRepositoryTaskRetirement(current, taskRetirementOwners),
         });
     };
     const isWithin = (path: string, directory: string) => {
@@ -1773,6 +1786,7 @@ checkPort(PORT).then(async (inUse) => {
           },
           facts: retentionFacts,
           ownedRetirement: (claim) => ownedTaskRetirement(claim.id),
+          contentsRetirement: ordinaryContentsRetirement,
         });
         // Never sweep a tree that contains the running server.
         return targets.filter((target) => !isWithin(process.cwd(), target.directory));

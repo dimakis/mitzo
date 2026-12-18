@@ -1,11 +1,16 @@
-import { lstat, readdir, rm } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { constants, type Dirent } from 'node:fs';
+import { lstat, open, readdir, rm } from 'node:fs/promises';
+import { basename, join, relative } from 'node:path';
 import { measureBucket } from './disk-guard.js';
 import {
+  GitRetirementError,
   REGENERABLE_DIRECTORY_NAMES,
   gitIgnoredDirectories,
   inspectGitWorkspace,
+  isTaggedCacheDirectory,
+  removeTree,
   retireGitWorkspace,
+  type GitWorkspaceInspection,
 } from './git-workspace-retirement.js';
 import { createLogger, type Logger } from './logger.js';
 
@@ -16,11 +21,16 @@ const DAY_MS = 86_400_000;
 const IDLE_DEVTOOLS_CACHES = new Set(['tmp', 'cache', 'node-gyp', 'browsers']);
 const ACTIVITY_SCAN_LIMIT = 50_000;
 const CACHE_SCAN_DEPTH = 8;
+/** Left in a chat's directory to say where its retired checkouts went. */
+const RETIRED_NOTE = 'RETIRED-CHECKOUTS.md';
 
 export interface RetentionPolicy {
   /** apply: act (deploy.sh sets it when the operator has not chosen a mode);
    * report (server fallback): decide and log only; off: do not sweep. */
   mode: 'apply' | 'report' | 'off';
+  /** Idle hours before tagged build output (Cargo's target/) is dropped. It is
+   * the largest cache and rebuilds in about a minute, so it goes before the rest. */
+  buildOutputIdleHours: number;
   cacheIdleDays: number;
   retireIdleDays: number;
   snapshotRetentionDays: number;
@@ -30,23 +40,26 @@ export interface RetentionPolicy {
 export function resolveRetentionPolicy(
   env: Record<string, string | undefined> = process.env,
 ): RetentionPolicy {
-  const days = (name: string, fallback: number) => {
+  const duration = (name: string, fallback: number) => {
     const value = Number(env[name]);
     return Number.isFinite(value) && value >= 0 ? value : fallback;
   };
   const mode = env.MITZO_DISK_RETENTION;
   return {
     mode: mode === 'apply' || mode === 'off' ? mode : 'report',
-    cacheIdleDays: days('MITZO_RETENTION_CACHE_IDLE_DAYS', 3),
-    retireIdleDays: days('MITZO_RETENTION_RETIRE_IDLE_DAYS', 14),
-    snapshotRetentionDays: days('MITZO_RETENTION_SNAPSHOT_DAYS', 180),
-    archivePruneDays: days('MITZO_RETENTION_ARCHIVE_PRUNE_DAYS', 7),
+    buildOutputIdleHours: duration('MITZO_RETENTION_BUILD_OUTPUT_IDLE_HOURS', 12),
+    cacheIdleDays: duration('MITZO_RETENTION_CACHE_IDLE_DAYS', 3),
+    retireIdleDays: duration('MITZO_RETENTION_RETIRE_IDLE_DAYS', 14),
+    snapshotRetentionDays: duration('MITZO_RETENTION_SNAPSHOT_DAYS', 180),
+    archivePruneDays: duration('MITZO_RETENTION_ARCHIVE_PRUNE_DAYS', 7),
   };
 }
 
 /** One workspace and what its owners say about it. `owned` retirement goes
  * through the workspace's existing owner (which rechecks its own authority);
- * `direct` is a Git retirement for session worktrees and unowned directories. */
+ * `direct` is a Git retirement for session worktrees and unowned directories;
+ * `contents` retires each Git checkout inside an ordinary chat's directory and
+ * keeps the directory, whose identity the chat needs to resume. */
 export interface RetentionTarget {
   directory: string;
   bucket: string;
@@ -54,8 +67,12 @@ export interface RetentionTarget {
   ownerReason: string;
   /** The owning chat was closed or removed, or no chat owns the directory. */
   closed: boolean;
-  retirement: 'owned' | 'direct' | 'none';
+  retirement: 'owned' | 'direct' | 'contents' | 'none';
   retire?(): Promise<void>;
+  /** `contents`: the owner's own stopped-work check; throws to refuse. */
+  assertStopped?(): void;
+  /** Newest message in any chat that references the directory. */
+  lastUsedAt?: number;
   /** Chats that reference this directory, rechecked before each effect. */
   sessionIds?: readonly string[];
   /** The Git checkout to inspect when it is nested inside `directory`. */
@@ -70,15 +87,24 @@ export interface RetentionDecision {
   reason: string;
   /** Why the owner counts as live or uncertain, on keeps decided by the owner. */
   ownerReason?: string;
-  outcome?: 'applied' | 'reported' | 'failed';
+  /** `unchanged`: an apply sweep found no cache to drop. */
+  outcome?: 'applied' | 'unchanged' | 'reported' | 'failed';
   /** Which policy and mode acted, for example `disk-retention:apply`. */
   policy?: string;
   /** Exactly what was deleted. */
   deletedPaths?: string[];
   /** Snapshot keeping anything unpublished from a retired workspace. */
   snapshot?: string;
+  /** The same, one per checkout retired from a chat's directory. */
+  snapshots?: string[];
+  /** Checkouts in a chat's directory that were refused while others retired. */
+  retained?: RetainedCheckout[];
   freedBytes?: number;
   error?: { code: string; stage: string };
+}
+interface RetainedCheckout {
+  path: string;
+  code: string;
 }
 export interface RetentionReport {
   mode: RetentionPolicy['mode'];
@@ -96,28 +122,69 @@ export interface RetentionReport {
   failed: number;
 }
 
+/** The drop-caches reason that removes only tagged build output. */
+const BUILD_OUTPUT_REASON = 'idle-build-output';
+
+/** Inactivity, in days, below which no decision changes: the scan stops there. */
+const activityHorizonDays = (policy: RetentionPolicy) =>
+  Math.min(policy.cacheIdleDays, policy.buildOutputIdleHours / 24);
+
+/** Idle long enough to drop build output, not yet long enough for other caches. */
+const inBuildOutputWindow = (target: RetentionTarget, idleDays: number, policy: RetentionPolicy) =>
+  target.owner !== 'live' &&
+  target.owner !== 'uncertain' &&
+  idleDays < policy.cacheIdleDays &&
+  idleDays * 24 >= policy.buildOutputIdleHours;
+
 export function planWorkspaceRetention(
   target: RetentionTarget,
-  facts: { idleDays: number; merged?: boolean; refusal?: string },
+  facts: {
+    idleDays: number;
+    /** Days since a referencing chat was last used; unset when not recorded. */
+    usedDays?: number;
+    merged?: boolean;
+    refusal?: string;
+    /** Set for `contents`: how many checkouts can be retired. */
+    checkouts?: number;
+    /** Set in the build-output window: whether tagged build output exists. */
+    hasBuildOutput?: boolean;
+  },
   policy: RetentionPolicy,
 ): { action: RetentionAction; reason: string } {
   if (target.owner === 'live') return { action: 'keep', reason: 'owner-live' };
   if (target.owner === 'uncertain') return { action: 'keep', reason: 'owner-uncertain' };
-  if (facts.idleDays < policy.cacheIdleDays) return { action: 'keep', reason: 'recently-active' };
+  if (facts.idleDays < policy.cacheIdleDays) {
+    if (facts.idleDays * 24 < policy.buildOutputIdleHours)
+      return { action: 'keep', reason: 'recently-active' };
+    return facts.hasBuildOutput === false
+      ? { action: 'keep', reason: 'no-build-output' }
+      : { action: 'drop-caches', reason: BUILD_OUTPUT_REASON };
+  }
   if (facts.idleDays < policy.retireIdleDays) return { action: 'drop-caches', reason: 'idle' };
   if (target.retirement === 'none')
     return { action: 'drop-caches', reason: 'retirement-unsupported' };
-  if (!target.closed && !facts.merged)
-    return { action: 'drop-caches', reason: 'idle-not-merged-or-closed' };
+  // A chat can be used without changing a file.
+  if (facts.usedDays !== undefined && facts.usedDays < policy.retireIdleDays)
+    return { action: 'drop-caches', reason: 'chat-used-recently' };
   if (facts.refusal) return { action: 'drop-caches', reason: `retire-refused:${facts.refusal}` };
-  return { action: 'retire', reason: target.closed ? 'closed-and-idle' : 'merged-and-idle' };
+  if (facts.checkouts === 0) return { action: 'drop-caches', reason: 'no-checkout-to-retire' };
+  // Unmerged work is not lost: retirement keeps it in a verified snapshot.
+  return {
+    action: 'retire',
+    reason: target.closed
+      ? 'closed-and-idle'
+      : facts.merged
+        ? 'merged-and-idle'
+        : 'unmerged-and-idle',
+  };
 }
 
 const isCache = (name: string, parent: string) =>
   REGENERABLE_DIRECTORY_NAMES.has(name) ||
   (basename(parent) === '.mitzo-devtools' && IDLE_DEVTOOLS_CACHES.has(name));
 
-/** Newest modification outside caches and Git metadata, in days. */
+/** Newest modification outside caches, tagged build output and Git metadata,
+ * in days: a build is not editing activity. */
 async function idleDays(
   directory: string,
   now: number,
@@ -132,6 +199,7 @@ async function idleDays(
       if (++visited > ACTIVITY_SCAN_LIMIT) return 'truncated';
       if (entry.name === '.git' || isCache(entry.name, path)) continue;
       const child = join(path, entry.name);
+      if (entry.isDirectory() && (await isTaggedCacheDirectory(child))) continue;
       const info = await lstat(child).catch(() => undefined);
       if (!info) continue;
       newest = Math.max(newest, info.mtimeMs);
@@ -147,38 +215,149 @@ async function idleDays(
   return Math.max(0, (now - newest) / DAY_MS);
 }
 
+/** An empty .git directory is not a repository. */
+async function isRepository(path: string, entries: readonly Dirent[]): Promise<boolean> {
+  const git = entries.find((entry) => entry.name === '.git');
+  return (
+    !!git &&
+    (!git.isDirectory() || !!(await lstat(join(path, '.git', 'HEAD')).catch(() => undefined)))
+  );
+}
+
+/** The outermost Git checkouts in a chat's directory that can be retired, linked
+ * worktrees first so the repository they belong to can follow. One that is
+ * refused stays without holding back the others. */
+async function findRetirableCheckouts(directory: string): Promise<{
+  checkouts: string[];
+  retained: RetainedCheckout[];
+  merged: boolean;
+  error?: GitRetirementError;
+}> {
+  const found: string[] = [];
+  const walk = async (path: string, depth: number): Promise<void> => {
+    const entries = await readdir(path, { withFileTypes: true });
+    if (await isRepository(path, entries)) return void found.push(path);
+    if (depth === CACHE_SCAN_DEPTH) return;
+    for (const entry of entries)
+      if (entry.isDirectory() && entry.name !== '.git' && !isCache(entry.name, path))
+        await walk(join(path, entry.name), depth + 1);
+  };
+  await walk(directory, 0);
+  const linked = new Set<string>();
+  const independent: string[] = [];
+  let merged = true;
+  const retained: RetainedCheckout[] = [];
+  let unreadable: GitRetirementError | undefined;
+  const inspect = async (path: string, allowWorktrees?: ReadonlySet<string>) => {
+    try {
+      return await inspectGitWorkspace(path, { allowWorktrees });
+    } catch (error) {
+      if (!(error instanceof GitRetirementError)) throw error;
+      unreadable ??= error;
+      retained.push({ path, code: error.code });
+      return undefined;
+    }
+  };
+  const waiting: string[] = [];
+  const accept = (path: string, inspection: GitWorkspaceInspection | undefined) => {
+    if (!inspection) return;
+    if (inspection.refusal) retained.push({ path, code: inspection.refusal.code });
+    else if (inspection.kind === 'linked' && path === directory)
+      retained.push({ path, code: 'linked_directory_not_keepable' });
+    else {
+      merged &&= inspection.merged;
+      if (inspection.kind === 'linked') linked.add(path);
+      else independent.push(path);
+    }
+  };
+  for (const path of found) {
+    const inspection = await inspect(path);
+    if (inspection?.refusal?.code === 'linked_worktrees_elsewhere') waiting.push(path);
+    else accept(path, inspection);
+  }
+  for (const path of waiting) accept(path, await inspect(path, linked));
+  const checkouts = [...linked, ...independent];
+  return {
+    checkouts,
+    retained,
+    merged,
+    ...(unreadable ? { error: unreadable } : {}),
+  };
+}
+
 /** Cache directories that are safe to drop. `.mitzo-devtools` caches are
- * Mitzo's own setup output. Any other cache-named directory must be ignored by
- * the Git repository that contains it: tracked lookalikes and directories
- * outside any repository are kept. */
-async function findCaches(directory: string): Promise<string[]> {
+ * Mitzo's own setup output. Any other cache-named or tagged build-output
+ * directory must be ignored by the Git repository that contains it: tracked
+ * lookalikes and directories outside any repository are kept. With
+ * `buildOutputOnly`, only tagged build output (Cargo's target/) is returned.
+ * A repository Git cannot read keeps its own candidates (`error`) without
+ * protecting caches elsewhere in the workspace. */
+async function findCaches(
+  directory: string,
+  { buildOutputOnly = false }: { buildOutputOnly?: boolean } = {},
+): Promise<{ paths: string[]; error?: GitRetirementError }> {
   const devtools: string[] = [];
   const candidates = new Map<string, string[]>();
   const walk = async (path: string, depth: number, repository: string | undefined) => {
     if (depth > CACHE_SCAN_DEPTH) return;
     const entries = await readdir(path, { withFileTypes: true });
-    const owner = entries.some((entry) => entry.name === '.git') ? path : repository;
+    const owner = (await isRepository(path, entries)) ? path : repository;
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name === '.git') continue;
       const child = join(path, entry.name);
-      if (!isCache(entry.name, path)) await walk(child, depth + 1, owner);
-      else if (basename(path) === '.mitzo-devtools') devtools.push(child);
+      const tagged = await isTaggedCacheDirectory(child);
+      if (!tagged && !isCache(entry.name, path)) await walk(child, depth + 1, owner);
+      // Named caches are never descended into, even when only build output goes.
+      else if (!tagged && buildOutputOnly) continue;
+      else if (!tagged && basename(path) === '.mitzo-devtools') devtools.push(child);
       else if (owner) candidates.set(owner, [...(candidates.get(owner) ?? []), child]);
     }
   };
   await walk(directory, 0, undefined);
   const ignored: string[] = [];
+  let unreadable: GitRetirementError | undefined;
   for (const [repository, paths] of candidates) {
     const relative = paths.map((path) => path.slice(repository.length + 1));
-    for (const path of await gitIgnoredDirectories(repository, relative))
-      ignored.push(join(repository, path));
+    try {
+      for (const path of await gitIgnoredDirectories(repository, relative))
+        ignored.push(join(repository, path));
+    } catch (error) {
+      if (!(error instanceof GitRetirementError)) throw error;
+      unreadable ??= error;
+    }
   }
-  return [...devtools, ...ignored];
+  return { paths: [...devtools, ...ignored], ...(unreadable ? { error: unreadable } : {}) };
 }
 
 async function sizeOf(path: string): Promise<number> {
   const measured = await measureBucket({ name: 'retention', path });
   return measured.available ? measured.bytes : 0;
+}
+
+/** Tell a chat that resumes here why a checkout is gone. The chat controls this
+ * path, so only a plain file of its own is written: never through a link, and
+ * never waiting on a pipe. */
+async function appendRetiredNote(directory: string, line: string): Promise<void> {
+  const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = constants;
+  const unsafe = (cause?: unknown) =>
+    new GitRetirementError(
+      'retirement_note_unsafe',
+      `${RETIRED_NOTE} is not a plain file${cause instanceof Error ? `: ${cause.message}` : ''}`,
+    );
+  const note = await open(
+    join(directory, RETIRED_NOTE),
+    O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK,
+    0o600,
+  ).catch((error: NodeJS.ErrnoException) => {
+    throw ['ELOOP', 'ENXIO', 'EISDIR'].includes(error.code ?? '') ? unsafe(error) : error;
+  });
+  try {
+    const info = await note.stat();
+    if (!info.isFile() || info.nlink !== 1) throw unsafe();
+    await note.appendFile(line);
+  } finally {
+    await note.close();
+  }
 }
 
 function failure(error: unknown, stage: string) {
@@ -210,33 +389,73 @@ export async function runRetentionSweep(input: {
   const decisions: RetentionDecision[] = [];
   const record = (decision: RetentionDecision) => {
     decisions.push(decision);
-    if (decision.action === 'keep') return;
     const fields = { ...decision };
-    if (decision.outcome === 'failed') logger.warn('disk retention decision failed', fields);
-    else logger.info('disk retention decision', fields);
+    if (decision.outcome === 'failed') {
+      logger.warn('disk retention decision failed', fields);
+      return;
+    }
+    if (decision.error) logger.warn('disk retention workspace unreadable', fields);
+    // The deletion record: every effect is logged here, readable or not.
+    if (decision.action !== 'keep' && decision.outcome !== 'unchanged')
+      logger.info('disk retention decision', fields);
   };
 
   for (const target of input.targets) {
-    const base = { directory: target.directory, bucket: target.bucket };
+    const base: Pick<RetentionDecision, 'directory' | 'bucket' | 'error' | 'retained'> = {
+      directory: target.directory,
+      bucket: target.bucket,
+    };
     let facts: Parameters<typeof planWorkspaceRetention>[1];
+    let checkouts: string[] = [];
     try {
       const idle =
         target.owner === 'live' || target.owner === 'uncertain'
           ? 0
-          : await idleDays(target.directory, now(), input.policy.cacheIdleDays);
+          : await idleDays(target.directory, now(), activityHorizonDays(input.policy));
       if (idle === undefined) {
         record({ ...base, action: 'keep', reason: 'activity-scan-truncated' });
         continue;
       }
-      facts = { idleDays: idle };
+      facts = {
+        idleDays: idle,
+        ...(target.lastUsedAt === undefined
+          ? {}
+          : { usedDays: Math.max(0, (now() - target.lastUsedAt) / DAY_MS) }),
+      };
+      if (inBuildOutputWindow(target, idle, input.policy)) {
+        // Only a workspace that has build output gets a decision in this window.
+        // An unreadable repository may hold some: the drop then records the failure.
+        const buildOutput = await findCaches(target.directory, { buildOutputOnly: true });
+        facts = { ...facts, hasBuildOutput: buildOutput.paths.length > 0 || !!buildOutput.error };
+      }
       if (
-        idle >= input.policy.retireIdleDays &&
+        Math.min(idle, facts.usedDays ?? idle) >= input.policy.retireIdleDays &&
         target.retirement !== 'none' &&
         target.owner !== 'live' &&
         target.owner !== 'uncertain'
       ) {
-        const inspection = await inspectGitWorkspace(target.inspectDirectory ?? target.directory);
-        facts = { ...facts, merged: inspection.merged, refusal: inspection.refusal?.code };
+        // A repository Git cannot read is never retired, but its caches still go.
+        if (target.retirement === 'contents') {
+          const found = await findRetirableCheckouts(target.directory);
+          checkouts = found.checkouts;
+          if (checkouts.length && found.retained.length) base.retained = found.retained;
+          if (found.error) base.error = failure(found.error, 'inspect');
+          facts = {
+            ...facts,
+            merged: found.merged,
+            refusal: checkouts.length ? undefined : found.retained[0]?.code,
+            checkouts: checkouts.length,
+          };
+        } else {
+          const inspection = await inspectGitWorkspace(
+            target.inspectDirectory ?? target.directory,
+          ).catch((error: unknown) => {
+            if (!(error instanceof GitRetirementError)) throw error;
+            base.error = failure(error, 'inspect');
+            return { merged: false, refusal: error };
+          });
+          facts = { ...facts, merged: inspection.merged, refusal: inspection.refusal?.code };
+        }
       }
     } catch (error) {
       record({
@@ -264,40 +483,63 @@ export async function runRetentionSweep(input: {
     const deletedPaths: string[] = [];
     let freed = 0;
     let snapshot: string | undefined;
+    const snapshots: string[] = [];
+    const operation = `${target.bucket}-${basename(target.directory)}-${now()}`;
+    const retireDirectly = async (directory: string, operationId: string) =>
+      (
+        await retireGitWorkspace(directory, {
+          archiveRoot: input.snapshotRoot,
+          operationId: operationId.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 128),
+          // Only an ordinary chat's own directory is kept.
+          keepDirectory: target.retirement === 'contents' && directory === target.directory,
+          assertCurrent: async () => {
+            await input.assertStillEligible(target);
+            target.assertStopped?.();
+          },
+          reason: `disk-retention:${plan.reason}`,
+        })
+      ).snapshot.directory;
     const effect = { ...base, ...plan, policy: policyName };
     try {
       await input.assertStillEligible(target);
       if (plan.action === 'drop-caches') {
-        for (const cache of await findCaches(target.directory)) {
+        const buildOutputOnly = plan.reason === BUILD_OUTPUT_REASON;
+        const caches = await findCaches(target.directory, { buildOutputOnly });
+        for (const cache of caches.paths) {
           await input.assertStillEligible(target);
           const bytes = await sizeOf(cache);
-          await rm(cache, { recursive: true, force: true });
+          await removeTree(cache);
           deletedPaths.push(cache);
           freed += bytes;
+        }
+        if (caches.error) throw caches.error;
+      } else if (target.retirement === 'contents') {
+        target.assertStopped?.();
+        for (const [index, checkout] of checkouts.entries()) {
+          const bytes = await sizeOf(checkout);
+          const kept = await retireDirectly(checkout, `${operation}-${index}`);
+          snapshots.push(kept);
+          deletedPaths.push(checkout);
+          freed += bytes;
+          await appendRetiredNote(
+            target.directory,
+            `- ${relative(target.directory, checkout) || '.'}: removed after ${input.policy.retireIdleDays} idle days. Clone it again to continue. Unpublished commits and uncommitted changes are in snapshot ${basename(kept)}, which the operator can restore for ${input.policy.snapshotRetentionDays} days from ${new Date(now()).toISOString().slice(0, 10)}.\n`,
+          );
         }
       } else {
         const bytes = await sizeOf(target.directory);
         if (target.retirement === 'owned') await target.retire!();
-        else
-          snapshot = (
-            await retireGitWorkspace(target.directory, {
-              archiveRoot: input.snapshotRoot,
-              operationId: `${target.bucket}-${basename(target.directory)}-${now()}`
-                .replace(/[^A-Za-z0-9_-]/g, '-')
-                .slice(0, 128),
-              assertCurrent: () => input.assertStillEligible(target),
-              reason: `disk-retention:${plan.reason}`,
-            })
-          ).snapshot.directory;
+        else snapshot = await retireDirectly(target.directory, operation);
         deletedPaths.push(target.inspectDirectory ?? target.directory);
         freed = bytes;
       }
       record({
         ...effect,
-        outcome: 'applied',
+        outcome: deletedPaths.length ? 'applied' : 'unchanged',
         freedBytes: freed,
         deletedPaths,
         ...(snapshot ? { snapshot } : {}),
+        ...(snapshots.length ? { snapshots } : {}),
       });
     } catch (error) {
       record({
@@ -305,6 +547,7 @@ export async function runRetentionSweep(input: {
         outcome: 'failed',
         error: failure(error, plan.action),
         ...(deletedPaths.length ? { deletedPaths, freedBytes: freed } : {}),
+        ...(snapshots.length ? { snapshots } : {}),
       });
     }
   }
@@ -376,6 +619,7 @@ export async function runRetentionSweep(input: {
     mode: report.mode,
     decisions: decisions.length,
     applied: decisions.filter((decision) => decision.outcome === 'applied').length,
+    unchanged: decisions.filter((decision) => decision.outcome === 'unchanged').length,
     failed: report.failed,
     freedBytes: report.freedBytes,
     kept,

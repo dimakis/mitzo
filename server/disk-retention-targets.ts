@@ -11,6 +11,8 @@ export interface RetentionOwnerFacts {
     executionPhase: string | null;
     closedBy: string | null;
     isHidden: boolean;
+    /** When the chat last had a message; null before that was recorded. */
+    lastSpeakerAt?: number | null;
   } | null;
   hasUncertainCommand(sessionId: string): boolean;
   /** Working directories and worktrees of every session the registry holds. */
@@ -22,6 +24,7 @@ export interface RetentionOwner {
   ownerReason: string;
   closed: boolean;
   sessionIds: string[];
+  lastUsedAt?: number;
 }
 
 /** `path` is `directory` or inside it. */
@@ -46,11 +49,15 @@ export function classifyRetentionOwner(
 ): RetentionOwner {
   const claims = claim === undefined ? [] : Array.isArray(claim) ? claim : [claim];
   const sessionIds = [...new Set(claims.flatMap((item) => item.resumeReferences))];
+  const used = sessionIds
+    .map((id) => facts.session(id)?.lastSpeakerAt)
+    .filter((at): at is number => typeof at === 'number');
   const result = (owner: RetentionOwner['owner'], ownerReason: string, closed = false) => ({
     owner,
     ownerReason,
     closed,
     sessionIds,
+    ...(used.length ? { lastUsedAt: Math.max(...used) } : {}),
   });
   for (const path of facts.liveDirectories())
     if (isWithinDirectory(path, directory)) return result('live', 'session-running');
@@ -79,7 +86,7 @@ export function classifyRetentionOwner(
 
 /** Fresh owner check before every retention effect. */
 export function assertRetentionOwnerIdle(
-  target: { directory: string; sessionIds?: readonly string[] },
+  target: { directory: string; sessionIds?: readonly string[]; lastUsedAt?: number },
   facts: RetentionOwnerFacts,
 ): void {
   const fresh = classifyRetentionOwner(
@@ -99,6 +106,11 @@ export function assertRetentionOwnerIdle(
   if (fresh.owner === 'live' || fresh.owner === 'uncertain')
     throw Object.assign(new Error(`Workspace owner is ${fresh.owner}: ${fresh.ownerReason}`), {
       code: fresh.owner === 'live' ? 'owner_live' : 'owner_uncertain',
+    });
+  // A whole turn may have run and ended since the decision.
+  if (fresh.lastUsedAt !== undefined && fresh.lastUsedAt !== target.lastUsedAt)
+    throw Object.assign(new Error('A chat used this workspace after it was selected'), {
+      code: 'owner_used',
     });
 }
 
@@ -120,6 +132,9 @@ export async function collectRetentionTargets(input: {
   fallbackClaim?(directory: string): WorkspaceLifecycleClaim | undefined;
   facts: RetentionOwnerFacts;
   ownedRetirement(claim: WorkspaceLifecycleClaim): (() => Promise<void>) | undefined;
+  /** The stopped-work check of an ordinary chat that owns this directory, whose
+   * checkouts may be retired; undefined for any other owner. */
+  contentsRetirement?(claim: WorkspaceLifecycleClaim): (() => void) | undefined;
 }): Promise<Array<RetentionTarget & { sessionIds: string[] }>> {
   const targets: Array<RetentionTarget & { sessionIds: string[] }> = [];
   for (const root of input.roots) {
@@ -151,15 +166,22 @@ export async function collectRetentionTargets(input: {
         owner = { ...owner, owner: 'uncertain', ownerReason: 'inventory-truncated', closed: false };
       // Owned retirement only when exactly one owner holds the whole directory.
       const retire = found.length === 1 ? input.ownedRetirement(found[0]) : undefined;
+      const assertStopped =
+        !retire && found.length === 1 && found[0].directory === directory
+          ? input.contentsRetirement?.(found[0])
+          : undefined;
       targets.push({
         directory,
         bucket: root.bucket,
         ...owner,
         retirement: retire
           ? 'owned'
-          : found.some((claim) => claim.ownership === 'owned')
-            ? 'none'
-            : root.retirement,
+          : assertStopped
+            ? 'contents'
+            : found.some((claim) => claim.ownership === 'owned')
+              ? 'none'
+              : root.retirement,
+        ...(assertStopped ? { assertStopped } : {}),
         ...(retire ? { retire, inspectDirectory: found[0].directory } : {}),
       });
     }

@@ -5773,7 +5773,12 @@ export class CodexConversationStore {
   /** Read-only native retirement fence. The repository lifecycle owner supplies
    * its current task identity and separately proves operator/session disposal. */
   assertRepositoryTaskStopped(
-    record: import('./repository-workspaces.js').RepositoryWorkspace,
+    record: Readonly<
+      Pick<
+        import('./repository-workspaces.js').RepositoryWorkspace,
+        'conversationId' | 'directory' | 'binding'
+      >
+    >,
   ): void {
     if (!record.conversationId || !record.directory)
       throw Error('Stopped repository task identity unavailable');

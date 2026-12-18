@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, realpath, rm, mkdir, writeFile, rename } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -261,6 +262,89 @@ it('rejects invalid request identity before metadata effects and preserves legac
   expect(legacy.id).toMatch(/^[a-f0-9-]{36}$/);
 });
 
+const resolvedHead = {
+  repository: 'example/repo',
+  baseBranch: 'main',
+  baseTipOid: 'b'.repeat(40),
+  headOid: 'c'.repeat(40),
+  headRef: 'mitzo/lead-1',
+  mergeBaseOid: 'a'.repeat(40),
+};
+it('pins a resolved consultation head without inspecting the default branch', async () => {
+  const f = await fixture();
+  const id = randomUUID();
+  const first = await f.service.preview(
+    binding,
+    'connection',
+    'example/repo',
+    signal(),
+    undefined,
+    id,
+    resolvedHead,
+  );
+  expect(first).toMatchObject({ id, baseOid: resolvedHead.headOid, state: 'preview' });
+  expect(f.inspect).not.toHaveBeenCalled();
+  expect(f.prepare).not.toHaveBeenCalled();
+  expect(f.service.get(id).comparison).toEqual({
+    baseTipOid: resolvedHead.baseTipOid,
+    mergeBaseOid: resolvedHead.mergeBaseOid,
+    headRef: resolvedHead.headRef,
+  });
+  // A retried preview with the same head recovers the same pin, still
+  // without any REST inspection of the default branch.
+  expect(
+    await f
+      .open()
+      .preview(
+        binding,
+        'connection',
+        'https://github.com/example/repo.git',
+        signal(),
+        undefined,
+        id,
+        {
+          ...resolvedHead,
+        },
+      ),
+  ).toEqual(first);
+  expect(f.inspect).not.toHaveBeenCalled();
+  // A different head under the original ID is a different intent.
+  await expect(
+    f.service.preview(binding, 'connection', 'example/repo', signal(), undefined, id, {
+      ...resolvedHead,
+      headOid: 'd'.repeat(40),
+    }),
+  ).rejects.toThrow(/identity|selection|conflict/i);
+  // So is a retry without any resolved head against a head-pinned record.
+  await expect(
+    f.service.preview(binding, 'connection', 'example/repo', signal(), undefined, id),
+  ).rejects.toThrow(/identity|selection|conflict/i);
+  expect(f.inspect).not.toHaveBeenCalled();
+});
+it('drops a resolved head ref equal to the base branch and refuses a foreign repository', async () => {
+  const f = await fixture();
+  const pinned = await f.service.preview(
+    binding,
+    'connection',
+    'example/repo',
+    signal(),
+    undefined,
+    randomUUID(),
+    { ...resolvedHead, headRef: 'main' },
+  );
+  expect(f.service.get(pinned.id).comparison).toEqual({
+    baseTipOid: resolvedHead.baseTipOid,
+    mergeBaseOid: resolvedHead.mergeBaseOid,
+  });
+  expect(f.inspect).not.toHaveBeenCalled();
+  await expect(
+    f.service.preview(binding, 'connection', 'example/repo', signal(), undefined, randomUUID(), {
+      ...resolvedHead,
+      repository: 'example/other',
+    }),
+  ).rejects.toThrow('selection changed');
+});
+
 async function ordinaryPreview(f: Awaited<ReturnType<typeof fixture>>) {
   // Acquisition/authentication are synthetic dependencies; actual owner state,
   // source identity, filesystem cleanup and SQLite receipts execute normally.
@@ -372,3 +456,71 @@ it.each(['missing', 'replaced'] as const)(
     expect(f.prepare).toHaveBeenCalledOnce();
   },
 );
+
+const leadEnv = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+const leadGit = (cwd: string, ...args: string[]) =>
+  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: leadEnv }).trim();
+it('reads the lead host checkout HEAD after source release and refuses only a broken checkout', async () => {
+  const f = await fixture();
+  // A real git worktree standing in for the lead's claimed task checkout.
+  const lead = join(f.root, 'lead-checkout');
+  execFileSync('git', ['init', '-q', '-b', 'mitzo/lead-1', lead], { env: leadEnv });
+  leadGit(lead, 'config', 'user.name', 'Lead');
+  leadGit(lead, 'config', 'user.email', 'lead@example.invalid');
+  await writeFile(join(lead, 'file.txt'), 'lead work\n');
+  leadGit(lead, 'add', '.');
+  leadGit(lead, 'commit', '-qm', 'lead work');
+  const headOid = leadGit(lead, 'rev-parse', 'HEAD');
+  const base: Record<string, unknown> = {
+    id: randomUUID(),
+    connectionId: 'local',
+    connectionRevision: 0,
+    repository: 'example/repo',
+    binding,
+    baseBranch: 'main',
+    baseOid: 'a'.repeat(40),
+    featureBranch: 'mitzo/lead-1',
+    state: 'claimed',
+    createdAt: 1,
+    conversationId: 'lead-chat',
+    directory: lead,
+    taskIdentity: { directory: lead, featureBranch: 'mitzo/lead-1' },
+    sourceReleased: true,
+  };
+  const save = (overrides: Record<string, unknown> = {}) => {
+    const record = { ...base, ...overrides };
+    const db = new Database(join(f.root, 'private', 'workspaces.db'));
+    try {
+      db.prepare('INSERT OR REPLACE INTO repository_workspaces VALUES(?,?,?)').run(
+        record.id,
+        JSON.stringify(record),
+        (record.conversationId as string) ?? null,
+      );
+    } finally {
+      db.close();
+    }
+  };
+  // Source release drops the controller seed, not the checkout: the lead's
+  // HEAD stays the consultation default.
+  save();
+  expect(await f.service.leadHostCheckout('lead-chat', 'example/repo')).toEqual({
+    repository: 'example/repo',
+    baseBranch: 'main',
+    headOid,
+    headRef: 'mitzo/lead-1',
+    directory: lead,
+  });
+  // No matching conversation, another repository, or a sandboxed lead keeps
+  // the legacy base-branch behaviour instead of pinning a head.
+  expect(await f.service.leadHostCheckout('other-chat', 'example/repo')).toBeUndefined();
+  expect(await f.service.leadHostCheckout('lead-chat', 'example/other')).toBeUndefined();
+  save({ sandbox: true });
+  expect(await f.service.leadHostCheckout('lead-chat', 'example/repo')).toBeUndefined();
+  // A checkout that no longer sits on the task branch is a typed refusal:
+  // the lead must push and pass headOid explicitly instead.
+  save({ sandbox: undefined });
+  leadGit(lead, 'checkout', '-q', '--detach');
+  await expect(f.service.leadHostCheckout('lead-chat', 'example/repo')).rejects.toThrow(
+    "The consultation head could not be read from the lead's live workspace checkout. Push the head to GitHub and pass headOid explicitly, then retry.",
+  );
+});

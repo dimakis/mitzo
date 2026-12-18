@@ -61,26 +61,84 @@ ordinary task root.
 | -------------------------------------------------------------------------------------------- | ------------------------ |
 | running, active, queued or active lease                                                      | keep (`owner-live`)      |
 | uncertain operation or command, non-terminal execution, external import, truncated inventory | keep (`owner-uncertain`) |
-| idle less than 3 days                                                                        | keep (`recently-active`) |
+| idle less than 12 hours                                                                      | keep (`recently-active`) |
+| idle 12 hours to 3 days                                                                      | drop tagged build output |
 | idle 3 days or more                                                                          | drop regenerable caches  |
-| idle 14 days or more and merged or closed                                                    | retire                   |
+| idle 14 days or more, and no chat used it in that time                                       | retire                   |
 
 A running session counts as the owner of a workspace when its cwd or worktree
 is that workspace or inside it. A session whose cwd only contains the workspace,
 such as one running at the repository root, does not make every workspace below
 it live. Each workspace's own chats are still checked through its claims.
 
-"Idle" is the newest modification outside caches and `.git`. "Merged" means
-`HEAD` is contained in a published remote's default branch. "Closed" means every
-chat that references the directory was closed or removed, or no chat owns it.
+"Idle" is the newest modification outside caches, tagged build output and
+`.git`: a build is not editing activity. A chat can also be used without
+changing a file, so retirement needs its last message to be 14 days old too
+(`chat-used-recently` otherwise). Chats older than that record rely on files alone.
+
+Retirement does not need the work to be merged or the chat closed (Dimitri,
+18 December 2026: after 14 unused days a workspace is unlikely to be used again).
+Anything that cannot be downloaded again is kept in a verified snapshot. The
+reason records which case applied: `closed-and-idle` (every chat that references
+the directory was closed or removed, or no chat owns it), `merged-and-idle`
+(`HEAD` is in a published remote's default branch and nothing local would be
+lost) or `unmerged-and-idle`.
+
+An ordinary chat's directory is never removed, because the chat checks that
+directory's identity when it resumes. Each Git checkout inside it is retired on
+its own, linked worktrees before their repository. Other files stay, and
+`RETIRED-CHECKOUTS.md` names each removed checkout and its snapshot; the
+decision's `snapshots` hold the full paths. The chat controls that file, so a
+link or pipe in its place is never written through: the decision is recorded as
+failed (`retirement_note_unsafe`) after the checkout was retired. A refused
+checkout stays without holding back the others and is listed in the decision's
+`retained`. With no checkout left, the decision is `no-checkout-to-retire`.
+
+Accepted risk: an ordinary chat has no durable lock against new work like a
+repository task has. The owner is rechecked immediately before each removal, but
+a message sent in the moments while a checkout is being deleted could start a
+turn in it, and files written then are not in the snapshot. This needs a chat
+unused for 14 days to resume in exactly that interval.
+
+A repository with a worktree in use outside the retired directory is refused
+(`linked_worktrees_elsewhere`), because deleting it would break that worktree.
 
 Regenerable caches dropped from idle workspaces: `node_modules`, `test-results`,
 `playwright-report`, `coverage`, `.vite`, `.turbo`, Python caches and
 `.mitzo-devtools/{tmp,cache,node-gyp,browsers}`. Toolchains are kept so a resumed
 chat only reinstalls dependencies (`npm run setup:dev -- --install`).
 
+Tagged build output is any directory with a valid `CACHEDIR.TAG` (the
+[Cache Directory Tagging Specification](https://bford.info/cachedir/)) that the
+containing Git repository ignores. Cargo writes this tag into every `target/`.
+It is the largest cache: a mitzo-core checkout held 3.7 GB after one build and
+over 6 GB after a few edit cycles (17 December 2026, before mitzo-core bounded
+its dev profile), and it rebuilds in about a minute. So it is dropped on its own
+after `MITZO_RETENTION_BUILD_OUTPUT_IDLE_HOURS` (12) with reason
+`idle-build-output`, before the other caches. Retirement skips it like any other
+cache, so build output never blocks retirement with `ignored_data_too_large`.
+A tag without the specification's signature is ordinary ignored data. A tagged
+directory that holds a Git checkout anywhere inside it (or more than 200,000
+entries to prove otherwise) is not build output either: retirement inspects and
+snapshots that checkout like any other nested clone. In the 12-hour to 3-day
+window, a workspace without tagged build output is kept (`no-build-output`), so
+only workspaces that actually free space get a decision.
+
+Caches are dropped even when they hold read-only directories (package stores,
+dependency clones): only the cache's own directories are made writable, and links
+are not followed. A repository Git cannot read is never retired
+(`retire-refused:git_command_failed`); its other caches still go. Every sweep logs
+it as `disk retention workspace unreadable`, even when nothing is left to drop.
+
+A stopped chat without a recorded execution phase predates the execution ledger.
+It can retire once its native owner proves there is no pending work. A refusal by
+the task owner names the check, for example `session_active`,
+`execution_not_terminal`, `workspace_referenced` or `native_work_unsettled`.
+
 Every effect rechecks the owner first. A failed decision keeps the workspace and
-is logged with a stable code and stage.
+is logged with a stable code and stage, including a workspace that could not be
+read at all (`inspection-failed`). A drop that found no cache has outcome
+`unchanged`: it is counted in the sweep summary, not logged per workspace.
 
 Settings: `MITZO_DISK_RETENTION=report|apply|off`. `scripts/deploy.sh` sets
 `MITZO_DISK_RETENTION=apply` in the deployed `.env` when the operator has not
@@ -88,6 +146,7 @@ set it (Dimitri chose apply mode for Deploy 3, 29 November 2026). Any explicit
 value, including `report`, `off` or an empty value, is kept. The server's own
 fallback, for a runtime that was not deployed this way, is still `report`.
 Other settings:
+`MITZO_RETENTION_BUILD_OUTPUT_IDLE_HOURS` (12),
 `MITZO_RETENTION_CACHE_IDLE_DAYS` (3),
 `MITZO_RETENTION_RETIRE_IDLE_DAYS` (14), `MITZO_RETENTION_SNAPSHOT_DAYS` (180),
 `MITZO_RETENTION_ARCHIVE_PRUNE_DAYS` (7). Retention is off when repository
@@ -139,8 +198,9 @@ Retirement (`server/git-workspace-retirement.ts`) never byte-copies a workspace.
 Owned repository tasks (independent clones and linked worktrees) retire through
 `RepositoryWorkspaces.retireTask`, which journals the snapshot receipt and keeps
 the existing stopped-owner authority checks. `restoreTask` restores independent
-tasks from the snapshot. Session worktrees and unowned directories are retired by
-the sweep into `<private>/repository-sources/retention-snapshots`.
+tasks from the snapshot. Session worktrees, unowned directories and checkouts in
+ordinary chats are retired by the sweep into
+`<private>/repository-sources/retention-snapshots`.
 
 To restore a snapshot by hand, use `restoreGitWorkspaceSnapshot` (independent:
 clone the origin, fetch the bundle, apply the patch, extract ignored files;
@@ -151,7 +211,8 @@ linked: `git worktree add` in the source repository after fetching the bundle).
 - Settled archive leftovers are pruned after 7 days: interrupted attempts and
   restore scratch of finished operations, and archives superseded by a completed
   restoration. The current archive or snapshot of a retired task is kept.
-- Retention snapshots of session worktrees are pruned after 180 days.
+- Retention snapshots of session worktrees and ordinary chats are pruned after
+  180 days. Unmerged work kept only there is gone after that.
 - Legacy byte-copy archives of tasks that are still retired are kept; they are
   the only copy of that work.
 - `scripts/create-release.sh` keeps the new live release and the release it
@@ -186,7 +247,7 @@ If a directory is gone and none of these records names it, Mitzo did not delete 
   before the first apply sweep (`retentionPreview`) and the release journal.
 - Logs (Loki `{app="mitzo"}`): module `disk-guard` (`disk usage sample` every 5
   minutes, `disk bucket usage` every 6 hours, floor crossings, refusals), module
-  `disk-retention` (one line per non-keep decision and a sweep summary) and module
+  `disk-retention` (one line per effect or failure and a sweep summary) and module
   `workspace-retirement` (one line per deleted workspace).
 - Grafana, "Mitzo Observability": Free disk space, Disk usage by bucket and Disk
   retention decisions panels.
