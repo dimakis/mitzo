@@ -212,6 +212,42 @@ describe('repairSdkSessionHistory', () => {
     expect(repair).toEqual({ outcome: 'absent', replaced: 0 });
   });
 
+  it('never opens a write stream for an unchanged history: a read-only project directory still succeeds', async () => {
+    const { chmod } = await import('node:fs/promises');
+    await writeHistory([assistantTurn()]);
+    const before = await readFile(sessionFile(), 'utf8');
+    await chmod(projectDir, 0o500);
+    try {
+      // The read-only pre-scan is the whole cost of an image-free repair; a
+      // write-pass attempt would fail EACCES creating the temp file here.
+      const repair = await repairSdkSessionHistory({
+        sdkSessionId: 'session-1',
+        cwd: '/Users/demo/repo',
+        configDirectory: root,
+      });
+      expect(repair).toEqual({ outcome: 'unchanged', replaced: 0 });
+      expect(await readFile(sessionFile(), 'utf8')).toBe(before);
+    } finally {
+      await chmod(projectDir, 0o700);
+    }
+  });
+
+  it('fails the read-only pre-scan loudly on an unreadable candidate line, leaving the original intact', async () => {
+    await writeHistory([assistantTurn(), '{not json at all "type":"image"']);
+    await expect(
+      repairSdkSessionHistory({
+        sdkSessionId: 'session-1',
+        cwd: '/Users/demo/repo',
+        configDirectory: root,
+      }),
+    ).rejects.toThrow(/could not be prepared for this model/);
+    // The failure happens before any temp file or backup exists.
+    const lines = (await readFile(sessionFile(), 'utf8')).trim().split('\n');
+    expect(JSON.parse(lines[0]).message.content[0].type).toBe('text');
+    expect(existsSync(`${sessionFile()}.mitzo-modality-backup`)).toBe(false);
+    expect((await readdir(projectDir)).filter((name) => name.includes('tmp'))).toEqual([]);
+  });
+
   it('fails loudly on an unreadable image-bearing line, leaving the original intact', async () => {
     await writeHistory([userTurn(), '{not json at all "type":"image"']);
     await expect(
@@ -270,5 +306,15 @@ describe('repairSdkSessionHistory', () => {
       'session-1.jsonl',
       'session-1.jsonl.mitzo-modality-backup',
     ]);
+  });
+
+  it('opens the sync handle read-only so the directory fsync is not silently voided', async () => {
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    const source = readFileSync(join(import.meta.dirname, '..', 'model-input-history.ts'), 'utf-8');
+    // 'r+' fails EISDIR on directories; a regression to it would silently
+    // skip the directory sync again.
+    expect(source).toContain("await open(target, 'r')");
+    expect(source).not.toContain("open(target, 'r+')");
   });
 });

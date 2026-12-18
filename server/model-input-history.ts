@@ -204,19 +204,25 @@ export async function repairSdkSessionHistory(input: {
         new Promise<void>((resolve, reject) => {
           stream.write(`${line}\n`, (error) => (error ? reject(error) : resolve()));
         });
-      for await (const line of lines) {
-        // Only lines that can contain image/document blocks are parsed; all
-        // other bytes pass through untouched.
-        if (isRedactableLine(line)) {
-          const redaction = redactImageBlocks(parseHistoryLine(line));
-          if (redaction.replaced > 0) {
-            replaced += redaction.replaced;
-            touched = true;
-            await writeLine(JSON.stringify(redaction.value));
-            continue;
+      try {
+        for await (const line of lines) {
+          // Only lines that can contain image/document blocks are parsed; all
+          // other bytes pass through untouched.
+          if (isRedactableLine(line)) {
+            const redaction = redactImageBlocks(parseHistoryLine(line));
+            if (redaction.replaced > 0) {
+              replaced += redaction.replaced;
+              touched = true;
+              await writeLine(JSON.stringify(redaction.value));
+              continue;
+            }
           }
+          await writeLine(line);
         }
-        await writeLine(line);
+      } finally {
+        // A throw mid-copy must not leave the read stream open against the
+        // file this repair is about to replace.
+        readStream.destroy();
       }
       await new Promise<void>((resolve, reject) =>
         stream.end((error: unknown) => (error ? reject(error) : resolve())),
@@ -230,10 +236,10 @@ export async function repairSdkSessionHistory(input: {
         // name, then sync the directory so a crash cannot leave a half-named
         // transcript. The backup is written only when the history actually
         // changes, so an unchanged session leaves no artifacts.
-        await syncFileAndDirectory(temporary);
+        await syncFileAndDirectory(temporary, 'file', input.sdkSessionId, correlationId);
         await copyFile(file, backup);
         await rename(temporary, file);
-        await syncFileAndDirectory(dirname(file));
+        await syncFileAndDirectory(dirname(file), 'directory', input.sdkSessionId, correlationId);
       } else await unlink(temporary).catch(() => undefined);
     } catch (error) {
       // Best-effort tmp cleanup; the original failure below stays primary and
@@ -274,8 +280,15 @@ export async function repairSdkSessionHistory(input: {
 /** Best-effort fsync of a file or directory. Opened read-only ('r'): the
  * 'r+' mode fails with EISDIR on directories, which would silently void the
  * directory sync. A platform that still refuses the sync (or a vanished
- * target) must not fail the completed repair, but the skip stays observable. */
-async function syncFileAndDirectory(target: string): Promise<void> {
+ * target) must not fail the completed repair, but the skip stays observable.
+ * The absolute path stays private (subscription accounts keep transcripts
+ * under their credential directory), so only the target kind is logged. */
+async function syncFileAndDirectory(
+  target: string,
+  kind: 'file' | 'directory',
+  sdkSessionId: string,
+  correlationId: string,
+): Promise<void> {
   try {
     const handle = await open(target, 'r');
     try {
@@ -288,7 +301,9 @@ async function syncFileAndDirectory(target: string): Promise<void> {
     log.info('SDK session history sync unavailable after modality repair', {
       code: 'model_input_history_sync_unavailable',
       stage: 'history_repair',
-      target,
+      target: kind,
+      sdkSessionId,
+      correlationId,
       causeType: error instanceof Error ? error.name : typeof error,
     });
   }

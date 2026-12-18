@@ -77,6 +77,8 @@ describe('resolveModelInputModalities', () => {
     'gpt-oss-20b',
     'openai/gpt-oss-120b',
     'openai/gpt-oss-20b',
+    'openai.gpt-oss-120b-1:0',
+    'azure-gpt-oss-20b',
     'o1-mini',
     'o1-preview',
     'o3-mini',

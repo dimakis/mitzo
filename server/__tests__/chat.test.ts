@@ -518,13 +518,22 @@ describe('model input Read denial wiring', () => {
   it('denies image-extension Reads for a text-only model with a notebook-specific hint', () => {
     const gateIdx = chatSource.indexOf('MODEL_READ_IMAGE_EXTENSIONS.has(extension)');
     expect(gateIdx).toBeGreaterThan(-1);
-    const block = chatSource.slice(gateIdx, gateIdx + 1300);
-    // The notebook hint points at a text read of the cells instead of a
-    // blanket refusal; other image extensions keep the generic message.
-    expect(block).toContain("extension === 'ipynb'");
-    expect(block).toContain('the notebook at ${input.file_path}');
-    expect(block).toContain('MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE');
+    const block = chatSource.slice(gateIdx, gateIdx + 700);
+    // The reviewed message function (behaviorally tested in
+    // model-input-modality.test.ts) carries the notebook hint.
+    expect(block).toContain('modelImageReadDeniedMessage({');
+    expect(block).toContain('filePath: input.file_path');
     expect(block).toContain("code: 'model_input_image_read_denied'");
+  });
+
+  it('guards against the account default model when no model was selected', () => {
+    const wrapperIdx = chatSource.indexOf('const modelImageSupport = (model?: string): boolean =>');
+    expect(wrapperIdx).toBeGreaterThan(-1);
+    // Every repair and Read-denial gate goes through this wrapper, so a send
+    // without an explicit model still resolves the bound default's modality.
+    expect(chatSource.slice(wrapperIdx, wrapperIdx + 300)).toContain(
+      'model ?? accountBinding?.model',
+    );
   });
 });
 

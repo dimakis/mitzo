@@ -99,7 +99,6 @@ import { sessionAgentCommunicationTools } from './agent-communication-tools.js';
 import { createAgentMessageApprover } from './agent-communication-permission.js';
 import { getOrdinarySessionPromptPort } from './session-prompt-runtime.js';
 import { agentMessagePrompt } from '@mitzo/protocol';
-import { MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE } from '@mitzo/protocol';
 import type { AccountBinding, OrdinaryLocalCommandAdmission } from '@mitzo/protocol';
 import { OrdinaryLocalVertexSdkAuthority } from './ordinary-local-vertex-sdk-authority.js';
 import {
@@ -581,7 +580,10 @@ import {
   ProviderFailureError,
 } from './provider-failure.js';
 import { MODEL_IMAGE_PLACEHOLDER, repairSdkSessionHistory } from './model-input-history.js';
-import { MODEL_READ_IMAGE_EXTENSIONS } from './model-input-modality.js';
+import {
+  MODEL_READ_IMAGE_EXTENSIONS,
+  modelImageReadDeniedMessage,
+} from './model-input-modality.js';
 import type { StoredEvent } from '@mitzo/protocol';
 import type { StoppedTurn } from './stopped-chat-follow-up.js';
 import { buildClientCapabilitiesPrompt } from '@mitzo/protocol';
@@ -2062,9 +2064,15 @@ async function _startChatInner(
   }
   /** Whether the selected model accepts image input blocks, from the account
    * catalog where one is bound and otherwise the shared reviewed allowlist.
-   * Unknown models are conservatively text-only. */
+   * Unknown models are conservatively text-only. A send without an explicit
+   * model still guards against the account's bound default: the repair and
+   * Read-denial gates must not turn permissive just because the operator did
+   * not name a model. */
   const modelImageSupport = (model?: string): boolean =>
-    modelAcceptsImagesForBinding(accountBinding as AccountBinding | undefined, model);
+    modelAcceptsImagesForBinding(
+      accountBinding as AccountBinding | undefined,
+      model ?? accountBinding?.model,
+    );
   const openShellSelected = !!codexProfile && openShellRequested;
   const openShellWorkdir = openShellSelected
     ? process.env.MITZO_OPENSHELL_ENABLED === '1'
@@ -3411,17 +3419,12 @@ async function _startChatInner(
               model: session.model,
               extension,
             });
-            // A notebook is mostly text: instead of a blanket refusal, point
-            // the agent at a text read of the cells so notebook work stays
-            // possible for a text-only model (its image outputs would be
-            // unreadable anyway).
-            const message =
-              extension === 'ipynb'
-                ? `This model can't read images, so the notebook at ${input.file_path} is not opened directly. Read the cells as text instead, for example with python or jq extracting the cell sources from the notebook JSON.`
-                : MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE;
             return {
               behavior: 'deny',
-              message,
+              message: modelImageReadDeniedMessage({
+                extension,
+                filePath: input.file_path,
+              }),
             };
           }
         }

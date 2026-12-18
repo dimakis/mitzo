@@ -210,10 +210,12 @@ it('derives inputImages for an older catalog without the flag instead of failing
           label: 'Personal',
           provider: 'openai-codex',
           billing: 'chatgpt-subscription',
-          // No inputImages anywhere: the transform must derive the flag.
+          // luna and gpt-5.2 carry no inputImages: the transform derives
+          // them; the declared flags on the other two must be kept as-is.
           models: [
             { id: 'luna', label: 'Luna' },
             { id: 'gpt-5.2', label: 'GPT' },
+            { id: 'gpt-5.2-declared-off', label: 'Declared off', inputImages: false },
             { id: 'kept-true', label: 'Kept', inputImages: true },
           ],
           modelDiscovery: { stale: false },
@@ -228,6 +230,8 @@ it('derives inputImages for an older catalog without the flag instead of failing
   expect(accounts[0].models).toEqual([
     { id: 'luna', label: 'Luna', inputImages: false },
     { id: 'gpt-5.2', label: 'GPT', inputImages: true },
+    // The declared false flag survives: the derivation is ??, not ||.
+    { id: 'gpt-5.2-declared-off', label: 'Declared off', inputImages: false },
     { id: 'kept-true', label: 'Kept', inputImages: true },
   ]);
 });

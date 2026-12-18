@@ -56,7 +56,7 @@ const MULTIMODAL_MODEL_PATTERNS: RegExp[] = [
  * text-only despite matching a multimodal pattern). */
 const TEXT_ONLY_MODEL_PATTERNS: RegExp[] = [
   /^rits\//i,
-  /(^|\/)gpt-oss/i,
+  /(^|[/\-.])gpt-oss/i,
   /^o[13]-mini/i,
   /^o1-preview/i,
 ];

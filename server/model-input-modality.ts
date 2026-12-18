@@ -1,4 +1,7 @@
-import { resolveModelInputModalities } from '@mitzo/protocol';
+import {
+  MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
+  resolveModelInputModalities,
+} from '@mitzo/protocol';
 import { createLogger } from './logger.js';
 
 const log = createLogger('model-input-modality');
@@ -64,4 +67,17 @@ export function modelAcceptsImages(
     }
   }
   return providerImages.images && resolved.image;
+}
+
+/** Reviewed denial message when a Read would render image/document content
+ * blocks for a model without image input. Notebooks get a text-read hint
+ * instead of the generic switch-model refusal, so a text-only model can
+ * still work on the (mostly textual) cells. */
+export function modelImageReadDeniedMessage(input: {
+  extension: string;
+  filePath: string;
+}): string {
+  return input.extension === 'ipynb'
+    ? `This model can't read images, so the notebook at ${input.filePath} is not opened directly. Read the cells as text instead, for example with python or jq extracting the cell sources from the notebook JSON.`
+    : MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE;
 }
