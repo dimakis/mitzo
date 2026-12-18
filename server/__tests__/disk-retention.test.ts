@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import {
   chmod,
+  link,
   lstat,
+  lutimes,
   mkdir,
   mkdtemp,
   readFile,
@@ -13,7 +15,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   planWorkspaceRetention,
@@ -56,7 +58,7 @@ async function age(path: string, days: number) {
     const info = await lstat(entry);
     if (info.isDirectory() && !info.isSymbolicLink())
       for (const child of await readdir(entry)) await visit(join(entry, child));
-    if (!info.isSymbolicLink()) await utimes(entry, when, when);
+    await lutimes(entry, when, when);
   };
   await visit(path);
 }
@@ -375,10 +377,54 @@ describe('retention sweep', () => {
     expect(await exists(join(decision.snapshots![1], 'unpushed.bundle'))).toBe(true);
     expect((await lstat(chat)).ino).toBe(before.ino);
     expect((await readdir(chat)).sort()).toEqual(['RETIRED-CHECKOUTS.md', 'notes.md', 'refused']);
-    expect(await readFile(join(chat, 'RETIRED-CHECKOUTS.md'), 'utf8')).toContain(
-      decision.snapshots![1],
-    );
+    // A partial retirement names what stayed and why.
+    expect(decision.retained).toEqual([{ path: refused, code: 'git_config_not_allowlisted' }]);
+    // The chat learns which snapshot to ask for, not where the private store is.
+    const note = await readFile(join(chat, 'RETIRED-CHECKOUTS.md'), 'utf8');
+    expect(note).toContain(basename(decision.snapshots![1]));
+    expect(note).not.toContain(f.snapshots);
   });
+
+  it.each(['symlink', 'hard link', 'fifo'])(
+    'never writes the retirement note through a planted %s',
+    async (kind) => {
+      const f = await fixture();
+      const chat = join(root!, 'worktrees', 'ordinary-planted');
+      await mkdir(chat, { mode: 0o700 });
+      const repository = await f.workspace('ordinary-planted/repository', 0);
+      const outside = join(root!, 'outside.txt');
+      await writeFile(outside, 'private\n');
+      const note = join(chat, 'RETIRED-CHECKOUTS.md');
+      if (kind === 'symlink') await symlink(outside, note);
+      else if (kind === 'hard link') await link(outside, note);
+      else execFileSync('mkfifo', [note]);
+      await age(chat, 20);
+      const report = await runRetentionSweep({
+        targets: [
+          {
+            directory: chat,
+            bucket: 'ordinary-tasks',
+            owner: 'stopped',
+            ownerReason: 'session-stopped',
+            closed: false,
+            retirement: 'contents',
+            assertStopped: () => {},
+          },
+        ],
+        policy,
+        snapshotRoot: f.snapshots,
+        assertStillEligible: async () => {},
+      });
+      expect(await readFile(outside, 'utf8')).toBe('private\n');
+      // The checkout was already retired: the failure still records it.
+      expect(report.decisions[0]).toMatchObject({
+        outcome: 'failed',
+        error: { code: 'retirement_note_unsafe' },
+        deletedPaths: [repository],
+      });
+      expect(report.decisions[0].snapshots).toHaveLength(1);
+    },
+  );
 
   it('drops only caches git ignores, never tracked lookalikes or unproven directories', async () => {
     const f = await fixture();

@@ -230,7 +230,9 @@ async function exists(path: string) {
 /** Give the owner write access to every directory of a tree about to be deleted.
  * Links are never followed. */
 async function unlockTree(directory: string): Promise<void> {
-  const { mode } = await lstat(directory);
+  const info = await lstat(directory);
+  if (!info.isDirectory()) return;
+  const { mode } = info;
   if ((mode & 0o700) !== 0o700) await chmod(directory, 0o700);
   for (const entry of await readdir(directory, { withFileTypes: true }))
     if (entry.isDirectory()) await unlockTree(join(directory, entry.name));
@@ -934,6 +936,8 @@ export async function removeInspectedWorkspace(
     );
   const measured = await measureBucket({ name: 'retirement', path: inspection.directory });
   if (inspection.kind === 'linked') {
+    // Before, not after a failure: Git drops the worktree's record even when it
+    // cannot delete every file, so the removal cannot be retried.
     await unlockTree(inspection.directory);
     await git(inspection.commonDirectory, [
       `--git-dir=${inspection.commonDirectory}`,

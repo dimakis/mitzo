@@ -1,5 +1,5 @@
-import { appendFile, lstat, readdir, rm } from 'node:fs/promises';
-import type { Dirent } from 'node:fs';
+import { constants, type Dirent } from 'node:fs';
+import { lstat, open, readdir, rm } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
 import { measureBucket } from './disk-guard.js';
 import {
@@ -97,8 +97,14 @@ export interface RetentionDecision {
   snapshot?: string;
   /** The same, one per checkout retired from a chat's directory. */
   snapshots?: string[];
+  /** Checkouts in a chat's directory that were refused while others retired. */
+  retained?: RetainedCheckout[];
   freedBytes?: number;
   error?: { code: string; stage: string };
+}
+interface RetainedCheckout {
+  path: string;
+  code: string;
 }
 export interface RetentionReport {
   mode: RetentionPolicy['mode'];
@@ -221,9 +227,12 @@ async function isRepository(path: string, entries: readonly Dirent[]): Promise<b
 /** The outermost Git checkouts in a chat's directory that can be retired, linked
  * worktrees first so the repository they belong to can follow. One that is
  * refused stays without holding back the others. */
-async function findRetirableCheckouts(
-  directory: string,
-): Promise<{ checkouts: string[]; merged: boolean; refusal?: string; error?: GitRetirementError }> {
+async function findRetirableCheckouts(directory: string): Promise<{
+  checkouts: string[];
+  retained: RetainedCheckout[];
+  merged: boolean;
+  error?: GitRetirementError;
+}> {
   const found: string[] = [];
   const walk = async (path: string, depth: number): Promise<void> => {
     const entries = await readdir(path, { withFileTypes: true });
@@ -237,7 +246,7 @@ async function findRetirableCheckouts(
   const linked = new Set<string>();
   const independent: string[] = [];
   let merged = true;
-  let refusal: string | undefined;
+  const retained: RetainedCheckout[] = [];
   let unreadable: GitRetirementError | undefined;
   const inspect = async (path: string, allowWorktrees?: ReadonlySet<string>) => {
     try {
@@ -245,16 +254,16 @@ async function findRetirableCheckouts(
     } catch (error) {
       if (!(error instanceof GitRetirementError)) throw error;
       unreadable ??= error;
-      refusal ??= error.code;
+      retained.push({ path, code: error.code });
       return undefined;
     }
   };
   const waiting: string[] = [];
   const accept = (path: string, inspection: GitWorkspaceInspection | undefined) => {
     if (!inspection) return;
-    if (inspection.refusal) refusal ??= inspection.refusal.code;
+    if (inspection.refusal) retained.push({ path, code: inspection.refusal.code });
     else if (inspection.kind === 'linked' && path === directory)
-      refusal ??= 'linked_directory_not_keepable';
+      retained.push({ path, code: 'linked_directory_not_keepable' });
     else {
       merged &&= inspection.merged;
       if (inspection.kind === 'linked') linked.add(path);
@@ -270,8 +279,8 @@ async function findRetirableCheckouts(
   const checkouts = [...linked, ...independent];
   return {
     checkouts,
+    retained,
     merged,
-    ...(refusal && !checkouts.length ? { refusal } : {}),
     ...(unreadable ? { error: unreadable } : {}),
   };
 }
@@ -325,6 +334,32 @@ async function sizeOf(path: string): Promise<number> {
   return measured.available ? measured.bytes : 0;
 }
 
+/** Tell a chat that resumes here why a checkout is gone. The chat controls this
+ * path, so only a plain file of its own is written: never through a link, and
+ * never waiting on a pipe. */
+async function appendRetiredNote(directory: string, line: string): Promise<void> {
+  const { O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK, O_WRONLY } = constants;
+  const unsafe = (cause?: unknown) =>
+    new GitRetirementError(
+      'retirement_note_unsafe',
+      `${RETIRED_NOTE} is not a plain file${cause instanceof Error ? `: ${cause.message}` : ''}`,
+    );
+  const note = await open(
+    join(directory, RETIRED_NOTE),
+    O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK,
+    0o600,
+  ).catch((error: NodeJS.ErrnoException) => {
+    throw ['ELOOP', 'ENXIO', 'EISDIR'].includes(error.code ?? '') ? unsafe(error) : error;
+  });
+  try {
+    const info = await note.stat();
+    if (!info.isFile() || info.nlink !== 1) throw unsafe();
+    await note.appendFile(line);
+  } finally {
+    await note.close();
+  }
+}
+
 function failure(error: unknown, stage: string) {
   const code = (error as { code?: unknown })?.code;
   return {
@@ -366,7 +401,7 @@ export async function runRetentionSweep(input: {
   };
 
   for (const target of input.targets) {
-    const base: Pick<RetentionDecision, 'directory' | 'bucket' | 'error'> = {
+    const base: Pick<RetentionDecision, 'directory' | 'bucket' | 'error' | 'retained'> = {
       directory: target.directory,
       bucket: target.bucket,
     };
@@ -403,11 +438,12 @@ export async function runRetentionSweep(input: {
         if (target.retirement === 'contents') {
           const found = await findRetirableCheckouts(target.directory);
           checkouts = found.checkouts;
+          if (checkouts.length && found.retained.length) base.retained = found.retained;
           if (found.error) base.error = failure(found.error, 'inspect');
           facts = {
             ...facts,
             merged: found.merged,
-            refusal: found.refusal,
+            refusal: checkouts.length ? undefined : found.retained[0]?.code,
             checkouts: checkouts.length,
           };
         } else {
@@ -485,11 +521,9 @@ export async function runRetentionSweep(input: {
           snapshots.push(kept);
           deletedPaths.push(checkout);
           freed += bytes;
-          // Tells a chat that resumes here why its checkout is gone.
-          await appendFile(
-            join(target.directory, RETIRED_NOTE),
-            `- ${relative(target.directory, checkout) || '.'}: removed after ${input.policy.retireIdleDays} idle days. Clone it again to continue. Commits not on the default branch and uncommitted changes are in ${kept}\n`,
-            { mode: 0o600 },
+          await appendRetiredNote(
+            target.directory,
+            `- ${relative(target.directory, checkout) || '.'}: removed after ${input.policy.retireIdleDays} idle days. Clone it again to continue. Unpublished commits and uncommitted changes are in snapshot ${basename(kept)}, which the operator can restore for ${input.policy.snapshotRetentionDays} days from ${new Date(now()).toISOString().slice(0, 10)}.\n`,
           );
         }
       } else {

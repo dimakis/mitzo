@@ -87,9 +87,18 @@ lost) or `unmerged-and-idle`.
 An ordinary chat's directory is never removed, because the chat checks that
 directory's identity when it resumes. Each Git checkout inside it is retired on
 its own, linked worktrees before their repository. Other files stay, and
-`RETIRED-CHECKOUTS.md` names each removed checkout and its snapshot. A refused
-checkout stays without holding back the others. With no checkout left, the
-decision is `no-checkout-to-retire`.
+`RETIRED-CHECKOUTS.md` names each removed checkout and its snapshot; the
+decision's `snapshots` hold the full paths. The chat controls that file, so a
+link or pipe in its place is never written through: the decision is recorded as
+failed (`retirement_note_unsafe`) after the checkout was retired. A refused
+checkout stays without holding back the others and is listed in the decision's
+`retained`. With no checkout left, the decision is `no-checkout-to-retire`.
+
+Accepted risk: an ordinary chat has no durable lock against new work like a
+repository task has. The owner is rechecked immediately before each removal, but
+a message sent in the moments while a checkout is being deleted could start a
+turn in it, and files written then are not in the snapshot. This needs a chat
+unused for 14 days to resume in exactly that interval.
 
 A repository with a worktree in use outside the retired directory is refused
 (`linked_worktrees_elsewhere`), because deleting it would break that worktree.

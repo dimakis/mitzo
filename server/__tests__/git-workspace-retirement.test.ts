@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -7,6 +8,7 @@ import {
   readdir,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,6 +19,7 @@ import {
   inspectGitWorkspace,
   isPublishedRemoteUrl,
   isTaggedCacheDirectory,
+  removeTree,
   restoreGitWorkspaceSnapshot,
   retireGitWorkspace,
 } from '../git-workspace-retirement.js';
@@ -88,6 +91,24 @@ describe('published remotes', () => {
     expect(isPublishedRemoteUrl('/Users/me/source')).toBe(false);
     expect(isPublishedRemoteUrl('file:///Users/me/source')).toBe(false);
     expect(isPublishedRemoteUrl('../sibling')).toBe(false);
+  });
+});
+
+describe('tree removal', () => {
+  it('never unlocks the target of a link it cannot delete', async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), 'mitzo-remove-tree-')));
+    const outside = join(root, 'outside', 'child');
+    const locked = join(root, 'locked');
+    await mkdir(outside, { recursive: true });
+    await mkdir(locked);
+    await symlink(join(root, 'outside'), join(locked, 'link'));
+    for (const directory of [outside, locked]) await chmod(directory, 0o500);
+    try {
+      await expect(removeTree(join(locked, 'link'))).rejects.toMatchObject({ code: 'EACCES' });
+      expect((await lstat(outside)).mode & 0o777).toBe(0o500);
+    } finally {
+      for (const directory of [outside, locked]) await chmod(directory, 0o700);
+    }
   });
 });
 
