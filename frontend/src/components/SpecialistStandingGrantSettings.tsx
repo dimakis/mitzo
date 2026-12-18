@@ -5,6 +5,7 @@ import {
   SpecialistStandingGrantSummarySchema,
   type SpecialistStandingGrantSummary,
 } from '@mitzo/protocol';
+import { SpecialistModelPolicyApiClient } from '@mitzo/client';
 import { apiFetch, AUTH_LOST_EVENT } from '../lib/api-fetch';
 import { createBrowserId } from '../lib/browser-crypto';
 import { MotionDetails } from './MotionDetails';
@@ -72,7 +73,7 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
     { role: string; accountId: string; model: string; permissionMode: 'ask' | 'agent' | 'auto' }[]
   >([]);
   const lifetime = useRef({ generation: 0 });
-  const endpoint = `/api/specialist-model-policy/${encodeURIComponent(sessionId)}`;
+  const client = new SpecialistModelPolicyApiClient(apiFetch);
   const recoveryKey = `mitzo-standing-grant-save:${sessionId}`;
   const retain = (save?: Save) => {
     setPending(save);
@@ -88,7 +89,7 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
     setBusy(true);
     setError('');
     try {
-      const response = await apiFetch(endpoint, { signal: AbortSignal.timeout(20000) });
+      const response = await client.view(sessionId, AbortSignal.timeout(20000));
       if (!response.ok) throw Error('Standing grants could not be loaded. Refresh to try again.');
       const value = ViewSchema.parse(await response.json());
       if (current !== lifetime.current.generation) return;
@@ -147,12 +148,7 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
     setError('');
     setStatus('');
     try {
-      const response = await apiFetch(`${endpoint}/standing-grants`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(save),
-        signal: AbortSignal.timeout(20000),
-      });
+      const response = await client.saveStandingGrant(sessionId, save, AbortSignal.timeout(20000));
       const body = await response.json();
       if (current !== lifetime.current.generation) return;
       if (!response.ok) {
@@ -185,14 +181,11 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
     setError('');
     setStatus('');
     try {
-      const response = await apiFetch(
-        `${endpoint}/standing-grants/${encodeURIComponent(grant.grantId)}/revoke`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ requestId: createBrowserId(), expectedRevision: grant.revision }),
-          signal: AbortSignal.timeout(20000),
-        },
+      const response = await client.revokeStandingGrant(
+        sessionId,
+        grant.grantId,
+        { requestId: createBrowserId(), expectedRevision: grant.revision },
+        AbortSignal.timeout(20000),
       );
       const body = await response.json();
       if (current !== lifetime.current.generation) return;
