@@ -7,6 +7,7 @@ import {
   readdir,
   realpath,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from 'node:fs/promises';
@@ -450,7 +451,8 @@ describe('retention sweep', () => {
     const path = await f.workspace('cargo-locked', 0);
     await addBuildOutput(path);
     await age(path, 1);
-    await chmod(join(path, 'target', 'debug'), 0o500);
+    // The workspace itself is read-only; only a cache's own directories are unlocked.
+    await chmod(path, 0o500);
     const log = { info: vi.fn(), warn: vi.fn() };
     try {
       const report = await runRetentionSweep({
@@ -481,8 +483,99 @@ describe('retention sweep', () => {
       );
       expect(await exists(join(path, 'README.md'))).toBe(true);
     } finally {
-      await chmod(join(path, 'target', 'debug'), 0o700);
+      await chmod(path, 0o700);
     }
+  });
+
+  const stopped = (directory: string, overrides: Partial<RetentionTarget> = {}) => ({
+    directory,
+    bucket: 'repository-tasks',
+    owner: 'stopped' as const,
+    ownerReason: 'ended',
+    closed: false,
+    retirement: 'direct' as const,
+    ...overrides,
+  });
+  async function sweep(f: Awaited<ReturnType<typeof fixture>>, targets: RetentionTarget[]) {
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const report = await runRetentionSweep({
+      targets,
+      policy,
+      snapshotRoot: f.snapshots,
+      assertStillEligible: async () => {},
+      log,
+    });
+    return { report, log };
+  }
+
+  it('drops caches holding read-only directories without following links out of them', async () => {
+    const f = await fixture();
+    const path = await f.workspace('read-only-cache', 0);
+    const payload = join(path, '.mitzo-devtools', 'tmp', 'dependency-clone', 'payload');
+    const outside = join(root!, 'outside');
+    for (const directory of [payload, outside]) {
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, 'file'), 'x');
+    }
+    await symlink(outside, join(payload, 'link'));
+    await age(path, 5);
+    for (const directory of [payload, outside]) await chmod(directory, 0o500);
+    try {
+      const { report } = await sweep(f, [stopped(path)]);
+      expect(report.failed).toBe(0);
+      expect(report.decisions[0].deletedPaths).toContain(join(path, '.mitzo-devtools', 'tmp'));
+      expect(await exists(join(path, '.mitzo-devtools', 'tmp'))).toBe(false);
+      expect((await lstat(outside)).mode & 0o777).toBe(0o500);
+      expect(await exists(join(outside, 'file'))).toBe(true);
+    } finally {
+      await chmod(outside, 0o700);
+    }
+  });
+
+  it('still drops caches when the workspace cannot be inspected for retirement', async () => {
+    const f = await fixture();
+    // An empty .git directory above a real checkout, and a ref whose object is gone.
+    const parent = join(root!, 'worktrees', 'empty-git');
+    await mkdir(join(parent, '.git'), { recursive: true });
+    const nested = await f.workspace('empty-git/checkout', 0);
+    const broken = await f.workspace('broken-ref', 0);
+    await mkdir(join(broken, '.git', 'refs', 'tags'), { recursive: true });
+    await writeFile(join(broken, '.git', 'refs', 'tags', 'gone'), `${'1'.repeat(40)}\n`);
+    await age(parent, 20);
+    await age(broken, 20);
+    const { report } = await sweep(f, [stopped(parent), stopped(broken)]);
+    for (const [index, checkout] of [nested, broken].entries()) {
+      expect(report.decisions[index]).toMatchObject({
+        action: 'drop-caches',
+        reason: 'retire-refused:git_command_failed',
+        outcome: 'applied',
+        deletedPaths: [join(checkout, 'node_modules')],
+      });
+      expect(await exists(join(checkout, 'README.md'))).toBe(true);
+    }
+  });
+
+  it('logs a workspace it could not read and does not report empty drops as applied', async () => {
+    const f = await fixture();
+    const bare = await f.workspace('nothing-to-drop', 0);
+    await rm(join(bare, 'node_modules'), { recursive: true });
+    await age(bare, 5);
+    const missing = join(root!, 'worktrees', 'missing');
+    const { report, log } = await sweep(f, [stopped(bare), stopped(missing)]);
+    expect(report.decisions[0]).toMatchObject({ action: 'drop-caches', outcome: 'unchanged' });
+    expect(log.info).not.toHaveBeenCalledWith('disk retention decision', expect.anything());
+    expect(log.warn).toHaveBeenCalledWith(
+      'disk retention decision failed',
+      expect.objectContaining({
+        directory: missing,
+        reason: 'inspection-failed',
+        error: { code: 'ENOENT', stage: 'inspect' },
+      }),
+    );
+    expect(log.info).toHaveBeenCalledWith(
+      'disk retention sweep',
+      expect.objectContaining({ applied: 0, unchanged: 1, failed: 1 }),
+    );
   });
 
   it('logs every deletion with what was removed, why, the policy and the bytes freed', async () => {

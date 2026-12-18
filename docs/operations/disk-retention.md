@@ -97,8 +97,20 @@ snapshots that checkout like any other nested clone. In the 12-hour to 3-day
 window, a workspace without tagged build output is kept (`no-build-output`), so
 only workspaces that actually free space get a decision.
 
+Caches are dropped even when they hold read-only directories (package stores,
+dependency clones): only the cache's own directories are made writable, and links
+are not followed. A repository Git cannot read is never retired
+(`retire-refused:git_command_failed`); its other caches still go.
+
+A stopped chat without a recorded execution phase predates the execution ledger.
+It can retire once its native owner proves there is no pending work. A refusal by
+the task owner names the check, for example `session_active`,
+`execution_not_terminal`, `workspace_referenced` or `native_work_unsettled`.
+
 Every effect rechecks the owner first. A failed decision keeps the workspace and
-is logged with a stable code and stage.
+is logged with a stable code and stage, including a workspace that could not be
+read at all (`inspection-failed`). A drop that found no cache has outcome
+`unchanged`: it is counted in the sweep summary, not logged per workspace.
 
 Settings: `MITZO_DISK_RETENTION=report|apply|off`. `scripts/deploy.sh` sets
 `MITZO_DISK_RETENTION=apply` in the deployed `.env` when the operator has not
@@ -205,7 +217,7 @@ If a directory is gone and none of these records names it, Mitzo did not delete 
   before the first apply sweep (`retentionPreview`) and the release journal.
 - Logs (Loki `{app="mitzo"}`): module `disk-guard` (`disk usage sample` every 5
   minutes, `disk bucket usage` every 6 hours, floor crossings, refusals), module
-  `disk-retention` (one line per non-keep decision and a sweep summary) and module
+  `disk-retention` (one line per effect or failure and a sweep summary) and module
   `workspace-retirement` (one line per deleted workspace).
 - Grafana, "Mitzo Observability": Free disk space, Disk usage by bucket and Disk
   retention decisions panels.
