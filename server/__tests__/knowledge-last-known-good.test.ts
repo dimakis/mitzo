@@ -488,10 +488,12 @@ describe('bounded freshness wait', () => {
     f.settle[0](a);
     await first;
     // Budget timers are controlled; file I/O still completes between event-loop
-    // turns, which `until` yields without sleeping.
+    // turns, which `until` yields without sleeping. Its limit is real time: on a
+    // loaded runner any fixed number of turns can pass before the I/O does.
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const until = async (done: () => boolean) => {
-      for (let turn = 0; turn < 1_000 && !done(); turn++)
+      const deadline = performance.now() + 4_000;
+      while (!done() && performance.now() < deadline)
         await new Promise((resolve) => setImmediate(resolve));
       expect(done()).toBe(true);
     };
