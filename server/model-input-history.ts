@@ -1,0 +1,213 @@
+import { randomUUID } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync, type Dirent } from 'node:fs';
+import { copyFile, mkdir, readdir, rename, unlink } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { MODEL_IMAGE_PLACEHOLDER } from '@mitzo/protocol';
+import { createLogger } from './logger.js';
+
+const log = createLogger('model-input-history');
+
+export { MODEL_IMAGE_PLACEHOLDER };
+
+/** Stable code for a history repair that could not be completed safely. */
+export const MODEL_INPUT_HISTORY_REPAIR_FAILED_CODE = 'model_input_history_repair_failed';
+
+/** A content block the model reads as an image or rendered document. */
+function isImageBlock(block: unknown): boolean {
+  if (!block || typeof block !== 'object' || Array.isArray(block)) return false;
+  const type = (block as { type?: unknown }).type;
+  return type === 'image' || type === 'document';
+}
+
+/** Replace every image/document content block in a parsed history value with a
+ * short text placeholder, keeping all other content (text, uuids, tool ids)
+ * byte-for-byte equivalent. Pure: never mutates the input. */
+export function redactImageBlocks(value: unknown): { value: unknown; replaced: number } {
+  let replaced = 0;
+  const walk = (input: unknown): unknown => {
+    if (Array.isArray(input)) {
+      const mapped = input.map((element) =>
+        isImageBlock(element)
+          ? (() => {
+              replaced++;
+              return { type: 'text', text: MODEL_IMAGE_PLACEHOLDER };
+            })()
+          : walk(element),
+      );
+      const changed = mapped.some((element, index) => element !== input[index]);
+      return changed ? mapped : input;
+    }
+    if (input && typeof input === 'object') {
+      const source = input as Record<string, unknown>;
+      let changed = false;
+      const result: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(source)) {
+        const next = walk(entry);
+        result[key] = next;
+        if (next !== entry) changed = true;
+      }
+      return changed ? result : input;
+    }
+    return input;
+  };
+  const redacted = walk(value);
+  return { value: redacted, replaced };
+}
+
+/** The CLI stores each session transcript at
+ * `<configRoot>/projects/<encoded cwd>/<sessionId>.jsonl`, deriving configRoot
+ * from CLAUDE_CONFIG_DIR or $HOME/.claude exactly like the child process env.
+ * The project-directory encoding is the CLI's own rule, so the file is located
+ * by its unique session id instead of reimplementing it; the cwd-derived name
+ * only disambiguates an impossible collision. */
+function encodeProjectDirectory(cwd: string): string {
+  return cwd.replace(/[^A-Za-z0-9]/g, '-');
+}
+
+export async function findSdkSessionHistoryFile(input: {
+  sdkSessionId: string;
+  cwd: string;
+  env?: Readonly<NodeJS.ProcessEnv> | undefined;
+  configDirectory?: string | undefined;
+}): Promise<string | undefined> {
+  const configRoot = input.configDirectory
+    ? input.configDirectory
+    : join(input.env?.HOME ?? process.env.HOME ?? homedir(), '.claude');
+  const projectsRoot = join(configRoot, 'projects');
+  let entries: Dirent[];
+  try {
+    entries = await readdir(projectsRoot, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+  const fileName = `${input.sdkSessionId}.jsonl`;
+  const candidates = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => join(projectsRoot, entry.name, fileName))
+    .filter((candidate) => existsSync(candidate));
+  if (!candidates.length) return undefined;
+  if (candidates.length > 1) {
+    const preferred = join(projectsRoot, encodeProjectDirectory(input.cwd), fileName);
+    return candidates.includes(preferred) ? preferred : candidates[0];
+  }
+  return candidates[0];
+}
+
+export type SdkHistoryRepair =
+  | { outcome: 'absent'; replaced: 0 }
+  | { outcome: 'repaired'; replaced: number; backup: string }
+  | { outcome: 'unchanged'; replaced: 0 };
+
+/** Rewrite the CLI's saved session transcript so a text-only model never
+ * receives the image blocks a previous (possibly failed) turn left in history.
+ * The text history, ids and turn structure are preserved; each image block
+ * becomes a short placeholder. Missing history is reported, not manufactured;
+ * an unreadable or unwritable file fails loudly instead of silently resending
+ * images. Never logs or retains image bytes. */
+export async function repairSdkSessionHistory(input: {
+  sdkSessionId: string;
+  cwd: string;
+  env?: Readonly<NodeJS.ProcessEnv> | undefined;
+  configDirectory?: string | undefined;
+  correlationId?: string | undefined;
+}): Promise<SdkHistoryRepair> {
+  const correlationId = input.correlationId ?? randomUUID();
+  const file = await findSdkSessionHistoryFile(input);
+  if (!file) {
+    log.info('SDK session history absent for modality repair', {
+      code: 'model_input_history_absent',
+      stage: 'history_repair',
+      sdkSessionId: input.sdkSessionId,
+      correlationId,
+    });
+    return { outcome: 'absent', replaced: 0 };
+  }
+  const backup = `${file}.mitzo-modality-backup`;
+  const temporary = `${file}.mitzo-modality-tmp`;
+  let replaced = 0;
+  let touched = false;
+  let writeStream: ReturnType<typeof createWriteStream> | undefined;
+  try {
+    await mkdir(dirname(temporary), { recursive: true });
+    const readStream = createReadStream(file, { encoding: 'utf8' });
+    writeStream = createWriteStream(temporary, { encoding: 'utf8', mode: 0o600 });
+    const stream = writeStream;
+    let streamError: Error | undefined;
+    stream.on('error', (error) => {
+      streamError ??= error;
+    });
+    const lines = createInterface({ input: readStream, crlfDelay: Infinity });
+    const writeLine = (line: string) =>
+      new Promise<void>((resolve, reject) => {
+        stream.write(`${line}\n`, (error) => (error ? reject(error) : resolve()));
+      });
+    for await (const line of lines) {
+      // Only lines that can contain image/document blocks are parsed; all
+      // other bytes pass through untouched.
+      if (
+        line.includes('"type":"image"') ||
+        line.includes('"type": "image"') ||
+        line.includes('"type":"document"') ||
+        line.includes('"type": "document"')
+      ) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch (error) {
+          throw Object.assign(new Error('SDK session history line is unreadable'), {
+            cause: error,
+          });
+        }
+        const redaction = redactImageBlocks(parsed);
+        if (redaction.replaced > 0) {
+          replaced += redaction.replaced;
+          touched = true;
+          await writeLine(JSON.stringify(redaction.value));
+          continue;
+        }
+      }
+      await writeLine(line);
+    }
+    await new Promise<void>((resolve, reject) =>
+      stream.end((error: unknown) => (error ? reject(error) : resolve())),
+    );
+    await new Promise<void>((resolve, reject) =>
+      stream.close((error: unknown) => (error ? reject(error) : resolve())),
+    );
+    if (streamError) throw streamError;
+    if (touched) {
+      // The backup is written only when the history actually changes, so an
+      // unchanged session leaves no artifacts.
+      await copyFile(file, backup);
+      await rename(temporary, file);
+    } else await unlink(temporary).catch(() => undefined);
+  } catch (error) {
+    // Best-effort tmp cleanup; the original failure below stays primary and
+    // the original history file was never replaced.
+    writeStream?.destroy();
+    await unlink(temporary).catch(() => undefined);
+    log.error('SDK session history modality repair failed', {
+      code: MODEL_INPUT_HISTORY_REPAIR_FAILED_CODE,
+      stage: 'history_repair',
+      sdkSessionId: input.sdkSessionId,
+      correlationId,
+      causeType: error instanceof Error ? error.name : typeof error,
+    });
+    throw Object.assign(
+      new Error('The saved conversation history could not be prepared for this model'),
+      { cause: error },
+    );
+  }
+  if (!touched) return { outcome: 'unchanged', replaced: 0 };
+  log.warn('SDK session history image blocks redacted for a text-only model', {
+    code: 'model_input_history_redacted',
+    stage: 'history_repair',
+    sdkSessionId: input.sdkSessionId,
+    ...(input.cwd ? { cwd: input.cwd } : {}),
+    replaced,
+    correlationId,
+  });
+  return { outcome: 'repaired', replaced, backup };
+}

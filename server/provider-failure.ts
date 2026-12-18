@@ -3,6 +3,10 @@ import type {
   ProviderFailureCategory,
   ProviderUsageLimitType,
 } from '@mitzo/protocol';
+import {
+  MODEL_INPUT_MODALITY_UNSUPPORTED_CODE,
+  MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
+} from '@mitzo/protocol';
 
 const MAX_RETRY_AFTER_SECONDS = 300;
 const MAX_TIMESTAMP_MS = 8_640_000_000_000;
@@ -45,6 +49,7 @@ const SAFE_PROVIDER_CODES = new Set([
   'authentication_error',
   'permission_denied',
   'request_timeout',
+  MODEL_INPUT_MODALITY_UNSUPPORTED_CODE,
 ]);
 const NON_RETRYABLE_LIMIT_CODES = new Set([
   'insufficient_quota',
@@ -66,6 +71,7 @@ const PUBLIC_MESSAGES: Record<ProviderFailureCategory, string> = {
   transport: 'The provider connection ended before the turn completed. This turn is saved.',
   policy: 'OpenShell blocked the provider request because it did not satisfy the active policy.',
   context: 'The provider rejected the turn because its context is too large.',
+  input_modality: MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
   authentication: 'The provider rejected the configured account credentials or permissions.',
   unknown:
     'Unrecognized provider failure. Inspect saved work before continuing and report the chat and time if the problem persists.',
@@ -192,6 +198,7 @@ function retryAfterMs(value: unknown, now = Date.now()): number | undefined {
 
 function categoryFor(text: string, status?: number): ProviderFailureCategory {
   if (text === PROJECT_ACCESS_CODE) return 'authentication';
+  if (text === MODEL_INPUT_MODALITY_UNSUPPORTED_CODE) return 'input_modality';
   if (
     /(?:server_is_overloaded|server_overloaded|server_error|service_unavailable_error|temporar(?:ily)? overloaded|high demand|model is at capacity)/i.test(
       text,
@@ -474,6 +481,20 @@ export function providerFailureTelemetry(failure: ProviderFailure) {
     ...(failure.retryAfterMs ? { providerFailureRetryAfterMs: failure.retryAfterMs } : {}),
     ...(failure.resetsAt ? { providerFailureResetsAt: failure.resetsAt } : {}),
     ...(failure.limitType ? { providerFailureLimitType: failure.limitType } : {}),
+  };
+}
+
+/** The selected model cannot accept image input blocks. Non-retryable: the
+ * operator must change the model or send the content another way. */
+export function modelInputModalityFailure(correlationId: string): ProviderFailure {
+  return {
+    category: 'input_modality',
+    code: MODEL_INPUT_MODALITY_UNSUPPORTED_CODE,
+    retryable: false,
+    ambiguous: false,
+    attempt: 1,
+    correlationId,
+    message: MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
   };
 }
 

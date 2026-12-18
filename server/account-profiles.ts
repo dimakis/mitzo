@@ -16,6 +16,34 @@ import {
   readCodexModels,
   ModelDiscoveryError,
 } from './model-catalog.js';
+import { modelAcceptsImages, modelCatalogProviderImages } from './model-input-modality.js';
+
+const modalityLog = createLogger('account-profiles');
+
+/** Whether the bound account's selected model accepts image input blocks.
+ * Falls back to the reviewed allowlist when the account catalog is
+ * unavailable, so a catalog outage cannot send images to a text-only model. */
+export function modelAcceptsImagesForBinding(
+  binding: { accountId: string; provider?: string } | undefined,
+  model?: string,
+): boolean {
+  if (binding && model) {
+    try {
+      return loadAccountProfiles().modelAcceptsImages(binding.accountId, model);
+    } catch (error) {
+      modalityLog.warn('Account catalog unavailable for model modality; using reviewed allowlist', {
+        code: 'model_modality_catalog_unavailable',
+        stage: 'model_selection',
+        accountId: binding.accountId,
+        causeType: error instanceof Error ? error.name : typeof error,
+      });
+    }
+  }
+  return modelAcceptsImages(
+    { images: modelCatalogProviderImages(binding?.provider ?? 'anthropic-api') },
+    { id: model ?? '' },
+  );
+}
 import { CredentialReferenceSchema, credentials } from './credentials.js';
 import { discoverOpenAIModels } from './openai-enrollment-models.js';
 import { CodexAppServerClient } from './codex-app-server-client.js';
@@ -277,9 +305,19 @@ function routingRevision(profile: z.infer<typeof Profile>): string {
 function supportedModels(profile: z.infer<typeof Profile>, models: z.infer<typeof CatalogModel>[]) {
   // API sessions always expose tools. Nano models reject requests that include
   // tool_search, so reject both current and dated aliases before execution.
-  return profile.provider === 'openai' && !profile.connection
-    ? models.filter((model) => !/(?:^|-)nano(?:$|-)/i.test(model.id))
-    : models;
+  const admitted =
+    profile.provider === 'openai' && !profile.connection
+      ? models.filter((model) => !/(?:^|-)nano(?:$|-)/i.test(model.id))
+      : models;
+  // Publish the model's resolved image-input capability beside its id so the
+  // composer can gate attachments without re-deriving modality client-side.
+  return admitted.map((model) => ({
+    ...model,
+    inputImages: modelAcceptsImages(
+      { images: modelCatalogProviderImages(profile.provider) },
+      model,
+    ),
+  }));
 }
 
 function withDiscoveryDeadline<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
@@ -459,7 +497,13 @@ export class AccountProfiles {
         account: { accountId, provider, profileRevision },
         planType,
         label: profile.label,
-        models: structuredClone(discovered?.models ?? profile.models),
+        models: structuredClone(discovered?.models ?? profile.models).map((model) => ({
+          ...model,
+          inputImages: modelAcceptsImages(
+            { images: modelCatalogProviderImages(profile.provider) },
+            model,
+          ),
+        })),
         modelDiscovery: {
           source: discovered?.models ? ('cached' as const) : ('configured' as const),
           stale: !!discovered?.error,
@@ -1214,6 +1258,19 @@ export class AccountProfiles {
       ?.models.find((candidate) => candidate.id === model);
     if (!entry?.reasoningEfforts?.includes(reasoningEffort))
       throw new Error('Thinking level unavailable for this model');
+  }
+
+  /** Whether the account's selected model accepts image input blocks. A model
+   * missing from the catalog is conservatively text-only; `resolve` owns the
+   * model-availability refusal, so this answers capability, not existence. */
+  modelAcceptsImages(accountId: string, model?: string): boolean {
+    const profile = this.profiles.find((p) => p.id === accountId);
+    if (!profile || !model) return false;
+    const entry = supportedModels(
+      profile,
+      cachedModels(JSON.stringify(profile))?.models ?? profile.models,
+    ).find((candidate) => candidate.id === model);
+    return entry?.inputImages ?? false;
   }
 
   resume(binding: AccountBinding): AccountBinding {

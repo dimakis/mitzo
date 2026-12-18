@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import { AccountProfiles } from '../account-profiles.js';
 vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => ({
   ...(await original<object>()),
   query: vi.fn(),
@@ -194,6 +195,72 @@ it('keeps reply anchors in provider input while the legacy transcript echoes onl
         .filter((event) => event.type === 'user_message')
         .at(-1)?.payload.text,
     ).toBe('New reply');
+  } finally {
+    chat.registry.dispose();
+    chat.eventStore.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('refuses image attachments for a model without image input with the stable code and never starts a query', async () => {
+  vi.resetModules();
+  const root = await mkdtemp(join(tmpdir(), 'mitzo-send-modality-'));
+  vi.stubEnv('REPO_PATH', root);
+  vi.stubEnv('WORKTREE_ENABLED', 'false');
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ boot: { tokens: 1, fullMarkdown: 'boot' } })),
+      ),
+  );
+  const chat = await import('../chat.js');
+  const sessionId = 'c8c04b0a-6f6d-4a0f-8d0c-1a2b3c4d5e6f';
+  const events: Record<string, unknown>[] = [];
+  vi.mocked(query).mockClear();
+  const profiles = new AccountProfiles([
+    {
+      id: 'work-vertex',
+      label: 'Work Vertex',
+      provider: 'anthropic-vertex',
+      projectId: 'work-project',
+      region: 'us-east5',
+      credentialRef: '/credentials/work-adc.json',
+      models: [
+        {
+          id: 'rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4',
+          label: 'Muse Spark',
+        },
+      ],
+    },
+  ]);
+  try {
+    await chat.startChat(
+      { send: (event) => events.push(event), isOpen: () => true },
+      'modality-driver',
+      'hello',
+      {
+        cwd: root,
+        isolation: false,
+        initialSessionId: sessionId,
+        accountId: 'work-vertex',
+        model: 'rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4',
+        accountProfiles: profiles,
+        images: [{ data: 'aGVsbG8=', mediaType: 'image/png' }],
+        clientMsgId: 'bricking-prompt',
+      },
+    );
+    expect(query).not.toHaveBeenCalled();
+    const failure = events.find((event) => (event as { type?: string }).type === 'error') as
+      { error?: string; providerFailure?: { code: string; category: string } } | undefined;
+    expect(failure?.error).toMatch(/can't read images/i);
+    expect(failure?.providerFailure).toMatchObject({
+      category: 'input_modality',
+      code: 'model_input_modality_unsupported',
+    });
+    expect(JSON.stringify(events)).not.toContain('aGVsbG8=');
+    expect(chat.registry.findBySessionId(sessionId)).toBeNull();
   } finally {
     chat.registry.dispose();
     chat.eventStore.close();

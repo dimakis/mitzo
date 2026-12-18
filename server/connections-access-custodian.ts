@@ -50,7 +50,7 @@ const accountCatalog = z
         })
         .strict()
         .optional(),
-      models: z.array(CatalogModel),
+      models: z.array(CatalogModel.extend({ inputImages: z.boolean().default(false) })),
       modelDiscovery: z.object({
         updatedAt: z.number().optional(),
         stale: z.boolean(),

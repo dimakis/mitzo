@@ -179,6 +179,38 @@ it('requires the exact image payload in the provider acknowledgement', async () 
   expect(await f.runtime.steer(input, f.authorize)).toEqual({ status: 'accepted' });
 });
 
+it('refuses image steering for a model without image input before any release', async () => {
+  const f = fixture();
+  // The owner explicitly reports a text-only model.
+  const runtime = new SdkUserSteering({
+    events: f.events,
+    sessionId: 'chat',
+    operator: 'operator',
+    assertCurrent: f.authorize,
+    activeCommandId: () => 'original',
+    push: f.push,
+    modelAcceptsImages: () => false,
+  });
+  const input = {
+    ...f.input,
+    images: [{ mediaType: 'image/png' as const, data: 'aGVsbG8=' }],
+  };
+  expect(await runtime.steer(input, f.authorize)).toEqual({ status: 'rejected' });
+  expect(f.push).not.toHaveBeenCalled();
+  // A multimodal owner keeps the existing image steering flow.
+  const multimodal = new SdkUserSteering({
+    events: f.events,
+    sessionId: 'chat',
+    operator: 'operator',
+    assertCurrent: f.authorize,
+    activeCommandId: () => 'original',
+    push: f.push,
+    modelAcceptsImages: () => true,
+  });
+  expect(await multimodal.steer(input, f.authorize)).toEqual({ status: 'uncertain' });
+  expect(f.push).toHaveBeenCalledTimes(1);
+});
+
 it.each([false, true])(
   'settles an unsubmitted correction as rejected and a submitted one as unconfirmed when the original turn finishes (submitted=%s)',
   async (submitted) => {

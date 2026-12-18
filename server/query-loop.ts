@@ -1,5 +1,6 @@
 import type { ContextCompaction, SourceSnapshot } from '@mitzo/protocol';
 import type { SubagentDiagnostic } from '@mitzo/protocol';
+import { modelAcceptsImagesForBinding } from './account-profiles.js';
 import { bindClaudeChildDiagnostic } from './claude-child-diagnostics.js';
 import { isSdkQueryRetiredEvent } from './sdk-query-retirement.js';
 import { replayUnstreamedAssistantMessages } from './unstreamed-assistant-replay.js';
@@ -891,6 +892,10 @@ async function _runQueryLoopInner(
   };
   let terminalOutcomeReported = false;
   const claudeSignals = new ClaudeProviderSignals();
+  // Delivery evidence for modality classification: images that entered this
+  // conversation's history (initial prompt or tool results) are re-sent by
+  // every later turn, so the flag persists for the loop's lifetime.
+  let imagesInConversationHistory = !!options?.initialImages?.length;
   const runtimeNoticeIds = new Set<string>();
   const persistenceNotices = new Set<string>();
   const reportTerminalOutcome = (error?: Error) => {
@@ -1198,6 +1203,10 @@ async function _runQueryLoopInner(
                 ? claudeSignals.classify({
                     correlationId: resultDiagnosticId,
                     accountLabel: currentSession.accountBinding?.accountLabel,
+                    imageInTurn: imagesInConversationHistory,
+                    modelTextOnly:
+                      !!tokenModel &&
+                      !modelAcceptsImagesForBinding(currentSession.accountBinding, tokenModel),
                   })
                 : undefined;
             if (classified) result.provider_failure = classified;
@@ -2376,6 +2385,7 @@ async function _runQueryLoopInner(
                     if (imgId) imageRefs.push({ id: imgId, mediaType: img.mediaType });
                   }
                   if (imageRefs.length === 0) imageRefs = undefined;
+                  if (imageRefs) imagesInConversationHistory = true;
                 }
 
                 // Check if this is a subagent tool result

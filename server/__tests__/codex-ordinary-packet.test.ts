@@ -104,6 +104,7 @@ describe('ordinary Codex host packet serialization', () => {
         attemptContext: 'Prior attempt',
         savedSourceContext: 'Saved source',
         images: [{ mediaType: 'image/png', data: 'AQ==' }],
+        modelImages: true,
         reasoningEffort: 'low',
         sandboxPolicy: { type: 'workspaceWrite', writableRoots: ['/workspace'] },
         additionalContext,
@@ -132,6 +133,7 @@ describe('ordinary Codex host packet serialization', () => {
       model: 'offline',
       prompt: 'Original request',
       additionalContext: {},
+      modelImages: true,
       reasoningEffort: null,
     } satisfies Parameters<typeof codexTurnStartParams>[0];
     expect(codexTurnStartParams(input)).not.toHaveProperty('effort');
@@ -160,8 +162,31 @@ describe('ordinary Codex host packet serialization', () => {
         attemptContext: 'Do not replay',
         savedSourceContext: 'Do not replay',
         images: [{ mediaType: 'image/png', data: 'AQ==' }],
+        modelImages: true,
       }).input,
     ).toEqual([]);
+  });
+
+  it('drops image items and records the omission for a model without image input', () => {
+    const params = codexTurnStartParams({
+      threadId: 'thread',
+      commandId: 'command',
+      model: 'rits/meta-models/Muse-Spark-Open-816B-A42B-NVFP4',
+      prompt: 'Prepared user command',
+      images: [
+        { mediaType: 'image/png', data: 'AQ==' },
+        { mediaType: 'image/jpeg', data: 'Ag==' },
+      ],
+      modelImages: false,
+      additionalContext: {},
+    });
+    expect(params.input).toEqual([
+      {
+        type: 'text',
+        text: 'Prepared user command\n\n[image omitted: model has no image input]',
+      },
+    ]);
+    expect(JSON.stringify(params)).not.toContain('AQ==');
   });
 
   it('preserves every Unicode byte in generation-bound ordered application fragments', () => {
@@ -225,6 +250,7 @@ it('publishes admitted current workspace in each native turn without a preparati
     model: 'offline',
     prompt: 'Continue',
     additionalContext: {},
+    modelImages: true,
     nativeExecution,
   });
   expect(result.additionalContext?.['mitzo.active-workspace']).toMatchObject({

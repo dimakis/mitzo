@@ -99,6 +99,7 @@ import { sessionAgentCommunicationTools } from './agent-communication-tools.js';
 import { createAgentMessageApprover } from './agent-communication-permission.js';
 import { getOrdinarySessionPromptPort } from './session-prompt-runtime.js';
 import { agentMessagePrompt } from '@mitzo/protocol';
+import { MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE } from '@mitzo/protocol';
 import type { AccountBinding, OrdinaryLocalCommandAdmission } from '@mitzo/protocol';
 import { OrdinaryLocalVertexSdkAuthority } from './ordinary-local-vertex-sdk-authority.js';
 import {
@@ -241,6 +242,7 @@ import {
 } from './codex-chat-session.js';
 import {
   loadAccountProfiles,
+  modelAcceptsImagesForBinding,
   resolveAccountSelection,
   resolveEffectiveAccountSelection,
   LEGACY_MODELS,
@@ -573,6 +575,13 @@ import { admitCloseout, type CloseoutAdmission } from './closeout-admission.js';
 import type { ProviderAttemptToken } from '@mitzo/protocol';
 import { getAccountUseStore } from './account-use-store.js';
 import { settleEndedOrdinarySdkTurn } from './restart-interruption.js';
+import {
+  modelInputModalityFailure,
+  providerFailureTelemetry,
+  ProviderFailureError,
+} from './provider-failure.js';
+import { MODEL_IMAGE_PLACEHOLDER, repairSdkSessionHistory } from './model-input-history.js';
+import { MODEL_READ_IMAGE_EXTENSIONS } from './model-input-modality.js';
 import type { StoredEvent } from '@mitzo/protocol';
 import type { StoppedTurn } from './stopped-chat-follow-up.js';
 import { buildClientCapabilitiesPrompt } from '@mitzo/protocol';
@@ -1894,6 +1903,13 @@ async function _startChatInner(
         ...options,
         ...resolveEffectiveAccountSelection(options, storedMeta, accountBinding),
       };
+      // Refuse image attachments the selected model cannot read, before any
+      // credential preflight, workspace creation, or prompt staging.
+      if (
+        options.images?.length &&
+        !profiles!.modelAcceptsImages(accountBinding.accountId, options.model)
+      )
+        throw new ProviderFailureError(modelInputModalityFailure(randomUUID()));
       if (
         accountBinding.provider === 'openai' ||
         accountBinding.provider === 'google-vertex' ||
@@ -2006,6 +2022,23 @@ async function _startChatInner(
   } catch (err: unknown) {
     const failure = annotateAuthorityFailure(err, 'chat.startup_selection');
     options.onStartupAdmission?.(failure);
+    if (err instanceof ProviderFailureError) {
+      // Reviewed, stable-code admission refusals (e.g. image input the selected
+      // model cannot read) get their own telemetry instead of a generic warning.
+      log.warn('Chat startup admission refused', {
+        clientId,
+        ...(options.initialSessionId ? { sessionId: options.initialSessionId } : {}),
+        ...(options.clientMsgId ? { clientMsgId: options.clientMsgId } : {}),
+        stage: 'chat.startup_selection',
+        ...providerFailureTelemetry(err.failure),
+      });
+      send(transport, {
+        type: 'error',
+        error: err.failure.message,
+        providerFailure: err.failure,
+      });
+      return;
+    }
     const diagnostic = err instanceof Error ? codexRuntimeDiagnostic(err) : undefined;
     if (diagnostic)
       log.warn('Codex account preflight failed', {
@@ -2028,6 +2061,11 @@ async function _startChatInner(
     });
     return;
   }
+  /** Whether the selected model accepts image input blocks, from the account
+   * catalog where one is bound and otherwise the shared reviewed allowlist.
+   * Unknown models are conservatively text-only. */
+  const modelImageSupport = (model?: string): boolean =>
+    modelAcceptsImagesForBinding(accountBinding as AccountBinding | undefined, model);
   const openShellSelected = !!codexProfile && openShellRequested;
   const openShellWorkdir = openShellSelected
     ? process.env.MITZO_OPENSHELL_ENABLED === '1'
@@ -3357,6 +3395,29 @@ async function _startChatInner(
             message:
               'The outer host sandbox remains enforced for this chat. Disabling the SDK sandbox cannot expand task or credential access. Retry without dangerouslyDisableSandbox inside the admitted task directory.',
           };
+        // A text-only model cannot consume a Read that renders image or PDF
+        // blocks; denying at the permission layer keeps those blocks out of the
+        // turn's history instead of failing the whole turn at the provider.
+        if (
+          name === 'Read' &&
+          typeof input?.file_path === 'string' &&
+          !modelImageSupport(session.model)
+        ) {
+          const extension = input.file_path.split('.').pop()?.toLowerCase() ?? '';
+          if (MODEL_READ_IMAGE_EXTENSIONS.has(extension)) {
+            log.warn('Image file Read denied for a model without image input', {
+              code: 'model_input_image_read_denied',
+              stage: 'tool_permission',
+              sessionId: session.sessionId,
+              model: session.model,
+              extension,
+            });
+            return {
+              behavior: 'deny',
+              message: MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
+            };
+          }
+        }
         if (!agentToolAllowed(session, name))
           return {
             behavior: 'deny',
@@ -3720,6 +3781,15 @@ async function _startChatInner(
           : {}),
       };
       assertSessionPermissionGate(sdkOptions);
+      // A resumed claude-sdk turn reloads the CLI's saved transcript, so before
+      // the first query reads it, remove image blocks the selected model cannot
+      // accept. A chat bricked by an earlier image recovers on this turn.
+      if (resolvedResume && !modelImageSupport(options.model))
+        await repairSdkSessionHistory({
+          sdkSessionId: resolvedResume,
+          cwd,
+          env: sessionEnv,
+        });
       if (options.ordinarySdkAuthority) {
         // query() can consume its prompt immediately. Source cleanup changes
         // the ledger row, so settle it before the first input's ownership read.
@@ -3752,6 +3822,14 @@ async function _startChatInner(
           authorize: authorizeSdkContext,
           authorizeSync: (signal) => options.ordinarySdkAuthority!.assertCurrentSync(signal),
           prepareContext: prepareSdkStartupContext,
+          repairHistoryBeforeResume: async (selection) => {
+            if (modelImageSupport(selection?.model ?? options.model)) return;
+            await repairSdkSessionHistory({
+              sdkSessionId: options.ordinarySdkAuthority!.sdkSessionId(),
+              cwd,
+              env: sessionEnv,
+            });
+          },
           beforeInput: (commandId) => {
             if (!liveOrdinarySdkOwner) throw Error('Original SDK command owner unavailable');
             return liveOrdinarySdkOwner.assertInputCurrent(commandId);
@@ -3836,16 +3914,43 @@ async function _startChatInner(
               throw Error('Original SDK profile prompt changed');
             const frozenPayload =
               LocalVertexClaudeFirstCommandSchema.shape.payload.parse(commandPayload);
+            // A restaged command must not re-send image blocks the selected
+            // model cannot read; keep the text and note the omission.
+            const restagedModel = parseModelSpec(_admission.selection.model, exactSdkModelId).model;
+            const omitRestagedImages =
+              !!frozenPayload.images?.length && !modelImageSupport(restagedModel);
+            if (omitRestagedImages) {
+              log.warn('Restaged command images omitted for a model without image input', {
+                code: 'model_input_modality_unsupported',
+                stage: 'ordinary_restage',
+                sessionId: session.sessionId,
+                commandId: id,
+                model: restagedModel,
+              });
+            }
+            const restagedPayload = {
+              text: frozenPayload.text,
+              replyToMessageId: frozenPayload.replyToMessageId,
+              sourceSnapshots: frozenPayload.sourceSnapshots,
+            };
+            const restagedCommandText = assembleCommandPrompt(
+              eventStore,
+              session.sessionId!,
+              id,
+              restagedPayload,
+            );
             const message =
               id === initialMessageId
                 ? fullPrompt
-                : assemblePrompt(
-                    assembleCommandPrompt(eventStore, session.sessionId!, id, frozenPayload),
-                    cwd,
-                    frozenPayload.images,
-                    undefined,
-                    undefined,
-                  );
+                : omitRestagedImages
+                  ? `${assemblePrompt(restagedCommandText, cwd, undefined, undefined, undefined)}\n\n${MODEL_IMAGE_PLACEHOLDER}`
+                  : assemblePrompt(
+                      assembleCommandPrompt(eventStore, session.sessionId!, id, frozenPayload),
+                      cwd,
+                      frozenPayload.images,
+                      undefined,
+                      undefined,
+                    );
             session.model = _admission.selection.model;
             sdkTurnAttribution!.select(
               id,
@@ -3855,7 +3960,14 @@ async function _startChatInner(
             if (!eventStore.agentCommunication.forCommand(id))
               echoOwnedSdkCommand(session.sessionId!, id, frozenPayload);
             ownedQuery.push(
-              makeUserMessage(message, 'now', id, undefined, undefined, frozenPayload.images),
+              makeUserMessage(
+                message,
+                'now',
+                id,
+                undefined,
+                undefined,
+                omitRestagedImages ? undefined : frozenPayload.images,
+              ),
             );
           },
           ownedQuery.apply,
@@ -3938,6 +4050,14 @@ async function _startChatInner(
           authorize: authorizeSdkContext,
           create: (request) => startGatedSdkQuery(request.options, () => query(request)),
           adapt: adaptSdkQuery,
+          repairHistoryBeforeResume: async () => {
+            if (!resolvedResume || modelImageSupport(options.model)) return;
+            await repairSdkSessionHistory({
+              sdkSessionId: resolvedResume,
+              cwd,
+              env: sessionEnv,
+            });
+          },
           options: (state) => ({
             ...sdkOptions,
             mcpServers: {
@@ -6091,6 +6211,30 @@ export async function sendToChat(
       });
       return false;
     }
+    // Refuse image attachments the chat's selected model cannot read, before
+    // they enter the prompt or the persisted history.
+    if (
+      images?.length &&
+      session.accountBinding &&
+      !loadAccountProfiles().modelAcceptsImages(session.accountBinding.accountId, session.model)
+    ) {
+      const failure = modelInputModalityFailure(randomUUID());
+      log.warn('Image attachments refused for a model without image input', {
+        code: failure.code,
+        stage: 'chat.send',
+        clientId,
+        ...(session.sessionId ? { sessionId: session.sessionId } : {}),
+        model: session.model,
+        ...providerFailureTelemetry(failure),
+      });
+      send(session.transport, {
+        type: 'error',
+        sessionId: session.sessionId,
+        error: failure.message,
+        providerFailure: failure,
+      });
+      return false;
+    }
     if (
       responses &&
       images?.length &&
@@ -6506,6 +6650,30 @@ export async function interruptChat(
         });
         return false;
       }
+    }
+    // Refuse image attachments the chat's selected model cannot read, before
+    // they enter the prompt or the persisted history.
+    if (
+      images?.length &&
+      session.accountBinding &&
+      !loadAccountProfiles().modelAcceptsImages(session.accountBinding.accountId, session.model)
+    ) {
+      const failure = modelInputModalityFailure(randomUUID());
+      log.warn('Image attachments refused for a model without image input', {
+        code: failure.code,
+        stage: 'chat.interrupt',
+        clientId,
+        ...(session.sessionId ? { sessionId: session.sessionId } : {}),
+        model: session.model,
+        ...providerFailureTelemetry(failure),
+      });
+      send(session.transport, {
+        type: 'error',
+        sessionId: session.sessionId,
+        error: failure.message,
+        providerFailure: failure,
+      });
+      return false;
     }
     const messageId = clientMsgId || `umsg-${Date.now()}-${randomUUID().slice(0, 8)}-interrupt`;
     if (replyToMessageId && !session.sessionId) throw Error('Reply conversation is unavailable');
