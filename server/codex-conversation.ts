@@ -2995,11 +2995,23 @@ export class CodexConversation {
   private recordQueueReason(reason: QueueReason) {
     for (const span of this.queueTimingSpans.values()) recordCommandQueueReason(span, reason);
   }
+  /** Classify a command's trigger without letting telemetry throw (S6). */
+  private safeTriggerKind(commandId: string): TurnTriggerKind | undefined {
+    if (!this.opts.turnTriggerKind) return undefined;
+    try {
+      return this.opts.turnTriggerKind(commandId);
+    } catch {
+      return 'unknown';
+    }
+  }
+
   /**
    * One provider response usage snapshot. Codex deltas are accounting
    * evidence: the span carries the running turn sum, the log line stays per
    * response, and updates after the turn span ended are recorded as late
-   * instead of silently dropped.
+   * instead of silently dropped. Late updates cannot be attributed to a
+   * command: the active command may already be the next one, so they log
+   * without command or trigger and never touch the ended span.
    */
   private handleResponseUsage(usage: CodexResponseUsage): void {
     // Reconnects replay the cumulative thread total; drop non-advancing
@@ -3016,8 +3028,8 @@ export class CodexConversation {
     const onActiveTurn = active?.span !== undefined && active.turnId === usage.turnId;
     let spanCounts: TurnUsageCounts | undefined;
     if (onActiveTurn && active?.span) {
-      const acc: TurnUsageCounts = { ...(active.usageObserved ?? { inputTokens: 0 }) };
-      acc.inputTokens += usage.inputTokens;
+      const acc: TurnUsageCounts = { ...(active.usageObserved ?? {}) };
+      acc.inputTokens = (acc.inputTokens ?? 0) + usage.inputTokens;
       if (usage.outputTokens !== undefined)
         acc.outputTokens = (acc.outputTokens ?? 0) + usage.outputTokens;
       if (usage.cacheReadTokens !== undefined)
@@ -3033,13 +3045,11 @@ export class CodexConversation {
       {
         runtime: 'codex',
         sessionId: this.opts.conversationId,
-        ...(active ? { commandId: active.command.id } : {}),
+        ...(onActiveTurn && active ? { commandId: active.command.id } : {}),
         ...(this.binding ? { accountId: this.binding.accountId } : {}),
         route: this.opts.route ?? 'chatgpt-subscription',
         ...(this.binding ? { model: this.binding.model } : {}),
-        ...(active && this.opts.turnTriggerKind
-          ? { triggerKind: this.opts.turnTriggerKind(active.command.id) }
-          : {}),
+        ...(onActiveTurn && active ? { triggerKind: this.safeTriggerKind(active.command.id) } : {}),
         turnId: usage.turnId,
         ...(!onActiveTurn ? { late: true } : {}),
       },
@@ -3072,8 +3082,11 @@ export class CodexConversation {
     span.setAttribute('mitzo.failure.category', failureCategory);
     // The provider sends no final usage watermark: a turn with no observed
     // response usage is absent (never zero), and a late update may still
-    // arrive after the span ended.
-    if (!this.active!.usageObserved) {
+    // arrive after the span ended. The per-response log lines are the
+    // authoritative record; the span carries only the responses observed
+    // before the turn ended. A dispatch failure never reached the provider,
+    // so it records no usage line at all rather than a false absent.
+    if (!this.active!.usageObserved && failureCategory !== 'dispatch') {
       recordTurnUsage(
         span,
         { status: 'absent' },
@@ -3084,9 +3097,7 @@ export class CodexConversation {
           ...(this.binding ? { accountId: this.binding.accountId } : {}),
           route: this.opts.route ?? 'chatgpt-subscription',
           ...(this.binding ? { model: this.binding.model } : {}),
-          ...(this.opts.turnTriggerKind
-            ? { triggerKind: this.opts.turnTriggerKind(this.active!.command.id) }
-            : {}),
+          triggerKind: this.safeTriggerKind(this.active!.command.id),
           ...(this.active!.turnId ? { turnId: this.active!.turnId } : {}),
         },
         this.turnUsageSessionKey,

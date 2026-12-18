@@ -18,10 +18,11 @@ const capturedSpanId = vi.hoisted(() => ({ id: undefined as string | undefined }
 const logger = vi.hoisted(() => ({
   // The log line must be written inside the turn span's trace context, so the
   // active span is captured at log time (imports resolve when the mock runs).
-  info: vi.fn(() => {
+  info: vi.fn((_message: string, _fields?: Record<string, unknown>) => {
     capturedSpanId.id = trace.getSpan(context.active())?.spanContext().spanId;
   }),
   warn: vi.fn(),
+  debug: vi.fn(),
 }));
 vi.mock('../logger.js', () => ({
   createLogger: () => logger,
@@ -107,13 +108,13 @@ describe('TurnUsageTracker (Anthropic-shaped usage)', () => {
     expect(zeroOnly.finish()).toEqual({ status: 'absent' });
   });
 
-  it('drops invalid usage fields instead of coercing them to zero', () => {
+  it('drops invalid usage fields and leaves unreported input absent, not zero', () => {
     const tracker = new TurnUsageTracker();
     tracker.seed({ input_tokens: -3, output_tokens: 'many', cache_read_input_tokens: 7.5 });
     tracker.overlay({ output_tokens: 12 });
     expect(tracker.finish()).toEqual({
       status: 'reported',
-      counts: { inputTokens: 0, outputTokens: 12 },
+      counts: { outputTokens: 12 },
     });
   });
 
@@ -312,13 +313,18 @@ describe('classifyTurnTrigger', () => {
     expect(classifyTurnTrigger('session-prompt:p1', lookups)).toBe('pr_watch');
     expect(classifyTurnTrigger('session-prompt:r1', lookups)).toBe('rotation');
     expect(classifyTurnTrigger('session-prompt:a1', lookups)).toBe('peer_message');
+    expect(classifyTurnTrigger('agent-message:m1', lookups)).toBe('peer_message');
     expect(classifyTurnTrigger('peer-1', lookups)).toBe('peer_message');
     expect(classifyTurnTrigger('collaboration:x', lookups)).toBe('collaboration');
     expect(classifyTurnTrigger('sdk-retry:abc', lookups)).toBe('retry');
-    expect(classifyTurnTrigger('plain-command', lookups)).toBe('other');
+    // Every command id outside the automated prefixes came from the operator.
+    expect(classifyTurnTrigger('plain-command', lookups)).toBe('user_message');
+    expect(classifyTurnTrigger(undefined, lookups)).toBe('user_message');
   });
 
-  it('reports unknown when a lookup fails', () => {
+  it('reports unknown when a session-prompt record or a lookup fails', () => {
+    // An automated id whose delivery record is gone is unknown, not user.
+    expect(classifyTurnTrigger('session-prompt:missing', lookups)).toBe('unknown');
     expect(
       classifyTurnTrigger('session-prompt:t1', {
         deliveryKind: () => {

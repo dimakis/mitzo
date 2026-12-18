@@ -2664,7 +2664,9 @@ it('sums per-response usage on the codex turn span and drops replays', async () 
   });
   expect(span.end).toHaveBeenCalledOnce();
   expect(span.attributes['mitzo.usage.status']).toBe('observed');
-  // A late update after the span ended stays a log-only observation.
+  // A late update after the span ended stays a log-only observation, and it
+  // cannot be attributed to a command: no trigger classification happens.
+  const classifiedCalls = turnTriggerKind.mock.calls.length;
   span.setAttribute.mockClear();
   callbacks.onNotification(
     'thread/tokenUsage/updated',
@@ -2672,6 +2674,7 @@ it('sums per-response usage on the codex turn span and drops replays', async () 
   );
   expect(span.end).toHaveBeenCalledOnce();
   expect(span.setAttribute).not.toHaveBeenCalled();
+  expect(turnTriggerKind).toHaveBeenCalledTimes(classifiedCalls);
   c.close();
   expect(span.end).toHaveBeenCalledOnce();
 });
@@ -2695,7 +2698,9 @@ it('records absent usage on a codex turn without any provider update', async () 
   vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
     name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
   );
-  const { c, callbacks } = await setup();
+  const { c, callbacks, conversationOptions } = await setup();
+  const turnTriggerKind = vi.fn(() => 'user_message' as const);
+  conversationOptions.turnTriggerKind = turnTriggerKind;
   await c.send({ id: 'absent-turn', prompt: 'private prompt' });
   callbacks.onNotification('turn/completed', {
     threadId: 'provider-thread',
@@ -2704,6 +2709,66 @@ it('records absent usage on a codex turn without any provider update', async () 
   expect(span.end).toHaveBeenCalledOnce();
   expect(span.attributes['mitzo.usage.status']).toBe('absent');
   expect(span.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+  expect(turnTriggerKind).toHaveBeenCalledWith('absent-turn');
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('records no usage line when dispatch failed before reaching the provider', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, rpc, callbacks } = await setup();
+  const request = rpc.request.getMockImplementation()!;
+  rpc.request.mockImplementation(async (method, params) => {
+    if (method === 'turn/start') throw new Error('lost native ACK');
+    return request(method, params);
+  });
+  await expect(c.send({ id: 'dispatch-failed', prompt: 'private prompt' })).rejects.toThrow(
+    'lost native ACK',
+  );
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.failure.category']).toBe('dispatch');
+  // Dispatch never reached the provider: no usage, so no absent line either.
+  expect(span.attributes['mitzo.usage.status']).toBeUndefined();
+  // The late observation stays log-only; the ended dispatch span is untouched.
+  span.setAttribute.mockClear();
+  callbacks.onNotification('thread/tokenUsage/updated', {
+    threadId: 'provider-thread',
+    turnId: 'turn-1',
+    tokenUsage: {
+      total: {
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 2,
+        reasoningOutputTokens: 0,
+        totalTokens: 12,
+      },
+      last: {
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 2,
+        reasoningOutputTokens: 0,
+        totalTokens: 12,
+      },
+    },
+  });
+  expect(span.setAttribute).not.toHaveBeenCalled();
   c.close();
   expect(span.end).toHaveBeenCalledOnce();
 });

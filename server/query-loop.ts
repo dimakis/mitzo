@@ -87,6 +87,10 @@ function endSubagentSpans(
     } | null;
     usageTracker: TurnUsageTracker;
     turnIndex: number;
+    /** The subagent's own model, never the parent's. */
+    model?: string;
+    /** Parent command attribution captured when the subagent turn started. */
+    attribution?: Readonly<Record<string, string>>;
   },
   statusCode: typeof SpanStatusCode.OK | typeof SpanStatusCode.ERROR,
   toolCompletion = 'subagent_ended',
@@ -451,6 +455,10 @@ async function _runQueryLoopInner(
       } | null;
       /** Provider-reported usage of the subagent's current turn span. */
       usageTracker: TurnUsageTracker;
+      /** The subagent's own model, never the parent's. */
+      model?: string;
+      /** Parent command attribution captured when the subagent turn started. */
+      attribution?: Readonly<Record<string, string>>;
       // OTel span hierarchy for subagent
       span: Span | null;
       turnSpan: Span | null;
@@ -558,11 +566,7 @@ async function _runQueryLoopInner(
         status,
         {
           sessionKey: turnUsageSessionKey,
-          meta: {
-            runtime: 'claude-sdk',
-            ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
-            ...(tokenModel ? { model: tokenModel } : {}),
-          },
+          meta: usageMeta(sub.model, sub.attribution),
         },
       );
       activeSubagents.delete(toolId);
@@ -866,9 +870,31 @@ async function _runQueryLoopInner(
       );
       messageState.clear();
       session.currentSnapshot = null;
-      // End turn span when message is fully flushed
-      endCurrentTurnSpan();
+      // Rendering-only flush. The turn span stays open: the SDK emits its
+      // normalized assistant envelope per content block, before the final
+      // message_delta usage, so the span ends at message_stop instead.
     }
+  }
+
+  /** Shared usage-log metadata for a parent or subagent model turn. */
+  function usageMeta(
+    model: string | undefined,
+    attributionSource?: Readonly<Record<string, string>>,
+  ): Omit<TurnUsageMeta, 'subagent' | 'turnIndex'> {
+    const attribution = attributionSource ?? currentTurnAttribution ?? {};
+    const commandId = attribution['mitzo.command.id'];
+    return {
+      runtime: 'claude-sdk',
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+      ...(commandId && commandId !== 'unknown' ? { commandId } : {}),
+      ...(attribution['mitzo.account.id'] && attribution['mitzo.account.id'] !== 'unknown'
+        ? { accountId: attribution['mitzo.account.id'] }
+        : {}),
+      ...(attribution['mitzo.route'] && attribution['mitzo.route'] !== 'unknown'
+        ? { route: attribution['mitzo.route'] }
+        : {}),
+      ...(model ? { model } : {}),
+    };
   }
 
   /** End the open parent turn span, recording its provider-reported usage. */
@@ -883,28 +909,14 @@ async function _runQueryLoopInner(
     if (tracker) {
       const attribution = currentTurnAttribution ?? {};
       const commandId = attribution['mitzo.command.id'];
-      // An owned session classifies from its command id; an unresolved owner
-      // is unknown; an interactive session has no command and was a user
-      // message by definition.
+      // An unselected command id ('unknown') or no attribution at all is an
+      // interactive turn; owned commands classify from their command id.
       const triggerKind: TurnTriggerKind =
         commandId && commandId !== 'unknown'
-          ? options?.turnTriggerLookups
-            ? classifyTurnTrigger(commandId, options.turnTriggerLookups)
-            : 'unknown'
-          : currentTurnAttribution
-            ? 'unknown'
-            : 'user_message';
+          ? classifyTurnTrigger(commandId, options?.turnTriggerLookups ?? {})
+          : 'user_message';
       const meta: TurnUsageMeta = {
-        runtime: 'claude-sdk',
-        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
-        ...(commandId && commandId !== 'unknown' ? { commandId } : {}),
-        ...(attribution['mitzo.account.id'] && attribution['mitzo.account.id'] !== 'unknown'
-          ? { accountId: attribution['mitzo.account.id'] }
-          : {}),
-        ...(attribution['mitzo.route'] && attribution['mitzo.route'] !== 'unknown'
-          ? { route: attribution['mitzo.route'] }
-          : {}),
-        ...(tokenModel ? { model: tokenModel } : {}),
+        ...usageMeta(tokenModel),
         triggerKind,
         turnIndex: currentTurnStartIndex,
       };
@@ -1610,6 +1622,10 @@ async function _runQueryLoopInner(
               const parentBlockId = toolIdToBlockId.get(parentToolUseId);
               const apiMsg = evt.message as Record<string, unknown> | undefined;
               const subagentMessageId = (apiMsg?.id as string | undefined) ?? `msg-${randomUUID()}`;
+              // Subagent turns report their own model; usage lines must never
+              // inherit the parent's.
+              const subagentModel =
+                typeof apiMsg?.model === 'string' && apiMsg.model ? apiMsg.model : undefined;
 
               if (parentBlockId && agentToolIds.has(parentToolUseId)) {
                 const parentMessageId = toolIdToMessageId.get(parentToolUseId);
@@ -1626,9 +1642,7 @@ async function _runQueryLoopInner(
                         existing.turnSpan,
                         usage,
                         {
-                          runtime: 'claude-sdk',
-                          ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
-                          ...(tokenModel ? { model: tokenModel } : {}),
+                          ...usageMeta(existing.model, existing.attribution),
                           turnIndex: existing.turnIndex,
                           subagent: true,
                         },
@@ -1639,6 +1653,8 @@ async function _runQueryLoopInner(
                     existing.turnSpan.end();
                   }
                   existing.usageTracker = new TurnUsageTracker();
+                  existing.model = subagentModel ?? existing.model;
+                  existing.attribution = currentTurnAttribution ?? undefined;
                   existing.turnIndex += 1;
                   existing.subagentMessageId = subagentMessageId;
                   existing.subagentBlockIdByIndex.clear();
@@ -1679,6 +1695,8 @@ async function _runQueryLoopInner(
                     subagentToolInputBuffers: new Map(),
                     usage: null,
                     usageTracker: new TurnUsageTracker(),
+                    model: subagentModel,
+                    attribution: currentTurnAttribution ?? undefined,
                     span: subagentSpan,
                     turnSpan: subTurnSpan,
                     turnIndex: 0,
@@ -2215,6 +2233,11 @@ async function _runQueryLoopInner(
             }
             turnBlockCount++;
             tryFlushMessageEnd(currentSession);
+          } else if (evt?.type === 'message_stop') {
+            // message_stop follows the final message_delta, so this is where
+            // the provider's usage is complete. Subagent streams end their own
+            // turn spans; nothing to do for child messages.
+            if (!msg.parent_tool_use_id) endCurrentTurnSpan();
           }
         } else if (msg.type === 'system') {
           const subtype = (msg as Record<string, unknown>).subtype;
@@ -2822,11 +2845,7 @@ async function _runQueryLoopInner(
                 : 'session_ended',
             {
               sessionKey: turnUsageSessionKey,
-              meta: {
-                runtime: 'claude-sdk',
-                ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
-                ...(tokenModel ? { model: tokenModel } : {}),
-              },
+              meta: usageMeta(sub.model, sub.attribution),
             },
           ),
         );

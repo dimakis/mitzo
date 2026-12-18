@@ -14,7 +14,8 @@ const log = createLogger('turn-usage');
 export type TurnUsageStatus = 'reported' | 'partial' | 'observed' | 'absent';
 
 export interface TurnUsageCounts {
-  inputTokens: number;
+  /** Absent when the provider reported no input-side fields at all. */
+  inputTokens?: number;
   outputTokens?: number;
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
@@ -79,9 +80,14 @@ function parseRawUsage(raw: unknown): RawUsage | undefined {
 }
 
 function counts(raw: RawUsage, includeOutput: boolean): TurnUsageCounts {
-  const inputTokens = (raw.input ?? 0) + (raw.cacheRead ?? 0) + (raw.cacheCreation ?? 0);
+  // Input tokens are inclusive: uncached input plus cached input. A provider
+  // that reported no input-side field at all leaves inputTokens absent rather
+  // than coercing it to zero.
+  const inputSide = raw.input ?? raw.cacheRead ?? raw.cacheCreation;
   return {
-    inputTokens,
+    ...(inputSide !== undefined
+      ? { inputTokens: (raw.input ?? 0) + (raw.cacheRead ?? 0) + (raw.cacheCreation ?? 0) }
+      : {}),
     ...(includeOutput && raw.output !== undefined ? { outputTokens: raw.output } : {}),
     ...(raw.cacheRead !== undefined ? { cacheReadTokens: raw.cacheRead } : {}),
     ...(raw.cacheCreation !== undefined ? { cacheCreationTokens: raw.cacheCreation } : {}),
@@ -128,18 +134,22 @@ export class TurnUsageTracker {
     if (!raw) return { status: 'absent' };
     if (this.sawDelta) {
       const values = counts(raw, true);
-      return (values.inputTokens || values.outputTokens) === 0
+      return (values.inputTokens ?? 0) === 0 && (values.outputTokens ?? 0) === 0
         ? { status: 'absent' }
         : { status: 'reported', counts: values };
     }
     // No completion delta: the start event's input side is real, but its output
     // count is an early seed, never a final charge.
     const partial = counts(raw, false);
-    return partial.inputTokens > 0 ? { status: 'partial', counts: partial } : { status: 'absent' };
+    return (partial.inputTokens ?? 0) > 0
+      ? { status: 'partial', counts: partial }
+      : { status: 'absent' };
   }
 }
 
 export interface CodexResponseUsage extends TurnUsageCounts {
+  /** Codex responses always report input tokens; parse rejects without them. */
+  inputTokens: number;
   /** Provider turn that produced this response. */
   turnId: string;
   /** Cumulative thread total, used to drop reconnect replays. */
@@ -205,7 +215,8 @@ export function recordTurnUsage(
       span.setAttribute('mitzo.usage.status', result.status);
       if (meta.sessionId) span.setAttribute('session.id', meta.sessionId);
       if (spanCounts) {
-        span.setAttribute('gen_ai.usage.input_tokens', spanCounts.inputTokens);
+        if (spanCounts.inputTokens !== undefined)
+          span.setAttribute('gen_ai.usage.input_tokens', spanCounts.inputTokens);
         if (spanCounts.outputTokens !== undefined)
           span.setAttribute('gen_ai.usage.output_tokens', spanCounts.outputTokens);
         if (spanCounts.cacheReadTokens !== undefined)
@@ -247,13 +258,18 @@ export interface TurnTriggerLookups {
   agentCommunicationCommand?: (commandId: string) => boolean;
 }
 
-/** Classify what woke a model turn from its command id. Never guesses. */
+/**
+ * Classify what woke a model turn from its command id. Never guesses: every
+ * command id that is not one of the automated prefixes came from the operator
+ * (`operator-command-id.ts`), so it classifies as a user message.
+ */
 export function classifyTurnTrigger(
   commandId: string | undefined,
   lookups: TurnTriggerLookups,
 ): TurnTriggerKind {
-  if (!commandId) return 'other';
+  if (!commandId) return 'user_message';
   if (commandId.startsWith('collaboration:')) return 'collaboration';
+  if (commandId.startsWith('agent-message:')) return 'peer_message';
   if (commandId.startsWith('sdk-retry:')) return 'retry';
   if (commandId.startsWith('session-prompt:')) {
     try {
@@ -262,15 +278,26 @@ export function classifyTurnTrigger(
       if (kind === 'pr-monitor') return 'pr_watch';
       if (kind === 'rotation') return 'rotation';
       if (kind === 'agent') return 'peer_message';
-      return kind === undefined ? 'other' : 'unknown';
-    } catch {
+      // The id is known to be automated; an unresolvable record is unknown.
+      return 'unknown';
+    } catch (cause) {
+      log.debug('session-prompt delivery lookup failed', {
+        code: 'turn_trigger_lookup_failed',
+        commandId,
+        err: String(cause),
+      });
       return 'unknown';
     }
   }
   try {
     if (lookups.agentCommunicationCommand?.(commandId)) return 'peer_message';
-  } catch {
+  } catch (cause) {
+    log.debug('agent communication command lookup failed', {
+      code: 'turn_trigger_lookup_failed',
+      commandId,
+      err: String(cause),
+    });
     return 'unknown';
   }
-  return 'other';
+  return 'user_message';
 }

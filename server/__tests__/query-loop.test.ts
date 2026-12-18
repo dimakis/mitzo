@@ -4633,6 +4633,79 @@ describe('runQueryLoop', () => {
       expect(turnUsageLogs.some((l) => l.level === 'warn')).toBe(false);
     });
 
+    it('keeps the turn span open past the per-block assistant envelope until message_stop', async () => {
+      // Real SDK 0.3.322 order: the normalized assistant envelope arrives per
+      // content block, before the final message_delta. The span must not end
+      // at the rendering flush or the completion usage is lost.
+      registry.setSessionId(clientId, 'sess-usage-order');
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: {
+                id: 'order-turn',
+                usage: {
+                  input_tokens: 90,
+                  cache_read_input_tokens: 10,
+                  cache_creation_input_tokens: 5,
+                  output_tokens: 2,
+                },
+              },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'text', text: '' },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'text_delta', text: 'Done.' },
+            },
+          },
+          { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+          {
+            type: 'assistant',
+            session_id: 'sess-usage-order',
+            message: {
+              id: 'order-turn',
+              content: [{ type: 'text', text: 'Done.' }],
+            },
+          },
+          {
+            type: 'stream_event',
+            event: { type: 'message_delta', usage: { output_tokens: 40 } },
+          },
+          { type: 'stream_event', event: { type: 'message_stop' } },
+          { type: 'result', session_id: 'sess-usage-order', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+      );
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 105,
+        'gen_ai.usage.output_tokens': 40,
+      });
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(1);
+      expect(lines[0].context).toMatchObject({
+        usageStatus: 'reported',
+        inputTokens: 105,
+        outputTokens: 40,
+      });
+    });
+
     it('classifies what woke the turn from its command id', async () => {
       await runQueryLoop(
         eventStream([
@@ -4662,6 +4735,70 @@ describe('runQueryLoop', () => {
       expect(line.context).toMatchObject({
         commandId: 'session-prompt:t1',
         triggerKind: 'timer',
+      });
+    });
+
+    it('classifies an owned session whose command was not selected as a user message', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'owned-unknown', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-owned-unknown', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'unknown' }),
+          turnTriggerLookups: {
+            deliveryKind: () => undefined,
+            agentCommunicationCommand: () => false,
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      expect(line.context).toMatchObject({
+        triggerKind: 'user_message',
+      });
+      expect(line.context).not.toHaveProperty('commandId');
+    });
+
+    it('classifies an operator-typed owned turn as a user message', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'owned-cmd', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-owned-cmd', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'cmd-42' }),
+          turnTriggerLookups: {
+            deliveryKind: () => undefined,
+            agentCommunicationCommand: () => false,
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      expect(line.context).toMatchObject({
+        commandId: 'cmd-42',
+        triggerKind: 'user_message',
       });
     });
 
@@ -4743,11 +4880,17 @@ describe('runQueryLoop', () => {
       expect(turnUsageLogs).toHaveLength(0);
     });
 
-    it('records subagent turn usage on the subagent turn span, not the parent', async () => {
+    it('records subagent turn usage with the subagent model on the subagent turn span', async () => {
       registry.setSessionId(clientId, 'sess-usage-5');
       await runQueryLoop(
         eventStream([
-          { type: 'stream_event', event: { type: 'message_start', message: { id: 'parent' } } },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'parent', model: 'claude-opus-5' },
+            },
+          },
           {
             type: 'stream_event',
             event: {
@@ -4761,7 +4904,11 @@ describe('runQueryLoop', () => {
             parent_tool_use_id: 'agent-call',
             event: {
               type: 'message_start',
-              message: { id: 'child', usage: { input_tokens: 20, output_tokens: 1 } },
+              message: {
+                id: 'child',
+                model: 'claude-haiku-5',
+                usage: { input_tokens: 20, output_tokens: 1 },
+              },
             },
           },
           {
@@ -4789,9 +4936,11 @@ describe('runQueryLoop', () => {
           l.context?.event === 'model_turn_usage' &&
           (l.context as Record<string, unknown>).subagent === true,
       );
+      // The subagent's own model, never the parent's.
       expect(line?.context).toMatchObject({
         runtime: 'claude-sdk',
         usageStatus: 'reported',
+        model: 'claude-haiku-5',
         inputTokens: 20,
         outputTokens: 5,
         turnIndex: 0,
