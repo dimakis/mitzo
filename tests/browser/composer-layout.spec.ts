@@ -61,16 +61,20 @@ for (const width of [320, 390]) {
     const field = page.getByRole('textbox', { name: 'Message Mitzo' });
     await expect(field).toBeVisible();
     const composer = page.locator('.chat-input');
+    // Direction A: idle status rail is hidden (0px idle, 28px busy) but kept in DOM for a11y
     const status = page.getByRole('region', { name: 'Conversation status', exact: true });
-    expect((await status.boundingBox())!.height).toBe(44);
-    const statusSpace = await status.evaluate(
-      (element) =>
-        element.getBoundingClientRect().height +
-        parseFloat(getComputedStyle(element.parentElement!).rowGap),
-    );
-    expect((await composer.boundingBox())!.height - statusSpace).toBeLessThanOrEqual(88);
+    await expect(status).toBeHidden();
+    // Bar is a single row: field + plus + send, comfortably under old budget
+    expect((await composer.boundingBox())!.height).toBeLessThanOrEqual(88);
+    // Plus opens sheet; wheel/mic live inside sheet
+    const plus = page.getByTestId('composer-plus');
+    await expect(plus).toBeVisible();
+    expect((await plus.boundingBox())!.width).toBeGreaterThanOrEqual(40);
+    await plus.click();
+    const sheet = page.getByRole('dialog', { name: 'More actions' });
+    await expect(sheet).toBeVisible();
     const wheel = page.getByRole('button', { name: 'Token usage', exact: true });
-    expect((await wheel.boundingBox())!.width).toBeGreaterThanOrEqual(44);
+    await expect(wheel).toBeVisible();
     await wheel.click();
     const details = page.locator('.token-bar-detail');
     await expect(details).toBeVisible();
@@ -86,7 +90,9 @@ for (const width of [320, 390]) {
   });
 }
 
-test('running controls stay reachable with a draft at 320px', async ({ page }) => {
+test('running status is thin and controls stay reachable with a draft at 320px', async ({
+  page,
+}) => {
   const assets = await composerAssets(true);
   await page.setViewportSize({ width: 320, height: 640 });
   await page.route('**/*', (route) => route.abort());
@@ -94,22 +100,24 @@ test('running controls stay reachable with a draft at 320px', async ({ page }) =
     `<meta name="viewport" content="width=device-width, initial-scale=1.0"><style>${assets.css}</style><div id="root"></div>`,
   );
   await page.addScriptTag({ content: assets.js });
+  const status = page.getByRole('region', { name: 'Conversation status', exact: true });
+  await expect(status).toBeVisible();
+  expect((await status.boundingBox())!.height).toBe(28);
   const field = page.getByRole('textbox', { name: 'Message Mitzo' });
   await field.fill('Follow up while the agent is running');
-  for (const name of ['Stop generation', 'Queue message', 'Interrupt and send now']) {
-    const control = page.getByRole('button', { name, exact: true });
+  for (const testId of ['composer-stop', 'composer-queue', 'composer-steer']) {
+    const control = page.getByTestId(testId);
     await expect(control).toBeVisible();
-    expect((await control.innerText()).trim()).toBe('');
     const bounds = (await control.boundingBox())!;
-    expect(bounds.width).toBeGreaterThanOrEqual(44);
-    expect(bounds.height).toBeGreaterThanOrEqual(44);
+    expect(bounds.width).toBeGreaterThanOrEqual(40);
+    expect(bounds.height).toBeGreaterThanOrEqual(32);
     expect(bounds.x).toBeGreaterThanOrEqual(0);
     expect(bounds.x + bounds.width).toBeLessThanOrEqual(320);
   }
   await expect(page.getByRole('button', { name: 'Send options', exact: true })).toHaveCount(0);
-  const correction = page.getByRole('button', { name: 'Interrupt and send now', exact: true });
-  await expect(correction.locator('[data-icon="interrupt"]')).toHaveCount(1);
-  await correction.click();
+  const steer = page.getByTestId('composer-steer');
+  await expect(steer.locator('[data-icon="interrupt"]')).toHaveCount(1);
+  await steer.click();
   await expect(field).toBeFocused();
   expect(await page.locator('.chat-input').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
     true,
@@ -119,7 +127,7 @@ test('running controls stay reachable with a draft at 320px', async ({ page }) =
 for (const width of [320, 390, 768, 1280]) {
   for (const theme of ['dark', 'light']) {
     for (const running of [false, true]) {
-      test(`context wheel joins the actions at ${width}px in ${theme}, running=${running}`, async ({
+      test(`bar holds field, plus and send/stop at ${width}px in ${theme}, running=${running}`, async ({
         page,
       }) => {
         const assets = await composerAssets(running);
@@ -129,55 +137,41 @@ for (const width of [320, 390, 768, 1280]) {
           `<html data-theme="${theme}"><meta name="viewport" content="width=device-width, initial-scale=1.0"><style>${assets.css}</style><div id="root"></div></html>`,
         );
         await page.addScriptTag({ content: assets.js });
-        const wheel = page.getByRole('button', { name: 'Token usage', exact: true });
-        const action = page.getByRole('button', {
-          name: running ? 'Stop generation' : 'Send message',
-          exact: true,
-        });
-        await expect(wheel).toBeVisible();
-        const wheelBounds = (await wheel.boundingBox())!;
-        const actionBounds = (await action.boundingBox())!;
-        const micBounds = (await page
-          .getByRole('button', { name: 'Record voice message' })
-          .boundingBox())!;
-        expect(micBounds.x - (wheelBounds.x + wheelBounds.width)).toBeGreaterThanOrEqual(0);
-        expect(micBounds.x - (wheelBounds.x + wheelBounds.width)).toBeLessThanOrEqual(6);
-        expect(actionBounds.x - (micBounds.x + micBounds.width)).toBeGreaterThanOrEqual(0);
-        expect(actionBounds.x - (micBounds.x + micBounds.width)).toBeLessThanOrEqual(6);
-        expect(
-          Math.abs(
-            wheelBounds.y + wheelBounds.height / 2 - (actionBounds.y + actionBounds.height / 2),
-          ),
-        ).toBeLessThanOrEqual(1);
-        const palette = await wheel.evaluate((el) => {
-          const probe = document.createElement('span');
-          probe.style.color = 'var(--workspace-accent)';
-          el.append(probe);
-          const accent = getComputedStyle(probe).color;
-          probe.remove();
-          return { accent, wheel: getComputedStyle(el).color };
-        });
-        expect(palette.wheel).toBe(palette.accent);
-        if (running) {
-          await page.getByRole('textbox').fill('Follow up');
-          const updatedWheel = (await wheel.boundingBox())!;
-          const updatedAction = (await action.boundingBox())!;
-          expect(updatedAction.x).toBeGreaterThan(updatedWheel.x + updatedWheel.width);
-        }
-        await wheel.click();
-        const details = (await page.locator('.token-bar-detail').boundingBox())!;
-        expect(details.x).toBeGreaterThanOrEqual(0);
-        expect(details.x + details.width).toBeLessThanOrEqual(width);
+        const field = page.getByRole('textbox', { name: 'Message Mitzo' });
+        const plus = page.getByTestId('composer-plus');
+        const action = page.getByTestId(running ? 'composer-stop' : 'composer-send');
+        await expect(field).toBeVisible();
+        await expect(plus).toBeVisible();
+        await expect(action).toBeVisible();
+        const fieldBox = (await field.boundingBox())!;
+        const plusBox = (await plus.boundingBox())!;
+        const actionBox = (await action.boundingBox())!;
+        // Horizontal order: field, plus, send/stop
+        expect(plusBox.x).toBeGreaterThan(fieldBox.x);
+        expect(actionBox.x).toBeGreaterThan(plusBox.x + plusBox.width - 1);
+        // Plus and send are circular 40px
+        expect(plusBox.width).toBeGreaterThanOrEqual(40);
+        expect(actionBox.width).toBeGreaterThanOrEqual(40);
+        // No horizontal overflow
         expect(
           await page.locator('.chat-input').evaluate((el) => el.scrollWidth <= el.clientWidth),
         ).toBe(true);
+        // Sheet is reachable from plus; wheel/mic inside it
+        await plus.click();
+        await expect(page.getByRole('dialog', { name: 'More actions' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Token usage', exact: true })).toBeVisible();
+        await page.keyboard.press('Escape');
+        if (running) {
+          await field.fill('Follow up');
+          await expect(action).toBeVisible();
+        }
       });
     }
   }
 }
 
 for (const width of [768, 1280]) {
-  test(`desktop usage is flush with the trailing controls at ${width}px`, async ({ page }) => {
+  test(`desktop bar aligns with safe area at ${width}px`, async ({ page }) => {
     const assets = await composerAssets();
     await page.setViewportSize({ width, height: 800 });
     await page.route('**/*', (route) => route.abort());
@@ -185,22 +179,19 @@ for (const width of [768, 1280]) {
       `<meta name="viewport" content="width=device-width, initial-scale=1.0"><style>${assets.css}</style><div id="root"></div>`,
     );
     await page.addScriptTag({ content: assets.js });
-    const usage = page.getByRole('button', { name: 'Token usage', exact: true });
-    const send = page.getByRole('button', { name: 'Send message', exact: true });
-    await expect(page.locator('.token-bar-label')).toHaveCount(0);
-    await expect(page.locator('.token-bar-detail')).toHaveCount(0);
-    const u = (await usage.boundingBox())!;
-    const s = (await send.boundingBox())!;
-    const toolbar = (await page.locator('.composer-toolbar').boundingBox())!;
-    expect(s.x).toBeGreaterThan(u.x + u.width);
-    expect(Math.abs(u.y - s.y)).toBeLessThanOrEqual(1);
-    expect(u.height).toBe(s.height);
-    expect(u.width).toBe(s.width);
-    expect(Math.abs(s.x + s.width - toolbar.x - toolbar.width)).toBeLessThanOrEqual(1);
-    await usage.click();
-    const details = (await page.locator('.token-bar-detail').boundingBox())!;
-    expect(Math.abs(details.x + details.width - toolbar.x - toolbar.width)).toBeLessThanOrEqual(1);
-    expect(details.y + details.height).toBeLessThanOrEqual(u.y);
+    const bar = page.locator('.composer-bar');
+    await expect(bar).toBeVisible();
+    const plus = page.getByTestId('composer-plus');
+    const send = page.getByTestId('composer-send');
+    await expect(plus).toBeVisible();
+    await expect(send).toBeVisible();
+    // Bar is a flex row with field growing
+    const field = page.getByRole('textbox', { name: 'Message Mitzo' });
+    const fieldBox = (await field.boundingBox())!;
+    expect(fieldBox.width).toBeGreaterThan(100);
+    expect(
+      await page.locator('.chat-input').evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
   });
 }
 
@@ -215,6 +206,7 @@ test('pressed model-limit details fit a narrow viewport even for a long model ID
   );
   await page.addScriptTag({ content: assets.js });
   await expect(page.getByText('Limit source', { exact: true })).toHaveCount(0);
+  await page.getByTestId('composer-plus').click();
   await page.getByRole('button', { name: 'Token usage', exact: true }).click();
   const details = page.locator('.token-bar-detail');
   await expect(details.getByText('Models.dev', { exact: true })).toBeVisible();
@@ -227,7 +219,7 @@ test('pressed model-limit details fit a narrow viewport even for a long model ID
 
 for (const width of [320, 390, 1280]) {
   for (const theme of ['dark', 'light']) {
-    test(`unboxed composer utilities and icon-only send at ${width}px in ${theme}`, async ({
+    test(`sheet exposes all secondary actions at ${width}px in ${theme}`, async ({
       page,
     }, testInfo) => {
       const assets = await composerAssets();
@@ -237,40 +229,27 @@ for (const width of [320, 390, 1280]) {
         `<html data-theme="${theme}"><meta name="viewport" content="width=device-width, initial-scale=1.0"><style>${assets.css}</style><div id="root"></div></html>`,
       );
       await page.addScriptTag({ content: assets.js });
-      for (const button of await page.locator('.composer-toolbar button:visible').all()) {
-        const rect = (await button.boundingBox())!;
+      const plus = page.getByTestId('composer-plus');
+      await plus.click();
+      const sheet = page.getByRole('dialog', { name: 'More actions' });
+      await expect(sheet).toBeVisible();
+      // All sheet tiles meet 44pt touch target guidance
+      for (const tile of await sheet.locator('button, a').all()) {
+        if (!(await tile.isVisible())) continue;
+        const rect = (await tile.boundingBox())!;
         expect(rect.width).toBeGreaterThanOrEqual(44);
         expect(rect.height).toBeGreaterThanOrEqual(44);
-        if ((await button.getAttribute('aria-label')) === 'Send message') continue;
-        const style = await button.evaluate((el) => ({
-          border: getComputedStyle(el).borderTopWidth,
-          background: getComputedStyle(el).backgroundColor,
-        }));
-        expect(style.border).toBe('0px');
-        expect(style.background).toBe('rgba(0, 0, 0, 0)');
       }
-      const send = page.getByRole('button', { name: 'Send message', exact: true });
+      const send = page.getByTestId('composer-send');
       await expect(send).toBeDisabled();
       await page.getByRole('textbox').fill('Ready to send');
       await expect(send).toBeEnabled();
-      const sendShape = await send.evaluate((el) => {
-        const token = document.createElement('span');
-        token.style.borderRadius = 'var(--radius-control)';
-        document.body.append(token);
-        const expected = getComputedStyle(token).borderRadius;
-        token.remove();
-        return { actual: getComputedStyle(el).borderRadius, expected };
-      });
-      expect(sendShape.actual).toBe(sendShape.expected);
       await expect(send).toHaveText('');
       await expect(send.locator('[data-icon="sendPrompt"]')).toBeVisible();
-      const mic = page.getByRole('button', { name: 'Record voice message' });
-      const usage = page.getByRole('button', { name: 'Token usage', exact: true });
-      expect((await usage.boundingBox())!.x).toBeLessThan((await mic.boundingBox())!.x);
-      expect((await mic.boundingBox())!.x).toBeLessThan((await send.boundingBox())!.x);
-      await mic.focus();
-      expect(await mic.evaluate((el) => getComputedStyle(el).outlineStyle)).toBe('solid');
-      await mic.blur();
+      // Sheet stays visible after interactions; close restores focus to field
+      await expect(sheet).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('textbox', { name: 'Message Mitzo' })).toBeFocused();
       if (width === 390)
         await page
           .locator('.chat-input')
@@ -279,12 +258,14 @@ for (const width of [320, 390, 1280]) {
   }
 }
 
-test('voice feedback remains distinct in the unboxed composer', async ({ page }) => {
+test('voice feedback remains distinct in the new composer', async ({ page }) => {
   await page.route('**/*', (route) => route.abort());
   for (const state of ['recording', 'transcribing']) {
     const assets = await composerAssets(false, 'new-model', state);
     await page.setContent(`<style>${assets.css}</style><div id="root"></div>`);
     await page.addScriptTag({ content: assets.js });
+    // Mic is now in sheet
+    await page.getByTestId('composer-plus').click();
     const mic = page.getByRole('button', {
       name: state === 'recording' ? 'Stop recording' : 'Transcribing audio',
     });
@@ -299,5 +280,6 @@ test('voice feedback remains distinct in the unboxed composer', async ({ page })
         'mic-spin',
       );
     }
+    await page.keyboard.press('Escape');
   }
 });

@@ -30,3 +30,6 @@ docs/design/background-task-ui/original-proposal.md
 
 # Frozen Telos acceptance provenance; preserve recorded evidence byte hashes.
 docs/evidence/telos-s9/integrated-candidate/
+
+# Compact composer mockup is immutable approved reference; ledger verifies original SHA256.
+mockups/composer-compact/v001.html

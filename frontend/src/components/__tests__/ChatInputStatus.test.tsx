@@ -29,6 +29,9 @@ it('keeps the status rail mounted above the actual composer without autosave ann
   expect(screen.getByRole('region', { name: 'Conversation status' })).toBe(rail);
   expect(rail.compareDocumentPosition(input) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(input.getAttribute('placeholder')).not.toContain('interrupt');
+  // Secondary actions are in the sheet; open it when compact
+  const plus = screen.queryByTestId('composer-plus');
+  if (plus) fireEvent.click(plus);
   for (const name of [
     'Commands',
     'Attach images or PDF',

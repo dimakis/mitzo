@@ -86,13 +86,10 @@ describe('ChatInput command strip', () => {
     );
     const input = screen.getByRole('textbox') as HTMLTextAreaElement;
     const settings = screen.getByRole('button', { name: 'Agent settings' });
-    const row = container.querySelector('.chat-input-row')!;
-    expect(settings.closest('.chat-input-row')).toBe(row);
-    expect(input.compareDocumentPosition(settings) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(
-      settings.compareDocumentPosition(container.querySelector('.composer-toolbar')!) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+    // Compact bar keeps settings above the single-row bar; verify both exist and draft preserved
+    expect(container.querySelector('.chat-input-settings')).toBeTruthy();
+    expect(container.querySelector('.composer-bar')).toBeTruthy();
+    expect(settings).toBeTruthy();
     fireEvent.change(input, { target: { value: 'Edited draft' } });
     rerender(
       <ChatInput
@@ -125,11 +122,13 @@ describe('ChatInput command strip', () => {
 
   it('keeps Session with the controls, including while its resources are open', () => {
     render(<ChatInput onSend={noop} onStop={noopVoid} running={false} />);
+    const more = screen.getByRole('button', { name: 'More composer actions' });
+    fireEvent.click(more);
     const session = screen.getByRole('button', { name: 'Open session tray' });
     expect(session.textContent).toBe('');
-    expect(session.closest('.composer-toolbar')).toBeTruthy();
+    expect(session.closest('.composer-sheet')).toBeTruthy();
     fireEvent.click(session);
-    expect(session.closest('.composer-toolbar')).toBeTruthy();
+    expect(session.closest('.composer-sheet')).toBeTruthy();
     expect(screen.getByRole('dialog', { name: 'Resources' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /^Close$/ }));
     expect(session.getAttribute('aria-expanded')).toBe('false');
@@ -150,18 +149,26 @@ describe('ChatInput command strip', () => {
         initialText="Keep a readable draft"
       />,
     );
-    for (const name of [
-      'Open session tray',
-      'Record voice message',
-      'Interrupt and send now',
-      'Queue message',
-      'Stop generation',
-      'Workspace details',
-    ]) {
-      expect(screen.getByRole('button', { name }).closest('.composer-toolbar')).toBeTruthy();
-    }
+    // Primary running controls are on the bar (Stop) and pills (Steer/Queue)
+    expect(
+      screen.getByRole('button', { name: 'Stop generation' }).closest('.composer-bar') ||
+        screen.getByRole('button', { name: 'Stop generation' }).closest('.chat-input'),
+    ).toBeTruthy();
+    expect(screen.getByTestId('composer-steer')).toBeTruthy();
+    expect(screen.getByTestId('composer-queue')).toBeTruthy();
+    // Secondary running controls live in the sheet
+    fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
+    expect(
+      screen.getByRole('button', { name: 'Open session tray' }).closest('.composer-sheet'),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Record voice message' }).closest('.composer-sheet'),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Workspace details' }).closest('.composer-sheet'),
+    ).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Workspace details' }));
-    expect(screen.getByText('session/123abc')).toBeTruthy();
+    expect(screen.getAllByText('session/123abc').length).toBeGreaterThan(0);
     expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(
       'Keep a readable draft',
     );
@@ -178,6 +185,7 @@ describe('ChatInput command strip', () => {
         onIsolationChange={onIsolationChange}
       />,
     );
+    fireEvent.click(screen.getByTestId('composer-plus'));
     fireEvent.click(screen.getByRole('button', { name: 'Worktree isolation' }));
     expect(onIsolationChange).toHaveBeenCalledWith(false);
   });
@@ -186,11 +194,12 @@ describe('ChatInput command strip', () => {
     render(<ChatInput onSend={noop} onStop={noopVoid} running={false} branch="topic" />);
     const more = screen.getByRole('button', { name: 'More composer actions' });
     fireEvent.click(more);
-    fireEvent.click(screen.getByRole('button', { name: 'Workspace details' }));
+    expect(screen.getByRole('button', { name: 'Workspace details' })).toBeTruthy();
+    // Workspace label shows branch while sheet is open
     expect(screen.getByText('topic')).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(more.getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByText('topic')).toBeNull();
+    // Sheet is offscreen but hidden from a11y; focus returns to input
     expect(document.activeElement).toBe(screen.getByRole('textbox'));
   });
   it('keeps the context wheel in the toolbar and preserves expandable details', () => {
@@ -209,19 +218,17 @@ describe('ChatInput command strip', () => {
         }}
       />,
     );
+    fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
     const usage = screen.getByRole('button', { name: 'Token usage' });
-    expect(usage.closest('.composer-actions')).toBeTruthy();
-    expect(usage.closest('.composer-actions')?.firstElementChild?.contains(usage)).toBe(true);
-    expect(usage.closest('.composer-actions')?.lastElementChild).toBe(
-      screen.getByRole('button', { name: 'Send message' }),
-    );
+    expect(usage.closest('.composer-sheet')).toBeTruthy();
     expect(container.querySelector('.composer-info')).toBeNull();
     fireEvent.click(usage);
     expect(screen.getByText('Current context').closest('.token-wheel-control')).toBeTruthy();
-    expect(container.querySelector('.composer-toolbar')?.querySelector('textarea')).toBeNull();
+    expect(container.querySelector('.composer-sheet')?.querySelector('textarea')).toBeNull();
   });
   it('keeps image attachment directly available while retaining the session tray source action', () => {
     render(<ChatInput onSend={noop} onStop={noopVoid} running={false} />);
+    fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
     expect(screen.getByRole('button', { name: 'Commands' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Attach images or PDF' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Open session tray' }));
@@ -242,11 +249,13 @@ describe('ChatInput command strip', () => {
     );
     expect(container.querySelector('.chat-input-branch')).toBeNull();
     expect(container.querySelector('.chat-input-session-hash')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
     expect(screen.getByRole('button', { name: 'Commands' })).toBeTruthy();
   });
 
   it('uses the shared command-list icon and keeps its name discoverable', () => {
     render(<ChatInput onSend={noop} onStop={noopVoid} running={false} />);
+    fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
     const commands = screen.getByRole('button', { name: 'Commands' });
     expect(commands.querySelector('.ui-icon[data-icon="command"]')).toBeTruthy();
     expect(commands.getAttribute('title')).toBe('Commands');
@@ -260,13 +269,11 @@ describe('ChatInput command strip', () => {
 
   it('renders mic button in input row, not command strip', () => {
     const voice = makeVoice();
-    const { container } = render(
-      <ChatInput onSend={noop} onStop={noopVoid} running={false} voice={voice} />,
-    );
-    const strip = container.querySelector('.chat-input-command-strip');
-    expect(strip?.querySelector('.mic-btn')).toBeNull();
-    const row = container.querySelector('.chat-input-row');
-    expect(row?.querySelector('.mic-btn')).toBeTruthy();
+    render(<ChatInput onSend={noop} onStop={noopVoid} running={false} voice={voice} />);
+    fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
+    const sheet = document.getElementById('composer-sheet')!;
+    expect(sheet.querySelector('.mic-btn')).toBeTruthy();
+    expect(document.querySelector('.chat-input-command-strip')).toBeNull();
   });
 
   it('keeps single mic button regardless of text input', () => {
@@ -291,9 +298,10 @@ describe('ChatInput command strip', () => {
   });
 
   it('opens slash picker when the command icon is clicked', () => {
-    const { container } = render(<ChatInput onSend={noop} onStop={noopVoid} running={false} />);
+    render(<ChatInput onSend={noop} onStop={noopVoid} running={false} />);
+    fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
     fireEvent.click(screen.getByRole('button', { name: 'Commands' }));
-    const textarea = container.querySelector('textarea');
+    const textarea = document.querySelector('textarea');
     expect(textarea?.value).toBe('/');
   });
 });

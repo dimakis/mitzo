@@ -63,15 +63,19 @@ it('opens the named command picker without destroying a draft', () => {
   render(<ChatInput onSend={() => true} onStop={vi.fn()} running={false} />);
   const input = screen.getByRole('textbox');
   fireEvent.change(input, { target: { value: 'Keep this draft' } });
+  fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
   fireEvent.click(screen.getByRole('button', { name: 'Commands' }));
   expect(screen.getByText('Available commands')).toBeTruthy();
   expect((input as HTMLTextAreaElement).value).toBe('Keep this draft');
 });
 
 it('keeps the command action named while allowing its desktop label to collapse on mobile', () => {
-  const { container } = render(<ChatInput onSend={() => true} onStop={vi.fn()} running={false} />);
+  render(<ChatInput onSend={() => true} onStop={vi.fn()} running={false} />);
+  fireEvent.click(screen.getByRole('button', { name: 'More composer actions' }));
   expect(screen.getByRole('button', { name: 'Commands' })).toBeTruthy();
-  expect(container.querySelector('.chat-input-command-label')?.textContent).toBe('Commands');
+  expect(
+    screen.getByRole('button', { name: 'Commands' }).querySelector('.sheet-label')?.textContent,
+  ).toBe('Slash');
 });
 
 it('labels the stop action and preserves its behavior', () => {

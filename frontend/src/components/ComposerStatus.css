@@ -12,6 +12,19 @@
   font-size: var(--text-xs);
   white-space: nowrap;
 }
+.chat-input--bar .composer-status {
+  height: 28px;
+  min-height: 28px;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-border);
+  font-size: 11px;
+}
+.chat-input--bar .composer-status .composer-status-details {
+  min-width: 28px;
+  min-height: 28px;
+}
 .composer-status .composer-status-agents {
   display: flex;
   align-items: center;
@@ -132,4 +145,12 @@
   position: static;
   width: auto;
   max-width: none;
+}
+
+.chat-input--bar .composer-status[data-tone='warning'],
+.chat-input--bar .composer-status[data-tone='danger'] {
+  height: auto;
+  min-height: 28px;
+  flex-wrap: wrap;
+  padding-block: 4px;
 }
