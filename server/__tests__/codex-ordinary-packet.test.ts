@@ -146,6 +146,7 @@ describe('ordinary Codex host packet serialization', () => {
       model: 'offline',
       prompt: 'Original request',
       additionalContext: {},
+      modelImages: true,
     };
     expect(codexTurnStartParams(base)).toEqual({
       threadId: 'thread',
