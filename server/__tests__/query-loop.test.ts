@@ -37,6 +37,9 @@ const persistenceWarning = vi.hoisted(() => ({ cause: undefined as Error | undef
 const queryLoopLogs = vi.hoisted(
   () => [] as { level: string; message: string; context?: Record<string, unknown> }[],
 );
+const turnUsageLogs = vi.hoisted(
+  () => [] as { level: string; message: string; context?: Record<string, unknown> }[],
+);
 vi.mock('../logger.js', async (original) => {
   const module = await original<typeof import('../logger.js')>();
   return {
@@ -47,10 +50,12 @@ vi.mock('../logger.js', async (original) => {
         ...logger,
         info(message: string, context?: Record<string, unknown>) {
           if (name === 'query-loop') queryLoopLogs.push({ level: 'info', message, context });
+          if (name === 'turn-usage') turnUsageLogs.push({ level: 'info', message, context });
           logger.info(message, context);
         },
         warn(message: string, context?: Record<string, unknown>) {
           if (name === 'query-loop') queryLoopLogs.push({ level: 'warn', message, context });
+          if (name === 'turn-usage') turnUsageLogs.push({ level: 'warn', message, context });
           if (
             name === 'query-loop' &&
             message === 'Claude native persistence was not confirmed' &&
@@ -4566,6 +4571,439 @@ describe('runQueryLoop', () => {
       expect(resultEvent!.attributes!['tool.id']).toBe('tool-2');
       expect(resultEvent!.attributes!['tool.result']).toBe('file contents here');
       expect(resultEvent!.attributes!['tool.is_error']).toBe(false);
+    });
+  });
+
+  describe('model turn usage telemetry', () => {
+    beforeEach(() => {
+      recordedSpans.length = 0;
+      turnUsageLogs.length = 0;
+    });
+
+    it('records provider-reported usage on the turn span and one log line', async () => {
+      registry.setSessionId(clientId, 'sess-usage-1');
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: {
+                id: 'usage-turn',
+                usage: {
+                  input_tokens: 90,
+                  cache_read_input_tokens: 10,
+                  cache_creation_input_tokens: 5,
+                  output_tokens: 2,
+                },
+              },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: { type: 'message_delta', usage: { output_tokens: 40 } },
+          },
+          { type: 'result', session_id: 'sess-usage-1', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
+      );
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 105,
+        'gen_ai.usage.output_tokens': 40,
+        'gen_ai.usage.cache_read_tokens': 10,
+        'gen_ai.usage.cache_creation_tokens': 5,
+        'session.id': 'sess-usage-1',
+      });
+      expect(turn.ended).toBe(true);
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(1);
+      expect(lines[0].context).toMatchObject({
+        runtime: 'claude-sdk',
+        sessionId: 'sess-usage-1',
+        usageStatus: 'reported',
+        inputTokens: 105,
+        outputTokens: 40,
+        turnIndex: 0,
+        // No attribution at all is not proof of an operator turn.
+        triggerKind: 'unknown',
+      });
+      expect(turnUsageLogs.some((l) => l.level === 'warn')).toBe(false);
+    });
+
+    it('ends the turn span at message_delta for harness streams without message_stop', async () => {
+      // Harness-backed runtimes (Responses, Gemini, adviser replay) never emit
+      // message_stop; their parent message_delta is terminal and must close
+      // the span promptly with the completion usage, not at the next command.
+      registry.setSessionId(clientId, 'sess-usage-harness');
+      let spanEndedBeforeResult = false;
+      async function* harnessStream() {
+        yield {
+          type: 'stream_event',
+          event: {
+            type: 'message_start',
+            message: { id: 'harness-turn', usage: { input_tokens: 50, output_tokens: 1 } },
+          },
+        };
+        yield {
+          type: 'stream_event',
+          event: { type: 'message_delta', usage: { output_tokens: 20 } },
+        };
+        spanEndedBeforeResult = recordedSpans.find((s) => s.name === 'turn')?.ended === true;
+        yield { type: 'result', session_id: 'sess-usage-harness', is_error: false };
+      }
+      await runQueryLoop(
+        harnessStream(),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'openai-responses' },
+      );
+      expect(spanEndedBeforeResult).toBe(true);
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 50,
+        'gen_ai.usage.output_tokens': 20,
+      });
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      // The runtime label comes from the call site, not a claude-sdk default.
+      expect(line.context).toMatchObject({
+        runtime: 'openai-responses',
+        usageStatus: 'reported',
+        inputTokens: 50,
+        outputTokens: 20,
+      });
+    });
+
+    it('keeps the turn span open past the per-block assistant envelope until the completion delta', async () => {
+      // Real SDK 0.3.322 order: the normalized assistant envelope arrives per
+      // content block, before the final message_delta. The span must not end
+      // at the rendering flush or the completion usage is lost; it ends at the
+      // parent message_delta, with message_stop as an idempotent backstop.
+      registry.setSessionId(clientId, 'sess-usage-order');
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: {
+                id: 'order-turn',
+                usage: {
+                  input_tokens: 90,
+                  cache_read_input_tokens: 10,
+                  cache_creation_input_tokens: 5,
+                  output_tokens: 2,
+                },
+              },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'text', text: '' },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_delta',
+              index: 0,
+              delta: { type: 'text_delta', text: 'Done.' },
+            },
+          },
+          { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+          {
+            type: 'assistant',
+            session_id: 'sess-usage-order',
+            message: {
+              id: 'order-turn',
+              content: [{ type: 'text', text: 'Done.' }],
+            },
+          },
+          {
+            type: 'stream_event',
+            event: { type: 'message_delta', usage: { output_tokens: 40 } },
+          },
+          { type: 'stream_event', event: { type: 'message_stop' } },
+          { type: 'result', session_id: 'sess-usage-order', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+      );
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 105,
+        'gen_ai.usage.output_tokens': 40,
+      });
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(1);
+      expect(lines[0].context).toMatchObject({
+        usageStatus: 'reported',
+        inputTokens: 105,
+        outputTokens: 40,
+      });
+    });
+
+    it('classifies what woke the turn from its command id', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'trigger-turn', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-trigger', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'session-prompt:t1' }),
+          turnTriggerLookups: {
+            deliveryKind: (id) => (id === 'session-prompt:t1' ? ('timer' as const) : undefined),
+            agentCommunicationCommand: (id) => id === 'peer-1',
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      expect(line.context).toMatchObject({
+        commandId: 'session-prompt:t1',
+        triggerKind: 'timer',
+      });
+    });
+
+    it('reports unknown for an owned session whose command was not selected', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'owned-unknown', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-owned-unknown', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'unknown' }),
+          turnTriggerLookups: {
+            deliveryKind: () => undefined,
+            agentCommunicationCommand: () => false,
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      // An unselected command id is not proof of an operator turn.
+      expect(line.context).toMatchObject({
+        triggerKind: 'unknown',
+      });
+      expect(line.context).not.toHaveProperty('commandId');
+    });
+
+    it('classifies an operator-typed owned turn as a user message', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'owned-cmd', usage: { input_tokens: 10, output_tokens: 1 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-owned-cmd', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        {
+          turnTraceAttributes: () => ({ 'mitzo.command.id': 'cmd-42' }),
+          turnTriggerLookups: {
+            deliveryKind: () => undefined,
+            agentCommunicationCommand: () => false,
+          },
+        },
+      );
+      const line = turnUsageLogs.find((l) => l.context?.event === 'model_turn_usage')!;
+      expect(line.context).toMatchObject({
+        commandId: 'cmd-42',
+        triggerKind: 'user_message',
+      });
+    });
+
+    it('marks a turn that fails before completion as partial', async () => {
+      registry.setSessionId(clientId, 'sess-usage-2');
+      async function* failingStream() {
+        yield {
+          type: 'stream_event',
+          event: {
+            type: 'message_start',
+            message: { id: 'partial-turn', usage: { input_tokens: 80, output_tokens: 1 } },
+          },
+        };
+        throw Error('offline-provider-failure');
+      }
+      await runQueryLoop(failingStream(), clientId, registry, abortController);
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes).toMatchObject({
+        'mitzo.usage.status': 'partial',
+        'gen_ai.usage.input_tokens': 80,
+      });
+      expect(turn.attributes['gen_ai.usage.output_tokens']).toBeUndefined();
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(1);
+      expect(lines[0].context).toMatchObject({ usageStatus: 'partial', inputTokens: 80 });
+    });
+
+    it('warns about absent usage once per session across turns without usage', async () => {
+      registry.setSessionId(clientId, 'sess-usage-3');
+      await runQueryLoop(
+        eventStream([
+          { type: 'stream_event', event: { type: 'message_start', message: { id: 'no-usage-a' } } },
+          { type: 'result', session_id: 'sess-usage-3', is_error: false },
+          { type: 'stream_event', event: { type: 'message_start', message: { id: 'no-usage-b' } } },
+          { type: 'result', session_id: 'sess-usage-3', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
+      );
+      const turns = recordedSpans.filter((s) => s.name === 'turn');
+      expect(turns).toHaveLength(2);
+      for (const turn of turns) {
+        expect(turn.attributes['mitzo.usage.status']).toBe('absent');
+        expect(turn.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+      }
+      const lines = turnUsageLogs.filter((l) => l.context?.event === 'model_turn_usage');
+      expect(lines).toHaveLength(2);
+      const warns = turnUsageLogs.filter((l) => l.level === 'warn');
+      expect(warns).toHaveLength(1);
+      expect(warns[0].context).toMatchObject({
+        code: 'provider_turn_usage_absent',
+        stage: 'turn_usage',
+        runtime: 'claude-sdk',
+        sessionId: 'sess-usage-3',
+      });
+    });
+
+    it('records nothing for renderer-only synthetic turns', async () => {
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            renderer_only: true,
+            event: {
+              type: 'message_start',
+              message: { id: 'synthetic', usage: { input_tokens: 0, output_tokens: 0 } },
+            },
+          },
+          { type: 'result', session_id: 'sess-usage-4', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+      );
+      const turn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(turn.attributes['mitzo.usage.status']).toBeUndefined();
+      expect(turn.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+      expect(turnUsageLogs).toHaveLength(0);
+    });
+
+    it('records subagent turn usage with the subagent model on the subagent turn span', async () => {
+      registry.setSessionId(clientId, 'sess-usage-5');
+      await runQueryLoop(
+        eventStream([
+          {
+            type: 'stream_event',
+            event: {
+              type: 'message_start',
+              message: { id: 'parent', model: 'claude-opus-5' },
+            },
+          },
+          {
+            type: 'stream_event',
+            event: {
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'tool_use', name: 'Agent', id: 'agent-call' },
+            },
+          },
+          {
+            type: 'stream_event',
+            parent_tool_use_id: 'agent-call',
+            event: {
+              type: 'message_start',
+              message: {
+                id: 'child',
+                model: 'claude-haiku-5',
+                usage: { input_tokens: 20, output_tokens: 1 },
+              },
+            },
+          },
+          {
+            type: 'stream_event',
+            parent_tool_use_id: 'agent-call',
+            event: { type: 'message_delta', usage: { output_tokens: 5 } },
+          },
+          { type: 'result', session_id: 'sess-usage-5', is_error: false },
+        ]),
+        clientId,
+        registry,
+        abortController,
+        undefined,
+        undefined,
+        { usageRuntime: 'claude-sdk' },
+      );
+      const subagentTurn = recordedSpans.find((s) => s.name === 'subagent.turn')!;
+      expect(subagentTurn.attributes).toMatchObject({
+        'mitzo.usage.status': 'reported',
+        'gen_ai.usage.input_tokens': 20,
+        'gen_ai.usage.output_tokens': 5,
+      });
+      const parentTurn = recordedSpans.find((s) => s.name === 'turn')!;
+      expect(parentTurn.attributes['mitzo.usage.status']).toBe('absent');
+      expect(parentTurn.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+      const line = turnUsageLogs.find(
+        (l) =>
+          l.context?.event === 'model_turn_usage' &&
+          (l.context as Record<string, unknown>).subagent === true,
+      );
+      // The subagent's own model, never the parent's.
+      expect(line?.context).toMatchObject({
+        runtime: 'claude-sdk',
+        usageStatus: 'reported',
+        model: 'claude-haiku-5',
+        inputTokens: 20,
+        outputTokens: 5,
+        turnIndex: 0,
+      });
     });
   });
 

@@ -457,6 +457,20 @@ export class SessionPromptStore {
     if (!row) throw new SessionPromptError('Message not found', 404);
     return JSON.parse(row.data) as SessionPromptDelivery;
   }
+  /** The delivery kind behind a `session-prompt:` command id, or undefined.
+   * Never throws: trigger classification degrades to unknown, not failure. */
+  deliveryKindForCommand(commandId: string): SessionPromptDelivery['kind'] | undefined {
+    if (!commandId.startsWith('session-prompt:')) return undefined;
+    const id = commandId.slice('session-prompt:'.length);
+    const row = this.db.prepare('SELECT data FROM session_prompt_deliveries WHERE id=?').get(id) as
+      JsonRow | undefined;
+    if (!row) return undefined;
+    try {
+      return (JSON.parse(row.data) as SessionPromptDelivery).kind;
+    } catch {
+      return undefined;
+    }
+  }
   message(
     raw: unknown,
     auth: AuthSession,

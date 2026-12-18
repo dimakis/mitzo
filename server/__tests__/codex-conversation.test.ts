@@ -19,6 +19,7 @@ import { revokeAuthSession } from '../auth.js';
 import { reportRetainedRuntimeFailure } from '../retained-runtime-failure.js';
 import { SessionRuntimeError } from '../session-runtime-error.js';
 import * as runtimeDiagnostics from '../codex-runtime-diagnostics.js';
+import * as turnUsageTelemetry from '../turn-usage-telemetry.js';
 import { codexRuntimeDiagnostic } from '../codex-runtime-diagnostics.js';
 import { codexRolloverHistory, codexRolloverSources } from '../codex-rollover-context.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -2596,6 +2597,346 @@ it.each([
     expect(span.end).toHaveBeenCalledOnce();
   },
 );
+
+it('sums per-response usage on the codex turn span and drops replays', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks, conversationOptions } = await setup();
+  const turnTriggerKind = vi.fn(() => 'timer' as const);
+  conversationOptions.turnTriggerKind = turnTriggerKind;
+  await c.send({ id: 'usage-turn', prompt: 'private prompt' });
+  expect(span.attributes['session.id']).toBe('app');
+  const usage = (last: Record<string, number>, totalTokens: number) => ({
+    threadId: 'provider-thread',
+    turnId: 'turn-1',
+    tokenUsage: {
+      total: {
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        outputTokens: 30,
+        reasoningOutputTokens: 5,
+        totalTokens,
+      },
+      last,
+    },
+  });
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 40, cachedInputTokens: 15, outputTokens: 12, totalTokens: 52 }, 130),
+  );
+  expect(span.attributes['mitzo.usage.status']).toBe('observed');
+  expect(turnTriggerKind).toHaveBeenCalledWith('usage-turn');
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBe(40);
+  expect(span.attributes['gen_ai.usage.output_tokens']).toBe(12);
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 60, cachedInputTokens: 10, outputTokens: 20, totalTokens: 80 }, 210),
+  );
+  // The span carries the running turn sum; the log line stays per response.
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBe(100);
+  expect(span.attributes['gen_ai.usage.output_tokens']).toBe(32);
+  expect(span.attributes['gen_ai.usage.cache_read_tokens']).toBe(25);
+  // A reconnect replay of the same cumulative total is never counted twice.
+  span.setAttribute.mockClear();
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 60, cachedInputTokens: 10, outputTokens: 20, totalTokens: 80 }, 210),
+  );
+  expect(span.setAttribute).not.toHaveBeenCalled();
+  callbacks.onNotification('turn/completed', {
+    threadId: 'provider-thread',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.usage.status']).toBe('observed');
+  // A late update after the span ended stays a log-only observation, and it
+  // cannot be attributed to a command: no trigger classification happens.
+  const classifiedCalls = turnTriggerKind.mock.calls.length;
+  span.setAttribute.mockClear();
+  callbacks.onNotification(
+    'thread/tokenUsage/updated',
+    usage({ inputTokens: 5, cachedInputTokens: 0, outputTokens: 1, totalTokens: 6 }, 216),
+  );
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.setAttribute).not.toHaveBeenCalled();
+  expect(turnTriggerKind).toHaveBeenCalledTimes(classifiedCalls);
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('records absent usage on a codex turn without any provider update', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks, conversationOptions } = await setup();
+  const turnTriggerKind = vi.fn(() => 'user_message' as const);
+  conversationOptions.turnTriggerKind = turnTriggerKind;
+  await c.send({ id: 'absent-turn', prompt: 'private prompt' });
+  callbacks.onNotification('turn/completed', {
+    threadId: 'provider-thread',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.usage.status']).toBe('absent');
+  expect(span.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+  expect(turnTriggerKind).toHaveBeenCalledWith('absent-turn');
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('records no usage line when dispatch failed before reaching the provider', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, rpc, callbacks } = await setup();
+  const request = rpc.request.getMockImplementation()!;
+  rpc.request.mockImplementation(async (method, params) => {
+    if (method === 'turn/start') throw new Error('lost native ACK');
+    return request(method, params);
+  });
+  await expect(c.send({ id: 'dispatch-failed', prompt: 'private prompt' })).rejects.toThrow(
+    'lost native ACK',
+  );
+  expect(span.end).toHaveBeenCalledOnce();
+  expect(span.attributes['mitzo.failure.category']).toBe('dispatch');
+  // Dispatch never reached the provider: no usage, so no absent line either.
+  expect(span.attributes['mitzo.usage.status']).toBeUndefined();
+  // The late observation stays log-only; the ended dispatch span is untouched.
+  span.setAttribute.mockClear();
+  callbacks.onNotification('thread/tokenUsage/updated', {
+    threadId: 'provider-thread',
+    turnId: 'turn-1',
+    tokenUsage: {
+      total: {
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 2,
+        reasoningOutputTokens: 0,
+        totalTokens: 12,
+      },
+      last: {
+        inputTokens: 10,
+        cachedInputTokens: 0,
+        outputTokens: 2,
+        reasoningOutputTokens: 0,
+        totalTokens: 12,
+      },
+    },
+  });
+  expect(span.setAttribute).not.toHaveBeenCalled();
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
+
+it('labels codex usage lines with the model the turn actually ran with', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks } = await setup();
+  const record = turnUsageTelemetry.recordTurnUsage;
+  const metas: Record<string, unknown>[] = [];
+  const spy = vi
+    .spyOn(turnUsageTelemetry, 'recordTurnUsage')
+    .mockImplementation((...args: Parameters<typeof record>) => {
+      metas.push(args[2] as Record<string, unknown>);
+      return record(...args);
+    });
+  try {
+    await c.send({ id: 'override-turn', prompt: 'private prompt', model: 'other-model' });
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'provider-thread',
+      turnId: 'turn-1',
+      tokenUsage: {
+        total: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+        last: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+      },
+    });
+    // The usage line names the command's override, not the binding model.
+    expect(metas[0]).toMatchObject({ runtime: 'codex', model: 'other-model' });
+    expect(metas[0]).not.toMatchObject({ model: 'test-model' });
+    callbacks.onNotification('turn/completed', {
+      threadId: 'provider-thread',
+      turn: { id: 'turn-1', status: 'completed' },
+    });
+    // Without any provider update, the absent line keeps the same override,
+    // which persists to the next command without restating it.
+    await c.send({ id: 'override-absent', prompt: 'private prompt' });
+    callbacks.onNotification('turn/completed', {
+      threadId: 'provider-thread',
+      turn: { id: 'turn-2', status: 'completed' },
+    });
+    expect(metas.at(-1)).toMatchObject({ runtime: 'codex', model: 'other-model' });
+  } finally {
+    spy.mockRestore();
+  }
+  c.close();
+  expect(span.end).toHaveBeenCalledTimes(2);
+});
+
+it('records native child-thread usage as a late observation without touching the turn span', async () => {
+  const attributes: Record<string, unknown> = {};
+  const span = {
+    attributes,
+    setAttribute: vi.fn((k: string, v: unknown) => {
+      attributes[k] = v;
+    }),
+    setStatus: vi.fn(),
+    end: vi.fn(),
+    spanContext: () => ({
+      traceId: '12345678901234567890123456789012',
+      spanId: '1234567890123456',
+      traceFlags: 1,
+    }),
+  };
+  const original = tracer.startSpan.bind(tracer);
+  vi.spyOn(tracer, 'startSpan').mockImplementation((name, options, ctx) =>
+    name === 'codex.turn' ? (span as unknown as Span) : original(name, options, ctx),
+  );
+  const { c, callbacks } = await setup();
+  const record = turnUsageTelemetry.recordTurnUsage;
+  const metas: Record<string, unknown>[] = [];
+  const spy = vi
+    .spyOn(turnUsageTelemetry, 'recordTurnUsage')
+    .mockImplementation((...args: Parameters<typeof record>) => {
+      metas.push(args[2] as Record<string, unknown>);
+      return record(...args);
+    });
+  try {
+    await c.send({ id: 'child-usage-turn', prompt: 'private prompt' });
+    span.setAttribute.mockClear();
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'child-thread',
+      turnId: 'child-turn',
+      tokenUsage: {
+        total: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+        last: {
+          inputTokens: 10,
+          cachedInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+          totalTokens: 12,
+        },
+      },
+    });
+    // Child-thread usage is accounting evidence: late, marked, and never
+    // attributed to a command or merged into this turn's span counts.
+    expect(metas.at(-1)).toMatchObject({
+      runtime: 'codex',
+      late: true,
+      nativeChildThread: true,
+      turnId: 'child-turn',
+    });
+    expect(metas.at(-1)).not.toHaveProperty('commandId');
+    expect(span.setAttribute).not.toHaveBeenCalled();
+    expect(span.attributes['gen_ai.usage.input_tokens']).toBeUndefined();
+    // The child thread keeps its own dedupe key: this turn's responses are
+    // unaffected by the child's high-water mark.
+    callbacks.onNotification('thread/tokenUsage/updated', {
+      threadId: 'provider-thread',
+      turnId: 'turn-1',
+      tokenUsage: {
+        total: {
+          inputTokens: 5,
+          cachedInputTokens: 0,
+          outputTokens: 1,
+          reasoningOutputTokens: 0,
+          totalTokens: 6,
+        },
+        last: {
+          inputTokens: 5,
+          cachedInputTokens: 0,
+          outputTokens: 1,
+          reasoningOutputTokens: 0,
+          totalTokens: 6,
+        },
+      },
+    });
+    expect(span.attributes['gen_ai.usage.input_tokens']).toBe(5);
+  } finally {
+    spy.mockRestore();
+  }
+  c.close();
+  expect(span.end).toHaveBeenCalledOnce();
+});
 
 it('ends dispatch, acknowledgment and first-output spans and labels the selected route', async () => {
   const spans = new Map<
