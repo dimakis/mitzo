@@ -17,8 +17,9 @@ authorization request when all of these hold, skipping only the per-chat card:
 - the request's repository and connection are in the grant's list;
 - every requested route (role + account + model) is in the grant's routes, and
   the autonomy each route will run at is within that route's approved
-  `permissionMode` ceiling (grants saved before the field existed default to
-  Auto, which is what they covered);
+  `permissionMode` ceiling (ask < agent < auto). A route that omits its mode
+  is covered at the grant route's own ceiling; a request for anything wider
+  keeps the per-chat approval card;
 - the request's duration, consultation allowance and context cap fit the
   grant's per-chat bounds;
 - the requesting chat was launched with one of the grant's pinned Agent
@@ -44,26 +45,33 @@ Configurable flow definitions remain specified under the mitzo-core kernel
 
 Consultation permission modes follow the operator's standing rule that every
 agent starts in Auto: at authorize time a route that omits `permissionMode`
-is stored with Auto when a standing grant covers it or its role is planner
-or reviewer, because Ask mode cripples those consultants to read-only (no
-shell, search or sub-agents) and defeats the point of an independent review.
-Other roles keep the Ask default, and an explicit mode is always honored as
-given. The role-based default is authorize-time only: dispatch, admission
-and card display read the stored mode, and a legacy stored route with no
-mode keeps dispatching as Ask, exactly as its operator's card showed, instead
-of silently widening to unreviewed Auto. A grant route's `permissionMode` is
-the approved ceiling: a covered authorization may run at that mode or any
-narrower one (ask < agent < auto), and a request for anything wider keeps
-the per-chat approval card instead of inheriting unreviewed autonomy. The
-same ceiling is re-checked at consult admission, and a grant save whose
-expiry is not in the future is refused outright.
+is stored with the covered grant route's approved ceiling, or with Auto when
+its role is planner or reviewer, because Ask mode cripples those consultants
+to read-only (no shell, search or sub-agents) and defeats the point of an
+independent review. Other roles keep the Ask default, and an explicit mode is
+always honored as given. The role-based default is authorize-time only:
+dispatch, admission and card display read the stored mode, and a legacy
+stored route with no mode keeps dispatching as Ask, exactly as its operator's
+card showed, instead of silently widening to unreviewed Auto. A grant route's
+`permissionMode` is required at save and is the approved ceiling: a covered
+authorization may run at that mode or any narrower one (ask < agent < auto),
+and a request for anything wider keeps the per-chat approval card instead of
+inheriting unreviewed autonomy. The same ceiling is re-checked at consult
+admission. A grant save whose expiry is not in the future is refused
+outright; replaying the same save requestId after its expiry still returns
+the stored result, so an operator retry always learns whether the original
+save landed. A repository-source outage in the grant panel surfaces as a
+`grantSourcesUnavailable` flag rather than a silent empty list.
 
 Evidence: `server/__tests__/specialist-standing-grants.test.ts` (store:
 idempotent save/revoke, coverage matching, autonomy-ceiling binding, future
-expiry refusal, uncapped grant lookup, UTC-daily charge/refund),
+expiry refusal, expiry-safe save replay, uncapped grant lookup, UTC-daily
+charge/refund),
 `server/__tests__/specialist-consultation-application.test.ts` (covered
 authorize skips the card, uncovered requests keep it, Ask admission skipped,
-named refusals, HTTP routes) and
+named refusals, HTTP routes),
+`server/__tests__/specialist-catalog-repository-reasons.test.ts` (source
+degradation flag) and
 `frontend/src/components/__tests__/SpecialistStandingGrantSettings.test.tsx`.
 
 ## Seat approvals in the shared conversation — 1 December 2026

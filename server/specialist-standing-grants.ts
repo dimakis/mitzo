@@ -23,12 +23,13 @@ export type SpecialistStandingGrantCoverage = {
   repository: string;
   connectionId: string;
   /** The autonomy each route will actually run at under this grant; a request
-   * above a route's approved ceiling keeps its per-chat approval card. */
+   * above a route's approved ceiling keeps its per-chat approval card. An
+   * omitted mode means the route runs at the covered route's own ceiling. */
   routes: readonly {
     role: string;
     accountId: string;
     model: string;
-    permissionMode: SpecialistGrantMode;
+    permissionMode?: SpecialistGrantMode;
   }[];
   durationMinutes: number;
   maxConsultations: number | null;
@@ -104,6 +105,12 @@ export class SpecialistStandingGrantStore {
       .transaction(() => {
         const retained = { kind: 'save' as const, ...input };
         return this.request(retained.requestId, retained, () => {
+          // A fresh save must promise a future expiry. The check runs inside
+          // the request callback, after the retained-result lookup, so an
+          // operator retrying the same requestId after its expiry still gets
+          // the stored result and learns the original save landed.
+          if (input.grant.expiresAt <= Date.now())
+            throw Error('Standing grant expiry must be in the future');
           const existing = this.find(input.grantId);
           if (input.expectedRevision === 0) {
             // A grantId is single-use: re-creating an existing grant is a
@@ -169,7 +176,13 @@ export class SpecialistStandingGrantStore {
               covered.role === route.role &&
               covered.accountId === route.accountId &&
               covered.model === route.model &&
-              specialistGrantModeAdmits(covered.permissionMode, route.permissionMode),
+              // An omitted requested mode defaults to this route's approved
+              // ceiling, so a covered lead that omits the mode is never asked
+              // for a card it was already granted autonomy for.
+              specialistGrantModeAdmits(
+                covered.permissionMode,
+                route.permissionMode ?? covered.permissionMode,
+              ),
           ),
         )
       )

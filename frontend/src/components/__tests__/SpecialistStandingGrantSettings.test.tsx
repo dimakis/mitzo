@@ -26,7 +26,9 @@ const view = {
       label: 'Open-model workers',
       expiresAt: Date.now() + 3_600_000,
       revokedAt: null,
-      routes: [{ role: 'planner', accountId: 'personal', model: 'test-model' }],
+      routes: [
+        { role: 'planner', accountId: 'personal', model: 'test-model', permissionMode: 'auto' },
+      ],
       repositories: [{ connectionId: 'connection', repository: 'example/project' }],
       perChat: { durationMinutes: 60, maxConsultations: 5, maxContextBytes: 48_000 },
       dailyConsultations: 10,

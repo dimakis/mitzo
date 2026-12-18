@@ -173,6 +173,18 @@ export async function specialistRuntimeFacts(context?: { sessionId?: string }) {
   return { routes, repositories: [...repositories.values()], sourceFacts, unavailable };
 }
 
+/** True when the grant editor's repository sources are incomplete. A
+ * per-harness runtime gap is caught inside the facts owner and only logged at
+ * debug, so without this check a total source outage would read as an empty
+ * list with no warning. */
+export function specialistGrantSourcesDegraded(
+  facts: Awaited<ReturnType<typeof specialistRuntimeFacts>>,
+) {
+  return (
+    facts.unavailable.length > 0 || facts.sourceFacts.some((fact) => !fact.inventory.available)
+  );
+}
+
 /** Bounded composition over existing Library, repository, context, joining,
  * messaging and ordinary execution owners. No model client or scheduler. */
 export class SpecialistConsultations {
@@ -333,14 +345,15 @@ export class SpecialistConsultations {
           repository: input.repository,
           connectionId: input.connectionId,
           // A grant-covered route runs at the requested mode or, when the lead
-          // omits it, Auto. The operator approved a per-route autonomy ceiling,
-          // so a request above it keeps the per-chat approval card instead of
-          // inheriting an unreviewed wider permission mode.
+          // omits it, at the covered route's approved ceiling. The operator
+          // approved a per-route autonomy ceiling, so a request above it keeps
+          // the per-chat approval card instead of inheriting unreviewed wider
+          // permission mode.
           routes: authorizationInput.routes.map((choice) => ({
             role: choice.role,
             accountId: choice.accountId,
             model: choice.model,
-            permissionMode: choice.permissionMode ?? 'auto',
+            permissionMode: choice.permissionMode,
           })),
           durationMinutes: authorizationInput.durationMinutes,
           maxConsultations: authorizationInput.maxConsultations,
@@ -367,13 +380,23 @@ export class SpecialistConsultations {
         const profile = [...latest.values()][0];
         route = SpecialistRouteSchema.parse({
           ...choice,
-          // A grant-covered route, like the planner and reviewer roles, runs in
-          // Auto by default: scope limits live in the assignment and profile,
-          // and Ask would cripple the consultant to read-only. Other roles
-          // keep the explicit Ask default when the lead omits the mode.
+          // A grant-covered route with an omitted mode runs at the covered
+          // route's approved ceiling (covering() guarantees a match exists).
+          // Card-covered planner and reviewer routes run in Auto: scope limits
+          // live in the assignment and profile, and Ask would cripple the
+          // consultant to read-only. Other roles keep the Ask default.
           permissionMode:
             choice.permissionMode ??
-            (grant || choice.role === 'planner' || choice.role === 'reviewer' ? 'auto' : 'ask'),
+            (grant
+              ? (grant.routes.find(
+                  (covered) =>
+                    covered.role === choice.role &&
+                    covered.accountId === choice.accountId &&
+                    covered.model === choice.model,
+                )?.permissionMode ?? 'auto')
+              : choice.role === 'planner' || choice.role === 'reviewer'
+                ? 'auto'
+                : 'ask'),
           agent: { profileId: profile.profileId, revision: profile.revision },
           profileHash: profile.contentHash,
           provider: binding.provider,

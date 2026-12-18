@@ -20,8 +20,18 @@ const grantDraft = (overrides: Record<string, unknown> = {}) => ({
   label: 'Open-model workers',
   expiresAt: Date.now() + 86_400_000,
   routes: [
-    { role: 'planner', accountId: 'configured-account', model: 'configured-model' },
-    { role: 'reviewer', accountId: 'configured-account', model: 'configured-model' },
+    {
+      role: 'planner',
+      accountId: 'configured-account',
+      model: 'configured-model',
+      permissionMode: 'auto' as const,
+    },
+    {
+      role: 'reviewer',
+      accountId: 'configured-account',
+      model: 'configured-model',
+      permissionMode: 'auto' as const,
+    },
   ],
   repositories: [{ connectionId: 'connection', repository: 'example/project' }],
   perChat: { durationMinutes: 60, maxConsultations: 5, maxContextBytes: 48_000 },
@@ -225,10 +235,28 @@ it("binds each route's approved autonomy ceiling", () => {
   // Consult admission re-checks the same ceiling, not just the route identity.
   expect(store.admitsRoute({ grantId, revision: 1 }, plannerRoute('auto'))).toBe(false);
   expect(store.admitsRoute({ grantId, revision: 1 }, plannerRoute('agent'))).toBe(true);
-  // Grants saved before the field existed covered Auto routes; the default keeps that.
-  const legacy = randomUUID();
-  store.save(saveRequest(legacy, 0, grantDraft()));
-  expect(store.covering(coverage({ routes: [plannerRoute('auto')] }), at)?.grantId).toBe(legacy);
+  // A lead that omits the mode is covered at the route's own ceiling.
+  expect(
+    store.covering(
+      coverage({
+        routes: [{ role: 'planner', accountId: 'configured-account', model: 'configured-model' }],
+      }),
+      at,
+    )?.grantId,
+  ).toBe(grantId);
+});
+
+it('refuses a grant save whose route omits its autonomy ceiling', () => {
+  const store = grantStore();
+  expect(() =>
+    store.save(
+      saveRequest(randomUUID(), 0, {
+        ...grantDraft(),
+        routes: [{ role: 'planner', accountId: 'configured-account', model: 'configured-model' }],
+      }),
+    ),
+  ).toThrow(/permissionMode/);
+  expect(store.list()).toHaveLength(0);
 });
 
 it('refuses a grant save whose expiry is not in the future', () => {
@@ -237,6 +265,23 @@ it('refuses a grant save whose expiry is not in the future', () => {
     store.save(saveRequest(randomUUID(), 0, grantDraft({ expiresAt: Date.now() - 1 }))),
   ).toThrow(/future/);
   expect(store.list()).toHaveLength(0);
+});
+
+it('replays a saved request after its expiry and still returns the stored result', () => {
+  const store = grantStore();
+  const grantId = randomUUID();
+  const request = saveRequest(grantId, 0, grantDraft({ expiresAt: Date.now() + 60_000 }));
+  const saved = store.save(request);
+  expect(saved).toMatchObject({ grantId, revision: 1 });
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(Date.now() + 120_000);
+    // The retry must learn the original save landed, not re-validate expiry.
+    expect(store.save(request)).toEqual(saved);
+    expect(store.covering(coverage(), Date.now())).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('keeps an old active grant findable with no row cap in the way', () => {

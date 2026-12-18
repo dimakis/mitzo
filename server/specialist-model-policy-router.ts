@@ -10,7 +10,10 @@ import type { SpecialistPolicy } from './specialist-consultation-contract.js';
 import { recentAuthorizationSession, requireSameOriginJson } from './connections-router.js';
 import { isAuthSessionCurrent } from './auth.js';
 import { getSpecialistConsultations } from './specialist-consultation-runtime.js';
-import { specialistRuntimeFacts } from './specialist-consultations.js';
+import {
+  specialistGrantSourcesDegraded,
+  specialistRuntimeFacts,
+} from './specialist-consultations.js';
 import { loadAccountProfiles } from './account-profiles.js';
 import type { EventStore } from './event-store.js';
 import { createLogger } from './logger.js';
@@ -71,6 +74,9 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
       return res.status(404).json({
         error: 'This standing grant no longer exists. Refresh standing grants.',
       });
+    // A stale expiry is a client error that retrying cannot fix.
+    if (error instanceof Error && error.message === 'Standing grant expiry must be in the future')
+      return res.status(400).json({ error: 'Standing grant expiry must be in the future.' });
     if (error instanceof z.ZodError)
       return res.status(400).json({
         error: 'Invalid model policy. Use one rule per account/model and positive allowances.',
@@ -88,13 +94,15 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
     try {
       const consultations = getSpecialistConsultations();
       // Repository sources are one panel section; a runtime gap must not take
-      // the whole model policy view down. An empty list is surfaced as a
-      // named refusal instead of a silent one.
+      // the whole model policy view down. The facts owner catches per-harness
+      // failures itself, so degradation also has to be read from its
+      // unavailable/sourceFacts result, not only from a throw.
       let grantSources: Awaited<ReturnType<typeof specialistRuntimeFacts>>['repositories'] = [];
       let grantSourcesUnavailable = false;
       try {
-        grantSources = (await specialistRuntimeFacts({ sessionId: req.params.sessionId }))
-          .repositories;
+        const facts = await specialistRuntimeFacts({ sessionId: req.params.sessionId });
+        grantSources = facts.repositories;
+        grantSourcesUnavailable = specialistGrantSourcesDegraded(facts);
       } catch (cause) {
         grantSourcesUnavailable = true;
         log.warn('Standing grant repository sources unavailable', {
@@ -179,7 +187,7 @@ export function createSpecialistModelPolicyRouter(events: EventStore) {
       if (!input.success)
         return res.status(400).json({
           error:
-            'Invalid standing grant. Use unique routes, one to twenty repositories, positive bounds and a future expiry.',
+            'Invalid standing grant. Use unique routes with an autonomy mode, one to twenty repositories and positive bounds.',
         });
       try {
         return res.json(getSpecialistConsultations().receipts.grants.save(input.data));

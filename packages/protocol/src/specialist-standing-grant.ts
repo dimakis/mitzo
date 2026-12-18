@@ -6,13 +6,14 @@ const id = z.string().trim().min(1).max(200);
 /** A route a standing grant covers. Coverage matches role, account and model;
  * profile pins stay per-chat policy decisions resolved at authorization. The
  * mode is the approved autonomy ceiling: a covered authorization may run its
- * route at this mode or any narrower one, never wider. Grants saved before
- * the field existed covered Auto routes, so the default preserves that. */
+ * route at this mode or any narrower one, never wider. Required, so an
+ * operator save that omits it fails closed instead of silently granting the
+ * widest ceiling. */
 export const SpecialistStandingGrantRouteSchema = z.strictObject({
   role: id,
   accountId: id,
   model: id,
-  permissionMode: z.enum(['ask', 'agent', 'auto']).default('auto'),
+  permissionMode: z.enum(['ask', 'agent', 'auto']),
 });
 export const SPECIALIST_GRANT_MODE_RANK = { ask: 0, agent: 1, auto: 2 } as const;
 export type SpecialistGrantMode = keyof typeof SPECIALIST_GRANT_MODE_RANK;
@@ -76,14 +77,7 @@ export const SpecialistStandingGrantSaveSchema = z
       revokedAt: true,
     }),
   })
-  .refine(({ grant }) => uniqueGrantRoutes(grant.routes), 'Each grant route must be unique')
-  // The 400 message promises a future expiry; refuse a stale one at save so
-  // the message and the schema agree. Stored grants are parsed by the read
-  // schema above, so an expired grant still reads as expired, not invalid.
-  .refine(
-    ({ grant }) => grant.expiresAt > Date.now(),
-    'Standing grant expiry must be in the future',
-  );
+  .refine(({ grant }) => uniqueGrantRoutes(grant.routes), 'Each grant route must be unique');
 export type SpecialistStandingGrantSave = z.infer<typeof SpecialistStandingGrantSaveSchema>;
 
 export const SpecialistStandingGrantRevokeSchema = z.strictObject({

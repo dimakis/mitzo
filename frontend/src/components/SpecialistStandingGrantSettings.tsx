@@ -324,7 +324,7 @@ function SpecialistStandingGrantEditor({ sessionId }: { sessionId: string }) {
           </label>
           {view.grantSourcesUnavailable && (
             <p role="alert">
-              Repository sources are unavailable right now. Refresh standing grants to retry.
+              Repository sources could not all be loaded. Refresh standing grants to retry.
             </p>
           )}
           {routes.map((route, index) => (

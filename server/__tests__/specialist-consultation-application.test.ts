@@ -890,6 +890,7 @@ it('covers an authorization with a standing grant, skips redundant cards and ref
           role: input.routes[0].role,
           accountId: input.routes[0].accountId,
           model: input.routes[0].model,
+          permissionMode: 'auto',
         },
       ],
       repositories: [{ connectionId: input.connectionId, repository: input.repository }],
@@ -918,6 +919,38 @@ it('covers an authorization with a standing grant, skips redundant cards and ref
   expect(approve).toHaveBeenCalledOnce();
   expect(uncovered.standingGrant).toBeUndefined();
   expect(uncovered.routes[0].permissionMode).toBe('ask');
+  // A grant route with a narrower ceiling covers a lead that omits the mode
+  // and runs it at that ceiling, so the operator's ceiling is the default.
+  const agentGrantId = crypto.randomUUID();
+  grants.save({
+    requestId: agentGrantId,
+    grantId: agentGrantId,
+    expectedRevision: 0,
+    grant: {
+      label: 'Agent ceiling',
+      expiresAt: Date.now() + 3_600_000,
+      routes: [
+        {
+          role: input.routes[0].role,
+          accountId: input.routes[0].accountId,
+          model: input.routes[0].model,
+          permissionMode: 'agent',
+        },
+      ],
+      repositories: [{ connectionId: input.connectionId, repository: input.repository }],
+      perChat: { durationMinutes: 60, maxConsultations: 8, maxContextBytes: 48_000 },
+      dailyConsultations: 5,
+      eligible: { profileIds: [], sessionIds: [authority.leadSessionId] },
+    },
+  });
+  const ceiling = await service.authorize(
+    authority,
+    { ...input, requestId: crypto.randomUUID() },
+    approve,
+  );
+  expect(approve).toHaveBeenCalledOnce();
+  expect(ceiling.standingGrant).toEqual({ grantId: agentGrantId, revision: 1 });
+  expect(ceiling.routes[0].permissionMode).toBe('agent');
   // A grant-covered route also skips the redundant Ask admission card.
   const current = service.receipts.modelPolicies.read(authority.leadSessionId);
   service.receipts.modelPolicies.save(authority.leadSessionId, {
@@ -997,7 +1030,14 @@ it('manages standing grants through the operator HTTP route', async () => {
   const grant = {
     label: 'HTTP grant',
     expiresAt: Date.now() + 3_600_000,
-    routes: [{ role: 'http-planner', accountId: 'offline-personal', model: 'fixture-model' }],
+    routes: [
+      {
+        role: 'http-planner',
+        accountId: 'offline-personal',
+        model: 'fixture-model',
+        permissionMode: 'agent',
+      },
+    ],
     repositories: [{ connectionId: 'connection-http', repository: 'example/http' }],
     perChat: { durationMinutes: 60, maxConsultations: 8, maxContextBytes: 48_000 },
     dailyConsultations: 5,
@@ -1019,6 +1059,20 @@ it('manages standing grants through the operator HTTP route', async () => {
     }),
   });
   expect(stale.status).toBe(409);
+  // A stale expiry is a named client error, not a retryable confirmation gap.
+  const expired = await h.fetch(`${endpoint}/standing-grants`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      requestId: crypto.randomUUID(),
+      grantId: crypto.randomUUID(),
+      expectedRevision: 0,
+      grant: { ...grant, expiresAt: Date.now() - 1 },
+    }),
+  });
+  expect(expired.status).toBe(400);
+  expect(await expired.json()).toMatchObject({
+    error: 'Standing grant expiry must be in the future.',
+  });
   const revoked = await h.fetch(`${endpoint}/standing-grants/${grantId}/revoke`, {
     method: 'PUT',
     body: JSON.stringify({ requestId: crypto.randomUUID(), expectedRevision: 1 }),
