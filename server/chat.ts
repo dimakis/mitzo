@@ -3411,9 +3411,17 @@ async function _startChatInner(
               model: session.model,
               extension,
             });
+            // A notebook is mostly text: instead of a blanket refusal, point
+            // the agent at a text read of the cells so notebook work stays
+            // possible for a text-only model (its image outputs would be
+            // unreadable anyway).
+            const message =
+              extension === 'ipynb'
+                ? `This model can't read images, so the notebook at ${input.file_path} is not opened directly. Read the cells as text instead, for example with python or jq extracting the cell sources from the notebook JSON.`
+                : MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE;
             return {
               behavior: 'deny',
-              message: MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE,
+              message,
             };
           }
         }

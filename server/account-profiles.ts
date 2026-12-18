@@ -24,8 +24,8 @@ const modalityLog = createLogger('account-profiles');
  * Falls back to the reviewed allowlist when the account catalog is
  * unavailable, so a catalog outage cannot send images to a text-only model.
  * A missing selection is permissive (matching the composer): the account's
- * default model applies, and the runtime repair paths still guard a
- * text-only default on its first resolved turn. */
+ * default model applies and its modality has not been resolved yet, so the
+ * composer cannot reject an attachment it may still accept. */
 export function modelAcceptsImagesForBinding(
   binding: { accountId: string; provider?: string } | undefined,
   model?: string,

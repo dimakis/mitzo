@@ -248,7 +248,7 @@ describe('repairSdkSessionHistory', () => {
     expect((await readdir(projectDir)).filter((name) => name.includes('tmp'))).toEqual([]);
   });
 
-  it('uses a unique temporary file per repair attempt', async () => {
+  it('leaves only the history and its backup after a repair', async () => {
     await writeHistory([userTurn(), assistantTurn()]);
     const repair = await repairSdkSessionHistory({
       sdkSessionId: 'session-1',
@@ -256,7 +256,16 @@ describe('repairSdkSessionHistory', () => {
       configDirectory: root,
     });
     expect(repair.outcome).toBe('repaired');
-    // Nothing besides the history and the reviewed backup remains.
+    // Nothing besides the history and the reviewed backup remains: every
+    // repair writes to its own temporary file and renames it into place, so
+    // a second repair over the same history leaves the same clean listing.
+    await writeHistory([userTurn(), assistantTurn()]);
+    const second = await repairSdkSessionHistory({
+      sdkSessionId: 'session-1',
+      cwd: '/Users/demo/repo',
+      configDirectory: root,
+    });
+    expect(second.outcome).toBe('repaired');
     expect((await readdir(projectDir)).sort()).toEqual([
       'session-1.jsonl',
       'session-1.jsonl.mitzo-modality-backup',

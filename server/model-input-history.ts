@@ -105,6 +105,49 @@ export type SdkHistoryRepair =
   | { outcome: 'repaired'; replaced: number; backup: string }
   | { outcome: 'unchanged'; replaced: 0 };
 
+/** True when the line can contain image/document blocks worth parsing. */
+function isRedactableLine(line: string): boolean {
+  return (
+    line.includes('"type":"image"') ||
+    line.includes('"type": "image"') ||
+    line.includes('"type":"document"') ||
+    line.includes('"type": "document"')
+  );
+}
+
+/** Parse a candidate history line. The parse error's message can quote a
+ * fragment of the line, so only its type is retained; the wrapper message is
+ * public. */
+function parseHistoryLine(line: string): unknown {
+  try {
+    return JSON.parse(line);
+  } catch (error) {
+    throw Object.assign(new Error('SDK session history line is unreadable'), {
+      cause: Object.assign(new Error('Unparseable history line'), {
+        causeType: error instanceof Error ? error.name : typeof error,
+      }),
+    });
+  }
+}
+
+/** Read-only pre-scan: true when the transcript holds at least one image or
+ * document block a repair would redact, so an unchanged history costs one
+ * cheap read instead of a full rewrite of a possibly multi-megabyte file.
+ * Fails on an unreadable candidate line exactly like the write path. */
+async function historyNeedsRepair(file: string): Promise<boolean> {
+  const readStream = createReadStream(file, { encoding: 'utf8' });
+  try {
+    const lines = createInterface({ input: readStream, crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (!isRedactableLine(line)) continue;
+      if (redactImageBlocks(parseHistoryLine(line)).replaced > 0) return true;
+    }
+  } finally {
+    readStream.destroy();
+  }
+  return false;
+}
+
 /** One repair at a time per history file: the CLI process can append to the
  * transcript while a repair streams it, so concurrent repairs of the same
  * session are serialized instead of racing on interleaved temp files. */
@@ -144,6 +187,10 @@ export async function repairSdkSessionHistory(input: {
     let touched = false;
     let writeStream: ReturnType<typeof createWriteStream> | undefined;
     try {
+      // The pre-scan keeps every between-turn repair of an image-free history
+      // to one read-only pass; the write stream opens only when a redactable
+      // block exists.
+      if (!(await historyNeedsRepair(file))) return { outcome: 'unchanged', replaced: 0 };
       await mkdir(dirname(temporary), { recursive: true });
       const readStream = createReadStream(file, { encoding: 'utf8' });
       writeStream = createWriteStream(temporary, { encoding: 'utf8', mode: 0o600 });
@@ -160,25 +207,8 @@ export async function repairSdkSessionHistory(input: {
       for await (const line of lines) {
         // Only lines that can contain image/document blocks are parsed; all
         // other bytes pass through untouched.
-        if (
-          line.includes('"type":"image"') ||
-          line.includes('"type": "image"') ||
-          line.includes('"type":"document"') ||
-          line.includes('"type": "document"')
-        ) {
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(line);
-          } catch (error) {
-            // The parse error's message can quote a fragment of the line, so
-            // only its type is retained; the wrapper message below is public.
-            throw Object.assign(new Error('SDK session history line is unreadable'), {
-              cause: Object.assign(new Error('Unparseable history line'), {
-                causeType: error instanceof Error ? error.name : typeof error,
-              }),
-            });
-          }
-          const redaction = redactImageBlocks(parsed);
+        if (isRedactableLine(line)) {
+          const redaction = redactImageBlocks(parseHistoryLine(line));
           if (redaction.replaced > 0) {
             replaced += redaction.replaced;
             touched = true;
@@ -241,17 +271,25 @@ export async function repairSdkSessionHistory(input: {
   }
 }
 
-/** Best-effort fsync of a file and its directory; a platform that refuses
- * directory sync (or a vanished file) must not fail the completed repair. */
+/** Best-effort fsync of a file or directory. Opened read-only ('r'): the
+ * 'r+' mode fails with EISDIR on directories, which would silently void the
+ * directory sync. A platform that still refuses the sync (or a vanished
+ * target) must not fail the completed repair, but the skip stays observable. */
 async function syncFileAndDirectory(target: string): Promise<void> {
   try {
-    const handle = await open(target, 'r+');
+    const handle = await open(target, 'r');
     try {
       await handle.sync();
     } finally {
       await handle.close();
     }
-  } catch {
+  } catch (error) {
     // The rename below still replaces the history atomically on POSIX.
+    log.info('SDK session history sync unavailable after modality repair', {
+      code: 'model_input_history_sync_unavailable',
+      stage: 'history_repair',
+      target,
+      causeType: error instanceof Error ? error.name : typeof error,
+    });
   }
 }

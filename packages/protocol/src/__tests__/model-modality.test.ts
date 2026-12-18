@@ -75,7 +75,10 @@ describe('resolveModelInputModalities', () => {
     'RITS/uppercase-namespace',
     'gpt-oss-120b',
     'gpt-oss-20b',
+    'openai/gpt-oss-120b',
+    'openai/gpt-oss-20b',
     'o1-mini',
+    'o1-preview',
     'o3-mini',
   ])('treats the reviewed text-only family %s as text-only', (id) => {
     expect(resolveModelInputModalities({ modelId: id })).toEqual({

@@ -506,6 +506,28 @@ describe('resumed history image repair wiring', () => {
   });
 });
 
+describe('model input Read denial wiring', () => {
+  let chatSource: string;
+
+  beforeAll(async () => {
+    const { readFileSync } = await import('fs');
+    const { join } = await import('path');
+    chatSource = readFileSync(join(import.meta.dirname, '..', 'chat.ts'), 'utf-8');
+  });
+
+  it('denies image-extension Reads for a text-only model with a notebook-specific hint', () => {
+    const gateIdx = chatSource.indexOf('MODEL_READ_IMAGE_EXTENSIONS.has(extension)');
+    expect(gateIdx).toBeGreaterThan(-1);
+    const block = chatSource.slice(gateIdx, gateIdx + 1300);
+    // The notebook hint points at a text read of the cells instead of a
+    // blanket refusal; other image extensions keep the generic message.
+    expect(block).toContain("extension === 'ipynb'");
+    expect(block).toContain('the notebook at ${input.file_path}');
+    expect(block).toContain('MODEL_INPUT_MODALITY_UNSUPPORTED_MESSAGE');
+    expect(block).toContain("code: 'model_input_image_read_denied'");
+  });
+});
+
 describe('isIsolationEnabled', () => {
   let originalEnv: string | undefined;
 

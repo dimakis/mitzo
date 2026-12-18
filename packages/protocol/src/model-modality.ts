@@ -51,8 +51,15 @@ const MULTIMODAL_MODEL_PATTERNS: RegExp[] = [
 
 /** Reviewed text-only model namespaces. Listed explicitly so the conservative
  * default below cannot silently drift for them. These are checked BEFORE the
- * multimodal patterns so a family prefix cannot rescue a text-only member. */
-const TEXT_ONLY_MODEL_PATTERNS: RegExp[] = [/^rits\//i, /^gpt-oss/i, /^o[13]-mini/i];
+ * multimodal patterns so neither a family prefix nor a provider namespace can
+ * rescue a text-only member (e.g. `openai/gpt-oss-120b` or `o1-preview`, both
+ * text-only despite matching a multimodal pattern). */
+const TEXT_ONLY_MODEL_PATTERNS: RegExp[] = [
+  /^rits\//i,
+  /(^|\/)gpt-oss/i,
+  /^o[13]-mini/i,
+  /^o1-preview/i,
+];
 
 /** Context-window suffixes the SDK model list can append to an alias or id
  * (e.g. `opus[1m]`). They never change a model's input modalities. */
