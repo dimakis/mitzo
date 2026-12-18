@@ -34,6 +34,7 @@ import { QuickSettingsContext, type SettingsDestination } from '../lib/quick-set
 import { QuickSettingsField } from './QuickChatSettings';
 import { useConversationAgentsPanel } from '../lib/conversation-agents-panel';
 import { SpecialistModelPolicySettings } from './SpecialistModelPolicySettings';
+import { SpecialistStandingGrantSettings } from './SpecialistStandingGrantSettings';
 import {
   sharedConversationLabel,
   type SharedConversationIdentity,
@@ -435,7 +436,13 @@ function ConversationAgentsBody({
                 )}
                 {modelPolicySessionId && (
                   <SpecialistModelPolicySettings
-                    key={modelPolicySessionId}
+                    key={`policy:${modelPolicySessionId}`}
+                    sessionId={modelPolicySessionId}
+                  />
+                )}
+                {modelPolicySessionId && (
+                  <SpecialistStandingGrantSettings
+                    key={`grants:${modelPolicySessionId}`}
                     sessionId={modelPolicySessionId}
                   />
                 )}

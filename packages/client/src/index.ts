@@ -125,6 +125,8 @@ export {
   parseGithubRepository,
 } from './github-repository-scope-api.js';
 
+export { SpecialistModelPolicyApiClient } from './specialist-model-policy-api.js';
+
 export {
   PrWatchCoverageApiClient,
   PrWatchCoverageCardSchema,

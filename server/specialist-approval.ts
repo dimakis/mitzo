@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { UserQuestion } from '@mitzo/protocol';
-import { ConsultationAllowanceSchema } from './specialist-consultation-contract.js';
+import {
+  ConsultationAllowanceSchema,
+  specialistConsultationMode,
+} from './specialist-consultation-contract.js';
 
 const allowanceQuestion =
   'How many consultations may this policy authorize? Enter a positive number or unlimited.';
@@ -12,7 +15,9 @@ function authorizationQuestion(display: Record<string, unknown>) {
 function routeLabels(display: Record<string, unknown>) {
   return (display.routes as Record<string, unknown>[]).map(
     (route, index) =>
-      `${index + 1}. ${route.role}: ${route.model} · ${route.accountLabel ?? route.accountId} (${route.accountId}) · ${route.permissionMode ?? 'ask'} · allowance ${display.maxConsultations ?? 'unlimited'}`,
+      `${index + 1}. ${route.role}: ${route.model} · ${route.accountLabel ?? route.accountId} (${route.accountId}) · ${specialistConsultationMode(
+        route as { role: string; permissionMode?: 'ask' | 'agent' | 'auto' },
+      )} · allowance ${display.maxConsultations ?? 'unlimited'}`,
   );
 }
 export function specialistApprovalQuestions(display: Record<string, unknown>): UserQuestion[] {
