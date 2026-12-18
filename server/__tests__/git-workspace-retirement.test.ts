@@ -417,3 +417,57 @@ describe('git workspace retirement', () => {
     expect(await readFile(join(path, 'README.md'), 'utf8')).toBe('edit after snapshot\n');
   });
 });
+
+describe('keeping the workspace directory', () => {
+  it('empties an independent checkout but keeps its directory identity, and restores it', async () => {
+    const f = await fixture();
+    const path = await f.clone('kept');
+    git(path, 'switch', '-qc', 'feature');
+    await writeFile(join(path, 'work.txt'), 'unpushed\n');
+    git(path, 'add', '.');
+    git(path, 'commit', '-qm', 'unpushed');
+    await writeFile(join(path, 'draft.txt'), 'uncommitted\n');
+    const before = await lstat(path);
+    const { snapshot } = await retireGitWorkspace(path, {
+      archiveRoot: f.archives,
+      operationId: 'kept',
+      keepDirectory: true,
+    });
+    const after = await lstat(path);
+    expect([after.ino, after.dev, after.mode]).toEqual([before.ino, before.dev, before.mode]);
+    expect(await readdir(path)).toEqual([]);
+    const restored = join(root!, 'restored');
+    await restoreGitWorkspaceSnapshot(snapshot.directory, restored, { source: f.upstream });
+    expect(await readFile(join(restored, 'work.txt'), 'utf8')).toBe('unpushed\n');
+    expect(await readFile(join(restored, 'draft.txt'), 'utf8')).toBe('uncommitted\n');
+  });
+
+  it('refuses a repository that still owns a worktree elsewhere, and a linked root it cannot empty', async () => {
+    const f = await fixture();
+    const path = await f.clone('owner');
+    const linked = join(root!, 'linked');
+    git(path, 'worktree', 'add', '-q', '-b', 'side', linked);
+    expect((await inspectGitWorkspace(path)).refusal?.code).toBe('linked_worktrees_elsewhere');
+    expect(
+      (await inspectGitWorkspace(path, { allowWorktrees: new Set([linked]) })).refusal,
+    ).toBeUndefined();
+    const retire = (directory: string, operationId: string) =>
+      retireGitWorkspace(directory, {
+        archiveRoot: f.archives,
+        operationId,
+        keepDirectory: true,
+      });
+    await expect(retire(path, 'owner')).rejects.toMatchObject({
+      code: 'linked_worktrees_elsewhere',
+    });
+    await expect(retire(linked, 'linked')).rejects.toMatchObject({
+      code: 'linked_directory_not_keepable',
+    });
+    // Refused before anything is written or deleted.
+    expect(await readdir(f.archives)).toEqual([]);
+    expect(await exists(join(linked, 'README.md'))).toBe(true);
+    // A registration whose directory is gone protects nothing.
+    await rm(linked, { recursive: true });
+    expect((await inspectGitWorkspace(path)).refusal).toBeUndefined();
+  });
+});

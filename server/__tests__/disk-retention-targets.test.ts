@@ -141,6 +141,13 @@ describe('retention owner classification', () => {
     expect(() =>
       assertRetentionOwnerIdle({ directory: '/root/w', sessionIds: ['chat'] }, facts()),
     ).not.toThrow();
+    // A whole turn ran and ended in between.
+    const used = facts({ session: () => ({ ...facts().session('chat')!, lastSpeakerAt: 200 }) });
+    const target = { directory: '/root/w', sessionIds: ['chat'] };
+    expect(() => assertRetentionOwnerIdle({ ...target, lastUsedAt: 100 }, used)).toThrow(
+      expect.objectContaining({ code: 'owner_used' }),
+    );
+    expect(() => assertRetentionOwnerIdle({ ...target, lastUsedAt: 200 }, used)).not.toThrow();
   });
 });
 
@@ -156,6 +163,8 @@ describe('retention target collection', () => {
     const ordinary = join(root, 'ordinary');
     for (const dir of ['a', 'b', 'c']) await mkdir(join(worktrees, dir), { recursive: true });
     await mkdir(join(ordinary, 'o'), { recursive: true });
+    await mkdir(join(ordinary, 'chat'));
+    const assertStopped = () => {};
     await symlink(join(worktrees, 'a'), join(worktrees, 'link'));
     const owned = async () => {};
     const targets = await collectRetentionTargets({
@@ -166,17 +175,29 @@ describe('retention target collection', () => {
       claims: [
         claim({ id: 'task', directory: join(worktrees, 'a'), ownership: 'owned' }),
         claim({ id: 'gone', directory: join(worktrees, 'b'), state: 'retired' }),
+        claim({ id: 'ordinary', directory: join(ordinary, 'chat'), ownership: 'owned' }),
       ],
-      facts: facts(),
+      facts: facts({ session: () => ({ ...facts().session('chat')!, lastSpeakerAt: 100 }) }),
       ownedRetirement: (found) => (found.id === 'task' ? owned : undefined),
+      contentsRetirement: (found) => (found.id === 'ordinary' ? assertStopped : undefined),
     });
     const byDir = Object.fromEntries(targets.map((target) => [target.directory, target]));
     expect(Object.keys(byDir).sort()).toEqual(
-      [join(worktrees, 'a'), join(worktrees, 'c'), join(ordinary, 'o')].sort(),
+      [
+        join(worktrees, 'a'),
+        join(worktrees, 'c'),
+        join(ordinary, 'o'),
+        join(ordinary, 'chat'),
+      ].sort(),
     );
     expect(byDir[join(worktrees, 'a')]).toMatchObject({ retirement: 'owned', retire: owned });
     expect(byDir[join(worktrees, 'c')]).toMatchObject({ retirement: 'direct', owner: 'unowned' });
     expect(byDir[join(ordinary, 'o')]).toMatchObject({ retirement: 'none' });
+    expect(byDir[join(ordinary, 'chat')]).toMatchObject({
+      retirement: 'contents',
+      assertStopped,
+      lastUsedAt: 100,
+    });
   });
 
   it('applies owners and live sessions found inside a workspace directory', async () => {

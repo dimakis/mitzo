@@ -64,7 +64,7 @@ ordinary task root.
 | idle less than 12 hours                                                                      | keep (`recently-active`) |
 | idle 12 hours to 3 days                                                                      | drop tagged build output |
 | idle 3 days or more                                                                          | drop regenerable caches  |
-| idle 14 days or more and merged or closed                                                    | retire                   |
+| idle 14 days or more, and no chat used it in that time                                       | retire                   |
 
 A running session counts as the owner of a workspace when its cwd or worktree
 is that workspace or inside it. A session whose cwd only contains the workspace,
@@ -72,9 +72,27 @@ such as one running at the repository root, does not make every workspace below
 it live. Each workspace's own chats are still checked through its claims.
 
 "Idle" is the newest modification outside caches, tagged build output and
-`.git`: a build is not editing activity. "Merged" means
-`HEAD` is contained in a published remote's default branch. "Closed" means every
-chat that references the directory was closed or removed, or no chat owns it.
+`.git`: a build is not editing activity. A chat can also be used without
+changing a file, so retirement needs its last message to be 14 days old too
+(`chat-used-recently` otherwise). Chats older than that record rely on files alone.
+
+Retirement does not need the work to be merged or the chat closed (Dimitri,
+18 December 2026: after 14 unused days a workspace is unlikely to be used again).
+Anything that cannot be downloaded again is kept in a verified snapshot. The
+reason records which case applied: `closed-and-idle` (every chat that references
+the directory was closed or removed, or no chat owns it), `merged-and-idle`
+(`HEAD` is in a published remote's default branch and nothing local would be
+lost) or `unmerged-and-idle`.
+
+An ordinary chat's directory is never removed, because the chat checks that
+directory's identity when it resumes. Each Git checkout inside it is retired on
+its own, linked worktrees before their repository. Other files stay, and
+`RETIRED-CHECKOUTS.md` names each removed checkout and its snapshot. A refused
+checkout stays without holding back the others. With no checkout left, the
+decision is `no-checkout-to-retire`.
+
+A repository with a worktree in use outside the retired directory is refused
+(`linked_worktrees_elsewhere`), because deleting it would break that worktree.
 
 Regenerable caches dropped from idle workspaces: `node_modules`, `test-results`,
 `playwright-report`, `coverage`, `.vite`, `.turbo`, Python caches and
@@ -171,8 +189,9 @@ Retirement (`server/git-workspace-retirement.ts`) never byte-copies a workspace.
 Owned repository tasks (independent clones and linked worktrees) retire through
 `RepositoryWorkspaces.retireTask`, which journals the snapshot receipt and keeps
 the existing stopped-owner authority checks. `restoreTask` restores independent
-tasks from the snapshot. Session worktrees and unowned directories are retired by
-the sweep into `<private>/repository-sources/retention-snapshots`.
+tasks from the snapshot. Session worktrees, unowned directories and checkouts in
+ordinary chats are retired by the sweep into
+`<private>/repository-sources/retention-snapshots`.
 
 To restore a snapshot by hand, use `restoreGitWorkspaceSnapshot` (independent:
 clone the origin, fetch the bundle, apply the patch, extract ignored files;
@@ -183,7 +202,8 @@ linked: `git worktree add` in the source repository after fetching the bundle).
 - Settled archive leftovers are pruned after 7 days: interrupted attempts and
   restore scratch of finished operations, and archives superseded by a completed
   restoration. The current archive or snapshot of a retired task is kept.
-- Retention snapshots of session worktrees are pruned after 180 days.
+- Retention snapshots of session worktrees and ordinary chats are pruned after
+  180 days. Unmerged work kept only there is gone after that.
 - Legacy byte-copy archives of tasks that are still retired are kept; they are
   the only copy of that work.
 - `scripts/create-release.sh` keeps the new live release and the release it

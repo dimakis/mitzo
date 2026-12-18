@@ -4,6 +4,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readFile,
   readdir,
   realpath,
   rm,
@@ -81,7 +82,7 @@ describe('retention plan', () => {
     ).toEqual({ action: 'keep', reason: 'owner-uncertain' });
   });
 
-  it('drops caches when idle and retires only merged or closed idle workspaces', () => {
+  it('drops caches when idle, then retires once files and chat are both idle', () => {
     expect(planWorkspaceRetention(target(), { idleDays: 0.25 }, policy)).toMatchObject({
       action: 'keep',
       reason: 'recently-active',
@@ -90,9 +91,23 @@ describe('retention plan', () => {
       action: 'drop-caches',
       reason: 'idle',
     });
+    // Unmerged work is kept in the snapshot, so it does not hold the workspace.
     expect(planWorkspaceRetention(target(), { idleDays: 20, merged: false }, policy)).toMatchObject(
-      { action: 'drop-caches', reason: 'idle-not-merged-or-closed' },
+      { action: 'retire', reason: 'unmerged-and-idle' },
     );
+    expect(
+      planWorkspaceRetention(target(), { idleDays: 20, usedDays: 2, merged: true }, policy),
+    ).toMatchObject({ action: 'drop-caches', reason: 'chat-used-recently' });
+    expect(
+      planWorkspaceRetention(target(), { idleDays: 20, usedDays: 20, merged: false }, policy),
+    ).toMatchObject({ action: 'retire' });
+    expect(
+      planWorkspaceRetention(
+        target({ retirement: 'contents' }),
+        { idleDays: 20, checkouts: 0 },
+        policy,
+      ),
+    ).toMatchObject({ action: 'drop-caches', reason: 'no-checkout-to-retire' });
     expect(planWorkspaceRetention(target(), { idleDays: 20, merged: true }, policy)).toMatchObject({
       action: 'retire',
       reason: 'merged-and-idle',
@@ -303,6 +318,66 @@ describe('retention sweep', () => {
       outcome: 'applied',
     });
     expect(retire).toHaveBeenCalledOnce();
+  });
+
+  it('retires the checkouts of an idle ordinary chat and keeps its directory', async () => {
+    const f = await fixture();
+    const chat = join(root!, 'worktrees', 'ordinary-chat');
+    await mkdir(chat, { mode: 0o700 });
+    const repository = await f.workspace('ordinary-chat/repository', 0);
+    git(repository, 'switch', '-qc', 'feature');
+    await writeFile(join(repository, 'work.txt'), 'unpushed\n');
+    git(repository, 'add', '.');
+    git(repository, 'commit', '-qm', 'unpushed');
+    // Linked to the repository beside it: both go, the worktree first.
+    const linked = join(chat, 'a-linked');
+    git(repository, 'worktree', 'add', '-q', '-b', 'side', linked);
+    // Refused for its config; it must not hold back the others.
+    const refused = await f.workspace('ordinary-chat/refused', 0);
+    git(refused, 'config', 'filter.x.clean', 'cat');
+    await writeFile(join(chat, 'notes.md'), 'kept\n');
+    await age(chat, 20);
+    const target: RetentionTarget = {
+      directory: chat,
+      bucket: 'ordinary-tasks',
+      owner: 'stopped',
+      ownerReason: 'session-stopped',
+      closed: false,
+      retirement: 'contents',
+      assertStopped: vi.fn(() => {
+        throw Object.assign(new Error('queued'), { code: 'commands_pending' });
+      }),
+    };
+    const before = await lstat(chat);
+    const sweep = () =>
+      runRetentionSweep({
+        targets: [target],
+        policy,
+        snapshotRoot: f.snapshots,
+        assertStillEligible: async () => {},
+      });
+    expect((await sweep()).decisions[0]).toMatchObject({
+      outcome: 'failed',
+      error: { code: 'commands_pending' },
+    });
+    expect(await exists(repository)).toBe(true);
+    expect(await readdir(f.snapshots)).toEqual([]);
+
+    target.assertStopped = vi.fn();
+    const [decision] = (await sweep()).decisions;
+    expect(decision).toMatchObject({
+      action: 'retire',
+      reason: 'unmerged-and-idle',
+      outcome: 'applied',
+      deletedPaths: [linked, repository],
+    });
+    expect(decision.snapshots).toHaveLength(2);
+    expect(await exists(join(decision.snapshots![1], 'unpushed.bundle'))).toBe(true);
+    expect((await lstat(chat)).ino).toBe(before.ino);
+    expect((await readdir(chat)).sort()).toEqual(['RETIRED-CHECKOUTS.md', 'notes.md', 'refused']);
+    expect(await readFile(join(chat, 'RETIRED-CHECKOUTS.md'), 'utf8')).toContain(
+      decision.snapshots![1],
+    );
   });
 
   it('drops only caches git ignores, never tracked lookalikes or unproven directories', async () => {

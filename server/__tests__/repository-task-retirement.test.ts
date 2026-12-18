@@ -1,5 +1,8 @@
 import { expect, it, vi } from 'vitest';
-import { assertRepositoryTaskRetirement } from '../repository-task-retirement.js';
+import {
+  assertOrdinaryTaskRetirement,
+  assertRepositoryTaskRetirement,
+} from '../repository-task-retirement.js';
 import type { RepositoryWorkspace } from '../repository-workspaces.js';
 
 function fixture(implementation = 'codex') {
@@ -100,4 +103,20 @@ it('protects a stopped owner whose workspace is retained by another conversation
   });
   expect(() => assertRepositoryTaskRetirement(f.record, f.owners as never)).toThrow(/reference/);
   expect(f.owners.assertNativeStopped).not.toHaveBeenCalled();
+});
+
+it('holds an ordinary chat to the same stopped-owner evidence under its own workspace', () => {
+  const f = fixture();
+  Object.assign(f.session, { repositoryWorkspaceId: null, ordinaryWorkspaceId: 'ordinary' });
+  const task = {
+    conversationId: 'conversation',
+    directory: '/tasks/checkout',
+    binding: f.record.binding,
+  };
+  const retire = (id = 'ordinary') => assertOrdinaryTaskRetirement(id, task, f.owners as never);
+  expect(() => retire()).not.toThrow();
+  expect(f.owners.assertNativeStopped).toHaveBeenCalledWith(task);
+  expect(() => retire('other')).toThrow(expect.objectContaining({ code: 'workspace_mismatch' }));
+  f.session.isActive = true;
+  expect(() => retire()).toThrow(expect.objectContaining({ code: 'session_active' }));
 });

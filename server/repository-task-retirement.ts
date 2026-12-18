@@ -34,35 +34,64 @@ function ownerCheck(code: string, check: () => void): void {
  * retirement lease. Neither hidden chats nor absent processes establish it. */
 export function assertRepositoryTaskRetirement(
   record: Readonly<RepositoryWorkspace>,
-  owners: {
-    events: Pick<
-      EventStore,
-      | 'getSession'
-      | 'assertNoOtherWorkspaceReferences'
-      | 'getSessionRuntimeBinding'
-      | 'hasUncertainOrdinaryCommand'
-      | 'getEventsOfType'
-      | 'getPendingOrdinaryLocalVertexCommandIds'
-    >;
-    registry: Pick<SessionRegistry, 'findBySessionId'>;
-    assertNativeStopped(record: Readonly<RepositoryWorkspace>): void;
-    protectedDirectories: readonly string[];
-  },
+  owners: TaskRetirementOwners,
+): void {
+  if (
+    !record.conversationId ||
+    !record.directory ||
+    record.taskIdentity?.directory !== record.directory
+  )
+    throw new RepositoryTaskRetirementError('task_identity_unavailable');
+  assertStoppedLocalTask(
+    record as Readonly<RepositoryWorkspace> & StoppedTask,
+    (meta) => meta.repositoryWorkspaceId === record.id,
+    owners,
+  );
+}
+
+/** The same evidence for an ordinary chat, whose directory stays while the
+ * checkouts inside it are retired. */
+export function assertOrdinaryTaskRetirement(
+  workspaceId: string,
+  task: Readonly<StoppedTask>,
+  owners: TaskRetirementOwners,
+): void {
+  assertStoppedLocalTask(task, (meta) => meta.ordinaryWorkspaceId === workspaceId, owners);
+}
+
+type StoppedTask = Pick<RepositoryWorkspace, 'binding'> & {
+  conversationId: string;
+  directory: string;
+};
+interface TaskRetirementOwners {
+  events: Pick<
+    EventStore,
+    | 'getSession'
+    | 'assertNoOtherWorkspaceReferences'
+    | 'getSessionRuntimeBinding'
+    | 'hasUncertainOrdinaryCommand'
+    | 'getEventsOfType'
+    | 'getPendingOrdinaryLocalVertexCommandIds'
+  >;
+  registry: Pick<SessionRegistry, 'findBySessionId'>;
+  assertNativeStopped(task: Readonly<StoppedTask>): void;
+  protectedDirectories: readonly string[];
+}
+
+function assertStoppedLocalTask(
+  record: Readonly<StoppedTask>,
+  ownsWorkspace: (meta: NonNullable<ReturnType<EventStore['getSession']>>) => boolean,
+  owners: TaskRetirementOwners,
 ): void {
   const refuseIf = (refused: unknown, code: string) => {
     if (refused) throw new RepositoryTaskRetirementError(code);
   };
   const id = record.conversationId,
     directory = record.directory;
-  if (!id || !directory || record.taskIdentity?.directory !== directory)
-    throw new RepositoryTaskRetirementError('task_identity_unavailable');
   const meta = owners.events.getSession(id),
     runtime = owners.events.getSessionRuntimeBinding(id);
   if (!meta) throw new RepositoryTaskRetirementError('session_unavailable');
-  refuseIf(
-    meta.cwd !== directory || meta.repositoryWorkspaceId !== record.id,
-    'workspace_mismatch',
-  );
+  refuseIf(meta.cwd !== directory || !ownsWorkspace(meta), 'workspace_mismatch');
   refuseIf(!isDeepStrictEqual(meta.accountBinding, record.binding), 'account_binding_mismatch');
   refuseIf(meta.isActive, 'session_active');
   // No phase means the chat never ran under the execution ledger. As everywhere
