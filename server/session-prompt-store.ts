@@ -143,6 +143,16 @@ export class SessionPromptStore {
         .get(sessionId)
     );
   }
+  /** Read-only: the chat is being removed and accepts no new prompts. */
+  isSessionClosed(sessionId: string): boolean {
+    return this.sessionClosed(sessionId);
+  }
+  /** Read-only: a request with this exact ID was already recorded. */
+  hasRequest(requestId: string): boolean {
+    return !!this.db
+      .prepare('SELECT 1 FROM session_prompt_requests WHERE request_id=?')
+      .get(requestId);
+  }
   private assertSessionOpen(sessionId: string | null) {
     if (this.sessionClosed(sessionId)) throw new SessionPromptError('This chat is being removed.');
   }

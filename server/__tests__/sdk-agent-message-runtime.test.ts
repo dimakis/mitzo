@@ -25,7 +25,7 @@ import { AgentCommunicationError } from '../agent-message-runtime.js';
 import { SessionPromptStore } from '../session-prompt-store.js';
 import {
   agentMessageOutcomeRequestId,
-  createAgentMessageOutcomeNotice,
+  createAgentMessageOutcomeNotices,
   type AgentMessageOutcomeNoticeDeps,
 } from '../agent-message-outcome-notice.js';
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: vi.fn() }));
@@ -765,14 +765,24 @@ it('reports a peer receipt it cannot settle on abort instead of leaving it looki
   const runtime = f.create();
   expect(await runtime.steer(f.message, () => {}, new AbortController().signal)).toBe('queued');
   f.events.agentCommunication.settleAdmission(f.message.messageId, 'queued');
-  // Shutdown can abort a session after its durable store is already closed. The
-  // receipt outcome is then unknown, and the failed settlement is still visible.
+  // Shutdown can abort a session after its durable store is already closed.
+  // This steer never reached stdin, so its refusal is logged with its cause,
+  // and the failed settlement is still visible.
   const controller = f.session.abortController;
   f.reopen();
   warn.mockClear();
   controller.abort();
   expect(warn).toHaveBeenCalledWith(
-    'Unacknowledged SDK peer input receipt not settled',
+    'SDK peer input refused before submission',
+    expect.objectContaining({
+      code: 'before_provider_submission',
+      cause: 'query_ended',
+      stage: 'session_abort',
+      messageId: f.message.messageId,
+    }),
+  );
+  expect(warn).toHaveBeenCalledWith(
+    'SDK peer refusal receipt not settled',
     expect.objectContaining({
       code: 'peer_receipt_settlement_failed',
       stage: 'session_abort',
@@ -1059,7 +1069,7 @@ describe('a steer that cannot reach stdin after it was reported queued', () => {
       status: 'queued',
       reason: null,
     });
-    expect(runtime.beforeInput(steerInput)).toBeUndefined();
+    expect(runtime.beforeInput(steerInput)).toBe(false);
     // The ordinary owner runs it next; its stdin guard and exact ACK settle it.
     const ordinary = ordinaryInputFor(f.message);
     expect(runtime.beforeInput(ordinary)).toBe(true);
@@ -1141,37 +1151,48 @@ describe('a steer that cannot reach stdin after it was reported queued', () => {
     expect(() => runtime.beforeInput(ordinaryInputFor(f.message))).toThrow();
   });
 
-  it('wakes the sender once through the Mitzo notice queue with messageId, recipient, stage and cause', async () => {
-    const f = fixture();
+  /** The production notice reconciler over a real SessionPromptStore. */
+  function senderNotices(
+    f: ReturnType<typeof fixture>,
+    currentLogin: () => ReturnType<typeof auth> | undefined,
+  ) {
     const root = mkdtempSync(join(tmpdir(), 'sdk-peer-notice-'));
     cleanup.push(() => rmSync(root, { recursive: true, force: true }));
     const prompts = new SessionPromptStore(join(root, 'prompts.db'));
     cleanup.push(() => prompts.close());
-    const login = auth();
     const wake = vi.fn<AgentMessageOutcomeNoticeDeps['wake']>((raw, operator, about) => {
       prompts.notice(raw, operator, about);
     });
-    cleanup.push(
-      f.events.agentCommunication.onUndeliveredAfterQueued(
-        createAgentMessageOutcomeNotice({
-          sessionTitle: (id) => (id === 'worker' ? 'Merge worker' : undefined),
-          currentLogin: () => login,
-          wake,
-        }),
-      ),
-    );
+    const notices = createAgentMessageOutcomeNotices({
+      owed: (after) => f.events.agentCommunication.owedSenderNotices(after),
+      settle: (id, outcome) => f.events.agentCommunication.settleSenderNotice(id, outcome),
+      alreadyQueued: (id) => prompts.hasRequest(id),
+      senderClosed: (id) => prompts.isSessionClosed(id),
+      sessionTitle: (id) => (id === 'worker' ? 'Merge worker' : undefined),
+      currentLogin,
+      wake,
+    });
+    const watch = () =>
+      cleanup.push(f.events.agentCommunication.onSenderNoticeOwed(() => notices.reconcile()));
+    watch();
+    return { prompts, wake, notices, watch };
+  }
+  const queuedSteer = async (f: ReturnType<typeof fixture>, current = () => {}) => {
     const runtime = f.create();
-    let allowed = true;
-    await runtime.steer(
-      f.message,
-      () => {
-        if (!allowed)
-          throw new AgentCommunicationError('sender_authority_changed', 'delivery_guard', 'auth');
-      },
-      new AbortController().signal,
-      login,
-    );
+    await runtime.steer(f.message, current, new AbortController().signal, auth());
     f.events.agentCommunication.settleAdmission(f.message.messageId, 'queued');
+    return runtime;
+  };
+
+  it('wakes the sender once through the Mitzo notice queue with messageId, recipient, stage and cause', async () => {
+    const f = fixture();
+    const login = auth();
+    const { prompts, wake, notices } = senderNotices(f, () => login);
+    let allowed = true;
+    const runtime = await queuedSteer(f, () => {
+      if (!allowed)
+        throw new AgentCommunicationError('sender_authority_changed', 'delivery_guard', 'auth');
+    });
     allowed = false;
     expect(runtime.beforeInput(f.push.mock.calls[0][0])).toBe(false);
     await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
@@ -1190,17 +1211,19 @@ describe('a steer that cannot reach stdin after it was reported queued', () => {
       'new requestId',
     ])
       expect(raw.text).toContain(part);
-    // A later outcome for the same message never wakes it again.
+    // A later outcome or another pass never wakes it again.
     f.events.agentCommunication.recordForHost(
       f.message.messageId,
       'uncertain',
       'admission_uncertain',
     );
+    notices.reconcile();
     await Promise.resolve();
     expect(wake).toHaveBeenCalledOnce();
-    const notices = prompts.deliveries(['pending']);
-    expect(notices).toHaveLength(1);
-    expect(notices[0]).toMatchObject({
+    expect(f.events.agentCommunication.owedSenderNotices()).toEqual([]);
+    const queued = prompts.deliveries(['pending']);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({
       kind: 'agent',
       attribution: 'mitzo',
       senderSessionId: 'worker',
@@ -1208,18 +1231,76 @@ describe('a steer that cannot reach stdin after it was reported queued', () => {
     });
   });
 
+  it('keeps the notice owed without a login and wakes exactly once when an authorized login returns', async () => {
+    const f = fixture();
+    const operator: { login?: ReturnType<typeof auth> } = {};
+    const { wake, notices } = senderNotices(f, () => operator.login);
+    let allowed = true;
+    const runtime = await queuedSteer(f, () => {
+      if (!allowed)
+        throw new AgentCommunicationError('sender_authority_changed', 'delivery_guard', 'auth');
+    });
+    allowed = false;
+    expect(runtime.beforeInput(f.push.mock.calls[0][0])).toBe(false);
+    await Promise.resolve();
+    expect(wake).not.toHaveBeenCalled();
+    expect(f.events.agentCommunication.owedSenderNotices()).toHaveLength(1);
+    operator.login = auth();
+    notices.reconcile();
+    notices.reconcile();
+    expect(wake).toHaveBeenCalledOnce();
+    expect(f.events.agentCommunication.owedSenderNotices()).toEqual([]);
+  });
+
+  it('owes a notice across a restart that settles a queued steer uncertain, and delivers it once', async () => {
+    const f = fixture();
+    await queuedSteer(f);
+    // Startup recovery runs while the store opens, before any notice owner exists.
+    f.reopen();
+    expect(f.events.agentCommunication.read('sender', f.message.messageId)).toMatchObject({
+      status: 'uncertain',
+      reason: 'admission_uncertain',
+      cause: 'query_ended',
+    });
+    const { wake, notices } = senderNotices(f, () => auth());
+    notices.reconcile();
+    notices.reconcile();
+    expect(wake).toHaveBeenCalledOnce();
+    expect(wake.mock.calls[0][0].text).toContain('may not have been delivered');
+    // A notice queued before its settlement was recorded is not queued again.
+    f.events.agentCommunication.recordForHost(f.message.messageId, 'failed', 'cancelled');
+    expect(f.events.agentCommunication.owedSenderNotices()).toEqual([]);
+  });
+
+  it('settles a notice already queued before a crash without queueing it twice', async () => {
+    const f = fixture();
+    const login = auth();
+    const { wake, notices, prompts } = senderNotices(f, () => login);
+    let allowed = true;
+    const runtime = await queuedSteer(f, () => {
+      if (!allowed)
+        throw new AgentCommunicationError('sender_authority_changed', 'delivery_guard', 'auth');
+    });
+    allowed = false;
+    // The process died between queueing the notice and recording that.
+    const owed = vi
+      .spyOn(f.events.agentCommunication, 'settleSenderNotice')
+      .mockImplementationOnce(() => {
+        throw Error('crash before settlement');
+      });
+    expect(runtime.beforeInput(f.push.mock.calls[0][0])).toBe(false);
+    await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+    expect(f.events.agentCommunication.owedSenderNotices()).toHaveLength(1);
+    owed.mockRestore();
+    notices.reconcile();
+    expect(wake).toHaveBeenCalledOnce();
+    expect(prompts.deliveries(['pending'])).toHaveLength(1);
+    expect(f.events.agentCommunication.owedSenderNotices()).toEqual([]);
+  });
+
   it('does not wake the sender for a refusal it already sees in its send result', async () => {
     const f = fixture();
-    const wake = vi.fn();
-    cleanup.push(
-      f.events.agentCommunication.onUndeliveredAfterQueued(
-        createAgentMessageOutcomeNotice({
-          sessionTitle: () => undefined,
-          currentLogin: () => auth(),
-          wake,
-        }),
-      ),
-    );
+    const { wake } = senderNotices(f, () => auth());
     const runtime = f.create();
     // Still pending (in flight): the tool call itself returns this failure.
     await runtime.steer(f.message, () => {}, new AbortController().signal);
@@ -1231,5 +1312,79 @@ describe('a steer that cannot reach stdin after it was reported queued', () => {
       cause: 'stale_target',
     });
     expect(wake).not.toHaveBeenCalled();
+    expect(f.events.agentCommunication.owedSenderNotices()).toEqual([]);
+  });
+
+  it('falls back once when its query retires (normal result) before stdin, with no failure notice in between', async () => {
+    const f = fixture();
+    const { wake } = senderNotices(f, () => auth());
+    const runtime = await queuedSteer(f);
+    const steerInput = f.push.mock.calls[0][0];
+    const query = {};
+    runtime.bindInputToQuery(steerInput, query);
+    // The turn's normal result retires its query before stdin read the steer.
+    runtime.retireQuery(query);
+    await vi.waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
+    expect(f.events.agentCommunication.read('sender', f.message.messageId)).toMatchObject({
+      status: 'queued',
+    });
+    // The retired query's consumer may still offer it: never released.
+    expect(runtime.beforeInput(steerInput, false, query)).toBe(false);
+    runtime.retireQuery(query);
+    expect(f.enqueue).toHaveBeenCalledOnce();
+    const ordinary = ordinaryInputFor(f.message);
+    expect(runtime.beforeInput(ordinary)).toBe(true);
+    f.setActive(f.message.commandId);
+    expect(
+      runtime.observe({ type: 'user', uuid: f.message.messageId, message: ordinary.message }),
+    ).toBe(false);
+    expect(f.events.agentCommunication.read('sender', f.message.messageId)).toMatchObject({
+      status: 'delivered',
+    });
+    await Promise.resolve();
+    expect(wake).not.toHaveBeenCalled();
+    expect(f.events.agentCommunication.owedSenderNotices()).toEqual([]);
+  });
+
+  it.each(['stopped', 'revoked'] as const)(
+    'refuses the retirement fallback for a %s recipient or sender, visibly and once',
+    async (refusal) => {
+      const f = fixture();
+      const { wake } = senderNotices(f, () => auth());
+      let allowed = true;
+      const runtime = await queuedSteer(f, () => {
+        if (!allowed)
+          throw new AgentCommunicationError('sender_authority_changed', 'delivery_guard', 'auth');
+      });
+      const query = {};
+      runtime.bindInputToQuery(f.push.mock.calls[0][0], query);
+      if (refusal === 'stopped') f.stop();
+      else allowed = false;
+      runtime.retireQuery(query);
+      await vi.waitFor(() =>
+        expect(f.events.agentCommunication.read('sender', f.message.messageId)).toMatchObject({
+          status: 'failed',
+          reason: 'before_provider_submission',
+          cause: refusal === 'stopped' ? 'recipient_stopped' : 'sender_authority_changed',
+        }),
+      );
+      expect(f.enqueue).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+    },
+  );
+
+  it('keeps a steer released to stdin uncertain when its query retires before the ACK', async () => {
+    const f = fixture();
+    const runtime = await queuedSteer(f);
+    const steerInput = f.push.mock.calls[0][0];
+    const query = {};
+    runtime.bindInputToQuery(steerInput, query);
+    expect(runtime.beforeInput(steerInput, true, query)).toBe(true);
+    runtime.retireQuery(query);
+    expect(f.events.agentCommunication.read('sender', f.message.messageId)).toMatchObject({
+      status: 'uncertain',
+      reason: 'admission_uncertain',
+    });
+    expect(f.enqueue).not.toHaveBeenCalled();
   });
 });

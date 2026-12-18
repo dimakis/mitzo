@@ -323,10 +323,18 @@ it.each(
       expect((await iterator.next()).value).toMatchObject({ type: 'sdk_query_retired' });
     }
     expect(controller.signal.aborted).toBe(false);
+    // A steer never released to stdin is positively unsubmitted: its query's
+    // retirement sends it once to guarded next-input admission instead of
+    // leaving it unknown. One released but unacknowledged stays uncertain.
     const settled =
       delivery === 'acknowledged'
         ? { status: 'delivered', reason: null }
-        : { status: 'uncertain', reason: 'admission_uncertain' };
+        : delivery === 'unsubmitted'
+          ? { status: 'queued', reason: null }
+          : { status: 'uncertain', reason: 'admission_uncertain' };
+    const fellBack = delivery === 'unsubmitted' ? 1 : 0;
+    await vi.waitFor(() => expect(nextInput).toHaveBeenCalledTimes(fellBack));
+    if (fellBack) expect(nextInput.mock.calls[0][0]).toMatchObject({ messageId: input.uuid });
     if (retirement === 'during_admission') {
       releaseAdmission();
       expect(await sending).toMatchObject(settled);
@@ -343,18 +351,19 @@ it.each(
       expect((await iterator.next()).value).toMatchObject({ type: 'assistant' });
       expect(await f.execute(sendInput)).toMatchObject(settled);
       expect(query).toHaveBeenCalledTimes(2);
+      expect(nextInput).toHaveBeenCalledTimes(fellBack);
     } else {
       // An ended query stays retired even though its session has not aborted:
       // nothing reaches its stdin. The steer's target is gone, so the message
       // goes once to guarded next-input admission instead of failing silently.
-      expect(nextInput).not.toHaveBeenCalled();
       const after = { ...sendInput, requestId: randomUUID(), text: 'After retirement' };
       expect(await f.execute(after)).toMatchObject({ status: 'queued', reason: null });
-      expect(nextInput).toHaveBeenCalledOnce();
-      expect(nextInput.mock.calls[0][0]).toMatchObject({ text: 'After retirement' });
+      expect(nextInput).toHaveBeenCalledTimes(fellBack + 1);
+      expect(nextInput.mock.calls.at(-1)![0]).toMatchObject({ text: 'After retirement' });
       // An exact retry only inspects the receipt: no second admission.
       expect(await f.execute(after)).toMatchObject({ status: 'queued', reason: null });
-      expect(nextInput).toHaveBeenCalledOnce();
+      expect(await f.execute(sendInput)).toMatchObject(settled);
+      expect(nextInput).toHaveBeenCalledTimes(fellBack + 1);
     }
     owner.query.close();
     await iterator.return?.();

@@ -37,6 +37,9 @@ type Pending = {
   /** Sending operator login: present only when the sender allows the one
    * guarded next-input fallback after its target turn ends. */
   auth?: AuthSession;
+  /** Its outcome is decided (refused, fallen back or abandoned): if an old
+   * stdin consumer offers this input again, it never reaches stdin. */
+  settled?: boolean;
 };
 
 /** Public causes carried by AgentCommunicationError codes from the guards. */
@@ -106,11 +109,28 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
   }
 
   /** A steer released to stdin is queued until its replay ACK. If its owning
-   * query or session ends first, the outcome is unknown; never leave it queued. */
+   * query or session ends first, the outcome is unknown; never leave it queued.
+   * A steer never released to stdin (positively unsubmitted) is not unknown:
+   * when only its query retired (for example the turn's normal result), it
+   * falls back once to the next ordinary input; otherwise it fails visibly. */
   #abandonUnacknowledged(stage: 'session_abort' | 'query_retirement', query?: object) {
     for (const pending of this.#pending.values()) {
       if (query && pending.query !== query) continue;
       const { messageId } = pending.message;
+      pending.settled = true;
+      this.#pending.delete(messageId);
+      if (!pending.attempted) {
+        if (stage === 'query_retirement' && pending.auth)
+          this.#fallBackToNextInput(pending, pending.auth);
+        else
+          this.#refuse(
+            pending.message,
+            stage === 'session_abort' ? 'query_ended' : 'stale_target',
+            Error('SDK peer input was not released before its query ended'),
+            stage,
+          );
+        continue;
+      }
       try {
         const { message } = this.owners.events.agentCommunication.forHost(messageId);
         if (message.status === 'pending' || message.status === 'queued')
@@ -128,7 +148,6 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
           causeType: error instanceof Error ? error.name : typeof error,
         });
       }
-      this.#pending.delete(messageId);
     }
   }
 
@@ -255,6 +274,8 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
     const userCorrection = this.userCorrections.beforeInput(input, queryAvailable, query);
     if (userCorrection !== undefined) return userCorrection;
     const pending = this.#inputs.get(input);
+    // Decided already (refused, fallen back or abandoned with its query).
+    if (pending?.settled) return false;
     if (!pending) {
       const commandId = (input as SDKUserMessage & { mitzoMessageId?: string }).mitzoMessageId;
       const retained = commandId && this.owners.events.agentCommunication.forCommand(commandId);
@@ -347,7 +368,7 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
       // This input object is settled here: it can never reach stdin or the
       // fallback again, even if a caller offers it twice.
       this.#pending.delete(pending.message.messageId);
-      this.#inputs.delete(input);
+      pending.settled = true;
       const specific = refusalCause(cause, running);
       // Nothing reached stdin. If only the targeted turn ended, the sender's
       // message still goes to this recipient once, as its next ordinary input.
@@ -369,7 +390,7 @@ export class SdkAgentMessageRuntime implements AgentMessageRuntime {
     message: AgentMessage,
     cause: AgentMessageCause,
     error: unknown,
-    stage: 'stdin' | 'fallback_admission' = 'stdin',
+    stage: 'stdin' | 'fallback_admission' | 'session_abort' | 'query_retirement' = 'stdin',
   ) {
     log.warn('SDK peer input refused before submission', {
       code: 'before_provider_submission',

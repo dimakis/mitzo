@@ -21,24 +21,45 @@ type RetainedMessage = z.infer<typeof Retained>;
  * retains identity and receipts only: no provider loop, scheduler or action grant.
  * Public reads expose only messages involving the authenticated conversation.
  */
-/** Observes a receipt the sender was told is queued that then ends without a
- * delivery fact. The sender must hear about it; see agent-message-outcome-notice. */
-export type AgentMessageOutcomeListener = (message: AgentMessage) => void;
+/** A receipt the sender was told is queued that then ends without a delivery
+ * fact owes its sender a notice (agent-message-outcome-notice). */
 const UNDELIVERED_AFTER_QUEUED: ReadonlySet<AgentMessage['status']> = new Set([
   'failed',
   'uncertain',
   'unavailable',
 ]);
+/** Durable sender-notice intent, committed with the receipt that owes it. */
+const SENDER_NOTICE = { none: 0, owed: 1, sent: 2, abandoned: 3 } as const;
 
 export class AgentCommunicationStore {
   private readonly listeners = new Map<string, Set<() => void>>();
   private readonly pendingNotifications = new Set<string>();
-  private readonly outcomeListeners = new Set<AgentMessageOutcomeListener>();
-  /** Host-only: observe receipts that leave `queued` without delivery. Called
-   * after the receipt commits; a notification, never receipt authority. */
-  onUndeliveredAfterQueued(listener: AgentMessageOutcomeListener): () => void {
-    this.outcomeListeners.add(listener);
-    return () => this.outcomeListeners.delete(listener);
+  private readonly noticeOwedListeners = new Set<() => void>();
+  /** Host-only wakeup after a sender notice becomes owed. The intent itself is
+   * durable (owedSenderNotices); a missed wakeup is recovered by reconciling. */
+  onSenderNoticeOwed(listener: () => void): () => void {
+    this.noticeOwedListeners.add(listener);
+    return () => this.noticeOwedListeners.delete(listener);
+  }
+  /** Owed sender notices after a sequence, oldest first, including ones
+   * recorded before this process started (for example by startup recovery). */
+  owedSenderNotices(afterSequence = 0, limit = 100): AgentMessage[] {
+    return (
+      this.db
+        .prepare(
+          'SELECT data FROM agent_communication_messages WHERE sender_notice=? AND sequence>? ORDER BY sequence LIMIT ?',
+        )
+        .all(SENDER_NOTICE.owed, afterSequence, limit) as Array<{ data: string }>
+    ).map((row) => Retained.parse(JSON.parse(row.data)).message);
+  }
+  /** Settles an owed notice once: `sent` after the notice is queued, or
+   * `abandoned` when its sender chat can never receive one. */
+  settleSenderNotice(messageId: string, outcome: 'sent' | 'abandoned'): void {
+    this.db
+      .prepare(
+        'UPDATE agent_communication_messages SET sender_notice=? WHERE message_id=? AND sender_notice=?',
+      )
+      .run(SENDER_NOTICE[outcome], z.uuid().parse(messageId), SENDER_NOTICE.owed);
   }
   /** A wakeup only. Callers must re-read durable state and current authorization. */
   subscribe(conversationId: string, listener: () => void): () => void {
@@ -56,7 +77,7 @@ export class AgentCommunicationStore {
     private readonly project?: (message: AgentMessage) => void,
     /** Reports a failing wakeup or outcome listener; the committed receipt stands. */
     private readonly reportListenerFailure?: (
-      code: 'agent_message_wakeup_failed' | 'agent_message_outcome_listener_failed',
+      code: 'agent_message_wakeup_failed' | 'agent_message_notice_wakeup_failed',
       error: unknown,
     ) => void,
   ) {
@@ -76,11 +97,14 @@ export class AgentCommunicationStore {
         }>
       ).map((column) => column.name),
     );
-    for (const column of ['transcript_projected', 'admission_claimed'])
+    for (const column of ['transcript_projected', 'admission_claimed', 'sender_notice'])
       if (!columns.has(column))
         db.exec(
           `ALTER TABLE agent_communication_messages ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`,
         );
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS agent_communication_sender_notice_owed ON agent_communication_messages(sequence) WHERE sender_notice=1',
+    );
   }
   /** The exclusive database owner calls this once at startup, before any
    * admission can start. A claim still pending was interrupted mid-admission:
@@ -244,16 +268,23 @@ export class AgentCommunicationStore {
       });
     }
     if (previous === 'queued' && UNDELIVERED_AFTER_QUEUED.has(parsed.message.status)) {
-      const message = parsed.message;
-      queueMicrotask(() => {
-        for (const listener of [...this.outcomeListeners]) {
-          try {
-            listener(message);
-          } catch (error) {
-            this.reportListenerFailure?.('agent_message_outcome_listener_failed', error);
+      // Same transaction as the receipt: a crash, restart or absent login can
+      // delay the notice, never lose it. Only the first such outcome owes one.
+      const owed = this.db
+        .prepare(
+          'UPDATE agent_communication_messages SET sender_notice=? WHERE message_id=? AND sender_notice=?',
+        )
+        .run(SENDER_NOTICE.owed, parsed.message.messageId, SENDER_NOTICE.none);
+      if (owed.changes === 1)
+        queueMicrotask(() => {
+          for (const listener of [...this.noticeOwedListeners]) {
+            try {
+              listener();
+            } catch (error) {
+              this.reportListenerFailure?.('agent_message_notice_wakeup_failed', error);
+            }
           }
-        }
-      });
+        });
     }
   }
   read(conversationId: string, messageId: string): AgentMessage {
