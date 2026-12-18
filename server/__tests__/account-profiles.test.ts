@@ -894,11 +894,19 @@ describe('model image input support', () => {
           ritsModel,
         ),
       ).toBe(false);
-      // An account missing from the loaded catalog stays conservative.
+      // An account missing from the loaded catalog falls back to the reviewed
+      // allowlist: a multimodal id resolves permissive with a structured
+      // account-unresolved warning, and a text-only id stays conservative.
       expect(
         modelAcceptsImagesForBinding(
           { accountId: 'absent', provider: 'anthropic-vertex' },
           'claude-sonnet-4-6',
+        ),
+      ).toBe(true);
+      expect(
+        modelAcceptsImagesForBinding(
+          { accountId: 'absent', provider: 'anthropic-vertex' },
+          ritsModel,
         ),
       ).toBe(false);
       // A missing model selection is permissive, matching the composer.
