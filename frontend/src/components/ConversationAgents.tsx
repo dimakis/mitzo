@@ -436,13 +436,13 @@ function ConversationAgentsBody({
                 )}
                 {modelPolicySessionId && (
                   <SpecialistModelPolicySettings
-                    key={modelPolicySessionId}
+                    key={`policy:${modelPolicySessionId}`}
                     sessionId={modelPolicySessionId}
                   />
                 )}
                 {modelPolicySessionId && (
                   <SpecialistStandingGrantSettings
-                    key={modelPolicySessionId}
+                    key={`grants:${modelPolicySessionId}`}
                     sessionId={modelPolicySessionId}
                   />
                 )}
