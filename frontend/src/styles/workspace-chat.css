@@ -2297,6 +2297,10 @@
   border-color: var(--color-accent);
   box-shadow: 0 0 0 1px var(--color-accent);
 }
+.workspace-chat .chat-input--bar .composer-bar .chat-input-field:is(:focus, :focus-visible) {
+  border: 1px solid var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent);
+}
 .composer-bar .chat-input-field::placeholder {
   color: var(--color-muted);
 }
@@ -2457,13 +2461,17 @@
 .composer-sheet .token-bar {
   border: 0;
   background: transparent;
-  min-height: 0;
+  min-height: 44px;
   width: auto;
   height: auto;
 }
 .composer-sheet .composer-responders,
 .composer-sheet .composer-responders .composer-responder-picker {
   width: 100%;
+}
+.composer-sheet button,
+.composer-sheet a {
+  min-height: 44px;
 }
 .composer-sheet-overlay[hidden] {
   display: none;
