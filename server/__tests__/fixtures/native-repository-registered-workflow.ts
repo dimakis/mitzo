@@ -22,6 +22,8 @@ import * as metadata from '../../local-repository-git-inspection.js';
 import * as gitFacts from '../../local-repository-git-snapshot.js';
 import * as repositoryDiscovery from '../../local-repository-discovery.js';
 import * as childProcess from 'node:child_process';
+import { agentProcessCommand } from '../../agent-process-tier.js';
+import { launchedCommand } from './launched-command.js';
 import * as workspaceRuntime from '../../repository-workspace-runtime.js';
 import { localRepositoryNativeToolFixture } from './local-repository-native-tools.js';
 import { EventStore } from '../../event-store.js';
@@ -187,12 +189,12 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
       const processBoundary = vi
         .mocked(childProcess.spawn)
         .mockImplementation((...args: Parameters<typeof spawn>) => {
-          if (/\/codex(?:-runtime|-code-mode-host)?$/.test(String(args[0])))
+          const launched = launchedCommand(args[0], args[1]);
+          if (/\/codex(?:-runtime|-code-mode-host)?$/.test(launched.command))
             throw Error('Mechanical test forbids real native client execution');
-          const argv = args[1];
+          const argv = launched.argv;
           if (
-            args[0] === '/bin/sh' &&
-            Array.isArray(argv) &&
+            launched.command === '/bin/sh' &&
             argv[0] === '-c' &&
             argv[1]?.includes('/usr/bin/sandbox-exec')
           ) {
@@ -208,8 +210,8 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
             });
             return child;
           }
-          if (Array.isArray(argv) && argv.includes(sourceWorker)) {
-            expect(args[0]).toBe(process.execPath);
+          if (argv.includes(sourceWorker)) {
+            expect(launched.command).toBe(process.execPath);
             expect(argv).toHaveLength(4);
             expect(argv.slice(0, 3)).toEqual(['--import', tsLoader, sourceWorker]);
             const settings = argv[3];
@@ -241,9 +243,13 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
             sourceSettings.push(settings);
             // Only production-equivalent worker startup changes. The SAME parent
             // owner, policy/settings, options/env/cwd/stdio and process group remain.
+            const compiled = [compiledWorker, settings];
+            const [command, commandArgs] = launched.clamped
+              ? agentProcessCommand(launched.command, compiled)
+              : [launched.command, compiled];
             const mapped: [(typeof args)[0], string[], (typeof args)[2]] = [
-              args[0],
-              [compiledWorker, settings],
+              command,
+              commandArgs,
               args[2],
             ];
             expect(mapped[2]).toBe(args[2]);
@@ -750,7 +756,7 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
       }
       expect(
         processBoundary.mock.calls.some((args) =>
-          /\/codex(?:-runtime|-code-mode-host)?$/.test(String(args[0])),
+          /\/codex(?:-runtime|-code-mode-host)?$/.test(launchedCommand(args[0], args[1]).command),
         ),
       ).toBe(false);
       expect(f.a.requests.filter((r) => r.method === 'turn/start')).toHaveLength(1);

@@ -1,4 +1,5 @@
 import { configDefaults, defineConfig } from 'vitest/config';
+import { availableParallelism } from 'node:os';
 import { resolve } from 'path';
 import CiUnitSequencer from './scripts/ci-unit-sequencer';
 
@@ -41,6 +42,12 @@ export default defineConfig({
     },
   },
   test: {
+    // Several agents run suites on one host beside the live service, so a local
+    // run leaves it cores and memory. CI runners are dedicated and keep Vitest's
+    // default. `--maxWorkers` or VITEST_MAX_WORKERS overrides this.
+    ...(process.env.CI
+      ? {}
+      : { maxWorkers: Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2))) }),
     // Removes inherited service/credential variables and points REPO_PATH and
     // HOME at per-run temporary directories before any worker starts.
     globalSetup: [resolve(__dirname, 'tests/support/isolated-test-environment.ts')],
