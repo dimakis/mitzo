@@ -29,6 +29,7 @@ createRoot(document.getElementById('root')!).render(
       <main className="chat-messages">
         <ChatArea
           sessionId="reactions-fixture"
+          discoverTelosOrigins={false}
           current={null}
           running={false}
           permission={null}
