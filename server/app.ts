@@ -216,6 +216,9 @@ import {
   type SeatPrFeed,
 } from './seat-pr-feed.js';
 import { seatRouter } from './seat-routes.js';
+import { MessageReactionsStore, type ReactionContext } from './message-reactions-store.js';
+import { messageReactionsRouter } from './message-reactions-routes.js';
+import { setMessageTurnSink } from './message-turn-binding.js';
 import { bindingNoticeResolution, sweepBoundBindingRequests } from './seat-binding-sweep.js';
 import type { SeatSnapshotSink } from './seat-snapshot.js';
 import { createSeatRetention, gitIsAncestor, type SeatRetention } from './seat-retention.js';
@@ -6286,6 +6289,23 @@ try {
     code: 'seat_store_unavailable',
   });
 }
+// Operator reactions on agent messages: host-only evidence, never agent context.
+const messageReactions = new MessageReactionsStore(join(mitzoDir, 'message-reactions.db'));
+setMessageTurnSink((binding) => {
+  const profile = eventStore.getSession(binding.conversationId)?.agentProfile;
+  messageReactions.recordTurn({
+    ...binding,
+    agentProfile: profile ? `${profile.profileId}@${profile.revision}` : null,
+  });
+});
+/** A reaction inherits its chat's label: personal if any seat it joined is personal.
+ * An unreadable seat throws, so the route refuses rather than mislabel. */
+function messageReactionContext(chatId: string): ReactionContext {
+  const joined = seatStore.joinedSeats(chatId);
+  const personal = joined.some((id) => seatStore.seat(id).seatClass === 'personal');
+  const seatId = seatStore.memberships(chatId)[0]?.seat ?? joined.at(-1) ?? null;
+  return { label: personal ? 'personal' : 'work', seatId };
+}
 // Live chat state for the Workers ledger and merge-ready flags (read, never stored).
 const seatChatRuntime: SeatChatRuntimeSource = {
   activity: (chatId) =>
@@ -6613,6 +6633,18 @@ mountObservedRouter(
         request.id,
         bindingNoticeResolution(request),
       ),
+  }),
+);
+
+mountObservedRouter(
+  app,
+  '/api/message-reactions',
+  messageReactionsRouter({
+    store: messageReactions,
+    operatorAuth: operatorAuthMiddleware,
+    context: messageReactionContext,
+    isAssistantMessage: (conversationId, messageId) =>
+      eventStore.hasAssistantMessage(conversationId, messageId),
   }),
 );
 
