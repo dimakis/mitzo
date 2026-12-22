@@ -192,7 +192,8 @@ it.each(['0', '1'])(
     expect(payload.cwd).toBe(captured);
     expect(payload.sdkGitWorkRoot).toBe(captured);
     expect(payload.authority).toContainEqual(expect.objectContaining({ path: captured }));
-    expect(vi.mocked(spawn).mock.calls.at(-1)![2]?.cwd).toBe(captured);
+    // The launch; closing it also spawns the scratch removal.
+    expect(vi.mocked(spawn).mock.calls[0][2]?.cwd).toBe(captured);
   },
 );
 
