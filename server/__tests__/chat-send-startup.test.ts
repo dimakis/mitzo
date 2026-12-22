@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,12 @@ vi.mock('../auto-rename.js', async (original) => ({
   ...(await original<object>()),
   shouldAutoRename: () => false,
 }));
+// Warm the chat module graph once so the first test is not charged for the
+// cold transform; resetModules keeps each test's own fresh module instance.
+beforeAll(async () => {
+  await import('../chat.js');
+  vi.resetModules();
+}, 30_000);
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
