@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { z } from 'zod';
+import { MitzoApiClient } from '@mitzo/client';
 import {
   SessionTimerSchema,
   type MitzoNotification,
@@ -13,7 +14,10 @@ import {
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
 import { readApiJson } from '../lib/api-json-read';
-import { ExplicitLocalInventorySchema } from '../lib/explicit-local-chat';
+import {
+  ExplicitLocalInventorySchema,
+  type ExplicitLocalInventory,
+} from '../lib/explicit-local-chat';
 import {
   COS_SEATS_PATH,
   COS_UNAVAILABLE_COPY,
@@ -201,22 +205,44 @@ export interface ReviewerAccountOption {
   models: { id: string; label: string; defaultReasoningEffort?: string }[];
 }
 
+const reviewerInventoryApi = new MitzoApiClient(apiFetch);
+
+/**
+ * A route whose target runs on this Mac (server/reviewer-auto-start.ts always
+ * launches the reviewer with `location: 'local'`); a Codex account with only
+ * OpenShell routes can't start one.
+ */
+function hasLocalCodexRoute(rows: ExplicitLocalInventory, accountId: string): boolean {
+  return rows.routes.some((route) => {
+    if (route.account.accountId !== accountId || route.harness !== 'codex') return false;
+    if (route.location) return route.location === 'local';
+    return rows.targets.some(
+      (target) =>
+        target.targetId === route.targetId &&
+        target.harness === route.harness &&
+        target.location === 'local',
+    );
+  });
+}
+
 /**
  * Local Mac Codex accounts a seat's read-only reviewer can start on
  * (docs/features/cos-seat.md, "Read-only reviewer auto-start"). Only that
- * provider is qualified today, so other inventory accounts are left out; the
- * routing revision travels with the pick, like New chat's account reference.
+ * provider is qualified today and only routes that run on this Mac are
+ * offered, so other inventory accounts are left out; the routing revision
+ * travels with the pick, like New chat's account reference.
  */
 export function useReviewerAccountOptions(): LiveRead<ReviewerAccountOption[]> {
   const load = useCallback(async (signal: AbortSignal): Promise<ReviewerAccountOption[]> => {
-    const rows = await readApiJson<unknown>(
-      '/api/chat/runtime/capabilities?workspaceDefaults=1',
-      signal,
-    );
+    const rows = await reviewerInventoryApi.readLocalInventory(signal);
     const parsed = ExplicitLocalInventorySchema.safeParse(rows);
     if (!parsed.success) throw new Error('Mitzo returned accounts this app can’t read.');
     return parsed.data.accounts
-      .filter((entry) => entry.account.provider === 'openai-codex')
+      .filter(
+        (entry) =>
+          entry.account.provider === 'openai-codex' &&
+          hasLocalCodexRoute(parsed.data, entry.account.accountId),
+      )
       .map((entry) => ({
         account: {
           accountId: entry.account.accountId,

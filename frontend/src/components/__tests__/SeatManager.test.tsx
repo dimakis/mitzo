@@ -492,6 +492,54 @@ describe('Seat editor', () => {
     });
   });
 
+  it('offers only Codex accounts that have a local route', async () => {
+    // The reviewer always launches on this Mac (server/reviewer-auto-start.ts),
+    // so a Codex account with only an OpenShell route is never offered.
+    const inventory = localInventoryFixture();
+    inventory.accounts.push({
+      account: {
+        accountId: 'cloud-codex',
+        provider: 'openai-codex',
+        profileRevision: 'routing-r2',
+      },
+      label: 'Cloud ChatGPT',
+      models: [{ id: 'cloud-model', label: 'Cloud model' }],
+      modelDiscovery: { source: 'configured', stale: false },
+    });
+    inventory.targets.push({
+      targetId: 'shell',
+      targetRevision: 'target-r2',
+      label: 'OpenShell',
+      location: 'openshell',
+      harness: 'codex',
+    });
+    inventory.routes.push({
+      account: {
+        accountId: 'cloud-codex',
+        provider: 'openai-codex',
+        profileRevision: 'routing-r2',
+      },
+      targetId: 'shell',
+      harness: 'codex',
+      modes: ['ask', 'agent', 'auto'],
+    });
+    route('GET', '/api/chat/runtime/capabilities?workspaceDefaults=1', inventory);
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Start reviewers without a card/ }));
+    await settle();
+    const account = screen.getByLabelText('Reviewer account') as HTMLSelectElement;
+    const labels = [...account.options].map((option) => option.text);
+    expect(labels).toContain('Personal ChatGPT');
+    expect(labels.join(' ')).not.toContain('cloud-codex');
+  });
+
   it('refuses to enable the policy without a picked account or model', async () => {
     route('GET', '/api/seats/mitzo', {
       ...seatSummaryFixture,

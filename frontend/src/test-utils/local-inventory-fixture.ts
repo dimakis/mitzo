@@ -1,5 +1,6 @@
 import { sha256Hex } from '../lib/browser-crypto';
-export function localInventoryFixture() {
+import type { ExplicitLocalInventory } from '../lib/explicit-local-chat';
+export function localInventoryFixture(): ExplicitLocalInventory {
   const result = {
     version: 1 as const,
     authority: 'configuration-only' as const,
