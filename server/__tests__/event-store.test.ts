@@ -471,6 +471,19 @@ describe('EventStore', () => {
     });
   });
 
+  describe('lastPromptAt', () => {
+    it("returns the chat's latest prompt time, ignoring other chats and replies", () => {
+      store.upsertSession({ sessionId: 'sess-1' });
+      expect(store.lastPromptAt('sess-1')).toBeNull();
+      store.append('sess-1', 'user_message', { messageId: 'u1', text: 'go' });
+      store.append('sess-2', 'user_message', { messageId: 'u2', text: 'other' });
+      store.append('sess-1', 'message_start', { messageId: 'm1' });
+      const events = store.getSessionEvents('sess-1');
+      const prompt = events.find((event) => event.type === 'user_message')!;
+      expect(store.lastPromptAt('sess-1')).toBe(prompt.createdAt);
+    });
+  });
+
   describe('searchSessions', () => {
     it('finds sessions by user message text', () => {
       store.upsertSession({ sessionId: 'sess-1', summary: 'Deploy session' });

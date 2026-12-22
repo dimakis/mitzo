@@ -10,12 +10,15 @@ import {
   NotificationStore,
   isStoppedChatNotificationId,
   stoppedChatNotificationId,
+  type ChatProgress,
 } from './notification-store.js';
 import { createLogger } from './logger.js';
 import { registerPermissionNotificationOwner } from '@mitzo/harness';
 import * as ntfy from './notify.js';
 import * as pushover from './pushover.js';
 const log = createLogger('notifications');
+/** The delivery sweep runs Needs-you hygiene at most this often. */
+const STALE_SWEEP_MS = 60_000;
 // Allow an overnight quiet-hours delay, but never replay old completion banners.
 const COMPLETION_PUSH_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const TEST_PUSH_MAX_AGE_MS = 5 * 60 * 1000;
@@ -51,6 +54,9 @@ interface Dependencies {
   devices: () => number;
   badge?: (count: number) => Promise<'accepted' | 'failed' | 'unavailable'>;
   sessionTitle: (id: string) => string | undefined;
+  /** Retires stale Needs-you rows at reconcile (NotificationStore.retireStale);
+   * without it nothing is retired by chat state. */
+  chatProgress?: ChatProgress;
 }
 /** Find the next local minute outside quiet hours, including DST transitions. */
 export function nextDeliveryAt(prefs: NotificationPreferences, now: number): number | null {
@@ -79,6 +85,10 @@ export class NotificationCenter {
   private timer?: ReturnType<typeof setInterval>;
   private resolutionRefresh?: ReturnType<typeof setImmediate>;
   private flushing = false;
+  /** Last Needs-you hygiene pass (retireStale); every read runs one. */
+  private retiredAt = 0;
+  private retireFailing = false;
+  private unavailableChats = '';
   private pendingBadges = 0;
   private released = false;
   private sourceScans = 0;
@@ -501,6 +511,46 @@ export class NotificationCenter {
     this.assertAvailable();
     if (this.inboxReconciler?.()) this.changed();
     if (this.store.reconcilePermissions(hasPending)) this.changed();
+    this.retireStale();
+  }
+  /** A chat-state read failure never fails the feed: the rows stay listed
+   * and the failure is reported. */
+  private retireStale(): void {
+    const chatProgress = this.deps.chatProgress;
+    if (!chatProgress) return;
+    this.retiredAt = Date.now();
+    try {
+      const { unavailable, ...retired } = this.store.retireStale(chatProgress);
+      if (retired.chatGone + retired.superseded + retired.ttl) {
+        log.info('Stale Needs you rows retired', {
+          stage: 'needs_you_hygiene',
+          code: 'needs_you_stale_retired',
+          ...retired,
+        });
+        this.changed();
+      }
+      this.retireFailing = false;
+      // A chat whose state cannot be read keeps its rows; report each new set once.
+      const key = [...unavailable].sort().join(',');
+      if (key && key !== this.unavailableChats)
+        log.warn('Needs you chat state unavailable; its rows were kept', {
+          stage: 'needs_you_hygiene',
+          code: 'needs_you_chat_state_unavailable',
+          sessionIds: unavailable.slice(0, 20),
+          count: unavailable.length,
+        });
+      this.unavailableChats = key;
+    } catch (error) {
+      // Every read retries; report the first failure, not each read.
+      if (this.retireFailing) return;
+      this.retireFailing = true;
+      log.warn('Stale Needs you rows not retired', {
+        stage: 'needs_you_hygiene',
+        code: 'needs_you_retire_failed',
+        errorType: error instanceof Error ? error.name : 'non-Error',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   feed(filter: Parameters<NotificationStore['feed']>[0], limit?: number, offset?: number) {
     this.reconcile();
@@ -532,6 +582,8 @@ export class NotificationCenter {
     this.flushing = true;
     try {
       if (this.store.reconcilePermissions(hasPending)) this.changed();
+      // Without a read, the badge still drops a stale row within a minute.
+      if (Date.now() - this.retiredAt >= STALE_SWEEP_MS) this.retireStale();
       if (
         this.badgeRetryAt !== undefined &&
         this.badgeRetryAt <= Date.now() &&

@@ -398,6 +398,28 @@ Needs you answers "what is waiting on me anywhere". It reads the Inbox
 every chat. Expired or resolved rows disappear because the Inbox resolves them;
 nothing is copied into the seat store.
 
+Two kinds of row outlive their event on purpose, and Needs-you hygiene
+(`NotificationStore.retireStale`, run at every Inbox read and at most once a
+minute from the delivery sweep) retires them from current chat state, so rows
+left by earlier events clear without operator action:
+
+- A question whose card expired unanswered (#1619) leaves Needs you when its
+  chat is deleted or archived, when a later prompt (operator, peer agent or
+  automated) arrived in that chat, or 72 hours after the card ended.
+- A "stopped mid-turn" notice resolves as expired when its chat is deleted or
+  archived, or when any later prompt arrived in it. A recorded prompt is the
+  signal, not proof that a turn ran; nobody may have checked the uncertain
+  tool calls by then. The chat and its requester were told, and the requester
+  is told that its own next message clears the notice.
+
+A chat is gone only on positive evidence (`needs-you-chat-progress.ts`):
+archived, or no session row and no events left. Pending approvals and
+questions are never touched. A chat whose state cannot be read keeps its rows
+(only the time limit applies) and is logged once per set
+(`needs_you_chat_state_unavailable`); a failed pass logs
+`needs_you_retire_failed` once until one succeeds. Each pass that retires rows
+logs `needs_you_stale_retired` with counts per reason.
+
 Each `NeedsYouItem`:
 
 | Field                      | Meaning                                                                  |
@@ -1157,9 +1179,13 @@ idleMinutes: 30..10080, operatorNames?: string[]}`, default `{auto, 120}`,
     own; a failure is logged once per worker and code until it changes, and
     the sweep goes on.
 - **Needs you.** `orphanedPrItems` derives one `orphaned_prs` item per offline
-  worker, quiet past the idle period, whose open PRs no live worker watches:
-  "Worker offline: N PRs without a live owner", linking the worker chat. It
-  clears as soon as the rows move or the worker returns. It is its own Needs
+  worker, quiet past the idle period, whose open PRs no other worker holds:
+  "Worker offline: N PRs without a live owner", linking the worker chat. A
+  worker holds a PR when it watches it or lists it in its row's `prs` or
+  `owns`, unless it is itself offline and quiet past the idle period (offline
+  alone means no runtime is loaded). The term's Watch does not count. It
+  clears as soon as the rows move, another worker holds them or the worker
+  returns; the hand-over still needs a live watcher. It is its own Needs
   you source: a failure marks only `orphaned_prs` unavailable
   (`orphaned_prs_unavailable`) and never hides merge-ready items.
 - **Resume, not read-only, after an idle retirement.** Messages to an

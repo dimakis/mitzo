@@ -202,6 +202,7 @@ import { createHostBackupService } from './backup/host.js';
 import { createBackupRouter } from './backup/router.js';
 import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
+import { createNeedsYouChatProgress } from './needs-you-chat-progress.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
 import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
 import { createAgentMessageOutcomeNotices } from './agent-message-outcome-notice.js';
@@ -1044,6 +1045,7 @@ export const notificationCenter = new NotificationCenter(
     configured: apnsConfigured,
     devices: () => pushTokens().length,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+    chatProgress: createNeedsYouChatProgress(eventStore),
   },
 );
 const inboxRouter = unifiedInboxRouter(notificationCenter, () => getRepoConfig().resolvedInboxPath);
