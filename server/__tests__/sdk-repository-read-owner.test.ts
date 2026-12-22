@@ -224,7 +224,8 @@ it('binds repository reads to actual SDK ACK, immutable workspace/account, query
   await expect(reader.assertCurrent()).rejects.toThrow();
 });
 
-it('returns DiscoverLocalRepository and InspectLocalRepository results through the registered SDK handlers', async () => {
+/** One call of a registered repository tool on an absent path, through the real owner checks. */
+async function callRegisteredTool(name: string) {
   const { f, selected, custody, authority, projection, callbacks } =
     await sdkRepositoryReadFixture();
   new OrdinarySdkTurnEvidence(f.events, selected.sessionId, custody.sdkSessionId).accepted(
@@ -278,7 +279,6 @@ it('returns DiscoverLocalRepository and InspectLocalRepository results through t
       id === selected.sessionId ? { session, clientId: 'client' } : undefined,
     get: () => undefined,
   };
-  let requestId = 0;
   registerSdkLocalRepositoryTools(
     server as never,
     () => selected.sessionId,
@@ -293,31 +293,35 @@ it('returns DiscoverLocalRepository and InspectLocalRepository results through t
         ),
     },
   );
-  const call = async (name: string, input: Record<string, unknown>) => {
-    const id = ++requestId;
-    callbacks.observe({
-      hook_event_name: 'PreToolUse',
-      tool_name: `mcp__mitzo-connections__${name}`,
-      tool_use_id: `sdk-tool-use-${id}`,
-      tool_input: input,
-      session_id: custody.sdkSessionId,
-      cwd: custody.cwd,
-    });
-    const result = await handlers.get(name)!(input, { signal: f.signal.signal, requestId: id });
-    return { isError: result.isError, value: JSON.parse(result.content[0]!.text) };
-  };
   const path = join(f.root, 'absent');
-  const discovered = await call('DiscoverLocalRepository', { path });
+  const input = { path };
+  callbacks.observe({
+    hook_event_name: 'PreToolUse',
+    tool_name: `mcp__mitzo-connections__${name}`,
+    tool_use_id: 'sdk-tool-use-1',
+    tool_input: input,
+    session_id: custody.sdkSessionId,
+    cwd: custody.cwd,
+  });
+  const result = await handlers.get(name)!(input, { signal: f.signal.signal, requestId: 1 });
+  return { path, result: { isError: result.isError, value: JSON.parse(result.content[0]!.text) } };
+}
+
+it('returns DiscoverLocalRepository results through the registered SDK handler', async () => {
+  const { path, result } = await callRegisteredTool('DiscoverLocalRepository');
   // Real discovery classifies the path; before the shared hooks it threw
   // read-anchor-required and surfaced as an opaque internal failure.
-  expect(discovered).toMatchObject({
+  expect(result).toMatchObject({
     isError: false,
     value: { state: 'access-required', diagnostics: [{ path, reason: 'read-access-required' }] },
   });
-  expect(JSON.stringify(discovered)).not.toContain('read-anchor-required');
-  const inspected = await call('InspectLocalRepository', { path });
-  expect(JSON.stringify(inspected)).not.toContain('read-anchor-required');
-  expect(inspected).toEqual({
+  expect(JSON.stringify(result)).not.toContain('read-anchor-required');
+});
+
+it('returns InspectLocalRepository results through the registered SDK handler', async () => {
+  const { result } = await callRegisteredTool('InspectLocalRepository');
+  expect(JSON.stringify(result)).not.toContain('read-anchor-required');
+  expect(result).toEqual({
     isError: true,
     value: { state: 'access-required', reason: 'read-access-required', needed: ['read-access'] },
   });
