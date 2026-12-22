@@ -341,6 +341,7 @@ it('leads with one "Not enough disk" item below the floor, in both scopes, linki
 it('hides dismissed items until a derived item changes; the disk item has no dismissal', () => {
   approval('p1', 'worker-a');
   approval('p2', 'worker-a');
+  let since = NOW - 1000;
   const orphan = (detail: string) => ({
     id: 'orphaned-prs:cos:w1',
     kind: 'orphaned_prs' as const,
@@ -348,7 +349,7 @@ it('hides dismissed items until a derived item changes; the disk item has no dis
     detail,
     relation: 'worker' as const,
     chat: null,
-    createdAt: NOW - 1000,
+    createdAt: since,
     ageMs: 1000,
     expiresAt: null,
     expiresInMs: null,
@@ -382,9 +383,27 @@ it('hides dismissed items until a derived item changes; the disk item has no dis
     title: item.title,
     actor: 'operator',
   });
-  expect(read().items.map((entry) => entry.id)).toEqual(['disk:below-floor', 'permission:p2']);
-  expect(read().count).toBe(2);
-  // New state shows again: another PR joined the orphaned set.
+  const hiddenView = read();
+  expect(hiddenView.items.map((entry) => entry.id)).toEqual(['disk:below-floor', 'permission:p2']);
+  expect(hiddenView.count).toBe(2);
+  // The view lists what its dismissals hide now, titled from current state.
+  expect(hiddenView.dismissed?.map((entry) => entry.id).sort()).toEqual([
+    'orphaned-prs:cos:w1',
+    'permission:p1',
+  ]);
+  // A new occurrence (same text, later start) shows again and its stale
+  // dismissal is dropped.
+  since = NOW - 500;
+  expect(read().items.map((entry) => entry.id)).toContain('orphaned-prs:cos:w1');
+  expect(notifications.needsYouDismissals().map((d) => d.itemId)).toEqual(['permission:p1']);
+  // Changed content shows too, even after a fresh dismissal of the old text.
+  const again = read().items.find((entry) => entry.kind === 'orphaned_prs')!;
+  notifications.dismissNeedsYou({
+    itemId: again.id,
+    fingerprint: again.fingerprint!,
+    title: again.title,
+    actor: 'operator',
+  });
   detail = '#102 Fix the lane, #103 Docs.';
   expect(read().items.map((entry) => entry.id)).toContain('orphaned-prs:cos:w1');
 });

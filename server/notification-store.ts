@@ -21,6 +21,9 @@ const needs = `((${live}) OR unanswered=1)`;
 const notDismissed = 'id NOT IN (SELECT item_id FROM needs_you_dismissals)';
 /** The fingerprint of a Needs-you item backed by a notification row. */
 export const ROW_FINGERPRINT = 'row';
+/** A derived item (orphaned or merge-ready PRs, held worker, timers) still
+ * present this long after its dismissal shows again. */
+export const DERIVED_DISMISSAL_MS = 14 * 24 * 60 * 60_000;
 /** One dismissed Needs-you item, as the reversible Dismissed view lists it. */
 export interface NeedsYouDismissal {
   itemId: string;
@@ -289,6 +292,9 @@ export class NotificationStore {
           archiveTransition ? 1 : 0,
           input.id,
         );
+      // Renewed (reopened, escalated to critical, fresh critical content):
+      // a dismissal of the earlier state must not hide the new one.
+      if (renewed) this.dropDismissal(input.id, 'renew', 'system', at);
     }
     if (input.inbox?.status === 'resolved') this.resolveInbox(input.id);
     return true;
@@ -527,14 +533,30 @@ export class NotificationStore {
   }
   /** Show a dismissed item again; false when it was not dismissed. */
   restoreNeedsYou(itemId: string, actor: string, now = Date.now()): boolean {
-    return this.db.transaction(() => {
-      const removed =
-        this.db.prepare('DELETE FROM needs_you_dismissals WHERE item_id=?').run(itemId).changes > 0;
-      if (removed) this.logDismissal(itemId, 'restore', null, actor, now);
-      return removed;
-    })();
+    return this.dropDismissal(itemId, 'restore', actor, now);
   }
-  /** Dismissed items, newest first. */
+  /** Forget a dismissal that can no longer hide anything (its item changed,
+   * recurred or went away), so the stored set never outgrows what it hides. */
+  forgetNeedsYouDismissal(itemId: string, now = Date.now()): boolean {
+    return this.dropDismissal(itemId, 'expire', 'system', now);
+  }
+  /**
+   * Drop dismissals that no longer hide anything: a row that left Needs you
+   * (resolved, archived or deleted), and a derived item dismissed more than
+   * DERIVED_DISMISSAL_MS ago (it shows again). Each is logged as expired.
+   */
+  pruneNeedsYouDismissals(now = Date.now()): number {
+    const stale = this.db
+      .prepare(
+        `SELECT item_id FROM needs_you_dismissals d WHERE
+         (fingerprint=? AND NOT EXISTS (SELECT 1 FROM notifications n
+           WHERE n.id=d.item_id AND n.archived_at IS NULL AND ${needs}))
+         OR (fingerprint<>? AND dismissed_at <= ?)`,
+      )
+      .all(ROW_FINGERPRINT, ROW_FINGERPRINT, now - DERIVED_DISMISSAL_MS) as { item_id: string }[];
+    return stale.filter((row) => this.forgetNeedsYouDismissal(row.item_id, now)).length;
+  }
+  /** Dismissals, newest first (derived items are matched by the seat view). */
   needsYouDismissals(): NeedsYouDismissal[] {
     return this.db
       .prepare(
@@ -543,9 +565,38 @@ export class NotificationStore {
       )
       .all() as NeedsYouDismissal[];
   }
+  /** Rows a dismissal hides right now: still in Needs you and visible under
+   * the current Inbox read policy. Titles come from the rows, never from the
+   * stored audit copy. */
+  dismissedNeedsRows(now = Date.now()): MitzoNotification[] {
+    this.refreshInboxPolicy();
+    this.expire(now);
+    return (
+      this.db
+        .prepare(
+          `SELECT n.* FROM notifications n JOIN needs_you_dismissals d ON d.item_id=n.id
+           WHERE d.fingerprint=? AND n.archived_at IS NULL AND ${needs} AND ${visible}
+           ORDER BY d.dismissed_at DESC, n.id LIMIT 100`,
+        )
+        .all(ROW_FINGERPRINT) as Row[]
+    ).map(item);
+  }
+  private dropDismissal(
+    itemId: string,
+    action: 'restore' | 'expire' | 'renew',
+    actor: string,
+    now: number,
+  ): boolean {
+    return this.db.transaction(() => {
+      const removed =
+        this.db.prepare('DELETE FROM needs_you_dismissals WHERE item_id=?').run(itemId).changes > 0;
+      if (removed) this.logDismissal(itemId, action, null, actor, now);
+      return removed;
+    })();
+  }
   private logDismissal(
     itemId: string,
-    action: 'dismiss' | 'restore',
+    action: 'dismiss' | 'restore' | 'expire' | 'renew',
     fingerprint: string | null,
     actor: string,
     at: number,

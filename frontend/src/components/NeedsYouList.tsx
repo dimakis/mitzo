@@ -213,6 +213,12 @@ export const NeedsYouList = forwardRef<
   const [showAll, setShowAll] = useState(false);
   const [showDismissed, setShowDismissed] = useState(false);
   const [dismissed, setDismissed] = useState<NeedsYouDismissal[] | null>(null);
+  // The seat view lists what a dismissal hides now, in its own scope; without
+  // a seat the Inbox list comes from the dismissed-rows read.
+  const shownDismissed: Array<{ itemId: string; title: string; dismissedAt?: number }> | null =
+    seatView.value
+      ? (seatView.value.dismissed ?? []).map((item) => ({ itemId: item.id, title: item.title }))
+      : dismissed;
   const source = seatView.value ? seatView : inbox;
   const disk = useDiskFloorReading();
   const entries = useMemo(() => {
@@ -328,13 +334,15 @@ export const NeedsYouList = forwardRef<
             : `Restored: ${item.title}.`,
         );
         setOpen(null);
-        if (showDismissed) void loadDismissed();
         return;
       }
       status = outcome.status;
     } finally {
       setBusy(null);
+      // Success or refusal, both lists reload: the seat view carries its own
+      // Dismissed items; the Inbox fallback rereads them.
       refreshAll();
+      if (showDismissed && !seatView.value) void loadDismissed();
     }
     console.warn('Needs you dismissal failed', {
       stage: 'today_needs_you_dismiss',
@@ -481,19 +489,23 @@ export const NeedsYouList = forwardRef<
             aria-expanded={showDismissed}
             onClick={() => {
               setShowDismissed((value) => !value);
-              if (!showDismissed) void loadDismissed();
+              if (!showDismissed && !seatView.value) void loadDismissed();
             }}
           >
             {showDismissed ? 'Hide dismissed' : 'Show dismissed'}
           </button>
-          {showDismissed && dismissed && (
+          {showDismissed && shownDismissed && (
             <ul className="needs-you-list needs-you-dismissed" aria-label="Dismissed">
-              {dismissed.length === 0 && <li className="workspace-muted">Nothing is dismissed.</li>}
-              {dismissed.map((item) => (
+              {shownDismissed.length === 0 && (
+                <li className="workspace-muted">Nothing is dismissed.</li>
+              )}
+              {shownDismissed.map((item) => (
                 <li key={item.itemId} className="needs-you-row">
                   <span className="needs-you-text">
                     {item.title}
-                    <small>Dismissed {formatAge(item.dismissedAt, now)}</small>
+                    {item.dismissedAt !== undefined && (
+                      <small>Dismissed {formatAge(item.dismissedAt, now)}</small>
+                    )}
                   </span>
                   <button
                     type="button"

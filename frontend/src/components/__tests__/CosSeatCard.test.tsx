@@ -321,20 +321,15 @@ describe('CosSeatCard Needs you', () => {
     expect(await screen.findByText('Nothing is waiting for you in any chat.')).toBeTruthy();
   });
 
-  it('dismisses without answering, then restores from the Dismissed list', async () => {
-    api.seatNeeds = [seatView([seatItemFixture(now, { fingerprint: 'row' })])];
+  it('dismisses without answering, then restores from the seat view’s Dismissed list', async () => {
+    const item = seatItemFixture(now, { fingerprint: 'row' });
+    api.seatNeeds = [seatView([item])];
     api.dismiss = [{ status: 200, body: { ok: true } }];
-    api.dismissed = [
-      {
-        status: 200,
-        body: {
-          items: [{ itemId: 'permission:p1', title: 'Approve Bash: npm test', dismissedAt: now }],
-        },
-      },
-    ];
     await show();
     fireEvent.click(screen.getByRole('button', { name: /Approve Bash: npm test/ }));
-    api.seatNeeds = [seatView([])];
+    // The seat view now lists it as dismissed (hidden but present).
+    const hidden = seatView([]);
+    api.seatNeeds = [{ ...hidden, body: { ...hidden.body, dismissed: [item] } }];
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     });
@@ -356,6 +351,32 @@ describe('CosSeatCard Needs you', () => {
     const restore = api.calls.find((c) => c.url === '/api/notifications/needs-you/restore')!;
     expect(JSON.parse(String(restore.init?.body))).toEqual({ itemId: 'permission:p1' });
     expect(screen.getByRole('status').textContent).toBe('Restored: Approve Bash: npm test.');
+    // With a seat view, the Dismissed list never needs the Inbox-only read.
+    expect(api.calls.some((c) => c.url === '/api/notifications/needs-you/dismissed')).toBe(false);
+  });
+
+  it('rereads the Inbox Dismissed list after a refused restore without a seat', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    api.seats = [{ status: 404 }];
+    api.dismiss = [{ status: 404, body: { code: 'not_dismissed' } }];
+    api.dismissed = [
+      {
+        status: 200,
+        body: { items: [{ itemId: 'permission:p9', title: 'Old', dismissedAt: now }] },
+      },
+    ];
+    await show();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Show dismissed' }));
+    });
+    const reads = () => api.calls.filter((c) => c.url === '/api/notifications/needs-you/dismissed');
+    expect(reads()).toHaveLength(1);
+    const list = screen.getByRole('list', { name: 'Dismissed' });
+    await act(async () => {
+      fireEvent.click(within(list).getByRole('button', { name: 'Restore' }));
+    });
+    expect(reads()).toHaveLength(2);
+    expect(within(list).getByRole('alert').textContent).toMatch(/changed or is gone/);
   });
 
   it('keeps a refused decision visible with a reason and a diagnostic', async () => {

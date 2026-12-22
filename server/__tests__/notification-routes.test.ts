@@ -61,6 +61,15 @@ describe('Needs you Dismiss', () => {
         (await request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(missing))
           .status,
       ).toBe(404);
+      // A row is dismissed only as a row; the disk item never.
+      const post = (payload: object) =>
+        request(s.app).post('/api/notifications/needs-you/dismiss').set(auth).send(payload);
+      expect((await post({ ...body, fingerprint: 'abc123' })).body.code).toBe('row_fingerprint');
+      expect(
+        (await post({ itemId: 'disk:below-floor', fingerprint: 'abc123', title: 'Disk' })).body
+          .code,
+      ).toBe('not_dismissable');
+      expect(needs()).toEqual([id]);
       const dismissed = await request(s.app)
         .post('/api/notifications/needs-you/dismiss')
         .set(auth)
@@ -73,8 +82,9 @@ describe('Needs you Dismiss', () => {
       expect(resolver).not.toHaveBeenCalled();
       expect(s.store.get(id)).toMatchObject({ resolvedAt: null, archivedAt: null });
       const list = await request(s.app).get('/api/notifications/needs-you/dismissed').set(auth);
-      expect(list.body.items).toMatchObject([
-        { itemId: id, title: 'Run tests?', fingerprint: 'row' },
+      // Titled from the row itself, never the client-supplied audit copy.
+      expect(list.body.items).toEqual([
+        { itemId: id, title: s.store.get(id)!.title, dismissedAt: expect.any(Number) },
       ]);
       const restored = await request(s.app)
         .post('/api/notifications/needs-you/restore')

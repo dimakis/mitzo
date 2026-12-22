@@ -738,6 +738,9 @@ export interface NeedsYouView {
   count: number;
   /** Soonest-expiring first, then oldest first. */
   items: NeedsYouItem[];
+  /** Items present now but hidden by an operator dismissal (same scope as
+   * `items`), for the reversible Dismissed list. */
+  dismissed?: NeedsYouItem[];
   /** Seat-derived sources that failed for this read; their items are missing. */
   unavailable?: Array<'merge_ready' | 'orphaned_prs' | 'worker_held'>;
 }

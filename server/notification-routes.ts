@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { NotificationFilter, NotificationPreferences } from '@mitzo/protocol';
+import { DISK_FLOOR_ITEM_ID, NotificationFilter, NotificationPreferences } from '@mitzo/protocol';
 import type { NotificationCenter } from './notification-center.js';
 import { operatorAuthMiddleware } from './auth.js';
 import {
@@ -101,16 +101,35 @@ export function notificationRouter(center: NotificationCenter): Router {
     const session = locals.authSession as { id?: unknown } | undefined;
     return typeof session?.id === 'string' ? `operator:${session.id.slice(0, 12)}` : 'operator';
   };
+  // Rows a dismissal hides now, titled from the row under the current Inbox
+  // read policy (the stored title is audit only). Derived items are listed by
+  // the seat view's `dismissed`, in the seat's own scope.
   router.get('/needs-you/dismissed', (_req, res) => {
-    res.json({ items: center.store.needsYouDismissals() });
+    center.reconcile();
+    const at = new Map(center.store.needsYouDismissals().map((d) => [d.itemId, d.dismissedAt]));
+    res.json({
+      items: center.store.dismissedNeedsRows().map((row) => ({
+        itemId: row.id,
+        title: row.title,
+        dismissedAt: at.get(row.id) ?? row.createdAt,
+      })),
+    });
   });
   router.post('/needs-you/dismiss', operatorAuthMiddleware, (req, res) => {
     const parsed = dismissBody.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: 'Invalid dismissal' });
     const { itemId, fingerprint } = parsed.data;
-    // A notification row must exist; a derived item hides only while its
-    // fingerprint matches, so a changed item shows again.
-    if (fingerprint === ROW_FINGERPRINT && !center.store.get(itemId))
+    // The disk item blocks every new chat and clears by itself.
+    if (itemId === DISK_FLOOR_ITEM_ID)
+      return res
+        .status(400)
+        .json({ error: 'This item cannot be dismissed', code: 'not_dismissable' });
+    // A notification row is dismissed only as a row, and must exist; a derived
+    // item hides only while its fingerprint matches, so new state shows again.
+    const row = center.store.get(itemId);
+    if (row && fingerprint !== ROW_FINGERPRINT)
+      return res.status(400).json({ error: 'Invalid dismissal', code: 'row_fingerprint' });
+    if (!row && fingerprint === ROW_FINGERPRINT)
       return res.status(404).json({ error: 'Needs you item not found', code: 'not_found' });
     const by = actor(res.locals);
     center.store.dismissNeedsYou({ ...parsed.data, actor: by });
