@@ -1222,8 +1222,10 @@ export interface SeatWorkerRotationStatus {
   trigger: SeatRotationTrigger | null;
   reason: string | null;
   /** Why a due rotation waits; ineligible: nothing for a successor to continue
-   * (or not observable), so it is shown but never rotated automatically. */
-  waiting: 'min_term' | 'busy' | 'manual' | 'landing' | 'stuck' | 'ineligible' | null;
+   * (or not observable), so it is shown but never rotated automatically;
+   * unavailable: this worker's state could not be read (logged). */
+  waiting:
+    'min_term' | 'busy' | 'manual' | 'landing' | 'stuck' | 'ineligible' | 'unavailable' | null;
   /** The open rotation, or the latest one when none is open. */
   rotation: SeatRotation | null;
 }

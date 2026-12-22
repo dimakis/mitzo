@@ -550,6 +550,80 @@ describe('Rotate worker (the operator starts it) and worker status', () => {
     await vi.waitFor(() => expect(deliverFlush).toHaveBeenCalledTimes(1));
   });
 
+  it('keeps a deferred operator rotation on a manual seat, and re-flushes it (not due)', async () => {
+    seats.updateSeat('cos', {
+      workerRotation: { mode: 'manual', contextPercent: 65, compactions: 10 },
+    });
+    observedContext.set('w1', 0.3);
+    const rotation = service.rotateWorkerNow('cos', 'w1', auth);
+    await vi.waitFor(() => expect(deliverFlush).toHaveBeenCalledTimes(1));
+    report('w1', { lastReport: 'flushed' });
+    flushStates.set(derivedUuid(`${rotation.id}:flush:1`), 'settled');
+    configure.mockImplementation(() => {
+      throw new Error('account removed');
+    });
+    await service.tick();
+    clock.value += 31 * MIN;
+    await service.tick();
+    const deferred = seats.rotation(rotation.id);
+    expect(deferred.state).toBe('deferred');
+    configure.mockImplementation(() => ({ account: 'same' }));
+    clock.value = deferred.nextAttemptAt!;
+    await service.tick();
+    // Not superseded by the manual policy or by "not due": the operator asked for it.
+    expect(seats.rotation(rotation.id).state).toBe('flushing');
+    expect(seats.workerFlush(rotation.id)?.attempt).toBe(2);
+  });
+
+  it('refuses a seat term, and a chat that is gone, even when it has a Workers row', () => {
+    const facts = ports.workers!.facts;
+    ports.workers!.facts = (chatId) => ({ ...facts(chatId), chatExists: false });
+    expect(() => service.rotateWorkerNow('cos', 'w1', auth)).toThrow(
+      expect.objectContaining({
+        code: 'worker_rotation_conflict',
+        details: expect.objectContaining({ cause: 'chat_missing' }),
+      }),
+    );
+    ports.workers!.facts = facts;
+    // Defence in depth: a chat that holds a term anywhere is never flushed as a worker.
+    const membership = seats.chatMembership.bind(seats);
+    vi.spyOn(seats, 'chatMembership').mockImplementation((chatId) => {
+      const real = membership(chatId);
+      return chatId === 'w1'
+        ? { ...real, memberships: [...real.memberships, { seat: 'other', role: 'term', term: 2 }] }
+        : real;
+    });
+    expect(() => service.rotateWorkerNow('cos', 'w1', auth)).toThrow(
+      expect.objectContaining({
+        code: 'worker_rotation_conflict',
+        details: expect.objectContaining({ cause: 'term' }),
+      }),
+    );
+    expect(deliverFlush).not.toHaveBeenCalled();
+  });
+
+  it('reports a worker whose state cannot be read without hiding its peers', () => {
+    seats.registerWorker({ seatId: 'cos', chatId: 'w2', role: 'Other', requestId: randomUUID() });
+    const facts = ports.workers!.facts;
+    ports.workers!.facts = (chatId) => {
+      if (chatId === 'w2') throw new Error('timer list unreadable');
+      return facts(chatId);
+    };
+    const status = service.workerStatus('cos');
+    expect(status.find((row) => row.chatId === 'w1')).toMatchObject({ trigger: 'context' });
+    expect(status.find((row) => row.chatId === 'w2')).toMatchObject({
+      trigger: null,
+      waiting: 'unavailable',
+      context: null,
+    });
+  });
+
+  it('computes no due items unless the policy is manual', () => {
+    const facts = vi.spyOn(ports.workers!, 'facts');
+    expect(service.dueWorkerItems('cos', clock.value)).toEqual([]);
+    expect(facts).not.toHaveBeenCalled();
+  });
+
   it('works for an off seat too: off only stops automatic evaluation', () => {
     seats.updateSeat('cos', {
       workerRotation: { mode: 'off', contextPercent: 65, compactions: 10 },
@@ -717,6 +791,32 @@ describe('after the commit', () => {
     ports.observe = observe;
     await service.tick();
     expect(closePredecessor).toHaveBeenCalledTimes(1);
+  });
+
+  it('never closes on an unreadable observation: skips the tick and retries', async () => {
+    const rotation = await flushed();
+    await service.tick();
+    const observe = ports.observe;
+    ports.observe = (chatId, since) => {
+      if (chatId === 'w1') throw new Error('runtime binding unreadable');
+      return observe(chatId, since);
+    };
+    await service.tick();
+    expect(closePredecessor).not.toHaveBeenCalled();
+    expect(seats.rotationPlan(rotation.id).moves.predecessorClosedAt ?? null).toBeNull();
+    ports.observe = observe;
+    await service.tick();
+    expect(closePredecessor).toHaveBeenCalledTimes(1);
+  });
+
+  it('records a predecessor that is gone as closed without touching it (no stub session)', async () => {
+    const rotation = await flushed();
+    await service.tick();
+    const facts = ports.workers!.facts;
+    ports.workers!.facts = (chatId) => ({ ...facts(chatId), chatExists: chatId !== 'w1' });
+    await service.tick();
+    expect(closePredecessor).not.toHaveBeenCalled();
+    expect(seats.rotationPlan(rotation.id).moves.predecessorClosedAt).toBe(clock.value);
   });
 
   it('retries a failed close on the next tick without recording it closed', async () => {

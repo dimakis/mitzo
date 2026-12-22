@@ -630,12 +630,27 @@ export function seatRouter(deps: SeatRouteDeps) {
     try {
       deps.seats.seat(id);
       const rotation = deps.rotation?.();
+      // Worker state never hides the term's: a failure is flagged, not thrown.
+      let workers: ReturnType<NonNullable<typeof rotation>['workerStatus']> = [];
+      let workersUnavailable = false;
+      try {
+        workers = rotation?.workerStatus(id) ?? [];
+      } catch (error) {
+        workersUnavailable = true;
+        log.error('Worker rotation status unavailable', {
+          stage: 'worker_rotation_status',
+          code: 'worker_rotation_status_unavailable',
+          seatId: id,
+          err: error,
+        });
+      }
       res.json({
         status: rotation?.status(id) ?? null,
         available: !!rotation,
         receipts: deps.seats.rotationReceipts(id),
         workerReceipts: deps.seats.workerRotationReceipts(id),
-        workers: rotation?.workerStatus(id) ?? [],
+        workers,
+        ...(workersUnavailable ? { workersUnavailable: true } : {}),
         checkIns: deps.seats.checkInCounts(id),
       });
     } catch (error) {
