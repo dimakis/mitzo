@@ -690,6 +690,49 @@ describe('Seat info', () => {
     closeSeatDialog();
   });
 
+  it('reports the reviewer auto-start state and flags an unqualified provider', async () => {
+    // Off by default: every reviewer proposal is an approval card.
+    const { unmount } = render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    expect(screen.getByText(/^Off\. Every reviewer proposal is an approval card\./)).toBeTruthy();
+    unmount();
+
+    // A stored policy names its own provider; a non-Codex one is called out
+    // as unqualified instead of being described as Local Mac Codex.
+    route('GET', '/api/seats/mitzo', {
+      ...detail,
+      seat: {
+        ...detail.seat,
+        reviewerAutoStart: {
+          account: {
+            accountId: 'claude-main',
+            provider: 'anthropic-claude',
+            profileRevision: 'routing-r9',
+            model: 'sonnet-x',
+          },
+          maxConcurrent: 2,
+          idleMinutes: 20,
+          cardLapseMinutes: 45,
+        },
+      },
+    });
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const row = screen.getByText(/^On: claude-main · sonnet-x/);
+    expect(row.textContent).toContain('(anthropic-claude)');
+    expect(row.textContent).toContain(
+      'This provider is not qualified (Local Mac Codex only), so nothing starts until it is changed in Edit seat.',
+    );
+  });
+
   it('shows term history with receipts, predecessors, workers, check-ins and guardrails', async () => {
     render(
       <MemoryRouter>

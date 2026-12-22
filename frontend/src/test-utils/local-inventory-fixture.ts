@@ -1,4 +1,5 @@
 import { sha256Hex } from '../lib/browser-crypto';
+import type { ExplicitLocalInventory } from '../lib/explicit-local-chat';
 
 /** A catalog model in the fixture, typed like the wire schema: the
  * server-computed image capability is optional so tests can push models
@@ -11,7 +12,7 @@ export interface FixtureCatalogModel {
   inputImages?: boolean;
   inputModalities?: ('text' | 'image')[];
 }
-export function localInventoryFixture() {
+export function localInventoryFixture(): ExplicitLocalInventory {
   const result = {
     version: 1 as const,
     authority: 'configuration-only' as const,

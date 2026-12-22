@@ -1273,7 +1273,11 @@ while nobody was told. Code: `server/reviewer-auto-start.ts`.
 - **Configure.** `PATCH /api/seats/:id` (or `POST /api/seats`) with `reviewerAutoStart:
 {account: {accountId, provider, profileRevision, model, reasoningEffort?},
 maxConcurrent?, idleMinutes?, cardLapseMinutes?}` (use an account listed by
-  `SessionAccounts`); `null` turns it off. Off is the default.
+  `SessionAccounts`); `null` turns it off. Off is the default. The seat editor's
+  Reviewer auto-start section writes this field; it picks the account reference
+  (accountId, provider, profileRevision) from the Local Mac Codex inventory the
+  way New chat does, and fixes the agent profile to the built-in read-only
+  reviewer. Seat info shows the current state and flags an unqualified provider.
 - **Diagnostics.** `reviewer_auto_start_refused`, `reviewer_auto_started`,
   `reviewer_auto_start_failed`, `reviewer_card_lapsed`,
   `reviewer_card_proposer_woken`, `reviewer_auto_stopped` and per-step

@@ -667,6 +667,7 @@ test('Today lays out eight seats; Manage seats reorders, archives and adds one',
       seatClass: 'personal',
       readableLabels: ['personal'],
       rotation: { mode: 'auto', contextPercent: 65 },
+      reviewerAutoStart: null,
       symposiumProfileId: null,
     },
   });
