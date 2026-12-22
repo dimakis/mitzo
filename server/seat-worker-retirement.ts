@@ -155,6 +155,35 @@ function liveRecipient(
   );
 }
 
+/**
+ * Needs you only: a row has an owner when another worker watches its PR or
+ * claims it in its Workers row `prs` or `owns` (a reassignment recorded before
+ * that worker starts a Watch), unless that worker is itself offline and quiet
+ * past the idle period. Offline alone only means no runtime is loaded: an idle
+ * owner's Watch still wakes it. The term's Watch does not count (it watches the
+ * whole queue, and a row only the term watches is named on purpose). The
+ * hand-over sweep keeps liveRecipient, so it never moves a row to such a chat.
+ */
+function heldElsewhere(
+  ports: SeatWorkerRetirementPorts,
+  reads: PassReads,
+  seat: SeatRecord,
+  workers: readonly SeatLedgerEntry<'workers'>[],
+  from: string,
+  row: QueueRow,
+  now: number,
+): boolean {
+  return workers.some((entry) => {
+    if (entry.key === from) return false;
+    const claims =
+      reads.watches(entry.key).some((key) => same(key, row.key)) ||
+      [...(entry.data.prs ?? []), ...(entry.data.owns ?? [])].some((key) => same(key, row.key));
+    if (!claims) return false;
+    const { live, quiet } = quietFor(ports, reads, seat.id, entry.key, now);
+    return live.state !== 'offline' || quiet < seat.workerRetirement.idleMinutes * 60_000;
+  });
+}
+
 /** Open rows an offline worker quiet past the idle period still owns. */
 function orphaned(
   ports: SeatWorkerRetirementPorts,
@@ -499,13 +528,15 @@ export function orphanedPrItems(input: {
   const seat = ports.seats.seat(input.seatId);
   if (seat.workerRetirement.mode !== 'auto') return [];
   return withPass(ports, (reads) => {
-    const members = ports.seats.ledger(seat.id, 'workers').entries.map((entry) => entry.key);
+    const workers = ports.seats.ledger(seat.id, 'workers').entries;
     const queue = ports.seats.ledger(seat.id, 'merge_queue').entries;
     const items: NeedsYouItem[] = [];
-    for (const chatId of members) {
+    for (const { key: chatId } of workers) {
       const found = orphaned(ports, reads, seat, chatId, now, queue);
       if (!found) continue;
-      const rows = found.rows.filter((row) => !liveRecipient(reads, members, chatId, row));
+      const rows = found.rows.filter(
+        (row) => !heldElsewhere(ports, reads, seat, workers, chatId, row, now),
+      );
       if (!rows.length) continue;
       const since = now - found.quiet + seat.workerRetirement.idleMinutes * 60_000;
       const prs = rows

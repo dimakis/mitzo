@@ -3,7 +3,12 @@ import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NotificationStore } from '../notification-store.js';
+import {
+  NotificationStore,
+  UNANSWERED_TTL_MS,
+  stoppedChatNotificationId,
+  type ChatProgress,
+} from '../notification-store.js';
 import { InboxQuery } from '@mitzo/protocol';
 
 const approval = {
@@ -232,6 +237,84 @@ describe('unanswered questions', () => {
       store.resolvePermission('q3', 'allowed', 1100);
       store.reconcilePermissions(() => false, 1200);
       expect(store.feed('needs', 1200).items.map((i) => i.id)).toEqual(['permission:q1']);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('retires a question once its chat is gone, a later prompt superseded it, or a day passed', () => {
+    // 22 Dec: Symposium authorize cards from 18 Dec and a timed-out
+    // AskUserQuestion in a seat term that kept working stayed in Needs you.
+    const store = new NotificationStore(':memory:');
+    try {
+      for (const s of ['s1', 's2', 's3', 's4'])
+        store.record({ ...question, id: `permission:${s}`, permId: s, sessionId: s }, 1000);
+      store.expire(2001);
+      const chats: Record<string, ReturnType<ChatProgress>> = {
+        s1: { gone: true },
+        s2: { gone: false, lastMessageAt: 2500 },
+        s3: { gone: false, lastMessageAt: 1500 },
+        s4: { gone: false, lastMessageAt: null },
+      };
+      const chat: ChatProgress = (id) => chats[id]!;
+      expect(store.retireStale(chat, 3000)).toEqual({ chatGone: 1, superseded: 1, ttl: 0 });
+      expect(
+        store
+          .feed('needs', 3000)
+          .items.map((i) => i.id)
+          .sort(),
+      ).toEqual(['permission:s3', 'permission:s4']);
+      // A prompt before the card expired is the turn that asked: still waiting.
+      expect(store.retireStale(chat, 2001 + UNANSWERED_TTL_MS - 1)).toMatchObject({ ttl: 0 });
+      expect(store.retireStale(chat, 2001 + UNANSWERED_TTL_MS)).toMatchObject({ ttl: 2 });
+      expect(store.needsAttentionCount(2001 + UNANSWERED_TTL_MS)).toBe(0);
+      expect(store.get('permission:s2')).toMatchObject({ resolution: 'expired' });
+    } finally {
+      store.close();
+    }
+  });
+
+  it('resolves a stopped-chat notice once the chat resumed or is gone, never a live request', () => {
+    const store = new NotificationStore(':memory:');
+    const stopped = (sessionId: string) => ({
+      id: stoppedChatNotificationId(sessionId, 'cmd-1'),
+      kind: 'session' as const,
+      title: 'A chat stopped mid-turn',
+      body: 'Open it to continue.',
+      sessionId,
+      inbox: {
+        agent: 'mitzo',
+        tags: ['stopped-chat'],
+        category: 'alert' as const,
+        severity: 'warning' as const,
+        needsAttention: true,
+        status: 'open' as const,
+      },
+    });
+    try {
+      for (const s of ['s1', 's2', 's3']) store.record(stopped(s), 1000);
+      store.record({ ...approval, sessionId: 's1', expiresAt: 9000 }, 1000);
+      const chats: Record<string, ReturnType<ChatProgress>> = {
+        s1: { gone: true },
+        s2: { gone: false, lastMessageAt: 1200 },
+        s3: { gone: false, lastMessageAt: 900 },
+      };
+      expect(store.retireStale((id) => chats[id]!, 2000)).toEqual({
+        chatGone: 1,
+        superseded: 1,
+        ttl: 0,
+      });
+      expect(
+        store
+          .feed('needs', 2000)
+          .items.map((i) => i.id)
+          .sort(),
+      ).toEqual([approval.id, stoppedChatNotificationId('s3', 'cmd-1')]);
+      // Superseded, not handled; a stop never ages out on its own.
+      expect(store.get(stoppedChatNotificationId('s2', 'cmd-1'))?.resolution).toBe('expired');
+      expect(store.retireStale((id) => chats[id]!, 2000 + UNANSWERED_TTL_MS).ttl).toBe(0);
+      // A gone chat's pending approval is untouched: the harness owns it.
+      expect(store.get(approval.id)?.resolvedAt).toBeNull();
     } finally {
       store.close();
     }

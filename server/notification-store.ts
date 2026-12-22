@@ -33,6 +33,23 @@ const derivedColumns = `inbox_ref=CASE WHEN NOT json_valid(data) THEN 2
     THEN COALESCE(json_extract(data,'$.inbox.needsAttention'),0)=1 ELSE 0 END`;
 type InboxReadPolicy = (filename: string, sourcePath?: string) => boolean;
 
+/** How long a question that expired unanswered stays in Needs you when its
+ * chat neither moves on nor goes away (#1619 keeps it so the operator sees it;
+ * three days so one expiring on a Friday night survives the weekend). */
+export const UNANSWERED_TTL_MS = 72 * 60 * 60_000;
+/** Rows retireStale changed, by reason. */
+export interface StaleRetirement {
+  chatGone: number;
+  superseded: number;
+  ttl: number;
+}
+/** A chat's state for Needs-you hygiene: gone (deleted, archived or retired),
+ * or when its latest prompt arrived (operator, peer agent or automated; null
+ * when none). A later prompt started a later turn: the chat moved on. */
+export type ChatProgress = (
+  sessionId: string,
+) => { gone: true } | { gone: false; lastMessageAt: number | null };
+
 /** A chat stopped mid-turn (Needs you): one row per stopped command. */
 export function stoppedChatNotificationId(sessionId: string, commandId: string): string {
   return `stopped:${sessionId}:${commandId}`;
@@ -415,6 +432,64 @@ export class NotificationStore {
             "UPDATE notifications SET unanswered=0 WHERE unanswered=1 AND json_extract(data, '$.sessionId')=?",
           )
           .run(sessionId).changes;
+  }
+  /**
+   * Needs-you hygiene, run at reconcile and from the delivery sweep, so rows
+   * left by events that already passed clear too. A question that expired
+   * unanswered leaves Needs you once its chat is gone, a later prompt
+   * superseded it, or UNANSWERED_TTL_MS after its card ended. A stopped-chat
+   * notice resolves (expired) once its chat is gone or a later prompt resumed
+   * it, whoever sent that prompt: nobody may have checked the uncertain tool
+   * calls, which the chat and its requester were told about. Rows stay in
+   * history; nothing is answered, and pending approvals or questions are
+   * never touched.
+   */
+  retireStale(chat: ChatProgress, now = Date.now()): StaleRetirement {
+    const rows = this.db
+      .prepare(
+        `SELECT id, unanswered, resolved_at, created_at, json_extract(data, '$.sessionId') AS session_id
+         FROM notifications WHERE archived_at IS NULL AND ${needs}
+         AND (unanswered=1 OR (id>='stopped:' AND id<'stopped;'))`,
+      )
+      .all() as {
+      id: string;
+      unanswered: number;
+      resolved_at: number | null;
+      created_at: number;
+      session_id: unknown;
+    }[];
+    const seen = new Map<string, ReturnType<ChatProgress>>();
+    const progress = (sessionId: string) => {
+      if (!seen.has(sessionId)) seen.set(sessionId, chat(sessionId));
+      return seen.get(sessionId)!;
+    };
+    const clear = this.db.prepare(
+      'UPDATE notifications SET unanswered=0 WHERE id=? AND unanswered=1',
+    );
+    const resolve = this.db.prepare(
+      "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled' WHERE id=? AND resolved_at IS NULL",
+    );
+    const tally: StaleRetirement = { chatGone: 0, superseded: 0, ttl: 0 };
+    this.db.transaction(() => {
+      for (const row of rows) {
+        const state = typeof row.session_id === 'string' ? progress(row.session_id) : undefined;
+        const question = row.unanswered === 1;
+        // A question waits from when its card ended; a stop from when it was raised.
+        const since = question ? (row.resolved_at ?? row.created_at) : row.created_at;
+        const reason: keyof StaleRetirement | null = state?.gone
+          ? 'chatGone'
+          : state && (state.lastMessageAt ?? 0) > since
+            ? 'superseded'
+            : question && now - since >= UNANSWERED_TTL_MS
+              ? 'ttl'
+              : null;
+        if (!reason) continue;
+        // Superseded, not handled: a stop resolves as expired, like a gone chat's.
+        const changed = question ? clear.run(row.id) : resolve.run(now, 'expired', row.id);
+        tally[reason] += changed.changes;
+      }
+    })();
+    return tally;
   }
   resolveSessionNotice(
     id: string,

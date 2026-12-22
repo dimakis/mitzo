@@ -9701,6 +9701,15 @@ export class EventStore {
     this.sessionMetadata.hideSession(sessionId);
   }
 
+  /** When the chat's latest prompt (operator, peer agent or automated) was
+   * recorded, or null. Reads the user_message index for that chat only. */
+  lastPromptAt(sessionId: string): number | null {
+    const row = this.db!.prepare(
+      "SELECT MAX(created_at) AS at FROM events WHERE session_id=? AND type='user_message'",
+    ).get(sessionId) as { at: number | null } | undefined;
+    return row?.at ?? null;
+  }
+
   incrementPromptCount(sessionId: string): number {
     return this.sessionMetadata.incrementPromptCount(sessionId);
   }
