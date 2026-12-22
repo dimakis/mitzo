@@ -106,8 +106,12 @@ describe('seat views at deployment scale (one overview per read or sweep)', () =
     const small = { sessions: 150, active: 40, workers: 12, orphanOwners: 4 };
     const before = fixture({ ...small, legacy: true });
     const after = fixture(small);
+    // Time-dependent fields differ between the two fixtures; a derived item's
+    // dismiss fingerprint includes its createdAt, so it varies with them.
     const stable = (view: ReturnType<typeof before.needsYou>) =>
-      view.items.map(({ ageMs: _age, createdAt: _created, ...item }) => item);
+      view.items.map(
+        ({ ageMs: _age, createdAt: _created, fingerprint: _fingerprint, ...item }) => item,
+      );
     // The legacy wiring is the cost this fix removes: one overview per state read.
     let legacy: ReturnType<typeof stable> = [];
     expect(
