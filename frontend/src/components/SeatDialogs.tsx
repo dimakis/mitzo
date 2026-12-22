@@ -36,6 +36,7 @@ import { SeatCharterDialog } from './SeatCharterEditor';
 import { createBrowserId } from '../lib/browser-crypto';
 import { readContextUsage } from '../lib/context-usage';
 import { recordTitle } from '../lib/record-title';
+import { describeWorkerRotation, workerContextText } from '../lib/worker-rotation-policy';
 import type { Session } from '../types/chat';
 import '../styles/cos-seat.css';
 
@@ -310,7 +311,10 @@ function WorkersSection({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
   const request = useRef<{ key: string; id: string } | null>(null);
-  const rows = (workers.value as SeatLedgerView<'workers'> | null)?.entries ?? [];
+  const view = workers.value as SeatLedgerView<'workers'> | null;
+  const rows = view?.entries ?? [];
+  const runtime = view?.runtime ?? {};
+  const policy = detail.seat.workerRotation;
   async function run(path: string, body: Record<string, unknown>, key: string, ok: string) {
     if (request.current?.key !== key) request.current = { key, id: createBrowserId() };
     setBusy(true);
@@ -351,7 +355,43 @@ function WorkersSection({
                   {row.data.role} · {row.data.state}
                   {row.data.lastReport ? ` · ${row.data.lastReport}` : ''}
                 </small>
+                <small className="seat-worker-context">
+                  <SeatMeter
+                    percentage={runtime[row.key]?.context?.percent ?? null}
+                    threshold={policy.contextPercent}
+                  />
+                  {workerContextText(runtime[row.key]?.context ?? null, policy)}
+                </small>
+                {!!runtime[row.key]?.predecessors.length && (
+                  <small>
+                    Continues{' '}
+                    <Link to={`/chat/${encodeURIComponent(runtime[row.key]!.predecessors[0]!)}`}>
+                      {chatName(sessions, runtime[row.key]!.predecessors[0]!)}
+                    </Link>
+                    {runtime[row.key]!.predecessors.length > 1
+                      ? ` and ${runtime[row.key]!.predecessors.length - 1} earlier`
+                      : ''}
+                  </small>
+                )}
               </span>
+              {detail.seat.archivedAt === null && (
+                <button
+                  type="button"
+                  className="home-secondary"
+                  disabled={busy}
+                  aria-label={`Rotate worker ${chatName(sessions, row.data.chatId)}`}
+                  onClick={() =>
+                    void run(
+                      `${base}/${encodeURIComponent(row.data.chatId)}/rotate`,
+                      {},
+                      `rotate:${row.data.chatId}`,
+                      'Rotation started: the worker writes its row and pushes, then a successor takes over.',
+                    )
+                  }
+                >
+                  Rotate
+                </button>
+              )}
               <button
                 type="button"
                 className="home-secondary"
@@ -660,6 +700,10 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
               : `You start each new term (Start it now in the seat chat); Mitzo shows it as due at ${rotation.contextPercent}% context, after a compaction or a stuck turn.`}{' '}
             To choose the next chat yourself, use the chooser below.
           </dd>
+        </div>
+        <div>
+          <dt>Worker rotation</dt>
+          <dd>{describeWorkerRotation(detail.seat.workerRotation)}</dd>
         </div>
         <div>
           <dt>Check-ins</dt>

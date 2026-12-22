@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import {
   DEFAULT_SEAT_ROTATION_POLICY,
+  DEFAULT_SEAT_WORKER_ROTATION_POLICY,
   SEAT_REPOSITORIES_MAX,
   SEAT_SCOPE_MAX,
   SEAT_TITLE_MAX,
@@ -10,7 +11,9 @@ import {
   type SeatRecord,
   type SeatRotationPolicy,
   type SeatSummary,
+  type SeatWorkerRotationPolicy,
 } from '@mitzo/protocol';
+import { SeatWorkerRotationFields } from './SeatWorkerRotationFields';
 import { HomeDialog } from './HomeDialog';
 import { UiIcon } from './UiIcon';
 import {
@@ -332,6 +335,7 @@ interface Draft {
   /** Work seats only: whether the seat also reads personal data. */
   readsPersonal: boolean;
   rotation: SeatRotationPolicy;
+  workerRotation: SeatWorkerRotationPolicy;
   symposiumProfileId: string;
   /** Paths are edited as comma-separated text. */
   repositories: RepositoryDraft[];
@@ -371,6 +375,7 @@ function draftFrom(seat: SeatRecord | null): Draft {
     seatClass: seat?.seatClass ?? 'work',
     readsPersonal: seat ? seat.readableLabels.includes('personal') : true,
     rotation: seat?.rotation ?? { ...DEFAULT_SEAT_ROTATION_POLICY },
+    workerRotation: { ...DEFAULT_SEAT_WORKER_ROTATION_POLICY, ...seat?.workerRotation },
     symposiumProfileId: seat?.symposiumProfileId ?? '',
     repositories: (seat?.repositories ?? []).map((entry) => ({
       repo: entry.repo,
@@ -449,6 +454,7 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
       scope: draft.scope.trim(),
       readableLabels: labelsFor(draft),
       rotation: draft.rotation,
+      workerRotation: draft.workerRotation,
       symposiumProfileId: draft.symposiumProfileId || null,
       // The Telos item is the seat's own (created at its first handover);
       // Seat info's picker changes it, so the editor never sends it.
@@ -583,6 +589,10 @@ function SeatEditorForm({ detail, back }: { detail: SeatDetail | null; back?: 'm
           </label>
         </div>
       </fieldset>
+      <SeatWorkerRotationFields
+        value={draft.workerRotation}
+        onChange={(value) => update('workerRotation', value)}
+      />
       <fieldset className="seat-fieldset">
         <legend>Repositories</legend>
         <p className="workspace-muted">

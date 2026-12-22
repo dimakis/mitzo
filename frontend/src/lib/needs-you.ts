@@ -35,9 +35,14 @@ export interface NeedsYouEntry {
   respond: { sessionId: string; decisions: NeedsYouDecision[] } | null;
   /** kind `resume`: the exact blocked timers one tap resumes. */
   resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
+  /** kind `worker_rotation_due`: the seat route one tap starts the rotation with. */
+  rotate?: { path: string };
   /** kind `question`: its card expired before anyone answered; answer it in the chat. */
   unanswered?: true;
 }
+
+/** Only the same-origin Rotate worker route is followed. */
+const ROTATE_PATH = /^\/api\/seats\/[^/?#]+\/workers\/[^/?#]+\/rotate$/;
 
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   approval: 'Approval',
@@ -147,6 +152,9 @@ export function entryFromSeatItem(
             })),
           },
         }
+      : {}),
+    ...(item.kind === 'worker_rotation_due' && item.rotate && ROTATE_PATH.test(item.rotate.path)
+      ? { rotate: { path: item.rotate.path } }
       : {}),
     ...(item.kind === 'question' && item.unanswered ? { unanswered: true as const } : {}),
   };

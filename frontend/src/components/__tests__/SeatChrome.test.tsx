@@ -716,6 +716,50 @@ describe('Seat info', () => {
     ).toBeTruthy();
   });
 
+  it('shows each worker’s meter, compactions and lineage, and rotates it on request', async () => {
+    route('GET', '/api/seats/mitzo/ledgers/workers', {
+      ...workers,
+      runtime: {
+        w1: {
+          chatId: 'w1',
+          title: 'Symposium PRs',
+          state: 'busy',
+          lastActivityAt: at,
+          context: {
+            percent: 58,
+            fraction: 0.58,
+            compactions: 4,
+            compactionsTruncated: false,
+            lastCompactedAt: at,
+            observedAt: at,
+          },
+          telosItemId: null,
+          prs: [],
+          predecessors: ['w0', 'w-1'],
+        },
+      },
+    });
+    route('POST', '/api/seats/mitzo/workers/w1/rotate', { id: 'r1', state: 'flushing' }, 202);
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    expect(
+      within(dialog).getByText(/Automatic at 65% context or after 10 compactions/),
+    ).toBeTruthy();
+    expect(within(dialog).getByText('58% context · 4 of 10 compactions')).toBeTruthy();
+    expect(within(dialog).getByText(/and 1 earlier/)).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Rotate worker Symposium PRs' }));
+    await settle();
+    expect(
+      api.calls.filter((call) => call.method === 'POST' && call.url.endsWith('/w1/rotate')),
+    ).toHaveLength(1);
+    expect(within(dialog).getByText(/Rotation started/)).toBeTruthy();
+  });
+
   it('binds a chosen chat as the next term only after confirmation, with a stable request id', async () => {
     route('POST', '/api/seats/mitzo/terms', { term: { term: 4 } }, 201);
     render(

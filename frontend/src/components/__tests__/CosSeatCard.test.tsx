@@ -23,6 +23,7 @@ const api = vi.hoisted(() => ({
   inbox: [] as Reply[],
   respond: [] as Reply[],
   resume: [] as Reply[],
+  rotate: [] as Reply[],
   disk: [] as Reply[],
   calls: [] as { url: string; init?: RequestInit }[],
 }));
@@ -48,6 +49,7 @@ vi.mock('../../lib/api-fetch', () => ({
     if (url.startsWith('/api/notifications?filter=needs')) return reply(api.inbox);
     if (url.endsWith('/respond')) return reply(api.respond);
     if (url === '/api/session-timers/resume-blocked') return reply(api.resume);
+    if (/^\/api\/seats\/[^/]+\/workers\/[^/]+\/rotate$/.test(url)) return reply(api.rotate);
     if (url === '/api/session-timers') return reply([{ status: 200, body: [] }]);
     if (url === '/api/disk/floor') return reply(api.disk);
     return Promise.reject(new Error(`unexpected ${url}`));
@@ -394,6 +396,49 @@ describe('CosSeatCard Needs you', () => {
     expect(body.timers).toEqual([{ id: 't1', expectedRevision: 5 }]);
     expect(body.requestId).toMatch(/^[0-9a-f-]{36}$/);
     expect(screen.getByRole('status').textContent).toBe('Resumed 1 of 1 timers.');
+  });
+
+  it('rotates a worker due under a manual policy in one tap, and shows a refusal', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dueItem = seatItemFixture(now, {
+      id: 'worker-rotation-due:mitzo:s1',
+      kind: 'worker_rotation_due',
+      title: 'Worker due to rotate',
+      detail: 'context 68% (rule: 65%).',
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      rotate: { method: 'POST', path: '/api/seats/mitzo/workers/s1/rotate' },
+    });
+    api.seatNeeds = [seatView([dueItem])];
+    api.rotate = [
+      {
+        status: 409,
+        body: {
+          status: 'refused',
+          code: 'worker_rotation_conflict',
+          message: 'No current operator login for this seat.',
+        },
+      },
+      { status: 202, body: { id: 'r1', state: 'flushing' } },
+    ];
+    await show();
+    const row = screen.getAllByRole('listitem')[0];
+    expect(row.textContent).toContain('Workers ·');
+    await act(async () => {
+      fireEvent.click(within(row).getByRole('button', { name: 'Rotate now: Deploy 2 worker' }));
+    });
+    expect(screen.getByRole('alert').textContent).toBe(
+      'Not started: No current operator login for this seat.',
+    );
+    expect(warn).toHaveBeenCalledWith(
+      'Needs you worker rotation failed',
+      expect.objectContaining({ stage: 'today_needs_you_rotate', code: 'http_409' }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Rotate now: Deploy 2 worker' }));
+    });
+    expect(screen.getByRole('status').textContent).toMatch(/^Rotation started for Deploy 2 worker/);
   });
 
   it('keeps an unconfirmed timer resume visible with a diagnostic', async () => {
