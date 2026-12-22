@@ -7,6 +7,7 @@ import {
   summarizeTurnStartFrame,
   type TurnInputWriteObserver,
 } from './codex-turn-input-receipt.js';
+import { agentProcessCommand } from './agent-process-tier.js';
 import { nativeRoutingMessages, type NativeRoutingFailure } from './codex-native-diagnostics.js';
 import {
   validateOpenShellCliEnvironment,
@@ -828,27 +829,24 @@ export class CodexAppServerClient {
       assertHostCodexRuntimeVersion(isolated ? env : base, executablePath),
     );
     executable?.assertCurrent();
-    return new CodexAppServerClient(
-      spawn(
-        executablePath ?? 'codex',
-        [
-          'app-server',
-          '--stdio',
-          '-c',
-          `forced_login_method="${authentication}"`,
-          ...Object.entries(provider?.configuration ?? { model_provider: 'openai' }).flatMap(
-            ([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`],
-          ),
-          ...(isolated ? ['-c', 'cli_auth_credentials_store="file"'] : []),
-          ...(lifecycle || authentication === 'api'
-            ? Object.entries(codexRuntimeOverrides({})).flatMap(([key, value]) => [
-                '-c',
-                `${key}=${JSON.stringify(value)}`,
-              ])
-            : []),
-        ],
-        { env, stdio: ['pipe', 'pipe', 'pipe'] },
+    const [command, args] = agentProcessCommand(executablePath ?? 'codex', [
+      'app-server',
+      '--stdio',
+      '-c',
+      `forced_login_method="${authentication}"`,
+      ...Object.entries(provider?.configuration ?? { model_provider: 'openai' }).flatMap(
+        ([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`],
       ),
+      ...(isolated ? ['-c', 'cli_auth_credentials_store="file"'] : []),
+      ...(lifecycle || authentication === 'api'
+        ? Object.entries(codexRuntimeOverrides({})).flatMap(([key, value]) => [
+            '-c',
+            `${key}=${JSON.stringify(value)}`,
+          ])
+        : []),
+    ]);
+    return new CodexAppServerClient(
+      spawn(command, args, { env, stdio: ['pipe', 'pipe', 'pipe'] }),
       { lifecycle, modelProvider: provider?.modelProvider ?? 'openai', apiProvider: provider },
     );
   }

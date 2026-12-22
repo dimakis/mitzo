@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { agentProcessCommand } from '../agent-process-tier.js';
 import { FrozenHostCodexExecutable } from '../frozen-host-codex-executable.js';
 const processes = vi.hoisted(() => ({
   spawn: vi.fn(),
@@ -111,13 +112,22 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+/** The executable a spawn runs, once its scheduling-tier launcher is checked. */
+function launchedExecutable([command, argv]: unknown[]) {
+  const full = [command, ...(argv as string[])];
+  const [launcher, prefix] = agentProcessCommand('', []);
+  const before = [launcher, ...prefix].slice(0, -1);
+  expect(full.slice(0, before.length)).toEqual(before);
+  return full[before.length];
+}
+
 it('authenticates the existing API account over private RPC without secrets in argv or process environment', async () => {
   const o = options();
   const result = await CodexAppServerClient.launchIsolatedApi(o);
   closes.push(() => result.client.close());
   expect(result.binding).toEqual(binding);
   const [command, argv, spec] = processes.spawn.mock.calls[0];
-  expect(command).toBe(o.executable.path);
+  expect(launchedExecutable([command, argv])).toBe(o.executable.path);
   expect(argv).toContain('forced_login_method="api"');
   expect(argv).toContain('cli_auth_credentials_store="file"');
   expect(argv).toContain('features.shell_tool=false');
@@ -340,7 +350,7 @@ it('shares only code between two API accounts and a subscription, retaining vers
     () => third.close(),
   );
   await third.initialize();
-  expect(processes.spawn.mock.calls.map((call) => call[0])).toEqual(
+  expect(processes.spawn.mock.calls.map(launchedExecutable)).toEqual(
     Array(3).fill(a.executable.path),
   );
   expect(processes.spawn.mock.calls.map((call) => call[2].env.CODEX_HOME)).toEqual([
@@ -367,7 +377,7 @@ it('shares only code between two API accounts and a subscription, retaining vers
   );
   closes.push(() => resumed.close());
   await resumed.initialize();
-  expect(processes.spawn.mock.calls[3][0]).toBe(a.executable.path);
+  expect(launchedExecutable(processes.spawn.mock.calls[3])).toBe(a.executable.path);
   expect(processes.spawn.mock.calls[3][2].env.CODEX_HOME).toBe(b.privateHome);
   expect(processes.spawnSync).toHaveBeenCalledTimes(4);
 });
@@ -421,7 +431,7 @@ it('does not discard shared code when one account authentication fails', async (
   expect(children[0].p.kill).toHaveBeenCalledOnce();
   const result = await CodexAppServerClient.launchIsolatedApi(peer);
   closes.push(() => result.client.close());
-  expect(processes.spawn.mock.calls[1][0]).toBe(failed.executable.path);
+  expect(launchedExecutable(processes.spawn.mock.calls[1])).toBe(failed.executable.path);
   peer.executable.assertLaunchCurrent();
 });
 

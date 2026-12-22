@@ -21,6 +21,8 @@ import {
   credentialSdkBoundary,
   SDK_LAUNCH_PAYLOAD_DESCRIPTOR,
 } from '../credential-sdk-boundary.js';
+import { agentProcessCommand } from '../agent-process-tier.js';
+import { removeTemporaryTree } from '../temporary-tree-removal.js';
 import { sdkLaunchChild, sdkLaunchPayload, sdkLaunchText } from './fixtures/sdk-launch-child.js';
 import { registerWorkspaceRuntimeAuthorityPaths } from '../workspace-runtime-private-paths.js';
 import { freezeDenyOnlyReadPatterns } from '../repository-read-denials.js';
@@ -32,6 +34,10 @@ vi.mock('node:child_process', async (original) => ({
 }));
 vi.mock('@anthropic-ai/sandbox-runtime', () => ({
   SandboxManager: { checkDependencies: mocked.dependencies },
+}));
+// temporary-tree-removal.test.ts covers the real child process.
+vi.mock('../temporary-tree-removal.js', () => ({
+  removeTemporaryTree: vi.fn((path: string) => rmSync(path, { recursive: true, force: true })),
 }));
 beforeEach(() => {
   resetOfflineUserEnvironment();
@@ -170,7 +176,9 @@ it('keeps injected SDK environment out of trusted bootstrap, quotes argv and fre
     signal: new AbortController().signal,
   });
   const [command, args, options] = mocked.spawn.mock.calls[0];
-  expect(command).toBe(process.execPath);
+  // The provider and every command it runs stay below the server's tier.
+  const [launcher, prefix] = agentProcessCommand(process.execPath, []);
+  expect([command, args.slice(0, prefix.length)]).toEqual([launcher, prefix]);
   expect(options.env).not.toHaveProperty('NODE_PATH');
   expect(options.env).not.toHaveProperty('DYLD_INSERT_LIBRARIES');
   expect(options.detached).toBe(true);
@@ -206,6 +214,8 @@ it('keeps injected SDK environment out of trusted bootstrap, quotes argv and fre
   const launchDirectory = dirname(payload.env!.GIT_TEMPLATE_DIR!);
   handle.emit('close', 0, null);
   expect(existsSync(launchDirectory)).toBe(false);
+  // Scratch size is up to the agent, so its deletion must leave this process.
+  expect(removeTemporaryTree).toHaveBeenLastCalledWith(payload.env!.TMPDIR);
   expect(existsSync(payload.env!.TMPDIR!)).toBe(false);
 });
 it('allows the selected Messages endpoint inside the existing SDK sandbox', () => {
