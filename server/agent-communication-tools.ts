@@ -372,6 +372,16 @@ export function sessionAgentCommunicationTools(owners: Owners) {
       };
       const eligible = (conversationId: string) => {
         const meta = owners.events.getSession(conversationId);
+        // A retired chat neither receives nor sends peer messages until the
+        // operator reopens it (a retired worker must stop acting on PRs).
+        if (meta?.retired)
+          throw new AgentCommunicationError(
+            conversationId === owners.conversationId ? 'sender_retired' : 'recipient_retired',
+            'ownership',
+            conversationId === owners.conversationId
+              ? 'This chat is retired. Nothing was sent. Stop work; the operator can reopen it.'
+              : 'The recipient chat is retired and accepts no messages. Nothing was sent; report to the seat term instead.',
+          );
         const binding = owners.events.getSessionRuntimeBinding(conversationId);
         const liveOwner =
           owners.registry.findBySessionId(conversationId)?.session.ordinaryRuntimeOwner;
@@ -627,7 +637,7 @@ export function sessionAgentCommunicationTools(owners: Owners) {
             } catch (error) {
               if (
                 error instanceof AgentCommunicationError &&
-                error.code === 'recipient_unavailable'
+                (error.code === 'recipient_unavailable' || error.code === 'recipient_retired')
               )
                 return [];
               throw error;

@@ -13,7 +13,13 @@ import {
   type SessionRuntimeBinding,
 } from './session-runtime-binding.js';
 import { isRegisteredConversation } from './conversation-identity.js';
-import type { SessionMeta, SessionSearchResult, AccountBinding, MitzoMode } from './types.js';
+import type {
+  SessionMeta,
+  SessionRetirement,
+  SessionSearchResult,
+  AccountBinding,
+  MitzoMode,
+} from './types.js';
 import {
   SessionSearchIndex,
   type SearchEvent,
@@ -64,6 +70,8 @@ export interface SessionRow {
   goal_id: string | null;
   telos_task_id: string | null;
   closed_by: string | null;
+  retired_at?: number | null;
+  retired_by?: string | null;
   last_speaker: string | null;
   last_speaker_at: number | null;
   state: string | null;
@@ -450,6 +458,17 @@ export class SessionMetadataStore {
     }
   }
 
+  /** Retire a chat (null: Reopen). History and the chat itself are kept. */
+  setRetirement(sessionId: string, retired: SessionRetirement | null): boolean {
+    const db = this.db;
+    if (!db) throw Error('session_store_closed');
+    return (
+      db
+        .prepare('UPDATE sessions SET retired_at=?, retired_by=? WHERE session_id=?')
+        .run(retired?.at ?? null, retired?.by ?? null, sessionId).changes > 0
+    );
+  }
+
   getSession(sessionId: string): SessionMeta | null {
     if (this.owner.getInternalSdkExecution(sessionId)) return null;
     const row = this.stmts.getSession.get(sessionId) as SessionRow | undefined;
@@ -810,6 +829,10 @@ export function rowToSession(row: SessionRow): SessionMeta {
     goalId: row.goal_id ?? null,
     telosTaskId: row.telos_task_id ?? null,
     closedBy: (row.closed_by as SessionMeta['closedBy']) ?? null,
+    retired:
+      row.retired_at != null
+        ? { at: row.retired_at, by: row.retired_by === 'seat' ? 'seat' : 'operator' }
+        : null,
     lastSpeaker: (row.last_speaker as SessionMeta['lastSpeaker']) ?? null,
     lastSpeakerAt: row.last_speaker_at ?? null,
     state: (row.state as SessionMeta['state']) ?? null,

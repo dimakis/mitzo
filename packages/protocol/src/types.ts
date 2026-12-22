@@ -319,6 +319,16 @@ export interface ToolResultImage {
 // --- Session (client-facing) ---
 
 export type SessionClosedBy = 'user' | 'auto' | 'abandoned';
+/**
+ * A retired chat (the operator's Retire, or the seat closing a worker's row):
+ * it accepts no timers, queued prompts, PR wakes or peer messages and leaves
+ * the default chat list until Reopen. History is kept. Not removal
+ * (`isHidden`) and not a runtime close (`closedBy`).
+ */
+export interface SessionRetirement {
+  at: number;
+  by: 'operator' | 'seat';
+}
 
 export type SessionState =
   'CREATED' | 'STARTING' | 'ACTIVE' | 'DETACHED' | 'SUSPENDED' | 'CLOSING' | 'ENDED';
@@ -422,6 +432,9 @@ export interface Session {
   >;
   /** A former seat term or retired worker: hidden from the default chat list. */
   seatRetired?: SessionSeatRetired;
+  /** Retired by the operator or the seat: no prompts until Reopen; hidden
+   * from the default chat list once idle. */
+  retired?: SessionRetirement;
   treeUnavailable?: boolean;
   parentRelationship?: 'assignment' | 'creation' | 'retained_setup';
   workRole?: {
@@ -593,6 +606,7 @@ export interface SessionMeta {
   goalId: string | null;
   telosTaskId: string | null;
   closedBy: SessionClosedBy | null;
+  retired?: SessionRetirement | null;
   lastSpeaker: 'user' | 'assistant' | null;
   lastSpeakerAt: number | null;
   state: SessionState | null;

@@ -6,6 +6,7 @@ import { HomePinButton } from './HomePinButton';
 import { UiIcon } from './UiIcon';
 import { recordTitle } from '../lib/record-title';
 import { openSeatBind } from '../lib/seat-dialogs';
+import { setSessionRetired } from '../lib/retire-session';
 export interface SessionActionsProps {
   session: Session;
   onOpen: () => void;
@@ -29,6 +30,8 @@ export function SessionActions({
 }: SessionActionsProps) {
   const pins = useConversationPins();
   const [copyStatus, setCopyStatus] = useState('');
+  const [retiring, setRetiring] = useState(false);
+  const [retireError, setRetireError] = useState('');
   const pinned = pins.pins.some((pin) => pin.id === session.id);
   const role = menu ? 'menuitem' : undefined;
   return (
@@ -90,8 +93,29 @@ export function SessionActions({
         <UiIcon name="seat" />
         Seat…
       </button>
+      <button
+        type="button"
+        role={role}
+        disabled={retiring}
+        onClick={async () => {
+          setRetiring(true);
+          setRetireError('');
+          try {
+            await setSessionRetired(session.id, !session.retired);
+            onClose?.();
+          } catch (error) {
+            setRetireError(error instanceof Error ? error.message : 'Retire failed');
+          } finally {
+            setRetiring(false);
+          }
+        }}
+      >
+        <UiIcon name={session.retired ? 'play' : 'pause'} />
+        {session.retired ? 'Reopen conversation' : 'Retire conversation'}
+      </button>
       {copyStatus && <p role="status">{copyStatus}</p>}
       {pins.error && <p role="alert">{pins.error}</p>}
+      {retireError && <p role="alert">{retireError}</p>}
       <button type="button" role={role} className="session-preview-delete" onClick={onDelete}>
         <UiIcon name="trash" />
         Delete conversation

@@ -1452,6 +1452,20 @@
 .conversation-composer-slot {
   display: contents;
 }
+/* A retired chat: the composer is replaced until Reopen. */
+.retired-chat-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--workspace-line);
+  color: var(--workspace-muted);
+}
+.retired-chat-banner p {
+  margin: 0;
+  flex: 1 1 240px;
+}
 .conversation-composer-slot[hidden] {
   display: none;
 }

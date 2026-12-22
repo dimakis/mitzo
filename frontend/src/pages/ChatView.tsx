@@ -104,6 +104,7 @@ import { Link, useParams, useNavigate } from 'react-router-dom';
 import { SymposiumConversation } from '../components/SymposiumConversation';
 import { SymposiumDirectorPanel } from '../components/SymposiumDirectorPanel';
 import { ChatInput, type ChatInputDraftControl } from '../components/ChatInput';
+import { RetiredChatBanner } from '../components/RetiredChatBanner';
 import { VoiceSettings } from '../components/VoiceSettings';
 import { useMessages, useConnection, useTokens, useMitzoStore } from '@mitzo/client/hooks';
 import { useHistoryPages } from '../hooks/useHistoryPages';
@@ -156,6 +157,9 @@ function ChatViewContent() {
   const telosRoute = useTelosChatRoute(activeSessionId);
   const conversationTitle = useMitzoStore(
     (s) => s.sessions.list?.find((item) => item.id === s.sessions.active)?.summary,
+  );
+  const retired = useMitzoStore(
+    (s) => s.sessions.list?.find((item) => item.id === s.sessions.active)?.retired,
   );
   const preparationId = searchParams.get('repositoryPreparation');
   const repositoryHandoff = useRepositoryChatPreparation(preparationId, sessionId);
@@ -2151,6 +2155,12 @@ function ChatViewContent() {
               <div className="conversation-composer-slot" hidden={!!roleIntent && roleExistingChat}>
                 {newChatDraft.defaultsHydrating ? (
                   <ChatStatusMessage status="Loading saved agent configuration…" busy />
+                ) : activeSessionId && retired ? (
+                  <RetiredChatBanner
+                    sessionId={activeSessionId}
+                    retired={retired}
+                    running={messages.running}
+                  />
                 ) : (
                   <ChatInput
                     composerCapabilities={chatComposerCapabilities({

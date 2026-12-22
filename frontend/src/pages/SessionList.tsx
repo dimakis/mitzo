@@ -465,7 +465,8 @@ export function SessionList() {
   // Former seat terms and retired workers leave the default list (decision 3 of
   // docs/features/worker-rotation.md). A retired chat that is live again stays.
   const [showRetired, setShowRetired] = useState(false);
-  const retired = ordered.filter((s) => s.seatRetired && !s.isActive);
+  // A chat retired by the operator or the seat leaves it too, once idle.
+  const retired = ordered.filter((s) => (s.seatRetired || s.retired) && !s.isActive);
   const all =
     showRetired || !retired.length ? ordered : ordered.filter((s) => !retired.includes(s));
   const active = all.filter((s) => s.isActive);
