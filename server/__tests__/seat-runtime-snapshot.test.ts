@@ -108,11 +108,13 @@ describe('seat views at deployment scale (one overview per read or sweep)', () =
     const after = fixture(small);
     const stable = (view: ReturnType<typeof before.needsYou>) =>
       view.items.map(({ ageMs: _age, createdAt: _created, ...item }) => item);
-    // The legacy wiring is the cost this fix removes: one overview per state read.
+    // The legacy wiring is the cost this fix removes: one overview per state
+    // read, so at least one per worker (orphaned-PR ownership reads only the
+    // workers that claim a PR, not every member).
     let legacy: ReturnType<typeof stable> = [];
     expect(
       await builds(before, () => (legacy = stable(before.needsYou('mitzo', 'all')))),
-    ).toBeGreaterThan(small.workers);
+    ).toBeGreaterThanOrEqual(small.workers);
     const items = stable(after.needsYou('mitzo', 'all'));
     expect(items).toEqual(legacy);
     expect(items.filter((item) => item.kind === 'orphaned_prs')).toHaveLength(small.orphanOwners);

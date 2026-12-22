@@ -13,7 +13,7 @@ export interface ChatProgressSource {
  * positive evidence: archived (isHidden), or deleted (no session row and no
  * events left). A chat whose metadata is missing but whose events remain is
  * not gone; its latest prompt still shows whether it moved on. The seat
- * retirement field (retiredAt, from the PR Watch owner-follow work) joins
+ * retirement field (`meta.retired`, from the chat retire work in #1675) joins
  * `gone` here when it lands.
  */
 export function createNeedsYouChatProgress(source: ChatProgressSource): ChatProgress {
