@@ -494,18 +494,31 @@ describe('Seat editor', () => {
 
   it('offers only Codex accounts that have a local route', async () => {
     // The reviewer always launches on this Mac (server/reviewer-auto-start.ts),
-    // so a Codex account with only an OpenShell route is never offered.
+    // so neither an OpenShell-only account nor a route that pins itself to
+    // OpenShell is offered, whatever its target.
     const inventory = localInventoryFixture();
-    inventory.accounts.push({
-      account: {
-        accountId: 'cloud-codex',
-        provider: 'openai-codex',
-        profileRevision: 'routing-r2',
+    inventory.accounts.push(
+      {
+        account: {
+          accountId: 'cloud-codex',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r2',
+        },
+        label: 'Cloud ChatGPT',
+        models: [{ id: 'cloud-model', label: 'Cloud model' }],
+        modelDiscovery: { source: 'configured', stale: false },
       },
-      label: 'Cloud ChatGPT',
-      models: [{ id: 'cloud-model', label: 'Cloud model' }],
-      modelDiscovery: { source: 'configured', stale: false },
-    });
+      {
+        account: {
+          accountId: 'pinned-codex',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r3',
+        },
+        label: 'Pinned ChatGPT',
+        models: [{ id: 'pinned-model', label: 'Pinned model' }],
+        modelDiscovery: { source: 'configured', stale: false },
+      },
+    );
     inventory.targets.push({
       targetId: 'shell',
       targetRevision: 'target-r2',
@@ -513,16 +526,30 @@ describe('Seat editor', () => {
       location: 'openshell',
       harness: 'codex',
     });
-    inventory.routes.push({
-      account: {
-        accountId: 'cloud-codex',
-        provider: 'openai-codex',
-        profileRevision: 'routing-r2',
+    inventory.routes.push(
+      {
+        account: {
+          accountId: 'cloud-codex',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r2',
+        },
+        targetId: 'shell',
+        harness: 'codex',
+        modes: ['ask', 'agent', 'auto'],
       },
-      targetId: 'shell',
-      harness: 'codex',
-      modes: ['ask', 'agent', 'auto'],
-    });
+      {
+        // The target is the local Mac, but the route itself pins OpenShell.
+        account: {
+          accountId: 'pinned-codex',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r3',
+        },
+        targetId: 'mac',
+        location: 'openshell',
+        harness: 'codex',
+        modes: ['ask', 'agent', 'auto'],
+      },
+    );
     route('GET', '/api/chat/runtime/capabilities?workspaceDefaults=1', inventory);
     route('GET', '/api/seats/mitzo', {
       ...seatSummaryFixture,
@@ -535,9 +562,10 @@ describe('Seat editor', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: /Start reviewers without a card/ }));
     await settle();
     const account = screen.getByLabelText('Reviewer account') as HTMLSelectElement;
-    const labels = [...account.options].map((option) => option.text);
-    expect(labels).toContain('Personal ChatGPT');
-    expect(labels.join(' ')).not.toContain('cloud-codex');
+    expect([...account.options].map((option) => option.text)).toEqual([
+      'Choose an account',
+      'Personal ChatGPT',
+    ]);
   });
 
   it('refuses to enable the policy without a picked account or model', async () => {
