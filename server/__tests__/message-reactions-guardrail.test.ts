@@ -49,8 +49,14 @@ it('the model loop imports only the write-only turn binding', () => {
 });
 
 it('no prompt, context or tool source references reaction data', () => {
+  // The store, its routes and the operator's typed client are the only owners.
+  const owners = new Set([
+    ...READERS,
+    'server/message-reactions-store.ts',
+    'packages/client/src/message-reactions-api.ts',
+  ]);
   const offenders = files
-    .filter(({ path }) => !READERS.has(path) && !/message-(reactions|turn-binding)/.test(path))
+    .filter(({ path }) => !owners.has(path))
     .filter(({ path }) => !path.startsWith('frontend/'))
     .filter(({ text }) => /reaction_events|message_views|\/api\/message-reactions/.test(text))
     .map(({ path }) => path);

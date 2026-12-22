@@ -1,5 +1,6 @@
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { expect, test } from '@playwright/test';
+import { fulfillMessageReactions } from '../support/offline-message-reactions';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { expectTapTargetHeight } from '../support/motion-settled';
@@ -42,6 +43,8 @@ for (const theme of ['dark', 'light']) {
         expect(body).toEqual({ namespace: 'mitzo', conversationId: body.conversationId });
         return route.fulfill({ json: [] });
       }
+      const reactions = fulfillMessageReactions(route, path);
+      if (reactions) return reactions;
       if (path.startsWith('/api/')) {
         if (route.request().method() !== 'GET') writes.push(path);
         return route.fulfill({ json: [] });
@@ -152,6 +155,8 @@ for (const theme of ['dark', 'light']) {
         expect(body).toEqual({ namespace: 'mitzo', conversationId: body.conversationId });
         return route.fulfill({ json: [] });
       }
+      const reactions = fulfillMessageReactions(route, path);
+      if (reactions) return reactions;
       if (path.startsWith('/api/')) {
         if (route.request().method() !== 'GET') writes.push(path);
         return route.fulfill({ json: [] });

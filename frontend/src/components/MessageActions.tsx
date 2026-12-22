@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { MessageReplyContext } from '@mitzo/protocol';
 import type { ReadAloudProps } from './MessageBubble';
@@ -7,6 +7,8 @@ import { UiIcon } from './UiIcon';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { formatFullMessageDate } from '../lib/formatTime';
 import { MessageActionsContext } from '../lib/message-actions-context';
+import { MessageReactionPicker, type MessageReactionProps } from './MessageReactionPicker';
+import { REACTIONS } from '../lib/message-reactions';
 import './MessageActions.css';
 const SWIPE_MAX_MS = 500;
 const SWIPE_DISTANCE = 64;
@@ -19,6 +21,8 @@ export function MessageActions({
   readAloud,
   onForward,
   authorName,
+  reaction,
+  observeView,
   children,
 }: {
   message: MessageReplyContext;
@@ -26,8 +30,21 @@ export function MessageActions({
   readAloud?: ReadAloudProps;
   onForward?: () => void;
   authorName?: string;
+  /** Operator reaction on an agent message; absent for user messages. */
+  reaction?: MessageReactionProps;
+  /** Stable first-visibility registration for agent messages (batched by the caller). */
+  observeView?: (element: Element | null, messageId: string) => void;
   children: ReactNode;
 }) {
+  const reacted = reaction?.current && REACTIONS.find((r) => r.level === reaction.current!.level);
+  const messageId = message.messageId;
+  const ownerRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      owner.current = element;
+      observeView?.(element, messageId);
+    },
+    [observeView, messageId],
+  );
   const owner = useRef<HTMLDivElement>(null),
     panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -75,17 +92,26 @@ export function MessageActions({
   }, [menu]);
   useLayoutEffect(() => {
     if (!menu || !panel.current) return;
-    const el = panel.current,
-      rect = el.getBoundingClientRect();
-    el.style.left = Math.max(8, Math.min(menu.x, innerWidth - rect.width - 8)) + 'px';
-    el.style.top = Math.max(8, Math.min(menu.y, innerHeight - rect.height - 8)) + 'px';
-    el.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
+    const el = panel.current;
+    // Unscaled sizes (the open motion scales the box). Re-clamped whenever the
+    // panel grows, e.g. reaction details opening, so it never leaves the viewport.
+    const place = () => {
+      el.style.left = Math.max(8, Math.min(menu.x, innerWidth - el.offsetWidth - 8)) + 'px';
+      el.style.top = Math.max(8, Math.min(menu.y, innerHeight - el.offsetHeight - 8)) + 'px';
+    };
+    place();
+    // Initial focus stays on Reply: Enter must never record a reaction by habit.
+    el.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true });
+    if (typeof ResizeObserver === 'undefined') return;
+    const resized = new ResizeObserver(place);
+    resized.observe(el);
+    return () => resized.disconnect();
   }, [menu]);
   const interactive = (target: EventTarget) =>
     target instanceof Element && !!target.closest(INTERACTIVE);
   return (
     <div
-      ref={owner}
+      ref={ownerRef}
       className={`message-actions-target${message.role === 'user' ? ' message-actions-target--user' : ''}`}
       tabIndex={onReply ? 0 : undefined}
       aria-label={`Message from ${message.role === 'user' ? 'you' : (authorName ?? 'Mitzo')}`}
@@ -156,7 +182,7 @@ export function MessageActions({
             <button
               type="button"
               className="message-actions-trigger"
-              aria-label="Message actions"
+              aria-label={reacted ? `Message actions, reacted ${reacted.label}` : 'Message actions'}
               aria-haspopup="menu"
               aria-expanded={!!menu}
               onClick={(event) => {
@@ -166,6 +192,11 @@ export function MessageActions({
                 open(rect.left, rect.bottom);
               }}
             >
+              {reacted && (
+                <span className="message-reaction-badge" aria-hidden="true">
+                  {reacted.emoji}
+                </span>
+              )}
               <UiIcon name="more" size={16} />
             </button>
           ) : null
@@ -181,18 +212,29 @@ export function MessageActions({
           <div
             ref={panel}
             className="message-actions-menu"
-            role="menu"
-            aria-label="Message actions"
             onKeyDown={(event) => {
               if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
                 close();
+              } else if (event.key === 'Tab') {
+                // Tab moves natively between the reaction section and the menu
+                // items; the menu closes only when focus leaves the whole panel.
+                const focusable = Array.from(
+                  panel.current?.querySelectorAll<HTMLElement>(
+                    'button:not(:disabled), input:not(:disabled)',
+                  ) ?? [],
+                );
+                const edge = event.shiftKey ? focusable[0] : focusable[focusable.length - 1];
+                if (event.target === edge) close(false);
+              } else if (event.target instanceof HTMLInputElement) {
+                return;
               } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
                 event.preventDefault();
                 const items = Array.from(
-                    panel.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ??
-                      [],
+                    panel.current?.querySelectorAll<HTMLButtonElement>(
+                      '[role="menuitem"]:not(:disabled)',
+                    ) ?? [],
                   ),
                   at = items.indexOf(document.activeElement as HTMLButtonElement);
                 items[
@@ -202,7 +244,7 @@ export function MessageActions({
                       ? items.length - 1
                       : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
                 ]?.focus();
-              } else if (event.key === 'Tab') close(false);
+              }
             }}
           >
             {message.timestamp !== undefined && (
@@ -213,49 +255,52 @@ export function MessageActions({
                 {formatFullMessageDate(message.timestamp)}
               </time>
             )}
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                close(false);
-                onReply?.(message);
-              }}
-            >
-              <UiIcon name="back" size={16} />
-              Reply
-            </button>
-            {onForward && (
+            {reaction && <MessageReactionPicker key={message.messageId} {...reaction} />}
+            <div className="message-actions-items" role="menu" aria-label="Message actions">
               <button
                 type="button"
                 role="menuitem"
                 onClick={() => {
                   close(false);
-                  onForward();
+                  onReply?.(message);
                 }}
               >
-                <UiIcon name="share" size={16} />
-                Forward to agents
+                <UiIcon name="back" size={16} />
+                Reply
               </button>
-            )}
-            <button type="button" role="menuitem" onClick={() => void copy(message.text)}>
-              <UiIcon name={copied ? 'check' : 'copy'} size={16} />
-              {copied ? 'Copied' : 'Copy text'}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={!readAloud}
-              onClick={() => {
-                if (readAloud) {
-                  if (readAloud.active) readAloud.onStop();
-                  else readAloud.onSpeak(message.text);
-                }
-                close();
-              }}
-            >
-              <UiIcon name="volume" size={16} />
-              {readAloud?.active ? 'Stop reading' : 'Read aloud'}
-            </button>
+              {onForward && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    close(false);
+                    onForward();
+                  }}
+                >
+                  <UiIcon name="share" size={16} />
+                  Forward to agents
+                </button>
+              )}
+              <button type="button" role="menuitem" onClick={() => void copy(message.text)}>
+                <UiIcon name={copied ? 'check' : 'copy'} size={16} />
+                {copied ? 'Copied' : 'Copy text'}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!readAloud}
+                onClick={() => {
+                  if (readAloud) {
+                    if (readAloud.active) readAloud.onStop();
+                    else readAloud.onSpeak(message.text);
+                  }
+                  close();
+                }}
+              >
+                <UiIcon name="volume" size={16} />
+                {readAloud?.active ? 'Stop reading' : 'Read aloud'}
+              </button>
+            </div>
           </div>
         </MotionPresence>,
         document.body,
