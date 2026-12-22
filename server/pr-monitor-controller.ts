@@ -78,6 +78,8 @@ type Options = {
   centaurStatusLogin?: (subscription: PrMonitorSubscription) => string | undefined;
   /** Each published observation (seat merge-queue feed). */
   published?: Parameters<typeof createPrMonitorObservationRuntime>[0]['published'];
+  /** A running Watch moved from `from` to its current chat (seat reassignment). */
+  ownerMoved?(view: PrMonitorObservation, from: string): void;
   /** Latest wake receipt owned by the ordinary prompt queue; undefined when
    * that owner is unavailable, so clients report wake status as unavailable. */
   deliveryReceipt?(
@@ -392,6 +394,61 @@ export function createPrMonitorController(options: Options) {
       });
     }
     return retired;
+  }
+  /**
+   * The seat reassigned a PR to `to` (a Workers row's prs, owns or landing).
+   * The owner Watch follows in one store transaction (see
+   * PrMonitorStore.transferOwner); owner-keyed consumers (the Merge queue)
+   * then see the moved, restarted and retired Watches. No GitHub read.
+   */
+  function transferOwner(input: { repository: string; pr: number; to: string }) {
+    if (closed) throw Error('authority_unavailable');
+    const store = options.eventStore.prMonitor;
+    const result = store.transferOwner({
+      operatorId: 'ordinary:user',
+      repository: input.repository,
+      pr: input.pr,
+      to: input.to,
+      execution: () => structuredClone(options.execution(input.to)),
+      now: Date.now(),
+    });
+    // Retired former owners first (their rows hand over to `to`), then the
+    // new owner's Watch: a moved one hands its former chat's rows over too.
+    const changed = [
+      ...result.retired,
+      ...(result.subscriptionId && result.status !== 'already_owner'
+        ? [{ conversationId: input.to, subscriptionId: result.subscriptionId }]
+        : []),
+    ];
+    for (const c of changed) {
+      const view = store.find('ordinary:user', c.conversationId, c.subscriptionId);
+      if (!view) continue;
+      try {
+        if (result.movedFrom && c.subscriptionId === result.subscriptionId && options.ownerMoved)
+          options.ownerMoved(view, result.movedFrom);
+        else options.published?.(view);
+      } catch (error) {
+        log.error('Transferred PR Watch could not be forwarded', {
+          stage: 'transfer',
+          code: 'pr_watch_transfer_forward_failed',
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          subscriptionId: c.subscriptionId,
+          conversationId: c.conversationId,
+        });
+      }
+    }
+    const level = result.status === 'skipped' ? 'warn' : 'info';
+    log[level]('PR Watch owner follows the seat', {
+      stage: 'transfer',
+      code: `pr_watch_owner_${result.status}`,
+      repository: input.repository,
+      pr: input.pr,
+      conversationId: input.to,
+      subscriptionId: result.subscriptionId,
+      retired: result.retired.map((r) => r.conversationId),
+      ...(result.reason ? { reason: result.reason } : {}),
+    });
+    return result;
   }
   /**
    * Retire lapsed former-owner Watches of PRs another chat watches live,
@@ -727,6 +784,10 @@ export function createPrMonitorController(options: Options) {
       // pass the scheduler runs each tick), never with new scope.
       if (s.watch !== null || s.lifecycle !== 'paused') {
         if (s.watch !== null) renewWatches(s.id, true);
+        // This chat pushed the PR and already watches it: it is the owner, so
+        // another chat's owner Watch retires (mitzo-core#36 kept two).
+        const own = options.eventStore.prMonitor.authority(s.id, 'pr-watch');
+        if (s.lifecycle === 'watching' && own && own.revokedAt === null) keep(s.id);
         return { subscriptionId: s.id, started: false };
       }
       const owner = options.ownerLogin?.(input.conversationId);
@@ -1316,6 +1377,7 @@ export function createPrMonitorController(options: Options) {
   return {
     reconcileConnectionScope,
     retireLapsedFormerOwners,
+    transferOwner,
     renewWatches: () => renewWatches(),
     consent: runtime.consent,
     context,

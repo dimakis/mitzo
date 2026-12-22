@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { PrMonitorLeases, type PrMonitorClaim } from './pr-monitor-lease.js';
 import {
   PrMonitorSubscriptionSchema,
@@ -1249,53 +1250,250 @@ export class PrMonitorStore {
   }): Array<{ subscriptionId: string; conversationId: string }> {
     return this.db.transaction(() => {
       const keep = this.raw(input.operatorId, input.keep.conversationId, input.keep.subscriptionId);
-      const retired: Array<{ subscriptionId: string; conversationId: string }> = [];
-      for (const view of this.prSiblings(keep.subscription)) {
-        const s = view.subscription;
-        if (
-          s.conversationId === keep.subscription.conversationId ||
-          s.lifecycle === 'removed' ||
-          s.lifecycle === 'merged' ||
-          this.pendingWatchRevocation(s.id)
-        )
-          continue;
-        const watch = this.authority(s.id, 'pr-watch');
-        if (
-          !watch ||
-          watch.revokedAt !== null ||
-          s.watch?.id !== watch.id ||
-          s.watch.revision !== watch.revision ||
-          !input.retire(this.compose(view), watch)
-        )
-          continue;
-        const next = PrMonitorAuthoritySchema.parse({
-          ...watch,
-          revision: watch.revision + 1,
-          revokedAt: input.now,
-        });
-        this.db
-          .prepare('UPDATE pr_monitor_authorities SET data=? WHERE id=?')
-          .run(JSON.stringify(next), next.id);
-        s.watch = { id: next.id, revision: next.revision, expiresAt: next.expiresAt };
-        if (s.lifecycle !== 'closed') s.lifecycle = 'paused';
-        s.nextRefreshAt = null;
-        if (s.eligibilityDigest !== prMonitorDigest([])) s.eligibilityRevision++;
-        s.eligibilityDigest = prMonitorDigest([]);
-        view.outbox = null;
-        view.baselinePending = true;
-        view.refreshState = 'blocked';
-        view.diagnostic = null;
-        for (const event of view.events)
-          if (event.disposition === 'actionable') event.disposition = 'superseded';
-        view.supersededBy = { conversationId: keep.subscription.conversationId, at: input.now };
-        s.revision++;
-        PrMonitorSubscriptionSchema.parse(s);
-        this.save(view);
-        this.leases.invalidate(s.id);
-        retired.push({ subscriptionId: s.id, conversationId: s.conversationId });
-      }
-      return retired;
+      return this.retireSiblings(keep.subscription, input.now, input.retire);
     })();
+  }
+  /** retireSuperseded's body, inside the caller's transaction. */
+  private retireSiblings(
+    keep: PrMonitorSubscription,
+    now: number,
+    retire: (view: PrMonitorObservation, authority: PrMonitorAuthority) => boolean,
+  ): Array<{ subscriptionId: string; conversationId: string }> {
+    const retired: Array<{ subscriptionId: string; conversationId: string }> = [];
+    for (const view of this.prSiblings(keep)) {
+      const s = view.subscription;
+      if (
+        s.conversationId === keep.conversationId ||
+        s.lifecycle === 'removed' ||
+        s.lifecycle === 'merged' ||
+        this.pendingWatchRevocation(s.id)
+      )
+        continue;
+      const watch = this.authority(s.id, 'pr-watch');
+      if (
+        !watch ||
+        watch.revokedAt !== null ||
+        s.watch?.id !== watch.id ||
+        s.watch.revision !== watch.revision ||
+        !retire(this.compose(view), watch)
+      )
+        continue;
+      const next = PrMonitorAuthoritySchema.parse({
+        ...watch,
+        revision: watch.revision + 1,
+        revokedAt: now,
+      });
+      this.db
+        .prepare('UPDATE pr_monitor_authorities SET data=? WHERE id=?')
+        .run(JSON.stringify(next), next.id);
+      s.watch = { id: next.id, revision: next.revision, expiresAt: next.expiresAt };
+      if (s.lifecycle !== 'closed') s.lifecycle = 'paused';
+      s.nextRefreshAt = null;
+      if (s.eligibilityDigest !== prMonitorDigest([])) s.eligibilityRevision++;
+      s.eligibilityDigest = prMonitorDigest([]);
+      view.outbox = null;
+      view.baselinePending = true;
+      view.refreshState = 'blocked';
+      view.diagnostic = null;
+      for (const event of view.events)
+        if (event.disposition === 'actionable') event.disposition = 'superseded';
+      view.supersededBy = { conversationId: keep.conversationId, at: now };
+      s.revision++;
+      PrMonitorSubscriptionSchema.parse(s);
+      this.save(view);
+      this.leases.invalidate(s.id);
+      retired.push({ subscriptionId: s.id, conversationId: s.conversationId });
+    }
+    return retired;
+  }
+  /**
+   * The seat reassigned a PR to another chat (a Workers row's prs, owns or
+   * landing): the PR's owner Watch follows it, in one transaction, so there is
+   * never a moment with no owner Watch or two.
+   *
+   * - `to` already has a live Watch: the other chats' owner Watches retire.
+   * - `to` has a stopped or retired row: its Watch starts again under the
+   *   former owner's standing issuer and scope (same operator), then the
+   *   former owners retire.
+   * - `to` has no row: the former owner's row moves to `to` with its wake
+   *   state (pending findings and delivery are not lost), the way seat term
+   *   rotation moves rows; auto-fix is revoked, never carried.
+   *
+   * Only owner (agent-publish, standing) Watches move or retire; a Watch the
+   * operator granted in another chat is the operator's and stays. With no live
+   * owner Watch to follow (none yet, or the operator stopped it) nothing
+   * changes: the new owner's own push starts one.
+   */
+  transferOwner(input: {
+    operatorId: string;
+    repository: string;
+    pr: number;
+    to: string;
+    /** Read lazily, only when a row moves or starts in `to`. */
+    execution: () => PrMonitorSubscription['execution'];
+    now: number;
+  }): {
+    status: 'already_owner' | 'moved' | 'restarted' | 'not_watched' | 'no_owner_watch' | 'skipped';
+    subscriptionId: string | null;
+    retired: Array<{ subscriptionId: string; conversationId: string }>;
+    /** moved: the chat the Watch left. */
+    movedFrom?: string;
+    reason?: 'revocation_pending' | 'subscription_limit';
+  } {
+    const [owner, name] = input.repository.toLowerCase().split('/');
+    return this.db.transaction(() => {
+      const views = (
+        this.db
+          .prepare(
+            `SELECT data FROM pr_monitor_subscriptions WHERE operator_id=?
+             AND lower(json_extract(data,'$.subscription.github.owner'))=?
+             AND lower(json_extract(data,'$.subscription.github.name'))=?
+             AND json_extract(data,'$.subscription.github.pr')=? ORDER BY id`,
+          )
+          .all(input.operatorId, owner, name, input.pr) as { data: string }[]
+      )
+        .map((r) => {
+          const view = JSON.parse(r.data) as PrMonitorObservation;
+          view.compactedEvents ??= 0;
+          return view;
+        })
+        .filter(
+          (v) => v.subscription.lifecycle !== 'removed' && v.subscription.lifecycle !== 'merged',
+        );
+      const none = { subscriptionId: null, retired: [] };
+      if (!views.length) return { status: 'not_watched' as const, ...none };
+      const grantedAt = (authority: PrMonitorAuthority) =>
+        authority.issuer.realm === 'standing' ? authority.issuer.grantedAt : 0;
+      const ownerWatch = (authority: PrMonitorAuthority | null) =>
+        authority?.issuer.realm === 'standing' && authority.issuer.grantedBy === 'agent-publish';
+      const live = (v: PrMonitorObservation) => {
+        const watch = this.authority(v.subscription.id, 'pr-watch');
+        return watch &&
+          watch.revokedAt === null &&
+          v.subscription.watch?.id === watch.id &&
+          v.subscription.watch.revision === watch.revision &&
+          !this.pendingWatchRevocation(v.subscription.id)
+          ? watch
+          : null;
+      };
+      const retireOthers = (keep: PrMonitorSubscription) =>
+        this.retireSiblings(keep, input.now, (_v, authority) => ownerWatch(authority));
+      const target = views.find((v) => v.subscription.conversationId === input.to);
+      if (target && live(target)) {
+        const retired = retireOthers(target.subscription);
+        return {
+          status: 'already_owner' as const,
+          subscriptionId: target.subscription.id,
+          retired,
+        };
+      }
+      // The most recently granted owner Watch is the current owner.
+      const owners = views
+        .filter((v) => v.subscription.conversationId !== input.to)
+        .flatMap((v) => {
+          const watch = live(v);
+          return watch && ownerWatch(watch) ? [{ view: v, watch }] : [];
+        })
+        .sort((a, b) => grantedAt(b.watch) - grantedAt(a.watch));
+      if (!owners.length) return { status: 'no_owner_watch' as const, ...none };
+      const { view: source, watch: sourceWatch } = owners[0]!;
+      if (target) {
+        const t = target.subscription;
+        if (this.pendingWatchRevocation(t.id))
+          return { status: 'skipped' as const, reason: 'revocation_pending' as const, ...none };
+        // Pin the row to the connection the live Watch reads through.
+        if (!isDeepStrictEqual(t.github, source.subscription.github)) {
+          t.github = structuredClone(source.subscription.github);
+          t.revision++;
+          PrMonitorSubscriptionSchema.parse(t);
+          this.save(target);
+        }
+        const previous = this.authority(t.id, 'pr-watch');
+        const requestId = `pr-owner-transfer:${t.id}:${previous?.revision ?? 0}`;
+        this.mutateAuthority({
+          requestId,
+          fingerprint: prMonitorDigest([requestId, sourceWatch]),
+          operatorId: input.operatorId,
+          conversationId: input.to,
+          subscriptionId: t.id,
+          expectedRevision: t.revision,
+          expectedAuthorityRevision: previous?.revision ?? 0,
+          kind: 'pr-watch',
+          change: (prior) => ({
+            ...sourceWatch,
+            id: prior?.id ?? randomUUID(),
+            revision: (prior?.revision ?? 0) + 1,
+            subscriptionId: t.id,
+            conversationId: input.to,
+            issuer: { ...sourceWatch.issuer, grantedAt: input.now } as PrMonitorAuthority['issuer'],
+            revokedAt: null,
+          }),
+          assertCurrent: () => undefined,
+        });
+        const kept = this.raw(input.operatorId, input.to, t.id).subscription;
+        return { status: 'restarted' as const, subscriptionId: t.id, retired: retireOthers(kept) };
+      }
+      const renewable = (
+        this.db
+          .prepare(
+            `SELECT count(*) n FROM pr_monitor_subscriptions WHERE operator_id=? AND conversation_id=?
+             AND json_extract(data,'$.subscription.lifecycle') NOT IN (${TERMINAL_LIFECYCLES_SQL})`,
+          )
+          .get(input.operatorId, input.to) as { n: number }
+      ).n;
+      if (renewable >= PR_MONITOR_CONVERSATION_CAP)
+        return { status: 'skipped' as const, reason: 'subscription_limit' as const, ...none };
+      const movedFrom = source.subscription.conversationId;
+      this.moveRow(source, input.to, input.execution(), input.now);
+      const moved = this.raw(input.operatorId, input.to, source.subscription.id).subscription;
+      return {
+        status: 'moved' as const,
+        subscriptionId: moved.id,
+        movedFrom,
+        retired: retireOthers(moved),
+      };
+    })();
+  }
+  /** Rebind one row to another chat (moveConversation and transferOwner). */
+  private moveRow(
+    view: PrMonitorObservation,
+    to: string,
+    execution: PrMonitorSubscription['execution'],
+    now: number,
+  ): { autoFixRevoked: boolean } {
+    const s = view.subscription;
+    const writeAuthority = (authority: PrMonitorAuthority) => {
+      const parsed = PrMonitorAuthoritySchema.parse(authority);
+      this.db
+        .prepare(
+          'INSERT INTO pr_monitor_authorities VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
+        )
+        .run(parsed.id, parsed.subscriptionId, parsed.kind, JSON.stringify(parsed));
+      return { id: parsed.id, revision: parsed.revision, expiresAt: parsed.expiresAt };
+    };
+    const watch = this.authority(s.id, 'pr-watch');
+    if (watch && s.watch?.id === watch.id)
+      s.watch = writeAuthority({ ...watch, conversationId: to, revision: watch.revision + 1 });
+    let autoFixRevoked = false;
+    const autoFix = this.authority(s.id, 'pr-auto-fix');
+    if (autoFix && s.autoFix?.id === autoFix.id) {
+      s.autoFix = writeAuthority({
+        ...autoFix,
+        conversationId: to,
+        revision: autoFix.revision + 1,
+        revokedAt: autoFix.revokedAt ?? now,
+      });
+      autoFixRevoked = autoFix.revokedAt === null;
+    }
+    s.conversationId = to;
+    s.execution = structuredClone(execution);
+    s.revision++;
+    PrMonitorSubscriptionSchema.parse(s);
+    this.db
+      .prepare('UPDATE pr_monitor_subscriptions SET conversation_id=?, data=? WHERE id=?')
+      .run(to, JSON.stringify(view), s.id);
+    this.leases.invalidate(s.id);
+    return { autoFixRevoked };
   }
   /**
    * Renew a live Watch under a current login of the same operator, so wakes
@@ -1552,15 +1750,6 @@ export class PrMonitorStore {
       const rows = this.db
         .prepare('SELECT operator_id,id FROM pr_monitor_subscriptions WHERE conversation_id=?')
         .all(input.from) as { operator_id: string; id: string }[];
-      const writeAuthority = (authority: PrMonitorAuthority) => {
-        const parsed = PrMonitorAuthoritySchema.parse(authority);
-        this.db
-          .prepare(
-            'INSERT INTO pr_monitor_authorities VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data',
-          )
-          .run(parsed.id, parsed.subscriptionId, parsed.kind, JSON.stringify(parsed));
-        return { id: parsed.id, revision: parsed.revision, expiresAt: parsed.expiresAt };
-      };
       let execution: PrMonitorSubscription['execution'] | undefined;
       for (const r of rows) {
         const view = this.raw(r.operator_id, input.from, r.id);
@@ -1603,31 +1792,8 @@ export class PrMonitorStore {
           continue;
         }
         execution ??= input.execution();
-        const watch = this.authority(s.id, 'pr-watch');
-        if (watch && s.watch?.id === watch.id)
-          s.watch = writeAuthority({
-            ...watch,
-            conversationId: input.to,
-            revision: watch.revision + 1,
-          });
-        const autoFix = this.authority(s.id, 'pr-auto-fix');
-        if (autoFix && s.autoFix?.id === autoFix.id) {
-          s.autoFix = writeAuthority({
-            ...autoFix,
-            conversationId: input.to,
-            revision: autoFix.revision + 1,
-            revokedAt: autoFix.revokedAt ?? input.now,
-          });
-          if (autoFix.revokedAt === null) result.autoFixRevoked.push(s.id);
-        }
-        s.conversationId = input.to;
-        s.execution = structuredClone(execution);
-        s.revision++;
-        PrMonitorSubscriptionSchema.parse(s);
-        this.db
-          .prepare('UPDATE pr_monitor_subscriptions SET conversation_id=?, data=? WHERE id=?')
-          .run(input.to, JSON.stringify(view), s.id);
-        this.leases.invalidate(s.id);
+        if (this.moveRow(view, input.to, execution, input.now).autoFixRevoked)
+          result.autoFixRevoked.push(s.id);
         result.moved.push(s.id);
       }
       return result;

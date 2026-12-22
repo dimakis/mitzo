@@ -547,6 +547,29 @@ export function createSeatPrFeed(deps: {
       }
     },
     /**
+     * PR Watch moved a running Watch from `from` to its current chat because
+     * the seat reassigned the PR: the Merge queue row follows (one owner per
+     * PR still holds, since the former owner no longer watches), then the
+     * moved Watch's evidence applies. Failures are logged, never thrown.
+     */
+    ownerMoved(view: PrMonitorObservation, from: string): void {
+      try {
+        const chats = watchers.get(keyOf(view));
+        chats?.delete(from);
+        handOverSuperseded(keyOf(view), from, view.subscription.conversationId);
+        apply(view);
+      } catch (error) {
+        log.error('Moved PR Watch could not update the Merge queue', {
+          stage: 'seat_feed',
+          code: error instanceof SeatError ? error.code : 'seat_feed_failed',
+          subscriptionId: view.subscription.id,
+          conversationId: view.subscription.conversationId,
+          from,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    /**
      * A chat was deleted: close every row it owns now. Deletion stops its
      * Watches without publishing, so the published hook never sees it.
      */

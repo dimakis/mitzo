@@ -243,6 +243,33 @@ export const LIFECYCLE_AUTHOR = 'lifecycle';
  * changes nothing else about a Merge queue row.
  */
 export const ROTATION_AUTHOR = 'rotation';
+
+/** PRs the seat newly assigned to a worker chat (onWorkerPrsAssigned). */
+export interface WorkerPrAssignment {
+  seatId: string;
+  chatId: string;
+  /** owner/repo#number */
+  prs: string[];
+}
+
+const PR_REFERENCE = /^[\w.-]+\/[\w.-]+#[1-9]\d*$/;
+/** The PRs a Workers row assigns to its chat: prs, PR-shaped owns, and landing. */
+export function workerRowPrs(data: unknown): string[] {
+  if (!data || typeof data !== 'object') return [];
+  const row = data as { prs?: unknown; owns?: unknown; landing?: { pr?: unknown } };
+  const listed = [
+    ...(Array.isArray(row.prs) ? row.prs : []),
+    ...(Array.isArray(row.owns) ? row.owns : []),
+    row.landing?.pr,
+  ];
+  return [
+    ...new Set(
+      listed
+        .filter((v): v is string => typeof v === 'string' && PR_REFERENCE.test(v))
+        .map((v) => v.toLowerCase()),
+    ),
+  ];
+}
 /** Compaction outcomes kept per seat for Seat info and health. */
 const COMPACTION_LOG_LIMIT = 50;
 /** One archive revision stays well under Telos's 5 MB artifact limit. */
@@ -2135,7 +2162,8 @@ export class SeatStore {
         ]),
       )
       .digest('hex');
-    return this.db
+    const assigned: WorkerPrAssignment[] = [];
+    const receipt = this.db
       .transaction((): AppendReceipt => {
         const seat = this.seat(input.seatId);
         this.assertActive(seat);
@@ -2399,9 +2427,25 @@ export class SeatStore {
         const remove = this.db.prepare(
           'DELETE FROM seat_ledger_rows WHERE seat_id=? AND ledger=? AND key=?',
         );
+        // The seat's coordinators (term, operator, rotation) reassigning a PR:
+        // PRs newly listed on a Workers row. A worker listing its own PR is
+        // not a reassignment (its own push started the Watch).
+        const reassigns =
+          ledger === 'workers' &&
+          (role === 'term' || input.operator === true || input.system === ROTATION_AUTHOR);
         for (const entry of changed)
           if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
           else {
+            if (reassigns) {
+              const stored = this.db
+                .prepare(
+                  "SELECT data FROM seat_ledger_rows WHERE seat_id=? AND ledger='workers' AND key=?",
+                )
+                .get(seat.id, entry.key) as { data: string } | undefined;
+              const before = workerRowPrs(stored ? JSON.parse(stored.data) : null);
+              const prs = workerRowPrs(entry.data).filter((pr) => !before.includes(pr));
+              if (prs.length) assigned.push({ seatId: seat.id, chatId: entry.key, prs });
+            }
             if (ledger === 'workers') {
               this.recordJoin(seat.id, entry.key, at);
               this.recordWorkerStart(seat.id, entry.key, at);
@@ -2436,6 +2480,37 @@ export class SeatStore {
         };
       })
       .immediate();
+    // After commit, so a listener never sees a rolled-back reassignment. A
+    // replayed write already notified when it was first applied.
+    for (const assignment of assigned)
+      for (const listener of this.workerPrListeners)
+        try {
+          listener(assignment);
+        } catch (error) {
+          repositoryLog.error('Seat PR reassignment listener failed', {
+            stage: 'seat_pr_reassign',
+            code: 'seat_pr_reassign_listener_failed',
+            seatId: assignment.seatId,
+            chatId: assignment.chatId,
+            prs: assignment.prs,
+            errorName: error instanceof Error ? error.constructor.name : typeof error,
+            cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+          });
+        }
+    return receipt;
+  }
+
+  private workerPrListeners: Array<(assignment: WorkerPrAssignment) => void> = [];
+  /**
+   * PRs the seat (term, operator or rotation) newly listed on a Workers row,
+   * in its prs, owns or landing: the chat now owns them. PR Watch moves the
+   * PR's owner Watch to it. Called after each committed append.
+   */
+  onWorkerPrsAssigned(listener: (assignment: WorkerPrAssignment) => void): () => void {
+    this.workerPrListeners.push(listener);
+    return () => {
+      this.workerPrListeners = this.workerPrListeners.filter((l) => l !== listener);
+    };
   }
 
   /** This chat's term in a seat (workers excluded), preferring a current term. */

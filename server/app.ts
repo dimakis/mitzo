@@ -4284,6 +4284,7 @@ export const prMonitorController = createApplicationPrMonitor({
   operatorLogin: () => newestOperatorSession(),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
+  ownerMoved: (view, from) => seatPrFeedRef.current?.ownerMoved(view, from),
   // One approval card per pushed repository the read-only connection omits;
   // approval uses the audited additive Connections scope operation.
   extendConnection: async (input) => {
@@ -6357,6 +6358,32 @@ function scheduleSeatRetention(delayMs = 2000, compact = false) {
 seatPrFeedRef.current = createSeatPrFeed({
   seats: seatStore,
   changed: () => sseRegistry.broadcast('seats_changed', {}),
+});
+// mitzo-core#36: the seat reassigning a PR (a Workers row's prs, owns or
+// landing) moves its owner Watch, so CI and review wakes reach the new owner
+// and stop reaching the former one. Each PR is independent; failures are
+// logged with the PR and chat.
+seatStore.onWorkerPrsAssigned(({ seatId, chatId, prs }) => {
+  for (const reference of prs) {
+    const [repository, number] = reference.split('#');
+    try {
+      prMonitorController.transferOwner({
+        repository: repository!,
+        pr: Number(number),
+        to: chatId,
+      });
+    } catch (error) {
+      log.error('PR Watch could not follow the seat reassignment', {
+        stage: 'transfer',
+        code: 'pr_watch_transfer_failed',
+        seatId,
+        conversationId: chatId,
+        pr: reference,
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
+  }
 });
 // Reconcile the Merge queues from stored PR Watch state (no GitHub read): at
 // start and after seat membership changes, coalesced.

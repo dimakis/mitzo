@@ -210,6 +210,83 @@ describe('SeatStore', () => {
     expect(store.assertCanRead('cos', 'worker-a')).toBe('worker');
   });
 
+  it('reports PRs the term newly assigns on a Workers row, after commit and once', () => {
+    // mitzo-core#36: the term reassigned a PR on the Workers ledger and PR
+    // Watch never heard of it.
+    const assigned: unknown[] = [];
+    store.onWorkerPrsAssigned((a) => assigned.push(a));
+    const write = (
+      chatId: string,
+      data: Record<string, unknown>,
+      requestId = crypto.randomUUID(),
+    ) =>
+      store.append({
+        seatId: 'cos',
+        ledger: 'workers',
+        chatId,
+        expectedRevision: store.ledgerRevisions('cos').workers,
+        requestId,
+        source: 'roster',
+        entries: [{ key: data.chatId as string, data: { role: 'w', state: 'busy', ...data } }],
+      });
+    const requestId = crypto.randomUUID();
+    write(
+      'term-1',
+      { chatId: 'worker-a', prs: ['dimakis/mitzo#5'], owns: ['slice', 'Dimakis/Mitzo-Core#36'] },
+      requestId,
+    );
+    expect(assigned).toEqual([
+      { seatId: 'cos', chatId: 'worker-a', prs: ['dimakis/mitzo#5', 'dimakis/mitzo-core#36'] },
+    ]);
+    // An exact replay notifies nothing again; unchanged PRs are not reassigned.
+    assigned.length = 0;
+    store.append({
+      seatId: 'cos',
+      ledger: 'workers',
+      chatId: 'term-1',
+      expectedRevision: 0,
+      requestId,
+      source: 'roster',
+      entries: [
+        {
+          key: 'worker-a',
+          data: {
+            role: 'w',
+            state: 'busy',
+            chatId: 'worker-a',
+            prs: ['dimakis/mitzo#5'],
+            owns: ['slice', 'Dimakis/Mitzo-Core#36'],
+          },
+        },
+      ],
+    });
+    write('term-1', {
+      chatId: 'worker-a',
+      prs: ['dimakis/mitzo#5'],
+      owns: ['dimakis/mitzo-core#36'],
+    });
+    expect(assigned).toEqual([]);
+    // A landing call assigns its PR.
+    write('term-1', {
+      chatId: 'worker-a',
+      prs: ['dimakis/mitzo#5'],
+      landing: { pr: 'dimakis/mitzo#9', calledAt: '2026-12-22T10:00:00Z' },
+    });
+    expect(assigned).toEqual([{ seatId: 'cos', chatId: 'worker-a', prs: ['dimakis/mitzo#9'] }]);
+    // A worker listing a PR on its own row is not a reassignment.
+    assigned.length = 0;
+    write('worker-a', { chatId: 'worker-a', prs: ['dimakis/mitzo#5', 'dimakis/mitzo#11'] });
+    expect(assigned).toEqual([]);
+    // A failing listener never fails the committed write.
+    store.onWorkerPrsAssigned(() => {
+      throw new Error('boom');
+    });
+    expect(write('term-1', { chatId: 'worker-b', prs: ['dimakis/mitzo#12'] }).status).toBe(
+      'appended',
+    );
+    expect(assigned).toEqual([{ seatId: 'cos', chatId: 'worker-b', prs: ['dimakis/mitzo#12'] }]);
+  });
+
   it('persists the seat, terms and ledgers across a restart', () => {
     store.append({
       seatId: 'cos',

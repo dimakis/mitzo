@@ -506,6 +506,65 @@ it('retires the former owner when another chat pushes the PR, and resumes it on 
   expect(status('chat2').watch.state).toBe('superseded');
   await f.controller.close();
 });
+it('retires another live owner when a chat that already watches the PR pushes it again', async () => {
+  // mitzo-core#36: two chats kept live owner Watches because the second
+  // push came from a chat whose Watch was already on.
+  const holder: { login?: Awaited<ReturnType<typeof fixture>>['login'] } = {};
+  const f = await fixture(':memory:', { ownerLogin: () => holder.login });
+  holder.login = f.login;
+  f.store.upsertSession({ sessionId: 'chat2' });
+  const pr = { repository: 'owner/repo', pr: 7 };
+  const a = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
+  const b = await f.controller.autoRegister({ conversationId: 'chat2', ...pr });
+  // chat's Watch is started again outside a push: two live owner Watches.
+  const retired = f.store.prMonitor.read('ordinary:user', 'chat', a.subscriptionId).subscription;
+  f.controller.consent.startStanding(f.login, {
+    requestId: 'restart',
+    conversationId: 'chat',
+    subscriptionId: a.subscriptionId,
+    expectedRevision: retired.revision,
+    expectedAuthorityRevision: f.store.prMonitor.authority(a.subscriptionId, 'pr-watch')!.revision,
+    grantedBy: 'agent-publish',
+  });
+  const live = (chat: string, id: string) =>
+    f.store.prMonitor.authority(id, 'pr-watch')?.revokedAt === null &&
+    f.store.prMonitor.read('ordinary:user', chat, id).subscription.lifecycle === 'watching';
+  expect([live('chat', a.subscriptionId), live('chat2', b.subscriptionId)]).toEqual([true, true]);
+  expect(await f.controller.autoRegister({ conversationId: 'chat2', ...pr })).toEqual({
+    subscriptionId: b.subscriptionId,
+    started: false,
+  });
+  expect([live('chat', a.subscriptionId), live('chat2', b.subscriptionId)]).toEqual([false, true]);
+  expect(
+    f.store.prMonitor.read('ordinary:user', 'chat', a.subscriptionId).supersededBy?.conversationId,
+  ).toBe('chat2');
+  await f.controller.close();
+});
+it('moves the owner Watch to the chat the seat reassigned the PR to, and tells the Merge queue', async () => {
+  const published: string[] = [];
+  const moved: Array<[string, string]> = [];
+  const f = await fixture(':memory:', {
+    published: (view) => published.push(view.subscription.conversationId),
+    ownerMoved: (view, from) => moved.push([from, view.subscription.conversationId]),
+  });
+  f.store.upsertSession({ sessionId: 'chat2' });
+  f.store.upsertSession({ sessionId: 'chat3' });
+  const pr = { repository: 'owner/repo', pr: 7 };
+  const a = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
+  published.length = 0;
+  f.read.mockClear();
+  const result = f.controller.transferOwner({ ...pr, to: 'chat3' });
+  expect(result).toMatchObject({ status: 'moved', subscriptionId: a.subscriptionId });
+  expect(moved).toEqual([['chat', 'chat3']]);
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.controller.list(f.login, 'chat')).toEqual([]);
+  expect(describePrMonitor(f.controller.list(f.login, 'chat3')[0]!, Date.now()).watch.state).toBe(
+    'on',
+  );
+  // A repeat is a no-op; a further reassignment retires nothing it should not.
+  expect(f.controller.transferOwner({ ...pr, to: 'chat3' }).status).toBe('already_owner');
+  await f.controller.close();
+});
 it('retires lapsed former-owner Watches from stored state under the newest live owner only', async () => {
   let now = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => now);
