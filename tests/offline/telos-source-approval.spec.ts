@@ -2,6 +2,7 @@ import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { navigateWithServiceHealth } from '../support/service-health-navigation';
 import { waitForNewFixtureReads } from '../support/fixture-reads';
 import { expect, test } from '@playwright/test';
+import { fulfillMessageReactions } from '../support/offline-message-reactions';
 import { build } from 'esbuild';
 import { resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -332,6 +333,8 @@ for (const theme of ['dark', 'light'] as const)
             return route.fulfill({
               json: { executionAvailable: false, executionDigest: null, subscriptions: [] },
             });
+          const reactions = fulfillMessageReactions(route, path);
+          if (reactions) return reactions;
           if (path.startsWith('/api/')) {
             unexpected.push(path);
             return route.fulfill({

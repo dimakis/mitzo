@@ -1,6 +1,7 @@
 import { chatStorageBootstrap } from '../support/chat-storage-bootstrap';
 import { readChatStorage, writeChatStorage } from '../support/persisted-chat-storage';
 import { expect, test } from '@playwright/test';
+import { fulfillMessageReactions } from '../support/offline-message-reactions';
 import { settingsHome, openChatSetting } from '../support/chat-settings';
 import { offlineRoleReview } from '../support/telos-role-presentation';
 import { build } from 'esbuild';
@@ -579,6 +580,8 @@ for (const journey of ['lead', 'refine', 'child', 'leaf', 'coordinator'] as cons
           return route.fulfill({
             json: { executionAvailable: false, executionDigest: null, subscriptions: [] },
           });
+        const reactions = fulfillMessageReactions(route, path);
+        if (reactions) return reactions;
         if (path.startsWith('/api/')) {
           unexpected.push(`${route.request().method()} ${path}`);
           return route.fulfill({ status: 404, json: { error: 'Unavailable offline' } });
