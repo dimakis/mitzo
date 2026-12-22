@@ -665,7 +665,11 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
           <dt>Reviewer auto-start</dt>
           <dd>
             {detail.seat.reviewerAutoStart
-              ? `On: ${detail.seat.reviewerAutoStart.account.accountId} · ${detail.seat.reviewerAutoStart.account.model} starts a read-only Local Mac Codex reviewer without a card for a seat worker's pull request when the PR author is a different model family (Claude reviewers aren't qualified yet). At most ${detail.seat.reviewerAutoStart.maxConcurrent} live, idle stop after ${detail.seat.reviewerAutoStart.idleMinutes} minutes.`
+              ? `On: ${detail.seat.reviewerAutoStart.account.accountId} · ${detail.seat.reviewerAutoStart.account.model} (${detail.seat.reviewerAutoStart.account.provider}) starts a read-only reviewer without a card for a seat worker's pull request when the PR author is a different model family (Claude reviewers aren't qualified yet). At most ${detail.seat.reviewerAutoStart.maxConcurrent} live, idle stop after ${detail.seat.reviewerAutoStart.idleMinutes} minutes.${
+                  detail.seat.reviewerAutoStart.account.provider === 'openai-codex'
+                    ? ''
+                    : ' This provider is not qualified (Local Mac Codex only), so nothing starts until it is changed in Edit seat.'
+                }`
               : 'Off. Every reviewer proposal is an approval card.'}{' '}
             Change it in Edit seat.
           </dd>

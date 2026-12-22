@@ -13,6 +13,7 @@ import {
 } from '@mitzo/protocol';
 import { apiFetch } from '../lib/api-fetch';
 import { readApiJson } from '../lib/api-json-read';
+import { ExplicitLocalInventorySchema } from '../lib/explicit-local-chat';
 import {
   COS_SEATS_PATH,
   COS_UNAVAILABLE_COPY,
@@ -190,6 +191,47 @@ export function useSeatLedger(
 export interface SeatProfileOption {
   profileId: string;
   name: string;
+}
+
+/** The account reference a reviewer policy routes through, plus the models
+ * that account offers (ExplicitLocalInventory account rows). */
+export interface ReviewerAccountOption {
+  account: { accountId: string; provider: 'openai-codex'; profileRevision: string };
+  label: string;
+  models: { id: string; label: string; defaultReasoningEffort?: string }[];
+}
+
+/**
+ * Local Mac Codex accounts a seat's read-only reviewer can start on
+ * (docs/features/cos-seat.md, "Read-only reviewer auto-start"). Only that
+ * provider is qualified today, so other inventory accounts are left out; the
+ * routing revision travels with the pick, like New chat's account reference.
+ */
+export function useReviewerAccountOptions(): LiveRead<ReviewerAccountOption[]> {
+  const load = useCallback(async (signal: AbortSignal): Promise<ReviewerAccountOption[]> => {
+    const rows = await readApiJson<unknown>(
+      '/api/chat/runtime/capabilities?workspaceDefaults=1',
+      signal,
+    );
+    const parsed = ExplicitLocalInventorySchema.safeParse(rows);
+    if (!parsed.success) throw new Error('Mitzo returned accounts this app can’t read.');
+    return parsed.data.accounts
+      .filter((entry) => entry.account.provider === 'openai-codex')
+      .map((entry) => ({
+        account: {
+          accountId: entry.account.accountId,
+          provider: 'openai-codex' as const,
+          profileRevision: entry.account.profileRevision,
+        },
+        label: entry.label,
+        models: entry.models.map(({ id, label, defaultReasoningEffort }) => ({
+          id,
+          label,
+          defaultReasoningEffort,
+        })),
+      }));
+  }, []);
+  return useLiveRead(load, { intervalMs: 300_000 });
 }
 
 /** Saved Symposium profiles (latest revision of each) for a seat's optional profile. */

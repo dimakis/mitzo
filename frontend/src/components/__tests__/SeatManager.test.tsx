@@ -9,6 +9,7 @@ import {
   seatSummaryFixture,
   workSeatFixture,
 } from '../../test-utils/cos-seat-fixtures';
+import { localInventoryFixture } from '../../test-utils/local-inventory-fixture';
 
 const api = vi.hoisted(() => ({
   routes: {} as Record<string, { status: number; body: unknown }>,
@@ -66,6 +67,8 @@ beforeEach(() => {
     { profileId: 'coach', revision: 1, definition: { name: 'Old coach' } },
     { profileId: 'coach', revision: 2, definition: { name: 'Health coach' } },
   ]);
+  // The Local Mac Codex inventory the reviewer account picker reads.
+  route('GET', '/api/chat/runtime/capabilities?workspaceDefaults=1', localInventoryFixture());
   for (const fn of Object.values(dialogs)) fn.mockReset();
 });
 afterEach(cleanup);
@@ -346,7 +349,7 @@ describe('Seat editor', () => {
     expect(dialogs.openSeatInfo).toHaveBeenCalledWith('mitzo');
   });
 
-  it('sends reviewerAutoStart null when the toggle is off, and round-trips an enabled policy', async () => {
+  it('sends reviewerAutoStart null when the toggle is off', async () => {
     route('GET', '/api/seats/mitzo', {
       ...seatSummaryFixture,
       terms: [],
@@ -358,10 +361,13 @@ describe('Seat editor', () => {
     await settle();
     // Off by default, and the fields stay hidden.
     expect(
-      (screen.getByRole('checkbox', { name: /Start reviewers without a card/ }) as HTMLInputElement)
-        .checked,
+      (
+        screen.getByRole('checkbox', {
+          name: /Start reviewers without a card/,
+        }) as HTMLInputElement
+      ).checked,
     ).toBe(false);
-    expect(screen.queryByLabelText('Reviewer account id')).toBeNull();
+    expect(screen.queryByLabelText('Reviewer account')).toBeNull();
     expect(
       screen.getByText(/Off is the default: every reviewer proposal is an approval card/),
     ).toBeTruthy();
@@ -370,13 +376,16 @@ describe('Seat editor', () => {
     expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({ reviewerAutoStart: null });
   });
 
-  it('enables the policy, refuses an empty account, then sends the configured policy', async () => {
+  it('round-trips a stored policy verbatim, including its routing revision and reasoning effort', async () => {
+    // The account reference matches the inventory fixture; the routing revision
+    // is a realistic account-catalog revision, not the agent profile revision.
     const policy = {
       account: {
-        accountId: 'codex-main',
+        accountId: 'personal',
         provider: 'openai-codex',
-        profileRevision: '1',
-        model: 'gpt-review',
+        profileRevision: 'routing-r1',
+        model: 'luna-fixture',
+        reasoningEffort: 'high',
       },
       maxConcurrent: 2,
       idleMinutes: 20,
@@ -394,37 +403,110 @@ describe('Seat editor', () => {
     await settle();
     // An existing policy opens enabled with its values.
     expect(
-      (screen.getByRole('checkbox', { name: /Start reviewers without a card/ }) as HTMLInputElement)
-        .checked,
+      (
+        screen.getByRole('checkbox', {
+          name: /Start reviewers without a card/,
+        }) as HTMLInputElement
+      ).checked,
     ).toBe(true);
-    expect((screen.getByLabelText('Reviewer account id') as HTMLInputElement).value).toBe(
-      'codex-main',
+    expect((screen.getByLabelText('Reviewer account') as HTMLSelectElement).value).toBe(
+      'personal::routing-r1',
     );
-    expect((screen.getByLabelText('Model') as HTMLInputElement).value).toBe('gpt-review');
+    expect((screen.getByLabelText('Model') as HTMLSelectElement).value).toBe('luna-fixture');
     expect((screen.getByLabelText('At most') as HTMLSelectElement).value).toBe('2');
     expect((screen.getByLabelText('Idle stop (minutes)') as HTMLInputElement).value).toBe('20');
     expect((screen.getByLabelText('Card lapse (minutes)') as HTMLInputElement).value).toBe('45');
-    // Clearing the account is refused before anything is sent.
-    fireEvent.change(screen.getByLabelText('Reviewer account id'), { target: { value: '  ' } });
+    // A save that only edits another section leaves the policy untouched:
+    // routing revision and reasoning effort survive, and no field is rewritten.
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Mitzo PO' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await settle();
-    expect(screen.getByRole('alert').textContent).toMatch(/Fill the reviewer account id and model/);
-    expect(posted('PATCH', '/api/seats/mitzo')).toEqual([]);
-    fireEvent.change(screen.getByLabelText('Reviewer account id'), {
-      target: { value: 'codex-main' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    await settle();
-    // The provider and profile revision are fixed, not form fields.
     expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({
+      title: 'Mitzo PO',
       reviewerAutoStart: policy,
-      expectedRevision: 0,
+    });
+    // Editing a bound leaves the account reference alone too.
+    fireEvent.change(screen.getByLabelText('Idle stop (minutes)'), { target: { value: '30' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[1]).toMatchObject({
+      reviewerAutoStart: { ...policy, idleMinutes: 30 },
     });
     // Turning it off sends null.
     fireEvent.click(screen.getByRole('checkbox', { name: /Start reviewers without a card/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await settle();
-    expect(posted('PATCH', '/api/seats/mitzo')[1]).toMatchObject({ reviewerAutoStart: null });
+    expect(posted('PATCH', '/api/seats/mitzo')[2]).toMatchObject({ reviewerAutoStart: null });
+  });
+
+  it('repicks the account from the inventory, and refuses an enabled policy with no account', async () => {
+    // A stale reference the inventory no longer lists stays visible, then a
+    // fresh pick sends the inventory account reference, like New chat.
+    const stale = {
+      account: {
+        accountId: 'old-codex',
+        provider: 'openai-codex',
+        profileRevision: 'routing-r0',
+        model: 'old-model',
+        reasoningEffort: 'high',
+      },
+      maxConcurrent: 3,
+      idleMinutes: 30,
+      cardLapseMinutes: 30,
+    };
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      seat: { ...seatSummaryFixture.seat, reviewerAutoStart: stale },
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    const account = screen.getByLabelText('Reviewer account') as HTMLSelectElement;
+    const model = screen.getByLabelText('Model') as HTMLSelectElement;
+    expect(account.value).toBe('__kept__');
+    expect([...account.options].map((option) => option.text)).toContain(
+      'old-codex (not in the current inventory)',
+    );
+    expect(model.value).toBe('__kept__');
+    // Picking the inventory account sends its routing revision and a model
+    // from its list; the stale reasoning effort does not carry over.
+    fireEvent.change(account, { target: { value: 'personal::routing-r1' } });
+    expect(model.value).toBe('luna-fixture');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(posted('PATCH', '/api/seats/mitzo')[0]).toMatchObject({
+      reviewerAutoStart: {
+        account: {
+          accountId: 'personal',
+          provider: 'openai-codex',
+          profileRevision: 'routing-r1',
+          model: 'luna-fixture',
+        },
+        maxConcurrent: 3,
+        idleMinutes: 30,
+        cardLapseMinutes: 30,
+      },
+    });
+  });
+
+  it('refuses to enable the policy without a picked account or model', async () => {
+    route('GET', '/api/seats/mitzo', {
+      ...seatSummaryFixture,
+      terms: [],
+      predecessors: [],
+      readableLabels: ['work', 'personal'],
+    });
+    route('PATCH', '/api/seats/mitzo', seatSummaryFixture.seat);
+    render(<SeatEditorDialog seatId="mitzo" back="info" onClose={() => {}} />);
+    await settle();
+    fireEvent.click(screen.getByRole('checkbox', { name: /Start reviewers without a card/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await settle();
+    expect(screen.getByRole('alert').textContent).toMatch(/Choose a reviewer account and model/);
+    expect(posted('PATCH', '/api/seats/mitzo')).toEqual([]);
   });
 
   it('labels the Symposium profile field as stored but unused', async () => {
