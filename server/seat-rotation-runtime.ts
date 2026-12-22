@@ -221,7 +221,9 @@ export function createSeatWorkerRotationPorts(deps: {
       // memory and the chat stays readable, routed to its successor.
       const live = deps.findLive(chatId);
       if (live) deps.abort(live.clientId);
-      deps.upsertSession({ sessionId: chatId, isActive: false, closedBy: 'auto' });
+      // Never insert: an upsert for a chat with no row would create a stub session.
+      if (deps.getSession(chatId))
+        deps.upsertSession({ sessionId: chatId, isActive: false, closedBy: 'auto' });
       log.info('Retired worker chat closed', {
         stage: 'worker_rotation_retire',
         code: 'worker_predecessor_runtime_closed',

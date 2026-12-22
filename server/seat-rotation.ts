@@ -753,9 +753,23 @@ export class SeatRotationService {
     landing: boolean,
     policy: SeatRotationPolicy,
   ) {
+    return this.assessWorker(seat, chatId, landing, policy).due;
+  }
+
+  /** The worker's observation (for the meters, even when ineligible) and its due state. */
+  private assessWorker(
+    seat: SeatRecord,
+    chatId: string,
+    landing: boolean,
+    policy: SeatRotationPolicy,
+  ): { observation: SeatTermObservation | null; due: ReturnType<typeof rotationDue> | null } {
     const seats = this.ports.seats;
-    if (!this.ports.workers) return null;
-    const facts = this.ports.workers.facts(chatId);
+    const generation = seats.workerGeneration(seat.id, chatId);
+    const facts = this.ports.workers?.facts(chatId);
+    // A chat that is gone is never observed (its read would fail every tick).
+    if (facts && !facts.chatExists) return { observation: null, due: null };
+    const observation = this.observe(chatId, generation.startedAt);
+    if (!facts) return { observation, due: null };
     const latest = seats.latestWorkerRotation(chatId);
     const eligibility = workerEligibility({
       ...facts,
@@ -766,17 +780,17 @@ export class SeatRotationService {
         .entries.filter((row) => row.data.ownerChatId === chatId).length,
       now: this.now(),
     });
-    if (!eligibility.eligible) return null;
-    const generation = seats.workerGeneration(seat.id, chatId);
-    const observation = this.observe(chatId, generation.startedAt);
-    if (!observation) return null;
-    return rotationDue({
+    if (!eligibility.eligible || !observation) return { observation, due: null };
+    return {
       observation,
-      termStartedAt: generation.startedAt,
-      now: this.now(),
-      policy,
-      worker: { landing, compactionLimit: seat.workerRotation.compactions },
-    });
+      due: rotationDue({
+        observation,
+        termStartedAt: generation.startedAt,
+        now: this.now(),
+        policy,
+        worker: { landing, compactionLimit: seat.workerRotation.compactions },
+      }),
+    };
   }
 
   private planWorker(
@@ -959,21 +973,34 @@ export class SeatRotationService {
       return false;
     };
     if (!row) return end('worker_rotation_conflict', 'The worker left the seat while deferred.');
-    if (seat.workerRotation.mode !== 'auto')
-      return end(
-        'worker_rotation_policy',
-        `The seat's worker rotation is ${seat.workerRotation.mode} now.`,
-      );
-    const due = this.evaluateWorker(seat, rotation.fromChatId, !!row.data.landing, {
-      mode: seat.workerRotation.mode,
-      contextPercent: seat.workerRotation.contextPercent,
-    });
-    // No longer eligible, or not due at all: the rotation ends.
-    if (!due || (!due.trigger && !due.waiting))
-      return end('worker_rotation_not_due', 'The worker was no longer due to rotate.');
+    // The operator started it (Rotate worker): it stands under any policy and
+    // whether or not the worker is due; only its row, safety and launch count.
+    const operator = rotation.trigger === 'manual';
+    let wait: boolean;
+    if (operator) {
+      const refusal = this.operatorRefusal(seat, rotation.fromChatId);
+      if (refusal) return end('worker_rotation_conflict', refusal.message);
+      // A running turn (or an unreadable one) waits; the flush never starts mid-turn.
+      const observation = this.observe(rotation.fromChatId, rotation.createdAt);
+      wait = !observation || observation.busy;
+    } else {
+      if (seat.workerRotation.mode !== 'auto')
+        return end(
+          'worker_rotation_policy',
+          `The seat's worker rotation is ${seat.workerRotation.mode} now.`,
+        );
+      const due = this.evaluateWorker(seat, rotation.fromChatId, !!row.data.landing, {
+        mode: seat.workerRotation.mode,
+        contextPercent: seat.workerRotation.contextPercent,
+      });
+      // No longer eligible, or not due at all: the rotation ends.
+      if (!due || (!due.trigger && !due.waiting))
+        return end('worker_rotation_not_due', 'The worker was no longer due to rotate.');
+      wait = !due.trigger;
+    }
     // Still due but waiting (a running turn, a called landing, too young),
     // or its successor cannot launch yet: stay deferred and check again later.
-    if (!due.trigger || !this.launchable(seat.id, rotation.fromChatId)) {
+    if (wait || !this.launchable(seat.id, rotation.fromChatId)) {
       const counted = seats.updateRotation(rotation.id, 'deferred', { attempt: true });
       seats.updateRotation(rotation.id, 'deferred', {
         nextAttemptAt: this.now() + this.deferralDelay(counted),
@@ -1550,6 +1577,13 @@ export class SeatRotationService {
       void this.advance(open.id);
       return seats.rotation(open.id);
     }
+    const refusal = this.operatorRefusal(seat, chatId);
+    if (refusal)
+      throw new SeatError('worker_rotation_conflict', refusal.message, {
+        seat: seatId,
+        chatId,
+        cause: refusal.cause,
+      });
     const blocker = this.launchBlocker(seatId, chatId);
     if (blocker)
       throw new SeatError('worker_rotation_conflict', blocker.message, {
@@ -1567,33 +1601,104 @@ export class SeatRotationService {
     return rotation;
   }
 
-  /** Every worker of the seat with its meters, due state and rotation. */
+  /**
+   * What an operator's Rotate must still respect (decision 7 and the
+   * eligibility rule): never a chat that holds a term anywhere, is gone or
+   * hidden, or already retired. Only "nothing pending" is waived for a tap.
+   */
+  private operatorRefusal(
+    seat: SeatRecord,
+    chatId: string,
+  ): { cause: string; message: string } | null {
+    const seats = this.ports.seats;
+    const facts = this.ports.workers!.facts(chatId);
+    const eligibility = workerEligibility({
+      ...facts,
+      termAnywhere: seats.chatMembership(chatId).memberships.some((m) => m.role === 'term'),
+      retired: seats.latestWorkerRotation(chatId)?.state === 'completed',
+      ownedMergeQueueRows: 0,
+      now: this.now(),
+    });
+    if (eligibility.eligible || eligibility.reason === 'nothing_pending') return null;
+    const messages: Record<string, string> = {
+      chat_missing: 'This worker chat no longer exists or is hidden.',
+      term: 'This chat holds a seat term; terms rotate through the seat, not as workers.',
+      retired: 'This worker was already rotated.',
+    };
+    log.info('Operator worker rotation refused', {
+      stage: 'worker_rotation_start',
+      code: `worker_rotation_${eligibility.reason}`,
+      seatId: seat.id,
+      chatId,
+    });
+    return {
+      cause: eligibility.reason,
+      message: messages[eligibility.reason] ?? 'This worker cannot rotate.',
+    };
+  }
+
+  /**
+   * Every worker of the seat with its meters, due state and rotation. One
+   * observation per worker; an unreadable worker is reported as `unavailable`
+   * (logged) and never hides its peers.
+   */
   workerStatus(seatId: string): SeatWorkerRotationStatus[] {
     const seats = this.ports.seats;
     const seat = seats.seat(seatId);
-    const policy = seat.workerRotation;
-    const mode = policy.mode;
-    return seats.ledger(seatId, 'workers').entries.map((row): SeatWorkerRotationStatus => {
-      const chatId = row.key;
-      const rotation = seats.openWorkerRotation(chatId) ?? seats.latestWorkerRotation(chatId);
-      const observation = this.observe(chatId, seats.workerGeneration(seatId, chatId).startedAt);
-      const due =
+    return seats
+      .ledger(seatId, 'workers')
+      .entries.map((row) => this.workerStatusOf(seat, row.key, !!row.data.landing));
+  }
+
+  private workerStatusOf(
+    seat: SeatRecord,
+    chatId: string,
+    landing: boolean,
+  ): SeatWorkerRotationStatus {
+    const seats = this.ports.seats;
+    let rotation: SeatRotation | null = null;
+    try {
+      rotation = seats.openWorkerRotation(chatId) ?? seats.latestWorkerRotation(chatId);
+      const policy = seat.workerRotation;
+      const mode = policy.mode;
+      const assessed =
         mode === 'off' || !this.ports.workers
-          ? undefined
-          : this.evaluateWorker(seat, chatId, !!row.data.landing, {
+          ? {
+              observation: this.observe(chatId, seats.workerGeneration(seat.id, chatId).startedAt),
+              due: undefined,
+            }
+          : this.assessWorker(seat, chatId, landing, {
               mode,
               contextPercent: policy.contextPercent,
             });
+      const due = assessed.due;
       return {
         chatId,
-        context: observation?.context ?? null,
-        compactions: observation?.compactions ?? null,
+        context: assessed.observation?.context ?? null,
+        compactions: assessed.observation?.compactions ?? null,
         trigger: due?.trigger ?? null,
         reason: due && due.reason !== 'not due' ? due.reason : null,
         waiting: due === null ? 'ineligible' : (due?.waiting ?? null),
         rotation,
       };
-    });
+    } catch (error) {
+      log.error('Worker rotation status unavailable', {
+        stage: 'worker_rotation_status',
+        code: error instanceof SeatError ? error.code : 'worker_rotation_status_unavailable',
+        seatId: seat.id,
+        chatId,
+        err: error,
+      });
+      return {
+        chatId,
+        context: null,
+        compactions: null,
+        trigger: null,
+        reason: 'Worker state could not be read.',
+        waiting: 'unavailable',
+        rotation,
+      };
+    }
   }
 
   /**
@@ -1605,7 +1710,10 @@ export class SeatRotationService {
   dueWorkerItems(seatId: string, now: number): NeedsYouItem[] {
     const seats = this.ports.seats;
     const base = `/api/seats/${encodeURIComponent(seatId)}/workers`;
-    const due = this.workerStatus(seatId)
+    // Only a manual policy makes a rotation wait for the operator: skip the
+    // per-worker reads otherwise (Needs you runs on every seat read).
+    const manual = seats.seat(seatId).workerRotation.mode === 'manual';
+    const due = (manual ? this.workerStatus(seatId) : [])
       .filter((worker) => worker.waiting === 'manual' && !hasOpenRotation(worker))
       .map((worker): NeedsYouItem => ({
         id: `worker-rotation-due:${seatId}:${worker.chatId}`,
@@ -2202,8 +2310,22 @@ export class SeatRotationService {
   private closePredecessor(rotation: SeatRotation) {
     const from = rotation.fromChatId;
     try {
-      // An unobservable chat (gone) has nothing running to wait for.
-      if (this.observe(from, rotation.createdAt)?.busy) return;
+      if (!this.ports.workers!.facts(from).chatExists) {
+        // Gone or hidden (removed): nothing runs and nothing is written, so a
+        // deleted chat never comes back as a stub session.
+        this.ports.seats.recordRotationMoves(rotation.id, { predecessorClosedAt: this.now() });
+        log.info('Retired worker chat is gone; nothing to close', {
+          stage: 'worker_rotation_retire',
+          code: 'worker_predecessor_gone',
+          seatId: rotation.seat,
+          rotationId: rotation.id,
+          chatId: from,
+        });
+        return;
+      }
+      // Unreadable (null) or running: never close on a guess; next tick retries.
+      const observation = this.observe(from, rotation.createdAt);
+      if (!observation || observation.busy) return;
       this.ports.workers!.closePredecessor(
         from,
         `Rotated to ${rotation.newChatId} (handover ${rotation.handoverId})`,

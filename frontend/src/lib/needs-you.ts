@@ -6,6 +6,7 @@ import {
   type DiskFloorReading,
   type MitzoNotification,
   type NeedsYouItem,
+  type NeedsYouView,
 } from '@mitzo/protocol';
 import { approvalPresentation } from './approval-presentation';
 import { inboxSource, inboxTitle } from './unified-inbox';
@@ -35,9 +36,28 @@ export interface NeedsYouEntry {
   respond: { sessionId: string; decisions: NeedsYouDecision[] } | null;
   /** kind `resume`: the exact blocked timers one tap resumes. */
   resume?: { path: string; timers: Array<{ id: string; expectedRevision: number }> };
+  /** kind `worker_rotation_due`: the seat route one tap starts the rotation with. */
+  rotate?: { path: string };
   /** kind `question`: its card expired before anyone answered; answer it in the chat. */
   unanswered?: true;
 }
+
+type NeedsYouSource = NonNullable<NeedsYouView['unavailable']>[number];
+/** Every seat-derived source that can fail; a new one fails to compile until it has copy. */
+const UNAVAILABLE_COPY: Record<NeedsYouSource, string> = {
+  merge_ready: 'ready PRs couldn’t be checked',
+  orphaned_prs: 'offline workers’ PRs couldn’t be checked',
+  worker_held: 'held workers couldn’t be checked',
+  worker_rotation: 'worker rotations couldn’t be checked',
+};
+
+/** The Needs you caption's missing sources, so a failed source never disappears silently. */
+export function needsYouUnavailableCopy(unavailable: NeedsYouView['unavailable']): string {
+  return (unavailable ?? []).map((source) => ` · ${UNAVAILABLE_COPY[source]}`).join('');
+}
+
+/** Only the same-origin Rotate worker route is followed. */
+const ROTATE_PATH = /^\/api\/seats\/[^/?#]+\/workers\/[^/?#]+\/rotate$/;
 
 const TYPE_LABELS: Record<NeedsYouItem['kind'], string> = {
   approval: 'Approval',
@@ -147,6 +167,9 @@ export function entryFromSeatItem(
             })),
           },
         }
+      : {}),
+    ...(item.kind === 'worker_rotation_due' && item.rotate && ROTATE_PATH.test(item.rotate.path)
+      ? { rotate: { path: item.rotate.path } }
       : {}),
     ...(item.kind === 'question' && item.unanswered ? { unanswered: true as const } : {}),
   };

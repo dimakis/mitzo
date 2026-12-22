@@ -572,6 +572,12 @@ it('serves rotation state in the seat list, receipts, and Start it now under the
     checkIns: { delivered: 0, skipped: 0 },
   });
   expect(rotation.workerStatus).toHaveBeenCalledWith('cos');
+  // A worker status failure is flagged; the term's state still reads.
+  rotation.workerStatus.mockImplementationOnce(() => {
+    throw new Error('timer list unreadable');
+  });
+  const degraded = await request(rotating).get('/api/seats/cos/rotation').expect(200);
+  expect(degraded.body).toMatchObject({ status, workers: [], workersUnavailable: true });
   expect(read.headers['cache-control']).toBe('no-store');
   await request(rotating).post('/api/seats/cos/rotate').send({}).expect(202);
   expect(rotation.startNow).toHaveBeenCalledWith('cos', login);

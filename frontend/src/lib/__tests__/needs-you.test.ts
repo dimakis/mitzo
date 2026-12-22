@@ -5,6 +5,7 @@ import {
   entryFromSeatItem,
   formatAge,
   formatExpiry,
+  needsYouType,
   respondFailureCopy,
   resumeOutcomeCopy,
   sortNeedsYou,
@@ -226,6 +227,51 @@ describe('ordering and time copy', () => {
     expect(respondFailureCopy('approval_not_pending', 409)).toMatch(/no longer waiting/);
     expect(respondFailureCopy(undefined, 0)).toMatch(/couldn’t confirm/);
     expect(respondFailureCopy(undefined, 500)).toMatch(/couldn’t save/);
+  });
+});
+
+describe('worker rotation items', () => {
+  const due = (path = '/api/seats/mitzo/workers/w1/rotate') =>
+    seatItemFixture(now, {
+      id: 'worker-rotation-due:mitzo:w1',
+      kind: 'worker_rotation_due',
+      title: 'Worker due to rotate',
+      detail: 'context 68% (rule: 65%).',
+      relation: 'worker',
+      chat: { id: 'w1', title: 'Land #1518', href: '/chat/w1' },
+      expiresAt: null,
+      expiresInMs: null,
+      respond: null,
+      rotate: { method: 'POST', path },
+    });
+
+  it('offers Rotate now on the seat route only', () => {
+    expect(entryFromSeatItem(due(), new Map())).toMatchObject({
+      kind: 'worker_rotation_due',
+      where: 'Land #1518',
+      target: '/chat/w1',
+      rotate: { path: '/api/seats/mitzo/workers/w1/rotate' },
+    });
+    expect(entryFromSeatItem(due('https://evil.example/rotate'), new Map()).rotate).toBe(undefined);
+    expect(entryFromSeatItem(due('/api/seats/mitzo/remove'), new Map()).rotate).toBe(undefined);
+  });
+
+  it('shows a Telos reassignment as a Workers item without an action', () => {
+    const entry = entryFromSeatItem(
+      seatItemFixture(now, {
+        id: 'worker-telos-reassign:mitzo:r1',
+        kind: 'worker_telos_reassign',
+        title: 'Reassign a rotated worker’s Telos item',
+        detail: 'Rotation leaves Telos item 9023 with w1.',
+        relation: 'worker',
+        chat: { id: 'w2', title: null, href: '/chat/w2' },
+        respond: null,
+      }),
+      new Map(),
+    );
+    expect(entry).toMatchObject({ kind: 'worker_telos_reassign', target: '/chat/w2' });
+    expect(entry.rotate).toBe(undefined);
+    expect(needsYouType(entry)).toBe('Workers');
   });
 });
 
