@@ -14,8 +14,11 @@ const log = createLogger('chat-retirement');
  * from that moment. Timers and queued prompts are then paused and cancelled,
  * and its PR Watches stopped (reversibly). A failed later step is reported in
  * the receipt and logged; the fence still holds. Reopen clears the mark, then
- * resumes exactly the timers retirement paused. It does not restart Watches:
- * another chat may own those PRs now; the chat's next push watches again.
+ * resumes exactly the timers retirement paused (one whose last check is still
+ * uncertain stays paused, reported as held). It does not restart Watches,
+ * since another chat may own those PRs now, and a stopped Watch stays stopped
+ * even when the chat pushes again: the receipt reports how many remain
+ * stopped so the operator can restart those the chat still owns.
  */
 export interface ChatRetirementDeps {
   events: {
@@ -25,10 +28,12 @@ export interface ChatRetirementDeps {
   /** The prompt queue, when it is running. */
   prompts(): {
     retireSession(id: string, now?: number): string[];
-    reopenSession(id: string, now?: number): string[];
+    reopenSession(id: string, now?: number): { resumed: string[]; held: string[] };
   } | null;
   /** Stop the chat's PR Watches reversibly (PR Watch `stopped`). */
   stopWatches(id: string): void;
+  /** How many of the chat's PR Watches are stopped (not finished, not retired). */
+  stoppedWatches(id: string): number;
   /** The chat list and seat views changed. */
   changed?(id: string): void;
   now?(): number;
@@ -49,7 +54,15 @@ export type ChatRetirementReceipt =
   | { status: 'unavailable' };
 
 export type ChatReopenReceipt =
-  | { status: 'reopened'; resumedTimers: string[]; failures: ChatRetirementStepFailure[] }
+  | {
+      status: 'reopened';
+      resumedTimers: string[];
+      /** Paused still: their last check's receipt is uncertain. */
+      heldTimers: string[];
+      /** PR Watches left stopped; restart those the chat still owns. */
+      stoppedWatches: number;
+      failures: ChatRetirementStepFailure[];
+    }
   | { status: 'not_retired' | 'unavailable' };
 
 export function createChatRetirement(deps: ChatRetirementDeps) {
@@ -90,7 +103,10 @@ export function createChatRetirement(deps: ChatRetirementDeps) {
       // whose later steps failed, and is idempotent otherwise.
       let pausedTimers: string[] = [];
       step(failures, 'timers', chatId, () => {
-        pausedTimers = deps.prompts()?.retireSession(chatId, now()) ?? [];
+        const prompts = deps.prompts();
+        // Without the queue nothing was paused: say so, never apparent success.
+        if (!prompts) throw Error('prompt_queue_unavailable');
+        pausedTimers = prompts.retireSession(chatId, now());
       });
       step(failures, 'watches', chatId, () => deps.stopWatches(chatId));
       step(failures, 'notify', chatId, () => deps.changed?.(chatId));
@@ -116,8 +132,15 @@ export function createChatRetirement(deps: ChatRetirementDeps) {
       if (!deps.events.setSessionRetirement(chatId, null)) return { status: 'unavailable' };
       const failures: ChatRetirementStepFailure[] = [];
       let resumedTimers: string[] = [];
+      let heldTimers: string[] = [];
+      let stoppedWatches = 0;
       step(failures, 'timers', chatId, () => {
-        resumedTimers = deps.prompts()?.reopenSession(chatId, now()) ?? [];
+        const prompts = deps.prompts();
+        if (!prompts) throw Error('prompt_queue_unavailable');
+        ({ resumed: resumedTimers, held: heldTimers } = prompts.reopenSession(chatId, now()));
+      });
+      step(failures, 'watches', chatId, () => {
+        stoppedWatches = deps.stoppedWatches(chatId);
       });
       step(failures, 'notify', chatId, () => deps.changed?.(chatId));
       log.info('Chat reopened', {
@@ -125,9 +148,11 @@ export function createChatRetirement(deps: ChatRetirementDeps) {
         code: 'chat_reopened',
         conversationId: chatId,
         resumedTimers: resumedTimers.length,
+        heldTimers: heldTimers.length,
+        stoppedWatches,
         failures: failures.map((f) => f.stage),
       });
-      return { status: 'reopened', resumedTimers, failures };
+      return { status: 'reopened', resumedTimers, heldTimers, stoppedWatches, failures };
     },
   };
 }

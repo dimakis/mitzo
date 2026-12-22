@@ -1183,11 +1183,20 @@ idleMinutes: 30..10080, operatorNames?: string[]}`, default `{auto, 120}`,
   (both directions, `recipient_retired`/`sender_retired`) refuse it, its PR
   Watches stop reversibly and a push from it registers none
   (`conversation_retired`). A turn already running finishes ("finishing");
-  commands already admitted to a native Codex queue still run. The composer
-  is replaced by a Reopen banner, and Chats hides it once idle behind **Show
-  retired**. **Reopen** (banner or menu) clears the fence and resumes its
-  paused timers; it does not restart Watches, since another chat may own those
-  PRs now. Reassign a closed worker's PRs first (the Workers row of their new
+  commands already admitted to a native Codex queue still run. Once idle, the
+  composer (mobile and desktop) is replaced by a Reopen banner (while a turn
+  finishes the composer, and Stop, stay), and Chats hides it behind **Show
+  retired**. The retire and reopen routes need operator authentication (not
+  the agent's internal token). **Reopen** (banner or menu) clears the fence and
+  resumes its paused timers with a fresh check (a timer whose last check is
+  still uncertain stays paused, reported as `heldTimers`); it does not restart
+  Watches, since another chat may own those PRs now, and a stopped Watch stays
+  stopped even if the chat pushes again: the receipt's `stoppedWatches` says
+  how many to restart. If the prompt queue is not running, Retire reports
+  `prompt_queue_unavailable` rather than apparent success. The seat-close pass
+  advances a seat's cursor only after reading it, retries a failed retirement
+  on the next pass, and reads a seat created after start from its first
+  revision. Reassign a closed worker's PRs first (the Workers row of their new
   owner moves their Watch); a closed owner's Merge queue rows otherwise pass
   to a live watcher or show as watch-lost.
 - **Read-only after a rotation.** Only a rotated worker (lineage with a

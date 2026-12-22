@@ -558,7 +558,11 @@ export function sessionAgentCommunicationTools(owners: Owners) {
         try {
           target = eligible(message.recipientConversationId);
         } catch (error) {
-          if (!(error instanceof AgentCommunicationError) || error.code !== 'recipient_unavailable')
+          // A recipient retired since keeps its retained receipt readable too.
+          if (
+            !(error instanceof AgentCommunicationError) ||
+            (error.code !== 'recipient_unavailable' && error.code !== 'recipient_retired')
+          )
             throw error;
           return owners.events.agentCommunication.read(owners.conversationId, message.messageId);
         }

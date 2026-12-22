@@ -1035,6 +1035,39 @@ it('reports an idle Claude admission as pending while in flight, never uncertain
   expect(adapter.enqueue).toHaveBeenCalledOnce();
 });
 
+it('refuses new messages to and from a retired chat but keeps its retained receipts readable', async () => {
+  const f = fixture();
+  const adapter = f.installClaude('idle');
+  adapter.enqueue.mockResolvedValue('queued');
+  const input = {
+    operation: 'send',
+    requestId: randomUUID(),
+    recipientConversationId: 'claude-worker',
+    text: 'Before retirement.',
+  };
+  expect(await f.execute(input)).toMatchObject({ status: 'queued' });
+  f.events.setSessionRetirement('claude-worker', { at: 1, by: 'seat' });
+  // The retained receipt and an exact retry still read; nothing new is sent.
+  expect(await f.execute({ operation: 'lookup', requestId: input.requestId })).toMatchObject({
+    status: 'queued',
+  });
+  expect(await f.execute(input)).toMatchObject({ status: 'queued' });
+  await expect(
+    f.execute({ ...input, requestId: randomUUID(), text: 'After retirement.' }),
+  ).rejects.toMatchObject({ code: 'recipient_retired', stage: 'ownership' });
+  const listed = (await f.execute({ operation: 'list', offset: 0 })) as {
+    chats: Array<{ conversationId: string }>;
+  };
+  expect(listed.chats.map((chat) => chat.conversationId)).not.toContain('claude-worker');
+  expect(adapter.enqueue).toHaveBeenCalledOnce();
+  // A retired sender can neither send nor read its inbox.
+  f.events.setSessionRetirement('claude-worker', null);
+  f.events.setSessionRetirement('orchestrator', { at: 2, by: 'operator' });
+  await expect(f.execute({ operation: 'inbox', after: 0 })).rejects.toMatchObject({
+    code: 'sender_retired',
+  });
+});
+
 it('never leaves a steer queued when its recipient ends before the admission records it', async () => {
   const f = fixture();
   const adapter = f.installClaude('busy');

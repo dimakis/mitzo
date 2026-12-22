@@ -191,6 +191,14 @@ export class SessionPromptStore {
           if (timer.status !== 'active') continue;
           const envelope = this.envelope(timer.id);
           if (envelope.deleted) continue;
+          // Its unadmitted check is cancelled (below) and unlinked, as a user
+          // pause does, so the timer reserves a fresh one after Reopen.
+          const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
+          if (previous?.state === 'pending') {
+            previous.state = 'cancelled';
+            this.saveDelivery(previous);
+            envelope.deliveryId = null;
+          }
           envelope.timer = {
             ...timer,
             status: 'paused',
@@ -217,16 +225,26 @@ export class SessionPromptStore {
       .immediate();
   }
   /** Reopen: resume the timers retirement paused, from now (no catch-up
-   * burst). The caller clears the retirement first. Returns their IDs. */
-  reopenSession(sessionId: string, now = Date.now()): string[] {
+   * burst). The caller clears the retirement first. A timer whose last check
+   * is still dispatching or uncertain stays paused (`held`): its receipt must
+   * be settled first, as a user resume requires. */
+  reopenSession(sessionId: string, now = Date.now()): { resumed: string[]; held: string[] } {
     return this.db
       .transaction(() => {
         const resumed: string[] = [];
+        const held: string[] = [];
         for (const timer of this.list()) {
           if (timer.sessionId !== sessionId && timer.sourceSessionId !== sessionId) continue;
           const envelope = this.envelope(timer.id);
           if (!envelope.pausedByRetirement) continue;
           delete envelope.pausedByRetirement;
+          const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
+          if (previous && ['dispatching', 'uncertain'].includes(previous.state)) {
+            this.save(envelope);
+            held.push(timer.id);
+            continue;
+          }
+          if (previous && previous.state !== 'pending') envelope.deliveryId = null;
           if (timer.status === 'paused' && !envelope.deleted)
             envelope.timer = {
               ...timer,
@@ -239,7 +257,7 @@ export class SessionPromptStore {
           this.save(envelope);
           resumed.push(timer.id);
         }
-        return resumed;
+        return { resumed, held };
       })
       .immediate();
   }

@@ -13,10 +13,11 @@ function retirementFixture() {
   ]);
   const prompts = {
     retireSession: vi.fn((_id: string) => ['timer-1']),
-    reopenSession: vi.fn((_id: string) => ['timer-1']),
+    reopenSession: vi.fn((_id: string) => ({ resumed: ['timer-1'], held: ['timer-2'] })),
   };
   const stopWatches = vi.fn();
   const changed = vi.fn();
+  let queue: typeof prompts | null = prompts;
   const retirement = createChatRetirement({
     events: {
       getSession: (id) => sessions.get(id) ?? null,
@@ -27,12 +28,16 @@ function retirementFixture() {
         return true;
       },
     },
-    prompts: () => prompts,
+    prompts: () => queue,
     stopWatches,
+    stoppedWatches: () => 2,
     changed,
     now: () => 5000,
   });
-  return { sessions, prompts, stopWatches, changed, retirement };
+  const stopQueue = () => {
+    queue = null;
+  };
+  return { sessions, prompts, stopWatches, changed, retirement, stopQueue };
 }
 
 describe('chat retirement', () => {
@@ -58,9 +63,13 @@ describe('chat retirement', () => {
       status: 'already_retired',
       retired: { at: 5000, by: 'seat' },
     });
+    // Reopen reports a timer held on an uncertain check, and the Watches left
+    // stopped that the operator may need to restart.
     expect(f.retirement.reopen('worker')).toEqual({
       status: 'reopened',
       resumedTimers: ['timer-1'],
+      heldTimers: ['timer-2'],
+      stoppedWatches: 2,
       failures: [],
     });
     // Reopen never restarts Watches: another chat may own those PRs now.
@@ -79,6 +88,16 @@ describe('chat retirement', () => {
       failures: [{ stage: 'watches', code: 'authority_unavailable' }],
     });
     expect(f.retirement.isRetired('worker')).toBe(true);
+  });
+
+  it('reports a stopped prompt queue instead of apparent success', () => {
+    const f = retirementFixture();
+    f.stopQueue();
+    expect(f.retirement.retire('worker', 'operator')).toMatchObject({
+      status: 'retired',
+      pausedTimers: [],
+      failures: [{ stage: 'timers', code: 'prompt_queue_unavailable' }],
+    });
   });
 });
 
@@ -131,6 +150,42 @@ describe('seat closing a worker row', () => {
     expect(f.closed.reconcile()).toEqual(['w1']);
     expect(f.retire.mock.calls).toEqual([['w1']]);
     expect(f.closed.reconcile()).toEqual([]);
+    f.seats.close();
+  });
+
+  it('retries a failed retirement and reads a seat created after start from its start', () => {
+    const f = seatFixture();
+    expect(f.closed.reconcile()).toEqual([]);
+    f.write([f.row('w4')]);
+    f.write([{ key: 'w4', op: 'close' }]);
+    f.retire.mockImplementationOnce(() => {
+      throw Error('conversation_unavailable');
+    });
+    expect(f.closed.reconcile()).toEqual([]);
+    // Retried on the next pass, though no new write arrived.
+    expect(f.closed.reconcile()).toEqual(['w4']);
+    // A seat created after the first pass: its closes are not skipped.
+    f.seats.createSeat({ id: 'later', title: 'Later', telosItemId: '9023449ff7a06d02' });
+    f.seats.startTerm({
+      seatId: 'later',
+      chatId: 'term2',
+      reason: 'first',
+      expectedTerm: 0,
+      requestId: crypto.randomUUID(),
+    });
+    const write = (entries: Parameters<SeatStore['append']>[0]['entries']) =>
+      f.seats.append({
+        seatId: 'later',
+        ledger: 'workers',
+        chatId: 'term2',
+        expectedRevision: f.seats.ledgerRevisions('later').workers,
+        requestId: crypto.randomUUID(),
+        source: 'roster',
+        entries,
+      });
+    write([f.row('w5')]);
+    write([{ key: 'w5', op: 'close' }]);
+    expect(f.closed.reconcile()).toEqual(['w5']);
     f.seats.close();
   });
 });

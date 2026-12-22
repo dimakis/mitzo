@@ -5288,21 +5288,27 @@ export const chatRetirement = createChatRetirement({
   events: eventStore,
   prompts: () => peekSessionPrompts()?.store ?? null,
   stopWatches: (id) => prMonitorController.stopConversation(id, 'stopped'),
+  stoppedWatches: (id) =>
+    eventStore.prMonitor
+      .list('ordinary:user', id)
+      .filter((view) => view.subscription.lifecycle === 'paused' && !view.supersededBy).length,
   changed: () => {
     sseRegistry.broadcast('sessions_changed', {});
     sseRegistry.broadcast('seats_changed', {});
   },
 });
-app.post('/api/sessions/:id/retire', (req, res) => {
-  const receipt = chatRetirement.retire(req.params.id, 'operator');
+// Operator only: Reopen lifts the fence that stops a retired worker, so the
+// internal agent token the global middleware also accepts must not reach it.
+app.post('/api/sessions/:id/retire', operatorAuthMiddleware, (req, res) => {
+  const receipt = chatRetirement.retire(String(req.params.id), 'operator');
   if (receipt.status === 'unavailable') {
     res.status(404).json({ error: 'Session not found' });
     return;
   }
   res.json(receipt);
 });
-app.post('/api/sessions/:id/reopen', (req, res) => {
-  const receipt = chatRetirement.reopen(req.params.id);
+app.post('/api/sessions/:id/reopen', operatorAuthMiddleware, (req, res) => {
+  const receipt = chatRetirement.reopen(String(req.params.id));
   if (receipt.status === 'unavailable') {
     res.status(404).json({ error: 'Session not found' });
     return;
