@@ -7,6 +7,8 @@ import { UiIcon } from './UiIcon';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { formatFullMessageDate } from '../lib/formatTime';
 import { MessageActionsContext } from '../lib/message-actions-context';
+import { MessageReactionPicker, type MessageReactionProps } from './MessageReactionPicker';
+import { REACTIONS } from '../lib/message-reactions';
 import './MessageActions.css';
 const SWIPE_MAX_MS = 500;
 const SWIPE_DISTANCE = 64;
@@ -19,6 +21,8 @@ export function MessageActions({
   readAloud,
   onForward,
   authorName,
+  reaction,
+  observeView,
   children,
 }: {
   message: MessageReplyContext;
@@ -26,8 +30,13 @@ export function MessageActions({
   readAloud?: ReadAloudProps;
   onForward?: () => void;
   authorName?: string;
+  /** Operator reaction on an agent message; absent for user messages. */
+  reaction?: MessageReactionProps;
+  /** Records this agent message's first visibility (batched by the caller). */
+  observeView?: (element: Element | null) => void;
   children: ReactNode;
 }) {
+  const reacted = reaction?.current && REACTIONS.find((r) => r.level === reaction.current!.level);
   const owner = useRef<HTMLDivElement>(null),
     panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -85,7 +94,10 @@ export function MessageActions({
     target instanceof Element && !!target.closest(INTERACTIVE);
   return (
     <div
-      ref={owner}
+      ref={(element) => {
+        owner.current = element;
+        observeView?.(element);
+      }}
       className={`message-actions-target${message.role === 'user' ? ' message-actions-target--user' : ''}`}
       tabIndex={onReply ? 0 : undefined}
       aria-label={`Message from ${message.role === 'user' ? 'you' : (authorName ?? 'Mitzo')}`}
@@ -156,7 +168,7 @@ export function MessageActions({
             <button
               type="button"
               className="message-actions-trigger"
-              aria-label="Message actions"
+              aria-label={reacted ? `Message actions, reacted ${reacted.label}` : 'Message actions'}
               aria-haspopup="menu"
               aria-expanded={!!menu}
               onClick={(event) => {
@@ -166,7 +178,13 @@ export function MessageActions({
                 open(rect.left, rect.bottom);
               }}
             >
-              <UiIcon name="more" size={16} />
+              {reacted ? (
+                <span className="message-reaction-badge" aria-hidden="true">
+                  {reacted.emoji}
+                </span>
+              ) : (
+                <UiIcon name="more" size={16} />
+              )}
             </button>
           ) : null
         }
@@ -184,6 +202,13 @@ export function MessageActions({
             role="menu"
             aria-label="Message actions"
             onKeyDown={(event) => {
+              // The reaction details own their text field and chips.
+              if (
+                event.key !== 'Escape' &&
+                event.target instanceof Element &&
+                event.target.closest('.message-reaction-details')
+              )
+                return;
               if (event.key === 'Escape') {
                 event.preventDefault();
                 event.stopPropagation();
@@ -213,6 +238,7 @@ export function MessageActions({
                 {formatFullMessageDate(message.timestamp)}
               </time>
             )}
+            {reaction && <MessageReactionPicker key={message.messageId} {...reaction} />}
             <button
               type="button"
               role="menuitem"

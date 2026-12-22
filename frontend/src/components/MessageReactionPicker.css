@@ -1,0 +1,89 @@
+.message-reaction-picker {
+  padding: var(--space-1);
+  border-bottom: 1px solid var(--color-border);
+}
+.message-reaction-levels {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-1);
+}
+.message-reaction-level {
+  flex: 1;
+  min-height: var(--control-height);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.message-reaction-level:hover {
+  background: var(--hover);
+}
+.message-reaction-level--active {
+  background: var(--color-accent-soft, var(--hover));
+  outline: 1px solid var(--color-accent);
+}
+.message-reaction-level:focus-visible,
+.message-reaction-tag:focus-visible,
+.message-reaction-save:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+.message-reaction-details {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-1) var(--space-1);
+}
+.message-reaction-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.message-reaction-tag {
+  min-height: calc(var(--control-height) * 0.75);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.message-reaction-tag--on {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+.message-reaction-why {
+  min-height: var(--control-height);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+}
+.message-reaction-save {
+  justify-self: end;
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+  cursor: pointer;
+}
+.message-reaction-save:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.message-reaction-error {
+  margin: var(--space-1) 0 0;
+  color: var(--color-danger, var(--color-text));
+  font-size: var(--text-xs);
+}
+.message-reaction-badge {
+  font-size: 1rem;
+  line-height: 1;
+}
