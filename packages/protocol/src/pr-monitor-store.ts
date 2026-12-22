@@ -72,6 +72,20 @@ const ownBlocked = (view: PrMonitorObservation) =>
   view.refreshState === 'blocked' ||
   (view.diagnostic !== null && !isSharedPrMonitorDiagnostic(view.diagnostic));
 /** One Watch's share of a fanned-out publication, or why it was not applied. */
+/** A seat reassignment waiting to move its PR's owner Watch (queueOwnerTransfer). */
+export interface PrMonitorOwnerTransfer {
+  operatorId: string;
+  /** owner/name, lower case */
+  repository: string;
+  pr: number;
+  to: string;
+  seatId: string;
+  requestedAt: number;
+  attempts: number;
+  nextAt: number;
+  /** Why the last attempt could not move it. */
+  code: string;
+}
 export type PrMonitorFanout = {
   /** Every other watching Watch of the PR that took the observation. */
   siblings: PrMonitorObservation[];
@@ -91,7 +105,8 @@ export class PrMonitorStore {
       CREATE INDEX IF NOT EXISTS pr_monitor_authority_audit_subscription ON pr_monitor_authority_audit(subscription_id, seq);
       CREATE INDEX IF NOT EXISTS pr_monitor_conversation ON pr_monitor_subscriptions(operator_id,conversation_id);
       CREATE INDEX IF NOT EXISTS pr_monitor_pull_request ON pr_monitor_subscriptions(operator_id,repository_id,pr_node_id);
-      CREATE TABLE IF NOT EXISTS pr_monitor_observations (operator_id TEXT NOT NULL, repository_id TEXT NOT NULL, pr_node_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(operator_id,repository_id,pr_node_id));`);
+      CREATE TABLE IF NOT EXISTS pr_monitor_observations (operator_id TEXT NOT NULL, repository_id TEXT NOT NULL, pr_node_id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(operator_id,repository_id,pr_node_id));
+      CREATE TABLE IF NOT EXISTS pr_monitor_owner_transfers (operator_id TEXT NOT NULL, repository TEXT NOT NULL, pr INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(operator_id,repository,pr));`);
     this.leases = new PrMonitorLeases(db);
     this.migrateSharedObservations();
   }
@@ -1334,6 +1349,10 @@ export class PrMonitorStore {
     execution: () => PrMonitorSubscription['execution'];
     /** Whether the read-only connection serves `to`'s execution account. */
     covers(connectionId: string, execution: PrMonitorSubscription['execution']): boolean;
+    /** Whether a Watch authority is live (its issuing login is current). */
+    authorityLive(subscriptionId: string, authority: PrMonitorAuthority): boolean;
+    /** Whether an owner chat belongs to the writing seat (moves and retires only those). */
+    eligibleOwner(conversationId: string): boolean;
     now: number;
   }): {
     status: 'already_owner' | 'moved' | 'not_watched' | 'no_owner_watch' | 'skipped';
@@ -1348,7 +1367,8 @@ export class PrMonitorStore {
       | 'subscription_limit'
       | 'stopped_in_new_owner_chat'
       | 'finished_in_new_owner_chat'
-      | 'connection_not_covered';
+      | 'connection_not_covered'
+      | 'owner_outside_seat';
   } {
     const [owner, name] = input.repository.toLowerCase().split('/');
     return this.db.transaction(() => {
@@ -1390,12 +1410,20 @@ export class PrMonitorStore {
           watch.revokedAt === null &&
           v.subscription.watch?.id === watch.id &&
           v.subscription.watch.revision === watch.revision &&
-          !this.pendingWatchRevocation(v.subscription.id)
+          !this.pendingWatchRevocation(v.subscription.id) &&
+          // The controller's own test: the issuing login is still current.
+          input.authorityLive(v.subscription.id, watch)
           ? watch
           : null;
       };
+      // Only owners of the writing seat's chats move or retire.
       const retireOthers = (keep: PrMonitorSubscription) =>
-        this.retireSiblings(keep, input.now, (_v, authority) => ownerWatch(authority));
+        this.retireSiblings(
+          keep,
+          input.now,
+          (view, authority) =>
+            ownerWatch(authority) && input.eligibleOwner(view.subscription.conversationId),
+        );
       const target = views.find((v) => v.subscription.conversationId === input.to);
       if (target && live(target)) {
         const retired = retireOthers(target.subscription);
@@ -1414,14 +1442,20 @@ export class PrMonitorStore {
         })
         .sort((a, b) => grantedAt(b.watch) - grantedAt(a.watch));
       if (!owners.length) return { status: 'no_owner_watch' as const, ...none };
-      const { view: source } = owners[0]!;
+      // A PR owned only outside the writing seat is not the seat's to move.
+      const eligible = owners.filter((o) =>
+        input.eligibleOwner(o.view.subscription.conversationId),
+      );
+      if (!eligible.length) return skipped('owner_outside_seat');
+      const { view: source } = eligible[0]!;
       if (target) {
         if (this.pendingWatchRevocation(target.subscription.id))
           return skipped('revocation_pending');
-        // A Watch the operator stopped in `to` (no supersededBy) stays stopped;
-        // a retired former owner's row, or a start that never completed, is
-        // replaced by the moved Watch.
-        if (!target.supersededBy && target.subscription.watch !== null)
+        // A Watch the operator stopped in `to` (revoked, no supersededBy)
+        // stays stopped. A retired former owner's row, a start that never
+        // completed, or a Watch whose login lapsed is replaced by the move.
+        const own = this.authority(target.subscription.id, 'pr-watch');
+        if (!target.supersededBy && own && own.revokedAt !== null)
           return skipped('stopped_in_new_owner_chat');
       }
       const execution = input.execution();
@@ -1468,6 +1502,78 @@ export class PrMonitorStore {
   /** Whether a request with this exact ID was recorded. */
   hasRequest(requestId: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM pr_monitor_requests WHERE id=?').get(requestId);
+  }
+  /**
+   * A seat reassignment that could not move the Watch yet (the new owner chat
+   * busy or not started, a connection change in progress): kept durably and
+   * retried by the PR Watch tick. One per PR: a newer reassignment replaces
+   * it. `requestedAt` is kept across retries so the caller can bound them.
+   */
+  queueOwnerTransfer(input: {
+    operatorId: string;
+    repository: string;
+    pr: number;
+    to: string;
+    seatId: string;
+    code: string;
+    /** When to try again, given the attempt count including this one. */
+    nextAt(attempts: number): number;
+    now: number;
+  }): PrMonitorOwnerTransfer {
+    const repository = input.repository.toLowerCase();
+    return this.db.transaction(() => {
+      const prior = this.ownerTransfer(input.operatorId, repository, input.pr);
+      const same = prior && prior.to === input.to && prior.seatId === input.seatId;
+      const attempts = same ? prior.attempts + 1 : 1;
+      const next: PrMonitorOwnerTransfer = {
+        operatorId: input.operatorId,
+        repository,
+        pr: input.pr,
+        to: input.to,
+        seatId: input.seatId,
+        requestedAt: same ? prior.requestedAt : input.now,
+        attempts,
+        nextAt: input.nextAt(attempts),
+        code: input.code,
+      };
+      this.db
+        .prepare(
+          'INSERT INTO pr_monitor_owner_transfers VALUES (?,?,?,?) ON CONFLICT(operator_id,repository,pr) DO UPDATE SET data=excluded.data',
+        )
+        .run(input.operatorId, repository, input.pr, JSON.stringify(next));
+      return next;
+    })();
+  }
+  private ownerTransfer(
+    operatorId: string,
+    repository: string,
+    pr: number,
+  ): PrMonitorOwnerTransfer | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT data FROM pr_monitor_owner_transfers WHERE operator_id=? AND repository=? AND pr=?',
+      )
+      .get(operatorId, repository.toLowerCase(), pr) as { data: string } | undefined;
+    return row ? (JSON.parse(row.data) as PrMonitorOwnerTransfer) : undefined;
+  }
+  /** Pending reassignments due for another attempt. */
+  dueOwnerTransfers(now: number): PrMonitorOwnerTransfer[] {
+    return (
+      this.db.prepare('SELECT data FROM pr_monitor_owner_transfers').all() as { data: string }[]
+    )
+      .map((r) => JSON.parse(r.data) as PrMonitorOwnerTransfer)
+      .filter((t) => t.nextAt <= now);
+  }
+  /** Settle a pending reassignment, only if it is still for `to`. */
+  settleOwnerTransfer(operatorId: string, repository: string, pr: number, to: string) {
+    const prior = this.ownerTransfer(operatorId, repository, pr);
+    if (!prior || prior.to !== to) return false;
+    this.db
+      .prepare(
+        'DELETE FROM pr_monitor_owner_transfers WHERE operator_id=? AND repository=? AND pr=?',
+      )
+      .run(operatorId, repository.toLowerCase(), pr);
+    return true;
   }
   /** Rebind one row to another chat (moveConversation and transferOwner). */
   private moveRow(

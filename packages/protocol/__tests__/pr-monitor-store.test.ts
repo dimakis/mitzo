@@ -779,7 +779,16 @@ describe('one shared observation per pull request', () => {
 
   describe('the seat reassigns a PR (transferOwner)', () => {
     const execution = () => input().execution;
-    const transfer = (s: EventStore, to: string, now = 6000, covers = () => true) =>
+    const transfer = (
+      s: EventStore,
+      to: string,
+      now = 6000,
+      covers = () => true,
+      checks: {
+        authorityLive?: (subscriptionId: string) => boolean;
+        eligibleOwner?: (conversationId: string) => boolean;
+      } = {},
+    ) =>
       s.prMonitor.transferOwner({
         operatorId: 'ordinary:user',
         repository: 'Owner/Repo',
@@ -787,6 +796,8 @@ describe('one shared observation per pull request', () => {
         to,
         execution,
         covers,
+        authorityLive: checks.authorityLive ?? (() => true),
+        eligibleOwner: checks.eligibleOwner ?? (() => true),
         now,
       });
     const liveWatches = (s: EventStore) =>
@@ -906,6 +917,68 @@ describe('one shared observation per pull request', () => {
         retired: [{ subscriptionId: id, conversationId: 'chat' }],
       });
       expect(liveWatches(s).sort()).toEqual(['chat2', 'chat3']);
+    });
+
+    it('counts a Watch whose login lapsed as not live, on either side', () => {
+      const s = twoWatches();
+      s.upsertSession({ sessionId: 'chat3' });
+      // chat2's login lapsed: chat (still live) is the owner that moves.
+      const lapsed = (id2: string) => id2 !== second;
+      expect(transfer(s, 'chat3', 6000, () => true, { authorityLive: lapsed })).toMatchObject({
+        status: 'moved',
+        subscriptionId: id,
+        movedFrom: 'chat',
+      });
+      // A new owner whose own Watch lapsed is not "already owner": the live
+      // Watch replaces it rather than its peers being retired for it.
+      const s2 = twoWatches();
+      expect(transfer(s2, 'chat2', 6000, () => true, { authorityLive: lapsed })).toMatchObject({
+        status: 'moved',
+        subscriptionId: id,
+        replaced: second,
+      });
+    });
+
+    it('moves and retires only owner Watches of the writing seat', () => {
+      const s = twoWatches();
+      s.upsertSession({ sessionId: 'chat3' });
+      // Both owners are outside the seat (a typo, or another seat's PR).
+      expect(transfer(s, 'chat3', 6000, () => true, { eligibleOwner: () => false })).toMatchObject({
+        status: 'skipped',
+        reason: 'owner_outside_seat',
+        retired: [],
+      });
+      // chat is in the seat, chat2 is not: chat's Watch moves, chat2's stays.
+      expect(
+        transfer(s, 'chat3', 6000, () => true, { eligibleOwner: (c) => c !== 'chat2' }),
+      ).toMatchObject({ status: 'moved', subscriptionId: id, retired: [] });
+      expect(liveWatches(s).sort()).toEqual(['chat2', 'chat3']);
+    });
+
+    it('keeps one pending reassignment per PR, counting attempts until settled', () => {
+      const s = open();
+      const queue = (to: string, now: number) =>
+        s.prMonitor.queueOwnerTransfer({
+          operatorId: 'ordinary:user',
+          repository: 'Owner/Repo',
+          pr: 7,
+          to,
+          seatId: 'mitzo',
+          code: 'conversation_busy',
+          nextAt: (attempts) => now + attempts * 1000,
+          now,
+        });
+      expect(queue('chat3', 100)).toMatchObject({ attempts: 1, nextAt: 1100, requestedAt: 100 });
+      expect(queue('chat3', 200)).toMatchObject({ attempts: 2, nextAt: 2200, requestedAt: 100 });
+      expect(s.prMonitor.dueOwnerTransfers(2199)).toEqual([]);
+      expect(s.prMonitor.dueOwnerTransfers(2200).map((t) => t.to)).toEqual(['chat3']);
+      // A newer reassignment replaces it; settling the older target is a no-op.
+      expect(queue('chat4', 300)).toMatchObject({ attempts: 1, requestedAt: 300 });
+      expect(s.prMonitor.settleOwnerTransfer('ordinary:user', 'owner/repo', 7, 'chat3')).toBe(
+        false,
+      );
+      expect(s.prMonitor.settleOwnerTransfer('ordinary:user', 'OWNER/repo', 7, 'chat4')).toBe(true);
+      expect(s.prMonitor.dueOwnerTransfers(Number.MAX_SAFE_INTEGER)).toEqual([]);
     });
 
     it('changes nothing without a live owner Watch to follow', () => {

@@ -211,6 +211,9 @@ async function fixture(
     loseExecution: () => {
       executionAvailable = false;
     },
+    restoreExecution: () => {
+      executionAvailable = true;
+    },
     loseConnection: () => {
       connection = { ...connection, revision: 2 };
     },
@@ -546,6 +549,7 @@ it('moves the owner Watch to the chat the seat reassigned the PR to, and tells t
   const f = await fixture(':memory:', {
     published: (view) => published.push(view.subscription.conversationId),
     ownerAssigned: (view, from) => assigned.push([from, view.subscription.conversationId]),
+    ownerInSeat: () => true,
   });
   f.store.upsertSession({ sessionId: 'chat2' });
   f.store.upsertSession({ sessionId: 'chat3' });
@@ -553,7 +557,7 @@ it('moves the owner Watch to the chat the seat reassigned the PR to, and tells t
   const a = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
   published.length = 0;
   f.read.mockClear();
-  const result = f.controller.transferOwner({ ...pr, to: 'chat3' });
+  const result = f.controller.transferOwner({ ...pr, to: 'chat3', seatId: 'mitzo' });
   expect(result).toMatchObject({ status: 'moved', subscriptionId: a.subscriptionId });
   expect(assigned).toEqual([['chat', 'chat3']]);
   expect(f.read).not.toHaveBeenCalled();
@@ -562,7 +566,9 @@ it('moves the owner Watch to the chat the seat reassigned the PR to, and tells t
     describePrMonitor(f.controller.list(f.login, chat)[0]!, Date.now()).watch.state;
   expect(status('chat3')).toBe('on');
   // A repeat moves nothing but still hands the Merge queue row to the owner.
-  expect(f.controller.transferOwner({ ...pr, to: 'chat3' }).status).toBe('already_owner');
+  expect(f.controller.transferOwner({ ...pr, to: 'chat3', seatId: 'mitzo' }).status).toBe(
+    'already_owner',
+  );
   expect(assigned).toEqual([
     ['chat', 'chat3'],
     [undefined, 'chat3'],
@@ -579,6 +585,47 @@ it('moves the owner Watch to the chat the seat reassigned the PR to, and tells t
     subscriptionId: again.subscriptionId,
     started: false,
   });
+  await f.controller.close();
+});
+it('retries a seat reassignment while the new owner chat is not started, never dropping it', async () => {
+  // Centaur CEN-D4FDE158AA87: a busy or unstarted new owner made the move
+  // fail once and the wakes stayed with the former owner for good.
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const assigned: string[] = [];
+  const f = await fixture(':memory:', {
+    ownerAssigned: (view) => assigned.push(view.subscription.conversationId),
+    ownerInSeat: (seatId, chat) => seatId === 'mitzo' && chat !== 'outsider',
+  });
+  f.store.upsertSession({ sessionId: 'chat3' });
+  const pr = { repository: 'owner/repo', pr: 7 };
+  const a = await f.controller.autoRegister({ conversationId: 'chat', ...pr });
+  f.loseExecution();
+  expect(f.controller.transferOwner({ ...pr, to: 'chat3', seatId: 'mitzo' })).toMatchObject({
+    status: 'pending',
+    reason: 'conversation_unavailable',
+  });
+  // Nothing moved; the former owner keeps its Watch meanwhile.
+  expect(
+    f.store.prMonitor.read('ordinary:user', 'chat', a.subscriptionId).subscription,
+  ).toMatchObject({ conversationId: 'chat', lifecycle: 'watching' });
+  // Too early, and still not started: it waits again, with a longer delay.
+  f.controller.retryOwnerTransfers(now + 10_000);
+  now += 31_000;
+  f.controller.retryOwnerTransfers(now);
+  expect(f.store.prMonitor.dueOwnerTransfers(Number.MAX_SAFE_INTEGER)).toMatchObject([
+    { to: 'chat3', attempts: 2 },
+  ]);
+  // The chat starts: the next due retry moves the Watch and settles it.
+  f.restoreExecution();
+  now += 61_000;
+  f.controller.retryOwnerTransfers(now);
+  expect(f.store.prMonitor.list('ordinary:user', 'chat')).toEqual([]);
+  expect(
+    f.store.prMonitor.read('ordinary:user', 'chat3', a.subscriptionId).subscription,
+  ).toMatchObject({ lifecycle: 'watching' });
+  expect(assigned).toEqual(['chat3']);
+  expect(f.store.prMonitor.dueOwnerTransfers(Number.MAX_SAFE_INTEGER)).toEqual([]);
   await f.controller.close();
 });
 it('retires lapsed former-owner Watches from stored state under the newest live owner only', async () => {

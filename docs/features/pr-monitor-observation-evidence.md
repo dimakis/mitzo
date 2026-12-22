@@ -181,8 +181,17 @@ owner's lapsed Watch asked the operator to renew it while the new owner's was On
   and nobody retires, with no running owner Watch to follow (the new owner's
   own push starts one), when the operator stopped the PR's Watch in the new
   chat, when its row there is finished, when the Watch's connection does not
-  serve the new chat's account, or at the per-chat cap; each is logged with a
-  stable reason. A chat whose row moved away registers under a fresh row ID
+  serve the new chat's account, at the per-chat cap, or when the PR's owner
+  Watches all belong to chats that were never in the writing seat
+  (`owner_outside_seat`: a typo or another seat's PR moves nothing); each is
+  logged with a stable reason. "Live" includes the issuing login being
+  current, so a lapsed Watch is neither kept as the owner nor moved. A new
+  owner chat that is admitting a command or not started yet, or a connection
+  change in progress (`conversation_busy`, `conversation_unavailable`,
+  `connection_busy`), leaves everything as it is and queues the reassignment
+  durably (one per PR, the newest wins); the PR Watch tick retries it (30 s,
+  doubling to 10 min) for a day, then reports `pr_watch_owner_transfer_expired`.
+  A chat whose row moved away registers under a fresh row ID
   when it pushes the PR again. A worker listing a PR on its own row is not a
   reassignment, nor are host writes (worker rotation and idle-retirement
   resume, which run inside their own transaction).

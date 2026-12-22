@@ -4285,6 +4285,8 @@ export const prMonitorController = createApplicationPrMonitor({
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
   ownerAssigned: (view, from) => seatPrFeedRef.current?.ownerAssigned(view, from),
+  // Ever a term or worker of the seat (a removed or retired worker too).
+  ownerInSeat: (seatId, chatId) => seatStore.joinedSeats(chatId).includes(seatId),
   // One approval card per pushed repository the read-only connection omits;
   // approval uses the audited additive Connections scope operation.
   extendConnection: async (input) => {
@@ -6371,6 +6373,7 @@ seatStore.onWorkerPrsAssigned(({ seatId, chatId, prs }) => {
         repository: repository!,
         pr: Number(number),
         to: chatId,
+        seatId,
       });
     } catch (error) {
       log.error('PR Watch could not follow the seat reassignment', {

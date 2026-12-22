@@ -201,6 +201,7 @@ export function createApplicationPrMonitor(options: {
   published?: ControllerOptions['published'];
   /** A Watch moved to a new owner chat (seat merge-queue feed). */
   ownerAssigned?: ControllerOptions['ownerAssigned'];
+  ownerInSeat?: ControllerOptions['ownerInSeat'];
   /** Delivery receipts from the ordinary prompt queue, when it is running. */
   deliveryReceipt?: ControllerOptions['deliveryReceipt'];
   /** Current authenticated operator login by ID (agent-publish auto-start). */
@@ -334,6 +335,17 @@ export function createApplicationPrMonitor(options: {
       startupScope.tick(); // Owns and logs its own failures.
       // Retire former owners first, so renewal never revives one of them.
       reconcileFormerOwners();
+      // Seat reassignments that waited for their new owner chat (local only).
+      try {
+        controller.retryOwnerTransfers(options.now?.());
+      } catch (error) {
+        log.error('PR Watch owner transfer retry pass failed', {
+          stage: 'transfer',
+          code: 'pr_watch_owner_transfer_pass_failed',
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+        });
+      }
       // Renew lapsed Watches and resume parked ones before observing what is
       // due. Local only (no GitHub read); per-Watch failures are logged inside.
       try {
