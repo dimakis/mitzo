@@ -243,10 +243,13 @@ export function registerNativeRepositoryWorkflow(account: 'api' | 'subscription'
             sourceSettings.push(settings);
             // Only production-equivalent worker startup changes. The SAME parent
             // owner, policy/settings, options/env/cwd/stdio and process group remain.
+            const compiled = [compiledWorker, settings];
+            const [command, commandArgs] = launched.clamped
+              ? agentProcessCommand(launched.command, compiled)
+              : [launched.command, compiled];
             const mapped: [(typeof args)[0], string[], (typeof args)[2]] = [
-              ...(launched.clamped
-                ? agentProcessCommand(launched.command, [compiledWorker, settings])
-                : ([launched.command, [compiledWorker, settings]] as const)),
+              command,
+              commandArgs,
               args[2],
             ];
             expect(mapped[2]).toBe(args[2]);
