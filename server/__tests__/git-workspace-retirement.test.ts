@@ -199,6 +199,28 @@ describe('git workspace retirement', () => {
       expect(await exists(path)).toBe(true);
     });
 
+    it('reports the original failure when its snapshot cannot be removed', async () => {
+      const f = await fixture();
+      const path = await f.clone('stuck-snapshot');
+      await writeFile(join(path, 'README.md'), 'dirty\n');
+      try {
+        await expect(
+          retireGitWorkspace(path, {
+            archiveRoot: f.archives,
+            operationId: 'op-stuck',
+            assertCurrent: async (stage) => {
+              if (stage !== 'before-remove') return;
+              await chmod(f.archives, 0o500);
+              throw new Error('owner changed');
+            },
+          }),
+        ).rejects.toThrow('owner changed');
+      } finally {
+        await chmod(f.archives, 0o700);
+      }
+      expect(await exists(path)).toBe(true);
+    });
+
     it('never removes a snapshot directory it did not create', async () => {
       const f = await fixture();
       const path = await f.clone('collision');

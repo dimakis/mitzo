@@ -777,9 +777,21 @@ export async function snapshotInspectedWorkspace(
   try {
     return await writeSnapshot(inspection, destination, options);
   } catch (error) {
-    await removeTree(destination);
+    await discardSnapshot(destination, 'snapshot');
     throw error;
   }
+}
+
+/** Remove a snapshot that preserves nothing. A failure to remove it is logged
+ * and never replaces the failure that made it useless. */
+async function discardSnapshot(destination: string, stage: 'snapshot' | 'before-remove') {
+  await removeTree(destination).catch((error: unknown) =>
+    log.warn('failed snapshot not removed', {
+      destination,
+      stage,
+      code: (error as NodeJS.ErrnoException).code ?? 'unknown',
+    }),
+  );
 }
 
 async function writeSnapshot(
@@ -1060,7 +1072,7 @@ export async function retireGitWorkspace(
     // Nothing was deleted yet, so the workspace keeps its own work and a sweep
     // will try again with a fresh snapshot. Once deletion has begun the snapshot
     // may be the only copy, so it stays.
-    if (!deleting) await removeTree(destination);
+    if (!deleting) await discardSnapshot(destination, 'before-remove');
     throw error;
   }
   return { snapshot, inspection };
