@@ -760,6 +760,38 @@ describe('Seat info', () => {
     expect(within(dialog).getByText(/Rotation started/)).toBeTruthy();
   });
 
+  it('renders Seat info from an older server: no worker policy, no lineage, no context', async () => {
+    route('GET', '/api/seats/mitzo/ledgers/workers', {
+      ...workers,
+      runtime: {
+        w1: {
+          chatId: 'w1',
+          title: 'Symposium PRs',
+          state: 'busy',
+          lastActivityAt: at,
+          telosItemId: null,
+          prs: [],
+        },
+      },
+    });
+    const seat: Record<string, unknown> = { ...detail.seat };
+    delete seat.workerRotation;
+    route('GET', '/api/seats/mitzo', { ...detail, seat });
+    render(
+      <MemoryRouter>
+        <SeatInfoDialog seatId="mitzo" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    await settle();
+    const dialog = screen.getByRole('dialog', { name: 'Mitzo seat' });
+    expect(
+      within(dialog).getByText(/Automatic at 65% context or after 10 compactions/),
+    ).toBeTruthy();
+    expect(within(dialog).getByText('Context unknown')).toBeTruthy();
+    expect(within(dialog).queryByText(/^Continues/)).toBeNull();
+    expect(within(dialog).getByRole('region', { name: 'Charter' })).toBeTruthy();
+  });
+
   it('binds a chosen chat as the next term only after confirmation, with a stable request id', async () => {
     route('POST', '/api/seats/mitzo/terms', { term: { term: 4 } }, 201);
     render(

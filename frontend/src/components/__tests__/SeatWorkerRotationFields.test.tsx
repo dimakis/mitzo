@@ -7,6 +7,7 @@ import { SeatWorkerRotationFields } from '../SeatWorkerRotationFields';
 import {
   describeWorkerRotation,
   workerContextText,
+  workerRotationPolicy,
   workerRotationWarnings,
 } from '../../lib/worker-rotation-policy';
 
@@ -56,6 +57,18 @@ describe('workerRotationWarnings', () => {
     expect(describeWorkerRotation({ mode: 'off', contextPercent: 65, compactions: 10 })).toBe(
       'Off: workers are never rotated automatically. Context and compactions stay visible, and Rotate still works.',
     );
+  });
+});
+
+describe('workerRotationPolicy', () => {
+  it('fills the default for a seat from an older server', () => {
+    expect(workerRotationPolicy({})).toEqual({ mode: 'auto', contextPercent: 65, compactions: 10 });
+    expect(workerRotationPolicy({ workerRotation: null }).compactions).toBe(10);
+    expect(workerRotationPolicy({ workerRotation: { mode: 'off', contextPercent: 70 } })).toEqual({
+      mode: 'off',
+      contextPercent: 70,
+      compactions: 10,
+    });
   });
 });
 

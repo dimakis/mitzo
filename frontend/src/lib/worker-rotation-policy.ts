@@ -1,4 +1,18 @@
-import type { SeatWorkerRotationPolicy } from '@mitzo/protocol';
+import {
+  DEFAULT_SEAT_WORKER_ROTATION_POLICY,
+  type SeatWorkerRotationPolicy,
+} from '@mitzo/protocol';
+
+/**
+ * The seat's worker policy with the default filled in: a server from before
+ * worker rotation sends none, and one from before the compaction limit sends
+ * no `compactions`. Seat info and the editor never fail on either.
+ */
+export function workerRotationPolicy(seat: {
+  workerRotation?: Partial<SeatWorkerRotationPolicy> | null;
+}): SeatWorkerRotationPolicy {
+  return { ...DEFAULT_SEAT_WORKER_ROTATION_POLICY, ...seat.workerRotation };
+}
 
 /** Schema bounds of the worker policy (packages/protocol seat.ts), mirrored on the inputs. */
 export const WORKER_CONTEXT_MIN = 50;

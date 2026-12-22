@@ -36,7 +36,11 @@ import { SeatCharterDialog } from './SeatCharterEditor';
 import { createBrowserId } from '../lib/browser-crypto';
 import { readContextUsage } from '../lib/context-usage';
 import { recordTitle } from '../lib/record-title';
-import { describeWorkerRotation, workerContextText } from '../lib/worker-rotation-policy';
+import {
+  describeWorkerRotation,
+  workerContextText,
+  workerRotationPolicy,
+} from '../lib/worker-rotation-policy';
 import type { Session } from '../types/chat';
 import '../styles/cos-seat.css';
 
@@ -298,6 +302,26 @@ function PendingSnapshotNotice({ detail }: { detail: SeatDetail }) {
   );
 }
 
+/** "Continues <nearest predecessor> and N earlier"; nothing for a first-generation
+ * worker, or when the server sends no lineage (older servers omit it). */
+function WorkerLineage({
+  predecessors,
+  sessions,
+}: {
+  predecessors: readonly string[];
+  sessions: readonly Session[];
+}) {
+  const nearest = predecessors[0];
+  if (!nearest) return null;
+  return (
+    <small>
+      Continues{' '}
+      <Link to={`/chat/${encodeURIComponent(nearest)}`}>{chatName(sessions, nearest)}</Link>
+      {predecessors.length > 1 ? ` and ${predecessors.length - 1} earlier` : ''}
+    </small>
+  );
+}
+
 function WorkersSection({
   detail,
   sessions,
@@ -314,7 +338,7 @@ function WorkersSection({
   const view = workers.value as SeatLedgerView<'workers'> | null;
   const rows = view?.entries ?? [];
   const runtime = view?.runtime ?? {};
-  const policy = detail.seat.workerRotation;
+  const policy = workerRotationPolicy(detail.seat);
   async function run(path: string, body: Record<string, unknown>, key: string, ok: string) {
     if (request.current?.key !== key) request.current = { key, id: createBrowserId() };
     setBusy(true);
@@ -362,17 +386,10 @@ function WorkersSection({
                   />
                   {workerContextText(runtime[row.key]?.context ?? null, policy)}
                 </small>
-                {!!runtime[row.key]?.predecessors.length && (
-                  <small>
-                    Continues{' '}
-                    <Link to={`/chat/${encodeURIComponent(runtime[row.key]!.predecessors[0]!)}`}>
-                      {chatName(sessions, runtime[row.key]!.predecessors[0]!)}
-                    </Link>
-                    {runtime[row.key]!.predecessors.length > 1
-                      ? ` and ${runtime[row.key]!.predecessors.length - 1} earlier`
-                      : ''}
-                  </small>
-                )}
+                <WorkerLineage
+                  predecessors={runtime[row.key]?.predecessors ?? []}
+                  sessions={sessions}
+                />
               </span>
               {detail.seat.archivedAt === null && (
                 <button
@@ -703,7 +720,7 @@ function SeatInfoBody({ detail, sessions }: { detail: SeatDetail; sessions: read
         </div>
         <div>
           <dt>Worker rotation</dt>
-          <dd>{describeWorkerRotation(detail.seat.workerRotation)}</dd>
+          <dd>{describeWorkerRotation(workerRotationPolicy(detail.seat))}</dd>
         </div>
         <div>
           <dt>Check-ins</dt>
