@@ -667,6 +667,8 @@ test('Today lays out eight seats; Manage seats reorders, archives and adds one',
       seatClass: 'personal',
       readableLabels: ['personal'],
       rotation: { mode: 'auto', contextPercent: 65 },
+      // A new seat starts on the worker default (auto, 65%, 10 compactions).
+      workerRotation: { mode: 'auto', contextPercent: 65, compactions: 10 },
       symposiumProfileId: null,
     },
   });
