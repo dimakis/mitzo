@@ -2152,14 +2152,18 @@ function ChatViewContent() {
                   }}
                 />
               )}
+              {/* Retired while a turn runs: the composer stays so Stop remains. */}
+              {activeSessionId && retired && messages.running && (
+                <RetiredChatBanner sessionId={activeSessionId} retired={retired} running />
+              )}
               <div className="conversation-composer-slot" hidden={!!roleIntent && roleExistingChat}>
                 {newChatDraft.defaultsHydrating ? (
                   <ChatStatusMessage status="Loading saved agent configuration…" busy />
-                ) : activeSessionId && retired ? (
+                ) : activeSessionId && retired && !messages.running ? (
                   <RetiredChatBanner
                     sessionId={activeSessionId}
                     retired={retired}
-                    running={messages.running}
+                    running={false}
                   />
                 ) : (
                   <ChatInput
