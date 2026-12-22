@@ -547,6 +547,42 @@ export function createSeatPrFeed(deps: {
       }
     },
     /**
+     * The seat reassigned the PR to this Watch's chat and PR Watch made it the
+     * owner Watch (moved there, or already there): the Merge queue row of
+     * the new owner's seat passes to it from whoever held it, keeping hand-set
+     * fields, then its evidence applies. `from`: the chat a moved Watch left,
+     * which no longer watches. Failures are logged, never thrown.
+     */
+    ownerAssigned(view: PrMonitorObservation, from?: string): void {
+      const key = keyOf(view);
+      const to = view.subscription.conversationId;
+      try {
+        if (from) watchers.get(key)?.delete(from);
+        const seatId = deps.seats.feedSeat(to);
+        if (seatId)
+          write(
+            seatId,
+            'PR Watch: the seat reassigned the PR; row handed to its new owner',
+            (rows) => {
+              const row = rows.get(key);
+              return row && row.data.ownerChatId !== to
+                ? [{ key, data: { ...row.data, ownerChatId: to } }]
+                : [];
+            },
+          );
+        apply(view);
+      } catch (error) {
+        log.error('Reassigned PR Watch could not update the Merge queue', {
+          stage: 'seat_feed',
+          code: error instanceof SeatError ? error.code : 'seat_feed_failed',
+          subscriptionId: view.subscription.id,
+          conversationId: to,
+          ...(from ? { from } : {}),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    /**
      * A chat was deleted: close every row it owns now. Deletion stops its
      * Watches without publishing, so the published hook never sees it.
      */

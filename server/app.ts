@@ -202,6 +202,7 @@ import { createHostBackupService } from './backup/host.js';
 import { createBackupRouter } from './backup/router.js';
 import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
 import { NotificationStore } from './notification-store.js';
+import { createNeedsYouChatProgress } from './needs-you-chat-progress.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
 import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
 import { createAgentMessageOutcomeNotices } from './agent-message-outcome-notice.js';
@@ -1044,6 +1045,7 @@ export const notificationCenter = new NotificationCenter(
     configured: apnsConfigured,
     devices: () => pushTokens().length,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
+    chatProgress: createNeedsYouChatProgress(eventStore),
   },
 );
 const inboxRouter = unifiedInboxRouter(notificationCenter, () => getRepoConfig().resolvedInboxPath);
@@ -4284,6 +4286,9 @@ export const prMonitorController = createApplicationPrMonitor({
   operatorLogin: () => newestOperatorSession(),
   // Each published observation fills the owning seat's Merge queue (slice 5).
   published: (view) => seatPrFeedRef.current?.observed(view),
+  ownerAssigned: (view, from) => seatPrFeedRef.current?.ownerAssigned(view, from),
+  // Ever a term or worker of the seat (a removed or retired worker too).
+  ownerInSeat: (seatId, chatId) => seatStore.joinedSeats(chatId).includes(seatId),
   // One approval card per pushed repository the read-only connection omits;
   // approval uses the audited additive Connections scope operation.
   extendConnection: async (input) => {
@@ -6357,6 +6362,33 @@ function scheduleSeatRetention(delayMs = 2000, compact = false) {
 seatPrFeedRef.current = createSeatPrFeed({
   seats: seatStore,
   changed: () => sseRegistry.broadcast('seats_changed', {}),
+});
+// mitzo-core#36: the seat reassigning a PR (a Workers row's prs, owns or
+// landing) moves its owner Watch, so CI and review wakes reach the new owner
+// and stop reaching the former one. Each PR is independent; failures are
+// logged with the PR and chat.
+seatStore.onWorkerPrsAssigned(({ seatId, chatId, prs }) => {
+  for (const reference of prs) {
+    const [repository, number] = reference.split('#');
+    try {
+      prMonitorController.transferOwner({
+        repository: repository!,
+        pr: Number(number),
+        to: chatId,
+        seatId,
+      });
+    } catch (error) {
+      log.error('PR Watch could not follow the seat reassignment', {
+        stage: 'transfer',
+        code: 'pr_watch_transfer_failed',
+        seatId,
+        conversationId: chatId,
+        pr: reference,
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
+  }
 });
 // Reconcile the Merge queues from stored PR Watch state (no GitHub read): at
 // start and after seat membership changes, coalesced.

@@ -8,7 +8,7 @@ import {
   githubCommandConsentDescription,
 } from '@mitzo/harness';
 import { registerPending, resolvePending, removePending } from '../permissions.js';
-import { NotificationStore } from '../notification-store.js';
+import { NotificationStore, type ChatProgress } from '../notification-store.js';
 import { NotificationCenter, nextDeliveryAt } from '../notification-center.js';
 import type { PermissionRequest } from '@mitzo/protocol';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -853,6 +853,62 @@ describe('central notification delivery', () => {
     });
     center.close();
     store.close();
+  });
+  it('retires a resumed chat stop at the next feed read; a failing chat read keeps the feed', () => {
+    const store = new NotificationStore(':memory:');
+    let progress: ChatProgress = () => {
+      throw new Error('event store closed');
+    };
+    const changed = vi.fn();
+    const center = new NotificationCenter(store, {
+      push: vi.fn().mockResolvedValue({ status: 'accepted', acceptedDevices: [] }),
+      changed,
+      configured: () => true,
+      devices: () => 0,
+      sessionTitle: () => 'Worker',
+      chatProgress: (id) => progress(id),
+    });
+    try {
+      center.stoppedChat({ sessionId: 's1', commandId: 'c1', title: 'Stopped', body: 'Mid-turn.' });
+      expect(center.feed('needs').items.map((item) => item.id)).toEqual(['stopped:s1:c1']);
+      changed.mockClear();
+      progress = () => ({ gone: false, lastMessageAt: Date.now() + 1000 });
+      expect(center.feed('needs').items).toEqual([]);
+      expect(changed).toHaveBeenCalled();
+    } finally {
+      center.close();
+      store.close();
+    }
+  });
+  it('retires stale rows from the delivery sweep at most once a minute, without a read', async () => {
+    const store = new NotificationStore(':memory:');
+    let resumedAt: number | null = null;
+    const center = new NotificationCenter(store, {
+      push: vi.fn().mockResolvedValue({ status: 'accepted', acceptedDevices: [] }),
+      changed: vi.fn(),
+      configured: () => false,
+      devices: () => 0,
+      sessionTitle: () => 'Worker',
+      chatProgress: () => ({ gone: false, lastMessageAt: resumedAt }),
+    });
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      center.stoppedChat({ sessionId: 's1', commandId: 'c1', title: 'Stopped', body: 'Mid-turn.' });
+      await center.flush();
+      resumedAt = start + 1000;
+      clock.mockReturnValue(start + 30_000);
+      await center.flush();
+      // The store read below runs no reconcile: only the sweep can retire it.
+      expect(store.needsAttentionCount(start + 30_000)).toBe(1);
+      clock.mockReturnValue(start + 61_000);
+      await center.flush();
+      expect(store.needsAttentionCount(start + 61_000)).toBe(0);
+    } finally {
+      clock.mockRestore();
+      center.close();
+      store.close();
+    }
   });
   it('delivers an account failure as a failed request and honors notification preferences', async () => {
     const { store, center, push } = setup();
