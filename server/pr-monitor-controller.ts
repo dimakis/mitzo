@@ -873,6 +873,10 @@ export function createPrMonitorController(options: Options) {
       input.pr < 1
     )
       throw Error('invalid_pull_request');
+    // A retired chat finishing its last turn may still push: it is no PR
+    // owner, so it never starts or resumes a Watch (another chat may own it).
+    if (options.eventStore.getSession(input.conversationId)?.retired)
+      throw Error('conversation_retired');
     const existing = options.eventStore.prMonitor
       .list('ordinary:user', input.conversationId)
       .find(

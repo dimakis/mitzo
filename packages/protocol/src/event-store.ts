@@ -171,6 +171,7 @@ import {
 import type {
   StoredEvent,
   SessionMeta,
+  SessionRetirement,
   SessionSearchResult,
   SessionState,
   ClientSessionState,
@@ -3803,6 +3804,11 @@ export class EventStore {
     if (!columnNames.has('closed_by')) {
       db.exec('ALTER TABLE sessions ADD COLUMN closed_by TEXT');
       this.log.info('migrated sessions table: added closed_by');
+    }
+    if (!columnNames.has('retired_at')) {
+      db.exec('ALTER TABLE sessions ADD COLUMN retired_at INTEGER');
+      db.exec('ALTER TABLE sessions ADD COLUMN retired_by TEXT');
+      this.log.info('migrated sessions table: added retired_at, retired_by');
     }
   }
 
@@ -9633,6 +9639,11 @@ export class EventStore {
 
   getSession(sessionId: string): SessionMeta | null {
     return this.sessionMetadata.getSession(sessionId);
+  }
+
+  /** Retire a chat, or Reopen it with null (see SessionRetirement). */
+  setSessionRetirement(sessionId: string, retired: SessionRetirement | null): boolean {
+    return this.sessionMetadata.setRetirement(sessionId, retired);
   }
 
   getSessionLearningPolicy(id: string) {

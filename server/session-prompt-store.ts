@@ -96,6 +96,9 @@ interface TimerEnvelope {
   deleted?: true;
   /** Blocked only because its automatic retries ran out (operator one-tap resume). */
   retriesExhausted?: true;
+  /** Paused because its chat was retired: Reopen resumes it. Any explicit
+   * change to the timer clears it. */
+  pausedByRetirement?: true;
 }
 type JsonRow = { data: string };
 
@@ -157,8 +160,106 @@ export class SessionPromptStore {
       .prepare('SELECT 1 FROM session_prompt_requests WHERE request_id=?')
       .get(requestId);
   }
+  /** Retired chats (operator Retire or the seat closing a worker), read from
+   * session metadata: one owner, so Reopen is seen at once. */
+  private isRetired: (sessionId: string) => boolean = () => false;
+  setRetirementFence(isRetired: (sessionId: string) => boolean) {
+    this.isRetired = isRetired;
+  }
+  /** Read-only: the chat was retired and accepts no new prompts until Reopen. */
+  isSessionRetired(sessionId: string): boolean {
+    return this.isRetired(sessionId);
+  }
   private assertSessionOpen(sessionId: string | null) {
     if (this.sessionClosed(sessionId)) throw new SessionPromptError('This chat is being removed.');
+    if (sessionId && this.isRetired(sessionId))
+      throw new SessionPromptError('This chat is retired. Reopen it before sending it prompts.');
+  }
+  /**
+   * Retire a chat's timers and queued prompts in one transaction: active
+   * timers it receives or sent are paused (marked, so Reopen resumes exactly
+   * those and never a timer the user paused), pending deliveries to or from it
+   * are cancelled. Dispatching or uncertain receipts keep their identity for
+   * their delivery owner. Returns the paused timer IDs.
+   */
+  retireSession(sessionId: string, now = Date.now()): string[] {
+    return this.db
+      .transaction(() => {
+        const paused: string[] = [];
+        for (const timer of this.list()) {
+          if (timer.sessionId !== sessionId && timer.sourceSessionId !== sessionId) continue;
+          if (timer.status !== 'active') continue;
+          const envelope = this.envelope(timer.id);
+          if (envelope.deleted) continue;
+          // Its unadmitted check is cancelled (below) and unlinked, as a user
+          // pause does, so the timer reserves a fresh one after Reopen.
+          const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
+          if (previous?.state === 'pending') {
+            previous.state = 'cancelled';
+            this.saveDelivery(previous);
+            envelope.deliveryId = null;
+          }
+          envelope.timer = {
+            ...timer,
+            status: 'paused',
+            nextRunAt: null,
+            revision: timer.revision + 1,
+            updatedAt: now,
+          };
+          envelope.pausedByRetirement = true;
+          this.save(envelope);
+          paused.push(timer.id);
+        }
+        for (const delivery of this.deliveries(['pending'])) {
+          if (delivery.recipientSessionId !== sessionId && delivery.senderSessionId !== sessionId)
+            continue;
+          delivery.state = 'cancelled';
+          if (delivery.kind === 'pr-monitor') {
+            delivery.reason = 'conversation_unavailable';
+            delivery.updatedAt = now;
+          }
+          this.saveDelivery(delivery);
+        }
+        return paused;
+      })
+      .immediate();
+  }
+  /** Reopen: resume the timers retirement paused, from now (no catch-up
+   * burst). The caller clears the retirement first. A timer whose last check
+   * is still dispatching or uncertain stays paused (`held`): its receipt must
+   * be settled first, as a user resume requires. */
+  reopenSession(sessionId: string, now = Date.now()): { resumed: string[]; held: string[] } {
+    return this.db
+      .transaction(() => {
+        const resumed: string[] = [];
+        const held: string[] = [];
+        for (const timer of this.list()) {
+          if (timer.sessionId !== sessionId && timer.sourceSessionId !== sessionId) continue;
+          const envelope = this.envelope(timer.id);
+          if (!envelope.pausedByRetirement) continue;
+          delete envelope.pausedByRetirement;
+          const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
+          if (previous && ['dispatching', 'uncertain'].includes(previous.state)) {
+            this.save(envelope);
+            held.push(timer.id);
+            continue;
+          }
+          if (previous && previous.state !== 'pending') envelope.deliveryId = null;
+          if (timer.status === 'paused' && !envelope.deleted)
+            envelope.timer = {
+              ...timer,
+              status: 'active',
+              lastError: null,
+              nextRunAt: now + timer.intervalMinutes * 60_000,
+              revision: timer.revision + 1,
+              updatedAt: now,
+            };
+          this.save(envelope);
+          resumed.push(timer.id);
+        }
+        return { resumed, held };
+      })
+      .immediate();
   }
   keepSession(sessionId: string) {
     // Explicitly keeping the chat permits future admissions, never resumes a
@@ -303,6 +404,11 @@ export class SessionPromptStore {
         throw new SessionPromptError('This timer has ended. Create another timer.');
       if (input.action === 'resume' && timer.status === 'active')
         throw new SessionPromptError('This timer is already active.');
+      if (
+        (input.action === 'resume' || input.action === 'run') &&
+        [timer.sessionId, timer.sourceSessionId].some((s) => s && this.isRetired(s))
+      )
+        throw new SessionPromptError('This chat is retired. Reopen it before resuming its timers.');
       const previous = envelope.deliveryId ? this.delivery(envelope.deliveryId) : undefined;
       if (
         previous &&
@@ -316,6 +422,8 @@ export class SessionPromptStore {
       timer.updatedAt = now;
       // Resume, pause, cancel or delete ends the "retries ran out" state.
       if (input.action !== 'update') delete envelope.retriesExhausted;
+      // The user's own change wins over Reopen's automatic resume.
+      delete envelope.pausedByRetirement;
       if (['cancel', 'pause', 'update', 'delete'].includes(input.action)) {
         if (previous?.state === 'pending') {
           previous.state = 'cancelled';
@@ -622,9 +730,9 @@ export class SessionPromptStore {
         const eventIds = this.unrecordedPrEvents(intent, intent.eventIds);
         const requested = [...new Set(intent.eventIds)].sort();
         if (!eventIds.length || !isDeepStrictEqual(eventIds, requested)) return null;
-        const closed = this.db
-          .prepare('SELECT 1 FROM session_prompt_closed_sessions WHERE session_id=?')
-          .get(intent.recipientSessionId);
+        const closed =
+          this.sessionClosed(intent.recipientSessionId) ||
+          this.isRetired(intent.recipientSessionId);
         const blocked = intent.blocked ?? (closed ? 'conversation_unavailable' : null);
         const id = randomUUID();
         const delivery: SessionPromptDelivery = {
@@ -834,6 +942,7 @@ export class SessionPromptStore {
         (envelope) =>
           !envelope.deleted &&
           envelope.retriesExhausted &&
+          !this.isRetired(envelope.timer.sessionId) &&
           (!envelope.deliveryId ||
             !['dispatching', 'uncertain'].includes(this.delivery(envelope.deliveryId).state)),
       )

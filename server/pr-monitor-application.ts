@@ -286,7 +286,11 @@ export function createApplicationPrMonitor(options: {
     eligible: (id) => {
       const meta = options.eventStore.getSession(id);
       return Boolean(
-        meta && !meta.isHidden && meta.sessionType !== 'symposium' && !meta.symposiumConfig,
+        meta &&
+        !meta.isHidden &&
+        !meta.retired &&
+        meta.sessionType !== 'symposium' &&
+        !meta.symposiumConfig,
       );
     },
     pushedBranches: options.pushedBranches ?? readPushedBranches,

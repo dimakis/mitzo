@@ -294,15 +294,19 @@ it('hides retired seat chats behind Show retired, and lists them on request', ()
         at: 25,
       },
     },
+    // Retired by the operator or the seat (gap-no-close-chat-action).
+    { id: 'closed', summary: 'Closed worker', lastModified: 21, retired: { at: 26, by: 'seat' } },
   ] as typeof previous;
   try {
     mount();
     expect(screen.queryByText('Rotated worker')).toBeNull();
+    expect(screen.queryByText('Closed worker')).toBeNull();
     const toggle = screen.getByRole('button', { name: /^Show retired/ });
     expect(toggle.getAttribute('aria-pressed')).toBe('false');
-    expect(toggle.textContent).toContain('1');
+    expect(toggle.textContent).toContain('2');
     fireEvent.click(toggle);
     expect(screen.getByText('Rotated worker')).toBeTruthy();
+    expect(screen.getByText('Closed worker')).toBeTruthy();
     expect(toggle.getAttribute('aria-pressed')).toBe('true');
   } finally {
     mocks.list.sessions = previous;

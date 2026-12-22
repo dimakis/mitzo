@@ -19,7 +19,11 @@ export function initializeSessionPrompts(
 ) {
   if (active) throw Error('Session prompt runtime already initialized');
   ordinaryPort = createSessionPromptPort(ctx);
-  active = new SessionPromptService(new SessionPromptStore(path), ordinaryPort, passive);
+  const store = new SessionPromptStore(path);
+  // A retired chat (session metadata) admits nothing until Reopen.
+  // (A context without session metadata, as in isolated tests, retires nothing.)
+  store.setRetirementFence((id) => !!ctx.eventStore?.getSession(id)?.retired);
+  active = new SessionPromptService(store, ordinaryPort, passive);
   active.start();
   return active;
 }

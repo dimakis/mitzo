@@ -428,6 +428,17 @@ it('does not restart a stopped Watch when the same registration is retried', asy
   });
   await f.controller.close();
 });
+it('never auto-watches a PR a retired chat pushes', async () => {
+  // A retired worker finishing its turn is no PR owner (its successor may be).
+  const f = await fixture();
+  f.store.setSessionRetirement('chat', { at: 1, by: 'seat' });
+  await expect(
+    f.controller.autoRegister({ conversationId: 'chat', repository: 'owner/repo', pr: 7 }),
+  ).rejects.toThrow('conversation_retired');
+  expect(f.read).not.toHaveBeenCalled();
+  expect(f.store.prMonitor.list('ordinary:user', 'chat')).toEqual([]);
+  await f.controller.close();
+});
 it('auto-watches a PR the chat agent published under its owner login, once across pushes', async () => {
   const f = await fixture();
   const first = await f.controller.autoRegister({

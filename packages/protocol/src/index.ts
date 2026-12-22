@@ -47,6 +47,7 @@ export type {
   Session,
   SharedConversationSummary,
   SessionClosedBy,
+  SessionRetirement,
   SessionState,
   ClientSessionState,
   ExecutionPhase,

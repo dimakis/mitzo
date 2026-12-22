@@ -15,4 +15,6 @@ export const sessionRoutes = {
   messages: (sessionId: string, options: { transcript?: boolean } = {}) =>
     `${session(sessionId)}/messages${options.transcript ? '?transcript=1' : ''}`,
   rename: (sessionId: string) => `${session(sessionId)}/rename`,
+  retire: (sessionId: string) => `${session(sessionId)}/retire`,
+  reopen: (sessionId: string) => `${session(sessionId)}/reopen`,
 } as const;

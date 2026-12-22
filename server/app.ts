@@ -227,6 +227,8 @@ import { telosSeatItems } from './seat-telos-item.js';
 import { diagnosticReleaseRevision } from './codex-diagnostic-release.js';
 import { createSeatRotationRuntime } from './seat-rotation-runtime.js';
 import { sessionSeatRetired } from './seat-retired-chats.js';
+import { createChatRetirement } from './chat-retirement.js';
+import { createSeatClosedWorkerRetirement } from './seat-closed-workers.js';
 import { SeatWorkerRetirementService } from './seat-worker-retirement.js';
 import { createSeatRuntimeViews } from './seat-runtime-views.js';
 import { readChatContext, sessionContextResponse } from './chat-context-reading.js';
@@ -3978,6 +3980,7 @@ app.get('/api/sessions', async (req, res) => {
           ...listedSeatRetired(s.id, meta ? (meta.lastSpeakerAt ?? meta.lastStateChange) : null),
           ...sessionRuntimeIdentity(eventStore, meta),
           closedBy: meta?.closedBy ?? undefined,
+          ...(meta?.retired ? { retired: meta.retired } : {}),
           ...sessionConversationNavigation(
             eventStore,
             s.id,
@@ -5289,6 +5292,39 @@ app.delete('/api/sessions', (_req, res) => {
   res.json({ ok: true });
 });
 
+// Retire / Reopen a chat (operator), and the seat closing a worker's row.
+export const chatRetirement = createChatRetirement({
+  events: eventStore,
+  prompts: () => peekSessionPrompts()?.store ?? null,
+  stopWatches: (id) => prMonitorController.stopConversation(id, 'stopped'),
+  stoppedWatches: (id) =>
+    eventStore.prMonitor
+      .list('ordinary:user', id)
+      .filter((view) => view.subscription.lifecycle === 'paused' && !view.supersededBy).length,
+  changed: () => {
+    sseRegistry.broadcast('sessions_changed', {});
+    sseRegistry.broadcast('seats_changed', {});
+  },
+});
+// Operator only: Reopen lifts the fence that stops a retired worker, so the
+// internal agent token the global middleware also accepts must not reach it.
+app.post('/api/sessions/:id/retire', operatorAuthMiddleware, (req, res) => {
+  const receipt = chatRetirement.retire(String(req.params.id), 'operator');
+  if (receipt.status === 'unavailable') {
+    res.status(404).json({ error: 'Session not found' });
+    return;
+  }
+  res.json(receipt);
+});
+app.post('/api/sessions/:id/reopen', operatorAuthMiddleware, (req, res) => {
+  const receipt = chatRetirement.reopen(String(req.params.id));
+  if (receipt.status === 'unavailable') {
+    res.status(404).json({ error: 'Session not found' });
+    return;
+  }
+  res.json(receipt);
+});
+
 app.put('/api/sessions/:id/rename', async (req, res) => {
   const { title } = req.body || {};
   if (!title || typeof title !== 'string') {
@@ -6406,10 +6442,28 @@ seatStore.onWorkerPrsAssigned(({ seatId, chatId, prs }) => {
 // Reconcile the Merge queues from stored PR Watch state (no GitHub read): at
 // start and after seat membership changes, coalesced.
 let seatFeedSyncTimer: ReturnType<typeof setTimeout> | undefined;
+const seatClosedWorkers = createSeatClosedWorkerRetirement({
+  seats: seatStore,
+  // A chat no longer known (deleted or never registered) is final: 'gone'.
+  retire: (chatId) =>
+    chatRetirement.retire(chatId, 'seat').status === 'unavailable' ? 'gone' : 'retired',
+});
 const scheduleSeatFeedSync = (delayMs = 1000) => {
   if (seatFeedSyncTimer) return;
   seatFeedSyncTimer = setTimeout(() => {
     seatFeedSyncTimer = undefined;
+    // A worker row the term or operator closed retires that chat (first, so
+    // its stopped Watches release their Merge queue rows below).
+    try {
+      seatClosedWorkers.reconcile();
+    } catch (error) {
+      log.error('Closed seat workers could not be reconciled', {
+        stage: 'seat_worker_close',
+        code: 'seat_worker_close_reconcile_failed',
+        errorName: error instanceof Error ? error.constructor.name : typeof error,
+        cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+      });
+    }
     // Membership changed (or the server started): close approval cards whose
     // chat already holds the binding another way, including stale ones.
     try {

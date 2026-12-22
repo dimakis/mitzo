@@ -86,6 +86,85 @@ it('retains removal cancellation across restart and keeping a chat never revives
   expect(reopened.due(Date.now() + 1_000_000)).toEqual([]);
 });
 
+it('fences a retired chat: pauses its timers, cancels queued prompts, refuses admissions until Reopen', () => {
+  // gap-no-close-chat-action: retired 57c695ff kept receiving wakes and
+  // timer checks and kept working PRs its replacement owned.
+  const f = fixture();
+  const retired = new Set<string>();
+  f.store.setRetirementFence((id) => retired.has(id));
+  const checkIn = f.store.create(f.input, auth, 'agent', 'term', 1000);
+  const userPaused = f.store.create(
+    { ...f.input, requestId: randomUUID(), prompt: 'Other' },
+    auth,
+    'user',
+    null,
+    1000,
+  );
+  f.store.change(
+    userPaused.id,
+    { requestId: randomUUID(), expectedRevision: userPaused.revision, action: 'pause' },
+    auth,
+    1500,
+  );
+  const pending = f.store.due(700_000)[0]!;
+  expect(pending).toMatchObject({ recipientSessionId: 'worker', state: 'pending' });
+  retired.add('worker');
+  expect(f.store.retireSession('worker', 800_000)).toEqual([checkIn.id]);
+  expect(f.store.get(checkIn.id)).toMatchObject({ status: 'paused', nextRunAt: null });
+  expect(f.store.delivery(pending.id).state).toBe('cancelled');
+  expect(f.store.due(9_000_000)).toEqual([]);
+  // Nothing new is admitted, and its timers cannot be resumed or run.
+  expect(() =>
+    f.store.create({ ...f.input, requestId: randomUUID() }, auth, 'agent', 'term'),
+  ).toThrow(/retired/);
+  expect(() =>
+    f.store.change(
+      checkIn.id,
+      {
+        requestId: randomUUID(),
+        expectedRevision: f.store.get(checkIn.id).revision,
+        action: 'run',
+      },
+      auth,
+    ),
+  ).toThrow(/retired/);
+  expect(
+    f.store.recordPrWake({
+      recipientSessionId: 'worker',
+      subscriptionId: randomUUID(),
+      eventIds: ['e1'],
+      text: 'CI failed',
+    } as Parameters<SessionPromptStore['recordPrWake']>[0]),
+  ).toMatchObject({ reason: 'conversation_unavailable' });
+  // Reopen resumes exactly the timer retirement paused, from now, and it
+  // reserves a fresh check when due (its cancelled one was unlinked).
+  retired.delete('worker');
+  expect(f.store.reopenSession('worker', 900_000)).toEqual({ resumed: [checkIn.id], held: [] });
+  expect(f.store.get(checkIn.id)).toMatchObject({ status: 'active', nextRunAt: 1_500_000 });
+  expect(f.store.get(userPaused.id).status).toBe('paused');
+  const fresh = f.store.due(1_500_000);
+  expect(fresh).toHaveLength(1);
+  expect(fresh[0]).toMatchObject({ timerId: checkIn.id, state: 'pending' });
+  expect(fresh[0]!.id).not.toBe(pending.id);
+  expect(f.store.reopenSession('worker', 900_000)).toEqual({ resumed: [], held: [] });
+});
+
+it('holds a retired timer whose last check is still dispatching instead of resuming it', () => {
+  const f = fixture();
+  const retired = new Set<string>();
+  f.store.setRetirementFence((id) => retired.has(id));
+  const timer = f.store.create(f.input, auth, 'agent', 'term', 1000);
+  const delivery = f.store.due(700_000)[0]!;
+  expect(f.store.claim(delivery.id)).toBe(true);
+  retired.add('worker');
+  expect(f.store.retireSession('worker', 800_000)).toEqual([timer.id]);
+  // The admitted check keeps its identity for its delivery owner.
+  expect(f.store.delivery(delivery.id).state).toBe('dispatching');
+  retired.delete('worker');
+  expect(f.store.reopenSession('worker', 900_000)).toEqual({ resumed: [], held: [timer.id] });
+  expect(f.store.get(timer.id).status).toBe('paused');
+});
+
 it('coalesces overdue intervals into one stable pending delivery and fences edits and cancellation', () => {
   const { store, input } = fixture();
   const timer = store.create(input, auth, 'user', null, 0);

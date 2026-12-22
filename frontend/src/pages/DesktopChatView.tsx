@@ -109,6 +109,7 @@ import { CommandCenter } from '../components/CommandCenter';
 import { SymposiumConversation } from '../components/SymposiumConversation';
 import { SymposiumDirectorPanel } from '../components/SymposiumDirectorPanel';
 import { ChatInput, type ChatInputDraftControl } from '../components/ChatInput';
+import { RetiredChatBanner } from '../components/RetiredChatBanner';
 import { ScrollFab } from '../components/ScrollFab';
 import { StatusBar } from '../components/StatusBar';
 import { VoiceSettings } from '../components/VoiceSettings';
@@ -161,6 +162,9 @@ function DesktopChatViewContent() {
   const telosRoute = useTelosChatRoute(activeSessionId);
   const conversationTitle = useMitzoStore(
     (s) => s.sessions.list?.find((item) => item.id === s.sessions.active)?.summary,
+  );
+  const retired = useMitzoStore(
+    (s) => s.sessions.list?.find((item) => item.id === s.sessions.active)?.retired,
   );
   const preparationId = searchParams.get('repositoryPreparation');
   const repositoryHandoff = useRepositoryChatPreparation(preparationId, sessionId);
@@ -2146,6 +2150,10 @@ function DesktopChatViewContent() {
                   >
                     {newChatDraft.defaultsHydrating ? (
                       <ChatStatusMessage status="Loading saved agent configuration…" busy />
+                    ) : activeSessionId && retired && !messages.running ? (
+                      // Retired and idle: Reopen replaces the composer. While a
+                      // turn finishes, the composer (and Stop) stays.
+                      <RetiredChatBanner sessionId={activeSessionId} retired={retired} />
                     ) : (
                       <ChatInput
                         composerCapabilities={chatComposerCapabilities({
