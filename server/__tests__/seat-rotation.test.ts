@@ -1047,6 +1047,25 @@ describe('observeSeatTerm', () => {
     expect(observeSeatTerm(events({}, compaction), live, 'c', 50).compacted).toBe(true);
     expect(observeSeatTerm(events({}, compaction), live, 'c', 150).compacted).toBe(false);
   });
+  it('counts the distinct compactions completed since the generation started (worker limit)', () => {
+    const done = (id: string, createdAt: number) => ({
+      type: 'context_compaction',
+      createdAt,
+      payload: { id, phase: 'completed' },
+    });
+    const history = {
+      'context_compaction:history': [
+        done('c', 300),
+        done('b', 200),
+        done('b', 199),
+        done('a', 100),
+      ],
+    };
+    expect(observeSeatTerm(events({}, history), live, 'c', 150).compactions).toBe(2);
+    expect(observeSeatTerm(events({}, history), live, 'c', 0).compactions).toBe(3);
+    // A runtime that reports no compactions (Codex, nothing recorded) is unknown, not zero.
+    expect(observeSeatTerm(events({}), live, 'c', 0).compactions).toBeNull();
+  });
   it('counts a completed compaction even when a newer one is still running', () => {
     const history = {
       'context_compaction:history': [

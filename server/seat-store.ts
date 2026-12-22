@@ -14,6 +14,8 @@ import {
   describeSeatLedgerEntry,
   DEFAULT_SEAT_ROTATION_POLICY,
   DEFAULT_SEAT_WORKER_ROTATION_POLICY,
+  SEAT_WORKER_ROTATION_COMPACTIONS_MAX,
+  SEAT_WORKER_ROTATION_COMPACTIONS_MIN,
   DEFAULT_SEAT_WORKER_RETIREMENT_POLICY,
   DEFAULT_SEAT_SEEDS,
   SEAT_ADDRESS_PREFIX,
@@ -575,8 +577,14 @@ export class SeatStore {
     if (!parsed.success)
       throw new SeatError(
         'seat_invalid',
-        'Worker rotation is auto, manual or off, at a whole percentage from 50 to 90',
-        { field: 'workerRotation', min: 50, max: 90 },
+        'Worker rotation is auto, manual or off, at a whole percentage from 50 to 90 and after 1 to 50 compactions',
+        {
+          field: 'workerRotation',
+          min: 50,
+          max: 90,
+          compactionsMin: SEAT_WORKER_ROTATION_COMPACTIONS_MIN,
+          compactionsMax: SEAT_WORKER_ROTATION_COMPACTIONS_MAX,
+        },
       );
     return isDeepStrictEqual(parsed.data, DEFAULT_SEAT_WORKER_ROTATION_POLICY)
       ? null

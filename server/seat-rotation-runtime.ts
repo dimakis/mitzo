@@ -24,7 +24,7 @@ import type { SessionPromptSeatHooks, SessionPromptService } from './session-pro
 import { SessionPromptError, type SessionPromptDelivery } from './session-prompt-store.js';
 import type { SessionLaunchAuthority, SessionLaunchPort } from './session-launch-service.js';
 import type { RetainedSessionLaunch } from './session-launch-store.js';
-import { readChatContext } from './chat-context-reading.js';
+import { readChatContextSince } from './chat-context-reading.js';
 import { readPrMonitorExecution } from './pr-monitor-application.js';
 import { createLogger } from './logger.js';
 
@@ -76,6 +76,7 @@ export function seatTermLaunchConfig(
  * - context: the latest reported usage over the current model limits (the same
  *   reading the context meters show).
  * - compacted: a completed context compaction since the term started.
+ * - compactions: how many completed since then (null when not reported).
  * - stuck: the turn's execution is not terminal and no live runtime can finish
  *   it (or a Stop has not ended it), or a command's dispatch is unconfirmed with
  *   no live owner. Since: the execution's last transition.
@@ -88,10 +89,12 @@ export function observeSeatTerm(
   termStartedAt: number,
 ): SeatTermObservation {
   const meta = events.getSession(chatId);
-  const reading = meta && readChatContext(events, chatId);
+  const reading = meta && readChatContextSince(events, chatId, termStartedAt);
   if (!meta || !reading) throw Error('term_chat_unavailable');
   const context = reading.fraction;
   const compacted = reading.lastCompactedAt !== null && reading.lastCompactedAt >= termStartedAt;
+  // Workers rotate by this count (the seat's compaction limit).
+  const compactions = reading.compactionsSince;
   const live = !!registry.findBySessionId(chatId);
   const phase = meta.executionPhase;
   const since = meta.executionUpdatedAt ?? meta.updatedAt;
@@ -102,6 +105,7 @@ export function observeSeatTerm(
   return {
     context,
     compacted,
+    compactions,
     busy: !unconfirmed && !!phase && phase !== 'TERMINAL',
     stuckSince: unconfirmed ? since : null,
   };

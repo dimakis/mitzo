@@ -51,6 +51,9 @@ export interface SeatTermObservation {
   context: number | null;
   /** A compaction has happened in this chat since the term started. */
   compacted: boolean;
+  /** Completed compactions since the term (or worker generation) started;
+   * null or absent when the runtime does not report them (Codex). */
+  compactions?: number | null;
   /** A turn is running or waiting for an approval: not a check-in boundary. */
   busy: boolean;
   /** The term's turn has had an unconfirmed outcome since this time. */
@@ -279,6 +282,14 @@ export function derivedUuid(seed: string) {
  *   boundary (the term idle), once the term has run SEAT_MIN_TERM_MS. From the
  *   compaction guard (85%) the minimum term length no longer holds it back.
  */
+/** Worker-only rotation inputs (docs/features/worker-rotation.md). */
+export interface WorkerRotationOptions {
+  /** A called landing holds the context trigger up to the guard. */
+  landing: boolean;
+  /** Completed compactions in one generation that make it due (seat policy). */
+  compactionLimit: number;
+}
+
 export function rotationDue(input: {
   observation: SeatTermObservation;
   /** When the term started, or (workers) when this worker's generation started. */
@@ -293,7 +304,7 @@ export function rotationDue(input: {
    * rotated (decision 7), and a called landing holds the context trigger up to
    * the guard. Absent for terms, whose behaviour is unchanged.
    */
-  worker?: { landing: boolean };
+  worker?: WorkerRotationOptions;
 }): {
   trigger: SeatRotationTrigger | null;
   reason: string;
@@ -317,7 +328,7 @@ function automaticRotationDue(input: {
   termStartedAt: number;
   now: number;
   policy?: SeatRotationPolicy;
-  worker?: { landing: boolean };
+  worker?: WorkerRotationOptions;
 }): {
   trigger: SeatRotationTrigger | null;
   reason: string;
@@ -339,13 +350,20 @@ function automaticRotationDue(input: {
       : { trigger: null, reason: 'turn stuck', rotatesAt, waiting: null };
   }
   const context = o.context ?? 0;
-  const due = context >= threshold || o.compacted;
+  // A term rotates after its first compaction; a worker once this generation
+  // reaches the seat's compaction limit (an unreported count never fires it).
+  const limit = input.worker?.compactionLimit;
+  const compacted =
+    limit === undefined ? o.compacted : o.compactions != null && o.compactions >= limit;
+  const due = context >= threshold || compacted;
   if (!due) return { trigger: null, reason: 'not due', rotatesAt: null, waiting: null };
   const trigger: SeatRotationTrigger = context >= threshold ? 'context' : 'compaction';
   const reason =
     trigger === 'context'
       ? `context ${Math.round(context * 100)}% (rule: ${Math.round(threshold * 100)}%)`
-      : 'a context compaction happened';
+      : limit === undefined
+        ? 'a context compaction happened'
+        : `${o.compactions} compactions in this generation (rule: ${limit})`;
   if (o.busy) return { trigger: null, reason, rotatesAt: null, waiting: 'busy' };
   // A called landing keeps its worker until the guard; a compaction has already
   // lost landing detail, so it rotates anyway (the handover carries `landing`).
@@ -736,7 +754,7 @@ export class SeatRotationService {
       termStartedAt: generation.startedAt,
       now: this.now(),
       policy,
-      worker: { landing },
+      worker: { landing, compactionLimit: seat.workerRotation.compactions },
     });
   }
 

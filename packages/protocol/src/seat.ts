@@ -132,9 +132,26 @@ export const DEFAULT_SEAT_ROTATION_POLICY: SeatRotationPolicy = {
  * editor warns above 80% (the flush itself uses context) and from 85% (the
  * guard is max(threshold, 85%), so a called landing no longer delays rotation).
  */
+export const SEAT_WORKER_ROTATION_COMPACTIONS_MIN = 1;
+export const SEAT_WORKER_ROTATION_COMPACTIONS_MAX = 50;
+/**
+ * Completed compactions in one worker generation that rotate it at its next
+ * idle boundary. Open models misreport their context window (Telos S9), so
+ * they compact repeatedly while the meter reads 56-82% and the context
+ * trigger never fires; the count catches them. 10 is the seat's interim rule
+ * (decision compaction-rotation-symposium-cap-2026-12-18, Dimitri 18 Dec 2026).
+ */
+export const SEAT_WORKER_ROTATION_COMPACTIONS = 10;
 export const SeatWorkerRotationPolicy = z.strictObject({
   mode: z.enum(['auto', 'manual', 'off']),
   contextPercent: z.number().int().min(50).max(90),
+  /** A policy stored before the limit existed reads as the default. */
+  compactions: z
+    .number()
+    .int()
+    .min(SEAT_WORKER_ROTATION_COMPACTIONS_MIN)
+    .max(SEAT_WORKER_ROTATION_COMPACTIONS_MAX)
+    .default(SEAT_WORKER_ROTATION_COMPACTIONS),
 });
 export type SeatWorkerRotationPolicy = z.infer<typeof SeatWorkerRotationPolicy>;
 /** The worker default (decision 9), separate from the term default: a seat
@@ -143,6 +160,7 @@ export const SEAT_WORKER_ROTATION_CONTEXT_PERCENT = 65;
 export const DEFAULT_SEAT_WORKER_ROTATION_POLICY: SeatWorkerRotationPolicy = {
   mode: 'auto',
   contextPercent: SEAT_WORKER_ROTATION_CONTEXT_PERCENT,
+  compactions: SEAT_WORKER_ROTATION_COMPACTIONS,
 };
 
 /**

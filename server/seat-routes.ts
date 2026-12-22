@@ -2,6 +2,8 @@ import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import {
   NeedsYouScope,
+  SEAT_WORKER_ROTATION_COMPACTIONS_MAX,
+  SEAT_WORKER_ROTATION_COMPACTIONS_MIN,
   SeatCreateInput,
   SeatLedgerName,
   SeatOrderInput,
@@ -170,7 +172,14 @@ export function seatInvalidBody(error: z.ZodError) {
     code: 'seat_invalid' as const,
     message: issue ? `${issue.path.join('.') || 'body'}: ${issue.message}` : 'Invalid seat',
     ...(field ? { field } : {}),
-    ...(field === 'workerRotation' ? { min: 50, max: 90 } : {}),
+    ...(field === 'workerRotation'
+      ? {
+          min: 50,
+          max: 90,
+          compactionsMin: SEAT_WORKER_ROTATION_COMPACTIONS_MIN,
+          compactionsMax: SEAT_WORKER_ROTATION_COMPACTIONS_MAX,
+        }
+      : {}),
     ...(field === 'workerRetirement' ? { min: 30, max: 7 * 24 * 60 } : {}),
   };
 }
