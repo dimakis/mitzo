@@ -15,6 +15,7 @@ import {
   needsYouType,
   respondFailureCopy,
   resumeOutcomeCopy,
+  rotateFailure,
   sortNeedsYou,
   type NeedsYouDecision,
   type NeedsYouEntry,
@@ -335,8 +336,8 @@ export const NeedsYouList = forwardRef<
     setBusy(id);
     setNotice('');
     setErrors(({ [id]: _cleared, ...rest }) => rest);
-    let status = 0;
-    let message: string | undefined;
+    let status: number;
+    let body: unknown;
     try {
       const response = await apiFetch(entry.rotate.path, {
         method: 'POST',
@@ -348,27 +349,21 @@ export const NeedsYouList = forwardRef<
         setNotice(`Rotation started for ${entry.where}. Its successor takes over shortly.`);
         return;
       }
-      message = ((await response.json().catch(() => ({}))) as { message?: string }).message;
+      body = await response.json().catch(() => undefined);
     } catch {
       status = 0;
     } finally {
       setBusy(null);
       seatView.refresh();
     }
+    const failure = rotateFailure(status, body);
     console.warn('Needs you worker rotation failed', {
       stage: 'today_needs_you_rotate',
-      code: status ? `http_${status}` : 'no_response',
+      code: failure.code,
+      status,
       item: id,
     });
-    setErrors((old) => ({
-      ...old,
-      [id]:
-        status === 401 || status === 403
-          ? 'Sign in again to rotate this worker.'
-          : status === 409 && message
-            ? `Not started: ${message}`
-            : 'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
-    }));
+    setErrors((old) => ({ ...old, [id]: failure.text }));
   }
 
   return (

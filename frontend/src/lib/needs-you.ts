@@ -179,6 +179,32 @@ export interface ResumeTimersResult {
   results?: Array<{ id: string; outcome: 'resumed' | 'refused'; error?: string }>;
 }
 
+const ROTATE_UNCERTAIN =
+  'Mitzo couldn’t confirm the rotation started. Refresh before trying again.';
+
+/**
+ * Rotate now that did not succeed: the diagnostic code (the server's stable
+ * code when it sent one) and the copy. A refusal with a stable code is
+ * definite, so it says "Not started"; only a lost reply or a codeless error
+ * page leaves the outcome unknown. A non-string message is never rendered.
+ */
+export function rotateFailure(status: number, body: unknown): { code: string; text: string } {
+  const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const serverCode = typeof record.code === 'string' ? record.code : null;
+  const message = typeof record.message === 'string' ? record.message.trim() : '';
+  const code = serverCode ?? (status ? `http_${status}` : 'no_response');
+  if (status === 401 || status === 403)
+    return { code, text: 'Sign in again to rotate this worker.' };
+  if (!status || !serverCode) return { code, text: ROTATE_UNCERTAIN };
+  if (message) return { code, text: `Not started: ${message}` };
+  if (serverCode === 'seat_rotation_unavailable')
+    return {
+      code,
+      text: `Not started: worker rotation isn’t available right now (${serverCode}).`,
+    };
+  return { code, text: `Not started (${serverCode}).` };
+}
+
 /** Stable copy after a one-tap resume; partial refusals name how many remain. */
 export function resumeOutcomeCopy(result: ResumeTimersResult, requested: number): string {
   const results = result.results ?? [];
