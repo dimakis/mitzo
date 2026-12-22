@@ -1,3 +1,6 @@
+import { accessSync, constants } from 'node:fs';
+import { isAbsolute } from 'node:path';
+
 /** Launch an agent process one macOS scheduling tier below the server.
  *
  * launchd starts the server as Interactive (com.mitzo.server.plist) and children
@@ -15,4 +18,19 @@ export function agentProcessCommand(
   return platform === 'darwin'
     ? ['/usr/sbin/taskpolicy', ['-c', 'utility', command, ...args]]
     : [command, [...args]];
+}
+
+/** taskpolicy's exit status when it could not start the target. */
+const TASKPOLICY_LAUNCH_FAILED = 66;
+
+/** The error a direct spawn would have raised for a target taskpolicy could not
+ * start. Undefined when the target itself may have exited with that status. */
+export function agentLaunchFailure(command: string, exitCode: number | null): Error | undefined {
+  if (exitCode !== TASKPOLICY_LAUNCH_FAILED || !isAbsolute(command)) return undefined;
+  try {
+    accessSync(command, constants.X_OK);
+    return undefined;
+  } catch (error) {
+    return error as Error;
+  }
 }

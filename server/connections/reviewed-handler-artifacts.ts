@@ -1481,6 +1481,7 @@ export const reviewedHandlerSourceFiles = Object.freeze([
   '../__tests__/fixtures/google-workspace-chat.ts',
   '../__tests__/fixtures/google-workspace-read.ts',
   '../__tests__/fixtures/host-knowledge-publication.ts',
+  '../__tests__/fixtures/in-process-tree-removal.ts',
   '../__tests__/fixtures/launched-command.ts',
   '../__tests__/fixtures/legacy-backup-seed.ts',
   '../__tests__/fixtures/legacy-session-history.ts',

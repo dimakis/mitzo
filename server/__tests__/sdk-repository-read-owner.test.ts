@@ -18,6 +18,7 @@ const mocked = vi.hoisted(() => ({
   spawn: vi.fn(),
   reader: undefined as undefined | ((...args: unknown[]) => unknown),
 }));
+vi.mock('../temporary-tree-removal.js', () => import('./fixtures/in-process-tree-removal.js'));
 vi.mock('node:child_process', async (original) => ({
   ...(await original<object>()),
   spawn: mocked.spawn,

@@ -1,7 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { agentProcessCommand } from '../agent-process-tier.js';
+import { agentLaunchFailure, agentProcessCommand } from '../agent-process-tier.js';
 
 it('clamps agent processes below the server on macOS and leaves other hosts unchanged', () => {
   expect(agentProcessCommand('/bin/node', ['worker.js', '--flag'], 'darwin')).toEqual([
@@ -28,3 +28,12 @@ it.runIf(process.platform === 'darwin')(
     expect(execFileSync(command, args, { encoding: 'utf8' })).toMatch(/^\/bin\/sh -c/);
   },
 );
+
+it.runIf(process.platform === 'darwin')('recovers why taskpolicy could not start a target', () => {
+  const missing = '/nonexistent/agent';
+  const { status } = spawnSync(...agentProcessCommand(missing, []));
+  expect(agentLaunchFailure(missing, status)).toMatchObject({ code: 'ENOENT' });
+  // The same status from a target that can start is the target's own exit.
+  expect(agentLaunchFailure(process.execPath, status)).toBeUndefined();
+  expect(agentLaunchFailure(missing, 1)).toBeUndefined();
+});

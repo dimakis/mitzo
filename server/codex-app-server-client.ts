@@ -7,7 +7,7 @@ import {
   summarizeTurnStartFrame,
   type TurnInputWriteObserver,
 } from './codex-turn-input-receipt.js';
-import { agentProcessCommand } from './agent-process-tier.js';
+import { agentLaunchFailure, agentProcessCommand } from './agent-process-tier.js';
 import { nativeRoutingMessages, type NativeRoutingFailure } from './codex-native-diagnostics.js';
 import {
   validateOpenShellCliEnvironment,
@@ -533,6 +533,7 @@ export class CodexAppServerClient {
   private initializing?: Promise<void>;
   private initializationFrame?: JsonObject;
   private environmentLaunch?: { create: () => RpcProcess };
+  private readonly launchedExecutable?: string;
   private environmentAttempts = 0;
   private environmentRetryTimer?: ReturnType<typeof setTimeout>;
   private waitingForEnvironment = false;
@@ -554,6 +555,8 @@ export class CodexAppServerClient {
       loginOnly?: boolean;
       /** Trusted same-command fresh process launch, before any model turn. */
       environmentLaunch?: { create: () => RpcProcess };
+      /** The target of an agentProcessCommand launch, to explain a failed start. */
+      launchedExecutable?: string;
       /** Trusted opt-in metadata observer; prepared persistence must succeed before write. */
       observeTurnStartWrite?: TurnInputWriteObserver;
       /** Trusted launcher selection; never read from provider notifications. */
@@ -572,6 +575,7 @@ export class CodexAppServerClient {
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxFrameBytes = options.maxFrameBytes ?? CHAT_MAX_NATIVE_FRAME_BYTES;
     this.environmentLaunch = options.environmentLaunch;
+    this.launchedExecutable = options.launchedExecutable;
     this.bindChild(child);
   }
 
@@ -613,6 +617,14 @@ export class CodexAppServerClient {
             this.close(new CodexTransportError('environment_pending'));
           }
         }, 10_000);
+        return;
+      }
+      const launchFailure =
+        !this.ready && this.launchedExecutable
+          ? agentLaunchFailure(this.launchedExecutable, code)
+          : undefined;
+      if (launchFailure) {
+        this.close(this.processFailure('process_error', launchFailure));
         return;
       }
       this.close(
@@ -847,7 +859,12 @@ export class CodexAppServerClient {
     ]);
     return new CodexAppServerClient(
       spawn(command, args, { env, stdio: ['pipe', 'pipe', 'pipe'] }),
-      { lifecycle, modelProvider: provider?.modelProvider ?? 'openai', apiProvider: provider },
+      {
+        lifecycle,
+        modelProvider: provider?.modelProvider ?? 'openai',
+        apiProvider: provider,
+        launchedExecutable: executablePath,
+      },
     );
   }
 
