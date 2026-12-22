@@ -398,6 +398,28 @@ Needs you answers "what is waiting on me anywhere". It reads the Inbox
 every chat. Expired or resolved rows disappear because the Inbox resolves them;
 nothing is copied into the seat store.
 
+Two kinds of row outlive their event on purpose, and Needs-you hygiene
+(`NotificationStore.retireStale`, run at every Inbox read and at most once a
+minute from the delivery sweep) retires them from current chat state, so rows
+left by earlier events clear without operator action:
+
+- A question whose card expired unanswered (#1619) leaves Needs you when its
+  chat is deleted or archived, when a later prompt (operator, peer agent or
+  automated) arrived in that chat, or 72 hours after the card ended.
+- A "stopped mid-turn" notice resolves as expired when its chat is deleted or
+  archived, or when any later prompt arrived in it. A recorded prompt is the
+  signal, not proof that a turn ran; nobody may have checked the uncertain
+  tool calls by then. The chat and its requester were told, and the requester
+  is told that its own next message clears the notice.
+
+A chat is gone only on positive evidence (`needs-you-chat-progress.ts`):
+archived, or no session row and no events left. Pending approvals and
+questions are never touched. A chat whose state cannot be read keeps its rows
+(only the time limit applies) and is logged once per set
+(`needs_you_chat_state_unavailable`); a failed pass logs
+`needs_you_retire_failed` once until one succeeds. Each pass that retires rows
+logs `needs_you_stale_retired` with counts per reason.
+
 Each `NeedsYouItem`:
 
 | Field                      | Meaning                                                                  |
@@ -580,7 +602,9 @@ seat that owns the PR's chat:
   but cannot decide readiness either way; a ready label ends "review-thread
   resolution not verified", and the merge gate checks resolution.
 - **Only PR Watch sets the ready signal:** `threads`, `mergeable`, `gateReady`,
-  `gateLabel`, `readySince`, `ownerChatId` and `openedAt` are PR Watch's. Any other writer
+  `gateLabel`, `readySince`, `ownerChatId`, `authorChatId` and `openedAt` are
+  PR Watch's. `authorChatId` is the seat worker that created the row (the PR's
+  author); hand-overs move `ownerChatId` but never it. Any other writer
   (a term annotating order or a note on a copy of the row) keeps the row's
   current values for them, or none on a hand-written row. Only `gateReady`
   earns the "gate ready" badge. A row is the feed's when it carries
@@ -1155,9 +1179,13 @@ idleMinutes: 30..10080, operatorNames?: string[]}`, default `{auto, 120}`,
     own; a failure is logged once per worker and code until it changes, and
     the sweep goes on.
 - **Needs you.** `orphanedPrItems` derives one `orphaned_prs` item per offline
-  worker, quiet past the idle period, whose open PRs no live worker watches:
-  "Worker offline: N PRs without a live owner", linking the worker chat. It
-  clears as soon as the rows move or the worker returns. It is its own Needs
+  worker, quiet past the idle period, whose open PRs no other worker holds:
+  "Worker offline: N PRs without a live owner", linking the worker chat. A
+  worker holds a PR when it watches it or lists it in its row's `prs` or
+  `owns`, unless it is itself offline and quiet past the idle period (offline
+  alone means no runtime is loaded). The term's Watch does not count. It
+  clears as soon as the rows move, another worker holds them or the worker
+  returns; the hand-over still needs a live watcher. It is its own Needs
   you source: a failure marks only `orphaned_prs` unavailable
   (`orphaned_prs_unavailable`) and never hides merge-ready items.
 - **Resume, not read-only, after an idle retirement.** Messages to an
@@ -1178,6 +1206,78 @@ former_worker`), as are an idle-retired worker's writes other than its own
   Chats leaves those out unless **Show retired** (a filter chip, shown only
   when there are any) is on. Pins and live chats stay visible. This is not the
   removal path (`isHidden`): the chats stay readable and searchable.
+
+## Read-only reviewer auto-start
+
+Decision: Dimitri, 17 Dec 2026, about 22:53Z. That evening three PRs waited
+hours only on Codex reviewer cards, and card 1c65ccd0 never started a chat
+while nobody was told. Code: `server/reviewer-auto-start.ts`.
+
+- **Request.** A chat proposes a reviewer with `StartSession` and
+  `review: {repository, pullRequest}`. The response's `autoStart` says whether
+  it started, and if not the stable reason.
+- **Eligible (no card).** The proposer is a registered worker of an unarchived
+  seat; the PR is a Merge queue row of that seat or listed in the proposer's
+  own Workers row `prs`; the seat has `reviewerAutoStart`; that reviewer
+  account is Local Mac Codex; and its model family (provider protocol:
+  `anthropic-*` or `openai*`) differs from the PR author's. The author is the
+  queue row's `authorChatId` (not `ownerChatId`, which hand-overs move, even to
+  the term; a row without one is `author_unknown`), or the proposer for a PR
+  only in its own row.
+  Refusal codes: `not_seat_worker`, `auto_start_off`, `pr_not_in_seat`,
+  `author_unknown`, `same_family`, `reviewer_route_unqualified`,
+  `seat_cap_reached`, `pr_reviewer_live`.
+- **Fixed configuration.** The seat reviewer account and model on the Local Mac
+  Codex host New chat uses for it, Auto mode and the built-in profile
+  `mitzo-readonly-reviewer` (`packages/protocol/src/readonly-reviewer-profile.ts`).
+  The caller's runtime overrides are ignored. The host prepends the scope and
+  the reply address to the caller's brief. The proposal is written only if a
+  fresh decision after the route read holds the same seat policy (a replaced
+  policy is resolved again, then refused as `policy_changed`), and startup
+  re-checks that policy before and inside the approval transaction.
+- **Read-only enforcement.** The profile's tool selection is bound to the chat
+  at startup and cannot change: Read, GitHubRead (GET only), PrStatus,
+  AgentCommunication, ReadToolOutput and AskUserQuestion. Without Bash, Write
+  and Edit the Codex native shell is off; without RequestWebAccess web search
+  is off; publication, TaskExecution, session creation, Ledger and Telos tools
+  are not selected. Auto mode admits the verdict send (Ask would refuse it).
+  Because the reviewer reads untrusted PR content without operator review,
+  AgentCommunication refuses any send from it except to its proposer
+  (`recipient_not_permitted`, reason `reviewer_recipient`; it fails closed if
+  the reviewer lookup fails).
+  A Claude reviewer is not yet qualified (GitHubRead is not on the Claude SDK
+  route), so a Codex-authored PR keeps the card.
+- **Bounds.** At most `maxConcurrent` live reviewers per seat (1 to 3, default 3) and one per PR. A start that failed or was refused before allocation frees
+  its slot; an uncertain start (or one that never reported a chat) may have a
+  running child, so it keeps its slot and stays monitored until the operator
+  reconciles it. A 60 s sweep ends a reviewer once it is idle after a verdict
+  its proposer's runtime acknowledged (`delivered`), or stops and ends one quiet
+  for `idleMinutes` (default 30); ending without a delivered verdict tells the
+  proposer (`ended_without_verdict`). Each start raises a Needs you FYI linked
+  to the proposer; it resolves when the reviewer ends. The operator stops a
+  reviewer from its chat like any other.
+- **Cards that never start.** Every reviewer card keeps its review target. When
+  the operator cancels it, when startup fails or is uncertain, and when a seat
+  worker's card is not approved within `cardLapseMinutes` (default 30; it is
+  then cancelled), the proposer is owed a Mitzo notice with the card id, the
+  reason and the next step (`reviewerNotice` on the request, with its exact
+  text). It is a Mitzo notice that names no other chat
+  (`SessionPromptStore.notice` with a null about-session), delivered under the
+  proposing login or the proposer chat's current login. Without one
+  (`reviewer_card_wake_deferred`) or after a failed wake
+  (`reviewer_card_wake_failed`, warned once, then debug), each sweep retries the
+  same request for 24 hours, then abandons it with
+  `reviewer_card_notice_abandoned`. A reviewer settled failed or cancelled
+  outside the lifecycle (operator recovery) is ended on the next sweep, its FYI
+  resolved and its proposer told.
+- **Configure.** `PATCH /api/seats/:id` (or `POST /api/seats`) with `reviewerAutoStart:
+{account: {accountId, provider, profileRevision, model, reasoningEffort?},
+maxConcurrent?, idleMinutes?, cardLapseMinutes?}` (use an account listed by
+  `SessionAccounts`); `null` turns it off. Off is the default.
+- **Diagnostics.** `reviewer_auto_start_refused`, `reviewer_auto_started`,
+  `reviewer_auto_start_failed`, `reviewer_card_lapsed`,
+  `reviewer_card_proposer_woken`, `reviewer_auto_stopped` and per-step
+  `reviewer_*_failed` codes.
 
 ## Not in this slice
 

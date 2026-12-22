@@ -97,7 +97,7 @@ import { PEER_MESSAGE_INSTRUCTIONS } from './peer-message-instructions.js';
 import { TASK_EXECUTION_INSTRUCTIONS } from './task-execution-definitions.js';
 import { sessionAgentCommunicationTools } from './agent-communication-tools.js';
 import { createAgentMessageApprover } from './agent-communication-permission.js';
-import { getOrdinarySessionPromptPort } from './session-prompt-runtime.js';
+import { getOrdinarySessionPromptPort, peekSessionPrompts } from './session-prompt-runtime.js';
 import { agentMessagePrompt } from '@mitzo/protocol';
 import type { AccountBinding, OrdinaryLocalCommandAdmission } from '@mitzo/protocol';
 import { OrdinaryLocalVertexSdkAuthority } from './ordinary-local-vertex-sdk-authority.js';
@@ -4228,6 +4228,7 @@ async function _startChatInner(
         : publicCommandText,
       {
         connRegistry: _connRegistry ?? undefined,
+        usageRuntime: gemini ? 'google-vertex' : apiKey ? 'openai-responses' : 'claude-sdk',
         onFirstEventOutcome: options.onFirstEventOutcome,
         onTerminalOutcome: options.onTerminalOutcome,
         onEvent: (event) => {
@@ -4266,7 +4267,18 @@ async function _startChatInner(
         onTurnEnd: notifyTurnEnd,
         isCommandInputEcho,
         ...(sdkTurnAttribution
-          ? { turnTraceAttributes: sdkTurnAttribution.attributes.bind(sdkTurnAttribution) }
+          ? {
+              turnTraceAttributes: sdkTurnAttribution.attributes.bind(sdkTurnAttribution),
+              // What woke each turn: timers, PR Watches, peer messages and
+              // rotations carry session-prompt command ids; collaboration and
+              // retry commands carry their own prefixes.
+              turnTriggerLookups: {
+                deliveryKind: (commandId: string) =>
+                  peekSessionPrompts()?.store.deliveryKindForCommand(commandId),
+                agentCommunicationCommand: (commandId: string) =>
+                  !!eventStore.agentCommunication.forCommand(commandId),
+              },
+            }
           : {}),
         onUserInput: (cId, inputUuid) => {
           const active = registry.get(cId);
@@ -5858,6 +5870,14 @@ export async function prepareOwnedCodexChat(
             onTurnStart: notifyTurnStart,
             onTurnEnd: notifyTurnEnd,
             onSuccessfulAccountUse: (binding) => getAccountUseStore().record(binding),
+            // Trace-only identity of this owned command, as the SDK loop records
+            // it, so each turn (and an operator reaction on it) names its model.
+            turnTraceAttributes: () => ({
+              'mitzo.route': expected.binding.account.provider,
+              'mitzo.account.id': expected.binding.account.accountId,
+              'gen_ai.request.model': expected.selection.model,
+              'mitzo.command.id': commandId,
+            }),
           },
         );
       } catch (error) {
@@ -8260,6 +8280,24 @@ export async function startOwnedLocalResponsesCommand(
         running = true;
         void runQueryLoop(query!, clientId, registry, controller, eventStore, undefined, {
           connRegistry: _connRegistry ?? undefined,
+          usageRuntime:
+            options.reservation.binding.provider === 'google-vertex'
+              ? 'google-vertex'
+              : 'openai-responses',
+          // The owned loop runs provider-backed turns under one reserved
+          // binding: attribute its account/route (and the active command for
+          // trigger classification) like the ordinary SDK loop does.
+          turnTraceAttributes: () => {
+            const active = owner.activeCommandId();
+            return {
+              'mitzo.route': options.reservation.binding.provider,
+              'mitzo.account.id': options.reservation.binding.accountId,
+              ...(options.reservation.binding.model
+                ? { 'gen_ai.request.model': options.reservation.binding.model }
+                : {}),
+              ...(active ? { 'mitzo.command.id': active } : {}),
+            };
+          },
           initialClientMsgId: commandId,
           onTurnStart: notifyTurnStart,
           onTurnEnd: notifyTurnEnd,

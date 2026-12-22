@@ -82,12 +82,23 @@ export const SESSION_LAUNCH_TARGET_MISMATCH =
  * editable with a named startupBlocker; approval still requalifies everything. */
 export async function resolveSessionLaunchProposalRoute(
   config: SessionLaunchConfig,
-  options: { scope: SessionLaunchScope; targetSupplied: boolean },
+  options: {
+    scope: SessionLaunchScope;
+    targetSupplied: boolean;
+    /** The agent chose the account (or its reference): its engine's host must
+     * be checked even with a reference, or a Codex account keeps a saved Claude
+     * host (17 Dec 2026, reviewer cards 913039d9 and 97b4e926). */
+    accountSupplied?: boolean;
+  },
 ): Promise<{ configuration: SessionLaunchConfig; blocker: string | null }> {
   const account = config.runtime.account;
   const saved = config.runtime.accountReference ?? null;
   const unchanged = { configuration: config, blocker: null };
-  if (sessionLaunchConfigurationReason(config) || !account || (saved && !options.targetSupplied))
+  if (
+    sessionLaunchConfigurationReason(config) ||
+    !account ||
+    (saved && !options.targetSupplied && !options.accountSupplied)
+  )
     return unchanged;
   let reference: NonNullable<SessionLaunchConfig['runtime']['accountReference']>;
   if (saved) reference = saved;

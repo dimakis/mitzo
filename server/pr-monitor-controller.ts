@@ -78,6 +78,11 @@ type Options = {
   centaurStatusLogin?: (subscription: PrMonitorSubscription) => string | undefined;
   /** Each published observation (seat merge-queue feed). */
   published?: Parameters<typeof createPrMonitorObservationRuntime>[0]['published'];
+  /** Whether a chat has ever been a term or worker of the seat (seat PR transfers). */
+  ownerInSeat?(seatId: string, conversationId: string): boolean;
+  /** The seat reassigned the PR to this Watch's chat, now its owner Watch;
+   * `from`: the chat a moved Watch left. */
+  ownerAssigned?(view: PrMonitorObservation, from?: string): void;
   /** Latest wake receipt owned by the ordinary prompt queue; undefined when
    * that owner is unavailable, so clients report wake status as unavailable. */
   deliveryReceipt?(
@@ -155,6 +160,15 @@ function renewFailureDiagnostic(error: unknown) {
 }
 /** Application-owned registration/observation only. No browser attachment, model
  * process or command is created to reconcile a retained explicit Watch. */
+/** Refusals that pass: the new owner chat is admitting a command or not
+ * started yet, or a read-only connection change is in progress. */
+const TRANSIENT_TRANSFER_CODES = new Set([
+  'conversation_busy',
+  'conversation_unavailable',
+  'connection_busy',
+]);
+/** A pending seat reassignment is retried for a day, then reported and dropped. */
+const OWNER_TRANSFER_RETRY_MS = 24 * 60 * 60_000;
 export function createPrMonitorController(options: Options) {
   const admission = new GitHubReadAdmission(options.eventStore.githubReadQuota);
   let closed = false;
@@ -394,11 +408,196 @@ export function createPrMonitorController(options: Options) {
     return retired;
   }
   /**
+   * The seat reassigned a PR to `to` (a Workers row's prs, owns or landing).
+   * The owner Watch follows in one store transaction (see
+   * PrMonitorStore.transferOwner); owner-keyed consumers (the Merge queue)
+   * then see the moved, restarted and retired Watches. No GitHub read.
+   */
+  function transferOwner(input: {
+    repository: string;
+    pr: number;
+    to: string;
+    seatId: string;
+    /** Set by the retry pass; a direct reassignment supersedes pending ones. */
+    retry?: boolean;
+  }) {
+    if (closed) throw Error('authority_unavailable');
+    const store = options.eventStore.prMonitor;
+    const now = Date.now();
+    let result: ReturnType<typeof store.transferOwner>;
+    try {
+      result = store.transferOwner({
+        operatorId: 'ordinary:user',
+        repository: input.repository,
+        pr: input.pr,
+        to: input.to,
+        execution: () => structuredClone(options.execution(input.to)),
+        // The moved Watch keeps reading through its connection: it must serve
+        // the new owner's account, or its first read would fail with nobody
+        // left watching.
+        covers: (connectionId, execution) => {
+          const coverage = repositoryCoverage(
+            input.repository,
+            execution.binding.account.accountId,
+          );
+          return coverage.state === 'covered' && coverage.connectionId === connectionId;
+        },
+        authorityLive: (subscriptionId, authority) => authorityLive(subscriptionId, authority, now),
+        // Only chats that have been in the writing seat (a removed worker
+        // included) give up or take its PRs' owner Watches.
+        eligibleOwner: (conversationId) =>
+          options.ownerInSeat?.(input.seatId, conversationId) ?? false,
+        now,
+      });
+    } catch (error) {
+      // The new owner chat is mid-admission or not started yet, or a
+      // connection change is in progress: nothing moved (the transaction rolled
+      // back). Kept durably and retried by the tick, never dropped.
+      const code = error instanceof Error ? error.message : '';
+      if (!TRANSIENT_TRANSFER_CODES.has(code)) throw error;
+      const pending = store.queueOwnerTransfer({
+        operatorId: 'ordinary:user',
+        repository: input.repository,
+        pr: input.pr,
+        to: input.to,
+        seatId: input.seatId,
+        code,
+        // 30 s, doubling, at most 10 min between attempts.
+        nextAt: (attempts) => now + Math.min(30_000 * 2 ** (attempts - 1), 600_000),
+        now,
+      });
+      const delay = pending.nextAt - now;
+      log.info('PR Watch owner transfer waits for the new owner chat', {
+        stage: 'transfer',
+        code: 'pr_watch_owner_pending',
+        cause: code,
+        repository: input.repository,
+        pr: input.pr,
+        conversationId: input.to,
+        attempt: pending.attempts,
+        retryInMs: delay,
+      });
+      return {
+        status: 'pending' as const,
+        subscriptionId: null,
+        retired: [],
+        reason: code,
+      };
+    }
+    // Settled (moved, already owner, or a lasting refusal): no retry left. A
+    // direct reassignment is the seat's latest word on the PR, so it clears an
+    // older pending one to another chat too (CEN-201B2D8077E7).
+    store.settleOwnerTransfer(
+      'ordinary:user',
+      input.repository,
+      input.pr,
+      input.retry ? input.to : null,
+    );
+    // Retired former owners first, then the new owner's Watch: its Merge queue
+    // row passes to it whoever held it (a former owner whose Watch the
+    // operator granted keeps watching, but no longer owns the row).
+    const changed = [
+      ...result.retired.map((r) => ({ ...r, owner: false })),
+      ...(result.subscriptionId
+        ? [{ conversationId: input.to, subscriptionId: result.subscriptionId, owner: true }]
+        : []),
+    ];
+    for (const c of changed) {
+      const view = store.find('ordinary:user', c.conversationId, c.subscriptionId);
+      if (!view) continue;
+      try {
+        if (c.owner && options.ownerAssigned) options.ownerAssigned(view, result.movedFrom);
+        else options.published?.(view);
+      } catch (error) {
+        log.error('Transferred PR Watch could not be forwarded', {
+          stage: 'transfer',
+          code: 'pr_watch_transfer_forward_failed',
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          subscriptionId: c.subscriptionId,
+          conversationId: c.conversationId,
+        });
+      }
+    }
+    const level = result.status === 'skipped' ? 'warn' : 'info';
+    log[level]('PR Watch owner follows the seat', {
+      stage: 'transfer',
+      code: `pr_watch_owner_${result.status}`,
+      repository: input.repository,
+      pr: input.pr,
+      conversationId: input.to,
+      subscriptionId: result.subscriptionId,
+      retired: result.retired.map((r) => r.conversationId),
+      ...(result.reason ? { reason: result.reason } : {}),
+    });
+    return result;
+  }
+  /**
    * Retire lapsed former-owner Watches of PRs another chat watches live,
    * from stored state only (no GitHub read): the rows that predate owner-change
    * retirement, and any left by an interrupted start. Each PR is reconciled
    * independently; a failure is logged and the next PR continues.
    */
+  /**
+   * Retry seat reassignments that waited for their new owner chat (stored
+   * state only, no GitHub read). Each is independent; one that has waited a
+   * day is reported and dropped (the seat can list the PR again).
+   */
+  function retryOwnerTransfers(now = Date.now()) {
+    const store = options.eventStore.prMonitor;
+    for (const pending of store.dueOwnerTransfers(now)) {
+      if (now - pending.requestedAt > OWNER_TRANSFER_RETRY_MS) {
+        store.settleOwnerTransfer(pending.operatorId, pending.repository, pending.pr, pending.to);
+        log.error('PR Watch owner transfer gave up waiting for the new owner chat', {
+          stage: 'transfer',
+          code: 'pr_watch_owner_transfer_expired',
+          cause: pending.code,
+          repository: pending.repository,
+          pr: pending.pr,
+          conversationId: pending.to,
+          seatId: pending.seatId,
+          attempts: pending.attempts,
+        });
+        continue;
+      }
+      // Shutting down: leave every entry for the next start.
+      if (closed) return;
+      try {
+        transferOwner({
+          repository: pending.repository,
+          pr: pending.pr,
+          to: pending.to,
+          seatId: pending.seatId,
+          retry: true,
+        });
+      } catch (error) {
+        // Storage briefly busy says nothing about the reassignment: it stays
+        // queued for the next tick (within the one-day bound).
+        const code = (error as { code?: unknown } | null)?.code;
+        if (closed || code === 'SQLITE_BUSY' || code === 'SQLITE_LOCKED') {
+          log.warn('PR Watch owner transfer retry deferred', {
+            stage: 'transfer',
+            code: 'pr_watch_owner_transfer_deferred',
+            cause: closed ? 'controller_closed' : String(code),
+            repository: pending.repository,
+            pr: pending.pr,
+            conversationId: pending.to,
+          });
+          continue;
+        }
+        // A lasting failure: settle it so it is not retried forever.
+        store.settleOwnerTransfer(pending.operatorId, pending.repository, pending.pr, pending.to);
+        log.error('PR Watch owner transfer retry failed', {
+          stage: 'transfer',
+          code: 'pr_watch_owner_transfer_failed',
+          cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+          errorName: error instanceof Error ? error.constructor.name : typeof error,
+          repository: pending.repository,
+          pr: pending.pr,
+          conversationId: pending.to,
+        });
+      }
+    }
+  }
   function retireLapsedFormerOwners() {
     const store = options.eventStore.prMonitor;
     const seen = new Set<string>();
@@ -529,10 +728,30 @@ export function createPrMonitorController(options: Options) {
         execution.binding.account.accountId,
       ),
     );
-    const hex = digest(['pr-registration-v1', conversationId, input.requestId]);
-    const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    const store = options.eventStore.prMonitor;
+    const derive = (generation: number) => {
+      const hex = digest([
+        'pr-registration-v1',
+        conversationId,
+        input.requestId,
+        ...(generation ? [generation] : []),
+      ]);
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    };
+    // A row this registration created can have moved to another chat (the
+    // seat reassigned the PR) or been replaced there: its ID and request
+    // record stay taken, so the chat registering again takes the next one.
+    let id = derive(0);
+    for (
+      let generation = 1;
+      generation < 16 &&
+      !store.find('ordinary:user', conversationId, id) &&
+      (store.subscriptionExists(id) || store.hasRequest(`pr-register:${id}`));
+      generation++
+    )
+      id = derive(generation);
     // Exact lookup: a bounded list can omit an existing row and repeat reads.
-    const existing = options.eventStore.prMonitor.find('ordinary:user', conversationId, id);
+    const existing = store.find('ordinary:user', conversationId, id);
     if (existing) {
       const s = existing.subscription;
       if (
@@ -727,6 +946,10 @@ export function createPrMonitorController(options: Options) {
       // pass the scheduler runs each tick), never with new scope.
       if (s.watch !== null || s.lifecycle !== 'paused') {
         if (s.watch !== null) renewWatches(s.id, true);
+        // This chat pushed the PR and already watches it: it is the owner, so
+        // another chat's owner Watch retires (mitzo-core#36 kept two).
+        const own = options.eventStore.prMonitor.authority(s.id, 'pr-watch');
+        if (s.lifecycle === 'watching' && own && own.revokedAt === null) keep(s.id);
         return { subscriptionId: s.id, started: false };
       }
       const owner = options.ownerLogin?.(input.conversationId);
@@ -1316,6 +1539,8 @@ export function createPrMonitorController(options: Options) {
   return {
     reconcileConnectionScope,
     retireLapsedFormerOwners,
+    transferOwner,
+    retryOwnerTransfers,
     renewWatches: () => renewWatches(),
     consent: runtime.consent,
     context,

@@ -293,6 +293,23 @@ export class AgentCommunicationStore {
       throw Error('Conversation is not authorized for this agent message');
     return message;
   }
+  /** An auto-started reviewer's verdict to `recipient`: `delivered` once any
+   * message was acknowledged by the recipient's provider, `attempted` when
+   * messages were reserved but none is delivered (queued, failed, uncertain or
+   * unavailable), `none` otherwise. */
+  verdictDelivery(sender: string, recipient: string): 'none' | 'attempted' | 'delivered' {
+    id.parse(sender);
+    id.parse(recipient);
+    const rows = this.db
+      .prepare(
+        'SELECT data FROM agent_communication_messages WHERE sender_id=? AND recipient_id=? ORDER BY sequence LIMIT 50',
+      )
+      .all(sender, recipient) as { data: string }[];
+    if (!rows.length) return 'none';
+    return rows.some((row) => Retained.parse(JSON.parse(row.data)).message.status === 'delivered')
+      ? 'delivered'
+      : 'attempted';
+  }
   inbox(conversationId: string, after = 0) {
     id.parse(conversationId);
     z.number().int().nonnegative().safe().parse(after);

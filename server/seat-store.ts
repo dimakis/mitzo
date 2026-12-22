@@ -23,6 +23,7 @@ import {
   SeatRotationPolicy,
   SeatWorkerRotationPolicy,
   SeatWorkerRetirementPolicy,
+  SeatReviewerAutoStartPolicy,
   type SeatWorkerRetirement,
   type SeatWorkerRetirementReason,
   type SeatWorkerFlushOutcome,
@@ -223,6 +224,7 @@ export const PR_WATCH_FIELDS = [
   'gateReady',
   'readySince',
   'ownerChatId',
+  'authorChatId',
   'openedAt',
   'gateLabel',
   'mergedSha',
@@ -241,6 +243,33 @@ export const LIFECYCLE_AUTHOR = 'lifecycle';
  * changes nothing else about a Merge queue row.
  */
 export const ROTATION_AUTHOR = 'rotation';
+
+/** PRs the seat newly assigned to a worker chat (onWorkerPrsAssigned). */
+export interface WorkerPrAssignment {
+  seatId: string;
+  chatId: string;
+  /** owner/repo#number */
+  prs: string[];
+}
+
+const PR_REFERENCE = /^[\w.-]+\/[\w.-]+#[1-9]\d*$/;
+/** The PRs a Workers row assigns to its chat: prs, PR-shaped owns, and landing. */
+export function workerRowPrs(data: unknown): string[] {
+  if (!data || typeof data !== 'object') return [];
+  const row = data as { prs?: unknown; owns?: unknown; landing?: { pr?: unknown } };
+  const listed = [
+    ...(Array.isArray(row.prs) ? row.prs : []),
+    ...(Array.isArray(row.owns) ? row.owns : []),
+    row.landing?.pr,
+  ];
+  return [
+    ...new Set(
+      listed
+        .filter((v): v is string => typeof v === 'string' && PR_REFERENCE.test(v))
+        .map((v) => v.toLowerCase()),
+    ),
+  ];
+}
 /** Compaction outcomes kept per seat for Seat info and health. */
 const COMPACTION_LOG_LIMIT = 50;
 /** One archive revision stays well under Telos's 5 MB artifact limit. */
@@ -265,6 +294,7 @@ interface SeatRow {
   rotation: string | null;
   worker_rotation: string | null;
   worker_retirement: string | null;
+  reviewer_auto_start: string | null;
   symposium_profile_id: string | null;
   revision: number;
 }
@@ -480,6 +510,8 @@ export class SeatStore {
     add('seat_rotations', 'flush', 'TEXT');
     // Worker retirement policy (JSON SeatWorkerRetirementPolicy); null follows the default.
     add('seats', 'worker_retirement', 'TEXT');
+    // Read-only reviewer auto-start (JSON SeatReviewerAutoStartPolicy); null is off.
+    add('seats', 'reviewer_auto_start', 'TEXT');
     this.db.exec(`
       DROP INDEX IF EXISTS seat_rotations_open;
       DROP INDEX IF EXISTS seat_rotations_from;
@@ -563,6 +595,19 @@ export class SeatStore {
     return isDeepStrictEqual(parsed.data, DEFAULT_SEAT_WORKER_RETIREMENT_POLICY)
       ? null
       : JSON.stringify(parsed.data);
+  }
+
+  /** The reviewer_auto_start column: null is off. */
+  private reviewerAutoStartColumn(input: unknown): string | null {
+    if (input === null) return null;
+    const parsed = SeatReviewerAutoStartPolicy.safeParse(input);
+    if (!parsed.success)
+      throw new SeatError(
+        'seat_invalid',
+        'Reviewer auto-start needs an account {accountId, provider, profileRevision, model}, at most 3 concurrent reviewers, 5 to 240 idle minutes and a card lapse of 5 minutes to 1 day',
+        { field: 'reviewerAutoStart' },
+      );
+    return JSON.stringify(parsed.data);
   }
 
   /**
@@ -1168,11 +1213,17 @@ export class SeatStore {
     rotation?: SeatRotationPolicy;
     workerRotation?: SeatWorkerRotationPolicy;
     workerRetirement?: SeatWorkerRetirementPolicy;
+    reviewerAutoStart?: SeatReviewerAutoStartPolicy | null;
     symposiumProfileId?: string | null;
     charter?: string | null;
     workerCharter?: string | null;
     repositories?: SeatRepository[];
   }): SeatRecord {
+    // Validated before the transaction, like the other policies.
+    const reviewerAutoStart =
+      input.reviewerAutoStart === undefined
+        ? null
+        : this.reviewerAutoStartColumn(input.reviewerAutoStart);
     const seatClass = input.seatClass ?? 'work';
     const repositories = this.repositoriesFor(input.repositories ?? []);
     const labels = this.labelPolicy(seatClass, input.readableLabels);
@@ -1225,6 +1276,10 @@ export class SeatStore {
             workerRetirement,
           ).changes;
         if (!created) throw new SeatError('seat_exists', 'Seat already exists', { seat: id });
+        if (reviewerAutoStart !== null)
+          this.db
+            .prepare('UPDATE seats SET reviewer_auto_start=? WHERE id=?')
+            .run(reviewerAutoStart, id);
         return this.seat(id);
       })
       .immediate();
@@ -1310,6 +1365,11 @@ export class SeatStore {
             ? seat.repositories
             : this.repositoriesFor(input.repositories);
         if (seat.archivedAt === null) this.assertMergeOrder(id, repositories);
+        // Supplied: an object replaces, null turns it off; omitted keeps it.
+        if (input.reviewerAutoStart !== undefined)
+          this.db
+            .prepare('UPDATE seats SET reviewer_auto_start=? WHERE id=?')
+            .run(this.reviewerAutoStartColumn(input.reviewerAutoStart), id);
         this.db
           .prepare(
             `UPDATE seats SET title=?, scope=?, seat_class=?, readable_labels=?, rotation=?,
@@ -1525,6 +1585,10 @@ export class SeatStore {
     const workerRetirement = row.worker_retirement
       ? SeatWorkerRetirementPolicy.safeParse(JSON.parse(row.worker_retirement))
       : undefined;
+    // An unreadable reviewer policy reads as off: it fails closed to the card.
+    const reviewerAutoStart = row.reviewer_auto_start
+      ? SeatReviewerAutoStartPolicy.safeParse(JSON.parse(row.reviewer_auto_start))
+      : undefined;
     return {
       id: row.id,
       title: row.title,
@@ -1541,6 +1605,7 @@ export class SeatStore {
       workerRetirement: workerRetirement?.success
         ? workerRetirement.data
         : { ...DEFAULT_SEAT_WORKER_RETIREMENT_POLICY },
+      reviewerAutoStart: reviewerAutoStart?.success ? reviewerAutoStart.data : null,
       symposiumProfileId: row.symposium_profile_id || null,
       order: row.sort,
       archivedAt: row.archived_at ?? null,
@@ -2097,7 +2162,11 @@ export class SeatStore {
         ]),
       )
       .digest('hex');
-    return this.db
+    const assigned: WorkerPrAssignment[] = [];
+    // Inside a caller's transaction the write is not committed when append
+    // returns, so it reports no reassignment (see `reassigns`).
+    const nested = this.db.inTransaction;
+    const receipt = this.db
       .transaction((): AppendReceipt => {
         const seat = this.seat(input.seatId);
         this.assertActive(seat);
@@ -2361,9 +2430,30 @@ export class SeatStore {
         const remove = this.db.prepare(
           'DELETE FROM seat_ledger_rows WHERE seat_id=? AND ledger=? AND key=?',
         );
+        // The seat term or the operator reassigning a PR: PRs newly listed on
+        // a Workers row. A worker listing its own PR is not a reassignment (its
+        // own push started the Watch). Host writes are not either: they run
+        // inside an outer transaction (no commit to notify after), and an idle
+        // worker's resume restores its own snapshot, which must not take back
+        // PRs handed over meanwhile.
+        const reassigns =
+          ledger === 'workers' &&
+          !nested &&
+          !input.system &&
+          (role === 'term' || input.operator === true);
         for (const entry of changed)
           if (entry.op === 'close') remove.run(seat.id, ledger, entry.key);
           else {
+            if (reassigns) {
+              const stored = this.db
+                .prepare(
+                  "SELECT data FROM seat_ledger_rows WHERE seat_id=? AND ledger='workers' AND key=?",
+                )
+                .get(seat.id, entry.key) as { data: string } | undefined;
+              const before = workerRowPrs(stored ? JSON.parse(stored.data) : null);
+              const prs = workerRowPrs(entry.data).filter((pr) => !before.includes(pr));
+              if (prs.length) assigned.push({ seatId: seat.id, chatId: entry.key, prs });
+            }
             if (ledger === 'workers') {
               this.recordJoin(seat.id, entry.key, at);
               this.recordWorkerStart(seat.id, entry.key, at);
@@ -2398,6 +2488,37 @@ export class SeatStore {
         };
       })
       .immediate();
+    // After commit, so a listener never sees a rolled-back reassignment. A
+    // replayed write already notified when it was first applied.
+    for (const assignment of assigned)
+      for (const listener of this.workerPrListeners)
+        try {
+          listener(assignment);
+        } catch (error) {
+          repositoryLog.error('Seat PR reassignment listener failed', {
+            stage: 'seat_pr_reassign',
+            code: 'seat_pr_reassign_listener_failed',
+            seatId: assignment.seatId,
+            chatId: assignment.chatId,
+            prs: assignment.prs,
+            errorName: error instanceof Error ? error.constructor.name : typeof error,
+            cause: error instanceof Error ? error.message.slice(0, 120) : 'unknown',
+          });
+        }
+    return receipt;
+  }
+
+  private workerPrListeners: Array<(assignment: WorkerPrAssignment) => void> = [];
+  /**
+   * PRs the seat term or the operator newly listed on a Workers row, in its
+   * prs, owns or landing: the chat now owns them. PR Watch moves the PR's
+   * owner Watch to it. Called after each committed top-level append.
+   */
+  onWorkerPrsAssigned(listener: (assignment: WorkerPrAssignment) => void): () => void {
+    this.workerPrListeners.push(listener);
+    return () => {
+      this.workerPrListeners = this.workerPrListeners.filter((l) => l !== listener);
+    };
   }
 
   /** This chat's term in a seat (workers excluded), preferring a current term. */

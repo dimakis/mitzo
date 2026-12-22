@@ -392,6 +392,7 @@ export * from './ordinary-command-timeouts.js';
 
 export * from './profile-builder.js';
 export * from './default-mitzo-profile.js';
+export * from './readonly-reviewer-profile.js';
 
 export * from './ordinary-openshell-admission.js';
 

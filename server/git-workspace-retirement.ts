@@ -1,8 +1,18 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, open, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { measureBucket } from './disk-guard.js';
 import { createLogger, type Logger } from './logger.js';
@@ -217,10 +227,86 @@ async function exists(path: string) {
   }));
 }
 
+/** Give the owner write access to every directory of a tree about to be deleted.
+ * Links are never followed. */
+async function unlockTree(directory: string): Promise<void> {
+  const info = await lstat(directory);
+  if (!info.isDirectory()) return;
+  const { mode } = info;
+  if ((mode & 0o700) !== 0o700) await chmod(directory, 0o700);
+  for (const entry of await readdir(directory, { withFileTypes: true }))
+    if (entry.isDirectory()) await unlockTree(join(directory, entry.name));
+}
+
+/** Delete a tree. Package stores and dependency clones hold read-only
+ * directories, so on EACCES the tree's own directories are made writable and
+ * the delete is retried once. */
+export async function removeTree(path: string): Promise<void> {
+  try {
+    await rm(path, { recursive: true, force: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EACCES') throw error;
+    await unlockTree(path);
+    await rm(path, { recursive: true, force: true });
+  }
+}
+
 async function sha256File(path: string): Promise<string> {
   const hash = createHash('sha256');
   for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
   return hash.digest('hex');
+}
+
+/** First line of a valid `CACHEDIR.TAG` (Cache Directory Tagging Specification,
+ * https://bford.info/cachedir/). Cargo writes one into every target directory. */
+const CACHEDIR_TAG_SIGNATURE = 'Signature: 8a477f597d28d172789f06886806bc55';
+const CACHEDIR_TAG_MAX_BYTES = 4096;
+/** Directory entries read while proving a tagged directory holds no Git
+ * checkout. A mitzo-core target/ has a few thousand; past the bound the
+ * directory is not treated as a cache. */
+const TAGGED_SCAN_LIMIT = 200_000;
+
+/** Whether any `.git` (directory, or file of a linked worktree) exists at or
+ * below `directory`, without following symlinks. Undecided past the bound. */
+async function holdsGitMetadata(directory: string): Promise<boolean> {
+  let visited = 0;
+  const pending = [directory];
+  while (pending.length) {
+    const current = pending.pop()!;
+    const entries = await readdir(current, { withFileTypes: true }).catch(
+      (error: NodeJS.ErrnoException) => {
+        // Removed during the scan (a build cleaning up): nothing left to protect.
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      },
+    );
+    for (const entry of entries) {
+      if (++visited > TAGGED_SCAN_LIMIT || entry.name === '.git') return true;
+      if (entry.isDirectory()) pending.push(join(current, entry.name));
+    }
+  }
+  return false;
+}
+
+/** A directory its build tool tagged as regenerable output, such as Cargo's
+ * `target/`. Callers still require Git to ignore it before treating it as a
+ * cache. A missing or invalid tag is not a cache, nor is a tagged directory
+ * that holds a Git checkout anywhere inside it (it may hold unpublished work;
+ * inspection then walks it like other ignored data). Other read failures
+ * throw, so the caller's decision fails visibly. */
+export async function isTaggedCacheDirectory(directory: string): Promise<boolean> {
+  const tag = join(directory, 'CACHEDIR.TAG');
+  let info;
+  try {
+    info = await lstat(tag);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw error;
+  }
+  if (!info.isFile() || info.size > CACHEDIR_TAG_MAX_BYTES) return false;
+  if (!(await readFile(tag, 'utf8')).startsWith(CACHEDIR_TAG_SIGNATURE)) return false;
+  return !(await holdsGitMetadata(directory));
 }
 
 function isRegenerable(relativePath: string): boolean {
@@ -299,18 +385,28 @@ function refusal(
   };
 }
 
+export interface GitInspectionOptions {
+  path?: string;
+  depth?: number;
+  /** The directory being retired; worktrees inside it go with the repository. */
+  root?: string;
+  /** Linked worktrees the caller retires before this repository. */
+  allowWorktrees?: ReadonlySet<string>;
+}
+
 /** Read-only inspection. Never writes to the repository (optional locks off). */
 export async function inspectGitWorkspace(
   directory: string,
-  options: { path?: string; depth?: number } = {},
+  options: GitInspectionOptions = {},
 ): Promise<GitWorkspaceInspection> {
   const path = options.path ?? '';
   const depth = options.depth ?? 0;
+  const root = options.root ?? directory;
   const base = { directory, path };
   if (!isAbsolute(directory) || resolve(directory) !== directory)
     return refusal(base, 'workspace_path_invalid', 'Workspace path must be canonical');
-  const root = await lstat(directory).catch(() => undefined);
-  if (!root?.isDirectory() || root.isSymbolicLink() || (await realpath(directory)) !== directory)
+  const info = await lstat(directory).catch(() => undefined);
+  if (!info?.isDirectory() || info.isSymbolicLink() || (await realpath(directory)) !== directory)
     return refusal(
       base,
       'workspace_identity_unavailable',
@@ -357,6 +453,27 @@ export async function inspectGitWorkspace(
       unsafe.length ? 'git_config_not_allowlisted' : 'submodules_unsupported',
       `Repository config keys require review: ${unsafe.slice(0, 5).join(', ')}`,
     );
+
+  // Deleting a repository breaks every worktree linked to it, so one that is in
+  // use outside the retired directory keeps its repository.
+  if (kind === 'independent')
+    for (const line of (
+      await git(directory, ['worktree', 'list', '--porcelain', '-z'])
+    ).stdout.split('\0')) {
+      const worktree = line.startsWith('worktree ') ? line.slice('worktree '.length) : undefined;
+      if (
+        worktree &&
+        worktree !== root &&
+        !worktree.startsWith(root + sep) &&
+        !options.allowWorktrees?.has(worktree) &&
+        (await exists(join(worktree, '.git')))
+      )
+        return refusal(
+          { ...base, kind, gitDirectory: gitDir, commonDirectory: commonDir },
+          'linked_worktrees_elsewhere',
+          `Repository owns a worktree outside the retired directory: ${worktree}`,
+        );
+    }
 
   const head =
     (
@@ -466,6 +583,8 @@ export async function inspectGitWorkspace(
     if (isRegenerable(relativePath)) return;
     const name = relativePath.split('/').at(-1)!;
     if (isDirectory) {
+      // Tagged build output (Cargo's target/) is regenerated, never archived.
+      if (await isTaggedCacheDirectory(join(directory, relativePath))) return;
       if (await exists(join(directory, relativePath, '.git'))) nestedPaths.push(relativePath);
       else await walkIgnored(relativePath);
       return;
@@ -521,6 +640,8 @@ export async function inspectGitWorkspace(
     const inspection = await inspectGitWorkspace(join(directory, ...nestedPath.split('/')), {
       path: path ? `${path}/${nestedPath}` : nestedPath,
       depth: depth + 1,
+      root,
+      allowWorktrees: options.allowWorktrees,
     });
     nested.push(inspection);
   }
@@ -636,15 +757,48 @@ async function entry(directory: string, name: string) {
   return { name, sha256: await sha256File(path), bytes: (await lstat(path)).size };
 }
 
+export interface SnapshotOptions {
+  /** Largest uncommitted patch kept; a larger one refuses the snapshot. */
+  maxPatchBytes?: number;
+}
+
 /** Write bundle/patch/ignored tar and a manifest for an inspected workspace into
- * a fresh private directory. Each artefact is verified before it counts. */
+ * a fresh private directory. Each artefact is verified before it counts. A
+ * snapshot that fails is removed: it preserves nothing, and the workspace is
+ * still there. */
 export async function snapshotInspectedWorkspace(
   inspection: GitWorkspaceInspection,
   destination: string,
+  options: SnapshotOptions = {},
 ): Promise<GitSnapshotManifest> {
   if (inspection.refusal)
     throw new GitRetirementError(inspection.refusal.code, inspection.refusal.detail);
   await mkdir(destination, { mode: 0o700 });
+  try {
+    return await writeSnapshot(inspection, destination, options);
+  } catch (error) {
+    await discardSnapshot(destination, 'snapshot');
+    throw error;
+  }
+}
+
+/** Remove a snapshot that preserves nothing. A failure to remove it is logged
+ * and never replaces the failure that made it useless. */
+async function discardSnapshot(destination: string, stage: 'snapshot' | 'before-remove') {
+  await removeTree(destination).catch((error: unknown) =>
+    log.warn('failed snapshot not removed', {
+      destination,
+      stage,
+      code: (error as NodeJS.ErrnoException).code ?? 'unknown',
+    }),
+  );
+}
+
+async function writeSnapshot(
+  inspection: GitWorkspaceInspection,
+  destination: string,
+  options: SnapshotOptions,
+): Promise<GitSnapshotManifest> {
   const { directory } = inspection;
   const manifest: GitSnapshotManifest = {
     version: 2,
@@ -704,7 +858,7 @@ export async function snapshotInspectedWorkspace(
         ],
         patch,
         { GIT_INDEX_FILE: index },
-        MAX_PATCH_BYTES,
+        options.maxPatchBytes ?? MAX_PATCH_BYTES,
       );
       if ((await lstat(patch)).size > 0) {
         await git(directory, inspection.head ? ['read-tree', 'HEAD'] : ['read-tree', '--empty'], {
@@ -756,7 +910,11 @@ export async function snapshotInspectedWorkspace(
     manifest.nested.push({
       path: nested.path.slice(inspection.path ? inspection.path.length + 1 : 0),
       directory: nestedDirectory,
-      manifest: await snapshotInspectedWorkspace(nested, join(destination, nestedDirectory)),
+      manifest: await snapshotInspectedWorkspace(
+        nested,
+        join(destination, nestedDirectory),
+        options,
+      ),
     });
   }
   await writeFile(join(destination, 'manifest.json'), JSON.stringify(manifest, null, 2), {
@@ -797,7 +955,11 @@ export interface WorkspaceDeletionRecord {
   reason: string;
   /** The snapshot that preserves anything not published. */
   snapshot?: string;
+  /** Empty the directory instead of removing it (see RetireGitWorkspaceOptions). */
+  keepDirectory?: boolean;
   log?: Pick<Logger, 'info'>;
+  /** Called after the fresh inspection matches, just before anything is deleted. */
+  onDeleting?(): void;
 }
 
 /** Every workspace deletion is logged here, whichever owner requested it. */
@@ -812,7 +974,11 @@ export async function removeInspectedWorkspace(
       'Workspace changed after it was inspected; it was retained',
     );
   const measured = await measureBucket({ name: 'retirement', path: inspection.directory });
-  if (inspection.kind === 'linked')
+  deletion.onDeleting?.();
+  if (inspection.kind === 'linked') {
+    // Before, not after a failure: Git drops the worktree's record even when it
+    // cannot delete every file, so the removal cannot be retried.
+    await unlockTree(inspection.directory);
     await git(inspection.commonDirectory, [
       `--git-dir=${inspection.commonDirectory}`,
       'worktree',
@@ -820,11 +986,18 @@ export async function removeInspectedWorkspace(
       '--force',
       inspection.directory,
     ]);
-  else await rm(inspection.directory, { recursive: true });
-  if (await exists(inspection.directory))
+  } else if (deletion.keepDirectory)
+    for (const name of await readdir(inspection.directory))
+      await removeTree(join(inspection.directory, name));
+  else await removeTree(inspection.directory);
+  if (
+    deletion.keepDirectory
+      ? (await readdir(inspection.directory)).length
+      : await exists(inspection.directory)
+  )
     throw new GitRetirementError(
       'workspace_removal_incomplete',
-      'Workspace directory still exists',
+      'Workspace was not removed completely',
     );
   (deletion.log ?? log).info('workspace deleted', {
     directory: inspection.directory,
@@ -841,11 +1014,14 @@ export async function removeInspectedWorkspace(
   });
 }
 
-export interface RetireGitWorkspaceOptions {
+export interface RetireGitWorkspaceOptions extends SnapshotOptions {
   archiveRoot: string;
   operationId: string;
   /** Owner fence, called before each effect. Throwing retains the workspace. */
   assertCurrent?(stage: 'inspected' | 'before-remove'): Promise<void>;
+  /** Empty the checkout but keep its directory, for an owner that identifies the
+   * directory itself. Not possible for a linked worktree. */
+  keepDirectory?: boolean;
   /** Why the workspace is retired; recorded with the deletion. */
   reason?: string;
   log?: Pick<Logger, 'info'>;
@@ -868,20 +1044,37 @@ export async function retireGitWorkspace(
   const inspection = await inspectGitWorkspace(directory);
   if (inspection.refusal)
     throw new GitRetirementError(inspection.refusal.code, inspection.refusal.detail);
+  if (options.keepDirectory && inspection.kind === 'linked')
+    throw new GitRetirementError(
+      'linked_directory_not_keepable',
+      'A linked worktree cannot be emptied in place',
+    );
   await options.assertCurrent?.('inspected');
   const destination = join(archiveRoot, options.operationId);
-  await snapshotInspectedWorkspace(inspection, destination);
-  const snapshot: GitSnapshotReceipt = {
-    directory: destination,
-    manifestSha256: await sha256File(join(destination, 'manifest.json')),
-    clean: inspection.cleanAndPushed,
-  };
-  await options.assertCurrent?.('before-remove');
-  await removeInspectedWorkspace(inspection, {
-    reason: options.reason ?? 'retirement',
-    snapshot: destination,
-    log: options.log,
-  });
+  await snapshotInspectedWorkspace(inspection, destination, options);
+  let snapshot: GitSnapshotReceipt;
+  let deleting = false;
+  try {
+    snapshot = {
+      directory: destination,
+      manifestSha256: await sha256File(join(destination, 'manifest.json')),
+      clean: inspection.cleanAndPushed,
+    };
+    await options.assertCurrent?.('before-remove');
+    await removeInspectedWorkspace(inspection, {
+      reason: options.reason ?? 'retirement',
+      snapshot: destination,
+      keepDirectory: options.keepDirectory,
+      log: options.log,
+      onDeleting: () => (deleting = true),
+    });
+  } catch (error) {
+    // Nothing was deleted yet, so the workspace keeps its own work and a sweep
+    // will try again with a fresh snapshot. Once deletion has begun the snapshot
+    // may be the only copy, so it stays.
+    if (!deleting) await discardSnapshot(destination, 'before-remove');
+    throw error;
+  }
   return { snapshot, inspection };
 }
 

@@ -30,12 +30,39 @@ const MAX_FILES = 10000;
 const MAX_TREE_METADATA_BYTES = 64 * 1024 * 1024;
 const oid = z.string().regex(/^[a-f0-9]{40}$/);
 const branch = z.string().min(1).refine(isGitBranchName);
+/** Base-branch facts for a head-pinned preview: the diff base the review
+ * shows, and the branch tip the head is reviewed against. `headRef` is the
+ * lead's branch name for display; it must differ from the base branch. */
+export const GithubRepositoryComparisonSchema = z.strictObject({
+  baseTipOid: oid,
+  mergeBaseOid: oid,
+  headRef: branch.optional(),
+});
+export type GithubRepositoryComparison = z.infer<typeof GithubRepositoryComparisonSchema>;
 export const GithubRepositoryPreviewSchema = z.strictObject({
   repository: z.string(),
   baseBranch: branch,
   baseOid: oid,
+  comparison: GithubRepositoryComparisonSchema.optional(),
 });
 export type GithubRepositoryPreview = z.infer<typeof GithubRepositoryPreviewSchema>;
+/** A head the server already resolved for a consultation: the reviewer's
+ * checkout starts at `headOid`, compared against `baseBranch`'s tip. */
+export const ResolvedRepositorySourceSchema = z.strictObject({
+  repository: z.string(),
+  baseBranch: branch,
+  baseTipOid: oid,
+  headOid: oid,
+  headRef: branch.optional(),
+  mergeBaseOid: oid,
+});
+export type ResolvedRepositorySource = z.infer<typeof ResolvedRepositorySourceSchema>;
+/** One trusted, metered REST read (the mitzo-gh quota owner's broker). The
+ * caller checks the HTTP status; a quota wait surfaces as its named error. */
+export type GithubRepositoryRead = (
+  endpoint: string,
+  options: { signal: AbortSignal },
+) => Promise<{ status: number; body: string }>;
 export type GithubRepositoryCommand = (
   command: string,
   args: readonly string[],
@@ -110,14 +137,30 @@ export async function inspectGithubRepositorySource(
   selected: string,
   signal: AbortSignal,
   run = runGithubRepositoryCommand,
+  read?: GithubRepositoryRead,
 ): Promise<GithubRepositoryPreview> {
   const repository = canonicalRepositorySelection(selected);
+  const metadata = await (read
+    ? restMetadata(repository, signal, read)
+    : ghMetadata(repository, signal, run));
+  if (canonicalRepositorySelection(metadata.full_name) !== repository)
+    throw new Error('GitHub repository identity changed');
+  if (metadata.archived) throw new Error('Archived repositories cannot be published');
+  if (metadata.size * 1024 > MAX_REPOSITORY_BYTES) throw new RepositorySourceLimitError();
+  const remote = await (read
+    ? restBranch(repository, metadata.default_branch, signal, read)
+    : ghBranch(repository, metadata.default_branch, signal, run));
+  if (remote.name !== metadata.default_branch) throw new Error('GitHub starting branch changed');
+  return { repository, baseBranch: remote.name, baseOid: remote.commit.sha };
+}
+
+async function ghMetadata(repository: string, signal: AbortSignal, run: GithubRepositoryCommand) {
   const response = await run(
     'gh',
     ['api', '--hostname', 'github.com', '--method', 'GET', `repos/${repository}`],
     signal,
   );
-  const metadata = z
+  return z
     .object({
       full_name: z.string(),
       default_branch: branch,
@@ -125,10 +168,28 @@ export async function inspectGithubRepositorySource(
       archived: z.boolean(),
     })
     .parse(JSON.parse(response.stdout));
-  if (canonicalRepositorySelection(metadata.full_name) !== repository)
-    throw new Error('GitHub repository identity changed');
-  if (metadata.archived) throw new Error('Archived repositories cannot be published');
-  if (metadata.size * 1024 > MAX_REPOSITORY_BYTES) throw new RepositorySourceLimitError();
+}
+
+async function restMetadata(repository: string, signal: AbortSignal, read: GithubRepositoryRead) {
+  const response = await read(`/repos/${repository}`, { signal });
+  if (response.status !== 200)
+    throw new Error(`GitHub repository lookup failed with status ${response.status}`);
+  return z
+    .object({
+      full_name: z.string(),
+      default_branch: branch,
+      size: z.number().nonnegative(),
+      archived: z.boolean(),
+    })
+    .parse(JSON.parse(response.body));
+}
+
+async function ghBranch(
+  repository: string,
+  defaultBranch: string,
+  signal: AbortSignal,
+  run: GithubRepositoryCommand,
+) {
   const selectedBranch = await run(
     'gh',
     [
@@ -137,15 +198,30 @@ export async function inspectGithubRepositorySource(
       'github.com',
       '--method',
       'GET',
-      `repos/${repository}/branches/${encodeURIComponent(metadata.default_branch)}`,
+      `repos/${repository}/branches/${encodeURIComponent(defaultBranch)}`,
     ],
     signal,
   );
-  const remote = z
+  return z
     .object({ name: branch, commit: z.object({ sha: oid }) })
     .parse(JSON.parse(selectedBranch.stdout));
-  if (remote.name !== metadata.default_branch) throw new Error('GitHub starting branch changed');
-  return { repository, baseBranch: remote.name, baseOid: remote.commit.sha };
+}
+
+async function restBranch(
+  repository: string,
+  defaultBranch: string,
+  signal: AbortSignal,
+  read: GithubRepositoryRead,
+) {
+  const response = await read(
+    `/repos/${repository}/branches/${encodeURIComponent(defaultBranch)}`,
+    { signal },
+  );
+  if (response.status !== 200)
+    throw new Error(`GitHub starting branch lookup failed with status ${response.status}`);
+  return z
+    .object({ name: branch, commit: z.object({ sha: oid }) })
+    .parse(JSON.parse(response.body));
 }
 
 async function boundedDirectory(directory: string): Promise<number> {
@@ -176,10 +252,13 @@ export async function prepareGithubRepositorySource(
   mirrorRoot?: string,
 ) {
   const preview = GithubRepositoryPreviewSchema.parse(input);
+  const comparison = preview.comparison;
   if (canonicalRepositorySelection(preview.repository) !== preview.repository)
     throw new Error('Repository identity is invalid');
   branch.parse(featureBranch);
   if (featureBranch === preview.baseBranch) throw new Error('Select a feature branch');
+  if (comparison?.headRef === preview.baseBranch)
+    throw new Error('Head ref must differ from the base branch');
   if (
     resolve(directory) !== directory ||
     (await realpath(dirname(directory))) !== dirname(directory)
@@ -210,11 +289,13 @@ export async function prepareGithubRepositorySource(
     // Single-branch seed: only this branch's objects, within the source bound.
     // Queued preparations of the same repository reuse a just-finished fetch
     // (this path is authorized for the repository) unless it is behind the
-    // previewed commit.
+    // previewed commit. With a comparison the reviewed head is the starting
+    // commit and the base branch travels beside it as the only also-ref.
     const seeded = await seedGitDirectoryFromMirror({
       repository: preview.repository,
-      ref: preview.baseBranch,
-      expectedOid: preview.baseOid,
+      ...(comparison
+        ? { ref: preview.baseOid, alsoRef: preview.baseBranch }
+        : { ref: preview.baseBranch, expectedOid: preview.baseOid }),
       reuseRecentFetch: true,
       selectedRefOnly: true,
       gitdir,
@@ -222,10 +303,17 @@ export async function prepareGithubRepositorySource(
       signal,
       ...(mirrorRoot ? { root: mirrorRoot } : {}),
     });
-    await git('update-ref', `refs/heads/${preview.baseBranch}`, seeded.oid);
+    // baseOid is the starting commit: the branch tip without a comparison,
+    // the reviewed head with one. The base branch ref always shows the tip
+    // the review compares against.
+    await git(
+      'update-ref',
+      `refs/heads/${preview.baseBranch}`,
+      comparison ? comparison.baseTipOid : seeded.oid,
+    );
     await git('symbolic-ref', 'HEAD', `refs/heads/${preview.baseBranch}`);
     await boundedDirectory(gitdir);
-    if ((await git('rev-parse', 'HEAD')) !== preview.baseOid)
+    if (seeded.oid !== preview.baseOid)
       throw new Error('Starting commit changed; preview the repository again');
     const tree = (await git('ls-tree', '-r', '-l', '-z', '--full-tree', preview.baseOid))
       .split('\0')
@@ -271,7 +359,13 @@ export async function prepareGithubRepositorySource(
     await git('config', 'user.name', 'Mitzo Sandbox');
     await git('config', 'user.email', 'sandbox@mitzo.invalid');
     await git('config', 'remote.origin.url', `https://github.com/${preview.repository}.git`);
-    await git('update-ref', `refs/remotes/origin/${preview.baseBranch}`, preview.baseOid);
+    await git(
+      'update-ref',
+      `refs/remotes/origin/${preview.baseBranch}`,
+      comparison ? comparison.baseTipOid : preview.baseOid,
+    );
+    if (comparison?.headRef)
+      await git('update-ref', `refs/remotes/origin/${comparison.headRef}`, preview.baseOid);
     await git(
       'symbolic-ref',
       'refs/remotes/origin/HEAD',
@@ -279,6 +373,8 @@ export async function prepareGithubRepositorySource(
     );
     await git('update-ref', `refs/heads/${featureBranch}`, preview.baseOid);
     await git('symbolic-ref', 'HEAD', `refs/heads/${featureBranch}`);
+    if ((await git('rev-parse', 'HEAD')) !== preview.baseOid)
+      throw new Error('Starting commit changed; preview the repository again');
     // The clone has only Git-generated config and no configured filters. No upstream config is copied.
     await git('--work-tree=' + directory, 'read-tree', preview.baseOid);
     await git('--work-tree=' + directory, 'checkout-index', '--all');

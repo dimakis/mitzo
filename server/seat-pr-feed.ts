@@ -501,12 +501,22 @@ export function createSeatPrFeed(deps: {
       // Hand-set fields survive; optional PR Watch fields are replaced or cleared.
       const kept: Partial<MergeQueueRow> = { ...existing?.data };
       for (const field of FED_OPTIONAL_FIELDS) delete kept[field];
+      // The author is recorded only when a seat worker creates the row, and it
+      // never changes (hand-overs keep it). A row created by the term, or one
+      // created before authors were recorded, never gets one: its owner may
+      // have arrived by hand-over, so reviewer auto-start falls back to a card.
+      const authorChatId = existing
+        ? existing.data.authorChatId
+        : deps.seats.memberships(chatId).some((m) => m.seat === seatId && m.role === 'worker')
+          ? chatId
+          : undefined;
       const data: MergeQueueRow = {
         ...kept,
         ...live,
         // A PR Watch title is never blank; keep a hand title only when it is.
         ...(!live.title && existing?.data.title ? { title: existing.data.title } : {}),
         ...(readySince !== undefined ? { readySince } : {}),
+        ...(authorChatId ? { authorChatId } : {}),
       };
       // Write only on a state transition: the readiness label's wording alone
       // rides along with the next real change rather than adding a revision.
@@ -532,6 +542,42 @@ export function createSeatPrFeed(deps: {
           code: error instanceof SeatError ? error.code : 'seat_feed_failed',
           subscriptionId: view.subscription.id,
           conversationId: view.subscription.conversationId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    /**
+     * The seat reassigned the PR to this Watch's chat and PR Watch made it the
+     * owner Watch (moved there, or already there): the Merge queue row of
+     * the new owner's seat passes to it from whoever held it, keeping hand-set
+     * fields, then its evidence applies. `from`: the chat a moved Watch left,
+     * which no longer watches. Failures are logged, never thrown.
+     */
+    ownerAssigned(view: PrMonitorObservation, from?: string): void {
+      const key = keyOf(view);
+      const to = view.subscription.conversationId;
+      try {
+        if (from) watchers.get(key)?.delete(from);
+        const seatId = deps.seats.feedSeat(to);
+        if (seatId)
+          write(
+            seatId,
+            'PR Watch: the seat reassigned the PR; row handed to its new owner',
+            (rows) => {
+              const row = rows.get(key);
+              return row && row.data.ownerChatId !== to
+                ? [{ key, data: { ...row.data, ownerChatId: to } }]
+                : [];
+            },
+          );
+        apply(view);
+      } catch (error) {
+        log.error('Reassigned PR Watch could not update the Merge queue', {
+          stage: 'seat_feed',
+          code: error instanceof SeatError ? error.code : 'seat_feed_failed',
+          subscriptionId: view.subscription.id,
+          conversationId: to,
+          ...(from ? { from } : {}),
           error: error instanceof Error ? error.message : String(error),
         });
       }
