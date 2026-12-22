@@ -880,6 +880,36 @@ describe('central notification delivery', () => {
       store.close();
     }
   });
+  it('retires stale rows from the delivery sweep at most once a minute, without a read', async () => {
+    const store = new NotificationStore(':memory:');
+    let resumedAt: number | null = null;
+    const center = new NotificationCenter(store, {
+      push: vi.fn().mockResolvedValue({ status: 'accepted', acceptedDevices: [] }),
+      changed: vi.fn(),
+      configured: () => false,
+      devices: () => 0,
+      sessionTitle: () => 'Worker',
+      chatProgress: () => ({ gone: false, lastMessageAt: resumedAt }),
+    });
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      center.stoppedChat({ sessionId: 's1', commandId: 'c1', title: 'Stopped', body: 'Mid-turn.' });
+      await center.flush();
+      resumedAt = start + 1000;
+      clock.mockReturnValue(start + 30_000);
+      await center.flush();
+      // The store read below runs no reconcile: only the sweep can retire it.
+      expect(store.needsAttentionCount(start + 30_000)).toBe(1);
+      clock.mockReturnValue(start + 61_000);
+      await center.flush();
+      expect(store.needsAttentionCount(start + 61_000)).toBe(0);
+    } finally {
+      clock.mockRestore();
+      center.close();
+      store.close();
+    }
+  });
   it('delivers an account failure as a failed request and honors notification preferences', async () => {
     const { store, center, push } = setup();
     const explanation = 'The selected account’s project is unavailable or archived.';

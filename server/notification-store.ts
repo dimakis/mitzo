@@ -42,6 +42,8 @@ export interface StaleRetirement {
   chatGone: number;
   superseded: number;
   ttl: number;
+  /** Chats whose state could not be read this pass; their rows were kept. */
+  unavailable: string[];
 }
 /** A chat's state for Needs-you hygiene: gone (deleted, archived or retired),
  * or when its latest prompt arrived (operator, peer agent or automated; null
@@ -458,25 +460,33 @@ export class NotificationStore {
       created_at: number;
       session_id: unknown;
     }[];
-    const seen = new Map<string, ReturnType<ChatProgress>>();
-    const progress = (sessionId: string) => {
-      if (!seen.has(sessionId)) seen.set(sessionId, chat(sessionId));
-      return seen.get(sessionId)!;
-    };
+    // Read each chat once, before writing. A chat whose state cannot be read
+    // is skipped (only the time limit applies to it); the rest still retire.
+    const states = new Map<string, ReturnType<ChatProgress> | undefined>();
+    const unavailable: string[] = [];
+    for (const row of rows) {
+      if (typeof row.session_id !== 'string' || states.has(row.session_id)) continue;
+      try {
+        states.set(row.session_id, chat(row.session_id));
+      } catch {
+        states.set(row.session_id, undefined);
+        unavailable.push(row.session_id);
+      }
+    }
     const clear = this.db.prepare(
       'UPDATE notifications SET unanswered=0 WHERE id=? AND unanswered=1',
     );
     const resolve = this.db.prepare(
       "UPDATE notifications SET resolved_at=?, resolution=?, delivery_status='cancelled' WHERE id=? AND resolved_at IS NULL",
     );
-    const tally: StaleRetirement = { chatGone: 0, superseded: 0, ttl: 0 };
+    const tally: StaleRetirement = { chatGone: 0, superseded: 0, ttl: 0, unavailable };
     this.db.transaction(() => {
       for (const row of rows) {
-        const state = typeof row.session_id === 'string' ? progress(row.session_id) : undefined;
+        const state = typeof row.session_id === 'string' ? states.get(row.session_id) : undefined;
         const question = row.unanswered === 1;
         // A question waits from when its card ended; a stop from when it was raised.
         const since = question ? (row.resolved_at ?? row.created_at) : row.created_at;
-        const reason: keyof StaleRetirement | null = state?.gone
+        const reason: 'chatGone' | 'superseded' | 'ttl' | null = state?.gone
           ? 'chatGone'
           : state && (state.lastMessageAt ?? 0) > since
             ? 'superseded'

@@ -242,7 +242,7 @@ describe('unanswered questions', () => {
     }
   });
 
-  it('retires a question once its chat is gone, a later prompt superseded it, or a day passed', () => {
+  it('retires a question once its chat is gone, a later prompt arrived, or after 72 hours', () => {
     // 22 Dec: Symposium authorize cards from 18 Dec and a timed-out
     // AskUserQuestion in a seat term that kept working stayed in Needs you.
     const store = new NotificationStore(':memory:');
@@ -257,7 +257,12 @@ describe('unanswered questions', () => {
         s4: { gone: false, lastMessageAt: null },
       };
       const chat: ChatProgress = (id) => chats[id]!;
-      expect(store.retireStale(chat, 3000)).toEqual({ chatGone: 1, superseded: 1, ttl: 0 });
+      expect(store.retireStale(chat, 3000)).toEqual({
+        chatGone: 1,
+        superseded: 1,
+        ttl: 0,
+        unavailable: [],
+      });
       expect(
         store
           .feed('needs', 3000)
@@ -269,6 +274,30 @@ describe('unanswered questions', () => {
       expect(store.retireStale(chat, 2001 + UNANSWERED_TTL_MS)).toMatchObject({ ttl: 2 });
       expect(store.needsAttentionCount(2001 + UNANSWERED_TTL_MS)).toBe(0);
       expect(store.get('permission:s2')).toMatchObject({ resolution: 'expired' });
+    } finally {
+      store.close();
+    }
+  });
+
+  it('keeps the rows of a chat whose state cannot be read, and retires the rest', () => {
+    const store = new NotificationStore(':memory:');
+    try {
+      for (const s of ['s1', 's2', 's3'])
+        store.record({ ...question, id: `permission:${s}`, permId: s, sessionId: s }, 1000);
+      store.expire(2001);
+      const chat: ChatProgress = (id) => {
+        if (id === 's1') throw new Error('metadata unreadable');
+        return { gone: true };
+      };
+      expect(store.retireStale(chat, 3000)).toEqual({
+        chatGone: 2,
+        superseded: 0,
+        ttl: 0,
+        unavailable: ['s1'],
+      });
+      expect(store.feed('needs', 3000).items.map((i) => i.id)).toEqual(['permission:s1']);
+      // Only the time limit applies to an unreadable chat.
+      expect(store.retireStale(chat, 2001 + UNANSWERED_TTL_MS).ttl).toBe(1);
     } finally {
       store.close();
     }
@@ -303,6 +332,7 @@ describe('unanswered questions', () => {
         chatGone: 1,
         superseded: 1,
         ttl: 0,
+        unavailable: [],
       });
       expect(
         store

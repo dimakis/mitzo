@@ -9702,12 +9702,19 @@ export class EventStore {
   }
 
   /** When the chat's latest prompt (operator, peer agent or automated) was
-   * recorded, or null. Reads the user_message index for that chat only. */
+   * recorded, or null. The query plan searches idx_events_user_msg_dedup
+   * (session_id, type, …), so it reads only this chat's user_message rows,
+   * never its streamed events. */
   lastPromptAt(sessionId: string): number | null {
     const row = this.db!.prepare(
       "SELECT MAX(created_at) AS at FROM events WHERE session_id=? AND type='user_message'",
     ).get(sessionId) as { at: number | null } | undefined;
     return row?.at ?? null;
+  }
+
+  /** Whether any event of the chat remains (one indexed probe). */
+  hasSessionEvents(sessionId: string): boolean {
+    return !!this.db!.prepare('SELECT 1 FROM events WHERE session_id=? LIMIT 1').get(sessionId);
   }
 
   incrementPromptCount(sessionId: string): number {

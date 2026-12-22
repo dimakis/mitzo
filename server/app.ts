@@ -201,7 +201,8 @@ import type { CredentialConnections } from './credential-connections.js';
 import { createHostBackupService } from './backup/host.js';
 import { createBackupRouter } from './backup/router.js';
 import { bindMitzoTelosCoreCapture } from './backup/mitzo-telos-binding.js';
-import { NotificationStore, type ChatProgress } from './notification-store.js';
+import { NotificationStore } from './notification-store.js';
+import { createNeedsYouChatProgress } from './needs-you-chat-progress.js';
 import { NotificationCenter, setNotificationCenter } from './notification-center.js';
 import { createStoppedChatFollowUpRuntime } from './stopped-chat-follow-up.js';
 import { createAgentMessageOutcomeNotices } from './agent-message-outcome-notice.js';
@@ -1044,18 +1045,9 @@ export const notificationCenter = new NotificationCenter(
     configured: apnsConfigured,
     devices: () => pushTokens().length,
     sessionTitle: (id) => eventStore.getSession(id)?.summary ?? undefined,
-    chatProgress: needsYouChatProgress,
+    chatProgress: createNeedsYouChatProgress(eventStore),
   },
 );
-/** Needs-you hygiene (NotificationStore.retireStale): a deleted or archived
- * chat is gone; otherwise its latest prompt shows whether it moved on. The
- * seat retirement field (retiredAt, PR Watch owner-follow work) joins `gone`
- * here when it lands. */
-function needsYouChatProgress(sessionId: string): ReturnType<ChatProgress> {
-  const meta = eventStore.getSession(sessionId);
-  if (!meta || meta.isHidden) return { gone: true };
-  return { gone: false, lastMessageAt: eventStore.lastPromptAt(sessionId) };
-}
 const inboxRouter = unifiedInboxRouter(notificationCenter, () => getRepoConfig().resolvedInboxPath);
 setNotificationCenter(notificationCenter);
 if (process.env.NODE_ENV !== 'test') notificationCenter.start();

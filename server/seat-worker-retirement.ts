@@ -546,7 +546,7 @@ export function orphanedPrItems(input: {
         id: `orphaned-prs:${seat.id}:${chatId}`,
         kind: 'orphaned_prs',
         title: `Worker offline: ${plural(rows.length, 'PR')} without a live owner`,
-        detail: `${prs.slice(0, 5).join(', ')}${prs.length > 5 ? ` and ${prs.length - 5} more` : ''}. No live member watches them, so Mitzo left them with this worker. Open it to continue, or hand them to another worker.`,
+        detail: `${prs.slice(0, 5).join(', ')}${prs.length > 5 ? ` and ${prs.length - 5} more` : ''}. No other worker watches or claims them, so Mitzo left them with this worker. Open it to continue, or hand them to another worker.`,
         relation: 'worker',
         chat: { id: chatId, title: found.live.title, href: `/chat/${encodeURIComponent(chatId)}` },
         createdAt: since,

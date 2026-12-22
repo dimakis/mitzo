@@ -405,15 +405,20 @@ left by earlier events clear without operator action:
 
 - A question whose card expired unanswered (#1619) leaves Needs you when its
   chat is deleted or archived, when a later prompt (operator, peer agent or
-  automated) superseded it, or 72 hours after the card ended.
+  automated) arrived in that chat, or 72 hours after the card ended.
 - A "stopped mid-turn" notice resolves as expired when its chat is deleted or
-  archived, or when any later prompt resumed it. Nobody may have checked the
-  uncertain tool calls by then; the chat and its requester were already told.
+  archived, or when any later prompt arrived in it. A recorded prompt is the
+  signal, not proof that a turn ran; nobody may have checked the uncertain
+  tool calls by then. The chat and its requester were told, and the requester
+  is told that its own next message clears the notice.
 
-Pending approvals and questions are never touched. A failing chat-state read
-leaves the rows listed and logs `needs_you_retire_failed` once until a pass
-succeeds; each pass that retires rows logs `needs_you_stale_retired` with
-counts per reason.
+A chat is gone only on positive evidence (`needs-you-chat-progress.ts`):
+archived, or no session row and no events left. Pending approvals and
+questions are never touched. A chat whose state cannot be read keeps its rows
+(only the time limit applies) and is logged once per set
+(`needs_you_chat_state_unavailable`); a failed pass logs
+`needs_you_retire_failed` once until one succeeds. Each pass that retires rows
+logs `needs_you_stale_retired` with counts per reason.
 
 Each `NeedsYouItem`:
 

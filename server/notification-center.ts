@@ -88,6 +88,7 @@ export class NotificationCenter {
   /** Last Needs-you hygiene pass (retireStale); every read runs one. */
   private retiredAt = 0;
   private retireFailing = false;
+  private unavailableChats = '';
   private pendingBadges = 0;
   private released = false;
   private sourceScans = 0;
@@ -519,7 +520,7 @@ export class NotificationCenter {
     if (!chatProgress) return;
     this.retiredAt = Date.now();
     try {
-      const retired = this.store.retireStale(chatProgress);
+      const { unavailable, ...retired } = this.store.retireStale(chatProgress);
       if (retired.chatGone + retired.superseded + retired.ttl) {
         log.info('Stale Needs you rows retired', {
           stage: 'needs_you_hygiene',
@@ -529,6 +530,16 @@ export class NotificationCenter {
         this.changed();
       }
       this.retireFailing = false;
+      // A chat whose state cannot be read keeps its rows; report each new set once.
+      const key = [...unavailable].sort().join(',');
+      if (key && key !== this.unavailableChats)
+        log.warn('Needs you chat state unavailable; its rows were kept', {
+          stage: 'needs_you_hygiene',
+          code: 'needs_you_chat_state_unavailable',
+          sessionIds: unavailable.slice(0, 20),
+          count: unavailable.length,
+        });
+      this.unavailableChats = key;
     } catch (error) {
       // Every read retries; report the first failure, not each read.
       if (this.retireFailing) return;
