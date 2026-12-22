@@ -168,6 +168,33 @@ owner's lapsed Watch asked the operator to renew it while the new owner's was On
   set) and their Merge queue rows pass to the new owner. Operator-granted Watches
   stay. A lapsed Watch covered by another chat's live Watch reports `coveredBy`.
   Both show "Watched in another chat": never Expired, Renew or Needs you.
+  A push from a chat whose Watch is already on retires the others the same way.
+- **Seat reassignment.** When the seat term or the operator newly lists
+  a PR on a Workers row (`prs`, a PR-shaped `owns` entry, or `landing.pr`), the
+  owner Watch follows in one store transaction (`transferOwner`), so there is no
+  moment with zero or two owner Watches: a new owner that already watches keeps
+  its Watch; otherwise the current owner's running row moves to the new chat
+  with its wake state (pending findings and queued wakes are not lost),
+  replacing a row the new chat kept only as a retired former owner. Other owner
+  Watches retire as above and the Merge queue row passes to the new owner in
+  every case. Operator-granted Watches stay. No GitHub read. Nothing changes,
+  and nobody retires, with no running owner Watch to follow (the new owner's
+  own push starts one), when the operator stopped the PR's Watch in the new
+  chat, when its row there is finished, when the Watch's connection does not
+  serve the new chat's account, at the per-chat cap, or when the PR's owner
+  Watches all belong to chats that were never in the writing seat
+  (`owner_outside_seat`: a typo or another seat's PR moves nothing); each is
+  logged with a stable reason. "Live" includes the issuing login being
+  current, so a lapsed Watch is neither kept as the owner nor moved. A new
+  owner chat that is admitting a command or not started yet, or a connection
+  change in progress (`conversation_busy`, `conversation_unavailable`,
+  `connection_busy`), leaves everything as it is and queues the reassignment
+  durably (one per PR, the newest wins); the PR Watch tick retries it (30 s,
+  doubling to 10 min) for a day, then reports `pr_watch_owner_transfer_expired`.
+  A chat whose row moved away registers under a fresh row ID
+  when it pushes the PR again. A worker listing a PR on its own row is not a
+  reassignment, nor are host writes (worker rotation and idle-retirement
+  resume, which run inside their own transaction).
 - **Renew.** Starting or renewing a Watch changes the subscription only and never
   waits on GitHub; during a shared quota or rate-limit backoff it adds no read.
   Refusals return a stable `cause` and message; confirmations and refusals are
