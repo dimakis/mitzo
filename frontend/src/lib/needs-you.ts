@@ -184,9 +184,11 @@ const ROTATE_UNCERTAIN =
 
 /**
  * Rotate now that did not succeed: the diagnostic code (the server's stable
- * code when it sent one) and the copy. A refusal with a stable code is
- * definite, so it says "Not started"; only a lost reply or a codeless error
- * page leaves the outcome unknown. A non-string message is never rendered.
+ * code when it sent one) and the copy. A 4xx refusal with a stable code is
+ * definite, so it says "Not started", as does seat_rotation_unavailable (the
+ * route answers it before doing anything). A lost reply, a codeless error page
+ * or any other 5xx (seat_store_unavailable may follow a planned rotation)
+ * leaves the outcome unknown. A non-string message is never rendered.
  */
 export function rotateFailure(status: number, body: unknown): { code: string; text: string } {
   const record = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
@@ -195,7 +197,9 @@ export function rotateFailure(status: number, body: unknown): { code: string; te
   const code = serverCode ?? (status ? `http_${status}` : 'no_response');
   if (status === 401 || status === 403)
     return { code, text: 'Sign in again to rotate this worker.' };
-  if (!status || !serverCode) return { code, text: ROTATE_UNCERTAIN };
+  const definite =
+    !!serverCode && ((status >= 400 && status < 500) || serverCode === 'seat_rotation_unavailable');
+  if (!definite) return { code, text: ROTATE_UNCERTAIN };
   if (message) return { code, text: `Not started: ${message}` };
   if (serverCode === 'seat_rotation_unavailable')
     return {

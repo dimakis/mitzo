@@ -268,6 +268,14 @@ describe('rotateFailure', () => {
       code: 'http_500',
       text: 'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
     });
+    // The catch-all 503 may come after the rotation was planned: uncertain, not refused.
+    expect(rotateFailure(503, { status: 'failed', code: 'seat_store_unavailable' })).toEqual({
+      code: 'seat_store_unavailable',
+      text: 'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
+    });
+    expect(rotateFailure(502, { code: 'telos_unavailable', message: 'Telos is down' }).text).toBe(
+      'Mitzo couldn’t confirm the rotation started. Refresh before trying again.',
+    );
   });
 });
 
